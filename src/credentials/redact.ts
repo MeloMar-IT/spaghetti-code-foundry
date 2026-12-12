@@ -83,6 +83,8 @@ export function makeRedactor(secrets: string[]): Redactor {
 export interface StreamRedactor {
   write(text: string): void;
   end(): void;
+  /** How many characters of the newest text the filter holds back (not released to the sink yet). */
+  held(): number;
 }
 
 /**
@@ -110,6 +112,9 @@ export function redactStream(sink: (text: string) => void, current: () => Redact
           pending = pending.slice(cut);
         }
       }
+    },
+    held() {
+      return pending.length;
     },
     end() {
       if (pending) sink(current().redact(pending));

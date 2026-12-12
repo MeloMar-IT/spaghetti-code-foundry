@@ -3,6 +3,7 @@ import { loadConfig } from "../config.js";
 import { ensureInstall } from "../data/install.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
+import { type KeptDockerExec, keptDockerExec } from "./kept-exec.js";
 import { containersSocket } from "./requests.js";
 import { type DockerExec, dockerExec, startContainerService } from "./service.js";
 
@@ -13,6 +14,8 @@ export interface CommandDeps {
   gid?: number;
   home?: string;
   docker?: DockerExec;
+  /** The runner of the `docker exec` of a step; default: a keeper process that outlives this service (#1467). */
+  keptExec?: KeptDockerExec;
 }
 
 /** `scf containers`: runs the service in the foreground until SIGINT or SIGTERM. */
@@ -50,6 +53,8 @@ export async function containersCommand(args: string[], io: { out(s: string): vo
       installId: install.id,
       config: () => loadConfig().containers,
       docker: d.docker ?? dockerExec("docker"),
+      // a custom `docker` (tests) runs in this process; the real one in a keeper that survives a restart of this service
+      ...(d.docker && !d.keptExec ? {} : { keptExec: d.keptExec ?? keptDockerExec("docker") }),
       log,
       uid,
       gid: d.gid ?? process.getgid?.() ?? uid,

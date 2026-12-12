@@ -1,0 +1,252 @@
+// runProcess with a container, at a restart of the server (#1467): the detach (what is flushed and recorded) and the attach (no new
+// request, no `exec`). The container service is a stand-in; the step runner and the relay are the real ones.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
+import type { StepKeeper } from "../src/containers/kept-steps.js";
+import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
+import { makeRedactor } from "../src/credentials/redact.js";
+import type { KeptContainerStep } from "../src/engine/state.js";
+import { runProcess } from "../src/steps/process.js";
+import { cancelStep, runStep, startStepRunner } from "../tools/containers/step-runner.mjs";
+
+let tmp: string;
+let stop: (() => Promise<void>) | undefined;
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "scf-process-restart-"));
+});
+afterEach(async () => {
+  await stop?.();
+  stop = undefined;
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+const REASON = "restart";
+
+function boxOf() {
+  const workspace = join(tmp, "workspace");
+  const requestsDir = join(tmp, "container", "requests");
+  const resultsDir = join(tmp, "container", "results");
+  for (const d of [workspace, requestsDir, resultsDir]) mkdirSync(d, { recursive: true });
+  const runner = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
+  const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
+  const svc = { requests: [] as ContainerRequest[], finished: new Map<string, number>(), controllers: new Set<AbortController>(), running: new Set<Promise<unknown>>() };
+  const client: ContainerClient = {
+    request: async (req): Promise<ContainerResponse> => {
+      svc.requests.push(req);
+      switch (req.op) {
+        case "exec": {
+          const controller = new AbortController();
+          svc.controllers.add(controller);
+          const step = (runStep({ ...opts, id: req.stepId, signal: controller.signal }) as Promise<number>).then((code) => svc.finished.set(req.stepId, code));
+          svc.running.add(step);
+          return { ok: true };
+        }
+        case "step": {
+          const code = svc.finished.get(req.stepId);
+          return { ok: true, step: code === undefined ? { state: "running" } : { state: "finished", code } };
+        }
+        case "status":
+          return { ok: true, state: "running" };
+        case "cancel":
+          await cancelStep(resultsDir, req.stepId, 500);
+          return { ok: true };
+        default:
+          return { ok: false, error: "not used here" };
+      }
+    },
+  };
+  stop = async () => {
+    for (const c of svc.controllers) c.abort();
+    await Promise.allSettled([...svc.running]);
+    await runner.stop();
+  };
+  const keeper = (over: Partial<StepKeeper> = {}) => {
+    const kept: Omit<KeptContainerStep, "stepId">[] = [];
+    const k: StepKeeper = { current: () => "s", keeps: (r) => r === REASON, take: () => undefined, kept: (rec) => (kept.push(rec), true), ...over };
+    return { k, kept };
+  };
+  const container = (restart: StepKeeper): StepContainer => ({
+    runId: "r1",
+    runDir: tmp,
+    requestsDir,
+    resultsDir,
+    roots: [{ host: workspace, target: "/work" }],
+    relayScript: resolve("tools/containers/step-runner.mjs"),
+    client,
+    pollMs: { step: 10, status: 20, lost: 3000, final: 200 },
+    commands: "keep",
+    restart,
+  });
+  return { workspace, requestsDir, svc, keeper, container, log: join(tmp, "step.log") };
+}
+
+const SCRIPT = 'echo up; printf partial; while [ ! -f go ]; do sleep 0.02; done; echo " rest"; exit 4';
+
+describe("a container step at a restart of the server (#1467)", () => {
+  it("detaches: flushes the log to the last line, records those bytes, stops nothing, and drops the held line", async () => {
+    const { workspace, requestsDir, svc, keeper, container, log } = boxOf();
+    const { k, kept } = keeper();
+    const controller = new AbortController();
+    const r = await runProcess("/bin/sh", ["-c", SCRIPT], {
+      container: container(k),
+      cwd: workspace,
+      env: {},
+      logFile: log,
+      signal: controller.signal,
+      redactor: makeRedactor([]),
+      onLine: () => controller.abort(REASON),
+    });
+    expect(r.aborted).toBe(true);
+    expect(r.exitCode).toBeNull();
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ stdoutBytes: "up\n".length, stderrBytes: 0 });
+    expect(kept[0]?.requestId).toMatch(/^[0-9a-f]{32}$/);
+    expect(readFileSync(log, "utf8")).toBe("up\n"); // the held `partial` is neither written nor saved
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(false);
+    expect(readdirSync(requestsDir).filter((f) => f.endsWith(".cancel"))).toEqual([]);
+    expect(svc.finished.size).toBe(0); // the step goes on
+  });
+
+  it("attaches: no new request, no `exec`, only the output after the offsets, and Docker's code", async () => {
+    const { workspace, requestsDir, svc, keeper, container, log } = boxOf();
+    const first = keeper();
+    const controller = new AbortController();
+    await runProcess("/bin/sh", ["-c", SCRIPT], { container: container(first.k), cwd: workspace, env: {}, logFile: log, signal: controller.signal, redactor: makeRedactor([]), onLine: () => controller.abort(REASON) });
+    const rec = first.kept[0]!;
+    const execs = svc.requests.filter((q) => q.op === "exec").length;
+    expect(execs).toBe(1);
+    writeFileSync(join(workspace, "go"), "");
+    const before = readdirSync(requestsDir).filter((f) => f.endsWith(".json"));
+    const second = keeper({ take: () => ({ ...rec, stepId: "s" }) });
+    const logAgain = join(tmp, "step2.log");
+    const lines: string[] = [];
+    const texts: string[] = [];
+    const r = await runProcess("/bin/sh", ["-c", "this is not run"], { container: container(second.k), cwd: workspace, env: {}, logFile: logAgain, redactor: makeRedactor([]), onLine: (l) => lines.push(l), onText: (s, t) => texts.push(`${s}:${t}`) });
+    expect(r.exitCode).toBe(4); // Docker's code from the step that the restart did not stop
+    // the parsers and collectors see the earlier output again (it is not in the new log), so the result is the whole step's
+    expect(lines).toEqual(["up", "partial rest"]);
+    expect(texts[0]).toBe("stdout:up\n");
+    expect(svc.requests.filter((q) => q.op === "exec")).toHaveLength(execs); // no second exec
+    expect(readdirSync(requestsDir).filter((f) => f.endsWith(".json"))).toEqual(before); // no new request file
+    const text = readFileSync(logAgain, "utf8");
+    expect(text.split("\n")).toContain("partial rest"); // read whole after the restart
+    expect(text.split("\n")).not.toContain("up");
+    expect(text.startsWith("↻")).toBe(true);
+    expect(r.stdout).toBe("up\npartial rest\n");
+  });
+
+  it("says in the log when the earlier output cannot be read again, and still takes Docker's code", async () => {
+    const { workspace, keeper, container, log } = boxOf();
+    const first = keeper();
+    const controller = new AbortController();
+    await runProcess("/bin/sh", ["-c", SCRIPT], { container: container(first.k), cwd: workspace, env: {}, logFile: log, signal: controller.signal, redactor: makeRedactor([]), onLine: () => controller.abort(REASON) });
+    const rec = first.kept[0]!;
+    rmSync(join(tmp, "container", "results", rec.requestId, "stdout")); // the earlier output is gone
+    writeFileSync(join(workspace, "go"), "");
+    const second = keeper({ take: () => ({ ...rec, stepId: "s" }) });
+    const logAgain = join(tmp, "step3.log");
+    const r = await runProcess("/bin/sh", ["-c", "not run"], { container: container(second.k), cwd: workspace, env: {}, logFile: logAgain, redactor: makeRedactor([]) });
+    expect(readFileSync(logAgain, "utf8")).toContain("! the earlier stdout of this step could not be read again");
+    expect(r.exitCode).not.toBeNull(); // the relay cannot copy a file that is gone either: the step fails, it does not hang
+  });
+
+  it("stops the step as before when the run cannot be saved (kept says false)", async () => {
+    const { workspace, svc, keeper, container, log } = boxOf();
+    const { k } = keeper({ kept: () => false });
+    const controller = new AbortController();
+    const r = await runProcess("/bin/sh", ["-c", SCRIPT], { container: container(k), cwd: workspace, env: {}, logFile: log, signal: controller.signal, redactor: makeRedactor([]), onLine: () => controller.abort(REASON) });
+    expect(r.aborted).toBe(true);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true);
+    expect(r.exitCode).toBe(143);
+  });
+
+  it("stops the step as before for an abort that is not the restart", async () => {
+    const { workspace, svc, keeper, container, log } = boxOf();
+    const { k, kept } = keeper();
+    const controller = new AbortController();
+    const r = await runProcess("/bin/sh", ["-c", SCRIPT], { container: container(k), cwd: workspace, env: {}, logFile: log, signal: controller.signal, redactor: makeRedactor([]), onLine: () => controller.abort("cancelled by user") });
+    expect(r.exitCode).toBe(143);
+    expect(kept).toEqual([]);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true);
+    expect(existsSync(log)).toBe(true);
+  });
+
+  it("counts only what is in the log when the filter holds a very long line (the flush at 70,000 characters)", async () => {
+    const { workspace, svc, keeper, container, log } = boxOf();
+    const { k, kept } = keeper();
+    const controller = new AbortController();
+    let seen = 0;
+    // the wait is bounded (about 6 s): a failing test ends the step instead of waiting for a release that never comes
+    await runProcess("/bin/sh", ["-c", "head -c 90000 /dev/zero | tr '\\0' a; i=0; while [ ! -f go ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done"], {
+      container: container(k),
+      cwd: workspace,
+      env: {},
+      logFile: log,
+      signal: controller.signal,
+      redactor: makeRedactor([]),
+      onText: (_stream, text) => {
+        seen += text.length;
+        // the filter releases its first 53,617 characters when it holds 70,000: the abort comes right after that flush, the line has not ended
+        if (seen >= 50_000) controller.abort(REASON);
+      },
+    });
+    const inLog = statSync(log).size; // no secret here: the log holds the raw bytes
+    expect(inLog).toBeGreaterThan(0);
+    expect(kept[0]?.stdoutBytes).toBe(inLog); // what the log has, and no more: the held text is read again after the restart
+    expect(kept[0]?.stdoutBytes).toBeLessThan(90_000);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(false);
+  });
+
+  it("does not count half of a character that is split across chunks while the other stream's line arrives", async () => {
+    const { workspace, keeper, container, log } = boxOf();
+    const { k, kept } = keeper();
+    const controller = new AbortController();
+    // the euro sign comes as two chunks of stdout, with a line of stderr between them; then an "ok" line of stdout
+    await runProcess("/bin/sh", ["-c", "printf '\\342'; sleep 0.1; echo err >&2; sleep 0.1; printf '\\202\\254'; echo ok; i=0; while [ ! -f go ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i+1)); done"], {
+      container: container(k),
+      cwd: workspace,
+      env: {},
+      logFile: log,
+      signal: controller.signal,
+      redactor: makeRedactor([]),
+      onText: (() => {
+        let out = "";
+        let err = "";
+        return (stream: string, text: string) => {
+          if (stream === "stdout") out += text;
+          else err += text;
+          if (out.includes("ok") && err.includes("err")) controller.abort(REASON);
+        };
+      })(),
+    });
+    expect(kept[0]).toMatchObject({ stdoutBytes: Buffer.byteLength("€ok\n"), stderrBytes: Buffer.byteLength("err\n") });
+    expect(readFileSync(log, "utf8").split("\n")).toEqual(expect.arrayContaining(["€ok", "err"]));
+  });
+
+  it("counts bytes per stream: only complete lines, from the offsets of an earlier attempt", async () => {
+    const { workspace, keeper, container, log } = boxOf();
+    const { k, kept } = keeper();
+    const controller = new AbortController();
+    await runProcess("/bin/sh", ["-c", "echo out1; echo err1 >&2; echo out2; while [ ! -f go ]; do sleep 0.02; done"], {
+      container: container(k),
+      cwd: workspace,
+      env: {},
+      logFile: log,
+      signal: controller.signal,
+      redactor: makeRedactor([]),
+      // the lines of the two streams arrive apart: wait for both
+      onText: (() => {
+        let seen = "";
+        return (_s: string, t: string) => {
+          seen += t;
+          if (seen.includes("out2") && seen.includes("err1")) controller.abort(REASON);
+        };
+      })(),
+    });
+    expect(kept[0]).toMatchObject({ stdoutBytes: "out1\nout2\n".length, stderrBytes: "err1\n".length });
+    expect(readFileSync(log, "utf8").split("\n").sort((a, b) => a.localeCompare(b))).toEqual(["", "err1", "out1", "out2"]);
+  });
+});

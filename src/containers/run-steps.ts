@@ -11,7 +11,8 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
-import type { ContainerRequest, ContainerResponse, RunCredential, StepState } from "./requests.js";
+import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
+import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunCredential, type StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
 const heldCredentials = new Map<string, readonly string[]>();
@@ -86,6 +87,8 @@ export interface StepContainer {
   readonly commands: "name" | "keep";
   /** The container has a Docker of its own (#1240): steps get `FACTORY_RUN_DOCKER=on` and its socket. */
   readonly docker?: boolean;
+  /** The step that may go on through a restart of the server (#1467); set by the engine for a run that has the container. */
+  readonly restart?: StepKeeper;
 }
 
 /** Where the run's own Docker listens inside the container (tools/containers/run-docker.mjs has the same path). */
@@ -128,7 +131,7 @@ const message = (e: unknown): string => (e instanceof Error ? e.message : String
 
 export interface StartDeps {
   client: ContainerClient;
-  summary: Pick<RunSummary, "runId" | "runDir" | "containerStarts">;
+  summary: Pick<RunSummary, "runId" | "runDir" | "containerStarts" | "containerStep">;
   signal?: AbortSignal;
   log: (line: string) => void;
   /** The wait for the step runner (default 20 s) and the pause between looks; only tests shorten them. */
@@ -145,6 +148,11 @@ export interface StartDeps {
   keyVars?: readonly string[];
   /** The repository may use Docker for tests (#1240): the container gets a Docker of its own. */
   docker?: boolean;
+  /** The step that the resumed run starts at, and the keeper of the step in flight (#1467): a step kept through a restart is reused. */
+  resumeAt?: string;
+  keeper?: StepKeeper;
+  /** The window and the pause of the questions that decide whether the kept step is still there; only tests shorten them. */
+  keptWait?: { windowMs?: number; stepMs?: number };
 }
 
 const box = (runDir: string): string => join(runDir, "container");
@@ -216,25 +224,41 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   const { client, summary } = d;
   const runDir = summary.runDir;
   const fail = (what: string): Error => new Error(`${what}; ${RUN_CONTAINER_HINT}`);
-  // a container of an earlier process: confirmed gone before its files are deleted and a new one is made
-  try {
-    const s = await client.request({ op: "status", runId: summary.runId }, { signal: d.signal });
-    if (!s.ok) throw new Error(s.error);
-    if (s.state !== "absent") {
-      const r = await client.request({ op: "stop", runId: summary.runId }, { signal: d.signal });
-      if (!r.ok) throw new Error(r.error);
-      d.log("· removed the run container that an earlier process left behind");
+  // a step that went on through a restart (#1467): its container is reused only when it still runs and the service knows the step
+  const keptStep = summary.containerStep;
+  let reuse = false;
+  if (keptStep) {
+    const gone = d.keeper ? await keptStepGone(client, summary.runId, keptStep, d.resumeAt, d.signal, d.keptWait) : { why: "the run has no keeper for it" };
+    reuse = gone === undefined;
+    // no confirmed answer: the container may still run the step, so nothing is removed and the record stays for the next resume
+    if (gone?.unknown) throw new KeptStepUnknownError(`the step "${keptStep.stepId}" that went on through the restart could not be looked up (${gone.why}); the run container is left as it is, resume the run again`);
+    if (gone) {
+      d.log(`· the step "${keptStep.stepId}" runs again: ${gone.why}`);
+      delete summary.containerStep;
     }
-  } catch (e) {
-    throw fail(`the run container service did not answer: ${message(e)}`);
   }
-  removeBox(runDir);
+  // a container of an earlier process: confirmed gone before its files are deleted and a new one is made
+  if (!reuse) {
+    try {
+      const s = await client.request({ op: "status", runId: summary.runId }, { signal: d.signal });
+      if (!s.ok) throw new Error(s.error);
+      if (s.state !== "absent") {
+        const r = await client.request({ op: "stop", runId: summary.runId }, { signal: d.signal });
+        if (!r.ok) throw new Error(r.error);
+        d.log("· removed the run container that an earlier process left behind");
+      }
+    } catch (e) {
+      throw fail(`the run container service did not answer: ${message(e)}`);
+    }
+    removeBox(runDir);
+  }
   const requestsDir = join(box(runDir), "requests");
   const resultsDir = join(box(runDir), "results");
   mkdirSync(requestsDir, { recursive: true, mode: 0o700 });
   mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
   const began = Date.now();
   const undo = async (): Promise<void> => {
+    delete summary.containerStep;
     const { gone } = await removeContainer(client, summary.runId);
     if (gone) removeBox(runDir);
   };
@@ -270,8 +294,11 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     throw fail(ready === undefined ? "the step runner in the run container did not start in time" : "the step runner in the run container is of another version");
   }
   const ms = Date.now() - began;
-  summary.containerStarts = [...(summary.containerStarts ?? []), { at: new Date(began).toISOString(), ms }].slice(-MAX_STARTS);
-  d.log(`· run container started in ${ms} ms`);
+  if (reuse && keptStep) d.log(`· run container kept from before the restart: step "${keptStep.stepId}" went on in it`);
+  else {
+    summary.containerStarts = [...(summary.containerStarts ?? []), { at: new Date(began).toISOString(), ms }].slice(-MAX_STARTS);
+    d.log(`· run container started in ${ms} ms`);
+  }
   const hooks = d.hooksDir ?? engineHooksDir();
   const tools = d.toolsDir ?? TOOLS_FOLDER;
   const workspace = join(runDir, "workspace");
@@ -302,6 +329,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
     docker: d.docker === true,
+    ...(d.keeper ? { restart: d.keeper } : {}),
   };
 }
 
@@ -420,8 +448,9 @@ export function writeStepRequest(c: StepContainer, o: StepRequestInput): string 
 }
 
 /** The process the server starts for a step: the relay. It has no environment of its own. */
-export function relayTarget(c: StepContainer, id: string): { cmd: string; args: string[] } {
-  return { cmd: process.execPath, args: [c.relayScript, "relay", c.requestsDir, c.resultsDir, id] };
+export function relayTarget(c: StepContainer, id: string, from?: { stdoutBytes: number; stderrBytes: number }): { cmd: string; args: string[] } {
+  const offsets = from ? [String(from.stdoutBytes), String(from.stderrBytes)] : [];
+  return { cmd: process.execPath, args: [c.relayScript, "relay", c.requestsDir, c.resultsDir, id, ...offsets] };
 }
 
 // ── the exit code of a step comes from Docker (#1466) ──
@@ -436,6 +465,8 @@ export interface StepOutcome {
 export interface StepFollower {
   /** Asks the service to stop the step (once). The follower goes on until the step is over, and gives up after a limit. */
   stop(): void;
+  /** Stops following and does not touch the step (the server restarts, #1467): no `cancel`. `done` resolves with no code. */
+  detach(): void;
   /** Resolves when the follower is done (the end marker is written, or it gave up). Never rejects. */
   done: Promise<StepOutcome>;
   /**
@@ -447,7 +478,8 @@ export interface StepFollower {
 
 const STEP_POLL_MS = 250;
 const STATUS_POLL_MS = 2000;
-const LOST_MS = 30_000;
+/** 2 minutes (#1467): a restart of the container service must not fail a step that goes on. The relay's own heartbeat check still sees a frozen container. */
+const LOST_MS = 120_000;
 /** How long a step may take to end after the service was asked to stop it. */
 const STOP_WAIT_MS = 15_000;
 const FINAL_WAIT_MS = 3000;
@@ -478,7 +510,7 @@ function writeEndMarker(c: StepContainer, id: string, why: EndReason | undefined
  * the last output and ends. The relay never decides the exit code and an `exit.json` of the container is not read for it.
  * A final look at the container's state comes before the marker, so an out-of-memory kill or a removal that happened since the last poll is seen.
  */
-export function followContainerStep(c: StepContainer, id: string): StepFollower {
+export function followContainerStep(c: StepContainer, id: string, o: { attached?: boolean } = {}): StepFollower {
   const stepMs = c.pollMs?.step ?? STEP_POLL_MS;
   const statusMs = c.pollMs?.status ?? STATUS_POLL_MS;
   const lostMs = c.pollMs?.lost ?? LOST_MS;
@@ -487,6 +519,7 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
   const wait = new AbortController();
   let stopAt: number | undefined;
   let halted = false;
+  let detached = false;
   const base = { runId: c.runId, stepId: id } as const;
   const ask = async (req: ContainerRequest, signal?: AbortSignal): Promise<ContainerResponse | undefined> => {
     try {
@@ -495,8 +528,9 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
       return undefined; // the service did not answer: the caller counts the silence
     }
   };
-  const lookStep = async (): Promise<StepState | undefined> => {
+  const lookStep = async (): Promise<StepState | "lost" | undefined> => {
     const r = await ask({ op: "step", ...base }, wait.signal);
+    if (r && !r.ok && r.error === STEP_LOST_ERROR) return "lost"; // confirmed: the keeper is gone and left no exit code
     return r?.ok ? r.step : undefined;
   };
   const lookStatus = async (): Promise<(ContainerResponse & { ok: true }) | undefined> => {
@@ -504,6 +538,8 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
     return r?.ok ? r : undefined;
   };
   const end = (code: number, why?: EndReason): StepOutcome => {
+    // a detached follower leaves the step to the next process: an end marker would fail the step that goes on (#1467)
+    if (detached) return { code: null };
     try {
       writeEndMarker(c, id, why);
       return { code };
@@ -513,14 +549,15 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
   };
 
   /** The step is over, or its container is: one more look at the container, then the marker. `known` is Docker's code, when it is known. */
-  const finish = async (known: number | undefined): Promise<StepOutcome> => {
+  const finish = async (known: number | undefined, lost = false): Promise<StepOutcome> => {
     let code = known;
     const container = await lookStatus();
-    // the container is going: Docker's code for the step comes a moment later
-    if (code === undefined) {
+    // the container is going: Docker's code for the step comes a moment later (not for a step whose code the service says is lost)
+    if (code === undefined && !lost) {
       const until = Date.now() + finalMs;
       while (!halted) {
         const s = await lookStep();
+        if (s === "lost") break;
         if (s?.state === "finished") {
           code = s.code;
           break;
@@ -540,13 +577,19 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
   };
 
   const follow = async (): Promise<StepOutcome> => {
-    const started = await ask({ op: "exec", ...base }, wait.signal);
-    if (!started?.ok) return end(RELAY_FAILED, started ? "refused" : "lost");
+    // a step that went on through a restart is running already: no `exec`
+    if (!o.attached) {
+      const started = await ask({ op: "exec", ...base }, wait.signal);
+      // a restart between the launch and the answer leaves the step with the helper: the next process takes it over
+      if (detached) return { code: null };
+      if (!started?.ok) return end(RELAY_FAILED, started ? "refused" : "lost");
+    }
     let heardAt = Date.now();
     let statusAt = heardAt;
     while (!halted) {
       const s = await lookStep();
       let now = Date.now();
+      if (s === "lost") return finish(undefined, true);
       if (s) {
         heardAt = now;
         if (s.state === "finished") return finish(s.code);
@@ -555,10 +598,8 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
         const container = await lookStatus();
         now = Date.now();
         statusAt = now;
-        if (container) {
-          heardAt = now;
-          if (container.state !== "running") return finish(undefined);
-        }
+        // the container's health does not count as an answer about the step: a service that cannot tell the state of the step is silent about it
+        if (container && container.state !== "running") return finish(undefined);
       }
       if (now - heardAt > lostMs || (stopAt !== undefined && now - stopAt > stopWaitMs)) return end(RELAY_FAILED, "lost");
       await sleep(stepMs, wait.signal);
@@ -568,12 +609,17 @@ export function followContainerStep(c: StepContainer, id: string): StepFollower 
 
   const done: Promise<StepOutcome> = follow().catch(() => ({ code: RELAY_FAILED, failed: "the step could not be followed" }));
   const stop = (): void => {
-    if (stopAt !== undefined) return;
+    if (stopAt !== undefined || detached) return;
     stopAt = Date.now();
     void ask({ op: "cancel", ...base });
   };
   return {
     stop,
+    detach() {
+      detached = true;
+      halted = true;
+      wait.abort();
+    },
     done,
     async result(relayCode) {
       if (relayCode === 0) {

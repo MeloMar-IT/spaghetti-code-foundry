@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished }
 import { DOCKER_DATA_IN_CONTAINER } from "../src/containers/args.js";
 import { RUN_DOCKER_SOCKET } from "../src/containers/run-steps.js";
 import { DOCKER_DATA, DOCKER_SOCKET, startRunDocker } from "../tools/containers/run-docker.mjs";
-import { RELAY_FAILED, cancelStep, makeMasker, readCredentials, relayStep, runStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { RELAY_FAILED, cancelStep, makeMasker, parseOffset, readCredentials, relayStep, runStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-runner-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -594,8 +594,53 @@ describe("the command line (real processes)", () => {
   });
 });
 
+describe("a relay that starts where an earlier one stopped (#1467)", () => {
+  const script = join(import.meta.dirname, "..", "tools", "containers", "step-runner.mjs");
+
+  it("copies only the bytes after the offsets, and still checks the totals against what the step counted", async () => {
+    startRunner();
+    const id = submit("echo one; echo two; echo err1 >&2; echo err2 >&2");
+    const r = await relay(id, { from: { stdout: "one\n".length, stderr: "err1\n".length } });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("two\n");
+    expect(r.stderr).toBe("err2\n");
+  });
+
+  it("is the same as a relay from 0 when the offsets are 0", async () => {
+    startRunner();
+    const r = await relay(submit("echo one"), { from: { stdout: 0, stderr: 0 } });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe("one\n");
+  });
+
+  it("fails the copy (125, not complete) when an offset is beyond what the step wrote", async () => {
+    startRunner();
+    const r = await relay(submit("echo one"), { from: { stdout: 100, stderr: 0 } });
+    expect(r.code).toBe(RELAY_FAILED);
+    expect(r.stderr).toMatch(/not complete/);
+    expect(r.stdout).toBe("");
+  });
+
+  it("parses an offset as digits only", () => {
+    expect([parseOffset("0"), parseOffset("12")]).toEqual([0, 12]);
+    for (const bad of [undefined, "", "-1", "1.5", "1e3", "abc", " 1", "99999999999999999999"]) expect(parseOffset(bad), String(bad)).toBeUndefined();
+  });
+
+  it("refuses a relay command line with an offset that is not a number, or with only one", async () => {
+    const id = "a".repeat(32);
+    for (const extra of [["abc", "0"], ["0", "-1"], ["5"]]) {
+      const child = spawn(process.execPath, [script, "relay", dirs.requests, dirs.results, id, ...extra], { stdio: ["ignore", "pipe", "pipe"] });
+      children.push(child);
+      let text = "";
+      child.stderr.on("data", (b: Buffer) => (text += b.toString()));
+      expect(await new Promise<number | null>((resolve) => child.on("close", (c) => resolve(c))), extra.join(" ")).toBe(2);
+      expect(text).toContain("usage");
+    }
+  });
+});
+
 // clearly fake values
-const CRED_A = "fake-credential-value-aaaa";
+const CRED_A ="fake-credential-value-aaaa";
 const CRED_B = "fake-credential-value-bbbb";
 
 describe("the run's credentials (#1452)", () => {

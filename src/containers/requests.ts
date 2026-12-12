@@ -82,5 +82,7 @@ export function packageCachePaths(home: string, runId: string): { shared: string
   return { shared: join(base, "shared"), run: join(base, "runs", runId), pending: join(base, "pending") };
 }
 /** The state files of the steps of a run (#1466): outside every mount of the run, so a container cannot write them. */
-export const stepStatesDir = (home: string, runId: string): string => join(containersDir(home), "steps", runId);
+/** The refusal of `step` for a step whose keeper is gone and left no exit code (#1467): the follower ends the step at once on it. */
+export const STEP_LOST_ERROR = "the exit code of this step was lost";
+export const stepStatesDir =(home: string, runId: string): string => join(containersDir(home), "steps", runId);
 export const containersSocket =(home: string): string => join(containersDir(home), "service.sock");

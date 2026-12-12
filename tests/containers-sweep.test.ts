@@ -1,10 +1,11 @@
 // The container sweep (#1454): which containers go and which stay. No socket; the docker calls are in memory.
-import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { containerName } from "../src/containers/args.js";
 import { SWEEP_PARALLEL, sweepContainers } from "../src/containers/service.js";
 import { runDirCandidates, runIsDriven } from "../src/engine/run-driver.js";
+import { RESTART_INTERRUPTED, runAwaitsResume } from "../src/engine/running.js";
 import { INSTALL, NAME, addRun, drive, harness, hold, makeRoot } from "./containers-helpers.js";
 
 const root = makeRoot();
@@ -190,5 +191,77 @@ describe("sweepContainers", () => {
     await sweeping;
     expect(h.mem.boxes.has(NAME)).toBe(true);
     expect(rmCalls(h)).toEqual([]);
+  });
+});
+
+describe("a run that a restart interrupted, with a step that goes on in its container (#1467)", () => {
+  const kept = { requestId: "0123456789abcdef0123456789abcdef", stepId: "build", stdoutBytes: 4, stderrBytes: 0 };
+  const interrupted = (over: object = {}) => ({ status: "cancelled", reason: RESTART_INTERRUPTED, containerStep: kept, ...over });
+  const withRun = (run: object) => {
+    const h = make();
+    writeFileSync(join(h.runDir, "run.json"), JSON.stringify(run));
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label() });
+    return h;
+  };
+
+  it("keeps the running container of the run and arms its timer, with no driver", async () => {
+    const h = withRun(interrupted());
+    expect(runIsDriven(h.o.runsDir, "r1")).toBe(false);
+    expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(true);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+    expect(rmCalls(h)).toEqual([]);
+    expect(h.st.runs.get("r1")?.armedId).toBe("r");
+    expect(existsSync(join(h.runDir, "container"))).toBe(true);
+  });
+
+  it.each([
+    ["a person cancelled it", interrupted({ reason: "cancelled by user" })],
+    ["it has no containerStep", interrupted({ containerStep: undefined })],
+    ["its containerStep is malformed", interrupted({ containerStep: { ...kept, stdoutBytes: -1 } })],
+    ["it failed for another reason", interrupted({ status: "failed", reason: "step failed" })],
+    ["it is a finished run", interrupted({ status: "succeeded", reason: undefined })],
+  ])("removes the container when %s", async (_what, run) => {
+    const h = withRun(run);
+    expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(false);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(NAME)).toBe(false);
+    expect(existsSync(join(h.runDir, "container"))).toBe(false);
+  });
+
+  it("keeps the container when the server stopped after the step was recorded and before the run was saved as interrupted", async () => {
+    // status still "running" and no driver: the run's process is gone, the step record is there
+    const h = withRun(interrupted({ status: "running", reason: undefined }));
+    expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(true);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+    expect(h.st.runs.get("r1")?.armedId).toBe("r");
+  });
+
+  it("removes the container of an archived run", async () => {
+    const h = withRun(interrupted());
+    const archive = join(h.data, "runs-archive");
+    mkdirSync(archive, { recursive: true });
+    renameSync(h.runDir, join(archive, "r1"));
+    expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(false);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(NAME)).toBe(false);
+  });
+
+  it("keeps the container when run.json cannot be read, and arms its time limit", async () => {
+    const h = withRun(interrupted());
+    writeFileSync(join(h.runDir, "run.json"), "{not json");
+    expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(true);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+    expect(h.st.runs.get("r1")?.armedId).toBe("r"); // armed: the deadline of its label removes it
+  });
+
+  it("removes a stopped container of such a run, as for a driven run, and keeps its exchange files", async () => {
+    const h = withRun(interrupted());
+    h.mem.boxes.set(NAME, { id: "r", status: "exited", labels: label() });
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(NAME)).toBe(false);
+    expect(existsSync(join(h.runDir, "container"))).toBe(true);
   });
 });
