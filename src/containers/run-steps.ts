@@ -13,6 +13,7 @@ import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js"
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
+import { IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, releaseVersion } from "./run-image.js";
 import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunCredential, type StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
@@ -107,16 +108,9 @@ export function containerRunRefusal(s: Pick<RunSummary, "workspace" | "flowDef" 
   return undefined;
 }
 
-/** The default of `containers.image` in config.ts. It has none of the tools a run needs, so runs refuse it. */
-export const DEFAULT_CONTAINER_IMAGE = "node:22-slim";
+export { containerImageRefusal, DEFAULT_CONTAINER_IMAGE } from "./run-image.js";
 /** The folders of a run that the container does not have yet (later #1238 parts): a step that names one is refused, not run without it. */
 const UNMAPPED_RUN_FOLDERS = ["home", "sign-in"] as const;
-
-/** Why runs cannot start in a container with this image setting, or undefined. */
-export function containerImageRefusal(c: Pick<Config["containers"], "image" | "runs">): string | undefined {
-  if (c.runs !== "on" || c.image !== DEFAULT_CONTAINER_IMAGE) return undefined;
-  return "containers.image is still the default, which has no Claude, Codex, git or gh; set it to the Foundry server image before turning containers.runs on";
-}
 
 /** Why a step cannot run in a run container, or undefined: a shell step with its own Docker image (the host's Docker is not there). */
 export function containerStepRefusal(step: { type: string; sandbox?: boolean }, image: string | undefined, inContainer: boolean): string | undefined {
@@ -268,11 +262,14 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     if (gone) removeBox(runDir);
   };
   try {
-    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}) }, { signal: d.signal });
+    const serverVersion = releaseVersion();
+    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
   } catch (e) {
     await undo();
     if (d.signal?.aborted) throw new Error("cancelled while the run container started");
+    // the image is missing or the service is of another version: the text says what to do, not "start the service"
+    if (message(e).startsWith(IMAGE_MISSING_ERROR) || message(e).startsWith(VERSION_MISMATCH_ERROR)) throw new Error(message(e));
     throw fail(`the run container could not be started: ${message(e)}`);
   }
   // the step runner writes `ready` first thing; an old service would start a container without it

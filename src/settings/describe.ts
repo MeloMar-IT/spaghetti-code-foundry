@@ -166,7 +166,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
   "containers.runs": G("Run every step in a container", "on: every step of a run runs in a container of its own that the container service (scf containers) starts for the run and removes when it ends or waits; off: steps run as before."),
-  "containers.image": G("Run container image", "The Docker image of a run container; use the Foundry server image."),
+  "containers.image": G("Run container image", "The Docker image of a run container; the default (node:22-slim) means the local run image of this version (build it with scf images build), and any other value is used as it is."),
   "containers.memory_mb": G("Memory limit (MB)", "The most memory one run container may use, a limit and never a reservation; with Run every step in a container on, it also lowers the runs at once to what this computer holds."),
   "containers.cpus": G("Processor limit", "The most processors one run container may use, a limit and never a reservation; with Run every step in a container on, it also lowers the runs at once to what this computer holds."),
   "containers.max_minutes": G("Time limit (minutes)", "After this time the container service removes a run container, a limit and never a reservation."),

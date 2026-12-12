@@ -11,11 +11,12 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, imageInspectArgs, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import type { KeptDockerExec } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
+import { containerImageRefusal, imageMissingText, releaseVersion, runImageOf, versionMismatchText } from "./run-image.js";
 import { PackageCache } from "./package-cache.js";
 import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
@@ -43,6 +44,8 @@ export interface ServiceOptions {
   log: (line: string) => void;
   /** The Foundry's tools folder (it holds the step runner); default: the one next to this code. Only tests set it. */
   toolsDir?: string;
+  /** The server version that names the local run image; default: the package's. Only tests set it. */
+  version?: string;
   /** The engine's hooks folder; default: `hooks` in the data folder. */
   hooksDir?: string;
   uid?: number;
@@ -291,10 +294,13 @@ async function proxyState(o: ServiceOptions, st: ServiceState, runId: string): P
   return PROXY_DOWN_STATES.has(status) ? "down" : "unknown";
 }
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[]): Promise<ContainerResponse> {
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string): Promise<ContainerResponse> {
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
+  // the service is a process of its own: after an update it may be older than the server, and must not use another release's image
+  const own = o.version ?? releaseVersion();
+  if (serverVersion !== undefined && own !== undefined && serverVersion !== own) return refuse(versionMismatchText(serverVersion, own));
   const hooksDir = o.hooksDir ?? join(o.dataDir, "hooks");
   mkdirSync(hooksDir, { recursive: true });
   const mounts = checkRunMounts({ runDir, dataDir: o.dataDir, runsDir: o.runsDir, runId, toolsDir: o.toolsDir ?? TOOLS_FOLDER, hooksDir });
@@ -314,9 +320,17 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
     forgetSteps(o, st, runId);
   }
+  const cfg = o.config();
+  const chosen = runImageOf(cfg, own);
+  if (!chosen) return refuse(containerImageRefusal({ ...cfg, runs: "on" }, { version: undefined }) ?? "the run image is not known");
+  if (chosen.local) {
+    // the local run image must exist before a network or a container is made; an override is left to Docker's own pull
+    const seen = await run(st, o, imageInspectArgs(chosen.image), OP_TIMEOUT_MS);
+    if (!seen.timedOut && seen.code !== 0 && seen.stderr.includes("No such image")) return refuse(imageMissingText(chosen.image));
+    if (seen.code !== 0 || seen.timedOut) return dockerError(seen);
+  }
   await cacheOf(o, st).prepare(runId); // the run's own cache, filled from the shared one; it never waits for a merge
   mounts.push(...checkCacheMounts({ dataDir: o.dataDir, runId }));
-  const cfg = o.config();
   const deadline = now() + cfg.max_minutes * (o.minuteMs ?? 60_000);
   const tools = mounts.find((m) => m.name === "tools");
   if (!tools) throw new ContainerRefusal("the tools mount is missing");
@@ -326,7 +340,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   const prepared = await prepareRunNetwork(call, {
     installId: o.installId,
     runId,
-    image: cfg.image,
+    image: chosen.image,
     uid: o.uid ?? 0,
     gid: o.gid ?? 0,
     tools,
@@ -341,7 +355,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     installId: o.installId,
     runId,
     network: prepared.network,
-    image: cfg.image,
+    image: chosen.image,
     uid: o.uid ?? 0,
     gid: o.gid ?? 0,
     limits: { memoryMb: cfg.memory_mb, cpus: cfg.cpus, maxMinutes: cfg.max_minutes },
@@ -573,7 +587,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   const req = parsed.data;
   switch (req.op) {
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "status":

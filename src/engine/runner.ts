@@ -48,6 +48,7 @@ import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./is
 import { containersSocket } from "../containers/requests.js";
 import { runDockerAllowed } from "../containers/run-docker.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
+import { releaseVersion } from "../containers/run-image.js";
 import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
@@ -540,7 +541,7 @@ async function drive(
   const inContainer = runContainersOn(config);
   const noContainer = inContainer ? containerRunRefusal(summary) : undefined;
   if (noContainer) return finish(summary, opts, config, { outcome: "failed", reason: noContainer, next: summary.state.next, lastOutput: "" });
-  const noImage = inContainer ? containerImageRefusal(config.containers) : undefined;
+  const noImage = inContainer ? containerImageRefusal(config.containers, { version: releaseVersion() }) : undefined;
   if (noImage) return finish(summary, opts, config, { outcome: "failed", reason: noImage, next: summary.state.next, lastOutput: "" });
   const sandbox = inContainer ? "off" : runSandbox(summary, config);
   if (typeof sandbox === "object") return finish(summary, opts, config, { outcome: "failed", reason: sandbox.refused, next: summary.state.next, lastOutput: "" });

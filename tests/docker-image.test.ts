@@ -150,8 +150,10 @@ describe("compose.yaml", () => {
   });
 
   it("names the image by tag, never latest", () => {
-    expect(svc?.image).toMatch(/^ghcr\.io\/melomar-it\/spaghetti-code-foundry:/);
+    // built locally (#1461) from the published image of the same tag, plus Claude Code
+    expect(svc?.image).toMatch(/^scf-server:\$\{SCF_IMAGE_TAG/);
     expect(svc?.image).not.toMatch(/:latest$/);
+    expect(read("images/local/server.Dockerfile")).toMatch(/^FROM ghcr\.io\/melomar-it\/spaghetti-code-foundry:\$\{SCF_IMAGE_TAG\}$/m);
   });
 });
 
