@@ -167,6 +167,7 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
     uid: 501,
     gid: 20,
     retryMs: 10,
+    registry: async () => undefined, // tests never reach the network
     onEvent: (e) => {
       events.push(e);
       for (const w of waiting.filter((x) => x.kind === e.kind && emitted(x.kind, x.count))) w.resolve();

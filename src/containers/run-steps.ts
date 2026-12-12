@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "../config.js";
 import { engineHooksDir } from "../engine/guards.js";
 import { heldWorkspace } from "../engine/isolation.js";
+import { packageCacheEnv } from "../engine/os-sandbox.js";
 import type { RunSummary } from "../engine/state.js";
 import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
@@ -368,6 +369,7 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     else if (keyVars.includes(k)) throw new Error(`the sign-in in ${k} was not given to the run container when the run started; the step cannot run in the run container`);
     else env[k] = mapText(c, v);
   }
+  Object.assign(env, packageCacheEnv(MOUNTS.runCache.target, env.MAVEN_OPTS, posix.join));
   env.HOME = HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";

@@ -91,6 +91,22 @@ describe("stepRequest", () => {
     expect(Object.keys(r.env as object)).not.toContain("GONE");
   });
 
+  it("points every package tool at the run's own cache, also over the step's own setting (#1455)", () => {
+    const { workspace, c } = makeRun();
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { npm_config_cache: "/elsewhere", MAVEN_OPTS: "-Xmx1g" } }));
+    expect(r.env).toMatchObject({
+      npm_config_cache: "/scf/cache/run/npm",
+      YARN_CACHE_FOLDER: "/scf/cache/run/yarn",
+      GRADLE_USER_HOME: "/scf/cache/run/gradle",
+      MAVEN_OPTS: "-Xmx1g -Dmaven.repo.local=/scf/cache/run/m2",
+      PIP_CACHE_DIR: "/scf/cache/run/pip",
+      GOMODCACHE: "/scf/cache/run/go-mod",
+      GOCACHE: "/scf/cache/run/go-build",
+    });
+    const plain = stepRequest(c, "a".repeat(32), input({ cwd: workspace }));
+    expect((plain.env as Record<string, string>).MAVEN_OPTS).toBe("-Dmaven.repo.local=/scf/cache/run/m2");
+  });
+
   it("starts a program of the image by its name, but keeps system paths and mapped paths (and keeps all in test mode)", () => {
     const { workspace, tools, c } = makeRun();
     const cmd = (c2: StepContainer, p: string) => stepRequest(c2, "a".repeat(32), input({ cmd: p, cwd: workspace })).cmd;

@@ -569,6 +569,33 @@ A crash can leave a run container or a workspace behind. The container service f
 - **Not checked.** A real Docker Engine: `docker exec -i` stdin on Docker Desktop for macOS, and the tmpfs options under
   `--read-only`. The threat model is in `docs/THREAT_MODEL.md` ("Run containers (#1238)").
 
+### Package cache (#1455)
+
+With `containers.runs: on`, npm packages are shared between run containers. Nothing a run writes reaches another run
+without the service's checks.
+
+- **Mounts.** `checkCacheMounts` in `src/containers/args.ts` adds two mounts to a run container: `sharedCache` at
+  `/scf/cache/shared` (read-only) and `runCache` at `/scf/cache/run` (read-write). Both must be real folders under
+  `<data>/containers/package-cache` (`shared` and `runs/<run id>`). The run's package tools get their cache paths from
+  `packageCacheEnv` in `src/engine/os-sandbox.ts`, which `workspaceCacheEnv()` also uses for runs outside a container.
+- **Seeding.** `PackageCache.prepare()` (`src/containers/package-cache.ts`) fills the run's npm cache from the shared
+  one before the container starts (`seedNpmCache` in `src/containers/cacache.ts`): index files are copied, and each
+  content file is a link into the read-only mount. It never waits for a merge.
+- **Release and merge.** On stop, `release()` moves the run's folder to `pending` at once, so a new run can start and
+  a merge is queued. `package-cache-merge.ts` runs outside the request, one merge at a time. It reads only plain
+  files with a size limit (no links), keeps an npm entry only when `parseTarballKey` (`src/containers/npm-registry.ts`)
+  accepts its key (registry.npmjs.org tarballs), streams the content through sha512 against the name in the key, and
+  compares the checksum with the one the registry publishes (`npmRegistryLookup`: https only, no redirects, a timeout, a
+  size cap; it never throws). The index line is written by the service with fixed metadata. Existing entries are never
+  overwritten; content goes to a temporary file, then is renamed into place. A merge has a 5-minute budget.
+- **Restarts.** `releaseLeftovers()` at start-up merges the `pending` folders a stopped service left behind; `close()`
+  waits for running merges before it releases the service lock.
+- **Not shared.** Gradle, Maven, pip, Yarn and Go caches stay in the run's own folder for now.
+- **Tests.** `tests/containers-package-cache.test.ts` checks the merge with real files and a fake registry, including
+  a run that changes a seeded file (the next run still reads the original) and a checksum the registry does not confirm;
+  `tests/containers-service-cache.test.ts` checks the wiring in the service. Nothing has run against a real npm install
+  or Docker Engine yet.
+
 ### The skill path
 
 Skills reach an agent in a fixed order. Each stage has its own module:

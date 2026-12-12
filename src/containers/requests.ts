@@ -46,4 +46,10 @@ export const ContainerResponseSchema = z.union([
 export type ContainerResponse = z.infer<typeof ContainerResponseSchema>;
 
 export const containersDir = (home: string): string => join(home, "containers");
-export const containersSocket = (home: string): string => join(containersDir(home), "service.sock");
+export const packageCacheDir = (home: string): string => join(containersDir(home), "package-cache");
+/** The folders of the package cache (#1455): the shared one, the writable one of a run, and where a finished run waits for its merge. */
+export function packageCachePaths(home: string, runId: string): { shared: string; run: string; pending: string } {
+  const base = packageCacheDir(home);
+  return { shared: join(base, "shared"), run: join(base, "runs", runId), pending: join(base, "pending") };
+}
+export const containersSocket =(home: string): string => join(containersDir(home), "service.sock");

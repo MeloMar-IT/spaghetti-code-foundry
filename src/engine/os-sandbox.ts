@@ -379,18 +379,20 @@ export function workspaceCacheEnv(ws: string, env: Record<string, string | undef
   mkdirSync(home, { recursive: true });
   const dir = join(home, "cache");
   ownDir(dir);
-  const maven = `-Dmaven.repo.local=${join(dir, "m2")}`;
+  return { dir, env: packageCacheEnv(dir, env.MAVEN_OPTS) };
+}
+
+/** The variables that point the package tools at one cache folder (#785, #1455). `joinPath` is `posix.join` for a path in a container. */
+export function packageCacheEnv(dir: string, mavenOpts?: string, joinPath: (...p: string[]) => string = join): Record<string, string> {
+  const maven = `-Dmaven.repo.local=${joinPath(dir, "m2")}`;
   return {
-    dir,
-    env: {
-      npm_config_cache: join(dir, "npm"),
-      YARN_CACHE_FOLDER: join(dir, "yarn"),
-      GRADLE_USER_HOME: join(dir, "gradle"),
-      MAVEN_OPTS: env.MAVEN_OPTS ? `${env.MAVEN_OPTS} ${maven}` : maven,
-      PIP_CACHE_DIR: join(dir, "pip"),
-      GOMODCACHE: join(dir, "go-mod"),
-      GOCACHE: join(dir, "go-build"),
-    },
+    npm_config_cache: joinPath(dir, "npm"),
+    YARN_CACHE_FOLDER: joinPath(dir, "yarn"),
+    GRADLE_USER_HOME: joinPath(dir, "gradle"),
+    MAVEN_OPTS: mavenOpts ? `${mavenOpts} ${maven}` : maven,
+    PIP_CACHE_DIR: joinPath(dir, "pip"),
+    GOMODCACHE: joinPath(dir, "go-mod"),
+    GOCACHE: joinPath(dir, "go-build"),
   };
 }
 
