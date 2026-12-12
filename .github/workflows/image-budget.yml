@@ -3,6 +3,8 @@ name: Image budget
 # Builds the server image for every pull request, measures its size and the memory it uses when idle, and
 # compares both with .github/image-budget.json (#1372). Fails when either is more than 10% over.
 # With no budget yet it prints the values to commit and passes. Read-only, no secrets, nothing is pushed.
+# The run-images job (#1459) builds the base run image and its layers (images/run/), measures each one against
+# the "images" entries of the same file, and fails when an image holds Claude Code or a sign-in file in any layer.
 on:
   pull_request:
   workflow_dispatch:
@@ -66,4 +68,67 @@ jobs:
         env:
           IMAGE_SIZE: ${{ steps.measure.outputs.size }}
           IDLE_MEMORY: ${{ steps.measure.outputs.memory }}
+        run: node scripts/image-budget.mjs
+
+  run-images:
+    name: run images
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUN_IMAGES: "base java python go browser"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build the run images
+        id: build
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r line; do
+            case "$line" in ''|'#'*) continue ;; esac
+            args+=(--build-arg "$line")
+          done < images/run/versions.env
+          docker build --platform linux/amd64 "${args[@]}" -t scf-run:base -f images/run/base.Dockerfile images/run
+          sizes=""
+          for name in $RUN_IMAGES; do
+            if [ "$name" != base ]; then
+              docker build --platform linux/amd64 "${args[@]}" --build-arg BASE_IMAGE=scf-run:base -t "scf-run:$name" -f "images/run/$name.Dockerfile" images/run
+            fi
+            sizes="$sizes $name=$(docker image inspect --format '{{.Size}}' "scf-run:$name")"
+          done
+          echo "sizes=$sizes" >> "$GITHUB_OUTPUT"
+          echo "image sizes:$sizes"
+      - name: Check what the images hold
+        run: |
+          set -uo pipefail
+          failed=0
+          for name in $RUN_IMAGES; do
+            tar_file="$RUNNER_TEMP/$name.tar"
+            dir="$RUNNER_TEMP/$name"
+            list="$RUNNER_TEMP/$name.list"
+            rm -rf "$dir" "$list"
+            mkdir -p "$dir"
+            : > "$list"
+            if ! docker save "scf-run:$name" -o "$tar_file" || ! tar -xf "$tar_file" -C "$dir"; then
+              echo "$name: cannot save or unpack the image" >&2
+              failed=1
+            elif ! layers=$(cd "$dir" && node -e 'for (const m of JSON.parse(require("fs").readFileSync("manifest.json", "utf8"))) for (const l of m.Layers) console.log(l)'); then
+              echo "$name: cannot read manifest.json" >&2
+              failed=1
+            else
+              for layer in $layers; do
+                tar -tf "$dir/$layer" >> "$list" || failed=1
+              done
+              IMAGE_NAME="$name" node scripts/image-contents.mjs < "$list" || failed=1
+            fi
+            rm -rf "$tar_file" "$dir" "$list"
+          done
+          exit $failed
+      - name: Compare with the budget
+        env:
+          IMAGE_SIZES: ${{ steps.build.outputs.sizes }}
         run: node scripts/image-budget.mjs
