@@ -10,16 +10,17 @@ import { runDirCandidates, runIsDriven } from "../engine/run-driver.js";
 import { runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
+import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
 import { PackageCache } from "./package-cache.js";
 import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
- * in a folder with mode 0700) and takes four requests that name a run id only. It builds every `docker` argument itself.
- * Nothing calls it yet.
+ * in a folder with mode 0700) and takes four requests that name a run id only (a `start` may add credentials and the hosts the
+ * run's proxy lets through). It builds every `docker` argument itself. The engine calls it for a run when `containers.runs` is on.
  */
 
 export type DockerResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
@@ -54,6 +55,9 @@ export interface ServiceOptions {
   onEvent?: (e: ServiceEvent) => void;
   /** The npm registry's checksums (#1455); only tests set it. */
   registry?: RegistryLookup;
+  /** The wait for the run's proxy to listen, and the pause between two looks (#1468); only tests shorten them. */
+  proxyReadyMs?: number;
+  proxyPollMs?: number;
 }
 
 const TOOLS_FOLDER = fileURLToPath(new URL("../../tools", import.meta.url));
@@ -115,6 +119,18 @@ export function dockerExec(bin: string, pre: string[] = [], env: NodeJS.ProcessE
 const cut = (s: string): string => s.trim().slice(0, MAX_ERROR_CHARS);
 const ok = (): ContainerResponse => ({ ok: true });
 const refuse = (error: string): ContainerResponse => ({ ok: false, error: cut(error) });
+
+/** The docker calls of the network code, with the service's bookkeeping of calls in flight. */
+const callOf = (o: ServiceOptions, st: ServiceState): DockerCall => (args, timeoutMs) => run(st, o, args, timeoutMs);
+
+/** Removes the run's proxy and network; best effort (a failure is logged, the sweep tries again). */
+async function dropNetwork(o: ServiceOptions, st: ServiceState, runId: string): Promise<void> {
+  try {
+    await removeRunNetwork(callOf(o, st), o.installId, runId, o.log);
+  } catch {
+    o.log(`could not remove the network of run ${runId}`);
+  }
+}
 
 function dockerError(r: DockerResult): ContainerResponse {
   return refuse(r.timedOut ? "docker did not answer in time" : `docker failed: ${r.stderr}`);
@@ -210,6 +226,7 @@ async function expire(o: ServiceOptions, st: ServiceState, runId: string, name: 
       disarm(st, runId);
       forgetSteps(o, st, runId);
       cacheOf(o, st).release(runId);
+      await dropNetwork(o, st, runId);
       o.log(`removed the container of run ${runId}: its time is up`);
       o.onEvent?.({ kind: "expired", runId });
       return ok();
@@ -241,18 +258,36 @@ const CREDENTIALS_FAILED = "the credentials could not be given to the run contai
  * fails or times out, the container is removed; the timer is disarmed only after Docker confirms the removal (otherwise expiry
  * removes it). The answer is a fixed text: what Docker said is not repeated.
  */
-async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: string, name: string, credentials: RunCredential[] | undefined): Promise<ContainerResponse | undefined> {
+async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: string, name: string, credentials: RunCredential[] | undefined, networkCreated: boolean): Promise<ContainerResponse | undefined> {
   if (!credentials || credentials.length === 0) return undefined;
   const args = credentialsArgs(o.installId, runId, o.uid ?? 0, o.gid ?? 0);
   const r = await run(st, o, args, OP_TIMEOUT_MS, JSON.stringify(credentials));
   if (r.code === 0 && !r.timedOut) return undefined;
   const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
-  if (rm.code === 0 && !rm.timedOut) disarm(st, runId);
+  if (rm.code === 0 && !rm.timedOut) {
+    disarm(st, runId);
+    await undoPrepared(callOf(o, st), o.installId, runId, networkCreated, o.log); // the proxy goes with the container; the network when this start made it
+  }
   o.log(`could not give the credentials to the container of run ${runId}`);
   return refuse(CREDENTIALS_FAILED);
 }
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean): Promise<ContainerResponse> {
+const PROXY_DOWN_STATES = new Set(["created", "exited", "dead", "paused", "restarting", "removing"]);
+
+/**
+ * The state of the run's proxy (#1468). `down` only when Docker says the proxy is absent or stopped; a failed or timed-out
+ * answer is `unknown`, and then the run container is left as it is (a transient Docker error must not end a running run).
+ */
+async function proxyState(o: ServiceOptions, st: ServiceState, runId: string): Promise<"running" | "down" | "unknown"> {
+  const r = await run(st, o, statusArgs(egressName(o.installId, runId)), OP_TIMEOUT_MS);
+  if (r.timedOut) return "unknown";
+  if (r.code !== 0) return notFound(r.stderr) ? "down" : "unknown";
+  const status = r.stdout.trim();
+  if (status === "running") return "running";
+  return PROXY_DOWN_STATES.has(status) ? "down" : "unknown";
+}
+
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[]): Promise<ContainerResponse> {
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
@@ -263,9 +298,11 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   if (have.kind === "error") return have.response;
   const now = o.now ?? Date.now;
   if (have.kind === "found") {
-    if (have.status === "running") {
+    const proxy = have.status === "running" ? await proxyState(o, st, runId) : "down";
+    if (proxy === "unknown") return refuse("the state of the run's proxy could not be read; the run container is left as it is");
+    if (proxy === "running") {
       if (runState(st, runId).armedId !== have.id) arm(o, st, runId, name, have.id, have.deadline ?? now(), 1);
-      const failed = await giveCredentials(o, st, runId, name, credentials);
+      const failed = await giveCredentials(o, st, runId, name, credentials, true);
       return failed ?? { ok: true, state: "running" };
     }
     disarm(st, runId);
@@ -277,9 +314,29 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   mounts.push(...checkCacheMounts({ dataDir: o.dataDir, runId }));
   const cfg = o.config();
   const deadline = now() + cfg.max_minutes * (o.minuteMs ?? 60_000);
+  const tools = mounts.find((m) => m.name === "tools");
+  if (!tools) throw new ContainerRefusal("the tools mount is missing");
+  if (!hosts || hosts.length === 0) o.log(`run ${runId}: no hosts were given, so the run's proxy allows nothing`);
+  const call = callOf(o, st);
+  // the run's own network and its proxy, ready before the run container starts; a failure has removed what it made
+  const prepared = await prepareRunNetwork(call, {
+    installId: o.installId,
+    runId,
+    image: cfg.image,
+    uid: o.uid ?? 0,
+    gid: o.gid ?? 0,
+    tools,
+    hosts: hosts ?? [],
+    log: o.log,
+    signal: st.controller.signal,
+    ...(o.proxyReadyMs !== undefined ? { readyMs: o.proxyReadyMs } : {}),
+    ...(o.proxyPollMs !== undefined ? { pollMs: o.proxyPollMs } : {}),
+  });
+  if ("error" in prepared) return refuse(prepared.error);
   const args = startArgs({
     installId: o.installId,
     runId,
+    network: prepared.network,
     image: cfg.image,
     uid: o.uid ?? 0,
     gid: o.gid ?? 0,
@@ -293,6 +350,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     // the outcome of `run` is not known: remove what may exist, so a retry cannot leave two or one without a deadline
     const left = await inspect(o, st, name);
     if (left.kind !== "absent") await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+    await undoPrepared(call, o.installId, runId, prepared.networkCreated, o.log);
     return dockerError(r);
   }
   let id = r.stdout.trim().split("\n").pop() ?? "";
@@ -302,7 +360,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   }
   if (!id) return refuse("docker did not tell the id of the container");
   arm(o, st, runId, name, id, deadline);
-  const failed = await giveCredentials(o, st, runId, name, credentials);
+  const failed = await giveCredentials(o, st, runId, name, credentials, prepared.networkCreated);
   if (failed) return failed;
   // the ids only (a fixed, checked pattern), never a value
   o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}`);
@@ -431,6 +489,7 @@ async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise
   disarm(st, runId);
   forgetSteps(o, st, runId);
   cacheOf(o, st).release(runId);
+  await dropNetwork(o, st, runId);
   o.onEvent?.({ kind: "stopped", runId });
   return { ok: true, state: "stopped" };
 }
@@ -459,7 +518,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   const req = parsed.data;
   switch (req.op) {
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "status":
@@ -545,7 +604,11 @@ export async function sweepContainers(o: ServiceOptions, st: ServiceState, atSta
   const now = (o.now ?? Date.now)();
   const keep = new Set<string>(); // runs whose container may still exist: their cache folder stays
   const errors: { runId: string; error: string }[] = [];
-  const names = list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix));
+  const all = list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix));
+  // a proxy (`<container>.egress`, #1468) is not a run container: it is dealt with by the network sweep below
+  const proxySuffix = ".egress";
+  const proxyRuns = all.filter((n) => n.endsWith(proxySuffix)).map((n) => n.slice(prefix.length, n.length - proxySuffix.length));
+  const names = all.filter((n) => !n.endsWith(proxySuffix));
   // a bounded pool: at most SWEEP_PARALLEL checks (and docker calls) at once; each still waits for its run's queue
   let next = 0;
   const worker = async (): Promise<void> => {
@@ -572,6 +635,27 @@ export async function sweepContainers(o: ServiceOptions, st: ServiceState, atSta
   await Promise.all(Array.from({ length: Math.min(SWEEP_PARALLEL, names.length) }, worker));
   if (atStart && errors[0]) throw new Error(errors[0].error);
   for (const e of errors) o.log(`could not read the container of run ${e.runId}`);
+  // the proxies and networks of runs with no container that are not driven: decided on each run's queue, right before the removal
+  const recheck = async (runId: string): Promise<NetworkRunState> => {
+    const found = await inspect(o, st, containerName(o.installId, runId));
+    return found.kind === "absent" ? "gone" : found.kind === "found" ? "present" : "unknown";
+  };
+  await sweepRunNetworks(
+    callOf(o, st),
+    { installId: o.installId, runsDir: o.runsDir, log: o.log },
+    proxyRuns,
+    (runId, fn) =>
+      enqueue(
+        st,
+        runId,
+        async () => {
+          await fn();
+          return ok();
+        },
+        true,
+      ),
+    recheck,
+  );
   cacheOf(o, st).releaseLeftovers(keep);
 }
 

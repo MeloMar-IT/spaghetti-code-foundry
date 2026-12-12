@@ -16,6 +16,29 @@ export interface Box {
   /** What `docker inspect` says of an exited container (#1466). */
   exitCode?: number;
   oomKilled?: boolean;
+  /** The networks this container is on (a network cannot be removed while one is). */
+  networks?: string[];
+  /** How many times `logs` was asked (a proxy reports `listening` after `proxy.readyAfter` looks). */
+  looks?: number;
+}
+
+export interface Net {
+  internal: boolean;
+  driver: string;
+  labels: Record<string, string>;
+  options: Record<string, string>;
+}
+
+/** The labels of an `--label k=v` list. */
+export function labelsOf(args: string[]): Record<string, string> {
+  const labels: Record<string, string> = {};
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== "--label") continue;
+    const v = args[i + 1] ?? "";
+    const eq = v.indexOf("=");
+    labels[v.slice(0, eq)] = v.slice(eq + 1);
+  }
+  return labels;
 }
 
 export interface MemoryDocker {
@@ -31,7 +54,14 @@ export interface MemoryDocker {
   failAfterRun: boolean;
   /** A command waits for the function's promise before it answers. */
   gate: Map<string, () => Promise<void>>;
+  /** The networks (#1468), by name. */
+  networks: Map<string, Net>;
+  /** How the proxy container behaves: it prints `listening` after `readyAfter` looks (never: `Infinity`), or exits when it starts. */
+  proxy: { readyAfter: number; exitOnStart: boolean };
 }
+
+/** The key of a failing command: `network create` for `docker network create`. */
+const commandKey = (args: string[]): string => (args[0] === "network" ? `network ${args[1] ?? ""}` : (args[0] ?? ""));
 
 const ok = (stdout = ""): DockerResult => ({ code: 0, stdout, stderr: "", timedOut: false });
 const fails = (stderr: string, code = 1): DockerResult => ({ code, stdout: "", stderr, timedOut: false });
@@ -46,28 +76,35 @@ export function memoryDocker(): MemoryDocker {
     fail: new Set(),
     failAfterRun: false,
     gate: new Map(),
+    networks: new Map(),
+    proxy: { readyAfter: 0, exitOnStart: false },
     exec: async (args, _timeoutMs, _signal, input) => {
       mem.calls.push(args);
       if (input !== undefined) mem.inputs.push(input);
       const cmd = args[0] ?? "";
-      await mem.gate.get(cmd)?.();
-      if (mem.fail.has(cmd)) return fails("Cannot connect to the Docker daemon. Is the docker daemon running?");
+      const key = commandKey(args);
+      await (mem.gate.get(key) ?? mem.gate.get(cmd))?.();
+      if (mem.fail.has(key) || mem.fail.has(cmd)) return fails("Cannot connect to the Docker daemon. Is the docker daemon running?");
       const last = args[args.length - 1] ?? "";
       const after = (flag: string): string => args[args.indexOf(flag) + 1] ?? "";
+      if (cmd === "network") return network(args);
       switch (cmd) {
-        case "run": {
+        case "run":
+        case "create": {
           const name = after("--name");
           if (mem.boxes.has(name)) return fails(`Conflict: the name "/${name}" is already in use`, 125);
-          const labels: Record<string, string> = {};
-          for (let i = 0; i < args.length; i++) {
-            if (args[i] !== "--label") continue;
-            const v = args[i + 1] ?? "";
-            const eq = v.indexOf("=");
-            labels[v.slice(0, eq)] = v.slice(eq + 1);
-          }
+          const labels = labelsOf(args);
+          const net = after("--network");
+          if (net && !mem.networks.has(net)) return fails(`docker: Error response from daemon: network ${net} not found.`, 125);
           const id = `id${String(nextId++).padStart(4, "0")}`;
-          mem.boxes.set(name, { id, status: "running", labels });
-          return mem.failAfterRun ? fails("context deadline exceeded") : ok(`${id}\n`);
+          mem.boxes.set(name, { id, status: cmd === "run" ? "running" : "created", labels, networks: net ? [net] : [] });
+          return mem.failAfterRun && cmd === "run" ? fails("context deadline exceeded") : ok(`${id}\n`);
+        }
+        case "start": {
+          const box = mem.boxes.get(last);
+          if (!box) return fails(`Error: No such container: ${last}`);
+          box.status = mem.proxy.exitOnStart ? "exited" : "running";
+          return ok(`${last}\n`);
         }
         case "exec":
           // `docker exec -i … credentials`: fails when the container is not there
@@ -77,10 +114,18 @@ export function memoryDocker(): MemoryDocker {
         case "inspect": {
           const box = mem.boxes.get(last);
           if (!box) return fails(`Error: No such object: ${last}`);
-          return ok(after("--format").includes(".Id") ? `${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n` : `${box.status}\n`);
+          const format = after("--format");
+          if (format.includes(".Id")) return ok(`${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);
+          if (format.includes("scf.install")) return ok(`${box.labels["scf.install"] ?? ""} ${box.labels["scf.run"] ?? ""} ${box.status}\n`);
+          return ok(`${box.status}\n`);
         }
         case "logs": {
-          if (!mem.boxes.has(last)) return fails(`Error: No such container: ${last}`);
+          const box = mem.boxes.get(last);
+          if (!box) return fails(`Error: No such container: ${last}`);
+          if (last.endsWith(".egress")) {
+            box.looks = (box.looks ?? 0) + 1;
+            return ok(box.status === "running" && box.looks > mem.proxy.readyAfter ? "listening 3128\n" : "");
+          }
           const n = Number.parseInt(after("--tail"), 10);
           return ok(Array.from({ length: n }, (_, i) => `line ${i + 1}\n`).join(""));
         }
@@ -93,6 +138,51 @@ export function memoryDocker(): MemoryDocker {
       }
     },
   };
+  /** `docker network …`: create (fails when the name exists), inspect, connect, rm (fails while a container is on it) and ls. */
+  function network(args: string[]): DockerResult {
+    const sub = args[1] ?? "";
+    const last = args[args.length - 1] ?? "";
+    const after = (flag: string): string => args[args.indexOf(flag) + 1] ?? "";
+    switch (sub) {
+      case "create": {
+        if (mem.networks.has(last)) return fails(`Error response from daemon: network with name ${last} already exists`);
+        const options: Record<string, string> = {};
+        for (let i = 0; i < args.length; i++) {
+          if (args[i] !== "--opt") continue;
+          const [k = "", ...v] = (args[i + 1] ?? "").split("=");
+          options[k] = v.join("=");
+        }
+        mem.networks.set(last, { internal: args.includes("--internal"), driver: after("--driver") || "bridge", labels: labelsOf(args), options });
+        return ok(`${last}\n`);
+      }
+      case "inspect": {
+        const n = mem.networks.get(last);
+        if (!n) return fails(`Error: No such network: ${last}`);
+        return ok(`${n.internal} ${n.driver} ${n.labels["scf.install"] ?? ""} ${n.labels["scf.run"] ?? ""} ${n.options["com.docker.network.bridge.inhibit_ipv4"] ?? ""} ${n.options["com.docker.network.bridge.enable_icc"] ?? ""}\n`);
+      }
+      case "connect": {
+        const box = mem.boxes.get(last);
+        const name = args[2] ?? "";
+        if (!mem.networks.has(name)) return fails(`Error response from daemon: network ${name} not found`);
+        if (!box) return fails(`Error: No such container: ${last}`);
+        box.networks = [...(box.networks ?? []), name];
+        return ok();
+      }
+      case "rm": {
+        if (!mem.networks.has(last)) return fails(`Error: No such network: ${last}`);
+        if ([...mem.boxes.values()].some((b) => b.networks?.includes(last))) return fails(`Error response from daemon: network ${last} has active endpoints`);
+        mem.networks.delete(last);
+        return ok(`${last}\n`);
+      }
+      case "ls": {
+        const wanted = args.flatMap((a, i) => (args[i - 1] === "--filter" ? [a.replace(/^label=/, "")] : []));
+        const has = (n: Net): boolean => wanted.every((w) => `${w.split("=")[0]}` in n.labels && n.labels[w.split("=")[0] ?? ""] === w.slice(w.indexOf("=") + 1));
+        return ok([...mem.networks].filter(([, n]) => has(n)).map(([name]) => `${name}\n`).join(""));
+      }
+      default:
+        return fails(`unknown command network ${sub}`);
+    }
+  }
   return mem;
 }
 

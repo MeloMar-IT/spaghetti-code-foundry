@@ -138,7 +138,10 @@ describe("the socket", () => {
     });
     expect(JSON.parse(answer)).toMatchObject({ ok: false });
     expect(h.logs.some((l) => l.startsWith("refused a request"))).toBe(true);
-    expect(h.mem.calls).toEqual([["ps", "-a", "--filter", `label=scf.install=${INSTALL}`, "--format", "{{.Names}}"]]);
+    expect(h.mem.calls).toEqual([
+      ["ps", "-a", "--filter", `label=scf.install=${INSTALL}`, "--format", "{{.Names}}"],
+      ["network", "ls", "--filter", `label=scf.install=${INSTALL}`, "--filter", "label=scf.role=run", "--format", "{{.Name}}"],
+    ]);
   });
 
   it("lets only one of two services start, also at the same time", async () => {

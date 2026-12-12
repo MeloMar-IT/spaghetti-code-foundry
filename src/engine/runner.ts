@@ -16,6 +16,7 @@ import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
 import { releaseRunCredentials, runCredentials } from "../containers/credentials.js";
+import { runEgressHosts } from "../containers/hosts.js";
 import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
 import { aiAccountIdsOf, hideAiAccounts } from "../auth/ai-accounts.js";
@@ -733,7 +734,12 @@ async function drive(
         for (const line of chosen?.lines ?? []) log(`· run container: ${line}`);
         const docker = runDockerAllowed(scope.ctx.vars);
         if (docker) log("· run container: Docker for tests is on for this repository (a rootless Docker of its own, removed with the run)");
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), ...(docker ? { docker } : {}),...(chosen ? { credentials: chosen.credentials } : {}), ...opts.containerStart });
+        // the hosts the run's proxy lets through: GitHub, the package registries, the workspace's hosts and the model hosts (#1468)
+        const egress = summary.flowDef
+          ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts })
+          : undefined;
+        for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
       } catch (e) {
         if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
         return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });

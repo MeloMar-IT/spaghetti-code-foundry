@@ -24,7 +24,27 @@ export const STEP_ID = z.string().regex(STEP_ID_RE);
 export const RunCredentialSchema = z.object({ id: z.string().regex(CREDENTIAL_ID), value: z.string().regex(CREDENTIAL_VALUE) }).strict();
 export type RunCredential = z.infer<typeof RunCredentialSchema>;
 
-/** Only a run id (and `lines` for `logs`, `credentials` for `start`). No other field is allowed: the service builds every Docker argument itself. */
+/** The most hosts a `start` request may name for the run's egress proxy (#1468). */
+export const MAX_EGRESS_HOSTS = 64;
+const HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/** An entry of the egress allow list: `host`, `host:port` or `*.domain[:port]`; lower case, at most 260 characters, a port from 1 to 65535. */
+export function isEgressHost(s: string): boolean {
+  if (typeof s !== "string" || s.length === 0 || s.length > 260) return false;
+  const colon = s.indexOf(":");
+  let name = colon < 0 ? s : s.slice(0, colon);
+  if (colon >= 0) {
+    const port = s.slice(colon + 1);
+    if (!/^\d{1,5}$/.test(port)) return false;
+    const n = Number.parseInt(port, 10);
+    if (n < 1 || n > 65535) return false;
+  }
+  if (name.startsWith("*.")) name = name.slice(2);
+  if (name.length === 0 || name.length > 253) return false;
+  return name.split(".").every((l) => HOST_LABEL.test(l));
+}
+
+/** Only a run id (and `lines` for `logs`, `credentials` and `hosts` for `start`). No other field is allowed: the service builds every Docker argument itself. */
 export const ContainerRequestSchema = z.discriminatedUnion("op", [
   z
     .object({
@@ -37,6 +57,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
         .optional(),
       /** A Docker of the run's own (#1240). Only `true` or absent; `false` is refused so the flag has one spelling. */
       docker: z.literal(true).optional(),
+      /** The hosts the run's egress proxy lets through (#1468); without it the proxy allows nothing. */
+      hosts: z.array(z.string().max(260).refine(isEgressHost)).max(MAX_EGRESS_HOSTS).optional(),
     })
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),

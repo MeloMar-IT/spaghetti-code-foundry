@@ -8,7 +8,8 @@ import { heldWorkspace } from "../engine/isolation.js";
 import { packageCacheEnv } from "../engine/os-sandbox.js";
 import type { RunSummary } from "../engine/state.js";
 import { KNOWN_KEY_VARS } from "../agents/targets.js";
-import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
+import { proxyEnv } from "../engine/egress.js";
+import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
 import type { ContainerRequest, ContainerResponse, RunCredential, StepState } from "./requests.js";
@@ -86,6 +87,8 @@ export interface StepContainer {
   readonly commands: "name" | "keep";
   /** The container has a Docker of its own (#1240): steps get `FACTORY_RUN_DOCKER=on` and its socket. */
   readonly docker?: boolean;
+  /** The run's egress proxy as the container reaches it (#1468): every step gets the proxy variables for it. */
+  readonly proxy?: { readonly host: string; readonly port: number };
 }
 
 /** Where the run's own Docker listens inside the container (tools/containers/run-docker.mjs has the same path). */
@@ -145,6 +148,8 @@ export interface StartDeps {
   keyVars?: readonly string[];
   /** The repository may use Docker for tests (#1240): the container gets a Docker of its own. */
   docker?: boolean;
+  /** The hosts the run's proxy lets through (#1468); sent with the start. Without it the proxy allows nothing. */
+  hosts?: string[];
 }
 
 const box = (runDir: string): string => join(runDir, "container");
@@ -239,7 +244,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     if (gone) removeBox(runDir);
   };
   try {
-    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
   } catch (e) {
     await undo();
@@ -302,6 +307,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
     docker: d.docker === true,
+    proxy: { host: EGRESS_ALIAS, port: EGRESS_PORT },
   };
 }
 
@@ -394,6 +400,8 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     env.DOCKER_HOST = `unix://${RUN_DOCKER_SOCKET}`;
     env.TESTCONTAINERS_RYUK_DISABLED = "true";
   }
+  // the container has no route out but its proxy: these replace any proxy variable the step brought (#1468)
+  if (c.proxy) Object.assign(env, proxyEnv(c.proxy.port, env, [], c.proxy.host), { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   env.HOME = HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";
