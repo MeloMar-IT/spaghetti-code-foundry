@@ -18,6 +18,8 @@ export const MOUNTS = Object.freeze({
   results: Object.freeze({ target: "/scf/results", writable: true }),
   tools: Object.freeze({ target: "/scf/tools", writable: false }),
   hooks: Object.freeze({ target: "/scf/hooks", writable: false }),
+  sharedCache: Object.freeze({ target: "/scf/cache/shared", writable: false }),
+  runCache: Object.freeze({ target: "/scf/cache/run", writable: true }),
 });
 /** The step runner inside the container (it sits in the tools mount). */
 export const RUNNER_IN_CONTAINER = "/scf/tools/containers/step-runner.mjs";
@@ -143,6 +145,25 @@ export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: st
       return m;
     }),
   ];
+}
+
+/**
+ * The two package cache mounts of a run container (#1455): the shared cache (read-only) and the run's own (writable).
+ * Both must be real folders at their place under `<data>/containers/package-cache`; a link or another place is refused.
+ */
+export function checkCacheMounts(o: { dataDir: string; runId: string }): CheckedMount[] {
+  if (!RUN_ID_RE.test(o.runId) || o.runId.length > 128) throw new ContainerRefusal("not a valid run id");
+  const base = join(real(resolve(o.dataDir)), "containers", "package-cache");
+  const make = (name: "sharedCache" | "runCache", lexical: string, expected: string): CheckedMount => {
+    if (!isRealDirectory(lexical) || real(lexical) !== expected) throw new ContainerRefusal("the package cache folder is not a real folder");
+    const host = expected;
+    mountText({ name, host });
+    const m: CheckedMount = Object.freeze({ name, host });
+    CHECKED.add(m);
+    return m;
+  };
+  const lex = join(resolve(o.dataDir), "containers", "package-cache");
+  return [make("sharedCache", join(lex, "shared"), join(base, "shared")), make("runCache", join(lex, "runs", o.runId), join(base, "runs", o.runId))];
 }
 
 export function containerName(installId: string, runId: string): string {

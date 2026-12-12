@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkRunMounts, checkWorkspaceMount, containerName, startArgs, type CheckedMount } from "../src/containers/args.js";
+import { FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkCacheMounts, checkRunMounts, checkWorkspaceMount, containerName, startArgs, type CheckedMount } from "../src/containers/args.js";
 import { ConfigSchema } from "../src/config.js";
 import { matchItem } from "../src/data/catalogue.js";
 import { SETTING_TEXTS, describeSettings, isCovered } from "../src/settings/describe.js";
@@ -26,11 +26,14 @@ function makeData(runId = "r1", workspace = true) {
   mkdirSync(tools);
   const hooks = join(data, "hooks");
   mkdirSync(hooks);
+  for (const sub of ["shared", join("runs", runId)]) mkdirSync(join(data, "containers", "package-cache", sub), { recursive: true });
   return { data, runsDir, runDir, runId, tools, hooks };
 }
 const checkRun = (d: ReturnType<typeof makeData>, over: Partial<Parameters<typeof checkRunMounts>[0]> = {}) =>
   checkRunMounts({ runDir: d.runDir, dataDir: d.data, runsDir: d.runsDir, runId: d.runId, toolsDir: d.tools, hooksDir: d.hooks, ...over });
-const check = (d: ReturnType<typeof makeData>, runDir = d.runDir, runId = d.runId) => checkWorkspaceMount({ runDir, dataDir: d.data, runsDir: d.runsDir, runId });
+/** The five mounts of the run and the two of the package cache. */
+const mountsOf = (d: ReturnType<typeof makeData>) => [...checkRun(d), ...checkCacheMounts({ dataDir: d.data, runId: d.runId })];
+const check = (d:ReturnType<typeof makeData>, runDir = d.runDir, runId = d.runId) => checkWorkspaceMount({ runDir, dataDir: d.data, runsDir: d.runsDir, runId });
 const limits = { memoryMb: 2048, cpus: 2, maxMinutes: 120 };
 const build = (mounts: CheckedMount[], over: Record<string, unknown> = {}) =>
   startArgs({ installId: INSTALL, runId: "r1", image: "node:22-slim", uid: 501, gid: 20, limits, deadline: 1_800_000_000_000, mounts, ...over });
@@ -40,7 +43,7 @@ describe("startArgs", () => {
   const d = makeData();
   const ws = join(realpathSync(d.runDir), "workspace");
   const real = realpathSync(d.runDir);
-  const args = build(checkRun(d));
+  const args = build(mountsOf(d));
 
   it("builds the whole list from fixed rules", () => {
     expect(args).toEqual([
@@ -57,32 +60,34 @@ describe("startArgs", () => {
       "--mount", `type=bind,source=${real}/container/results,target=/scf/results`,
       "--mount", `type=bind,source=${realpathSync(d.tools)},target=/scf/tools,readonly`,
       "--mount", `type=bind,source=${realpathSync(d.hooks)},target=/scf/hooks,readonly`,
+      "--mount", `type=bind,source=${realpathSync(d.data)}/containers/package-cache/shared,target=/scf/cache/shared,readonly`,
+      "--mount", `type=bind,source=${realpathSync(d.data)}/containers/package-cache/runs/r1,target=/scf/cache/run`,
       "--entrypoint", "node",
       "node:22-slim", "/scf/tools/containers/step-runner.mjs", "serve", "7200",
     ]);
     expect(PIDS_LIMIT).toBe(512);
   });
 
-  it("has exactly the five mounts (three of them read-only), and no forbidden or reserving option", () => {
-    expect(pairs(args, "--mount")).toHaveLength(5);
-    expect(pairs(args, "--mount").filter((m) => m?.endsWith(",readonly")).map((m) => m?.split("target=")[1])).toEqual(["/scf/requests,readonly", "/scf/tools,readonly", "/scf/hooks,readonly"]);
+  it("has exactly the seven mounts (four of them read-only), and no forbidden or reserving option", () => {
+    expect(pairs(args, "--mount")).toHaveLength(7);
+    expect(pairs(args, "--mount").filter((m) => m?.endsWith(",readonly")).map((m) => m?.split("target=")[1])).toEqual(["/scf/requests,readonly", "/scf/tools,readonly", "/scf/hooks,readonly", "/scf/cache/shared,readonly"]);
     expect(args.indexOf("--entrypoint")).toBeLessThan(args.indexOf("node:22-slim"));
     expect(RUNNER_IN_CONTAINER).toBe("/scf/tools/containers/step-runner.mjs");
     for (const f of FORBIDDEN) expect(args.some((a) => a.startsWith(f))).toBe(false);
     for (const f of ["--network", "--pid", "--ipc", "-v", "--volume"]) expect(args).not.toContain(f);
-    expect(Object.keys(MOUNTS)).toEqual(["workspace", "requests", "results", "tools", "hooks"]);
+    expect(Object.keys(MOUNTS)).toEqual(["workspace", "requests", "results", "tools", "hooks", "sharedCache", "runCache"]);
   });
 
   it("puts a run id like --privileged into a name and a label, never alone", () => {
     const e = makeData("--privileged");
-    const a = build(checkRun(e), { runId: "--privileged" });
+    const a = build(mountsOf(e), { runId: "--privileged" });
     expect(a).not.toContain("--privileged");
     expect(a).toContain("scf-0123456789ab---privileged");
     expect(containerName(INSTALL, "--privileged")).toBe("scf-0123456789ab---privileged");
   });
 
   it("refuses bad input", () => {
-    const m = checkRun(d);
+    const m = mountsOf(d);
     for (const runId of ["a/b", "a b", "..", "x".repeat(129), ""]) expect(() => build(m, { runId })).toThrow();
     expect(() => build(m, { uid: 0 })).toThrow(/root/);
     for (const image of ["--rm", "Image:Tag", "", "a b"]) expect(() => build(m, { image })).toThrow();
@@ -93,12 +98,13 @@ describe("startArgs", () => {
   it("refuses a mount that checkWorkspaceMount did not make", () => {
     expect(() => build([{ name: "data", host: d.data } as unknown as CheckedMount])).toThrow(/not checked/);
     expect(() => build([{ name: "workspace", host: "/", __checked: true } as unknown as CheckedMount])).toThrow(/not checked/);
-    expect(() => build(checkRun(d).map((m) => ({ ...m })))).toThrow(/not checked/);
+    expect(() => build(mountsOf(d).map((m) => ({ ...m })))).toThrow(/not checked/);
   });
 
   it("needs each named mount exactly once", () => {
-    const all = checkRun(d);
+    const all = mountsOf(d);
     expect(() => build(all.slice(1))).toThrow(/workspace.*once/);
+    expect(() => build(all.filter((m) => m.name !== "sharedCache"))).toThrow(/sharedCache.*once/);
     expect(() => build([...all, all[1]!])).toThrow(/requests.*once/);
     expect(() => build(all.filter((m) => m.name !== "hooks"))).toThrow(/hooks.*once/);
   });
@@ -179,6 +185,39 @@ describe("checkWorkspaceMount", () => {
     } catch (e) {
       expect(String((e as Error).message)).not.toContain(root);
     }
+  });
+});
+
+describe("checkCacheMounts", () => {
+  it("makes the shared (read-only) and the run's own mount from real folders", () => {
+    const d = makeData("r20");
+    const m = checkCacheMounts({ dataDir: d.data, runId: "r20" });
+    expect(m.map((x) => x.name)).toEqual(["sharedCache", "runCache"]);
+    expect(m[1]?.host).toBe(join(realpathSync(d.data), "containers", "package-cache", "runs", "r20"));
+  });
+
+  it("refuses a missing folder, a link, and a bad run id", () => {
+    const a = makeData("r21");
+    rmSync(join(a.data, "containers", "package-cache", "runs", "r21"), { recursive: true });
+    expect(() => checkCacheMounts({ dataDir: a.data, runId: "r21" })).toThrow(/not a real folder/);
+    const b = makeData("r22");
+    const shared = join(b.data, "containers", "package-cache", "shared");
+    rmSync(shared, { recursive: true });
+    symlinkSync(b.runsDir, shared);
+    expect(() => checkCacheMounts({ dataDir: b.data, runId: "r22" })).toThrow(/not a real folder/);
+    const c = makeData("r23");
+    expect(() => checkCacheMounts({ dataDir: c.data, runId: "../r23" })).toThrow(/run id/);
+  });
+
+  it("refuses a package-cache folder that is a link to another place", () => {
+    const d = makeData("r24");
+    const base = join(d.data, "containers", "package-cache");
+    const other = join(d.data, "elsewhere");
+    mkdirSync(join(other, "shared"), { recursive: true });
+    mkdirSync(join(other, "runs", "r24"), { recursive: true });
+    rmSync(base, { recursive: true });
+    symlinkSync(other, base);
+    expect(() => checkCacheMounts({ dataDir: d.data, runId: "r24" })).toThrow(/not a real folder/);
   });
 });
 

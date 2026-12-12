@@ -6322,6 +6322,7 @@ What happens then:
 - A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image. It fails with the reason; set `containers.runs` to `off` to run it as before.
 - A shell step with its own Docker image (`sandbox.docker_image` in the flow) fails at once with a message, because a container cannot start another container. Remove the image from the step, or turn `containers.runs` off.
 - Limits (`containers.memory_mb`, `containers.cpus`, `containers.max_minutes`) apply to the run's container as before.
+- **Package cache.** npm packages downloaded in one run are kept in a shared cache, so the next run's container does not fetch them again. A run cannot change what another run reads from it: a run writes only to its own cache, and the service copies a finished run's npm entries into the shared cache after checking each one (the content must match its sha512, and the registry must publish the same checksum for that version). Entries that fail the check are dropped and logged. Gradle, Maven and pip use only the run's own cache for now, so they download again in each run. Runs outside a container keep one cache per workspace, as before.
 
 Nothing has been run against a real Docker Engine yet, so check the first run on your machine.
 

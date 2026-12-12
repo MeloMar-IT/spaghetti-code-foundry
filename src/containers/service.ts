@@ -8,8 +8,10 @@ import { ensureInstall } from "../data/install.js";
 import { runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, checkRunMounts, containerName, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
+import type { RegistryLookup } from "./npm-registry.js";
+import { PackageCache } from "./package-cache.js";
 import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket } from "./requests.js";
 
 /**
@@ -21,7 +23,7 @@ import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, cont
 export type DockerResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
 export type DockerExec = (args: string[], timeoutMs: number, signal?: AbortSignal) => Promise<DockerResult>;
 
-export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed"; runId?: string };
+export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed" | "cache-merged"; runId?: string };
 
 export interface ServiceOptions {
   socketPath: string;
@@ -45,6 +47,8 @@ export interface ServiceOptions {
   retryMs?: number;
   now?: () => number;
   onEvent?: (e: ServiceEvent) => void;
+  /** The npm registry's checksums (#1455); only tests set it. */
+  registry?: RegistryLookup;
 }
 
 const TOOLS_FOLDER = fileURLToPath(new URL("../../tools", import.meta.url));
@@ -71,11 +75,15 @@ export interface ServiceState {
   closed: boolean;
   controller: AbortController;
   inflight: Set<Promise<unknown>>;
+  cache?: PackageCache;
 }
 
 export function newServiceState(): ServiceState {
   return { runs: new Map(), closed: false, controller: new AbortController(), inflight: new Set() };
 }
+
+const cacheOf = (o: ServiceOptions, st: ServiceState): PackageCache =>
+  (st.cache ??= new PackageCache({ dataDir: o.dataDir, log: o.log, signal: st.controller.signal, onMerged: (runId) => o.onEvent?.({ kind: "cache-merged", runId }), ...(o.registry ? { registry: o.registry } : {}) }));
 
 /** Runs `docker` with an argument array and no shell. */
 export function dockerExec(bin: string, pre: string[] = [], env: NodeJS.ProcessEnv = process.env): DockerExec {
@@ -185,6 +193,7 @@ async function expire(o: ServiceOptions, st: ServiceState, runId: string, name: 
     const r = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
     if (r.code === 0 && !r.timedOut) {
       disarm(st, runId);
+      cacheOf(o, st).release(runId);
       o.log(`removed the container of run ${runId}: its time is up`);
       o.onEvent?.({ kind: "expired", runId });
       return ok();
@@ -228,6 +237,8 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string): Promis
     const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
     if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
   }
+  await cacheOf(o, st).prepare(runId); // the run's own cache, filled from the shared one; it never waits for a merge
+  mounts.push(...checkCacheMounts({ dataDir: o.dataDir, runId }));
   const cfg = o.config();
   const deadline = now() + cfg.max_minutes * (o.minuteMs ?? 60_000);
   const args = startArgs({
@@ -273,6 +284,7 @@ async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise
   // the timer stays armed until Docker confirms the removal: a failed removal is still enforced by expiry
   if (r.code !== 0 || r.timedOut) return dockerError(r);
   disarm(st, runId);
+  cacheOf(o, st).release(runId);
   o.onEvent?.({ kind: "stopped", runId });
   return { ok: true, state: "stopped" };
 }
@@ -321,19 +333,21 @@ async function reconcile(o: ServiceOptions, st: ServiceState): Promise<void> {
   if (list.code !== 0 || list.timedOut) throw new Error(`Cannot list the containers: ${cut(list.timedOut ? "docker did not answer in time" : list.stderr)}`);
   const prefix = `scf-${o.installId.slice(0, 12)}-`;
   const now = (o.now ?? Date.now)();
-  for (const name of list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix))) {
-    const runId = name.slice(prefix.length);
+  const keep = new Set<string>(); // runs whose container may still exist: their cache folder stays
+  for (const name of list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix))) {    const runId = name.slice(prefix.length);
     const found = await inspect(o, st, name);
     if (found.kind === "absent") continue;
     if (found.kind === "error") throw new Error("Cannot read a container");
     if (found.status === "running") {
       // the deadline of the label stays; one that is past (or missing) makes the timer fire at once and remove it, with retries
       arm(o, st, runId, name, found.id, found.deadline ?? now);
+      keep.add(runId);
     } else {
       const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
-      if (rm.code !== 0) o.log(`could not remove the stopped container of run ${runId}`);
+      if (rm.code !== 0 || rm.timedOut) { o.log(`could not remove the stopped container of run ${runId}`); keep.add(runId); }
     }
   }
+  cacheOf(o, st).releaseLeftovers(keep);
 }
 
 function serve(server: Server, o: ServiceOptions, st: ServiceState, sockets: Set<Socket>): void {
@@ -394,6 +408,7 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
       await Promise.race([Promise.allSettled([...st.inflight]), new Promise<void>((resolve) => (wait = setTimeout(resolve, CLOSE_WAIT_MS)))]);
       clearTimeout(wait);
       st.controller.abort();
+      await st.cache?.close(); // no merge writes after the lock is released
       removeOwnSocket(o.socketPath, ino);
       releaseLock();
     })();

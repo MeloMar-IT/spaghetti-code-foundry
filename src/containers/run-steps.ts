@@ -1,10 +1,11 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join, resolve, sep } from "node:path";
+import { basename, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "../config.js";
 import { engineHooksDir } from "../engine/guards.js";
 import { heldWorkspace } from "../engine/isolation.js";
+import { packageCacheEnv } from "../engine/os-sandbox.js";
 import type { RunSummary } from "../engine/state.js";
 import { HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
@@ -325,6 +326,7 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     if (v !== undefined) env[k] = v;
   }
   for (const [k, v] of Object.entries(o.env)) if (v !== undefined) env[k] = mapText(c, v);
+  Object.assign(env, packageCacheEnv(MOUNTS.runCache.target, env.MAVEN_OPTS, posix.join));
   env.HOME = HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";

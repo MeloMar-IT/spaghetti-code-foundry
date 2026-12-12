@@ -47,7 +47,8 @@ describe("the mounts of a start (#1451)", () => {
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     const a = h.mem.calls.find((c) => c[0] === "run") ?? [];
     const mounts = a.filter((_, i) => a[i - 1] === "--mount");
-    expect(mounts.filter((m) => m.endsWith(",readonly")).map((m) => /target=(\S+?),/.exec(m)?.[1])).toEqual(["/scf/requests", "/scf/tools", "/scf/hooks"]);
+    expect(mounts.filter((m) => m.endsWith(",readonly")).map((m) => /target=(\S+?),/.exec(m)?.[1])).toEqual(["/scf/requests", "/scf/tools", "/scf/hooks", "/scf/cache/shared"]);
+    expect(mounts.find((m) => m.includes("target=/scf/cache/run"))).not.toContain("readonly");
     expect(mounts.find((m) => m.includes("target=/scf/results"))).not.toContain("readonly");
     expect(a.slice(-3)).toEqual(["/scf/tools/containers/step-runner.mjs", "serve", "7200"]);
   });
@@ -62,7 +63,7 @@ describe("start, stop, status and logs", () => {
     const a = runs[0] ?? [];
     expect(a).toContain(NAME);
     expect(a).toContain(`scf.deadline=${1_000_000 + 120 * 60_000}`);
-    expect(a.filter((x) => x === "--mount")).toHaveLength(5);
+    expect(a.filter((x) => x === "--mount")).toHaveLength(7);
     expect(a).not.toContain("--privileged");
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(1);
