@@ -1,0 +1,353 @@
+// The server side of the steps in a run container (#1451): the step request, the lifecycle calls and their failure paths. Unit tests: no Docker, no process.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { ConfigSchema } from "../src/config.js";
+import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
+import {
+  CONTAINER_PATH,
+  DEFAULT_CONTAINER_IMAGE,
+  MAX_STEP_REQUEST_BYTES,
+  containerImageRefusal,
+  containerStepRefusal,
+  RUN_CONTAINER_HINT,
+  containerRunRefusal,
+  relayTarget,
+  startRunContainer,
+  stepRequest,
+  stopRunContainer,
+  writeStepRequest,
+  type ContainerClient,
+  type StepContainer,
+} from "../src/containers/run-steps.js";
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-steps-")));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+let n = 0;
+const saved: Record<string, string | undefined> = {};
+afterEach(() => {
+  for (const [k, v] of Object.entries(saved)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+});
+const setEnv = (k: string, v: string) => {
+  if (!(k in saved)) saved[k] = process.env[k];
+  process.env[k] = v;
+};
+
+/** A run folder with its workspace, and a step container whose folders are made. */
+function makeRun(over: Partial<StepContainer> = {}) {
+  const runDir = join(root, `run${n++}`);
+  const workspace = join(runDir, "workspace");
+  const tools = join(root, "tools");
+  const hooks = join(root, "hooks");
+  for (const d of [workspace, tools, hooks, join(runDir, "container", "requests"), join(runDir, "container", "results")]) mkdirSync(d, { recursive: true });
+  const c: StepContainer = {
+    runId: "r1",
+    runDir,
+    requestsDir: join(runDir, "container", "requests"),
+    resultsDir: join(runDir, "container", "results"),
+    roots: [
+      { host: workspace, target: "/work" },
+      { host: tools, target: "/scf/tools" },
+      { host: hooks, target: "/scf/hooks" },
+    ],
+    relayScript: join(tools, "containers", "step-runner.mjs"),
+    commands: "name",
+    ...over,
+  };
+  return { runDir, workspace, tools, hooks, c };
+}
+const input = (over: Record<string, unknown> = {}) => ({ cmd: "/bin/sh", args: ["-c", "true"], cwd: "", env: {}, stdin: "", ...over });
+
+describe("stepRequest", () => {
+  it("maps the workspace, the tools and the hooks into the container, in the folder, arguments, environment and input", () => {
+    const { workspace, tools, hooks, c } = makeRun();
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: join(workspace, "sub"), args: ["-c", `ls ${workspace}/x ${workspace}2`], stdin: `work in ${workspace}.`, env: { FACTORY_TOOLS: tools, FACTORY_WORKDIR: workspace, GIT_CONFIG_VALUE_0: hooks, FACTORY_SECRET_SCAN: join(tools, "secret-scan") } }));
+    expect(r.cwd).toBe("/work/sub");
+    expect(r.args).toEqual(["-c", `ls /work/x ${workspace}2`]); // a folder that only starts like the workspace is left alone
+    expect(r.stdin).toBe("work in /work.");
+    expect(r.env).toMatchObject({ FACTORY_TOOLS: "/scf/tools", FACTORY_WORKDIR: "/work", GIT_CONFIG_VALUE_0: "/scf/hooks", FACTORY_SECRET_SCAN: "/scf/tools/secret-scan" });
+    expect(r).toMatchObject({ v: 1, id: "a".repeat(32), cmd: "/bin/sh" });
+  });
+
+  it("refuses a folder outside the workspace", () => {
+    const { c } = makeRun();
+    expect(() => stepRequest(c, "a".repeat(32), input({ cwd: tmpdir() }))).toThrow(/outside the workspace/);
+    expect(() => stepRequest(c, "a".repeat(32), input({ cwd: `${c.roots[0]!.host}/../elsewhere` }))).toThrow(/outside the workspace/);
+  });
+
+  it("passes only the step's own variables, the locale and a fixed HOME, PATH and TMPDIR", () => {
+    setEnv("SCF_TEST_SERVER_ONLY", "leak");
+    setEnv("LANG", "C.UTF-8");
+    setEnv("TZ", "UTC");
+    const { workspace, c } = makeRun();
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { A: "1", GONE: undefined, HOME: "/Users/someone", PATH: "/Users/someone/bin" } }));
+    expect(r.env).toEqual(expect.objectContaining({ A: "1", LANG: "C.UTF-8", TZ: "UTC", HOME: "/home/scf", PATH: CONTAINER_PATH, TMPDIR: "/tmp" }));
+    expect(Object.keys(r.env as object)).not.toContain("SCF_TEST_SERVER_ONLY");
+    expect(Object.keys(r.env as object)).not.toContain("GONE");
+  });
+
+  it("starts a program of the image by its name, but keeps system paths and mapped paths (and keeps all in test mode)", () => {
+    const { workspace, tools, c } = makeRun();
+    const cmd = (c2: StepContainer, p: string) => stepRequest(c2, "a".repeat(32), input({ cmd: p, cwd: workspace })).cmd;
+    expect(cmd(c, "/Users/someone/.nvm/bin/claude")).toBe("claude");
+    expect(cmd(c, "/usr/bin/git")).toBe("/usr/bin/git");
+    expect(cmd(c, "claude")).toBe("claude");
+    expect(cmd(c, join(tools, "x"))).toBe("/scf/tools/x");
+    expect(cmd({ ...c, commands: "keep" }, "/Users/someone/.nvm/bin/claude")).toBe("/Users/someone/.nvm/bin/claude");
+  });
+});
+
+describe("writeStepRequest", () => {
+  it("writes the request with mode 0600, leaves no temp file, and gives a new random id each time", () => {
+    const { workspace, c } = makeRun();
+    const a = writeStepRequest(c, input({ cwd: workspace, env: { TOKEN_LIKE: "fake-value" } }));
+    const b = writeStepRequest(c, input({ cwd: workspace }));
+    expect(a).toMatch(/^[0-9a-f]{32}$/);
+    expect(a).not.toBe(b);
+    expect(readdirSync(c.requestsDir).sort((x, y) => (x < y ? -1 : 1))).toEqual([`${a}.json`, `${b}.json`].sort((x, y) => (x < y ? -1 : 1)));
+    expect(statSync(join(c.requestsDir, `${a}.json`)).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(join(c.requestsDir, `${a}.json`), "utf8"))).toMatchObject({ v: 1, id: a, cwd: "/work" });
+  });
+
+  it("refuses a request that is too large, and one whose folder is outside the workspace, and leaves nothing", () => {
+    const { workspace, c } = makeRun();
+    expect(() => writeStepRequest(c, input({ cwd: workspace, stdin: "x".repeat(MAX_STEP_REQUEST_BYTES) }))).toThrow(/too large/);
+    expect(() => writeStepRequest(c, input({ cwd: tmpdir() }))).toThrow(/outside the workspace/);
+    expect(readdirSync(c.requestsDir)).toEqual([]);
+  });
+
+  it("names the relay: this node, the script, the folders and the id", () => {
+    const { c } = makeRun();
+    expect(relayTarget(c, "b".repeat(32))).toEqual({ cmd: process.execPath, args: [c.relayScript, "relay", c.requestsDir, c.resultsDir, "b".repeat(32)] });
+  });
+});
+
+describe("the decisions of a run container, each on its own", () => {
+  it("refuses the default image only when runs are on", () => {
+    expect(ConfigSchema.parse({}).containers.image).toBe(DEFAULT_CONTAINER_IMAGE);
+    expect(containerImageRefusal({ runs: "on", image: DEFAULT_CONTAINER_IMAGE })).toMatch(/default/);
+    expect(containerImageRefusal({ runs: "on", image: "example.invalid/scf:1" })).toBeUndefined();
+    expect(containerImageRefusal({ runs: "off", image: DEFAULT_CONTAINER_IMAGE })).toBeUndefined();
+  });
+
+  it("refuses a sandboxed shell step with its own image only inside a container", () => {
+    expect(containerStepRefusal({ type: "shell", sandbox: true }, "node:22-slim", true)).toMatch(/own Docker image/);
+    expect(containerStepRefusal({ type: "shell", sandbox: true }, "node:22-slim", false)).toBeUndefined();
+    expect(containerStepRefusal({ type: "shell", sandbox: false }, "node:22-slim", true)).toBeUndefined();
+    expect(containerStepRefusal({ type: "claude", sandbox: true }, "node:22-slim", true)).toBeUndefined();
+  });
+
+  it("refuses a step that names the run's home or sign-in folder, and allows a folder that only starts the same", () => {
+    const { runDir, c } = makeRun();
+    const cwd = c.roots[0]!.host;
+    expect(() => stepRequest(c, "a".repeat(32), input({ cwd, env: { CODEX_HOME: join(runDir, "home", ".codex") } }))).toThrow(/folder of the run/);
+    expect(() => stepRequest(c, "a".repeat(32), input({ cwd, env: { KEY: join(runDir, "sign-in", "k") } }))).toThrow(/folder of the run/);
+    expect(() => stepRequest(c, "a".repeat(32), input({ cwd, env: { OTHER: join(runDir, "homework") } }))).not.toThrow();
+  });
+});
+
+describe("containerRunRefusal", () => {
+  const ok = (runDir: string) => ({ workspace: undefined, flowDef: { workspace: "empty" as const }, workdir: join(runDir, "workspace"), runDir });
+  it("lets a workspace: empty run in its own workspace through", () => {
+    expect(containerRunRefusal(ok("/r/a") as never)).toBeUndefined();
+    expect(containerRunRefusal({ ...ok("/r/a"), workdir: "/r/a/workspace/sub" } as never)).toBeUndefined();
+  });
+
+  it("refuses a team's run, a held workspace, inplace and worktree flows, and a folder outside the workspace", () => {
+    expect(containerRunRefusal({ ...ok("/r/a"), workspace: "team1" } as never)).toMatch(/team/);
+    expect(containerRunRefusal({ ...ok("/r/a"), flowDef: { workspace: "inplace" } } as never)).toMatch(/"inplace"/);
+    expect(containerRunRefusal({ ...ok("/r/a"), flowDef: { workspace: "worktree" } } as never)).toMatch(/"worktree"/);
+    expect(containerRunRefusal({ ...ok("/r/a"), workdir: "/somewhere/else" } as never)).toMatch(/not inside its workspace/);
+    expect(containerRunRefusal({ ...ok("/r/a"), workdir: "/r/a/workspace2" } as never)).toMatch(/not inside its workspace/);
+  });
+});
+
+/** A container service of one run, answered from memory. */
+function fakeService(over: { state?: "absent" | "running"; startFails?: boolean; startLosesAnswer?: boolean; ready?: string | null; readyLateMs?: number; stopFails?: boolean; statusThrows?: boolean; onStart?: () => Promise<void> } = {}) {
+  const calls: string[] = [];
+  const runDirRef: { dir?: string } = {};
+  let present = over.state === "running";
+  const client: ContainerClient = {
+    async request(req: ContainerRequest, o): Promise<ContainerResponse> {
+      calls.push(req.op);
+      if (req.op === "status") {
+        if (over.statusThrows) throw new Error("Cannot reach the container service: ENOENT");
+        return { ok: true, state: present ? "running" : "absent" };
+      }
+      if (req.op === "stop") {
+        if (over.stopFails) return { ok: false, error: "docker failed: busy" };
+        present = false;
+        return { ok: true, state: "stopped" };
+      }
+      if (req.op === "start") {
+        present = true;
+        if (over.onStart) await over.onStart();
+        if (o?.signal?.aborted) throw new Error("The request to the container service was cancelled.");
+        if (over.startFails) return { ok: false, error: "docker failed: no image" };
+        if (over.startLosesAnswer) throw new Error("The container service did not answer in time.");
+        // the runner writes `ready` when it starts: `readyLateMs` puts that after the answer of the start, as a real container does
+        const write = (): void => {
+          if (over.ready !== null && runDirRef.dir) writeFileSync(join(runDirRef.dir, "container", "results", "ready"), over.ready ?? '{"protocol":1}');
+        };
+        if (over.readyLateMs) setTimeout(write, over.readyLateMs);
+        else write();
+        return { ok: true, state: "running" };
+      }
+      return { ok: true };
+    },
+  };
+  return { client, calls, runDirRef, isPresent: () => present };
+}
+
+describe("startRunContainer", () => {
+  const start = (runDir: string, svc: ReturnType<typeof fakeService>, over: Record<string, unknown> = {}) => {
+    svc.runDirRef.dir = runDir;
+    const summary = { runId: "r1", runDir, containerStarts: undefined as { at: string; ms: number }[] | undefined };
+    const logs: string[] = [];
+    return { summary, logs, done: startRunContainer({ client: svc.client, summary, log: (l) => logs.push(l), readyMs: 150, pollMs: 5, toolsDir: join(root, "tools"), hooksDir: join(root, "hooks"), ...over }) };
+  };
+
+  it("makes the folders, starts, waits for the runner, and records the start time", async () => {
+    const { runDir } = makeRun();
+    rmSync(join(runDir, "container"), { recursive: true });
+    const svc = fakeService();
+    const s = start(runDir, svc);
+    const c = await s.done;
+    expect(svc.calls).toEqual(["status", "start"]);
+    expect(c.requestsDir).toBe(join(runDir, "container", "requests"));
+    expect(statSync(c.requestsDir).mode & 0o777).toBe(0o700);
+    expect(s.summary.containerStarts).toHaveLength(1);
+    expect(Number.isInteger(s.summary.containerStarts?.[0]?.ms)).toBe(true);
+    expect(s.logs.join("\n")).toMatch(/run container started in \d+ ms/);
+  });
+
+  it("keeps the last 50 start times", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService();
+    const s = start(runDir, svc);
+    s.summary.containerStarts = Array.from({ length: 50 }, (_, i) => ({ at: "t", ms: i }));
+    await s.done;
+    expect(s.summary.containerStarts).toHaveLength(50);
+    expect(s.summary.containerStarts?.[0]?.ms).toBe(1);
+  });
+
+  it("removes a container of a crashed process first, then deletes the old exchange files, then starts", async () => {
+    const { runDir } = makeRun();
+    writeFileSync(join(runDir, "container", "requests", "old.json"), "secret-like-old-request");
+    const svc = fakeService({ state: "running" });
+    const s = start(runDir, svc);
+    await s.done;
+    expect(svc.calls).toEqual(["status", "stop", "start"]);
+    expect(existsSync(join(runDir, "container", "requests", "old.json"))).toBe(false);
+  });
+
+  it("keeps the old files and starts nothing when the leftover cannot be removed", async () => {
+    const { runDir } = makeRun();
+    writeFileSync(join(runDir, "container", "requests", "old.json"), "x");
+    const svc = fakeService({ state: "running", stopFails: true });
+    await expect(start(runDir, svc).done).rejects.toThrow(/did not answer: busy|busy/);
+    expect(svc.calls).toEqual(["status", "stop"]);
+    expect(existsSync(join(runDir, "container", "requests", "old.json"))).toBe(true);
+  });
+
+  it("fails with the hint when the service cannot be reached", async () => {
+    const { runDir } = makeRun();
+    await expect(start(runDir, fakeService({ statusThrows: true })).done).rejects.toThrow(new RegExp(RUN_CONTAINER_HINT.replace(/[`()]/g, "\\$&")));
+  });
+
+  it("asks status and stop when the start fails, and leaves no container", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ startFails: true });
+    await expect(start(runDir, svc).done).rejects.toThrow(/could not be started: docker failed: no image/);
+    expect(svc.calls).toEqual(["status", "start", "status", "stop"]);
+    expect(svc.isPresent()).toBe(false);
+    expect(existsSync(join(runDir, "container"))).toBe(false);
+  });
+
+  it("removes a container whose start answer was lost", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ startLosesAnswer: true });
+    await expect(start(runDir, svc).done).rejects.toThrow(/did not answer in time/);
+    expect(svc.isPresent()).toBe(false);
+  });
+
+  it("removes the container when the run is cancelled during the start, and says it was cancelled", async () => {
+    const { runDir } = makeRun();
+    const controller = new AbortController();
+    const svc = fakeService({ onStart: async () => controller.abort() });
+    await expect(start(runDir, svc, { signal: controller.signal }).done).rejects.toThrow(/cancelled/);
+    expect(svc.isPresent()).toBe(false);
+  });
+
+  it("gives the runner its full wait after a slow start, not from before it (an image pull)", async () => {
+    const { runDir } = makeRun();
+    // the start answers after 300 ms; the runner writes `ready` 100 ms after that. The wait of 200 ms counts from the answer.
+    const svc = fakeService({ onStart: () => new Promise((r) => setTimeout(r, 300)), readyLateMs: 100 });
+    const c = await start(runDir, svc, { readyMs: 200 }).done;
+    expect(c.runId).toBe("r1");
+  });
+
+  it("fails with the restart hint when the container has no step runner (no ready file)", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ ready: null });
+    await expect(start(runDir, svc).done).rejects.toThrow(/did not start in time.*scf containers/);
+    expect(svc.isPresent()).toBe(false);
+  });
+
+  it("fails with the restart hint for a runner of another protocol", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ ready: '{"protocol":2}' });
+    await expect(start(runDir, svc).done).rejects.toThrow(/another version.*scf containers/);
+    expect(svc.isPresent()).toBe(false);
+  });
+
+  it("does not read a ready file that is a link", async () => {
+    const { runDir } = makeRun();
+    const target = join(root, "ready-target");
+    writeFileSync(target, '{"protocol":1}');
+    const svc = fakeService({ ready: null, onStart: async () => (await import("node:fs")).symlinkSync(target, join(runDir, "container", "results", "ready")) });
+    await expect(start(runDir, svc).done).rejects.toThrow(/did not start in time/);
+  });
+});
+
+describe("stopRunContainer", () => {
+  it("removes the container and then the exchange folders", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ state: "running" });
+    const logs: string[] = [];
+    await stopRunContainer({ client: svc.client, summary: { runId: "r1", runDir }, log: (l) => logs.push(l) });
+    expect(svc.calls).toEqual(["stop"]);
+    expect(existsSync(join(runDir, "container"))).toBe(false);
+    expect(logs).toEqual([]);
+  });
+
+  it("keeps the folders and logs when the container cannot be removed, and never throws", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ state: "running", stopFails: true });
+    const logs: string[] = [];
+    await stopRunContainer({ client: svc.client, summary: { runId: "r1", runDir }, log: (l) => logs.push(l) });
+    expect(existsSync(join(runDir, "container", "requests"))).toBe(true);
+    expect(logs.join("\n")).toMatch(/could not be removed/);
+  });
+
+  it("counts a container that is absent after a failed stop as gone", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ state: "absent", stopFails: true });
+    await stopRunContainer({ client: svc.client, summary: { runId: "r1", runDir }, log: () => {} });
+    expect(existsSync(join(runDir, "container"))).toBe(false);
+  });
+
+  it("does not throw when the service cannot be reached", async () => {
+    const { runDir } = makeRun();
+    const client: ContainerClient = { request: () => Promise.reject(new Error("Cannot reach the container service")) };
+    const logs: string[] = [];
+    await stopRunContainer({ client, summary: { runId: "r1", runDir }, log: (l) => logs.push(l) });
+    expect(logs.join("\n")).toMatch(/Cannot reach/);
+    expect(existsSync(join(runDir, "container"))).toBe(true);
+  });
+});

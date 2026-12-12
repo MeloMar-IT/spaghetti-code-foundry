@@ -6304,6 +6304,27 @@ To try a blocked commit again, run `scf update retry` (or `scf update retry <com
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
+### Run every step in a run container
+
+Off by default: runs use the steps as before. With **`containers.runs: on`** (Settings → **Run every step in a container**), every step of a run (agent steps and shell steps) runs in one container made for that run, so runs cannot touch each other, the server or the host.
+
+To turn it on:
+
+1. Run the container service on this computer: `scf containers` (see the command table in chapter 9). It needs Docker and must stay running.
+2. Set **Run container image** (`containers.image`) to the Foundry server image, the one that has git, `gh`, Claude Code and Codex. The default `node:22-slim` has none of them, so runs refuse to start while it is set.
+3. Set `containers.runs` to `on`.
+
+What happens then:
+
+- Before the first step, the server asks the service to start the run's container; after the run ends (done, failed, stopped or waiting), it stops the container. A run that waits for you has no container while it waits; when you resume it, it gets a new container with the same workspace.
+- The time to start the container is shown on the run page ("run container started in N ms").
+- The engine, `run.json`, the logs and the evidence stay on the server. Only the workspace is writable inside the container.
+- A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image. It fails with the reason; set `containers.runs` to `off` to run it as before.
+- A shell step with its own Docker image (`sandbox.docker_image` in the flow) fails at once with a message, because a container cannot start another container. Remove the image from the step, or turn `containers.runs` off.
+- Limits (`containers.memory_mb`, `containers.cpus`, `containers.max_minutes`) apply to the run's container as before.
+
+Nothing has been run against a real Docker Engine yet, so check the first run on your machine.
+
 ### Running in a container
 
 The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
@@ -10676,7 +10697,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
 | `scf monitor steps [days]` | Print the measures of each flow and step over the last days (default 7, at most 90): runs, failed runs with their kind, median and longest time, waits for a test slot, time paused, time lost to the network, retries and peak memory. Reads `step-stats*.jsonl` in the data folder only; works when the server is not running |
 | `scf monitor changes [days]` | Print whether each recent change of a repository watcher's settings made the steps better or worse (default 30 days, at most 90): the failed share, the median time and the slot wait before and after, over a period that fits the setting. The answer is "unclear" when there are too few steps, the steps are not the same, step lines of the period are lost or damaged, or a run has no queue time in its id. Reads local files only; works when the server is not running |
-| `scf containers` | Start the container service in the foreground (Ctrl-C stops it; containers keep running). It is the only part that talks to Docker, listens on a Unix socket `containers/service.sock` in the data folder (only your account can use it) and has no network port. Not available inside the Compose container, on Windows or as root. Nothing uses it yet, so runs do not change |
+| `scf containers` | Start the container service in the foreground (Ctrl-C stops it; containers keep running). It is the only part that talks to Docker, listens on a Unix socket `containers/service.sock` in the data folder (only your account can use it) and has no network port. Not available inside the Compose container, on Windows or as root. With `containers.runs: on`, every step of a run runs in a container that this service starts; with `off` (the default), runs do not use it |
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |

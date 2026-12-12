@@ -1,4 +1,5 @@
 import { dockerCommand, hookMounts, type ExtraMount, type LineScan } from "../engine/guards.js";
+import type { StepContainer } from "../containers/run-steps.js";
 import { AnsiStripper, scanSplitter, TailText } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
@@ -59,6 +60,8 @@ export async function runShell(o: {
   meter?: ProcessMeter;
   /** Where test-slot records its waits: the time limit does not count them. */
   slotWaits?: SlotWaitWatch;
+  /** Run the command in the run container (#1451). */
+  container?: StepContainer;
 }):Promise<ShellRunResult> {
   const env: NodeJS.ProcessEnv = { ...NO_COLOR_ENV, ...o.env };
   let cmd = "/bin/sh";
@@ -90,6 +93,7 @@ export async function runShell(o: {
     priority: o.priority,
     meter: o.meter,
     slotWaits: o.slotWaits,
+    container: o.container,
   });
   const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs, ...(res.slotWait.pausedMs ? { pausedMs: res.slotWait.pausedMs } : {}) } : {};
   const { output, stderr, scanned, truncated: cut } = shown.end();

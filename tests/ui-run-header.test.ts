@@ -83,6 +83,20 @@ describe("pure helpers", () => {
     expect(rh.headerFacts(base({}), { now: NOW }).some((f: any) => f.key === "envRestarts")).toBe(false);
   });
 
+  it("containerStartText: one start, several starts, and values that are missing or bad (#1451)", () => {
+    expect(rh.containerStartText([{ at: "t", ms: 840 }])).toBe("run container started in 840 ms");
+    expect(rh.containerStartText([{ at: "t", ms: 840 }, { at: "t", ms: 0 }])).toBe("run container started 2 times, last in 0 ms");
+    expect(rh.containerStartText([{ ms: 5 }, { ms: "x" }, { ms: -1 }, { ms: 1.5 }, null])).toBe("run container started in 5 ms");
+    for (const bad of [undefined, null, [], "x", {}, [{ ms: "7" }], [null]]) expect(rh.containerStartText(bad)).toBe("");
+  });
+
+  it("headerFacts: the container start time is for an administrator only", () => {
+    const s = base({ containerStarts: [{ at: "t", ms: 12 }] });
+    expect(rh.headerFacts(s, { now: NOW }).some((f: any) => f.key === "container")).toBe(false);
+    expect(rh.headerFacts(s, { admin: true, now: NOW }).find((f: any) => f.key === "container")?.text).toBe("run container started in 12 ms");
+    expect(rh.headerFacts(base({}), { admin: true, now: NOW }).some((f: any) => f.key === "container")).toBe(false);
+  });
+
   it("headerFacts: the keys per role", () => {
     const s = base({ resumes: 2, owner: "u1", totalCostUsd: 1.5, workdir: "/w" });
     expect(rh.headerFacts(s, { now: NOW }).map((f: any) => f.key)).toEqual(["work", "branch", "started", "duration", "resumes"]);

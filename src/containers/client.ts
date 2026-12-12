@@ -6,8 +6,11 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 15 * 60_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 
-/** Sends one request to the container service and returns its answer. The request is checked first; the answer too. */
-export async function containerRequest(socketPath: string, req: ContainerRequest, o?: { timeoutMs?: number }): Promise<ContainerResponse> {
+/**
+ * Sends one request to the container service and returns its answer. The request is checked first; the answer too.
+ * An aborted `signal` closes the connection and rejects (the service may still have done the work: ask `status` after it).
+ */
+export async function containerRequest(socketPath: string, req: ContainerRequest, o?: { timeoutMs?: number; signal?: AbortSignal }): Promise<ContainerResponse> {
   const checked = ContainerRequestSchema.parse(req);
   const timeoutMs = o?.timeoutMs ?? (checked.op === "start" ? START_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   return new Promise<ContainerResponse>((resolve, reject) => {
@@ -18,10 +21,14 @@ export async function containerRequest(socketPath: string, req: ContainerRequest
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      o?.signal?.removeEventListener("abort", onAbort);
       socket.destroy();
       fn();
     };
+    const onAbort = (): void => finish(() => reject(new Error("The request to the container service was cancelled.")));
     const timer = setTimeout(() => finish(() => reject(new Error("The container service did not answer in time."))), timeoutMs);
+    if (o?.signal?.aborted) onAbort();
+    else o?.signal?.addEventListener("abort", onAbort, { once: true });
     socket.setEncoding("utf8");
     socket.on("connect", () => socket.write(`${JSON.stringify(checked)}\n`));
     socket.on("data", (chunk: string) => {

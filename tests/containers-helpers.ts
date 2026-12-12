@@ -123,6 +123,10 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
   const data = join(root, `t${seq++}`, "data");
   const runDir = join(data, "runs", "r1");
   mkdirSync(join(runDir, "workspace"), { recursive: true });
+  // the exchange folders the engine makes before it asks for a start, and the tools and hooks folders of the mounts
+  for (const sub of ["requests", "results"]) mkdirSync(join(runDir, "container", sub), { recursive: true });
+  const toolsDir = join(root, `t${seq - 1}`, "tools");
+  mkdirSync(toolsDir, { recursive: true });
   writeFileSync(join(runDir, "run.json"), "{}");
   const mem = memoryDocker();
   const logs: string[] = [];
@@ -133,8 +137,9 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
     socketPath: join(data, "containers", "service.sock"),
     dataDir: data,
     runsDir: join(data, "runs"),
+    toolsDir,
     installId: INSTALL,
-    config: () => ({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, ...config }),
+    config: () => ({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", ...config }),
     docker: mem.exec,
     log: (l) => logs.push(l),
     uid: 501,

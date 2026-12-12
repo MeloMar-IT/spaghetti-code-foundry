@@ -197,6 +197,8 @@ export interface RunSummary {
   retryStep?: string;
   /** The last 50 resumes (when, and the step each restarted at); the monitor reads it to find restart loops. */
   resumeLog?: { at: string; from: string }[];
+  /** When each run container was started and how long it took in ms, the last 50 (#1451). */
+  containerStarts?: { at: string; ms: number }[];
   /** Process that last started or resumed the run. */
   pid?: number;
   /** When the top-level step in `state.next` started; only while that step runs. */

@@ -42,6 +42,8 @@ import { explainFailure } from "../failure-explain.js";
 import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
+import { containersSocket } from "../containers/requests.js";
+import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { lockRoot, markRunning, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
@@ -87,6 +89,9 @@ interface CommonOptions {
   runsDir: string;
   claudeBin?: string;
   codexBin?: string;
+  /** Tests only: the container service client and how the run container is started (default: the service's socket). */
+  containerClient?: ContainerClient;
+  containerStart?: Partial<Pick<StartDeps, "readyMs" | "pollMs" | "commands" | "toolsDir" | "hooksDir">>;
   /** Evals only: folders put first on the PATH of every step (a suite's fake `gh`). */
   pathPrefix?: string[];
   signal?: AbortSignal;
@@ -521,7 +526,14 @@ async function drive(
   const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
-  const sandbox = runSandbox(summary, config);
+  // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
+  // have a container fails here, before its first step; it never runs on the host while the setting is on (#1451).
+  const inContainer = runContainersOn(config);
+  const noContainer = inContainer ? containerRunRefusal(summary) : undefined;
+  if (noContainer) return finish(summary, opts, config, { outcome: "failed", reason: noContainer, next: summary.state.next, lastOutput: "" });
+  const noImage = inContainer ? containerImageRefusal(config.containers) : undefined;
+  if (noImage) return finish(summary, opts, config, { outcome: "failed", reason: noImage, next: summary.state.next, lastOutput: "" });
+  const sandbox = inContainer ? "off" : runSandbox(summary, config);
   if (typeof sandbox === "object") return finish(summary, opts, config, { outcome: "failed", reason: sandbox.refused, next: summary.state.next, lastOutput: "" });
   // a key folder that an interrupted run left behind is removed before anything runs; one that stays blocks the run
   if (!removeSignInDir(summary.runDir)) return finish(summary, opts, config, { outcome: "failed", reason: SIGN_IN_NOT_REMOVED, next: summary.state.next, lastOutput: "" });
@@ -696,11 +708,26 @@ async function drive(
   if (!marker) log("! the running marker could not be written; area locks of this run follow its run.json");
   let result: LoopResult;
   if (!resume) engine.evidence?.started(summary);
+  const client = opts.containerClient ?? socketClient(containersSocket(process.env.FACTORY_HOME ?? factoryHome()));
+  let box: StepContainer | undefined;
   try {
+    // the container starts inside the try whose finally removes it: a failure while starting or saving cannot leave one behind
+    if (inContainer) {
+      try {
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, ...opts.containerStart });
+      } catch (e) {
+        if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
+        return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
+      }
+      engine.container = box;
+      save();
+    }
     result = await loop(engine, scope, resume?.startAt ?? null, opts.runsDir, userLeft, projectLeft);
   } catch (e) {
     result = { outcome: "failed", reason: `internal error: ${(e as Error).message}`, next: summary.state.next, lastOutput: "" };
   } finally {
+    // the container goes before the run is marked as no longer running; a run another process took over keeps its container
+    if (box && !lost()) await stopRunContainer({ client, summary, log });
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
   result = completeRun(policy, evidence, result, summary.totalCostUsd, log);

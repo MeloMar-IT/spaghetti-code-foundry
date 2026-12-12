@@ -454,11 +454,12 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     meter: o.meter,
     slotWaits: o.slotWaits,
     priority: engine.config.governor.priority,
+    container: engine.container,
     signal: engine.signal,
     resumeSessionId: resumeId,
     onProgress: (m: string) => engine.log(`    · ${m}`),
   };
-  engine.log(`    · agent ${t.label}`);
+  engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -586,7 +587,8 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     return { ok: false, output: iso.refused, error: iso.refused };
   }
   // A user's run is held by an OS sandbox profile (the same refusal and setting as a shell step).
-  const sb = runSandbox(engine.summary, config);
+  // in a run container the container holds the step: no OS sandbox and none of its refusals (#1451)
+  const sb = engine.container ? "off" : runSandbox(engine.summary, config);
   if (typeof sb === "object") {
     engine.accessFailed = true;
     return { ok: false, output: sb.refused, error: sb.refused };

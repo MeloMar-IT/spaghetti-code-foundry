@@ -175,8 +175,18 @@ export function headerFacts(s, { admin = false, names = null, now = Date.now() }
     const owner = ownerText(s?.owner, names);
     if (owner) out.push({ key: "owner", label: "Owner", text: owner });
     out.push({ key: "cost", label: "Cost", text: money(s?.totalCostUsd) });
+    const container = containerStartText(s?.containerStarts);
+    if (container) out.push({ key: "container", label: "", text: container });
   }
   return out;
+}
+
+/** The start times of the run containers (#1451) in one sentence, or "" when there is none. */
+export function containerStartText(starts) {
+  const ok = (Array.isArray(starts) ? starts : []).filter((x) => x && Number.isInteger(x.ms) && x.ms >= 0);
+  if (!ok.length) return "";
+  const last = ok.at(-1).ms;
+  return ok.length === 1 ? `run container started in ${last} ms` : `run container started ${ok.length} times, last in ${last} ms`;
 }
 
 const KINDS = { "act-approve": "approve", "act-reject": "reject", "act-resume": "retry", "act-cancel": "cancel" };

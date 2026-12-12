@@ -3,6 +3,7 @@ import { accessSync, constants, createWriteStream, statSync } from "node:fs";
 import { getPriority } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { relayTarget, writeStepRequest, type StepContainer } from "../containers/run-steps.js";
 import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
@@ -69,6 +70,11 @@ export interface ProcessOptions {
   slotWaits?: SlotWaitWatch;
   /** Start the command (and so its children) at this priority, behind `nice` and `taskpolicy` outside any sandbox. Unset or "normal": as it is. */
   priority?: RunPriority;
+  /**
+   * Run the command in the run container (#1451): the request is written to the container's request folder and a relay process
+   * copies the output back and gives the exit code. No priority wrapper and no sandbox profile: the container holds the step.
+   */
+  container?: StepContainer;
 }
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -277,6 +283,7 @@ export function busyPriority(p: RunPriority | undefined, busy: boolean): RunPrio
 
 /** Spawn a process, tee stdout/stderr into a log file, and collect output. While busy mode holds, a process with a priority starts at background. */
 export async function runProcess(cmd: string, args: string[], given: ProcessOptions): Promise<ProcessResult> {
+  if (given.container) return startProcess(cmd, args, { ...given, priority: undefined, sandboxProfile: undefined }, undefined);
   const priority = busyPriority(given.priority, busyHolds());
   const opts: ProcessOptions = priority === given.priority ? given : { ...given, priority };
   let machine: PriorityMachine | undefined;
@@ -311,15 +318,26 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     } catch (e) {
       return reject(e);
     }
+    // a step in the run container: its request is written first; a request that cannot be written fails the step
+    let relay: { cmd: string; args: string[] } | undefined;
+    if (opts.container) {
+      try {
+        relay = relayTarget(opts.container, writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" }));
+      } catch (e) {
+        return reject(e);
+      }
+    }
     const log = createWriteStream(opts.logFile, { flags: "a" });
     let logError: NodeJS.ErrnoException | undefined;
     const grouped = Boolean(opts.ownGroup || opts.groupKill);
     const wrapped = Boolean(machine && priorityPrefix(opts.priority, machine).length);
-    const target = spawnTarget(cmd, args, opts.sandboxProfile, opts.priority, machine);
+    const target = relay ?? spawnTarget(cmd, args, opts.sandboxProfile, opts.priority, machine);
+    // the relay waits for the runner in the container to end a step that was asked to stop (up to 8 s), so it is not killed before
+    const graceMs = opts.container ? 9000 : 5000;
     // stdio is "pipe" for all three, so the streams exist
     const child = localExecutor.start(target, {
       cwd: opts.cwd,
-      env: mergeEnv(opts.env, opts.cleanEnv),
+      env: opts.container ? {} : mergeEnv(opts.env, opts.cleanEnv),
       stdio: ["pipe", "pipe", "pipe"],
       ...(grouped ? { detached: true } : {}),
     }) as ChildProcessWithoutNullStreams;
@@ -385,7 +403,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       killedAt ||= Date.now();
       logPace.release(); // a paused stream would never end, and the step would never close
       if (!killTimer) {
-        killTimer = setTimeout(hardKill, 5000);
+        killTimer = setTimeout(hardKill, graceMs);
         if (!grouped) killTimer.unref(); // a group is waited for, so its timer must stay
       }
       // before the group goes: the children that left it still point to their parents
@@ -409,7 +427,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       let hard = 0;
       while (groupAlive(pid) || anyPidAlive(extra)) {
         const now = Date.now();
-        if (!hard && now - killedAt >= 5000) {
+        if (!hard && now - killedAt >= graceMs) {
           signalTree("SIGKILL");
           hard = now + 1000;
         }
@@ -527,6 +545,6 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     };
 
     child.stdin.on("error", () => {}); // process may exit before reading stdin
-    child.stdin.end(opts.stdin ?? "");
+    child.stdin.end(opts.container ? "" : (opts.stdin ?? "")); // the input of a container step is in its request file
   });
 }
