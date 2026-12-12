@@ -1232,7 +1232,7 @@ export const RUN_IN_ARCHIVE = "RUN_IN_ARCHIVE: this run was moved to runs-archiv
 export const runsArchiveDir = (runsDir: string): string => join(dirname(runsDir), RUNS_ARCHIVE_DIR);
 
 /** The archive folder when it is a real folder (a link is never followed), else undefined. */
-function runsArchiveIn(runsDir: string): string | undefined {
+export function runsArchiveIn(runsDir: string): string | undefined {
   const a = runsArchiveDir(runsDir);
   return isRealDir(a) ? a : undefined;
 }

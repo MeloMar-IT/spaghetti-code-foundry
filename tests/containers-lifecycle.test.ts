@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { containerRequest } from "../src/containers/client.js";
 import { containerName } from "../src/containers/args.js";
-import { containersCommand, startContainerService } from "../src/containers/service.js";
-import { INSTALL, NAME, harness, hold, makeRoot } from "./containers-helpers.js";
+import { containersCommand } from "../src/containers/command.js";
+import { startContainerService } from "../src/containers/service.js";
+import { INSTALL, NAME, addRun, drive, harness, hold, makeRoot } from "./containers-helpers.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -26,6 +27,8 @@ describe("start-up", () => {
     h.mem.boxes.set(containerName(INSTALL, "gone"), { id: "g", status: "exited", labels: label(99_999_999) });
     h.mem.boxes.set(containerName(INSTALL, "late"), { id: "l", status: "running", labels: label(5_000) });
     h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label(10_050) });
+    drive(h.runDir);
+    drive(addRun(h, "late"));
     const svc = await startContainerService(h.o);
     closers.push(() => svc.close());
     expect([...h.mem.boxes.keys()].sort()).toEqual([NAME, containerName(INSTALL, "late")].sort());
@@ -42,6 +45,7 @@ describe("start-up", () => {
   it("answers no request before the containers are reconciled", async () => {
     const h = harness(root);
     h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": String(Date.now() + 60_000) } });
+    drive(h.runDir);
     const list = hold(h.mem, "ps");
     const starting = startContainerService(h.o);
     await list.arrived;
@@ -55,12 +59,55 @@ describe("start-up", () => {
     expect(h.mem.boxes.has(NAME)).toBe(true);
   });
 
+  it("fails and leaves no socket or lock when a container cannot be read", async () => {
+    const h = harness(root);
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": "1" } });
+    h.mem.fail.add("inspect");
+    await expect(startContainerService(h.o)).rejects.toThrow(/Cannot read a container/);
+    expect(existsSync(h.o.socketPath)).toBe(false);
+    expect(existsSync(join(h.o.socketPath, "..", "service.lock"))).toBe(false);
+  });
+
   it("fails and leaves no socket or lock when the containers cannot be listed", async () => {
     const h = harness(root);
     h.mem.fail.add("ps");
     await expect(startContainerService(h.o)).rejects.toThrow(/Cannot list/);
     expect(existsSync(h.o.socketPath)).toBe(false);
     expect(existsSync(join(h.o.socketPath, "..", "service.lock"))).toBe(false);
+  });
+});
+
+describe("the periodic sweep", () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
+  afterEach(() => vi.useRealTimers());
+
+  it("removes a container whose run is not active, while the service runs", async () => {
+    const h = harness(root, { sweepMs: 1000 });
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": String(Date.now() + 60_000) } });
+    await vi.advanceTimersByTimeAsync(1000);
+    await h.waitFor("orphan-removed");
+    expect(h.mem.boxes.has(NAME)).toBe(false);
+  });
+
+  it("does not set the timer again when the service closes during a sweep", async () => {
+    const h = harness(root, { sweepMs: 1000 });
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close()); // registered at once, so a failure below cannot leak the service
+    const list = hold(h.mem, "ps");
+    await vi.advanceTimersByTimeAsync(1000); // the periodic sweep starts and waits for docker
+    await list.arrived;
+    const closing = svc.close();
+    list.release();
+    await closing;
+    h.mem.gate.delete("ps");
+    const before = h.mem.calls.filter((c) => c[0] === "ps").length;
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": "1" } });
+    await vi.advanceTimersByTimeAsync(10_000); // well past the next sweep: none may run
+    expect(h.mem.calls.filter((c) => c[0] === "ps").length).toBe(before);
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 

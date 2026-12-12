@@ -1,11 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { dataHome } from "./auth/store.js";
 import { prunePlanRecords } from "./skills/plan-record.js";
 import { unlockRunContext } from "./engine/run-context.js";
 import { removeReferences } from "./engine/reference-repos.js";
-import { listAllRunIds, loadRun, type RunSummary } from "./engine/state.js";
+import { runDriverHolder } from "./engine/run-driver.js";
+import { restartInterrupted } from "./engine/running.js";
+import { RUN_ID_RE, allRunsDirs, listAllRunIds, loadRun, runFile, type RunSummary } from "./engine/state.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "./evidence/version.js";
 
 export interface CleanOptions {
@@ -104,6 +106,58 @@ function removeWorkspace(s: RunSummary) {
   }
 }
 
+const isRealDir = (p: string): boolean => {
+  try {
+    return lstatSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** True when nothing is at `p` (not even a broken link); any other error says "unknown", so it is false. */
+function missing(p: string): boolean {
+  try {
+    lstatSync(p);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/**
+ * The workspace of a run folder that has no run.json (the run no longer exists) goes when it is older than the limit and no
+ * live driver holds the folder. Links are never followed; a failed removal is not listed as removed and is tried again later.
+ */
+function cleanLeftWorkspaces(o: CleanOptions, cutoff: number, res: CleanResult): void {
+  for (const base of allRunsDirs(o.runsDir)) {
+    let names: string[];
+    try {
+      names = readdirSync(base);
+    } catch {
+      continue;
+    }
+    for (const id of names) {
+      if (id.startsWith(".") || !RUN_ID_RE.test(id)) continue;
+      const dir = join(base, id);
+      const ws = join(dir, "workspace");
+      try {
+        if (!isRealDir(dir) || !missing(runFile(dir)) || !isRealDir(ws)) continue;
+        if (lstatSync(ws).mtimeMs > cutoff) continue;
+        if (o.isActive?.(id) || runDriverHolder(dir) !== undefined) {
+          res.kept.push({ runId: id, why: "running" });
+          continue;
+        }
+        const mb = sizeMb(ws);
+        if (!o.dryRun) rmSync(ws, { recursive: true, force: true });
+        res.freedMb += mb;
+        res.workspaces.push(ws);
+      } catch {
+        res.kept.push({ runId: id, why: "its workspace could not be removed" });
+      }
+    }
+  }
+}
+
 /**
  * Free disk space from old runs. Workspaces inside the run dir (worktrees and clones)
  * are removed; in-place runs never touch the repo. Branches are kept.
@@ -127,6 +181,10 @@ export function cleanRuns(o: CleanOptions): CleanResult {
       res.kept.push({ runId: id, why: `${s.status} (can be resumed)` });
       continue;
     }
+    if (restartInterrupted(s) && !o.includePaused) {
+      res.kept.push({ runId: id, why: "interrupted (can be resumed)" });
+      continue;
+    }
     const ownWorkspace = !!s.workdir && s.workdir.startsWith(dir) && existsSync(s.workdir);
     if (o.purge) {
       res.freedMb += sizeMb(dir);
@@ -147,6 +205,7 @@ export function cleanRuns(o: CleanOptions): CleanResult {
       if (o.dryRun || removeEvidence(dir)) res.evidence.push(id);
     }
   }
+  cleanLeftWorkspaces(o, cutoff, res);
   const home = o.planRecordsHome ?? (resolve(o.runsDir) === resolve(join(dataHome(), "runs")) ? dataHome() : undefined);
   if (o.purge && home) {
     try {
