@@ -194,6 +194,105 @@ describe("sweepContainers", () => {
   });
 });
 
+describe("the proxies and run networks of the sweep (#1468)", () => {
+  const PROXY = `${NAME}.egress`;
+  const EGRESS_NET = `scf-${INSTALL.slice(0, 12)}.egress`;
+  const net = (labels: Record<string, string> = {}) => ({
+    internal: true,
+    driver: "bridge",
+    labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.role": "run", ...labels },
+    options: { "com.docker.network.bridge.inhibit_ipv4": "true" },
+  });
+  /** A run that has a proxy, a network and the shared egress network, and no run container. */
+  const leftover = (h: ReturnType<typeof harness>) => {
+    h.mem.boxes.set(PROXY, { id: "p", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.role": "egress" }, networks: [NAME] });
+    h.mem.networks.set(NAME, net());
+    h.mem.networks.set(EGRESS_NET, { internal: false, driver: "bridge", labels: { "scf.install": INSTALL, "scf.role": "egress" }, options: { "com.docker.network.bridge.enable_icc": "false" } });
+  };
+
+  it("removes the proxy and the network of an undriven run with no container, and never the egress network", async () => {
+    const h = make();
+    leftover(h);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.size).toBe(0);
+    expect([...h.mem.networks.keys()]).toEqual([EGRESS_NET]);
+    expect(h.logs.join("\n")).toMatch(/removed the proxy and network of run r1/);
+  });
+
+  it("keeps the proxy and the network of a driven run", async () => {
+    const h = make();
+    leftover(h);
+    drive(h.runDir);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(PROXY)).toBe(true);
+    expect(h.mem.networks.has(NAME)).toBe(true);
+  });
+
+  it("keeps them while the run has a container, and removes both when the run is no longer driven", async () => {
+    const h = make();
+    leftover(h);
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label(), networks: [NAME] });
+    drive(h.runDir);
+    await sweepContainers(h.o, h.st);
+    expect([...h.mem.boxes.keys()].sort((a, b) => (a < b ? -1 : 1))).toEqual([NAME, PROXY]);
+    rmSync(join(h.runDir, "driver.lock"));
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.mem.networks.has(NAME)).toBe(false);
+  });
+
+  it("does not treat the proxy as a run container: its run's exchange folder is not touched", async () => {
+    const h = make();
+    leftover(h);
+    await sweepContainers(h.o, h.st);
+    expect(existsSync(join(h.runDir, "container"))).toBe(true);
+  });
+
+  it("never removes a network with this name that carries another install's label", async () => {
+    const h = make();
+    h.mem.networks.set(NAME, net({ "scf.install": "f".repeat(32) }));
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.networks.has(NAME)).toBe(true);
+    expect(h.mem.calls.some((c) => c[0] === "network" && c[1] === "rm")).toBe(false);
+  });
+
+  it("keeps everything of a run whose start completes between the listing and the removal", async () => {
+    const h = make();
+    h.mem.networks.set(NAME, net());
+    const list = hold(h.mem, "network ls");
+    const sweeping = sweepContainers(h.o, h.st);
+    await list.arrived;
+    h.mem.gate.delete("network ls");
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    list.release();
+    await sweeping;
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+    expect(h.mem.boxes.has(PROXY)).toBe(true);
+    expect(h.mem.networks.has(NAME)).toBe(true);
+  });
+
+  it("keeps everything when the container cannot be read", async () => {
+    const h = make();
+    leftover(h);
+    h.mem.fail.add("inspect");
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(PROXY)).toBe(true);
+    expect(h.mem.networks.has(NAME)).toBe(true);
+  });
+
+  it("logs when the networks cannot be listed, and still cleans a run that has a proxy; a network alone stays for the next sweep", async () => {
+    const h = make();
+    leftover(h);
+    h.mem.networks.set(`scf-${INSTALL.slice(0, 12)}-r2`, net({ "scf.run": "r2" }));
+    h.mem.fail.add("network ls");
+    await sweepContainers(h.o, h.st);
+    expect(h.logs.join("\n")).toMatch(/could not list the run networks/);
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.mem.networks.has(NAME)).toBe(false);
+    expect(h.mem.networks.has(`scf-${INSTALL.slice(0, 12)}-r2`)).toBe(true);
+  });
+});
+
 describe("a run that a restart interrupted, with a step that goes on in its container (#1467)", () => {
   const kept = { requestId: "0123456789abcdef0123456789abcdef", stepId: "build", stdoutBytes: 4, stderrBytes: 0 };
   const interrupted = (over: object = {}) => ({ status: "cancelled", reason: RESTART_INTERRUPTED, containerStep: kept, ...over });

@@ -250,6 +250,13 @@ describe("the proxy variables", () => {
     expect(proxyEnv(1, {}).JAVA_TOOL_OPTIONS).not.toContain("nonProxyHosts");
   });
 
+  it("names another proxy host when asked, and keeps 127.0.0.1 by default (#1468)", () => {
+    const env = proxyEnv(3128, {}, [], "scf-egress");
+    expect(env.HTTPS_PROXY).toBe("http://scf-egress:3128");
+    expect(env.JAVA_TOOL_OPTIONS).toBe("-Dhttps.proxyHost=scf-egress -Dhttps.proxyPort=3128 -Dhttp.proxyHost=scf-egress -Dhttp.proxyPort=3128");
+    expect(proxyEnv(3128, {}).HTTP_PROXY).toBe("http://127.0.0.1:3128");
+  });
+
   it("appends to an existing JAVA_TOOL_OPTIONS", () => {
     expect(proxyEnv(7, { JAVA_TOOL_OPTIONS: "-Xmx1g" }).JAVA_TOOL_OPTIONS?.startsWith("-Xmx1g -Dhttps.proxyHost=127.0.0.1")).toBe(true);
   });

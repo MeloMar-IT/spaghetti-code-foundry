@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE, runsArchiveDir } from "../engine/state.js";
-import { STEP_ID_RE } from "./requests.js";
+import { MAX_EGRESS_HOSTS, STEP_ID_RE, isEgressHost } from "./requests.js";
 
 /**
  * The arguments of every `docker` call of the container service (#1450). Nothing here comes from a caller:
@@ -69,13 +69,52 @@ export const CREDENTIALS_FILE = "credentials.json";
 export const HOME_IN_CONTAINER = "/home/scf";
 
 export const FORBIDDEN = ["--privileged", "--network=host", "--pid=host", "--ipc=host", "--memory-reservation", "--cpu-shares", "--cpuset-cpus", "--cpu-rt-"] as const;
-/** Options that the builder never passes at all (also not with another value). */
-const NEVER_EXACT = new Set(["--privileged", "--network", "--net", "--pid", "--ipc", "--uts", "--userns", "--cap-add", "--device", "-v", "--volume", "--volumes-from"]);
+/**
+ * Options that the builder never passes at all (also not with another value), judged by their normalized name (see `optionName`).
+ * The network options are here: only `checkDockerArgs` lets the one `--network` (and the proxy's alias) through (#1468).
+ */
+const NEVER_NAMES = new Set([
+  "--privileged", "--network", "--net", "--network-alias", "--net-alias", "--add-host", "--link", "--link-local-ip", "-p", "--publish", "-P", "--publish-all", "--expose",
+  "--dns", "--dns-option", "--dns-search", "--ip", "--ip6", "--mac-address", "--pid", "--ipc", "--uts", "--userns", "--cap-add", "--device", "-v", "--volume", "--volumes-from",
+]);
 
 /** Options of `docker exec` that the builder never passes: a step's command, folder and environment are in its request file, not in Docker's arguments. */
 const EXEC_NEVER = new Set(["-d", "--detach", "-e", "--env", "--env-file", "-w", "--workdir", "-t", "--tty", "--privileged", "--detach-keys"]);
 
-const isForbiddenArg = (a: string): boolean => NEVER_EXACT.has(a) || FORBIDDEN.some((f) => a.startsWith(f));
+/** The name of an option as Docker reads it: cut at the first `=`; a short option with a glued value (`-p8080:80`) is reduced to its two characters. */
+function optionName(a: string): string {
+  if (!a.startsWith("-")) return a;
+  const eq = a.indexOf("=");
+  const name = eq < 0 ? a : a.slice(0, eq);
+  return !name.startsWith("--") && name.length > 2 ? name.slice(0, 2) : name;
+}
+
+const isForbiddenArg = (a: string): boolean => NEVER_NAMES.has(optionName(a)) || FORBIDDEN.some((f) => a.startsWith(f));
+
+/**
+ * The last check of a finished list, before it reaches Docker (#1468). `--network` must appear exactly once, as its own pair, with the
+ * allowed network; `--network-alias` only with the allowed alias (the proxy's); no other option may touch the network, the ports or the host.
+ */
+export function checkDockerArgs(args: readonly string[], allowed: { network: string; alias?: string }): void {
+  const skip = new Set<number>();
+  let networks = 0;
+  args.forEach((a, i) => {
+    if (a === "--network") {
+      networks++;
+      if (args[i + 1] !== allowed.network) throw new ContainerRefusal("a forbidden Docker option");
+      skip.add(i);
+      skip.add(i + 1);
+    } else if (a === "--network-alias") {
+      if (allowed.alias === undefined || args[i + 1] !== allowed.alias) throw new ContainerRefusal("a forbidden Docker option");
+      skip.add(i);
+      skip.add(i + 1);
+    }
+  });
+  if (networks !== 1) throw new ContainerRefusal("a forbidden Docker option");
+  args.forEach((a, i) => {
+    if (!skip.has(i) && isForbiddenArg(a)) throw new ContainerRefusal("a forbidden Docker option");
+  });
+}
 
 function real(p: string): string {
   try {
@@ -198,9 +237,93 @@ export function containerName(installId: string, runId: string): string {
   return `scf-${installId.slice(0, 12)}-${runId}`;
 }
 
+/** The run's own network (#1468): the same text as the run container's name. */
+export const runNetworkName = (installId: string, runId: string): string => containerName(installId, runId);
+/** The run's egress proxy container: its name has a dot, which a run id never has. */
+export const egressName = (installId: string, runId: string): string => `${containerName(installId, runId)}.egress`;
+/** The one non-internal network of the install; the proxies sit on it. */
+export function egressNetworkName(installId: string): string {
+  if (!/^[\w.-]+$/.test(installId)) throw new ContainerRefusal("not a valid install id");
+  return `scf-${installId.slice(0, 12)}.egress`;
+}
+
+/** The name the run container gives its proxy, the port it listens on, and the program in the tools mount. */
+export const EGRESS_ALIAS = "scf-egress";
+export const EGRESS_PORT = 3128;
+export const EGRESS_IN_CONTAINER = "/scf/tools/containers/egress-proxy.mjs";
+export const EGRESS_PIDS_LIMIT = 64;
+
+export function networkCreateArgs(installId: string, runId: string): string[] {
+  return [
+    "network", "create", "--internal", "--driver", "bridge",
+    "--opt", "com.docker.network.bridge.inhibit_ipv4=true",
+    "--label", `scf.install=${installId}`, "--label", `scf.run=${runId}`, "--label", "scf.role=run",
+    runNetworkName(installId, runId),
+  ];
+}
+
+export function egressNetworkCreateArgs(installId: string): string[] {
+  return [
+    "network", "create", "--driver", "bridge",
+    "--opt", "com.docker.network.bridge.enable_icc=false",
+    "--label", `scf.install=${installId}`, "--label", "scf.role=egress",
+    egressNetworkName(installId),
+  ];
+}
+
+const NETWORK_FORMAT = '{{.Internal}} {{.Driver}} {{index .Labels "scf.install"}} {{index .Labels "scf.run"}} {{index .Options "com.docker.network.bridge.inhibit_ipv4"}} {{index .Options "com.docker.network.bridge.enable_icc"}}';
+export const networkInspectArgs = (name: string): string[] => ["network", "inspect", "--format", NETWORK_FORMAT, name];
+export const networkConnectArgs = (network: string, container: string): string[] => ["network", "connect", network, container];
+export const networkRmArgs = (name: string): string[] => ["network", "rm", name];
+export const startContainerArgs = (name: string): string[] => ["start", name];
+export const proxyLogsArgs = (name: string): string[] => ["logs", "--tail", "50", name];
+export const networkListArgs = (installId: string): string[] => ["network", "ls", "--filter", `label=scf.install=${installId}`, "--filter", "label=scf.role=run", "--format", "{{.Name}}"];
+/** The labels and state of a container, for the check before a stale proxy is removed. */
+export const proxyLabelsArgs = (name: string): string[] => ["inspect", "--format", '{{index .Config.Labels "scf.install"}} {{index .Config.Labels "scf.run"}} {{.State.Status}}', name];
+
+/** Does the output of `networkInspectArgs` describe the network the helper makes? Run network: internal, no host gateway address. Egress network: not internal, no traffic between proxies. */
+export function checkNetworkInspect(stdout: string, want: { installId: string; runId?: string; internal: boolean }): boolean {
+  const f = stdout.replace(/[\r\n]+$/, "").split(" ");
+  if (f.length !== 6) return false;
+  if (f[1] !== "bridge" || f[2] !== want.installId) return false;
+  if (want.internal) return f[0] === "true" && want.runId !== undefined && f[3] === want.runId && f[4] === "true";
+  return f[0] === "false" && f[3] === "" && f[5] === "false";
+}
+
+/** The arguments that make the run's proxy container (#1468): created, then connected to the egress network and started. */
+export function egressArgs(o: { installId: string; runId: string; image: string; uid: number; gid: number; tools: CheckedMount; hosts: readonly string[] }): string[] {
+  const name = egressName(o.installId, o.runId);
+  const network = runNetworkName(o.installId, o.runId);
+  if (!SCANNER_IMAGE_RE.test(o.image) || o.image.length > 400) throw new ContainerRefusal("not a Docker image name");
+  if (!Number.isInteger(o.uid) || !Number.isInteger(o.gid) || o.uid <= 0 || o.gid < 0) throw new ContainerRefusal("the container must not run as root");
+  if (typeof o.tools !== "object" || o.tools === null || !CHECKED.has(o.tools) || o.tools.name !== "tools") throw new ContainerRefusal("the tools mount was not checked");
+  const hosts = [...new Set(o.hosts)];
+  if (hosts.length > MAX_EGRESS_HOSTS) throw new ContainerRefusal("too many hosts for the proxy");
+  if (!hosts.every((h) => isEgressHost(h))) throw new ContainerRefusal("not a valid host for the proxy");
+  const args = [
+    "create", "--init", "--name", name,
+    "--label", `scf.install=${o.installId}`, "--label", `scf.run=${o.runId}`, "--label", "scf.role=egress",
+    "--user", `${o.uid}:${o.gid}`,
+    "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges",
+    "--read-only",
+    "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m,mode=1777",
+    "--memory", "256m", "--memory-swap", "256m", "--cpus", "0.5", "--pids-limit", String(EGRESS_PIDS_LIMIT),
+    "--network", network, "--network-alias", EGRESS_ALIAS,
+    "--mount", mountText(o.tools),
+    "--entrypoint", "node",
+    o.image,
+    EGRESS_IN_CONTAINER, "serve", String(EGRESS_PORT), ...hosts,
+  ];
+  checkDockerArgs(args, { network, alias: EGRESS_ALIAS });
+  return args;
+}
+
 export function startArgs(o: {
   installId: string;
   runId: string;
+  /** The run's own network; it must be the one of this run. */
+  network: string;
   image: string;
   uid: number;
   gid: number;
@@ -211,6 +334,7 @@ export function startArgs(o: {
   docker?: boolean;
 }): string[] {
   const name = containerName(o.installId, o.runId);
+  if (o.network !== runNetworkName(o.installId, o.runId)) throw new ContainerRefusal("not the network of this run");
   if (!SCANNER_IMAGE_RE.test(o.image) || o.image.length > 400) throw new ContainerRefusal("not a Docker image name");
   if (!Number.isInteger(o.uid) || !Number.isInteger(o.gid) || o.uid <= 0 || o.gid < 0) throw new ContainerRefusal("the container must not run as root");
   const { memoryMb, cpus, maxMinutes } = o.limits;
@@ -241,6 +365,7 @@ export function startArgs(o: {
     "--memory-swap", `${memoryMb}m`,
     "--cpus", String(cpus),
     "--pids-limit", String(o.docker === true ? DOCKER_PIDS_LIMIT : PIDS_LIMIT),
+    "--network", o.network,
     "--workdir", MOUNTS.workspace.target,
     ...mounts,
     "--entrypoint", "node",
@@ -248,8 +373,7 @@ export function startArgs(o: {
     RUNNER_IN_CONTAINER, "serve", String(maxMinutes * 60),
   ];
   // a last check of the finished list, before it can reach Docker
-  const bad = args.find(isForbiddenArg);
-  if (bad !== undefined) throw new ContainerRefusal("a forbidden Docker option");
+  checkDockerArgs(args, { network: o.network });
   if (o.docker !== true) return args;
   const at = args.indexOf("no-new-privileges") - 1;
   return [...args.slice(0, at), ...DOCKER_BLOCK, ...args.slice(at + 2)];

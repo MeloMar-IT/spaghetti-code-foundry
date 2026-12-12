@@ -208,6 +208,9 @@ describe("a step through the socket and a docker script", () => {
     const { h, docker } = await held();
     await ask(h, { op: "exec", runId: "r1", stepId: STEP });
     expect(existsSync(join(h.data, "containers", "steps", "r1"))).toBe(true);
+    // the step ends first (its exec is not the sweep's state: this test's sweep has a state of its own, so a late exec could write again)
+    box(docker, { status: "exited", exitCode: 137 });
+    await h.waitFor("step-finished");
     await sweepContainers(h.o, h.st); // no driver lock: the run is not active
     expect(JSON.parse(readFileSync(join(docker.dir, "state.json"), "utf8")).boxes[NAME]).toBeUndefined();
     expect(existsSync(join(h.data, "containers", "steps", "r1"))).toBe(false);

@@ -96,7 +96,7 @@ describe("start, stop, status and logs", () => {
     await h.req({ op: "start", runId: "r1" });
     expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(await h.req({ op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
-    expect(h.mem.calls.at(-1)).toEqual(["rm", "-f", "-v", NAME]);
+    expect(h.mem.calls.find((c) => c[0] === "rm")).toEqual(["rm", "-f", "-v", NAME]);
     expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
     h.mem.fail.add("inspect");
     const failed = await h.req({ op: "status", runId: "r1" });
@@ -131,7 +131,7 @@ describe("start, stop, status and logs", () => {
     expect([...h.mem.boxes.keys()]).toEqual([]);
     h.mem.failAfterRun = false;
     expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: true });
-    expect([...h.mem.boxes.keys()]).toEqual([NAME]);
+    expect([...h.mem.boxes.keys()]).toEqual([`${NAME}.egress`, NAME]);
     await h.req({ op: "stop", runId: "r1" });
   });
 
@@ -225,8 +225,8 @@ describe("the credentials of a start (#1452)", () => {
     const h = harness(root);
     const answer = await h.req({ op: "start", runId: "r1", credentials: creds });
     expect(answer).toEqual({ ok: true, state: "running" });
-    expect(h.mem.calls.map((c) => c[0])).toEqual(["inspect", "run", "exec"]);
-    expect(h.mem.calls[2]).toEqual(credentialsArgs(INSTALL, "r1", 501, 20));
+    expect(h.mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "exec")).toEqual(["run", "exec"]);
+    expect(h.mem.calls.at(-1)).toEqual(credentialsArgs(INSTALL, "r1", 501, 20));
     expect(JSON.parse(h.mem.inputs[0] ?? "null")).toEqual(creds);
     expect(h.logs.join("\n")).toContain("with the credentials claude, github");
     nothingSecret(h, answer);
@@ -259,8 +259,9 @@ describe("the credentials of a start (#1452)", () => {
     };
     const answer = await h.req({ op: "start", runId: "r1", credentials: creds });
     expect(answer).toEqual({ ok: false, error: "the credentials could not be given to the run container" });
-    expect(h.mem.calls.map((c) => c[0])).toEqual(["inspect", "run", "exec", "rm"]);
-    expect(h.mem.boxes.size).toBe(0);
+    expect(h.mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "exec" || c === "rm")).toEqual(["run", "exec", "rm", "rm"]);
+    expect(h.mem.boxes.size).toBe(0); // the run container and its proxy
+    expect(h.mem.networks.has(NAME)).toBe(false); // the network this start made
     expect(h.st.runs.get("r1")?.timer).toBeUndefined();
     nothingSecret(h, answer);
   });
@@ -271,7 +272,7 @@ describe("the credentials of a start (#1452)", () => {
     h.mem.fail.add("rm");
     expect(await h.req({ op: "start", runId: "r1", credentials: creds })).toMatchObject({ ok: false });
     expect(h.st.runs.get("r1")?.timer).toBeDefined();
-    expect(h.mem.boxes.size).toBe(1);
+    expect(h.mem.boxes.size).toBe(2); // the run container and its proxy
     h.mem.fail.clear();
     expect(await h.req({ op: "start", runId: "r1", credentials: creds })).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.filter((c) => c[0] === "exec")).toHaveLength(2);
