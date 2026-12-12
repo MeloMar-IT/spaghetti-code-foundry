@@ -9,6 +9,8 @@ import { PLAN_CHECK_STEP, planGateRecord, planSkillRequest, type SkillRequest } 
 import { planHashOf, sha256Of } from "../skills/run-lock.js";
 import { stopRunSkills } from "../skills/run-plan.js";
 import { isRiskyStory, withReliabilityEntry } from "../skills/reliability-rules.js";
+import { containerGit, containerHeadCommit } from "../containers/run-git.js";
+import type { StepContainer } from "../containers/run-steps.js";
 import { headCommit, storyText } from "./skill-lock.js";
 import type { RunSummary } from "./state.js";
 
@@ -81,6 +83,48 @@ function pathsChangedIn(workdir: string, fromCommit: string, paths: string[]): b
   }
 }
 
+/** The files a plan record names as evidence (literal paths). */
+const recordPaths = (record: { request: SkillRequest }): string[] => [
+  ...new Set(record.request.skills.flatMap((s) => s.evidence.filter((e) => e.startsWith("path:") && e !== "path:omitted").map((e) => e.slice(5)))),
+];
+
+/**
+ * What `pathsChanged` of plan_check will ask: the commit of the plan record this run would use and the literal paths it names.
+ * Undefined when no record would be used (a plan gate in the history, none, a bad pick) or it has no commit or no path.
+ */
+export function planCheckPaths(run: RunSummary, deps: Pick<PlanCarryDeps, "home"> = {}): { commit: string; paths: string[] } | undefined {
+  try {
+    if (planGateRecord(run)) return undefined;
+    const read = readPlanRecords(run.vars?.github_repo ?? "", run.vars?.issue ?? "", { home: deps.home });
+    if (read === "invalid") return undefined;
+    const last = [...run.history].reverse().find((r) => !r.parent && r.id === PLAN_CHECK_STEP && r.ok);
+    const pick = pickPlanRecord(read, last ? parsePlanCommentFacts(last.output) : undefined);
+    if (pick.kind !== "record" || !pick.record.commit) return undefined;
+    const paths = recordPaths(pick.record);
+    return paths.length ? { commit: pick.record.commit, paths } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The git facts of plan carry for a run in a container (#1469): read through the container before `carryRunSkills`, handed in
+ * as its hooks. Both hooks are always set, so the host git is never the fallback. Never rejects.
+ */
+export async function carryDepsInContainer(run: RunSummary, stepId: string, container: StepContainer, signal?: AbortSignal, o: Pick<PlanCarryDeps, "home"> = {}): Promise<PlanCarryDeps> {
+  const workdir = run.workdir;
+  const commit = workdir ? await containerHeadCommit(container, workdir, signal) : undefined;
+  const deps: PlanCarryDeps = { ...(o.home ? { home: o.home } : {}), commitOf: () => commit };
+  let changed = true;
+  const want = stepId === PLAN_CHECK_STEP && workdir ? planCheckPaths(run, o) : undefined;
+  if (want && workdir) {
+    const r = await containerGit(container, ["--literal-pathspecs", "diff", "--quiet", want.commit, "HEAD", "--", ...want.paths], { cwd: workdir, timeoutMs: 20_000, maxBytes: 4096, ...(signal ? { signal } : {}) });
+    changed = r.code !== 0; // an unknown commit, a failed call and a masked output all count as changed
+  }
+  deps.pathsChanged = () => changed;
+  return deps;
+}
+
 /** The plan_check shell step itself failed (gh failed, bad JSON): note it, and drop any carry of an earlier attempt. */
 export function markPlanCheckFailed(run: RunSummary, stepId: string): void {
   if (stepId !== PLAN_CHECK_STEP) return;
@@ -141,7 +185,7 @@ function checkRecord(run: RunSummary, config: Config, log: (m: string) => void, 
     return undefined;
   }
   const { record } = pick;
-  const paths = [...new Set(record.request.skills.flatMap((s) => s.evidence.filter((e) => e.startsWith("path:") && e !== "path:omitted").map((e) => e.slice(5))))];
+  const paths = recordPaths(record);
   const pathsChanged = paths.length === 0 ? false : !record.commit || !run.workdir ? true : (deps.pathsChanged ?? pathsChangedIn)(run.workdir, record.commit, paths);
   const technologyNow = run.workdir ? (deps.technologyOf ?? technologyOfDir)(run.workdir) : undefined;
   const changes = planChanges({ later: pick.later, pathsChanged, technologyThen: record.technology, technologyNow });

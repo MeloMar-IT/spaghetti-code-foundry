@@ -823,3 +823,18 @@ describe("the run's own Docker (#1240)", () => {
     return d.stop();
   });
 });
+
+describe("makeMasker says whether it hid a value (#1469)", () => {
+  it("is false for text without a value, and true once a value was hidden, also when it is split across chunks", () => {
+    const m = makeMasker(["secret-value-0001"]);
+    const out = [m.push(Buffer.from("a *** b secret-val")), m.push(Buffer.from("ue-0001 c")), m.end()].map((b) => b.toString("latin1")).join("");
+    expect(out).toContain("***");
+    expect(out.replace(/\*\*\*/g, "")).not.toContain("secret-value-0001");
+    expect(m.masked()).toBe(true);
+    const plain = makeMasker(["secret-value-0001"]);
+    plain.push(Buffer.from("a *** b"));
+    plain.end();
+    expect(plain.masked()).toBe(false); // a literal *** is not a hidden value
+    expect(makeMasker([]).masked()).toBe(false);
+  });
+});

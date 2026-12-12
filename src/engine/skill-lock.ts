@@ -14,6 +14,8 @@ import { resolveOptionsFrom, resolveSkills, type ResolveOptions, type SkillResol
 import { CANONICAL_STOP_PREFIX } from "../skills/canonical-rules.js";
 import { canonicalResolve, liveCanonicalDeps, type CanonicalDeps, type CanonicalSelectionRecord } from "../skills/run-canonical.js";
 import { dataHome } from "../auth/store.js";
+import { boundContainerGit, containerHeadCommit } from "../containers/run-git.js";
+import { readProjectPinsAsync } from "../skills/project-pins.js";
 import {
   archiveRunSkillLock, buildRunSkillLock, integrityReason, planHashOf, readRunSkillLock, runSkillLockNotes, runSkillLockReasons, runSkillLockSummary, verifyRunSkillLock, writeRunSkillLock,
   type RunSkillLock,
@@ -73,6 +75,25 @@ export function headCommit(workdir: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The git facts the skill session of a run in a container needs (#1469), read through the container first and handed in as the
+ * `deps` hooks: the commit of the workspace and, for exclusive capabilities, the project pins. `{}` without a container, without a
+ * workspace folder and for a flow with skills off. Never rejects.
+ */
+export async function skillDepsInContainer(engine: Pick<Engine, "summary" | "config" | "container" | "signal">): Promise<SkillLockDeps> {
+  const { container } = engine;
+  const workdir = engine.summary.workdir;
+  if (!container || !workdir || flowSkillSource(engine.summary.flowDef).mode === "off") return {};
+  const commit = await containerHeadCommit(container, workdir, engine.signal);
+  const deps: SkillLockDeps = { commitOf: () => commit };
+  if (engine.config.skills.selection.exclusive.length > 0) {
+    const pins = await readProjectPinsAsync(boundContainerGit(container, workdir, engine.signal));
+    const canonical = liveCanonicalDeps({ config: engine.config, workdir, home: dataHome(), repository: engine.summary.vars?.github_repo || undefined }, { readPins: () => pins });
+    if (canonical) deps.canonical = canonical;
+  }
+  return deps;
 }
 
 /** The story a run is about: its task and its issue text (the output of the issue step), cut for ranking. */
