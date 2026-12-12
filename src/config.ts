@@ -708,6 +708,7 @@ export const ConfigSchema = z
     }).strict().prefault({}),
     /**
      * Run containers (#1450): the limits of a container of a run. Limits only, never reservations.
+     * #1453: with `runs` on, the queue also starts no more runs at once than this computer holds.
      */
     containers: z.object({
       image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("node:22-slim"),
