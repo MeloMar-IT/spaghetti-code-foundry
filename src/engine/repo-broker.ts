@@ -10,7 +10,8 @@ import { checkToolCall, toolNameOf } from "../tool-profile/resolve.js";
 import { GithubAppError, installationTokenInfo, type AppPermissions } from "../github-app.js";
 import { runProcess, type RunPriority } from "../steps/process.js";
 import { APP_FAILED_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, NO_COMMIT_IDENTITY, TOKEN_REFUSED_RUN, tokenRefused } from "./guards.js";
-import type { AutonomyAction } from "../governance/autonomy.js";
+import { autonomyOfRun, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
+import { declaredToolProfile } from "../tool-profile/session.js";
 import { autonomyStop, refuseByPolicy, stepEnv, type Engine, type Scope } from "./execute.js";
 import { heldWorkspace, stepIsolated, stepIsolation, noMachineSignIn } from "./isolation.js";
 import { repositoryFact } from "./policy-hooks.js";
@@ -349,8 +350,61 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   }
 }
 
+/** The reasons a run container gets no GitHub token (#1452). Fixed sentences: the run log shows them. */
+export const NO_CONTAINER_TOKEN = {
+  held: "a team's run does not get one yet",
+  noTarget: "the run has no single repository",
+  autonomy: "the autonomy level of the run does not allow reading the repository",
+  toolGrant: "the tool profile does not allow reading this repository",
+  noCredential: "the tool profile gives reading this repository no sign-in",
+  policy: "a policy refused reading this repository",
+  deployKey: "a deploy key cannot be limited to reading",
+  noApp: "the repository does not sign in with the GitHub App",
+  personalToken: "the repository signs in with a personal token, which cannot be limited to reading",
+} as const;
+
+export type ContainerRepoToken = { token: string; expires?: number } | { none: string };
+
+/**
+ * The read-only GitHub token a run container gets (#1452): a GitHub App installation token with `contents: read` for the
+ * run's own repository, and nothing else. Never a machine credential, and never a personal token or a deploy key: they cannot be
+ * limited to reading. The checks of the broker come first (autonomy level, tool profile, `repository.access` policy); a refusal
+ * means no token request at all. Never throws. The answer is a token or a fixed reason, never a text of GitHub.
+ */
+export async function containerRepoToken(o: { engine: Pick<Engine, "config" | "summary" | "policy" | "toolProfile">; vars: Record<string, string> }): Promise<ContainerRepoToken> {
+  const { engine } = o;
+  try {
+    if (heldWorkspace(engine.summary.workspace)) return { none: NO_CONTAINER_TOKEN.held };
+    const target = resolveTarget(o.vars);
+    if (!target) return { none: NO_CONTAINER_TOKEN.noTarget };
+    // the autonomy level of the run, as for a clone or a fetch of the broker
+    const level = autonomyOfRun(engine.summary);
+    if (autonomyRefuses(level, "repo-access")) return { none: NO_CONTAINER_TOKEN.autonomy };
+    // the run's declared tool profile, when it has one: it must allow `git fetch` of this repository
+    if (engine.toolProfile !== undefined) {
+      const profile = declaredToolProfile(engine.toolProfile);
+      const read = repoToolOf("fetch");
+      const decision = checkToolCall(profile, { kind: read.kind, operation: read.operation, target: target.fact });
+      if (decision.outcome !== "allow") return { none: NO_CONTAINER_TOKEN.toolGrant };
+      // checkToolCall decides with the first grant of the operation: that grant's credential ceiling holds for this token too
+      const granted = profile.grants.find((g) => g.kind === read.kind && (g.operations as readonly string[]).includes(read.operation));
+      if (!granted || granted.credential === "none") return { none: NO_CONTAINER_TOKEN.noCredential };
+    }
+    const picked = pickCredential(engine, target, "repository");
+    if ("refusal" in picked) return { none: picked.refusal === "deploy-key" ? NO_CONTAINER_TOKEN.deployKey : NO_CONTAINER_TOKEN.noApp };
+    if (picked.level !== "repository" || picked.source !== "app") return { none: NO_CONTAINER_TOKEN.personalToken };
+    // the repository.access policy, asked with the credential this token would be
+    const answer = engine.policy?.at("repository.access", { repository: target.fact, step: "run-container", tool: toolNameOf("git", "fetch"), credential: "repository", isolated: true });
+    if (answer?.denied) return { none: NO_CONTAINER_TOKEN.policy };
+    const t = await appTokenAccess(picked.access, engine.config, 20_000, APP_PERMISSIONS.fetch);
+    return t.ok ? { token: t.token, expires: t.expires } : { none: t.reason };
+  } catch {
+    return { none: APP_FAILED_RUN };
+  }
+}
+
 /** The narrowest sign-in the grant allows, without making a token yet. */
-function pickCredential(engine: Engine, t: Target, ceiling: Credential): Cred | { refusal: RepoRefusal } {
+function pickCredential(engine: { config: Engine["config"]; summary: Pick<Engine["summary"], "owner"> }, t: Target, ceiling: Credential): Cred | { refusal: RepoRefusal } {
   if (ceiling === "none") return { level: "none" };
   const { owner: runOwner } = engine.summary;
   const access = repoAccess(runOwner, t.fact, { unlisted: "admin-server" });

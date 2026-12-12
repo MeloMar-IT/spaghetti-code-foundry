@@ -1,0 +1,180 @@
+// The credentials a run container gets (#1452): which ones, from where, and that no value reaches a line. Unit tests: every source is injected.
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { type CredentialDeps, flowAgentTargets, releaseRunCredentials, runCredentials } from "../src/containers/credentials.js";
+import { redactText } from "../src/credentials/redact.js";
+import { containerSignInEnv } from "../src/engine/short-env.js";
+import { ConfigSchema, type Config } from "../src/config.js";
+import { parseFlow } from "../src/flow/load.js";
+
+const cfg = (over: Record<string, unknown> = {}): Config => ConfigSchema.parse({ protected_branches: [], ...over });
+const flow = (steps: string, name = "t") => parseFlow(`name: ${name}\nsteps:\n${steps}`);
+
+// clearly fake values: none is shaped like a real token
+const STORED = "fake-stored-claude-token-0001";
+const ENV_TOKEN = "fake-env-claude-token-0002";
+const OPENAI = "fake-openai-key-value-0003";
+const ACCOUNT = "fake-account-secret-value-0004";
+const KEY = "fake-provider-key-value-0005";
+const GH = "fake-github-app-token-0006";
+const ALL = [STORED, ENV_TOKEN, OPENAI, ACCOUNT, KEY, GH];
+
+const SHELL = flow('  - {id: a, type: shell, run: "true"}', "shell");
+const CLAUDE = flow("  - {id: a, type: claude, prompt: x}", "claude");
+const CODEX = flow("  - {id: a, type: claude, agent: codex, prompt: x}", "codex");
+
+const flows: Record<string, ReturnType<typeof flow>> = { shell: SHELL, claude: CLAUDE, codex: CODEX, loop: flow("  - {id: a, type: flow, flow: loop}", "loop") };
+const load = (name: string) => {
+  const f = flows[name];
+  if (!f) throw new Error("no such flow");
+  return { flow: f, path: `/flows/${name}.yaml` };
+};
+
+const ids = (c: { credentials: { id: string }[] }) => c.credentials.map((x) => x.id);
+
+function deps(over: Partial<CredentialDeps> = {}) {
+  const readToken = vi.fn(() => STORED as string | undefined);
+  const repoToken = vi.fn(async () => ({ token: GH }) as { token: string } | { none: string });
+  const d: CredentialDeps = { runId: "r1", config: cfg(), flow: CLAUDE, repo: "/repo", vars: { github_repo: "acme/app" }, env: {}, readToken, repoToken, load, ...over };
+  return { d, readToken, repoToken };
+}
+
+afterEach(() => releaseRunCredentials("r1"));
+
+describe("the agent sign-in of a run container", () => {
+  it("gives a shell-only flow none, and reads no token", async () => {
+    const { d, readToken } = deps({ flow: SHELL });
+    const c = await runCredentials(d);
+    expect(ids(c)).toEqual(["github"]);
+    expect(readToken).not.toHaveBeenCalled();
+  });
+
+  it("gives a Claude flow the stored token, and a Codex flow the key of its variable", async () => {
+    expect((await runCredentials(deps().d)).credentials).toContainEqual({ id: "claude", value: STORED });
+    const codex = await runCredentials(deps({ flow: CODEX, env: { OPENAI_API_KEY: OPENAI } }).d);
+    expect(codex.credentials).toContainEqual({ id: "codex", value: OPENAI });
+    expect(ids(codex)).not.toContain("claude");
+  });
+
+  it("prefers the server's token variable to the stored token, and does not read the Keychain then", async () => {
+    const { d, readToken } = deps({ env: { CLAUDE_CODE_OAUTH_TOKEN: ENV_TOKEN } });
+    expect((await runCredentials(d)).credentials).toContainEqual({ id: "claude", value: ENV_TOKEN });
+    expect(readToken).not.toHaveBeenCalled();
+  });
+
+  it("prefers the owner's AI account to the stored token", async () => {
+    const readAccount = vi.fn(() => ({ id: "a1", name: "Team", kind: "claude-oauth-token" as const, secret: ACCOUNT }));
+    const { d } = deps({ accounts: { claude: "a1" } as never, readAccount });
+    const c = await runCredentials(d);
+    expect(c.credentials).toContainEqual({ id: "claude", value: ACCOUNT });
+    expect(c.credentials.map((x) => x.value)).not.toContain(STORED);
+  });
+
+  it("gives an unreadable AI account no credential and says so", async () => {
+    const readAccount = () => {
+      throw new Error("gone");
+    };
+    const c = await runCredentials(deps({ accounts: { claude: "a1" } as never, readAccount }).d);
+    expect(ids(c)).toEqual(["github"]);
+    expect(c.lines.join("\n")).toContain("AI account");
+  });
+
+  it("counts an agent step of a sub-flow, a provider of a later visit and a fallback; a flow that loads itself ends", async () => {
+    const outer = flow("  - {id: a, type: flow, flow: codex}");
+    expect(ids(await runCredentials(deps({ flow: outer, env: { OPENAI_API_KEY: OPENAI } }).d))).toContain("codex");
+
+    const later = cfg({ router: { rules: [{ step: "a", min_visit: 2, model: "codex" }] } });
+    const c = await runCredentials(deps({ config: later, env: { OPENAI_API_KEY: OPENAI } }).d);
+    expect(ids(c)).toEqual(expect.arrayContaining(["claude", "codex"]));
+
+    const fallback = cfg({ router: { fallback: ["codex"] } });
+    expect(ids(await runCredentials(deps({ config: fallback, env: { OPENAI_API_KEY: OPENAI } }).d))).toContain("codex");
+
+    expect(flowAgentTargets(flow("  - {id: a, type: flow, flow: loop}"), cfg(), "/repo", load)).toEqual([]);
+  });
+
+  it("gives a local provider nothing, and a provider with api_key_env its own variable", async () => {
+    const local = flow("  - {id: a, type: claude, model: ollama:qwen, prompt: x}");
+    const l = await runCredentials(deps({ flow: local, env: { OPENAI_API_KEY: OPENAI } }).d);
+    expect(ids(l)).toEqual(["github"]);
+    const conf = cfg({ providers: { proxy: { kind: "anthropic-compatible", base_url: "https://example.invalid", api_key_env: "PROXY_KEY_VAR" } } });
+    const f = flow("  - {id: a, type: claude, provider: proxy, prompt: x}");
+    const c = await runCredentials(deps({ flow: f, config: conf, env: { PROXY_KEY_VAR: KEY } }).d);
+    expect(c.credentials).toContainEqual({ id: "provider-1", value: KEY });
+  });
+
+  it("skips a value a container cannot hold, with a line", async () => {
+    const c = await runCredentials(deps({ env: { CLAUDE_CODE_OAUTH_TOKEN: "short" } }).d);
+    expect(ids(c)).toEqual(["github"]);
+    expect(c.lines.join("\n")).toContain("cannot be given to a container");
+  });
+
+  it("gives two targets with the same value one entry", async () => {
+    const f = flow("  - {id: a, type: claude, prompt: x}\n  - {id: b, type: claude, agent: codex, prompt: x}");
+    const c = await runCredentials(deps({ flow: f, env: { OPENAI_API_KEY: OPENAI, CODEX_API_KEY: OPENAI } }).d);
+    expect(c.credentials.filter((x) => x.value === OPENAI)).toHaveLength(1);
+  });
+});
+
+describe("the GitHub token of a run container", () => {
+  it("is not asked for when the run has no repository", async () => {
+    const { d, repoToken } = deps({ vars: {} });
+    const c = await runCredentials(d);
+    expect(ids(c)).not.toContain("github");
+    expect(repoToken).not.toHaveBeenCalled();
+    expect(c.lines.join("\n")).toContain("no GitHub token: the run has no repository");
+  });
+
+  it("is given as `github`, or explained in a line when there is none", async () => {
+    expect(await runCredentials(deps({ flow: SHELL }).d)).toMatchObject({ credentials: [{ id: "github", value: GH }], lines: expect.arrayContaining(["GitHub token (read-only, the run's repository)"]) });
+    const none = await runCredentials(deps({ flow: SHELL, repoToken: async () => ({ none: "the repository signs in with a personal token, which cannot be limited to reading" }) }).d);
+    expect(none.credentials).toEqual([]);
+    expect(none.lines).toContain("no GitHub token: the repository signs in with a personal token, which cannot be limited to reading");
+    expect(none.lines).toContain("the run container got no credentials");
+    const broken = await runCredentials(
+      deps({
+        flow: SHELL,
+        repoToken: async () => {
+          throw new Error(GH);
+        },
+      }).d,
+    );
+    expect(broken.credentials).toEqual([]);
+    expect(broken.lines.join("\n")).not.toContain(GH);
+  });
+});
+
+describe("the sign-in an admin's step gets in a run container", () => {
+  const source = { ANTHROPIC_API_KEY: STORED, CLAUDE_CODE_OAUTH_TOKEN: ENV_TOKEN, OPENAI_API_KEY: OPENAI, CODEX_API_KEY: OPENAI, CLAUDE_CONFIG_DIR: "/host/claude", HOME: "/host" };
+
+  it("gives a Claude step on anthropic the server's sign-in variables, and nothing else of the server", () => {
+    expect(containerSignInEnv({ A: "1" }, { agent: "claude", kind: "anthropic" }, source)).toEqual({ A: "1", ANTHROPIC_API_KEY: STORED, CLAUDE_CODE_OAUTH_TOKEN: ENV_TOKEN });
+  });
+
+  it("gives a Codex step on a local provider none of the cloud keys", () => {
+    expect(containerSignInEnv({ A: "1" }, { agent: "codex", kind: "ollama" }, source)).toEqual({ A: "1" });
+    expect(containerSignInEnv({ A: "1" }, { agent: "codex", kind: "openai" }, source)).toEqual({ A: "1", OPENAI_API_KEY: OPENAI, CODEX_API_KEY: OPENAI });
+    expect(containerSignInEnv({}, { agent: "claude", kind: "anthropic-compatible" }, source)).toEqual({});
+  });
+
+  it("keeps a variable the step's environment already has or removed", () => {
+    const out = containerSignInEnv({ ANTHROPIC_API_KEY: undefined, CLAUDE_CODE_OAUTH_TOKEN: "mine" }, { agent: "claude", kind: "anthropic" }, source);
+    expect(out).toEqual({ ANTHROPIC_API_KEY: undefined, CLAUDE_CODE_OAUTH_TOKEN: "mine" });
+  });
+});
+
+describe("the lines and the hidden values", () => {
+  it("name the kinds and never a value", async () => {
+    const { d } = deps({ flow: flow("  - {id: a, type: claude, prompt: x}\n  - {id: b, type: claude, agent: codex, prompt: x}"), env: { OPENAI_API_KEY: OPENAI, CLAUDE_CODE_OAUTH_TOKEN: ENV_TOKEN } });
+    const c = await runCredentials(d);
+    expect(c.lines).toContain("agent sign-in for claude (anthropic)");
+    expect(c.lines).toContain("agent sign-in for codex (openai)");
+    for (const v of ALL) expect(c.lines.join("\n")).not.toContain(v);
+  });
+
+  it("hides the values in output until the run's credentials are released", async () => {
+    await runCredentials(deps({ flow: SHELL }).d);
+    expect(redactText(`token ${GH} end`)).not.toContain(GH);
+    releaseRunCredentials("r1");
+    expect(redactText(`token ${GH} end`)).toContain(GH);
+  });
+});

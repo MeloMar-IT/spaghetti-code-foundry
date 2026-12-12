@@ -1,10 +1,12 @@
 // Run containers 2 (#1451): every step of a run goes through the run container. The container service is the real one (handleRequest) over
 // an in-memory docker whose `run` starts the step runner in this process; the agents are the fake claude and codex.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
+import type { ContainerRequest } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import { runProcess } from "../src/steps/process.js";
@@ -13,7 +15,7 @@ import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { engineHooksDir } from "../src/engine/guards.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
-import { startStepRunner } from "../tools/containers/step-runner.mjs";
+import { startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
 import { INSTALL, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -26,10 +28,25 @@ let repo: string;
 let mem: MemoryDocker;
 let order: string[];
 let calls: string[];
+let requests: ContainerRequest[];
 let runners: Map<string, { stop(): Promise<void>; results: string }>;
 let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
+/** The environment each step got, the text of the exchange folders before the container went, and the service's log lines. */
+let stepEnvs: Record<string, string>[];
+let exchange: string[];
+let serviceLogs: string[];
+
+/** All file contents below a folder, one text. */
+function readTree(dir: string): string {
+  return readdirSync(dir, { withFileTypes: true })
+    .map((e) => (e.isDirectory() ? readTree(join(dir, e.name)) : readFileSync(join(dir, e.name), "utf8")))
+    .join("\n");
+}
 
 beforeEach(() => {
+  stepEnvs = [];
+  exchange = [];
+  serviceLogs = [];
   tmp = mkdtempSync(join(tmpdir(), "scf-run-containers-"));
   data = join(tmp, "data");
   runsDir = join(data, "runs");
@@ -38,6 +55,7 @@ beforeEach(() => {
   mkdirSync(repo);
   order = [];
   calls = [];
+  requests = [];
   runners = new Map();
   mem = memoryDocker();
 });
@@ -54,22 +72,26 @@ const mountSource = (args: string[], target: string): string => {
 
 /** The in-memory docker, but a `run` also starts the step runner on the folders it mounts, and `rm` ends it. */
 function runnerDocker(): DockerExec {
-  return async (args, timeoutMs, signal) => {
-    const res = await mem.exec(args, timeoutMs, signal);
-    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : "";
+  return async (args, timeoutMs, signal, input) => {
+    const res = await mem.exec(args, timeoutMs, signal, input);
+    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
+    // `docker exec -i … credentials`: the runner's own `credentials` mode, on the folder that stands for the container's tmpfs
+    if (args[0] === "exec" && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
     if (args[0] === "run" && res.code === 0) {
+      mkdirSync(join(tmp, `secrets-${name}`), { recursive: true });
       const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);
       const results = mountSource(args, "/scf/results");
       const hostPath = (p: string) => {
         const hit = maps.find(([t]) => p === t || p.startsWith(`${t}/`));
         return hit ? hit[1] + p.slice(hit[0].length) : p;
       };
-      const r = startStepRunner({ requestsDir: mountSource(args, "/scf/requests"), resultsDir: results, pollMs: 10, heartbeatMs: 50, killGraceMs: 200, hostPath, hostEnv: (env: Record<string, string>) => ({ ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) });
+      const r = startStepRunner({ requestsDir: mountSource(args, "/scf/requests"), resultsDir: results, pollMs: 10, heartbeatMs: 50, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) });
       runners.set(name, { stop: () => r.stop(), results });
       order.push("start");
     }
     if (args[0] === "rm" && runners.has(name)) {
       const r = runners.get(name)!;
+      exchange.push(readTree(dirname(r.results))); // the request and result files, before the container folder goes
       order.push(`handled ${readdirSync(r.results, { withFileTypes: true }).filter((e) => e.isDirectory() && existsSync(join(r.results, e.name, "exit.json"))).length}`);
       await r.stop();
       runners.delete(name);
@@ -92,7 +114,7 @@ function startService(): ContainerClient {
     installId: INSTALL,
     config: () => ({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
     docker: runnerDocker(),
-    log: () => {},
+    log: (l) => serviceLogs.push(l),
     uid: 501,
     gid: 20,
   };
@@ -100,6 +122,7 @@ function startService(): ContainerClient {
   return {
     request: async (req) => {
       calls.push(req.op);
+      requests.push(req);
       return handleRequest(JSON.stringify(req), service.o, service.st);
     },
   };
@@ -206,6 +229,76 @@ describe("containers.runs: on", () => {
     expect(mem.boxes.size).toBe(0);
   });
 
+});
+
+describe("the credentials of a run container (#1452)", () => {
+  // a clearly fake value, not shaped like a token
+  const TOKEN = "fake-server-claude-sign-in-0001";
+  const CLAUDE_ONLY = `name: c\nworkspace: empty\nsteps:\n  - {id: say, type: claude, prompt: "SHOWVARS CLAUDE_CODE_OAUTH_TOKEN"}\n  - {id: hash, type: claude, prompt: "SHOWHASH CLAUDE_CODE_OAUTH_TOKEN"}\n`;
+  const withToken = () => {
+    const before = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = TOKEN;
+    onTestFinished(() => {
+      if (before === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN = before;
+    });
+  };
+  /** Every file below a folder, as one text. */
+  const wholeRun = () => readTree(join(runsDir, "rc1"));
+
+  it("gives the Claude step the token through the container, and leaves it in no file, log or docker argument", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const s = await go(CLAUDE_ONLY, client);
+    expect(s.status).toBe("succeeded");
+    // the start carried the sign-in, and the service wrote it with one exec whose arguments hold no value
+    const startRequest = requests.find((r) => r.op === "start");
+    expect(startRequest).toMatchObject({ op: "start", credentials: [{ id: "claude", value: TOKEN }] });
+    expect(mem.calls.map((c) => c[0])).toContain("exec");
+    expect(mem.inputs).toHaveLength(1);
+    // the step got the value (filled in by the runner), the same one the server holds
+    expect(stepEnvs.some((e) => e.CLAUDE_CODE_OAUTH_TOKEN === TOKEN)).toBe(true);
+    expect(s.history[1]?.output).toContain(`hash of CLAUDE_CODE_OAUTH_TOKEN: ${createHash("sha256").update(TOKEN).digest("hex")}`);
+    // nowhere else
+    expect(JSON.stringify(mem.calls)).not.toContain(TOKEN);
+    expect(serviceLogs.join("\n")).not.toContain(TOKEN);
+    expect(serviceLogs.join("\n")).toContain("with the credentials claude");
+    expect(exchange.length).toBeGreaterThan(0);
+    for (const text of exchange) expect(text).not.toContain(TOKEN);
+    // the first step printed the value on purpose (SHOWVARS): the runner hid it before the file was written
+    expect(exchange.join("\n")).toContain("CLAUDE_CODE_OAUTH_TOKEN=***");
+    expect(wholeRun()).not.toContain(TOKEN);
+    expect(s.history[0]?.output).not.toContain(TOKEN);
+    // the run log names the kind, never the value
+    const log = readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+    expect(log).toContain("agent sign-in for claude (anthropic)");
+    expect(log).toContain("no GitHub token: the run has no repository");
+  });
+
+  it("gives a shell-only run no credentials and calls no exec", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n`, client);
+    expect(s.status).toBe("succeeded");
+    expect(requests.find((r) => r.op === "start")).toEqual({ op: "start", runId: "rc1" });
+    expect(mem.calls.some((c) => c[0] === "exec")).toBe(false);
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run container got no credentials");
+  });
+
+  it("still starts when the credentials cannot be written, and fails the run with a fixed text and no value", async () => {
+    resetSandboxCache(false);
+    withToken();
+    mem.fail.add("exec");
+    const client = startService();
+    const s = await go(CLAUDE_ONLY, client);
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("the credentials could not be given to the run container");
+    expect(s.reason).not.toContain(TOKEN);
+    expect(wholeRun()).not.toContain(TOKEN);
+    expect(mem.boxes.size).toBe(0);
+  });
 });
 
 describe("the container is never left behind", () => {

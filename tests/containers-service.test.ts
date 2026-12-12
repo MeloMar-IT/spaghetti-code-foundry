@@ -2,7 +2,8 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { NAME, harness, hold, makeRoot } from "./containers-helpers.js";
+import { credentialsArgs } from "../src/containers/args.js";
+import { INSTALL, NAME, harness, hold, makeRoot } from "./containers-helpers.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -21,7 +22,7 @@ describe("a request is checked strictly", () => {
     ["lines 2.5", { op: "logs", runId: "a", lines: 2.5 }],
     ["lines on stop", { op: "stop", runId: "a", lines: 5 }],
     ["text that is not JSON", "not json secret-text"],
-    ["a line of 17 KiB", `{"op":"status","runId":"${"a".repeat(17 * 1024)}"}`],
+    ["a line of 65 KiB", `{"op":"status","runId":"${"a".repeat(65 * 1024)}"}`],
   ];
   it.each(bad)("refuses %s, logs it without the request, and calls no docker", async (_what, body) => {
     const h = harness(root);
@@ -203,5 +204,105 @@ describe("the time limit", () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(h.events.map((e) => e.kind)).toEqual(["started", "stopped"]);
     expect(h.st.runs.size).toBe(0);
+  });
+});
+
+describe("the credentials of a start (#1452)", () => {
+  // clearly fake values
+  const CRED_A = "fake-credential-value-aaaa";
+  const CRED_B = "fake-credential-value-bbbb";
+  const creds = [
+    { id: "claude", value: CRED_A },
+    { id: "github", value: CRED_B },
+  ];
+  const nothingSecret = (h: ReturnType<typeof harness>, answer?: unknown) => {
+    const everything = JSON.stringify({ calls: h.mem.calls, logs: h.logs, events: h.events, answer });
+    for (const v of [CRED_A, CRED_B]) expect(everything).not.toContain(v);
+  };
+
+  it("writes them with one `docker exec -i` after the run, as stdin only", async () => {
+    const h = harness(root);
+    const answer = await h.req({ op: "start", runId: "r1", credentials: creds });
+    expect(answer).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.map((c) => c[0])).toEqual(["inspect", "run", "exec"]);
+    expect(h.mem.calls[2]).toEqual(credentialsArgs(INSTALL, "r1", 501, 20));
+    expect(JSON.parse(h.mem.inputs[0] ?? "null")).toEqual(creds);
+    expect(h.logs.join("\n")).toContain("with the credentials claude, github");
+    nothingSecret(h, answer);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("calls no exec for a start without credentials", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" });
+    expect(h.mem.calls.some((c) => c[0] === "exec")).toBe(false);
+    expect(h.mem.inputs).toEqual([]);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("writes them again when the container is running already", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" });
+    expect(await h.req({ op: "start", runId: "r1", credentials: creds })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.filter((c) => c[0] === "exec")).toHaveLength(1);
+    expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(1);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("removes the container and answers with a fixed text when the write fails, and repeats nothing Docker said", async () => {
+    const h = harness(root);
+    h.o.docker = async (args, t, s, input) => {
+      if (args[0] !== "exec") return h.mem.exec(args, t, s, input);
+      h.mem.calls.push(args);
+      return { code: 1, stdout: "", stderr: `boom ${CRED_A}`, timedOut: false };
+    };
+    const answer = await h.req({ op: "start", runId: "r1", credentials: creds });
+    expect(answer).toEqual({ ok: false, error: "the credentials could not be given to the run container" });
+    expect(h.mem.calls.map((c) => c[0])).toEqual(["inspect", "run", "exec", "rm"]);
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.st.runs.get("r1")?.timer).toBeUndefined();
+    nothingSecret(h, answer);
+  });
+
+  it("keeps the expiry timer armed when the write fails and the removal fails too, and a retry works", async () => {
+    const h = harness(root);
+    h.mem.fail.add("exec");
+    h.mem.fail.add("rm");
+    expect(await h.req({ op: "start", runId: "r1", credentials: creds })).toMatchObject({ ok: false });
+    expect(h.st.runs.get("r1")?.timer).toBeDefined();
+    expect(h.mem.boxes.size).toBe(1);
+    h.mem.fail.clear();
+    expect(await h.req({ op: "start", runId: "r1", credentials: creds })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.filter((c) => c[0] === "exec")).toHaveLength(2);
+    nothingSecret(h);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("treats a write that times out like one that fails", async () => {
+    const h = harness(root);
+    h.o.docker = async (args, t, s, input) => (args[0] === "exec" ? { code: 1, stdout: "", stderr: "", timedOut: true } : h.mem.exec(args, t, s, input));
+    // `rm` is the one that fails here: the timer must stay
+    h.mem.fail.add("rm");
+    expect(await h.req({ op: "start", runId: "r1", credentials: creds })).toEqual({ ok: false, error: "the credentials could not be given to the run container" });
+    expect(h.st.runs.get("r1")?.timer).toBeDefined();
+    expect(h.mem.calls.filter((c) => c[0] === "rm")).toHaveLength(1);
+  });
+
+  const invalid: [string, unknown][] = [
+    ["a space in a value", [{ id: "claude", value: `${CRED_A} x` }]],
+    ["a value of 4097 characters", [{ id: "claude", value: "x".repeat(4097) }]],
+    ["a value of 7 characters", [{ id: "claude", value: "1234567" }]],
+    ["a duplicate id", [creds[0], { id: "claude", value: CRED_B }]],
+    ["an id with a capital", [{ id: "Claude", value: CRED_A }]],
+    ["an extra field", [{ id: "claude", value: CRED_A, extra: 1 }]],
+    ["nine entries", Array.from({ length: 9 }, (_, i) => ({ id: `c${i}`, value: `${CRED_A}${i}` }))],
+  ];
+  it.each(invalid)("refuses %s, logs no value and calls no docker", async (_what, credentials) => {
+    const h = harness(root);
+    const answer = await h.req({ op: "start", runId: "r1", credentials });
+    expect(answer).toEqual({ ok: false, error: "refused: not a valid request" });
+    expect(h.mem.calls).toEqual([]);
+    expect(h.logs).toHaveLength(1);
+    expect(h.logs[0]).not.toMatch(/fake-credential|xxxx|1234567/);
   });
 });

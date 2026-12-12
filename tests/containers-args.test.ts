@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkRunMounts, checkWorkspaceMount, containerName, startArgs, type CheckedMount } from "../src/containers/args.js";
+import { FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkRunMounts, checkWorkspaceMount, containerName, credentialsArgs, startArgs, type CheckedMount } from "../src/containers/args.js";
 import { ConfigSchema } from "../src/config.js";
 import { matchItem } from "../src/data/catalogue.js";
 import { SETTING_TEXTS, describeSettings, isCovered } from "../src/settings/describe.js";
@@ -49,6 +49,7 @@ describe("startArgs", () => {
       "--user", "501:20", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
       "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
       "--tmpfs", "/home/scf:rw,nosuid,nodev,size=256m,mode=0700,uid=501,gid=20",
+      "--tmpfs", "/scf/secrets:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=501,gid=20",
       "-e", "HOME=/home/scf",
       "--memory", "2048m", "--memory-swap", "2048m", "--cpus", "2", "--pids-limit", String(PIDS_LIMIT),
       "--workdir", "/work",
@@ -61,6 +62,22 @@ describe("startArgs", () => {
       "node:22-slim", "/scf/tools/containers/step-runner.mjs", "serve", "7200",
     ]);
     expect(PIDS_LIMIT).toBe(512);
+  });
+
+  it("mounts the credentials folder as a tmpfs of the service's user, and sets no environment value but HOME (#1452)", () => {
+    const secrets = pairs(args, "--tmpfs").find((t) => t?.startsWith("/scf/secrets:"));
+    expect(secrets).toBe("/scf/secrets:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=501,gid=20");
+    expect(pairs(args, "-e")).toEqual(["HOME=/home/scf"]);
+    expect(args.filter((a) => a === "--env-file" || a === "--env")).toEqual([]);
+  });
+
+  it("builds the call that writes the credentials from fixed parts, for a user that is not root", () => {
+    const a = credentialsArgs(INSTALL, "r1", 501, 20);
+    expect(a).toEqual(["exec", "-i", "--user", "501:20", `scf-${INSTALL.slice(0, 12)}-r1`, "node", RUNNER_IN_CONTAINER, "credentials", "/scf/secrets"]);
+    expect(a.filter((x) => x === "-e" || x === "--env")).toEqual([]);
+    expect(() => credentialsArgs(INSTALL, "r1", 0, 0)).toThrow(/root/);
+    expect(() => credentialsArgs(INSTALL, "../x", 501, 20)).toThrow(/run id/);
+    expect(() => credentialsArgs("bad install!", "r1", 501, 20)).toThrow(/install/);
   });
 
   it("has exactly the five mounts (three of them read-only), and no forbidden or reserving option", () => {

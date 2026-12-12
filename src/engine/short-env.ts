@@ -69,3 +69,19 @@ export function shortEnv(
   for (const [name, value] of Object.entries(out)) if (value === undefined) delete out[name];
   return out as Record<string, string>;
 }
+
+/**
+ * The server's own sign-in variables for an agent step of an admin's run in a run container (#1452). The step's request holds
+ * only the step's own variables, so the container has none of the server's: a step gets the ones its agent and provider kind
+ * permit (`own` of the agent only for the kind it logs in to itself), and nothing for a local or another provider. A name that
+ * `env` already has, also set to `undefined` (a removal), is kept as it is.
+ */
+export function containerSignInEnv(env: Record<string, string | undefined>, need: AgentNeed, source: NodeJS.ProcessEnv = inheritedEnv()): Record<string, string | undefined> {
+  if (need.kind !== OWN_KIND[need.agent]) return env;
+  const out = { ...env };
+  for (const name of AGENT_ENV[need.agent].own) {
+    const value = source[name];
+    if (value !== undefined && !Object.hasOwn(env, name)) out[name] = value;
+  }
+  return out;
+}

@@ -19,6 +19,8 @@ export interface MemoryDocker {
   exec: DockerExec;
   /** Every call, as its argument list, in order. */
   calls: string[][];
+  /** What was written to the standard input of a call (the run credentials), in order. */
+  inputs: string[];
   boxes: Map<string, Box>;
   /** Commands that fail like a stopped daemon (not "No such object"). */
   fail: Set<string>;
@@ -36,12 +38,14 @@ export function memoryDocker(): MemoryDocker {
   let nextId = 1;
   const mem: MemoryDocker = {
     calls: [],
+    inputs: [],
     boxes: new Map(),
     fail: new Set(),
     failAfterRun: false,
     gate: new Map(),
-    exec: async (args) => {
+    exec: async (args, _timeoutMs, _signal, input) => {
       mem.calls.push(args);
+      if (input !== undefined) mem.inputs.push(input);
       const cmd = args[0] ?? "";
       await mem.gate.get(cmd)?.();
       if (mem.fail.has(cmd)) return fails("Cannot connect to the Docker daemon. Is the docker daemon running?");
@@ -62,6 +66,9 @@ export function memoryDocker(): MemoryDocker {
           mem.boxes.set(name, { id, status: "running", labels });
           return mem.failAfterRun ? fails("context deadline exceeded") : ok(`${id}\n`);
         }
+        case "exec":
+          // `docker exec -i … credentials`: fails when the container is not there
+          return mem.boxes.has(args[args.indexOf("--user") + 2] ?? "") ? ok() : fails("Error: No such container");
         case "rm":
           return mem.boxes.delete(last) ? ok() : fails(`Error: No such container: ${last}`);
         case "inspect": {

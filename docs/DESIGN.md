@@ -397,7 +397,7 @@ calls it yet, so runs behave as before. Epic #1238 splits the rest into later pa
 - **Socket.** `<data>/containers/service.sock`, in a folder with mode 0700; the socket has mode 0600. There is no TCP
   port. A second service for the same data folder does not start (a lock file `service.lock` with the process id;
   a socket that answers means a service is running). The path must fit the 103 bytes of a Unix socket path on macOS.
-- **Requests.** One JSON line of at most 16 KiB per connection, answered with one JSON line. Four operations:
+- **Requests.** One JSON line of at most 64 KiB per connection (`start` carries credentials, #1452), answered with one JSON line. Four operations:
   `start`, `stop`, `status` and `logs`. The zod schemas are strict (no extra fields). The only input is a run id that
   matches `RUN_ID_RE`, plus `lines` (1 to 1000, default 100) for `logs`. A line that does not parse, has an unknown
   field or names another thing is refused, and the log says what was wrong (not the request). A client that sends
@@ -540,6 +540,34 @@ A crash can leave a run container or a workspace behind. The container service f
 - **Tests.** `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` run the sweep against the in-memory
   fake `docker`, with real folders and real driver locks. `tests/clean-left-behind.test.ts` runs the workspace pass on
   real folders. Nothing starts a separate driver process.
+
+### Run container credentials (#1452)
+
+- **Choice.** `runCredentials` (`src/containers/credentials.ts`) walks every agent step of the flow, including sub-flows
+  (up to five levels, each file once), every `min_visit` variant and the router's fallbacks (`flowAgentTargets`). It gives
+  one sign-in per agent and provider, from the same sources and in the same order a step uses today (`aiAccountSignIn`,
+  the stored token, the server's environment). A run with no agent step gets none. A run with a `github_repo` asks
+  `containerRepoToken` for a GitHub App token with `contents: read` for that repository (checks autonomy, the tool
+  profile and `repository.access` first; no App request on a refusal). A personal token, a deploy key, a team's run or an
+  unlisted repository gets none. The lines for the run log name the kinds only.
+- **Delivery.** `start` in `src/containers/requests.ts` carries an optional `credentials` list (at most `MAX_CREDENTIALS`
+  entries, each value at most `CREDENTIAL_VALUE`). `credentialsArgs` (`src/containers/args.ts`) adds the tmpfs
+  `/scf/secrets` (`noexec`, 1 MiB, mode 0700, owned by the run's user). `service.ts` arms the expiry timer first, then
+  runs `docker exec -i ... step-runner.mjs credentials /scf/secrets` and writes the list to its stdin. A failed or timed
+  out write removes the container; the timer is disarmed only after Docker confirms the removal. Refusals and answers use
+  fixed texts.
+- **Runner.** `credentials` mode of `tools/containers/step-runner.mjs` checks the list and writes `credentials.json`
+  (0600). A step names a credential by id, and the runner fills the value in at step start. `run-steps.ts` replaces any
+  environment value equal to a credential with its reference, so no credential reaches a request file on the host.
+  Output is redacted before it is written, including values split across chunks.
+- **Admin runs.** `containerSignInEnv` (`src/engine/short-env.ts`), used by `src/agents/run.ts`, gives an admin's agent
+  step only the sign-in variables its agent and provider kind allow; a local provider gets none.
+- **Tests.** `tests/containers-credentials.test.ts` (sources injected) checks the choice for each kind of flow.
+  `tests/containers-service.test.ts`, `containers-args.test.ts`, `containers-step-request.test.ts`,
+  `containers-step-runner.test.ts`, `repo-broker.test.ts` and `run-containers.test.ts` check that no value appears in
+  the `docker` arguments, the service logs, answers, request files or exchange files.
+- **Not checked.** A real Docker Engine: `docker exec -i` stdin on Docker Desktop for macOS, and the tmpfs options under
+  `--read-only`. The threat model is in `docs/THREAT_MODEL.md` ("Run containers (#1238)").
 
 ### The skill path
 
