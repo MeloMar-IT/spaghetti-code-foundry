@@ -385,6 +385,57 @@ built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
   `SCF_STOP_GRACE_SECONDS` below `stop_grace_period`). Building and running the image happen in GitHub Actions or by
   a person.
 
+### Run containers (#1450)
+
+Each run may later get its own container. This part adds only the service that will start, stop and watch them; nothing
+calls it yet, so runs behave as before. Epic #1238 splits the rest into later parts.
+
+- **Why a separate service.** Only the service talks to Docker. The server and a run never get the Docker socket, and
+  neither can ask for a mount or an option that leaves a run container. The service is started by `scf containers`
+  (`src/containers/service.ts`) and is refused inside the Compose container (the server there cannot reach Docker), on
+  Windows, as root, and when the install record cannot be read.
+- **Socket.** `<data>/containers/service.sock`, in a folder with mode 0700; the socket has mode 0600. There is no TCP
+  port. A second service for the same data folder does not start (a lock file `service.lock` with the process id;
+  a socket that answers means a service is running). The path must fit the 103 bytes of a Unix socket path on macOS.
+- **Requests.** One JSON line of at most 16 KiB per connection, answered with one JSON line. Four operations:
+  `start`, `stop`, `status` and `logs`. The zod schemas are strict (no extra fields). The only input is a run id that
+  matches `RUN_ID_RE`, plus `lines` (1 to 1000, default 100) for `logs`. A line that does not parse, has an unknown
+  field or names another thing is refused, and the log says what was wrong (not the request). A client that sends
+  nothing for 5 seconds is dropped. Requests of one run run in order; more than 8 waiting for one run are refused as
+  busy. At most 64 connections are open.
+- **What a container gets.** `src/containers/args.ts` builds every `docker` argument; `execFile` runs `docker` with an
+  argument array and no shell. The container:
+  - mounts one folder, the run's `workspace/`, at `/work` (read-write). The run folder must be a real folder inside the
+    data folder, not archived, not a link and not in a link path leading elsewhere; the data folder, the runs folder,
+    other runs and the Docker socket are never mounted. A missing workspace is refused, so Docker never creates an
+    empty folder on the host;
+  - runs as the user of the service (`--user uid:gid`; root is refused), with `--cap-drop ALL`,
+    `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`);
+  - has the labels `scf.install=<install id>`, `scf.run=<run id>` and `scf.deadline=<unix ms>`, and the name
+    `scf-<first 12 characters of the install id>-<run id>`;
+  - has limits only: `--memory` and `--memory-swap` (the same value, so no swap), `--cpus`, and `--pids-limit 512`.
+    `--memory-reservation`, `--cpu-shares` and the CPU pinning options are never passed.
+  - never has `--privileged`, `--network host` (or `--net`), `--pid host`, `--ipc host`, `--cap-add`, `--device`,
+    a volume flag or `--userns`. A final check of the finished argument list refuses any of them.
+  The network is Docker's default; the service does not set it. The image is `containers.image`, checked against the
+  Docker image name rule.
+- **Config.** `containers.image` (`node:22-slim`), `containers.memory_mb` (2048, 256 to 65536), `containers.cpus`
+  (2, 0.5 to 64) and `containers.max_minutes` (120, 5 to 1440). Each is shown in Settings (the Run containers card).
+- **Time limit.** The container runs `sleep <max_minutes × 60>`, and the service keeps a timer from the `scf.deadline`
+  label. When the deadline passes, the service checks that the container is still the same one and removes it with
+  `docker rm -f`. A failed removal is tried again, up to 3 times 30 seconds apart, then logged. At start-up the service
+  lists this install's containers: a stopped one is removed, and a running one gets its timer back from its label, so a
+  restart does not lose the limit. A container keeps running when the service stops.
+- **Stop and status.** `stop` removes the container and cancels the timer only after Docker confirms the removal.
+  `status` answers `running`, `exited` or `absent`. `logs` returns the last lines (at most 256 KiB of text).
+- **Limits of the design.** Every Docker call has a timeout (30 seconds; 15 minutes for `start`, which may pull an
+  image). A `start` that gets no clear answer removes what may exist, so a retry does not leave two containers.
+- **Tests.** `tests/fixtures/fake-docker.mjs` records its arguments. `tests/containers-args.test.ts` checks the builder,
+  `tests/containers-service.test.ts`, `tests/containers-lifecycle.test.ts` and `tests/containers-boundary.test.ts` check
+  the requests, the refusals, the timers and the socket. Nothing has run against a real Docker Engine yet: a person
+  must check the `--tmpfs` options with `uid=` and `gid=`, `--read-only` with the image, `--mount` on Docker Desktop for
+  macOS, and a service restart with a running container.
+
 ---
 
 ## 4. Flows and the engine

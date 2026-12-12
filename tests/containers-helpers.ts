@@ -1,0 +1,165 @@
+// Shared helpers of the container service tests (#1450): an in-memory `docker` (no process is started) and a harness of options.
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ContainersConfig } from "../src/config.js";
+import { containerName } from "../src/containers/args.js";
+import { type DockerExec, type DockerResult, type ServiceEvent, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
+
+export const INSTALL = "0123456789abcdef0123456789abcdef";
+export const NAME = containerName(INSTALL, "r1");
+
+export interface Box {
+  id: string;
+  status: string;
+  labels: Record<string, string>;
+}
+
+export interface MemoryDocker {
+  exec: DockerExec;
+  /** Every call, as its argument list, in order. */
+  calls: string[][];
+  boxes: Map<string, Box>;
+  /** Commands that fail like a stopped daemon (not "No such object"). */
+  fail: Set<string>;
+  /** `run` makes the container and then fails (an unknown outcome). */
+  failAfterRun: boolean;
+  /** A command waits for the function's promise before it answers. */
+  gate: Map<string, () => Promise<void>>;
+}
+
+const ok = (stdout = ""): DockerResult => ({ code: 0, stdout, stderr: "", timedOut: false });
+const fails = (stderr: string, code = 1): DockerResult => ({ code, stdout: "", stderr, timedOut: false });
+
+/** The docker commands of the service, answered from memory. */
+export function memoryDocker(): MemoryDocker {
+  let nextId = 1;
+  const mem: MemoryDocker = {
+    calls: [],
+    boxes: new Map(),
+    fail: new Set(),
+    failAfterRun: false,
+    gate: new Map(),
+    exec: async (args) => {
+      mem.calls.push(args);
+      const cmd = args[0] ?? "";
+      await mem.gate.get(cmd)?.();
+      if (mem.fail.has(cmd)) return fails("Cannot connect to the Docker daemon. Is the docker daemon running?");
+      const last = args[args.length - 1] ?? "";
+      const after = (flag: string): string => args[args.indexOf(flag) + 1] ?? "";
+      switch (cmd) {
+        case "run": {
+          const name = after("--name");
+          if (mem.boxes.has(name)) return fails(`Conflict: the name "/${name}" is already in use`, 125);
+          const labels: Record<string, string> = {};
+          for (let i = 0; i < args.length; i++) {
+            if (args[i] !== "--label") continue;
+            const v = args[i + 1] ?? "";
+            const eq = v.indexOf("=");
+            labels[v.slice(0, eq)] = v.slice(eq + 1);
+          }
+          const id = `id${String(nextId++).padStart(4, "0")}`;
+          mem.boxes.set(name, { id, status: "running", labels });
+          return mem.failAfterRun ? fails("context deadline exceeded") : ok(`${id}\n`);
+        }
+        case "rm":
+          return mem.boxes.delete(last) ? ok() : fails(`Error: No such container: ${last}`);
+        case "inspect": {
+          const box = mem.boxes.get(last);
+          if (!box) return fails(`Error: No such object: ${last}`);
+          return ok(after("--format").includes(".Id") ? `${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""}\n` : `${box.status}\n`);
+        }
+        case "logs": {
+          if (!mem.boxes.has(last)) return fails(`Error: No such container: ${last}`);
+          const n = Number.parseInt(after("--tail"), 10);
+          return ok(Array.from({ length: n }, (_, i) => `line ${i + 1}\n`).join(""));
+        }
+        case "ps": {
+          const want = after("--filter").replace(/^label=/, "");
+          return ok([...mem.boxes].filter(([, b]) => `scf.install=${b.labels["scf.install"]}` === want).map(([name]) => `${name}\n`).join(""));
+        }
+        default:
+          return fails(`unknown command ${cmd}`);
+      }
+    },
+  };
+  return mem;
+}
+
+/** Holds the next answers of one command: `arrived` resolves when a call reaches the fake, `release` lets it answer. */
+export function hold(mem: MemoryDocker, cmd: string): { arrived: Promise<void>; release: () => void } {
+  let arrive!: () => void;
+  let release!: () => void;
+  const arrived = new Promise<void>((r) => (arrive = r));
+  const open = new Promise<void>((r) => (release = r));
+  mem.gate.set(cmd, async () => {
+    arrive();
+    await open;
+  });
+  return { arrived, release: () => release() };
+}
+
+export function makeRoot(): string {
+  return realpathSync(mkdtempSync(join(tmpdir(), "csv-")));
+}
+
+let seq = 0;
+
+export interface Harness {
+  o: ServiceOptions;
+  st: ReturnType<typeof newServiceState>;
+  mem: MemoryDocker;
+  logs: string[];
+  events: ServiceEvent[];
+  data: string;
+  runDir: string;
+  req(r: unknown): ReturnType<typeof handleRequest>;
+  /** Resolves when `count` events of `kind` have been emitted (possibly already). */
+  waitFor(kind: ServiceEvent["kind"], count?: number): Promise<void>;
+}
+
+/** Options of a service for one test: a data folder with run r1 and its workspace, the in-memory docker and a fixed config. */
+export function harness(root: string, over: Partial<ServiceOptions> = {}, config: Partial<ContainersConfig> = {}): Harness {
+  const data = join(root, `t${seq++}`, "data");
+  const runDir = join(data, "runs", "r1");
+  mkdirSync(join(runDir, "workspace"), { recursive: true });
+  writeFileSync(join(runDir, "run.json"), "{}");
+  const mem = memoryDocker();
+  const logs: string[] = [];
+  const events: ServiceEvent[] = [];
+  const waiting: { kind: string; count: number; resolve: () => void }[] = [];
+  const emitted = (kind: string, count: number): boolean => events.filter((e) => e.kind === kind).length >= count;
+  const o: ServiceOptions = {
+    socketPath: join(data, "containers", "service.sock"),
+    dataDir: data,
+    runsDir: join(data, "runs"),
+    installId: INSTALL,
+    config: () => ({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, ...config }),
+    docker: mem.exec,
+    log: (l) => logs.push(l),
+    uid: 501,
+    gid: 20,
+    retryMs: 10,
+    onEvent: (e) => {
+      events.push(e);
+      for (const w of waiting.filter((x) => x.kind === e.kind && emitted(x.kind, x.count))) w.resolve();
+    },
+    ...over,
+  };
+  const st = newServiceState();
+  return {
+    o,
+    st,
+    mem,
+    logs,
+    events,
+    data,
+    runDir,
+    req: (r) => handleRequest(typeof r === "string" ? r : JSON.stringify(r), o, st),
+    waitFor: (kind, count = 1) =>
+      new Promise<void>((resolve) => {
+        if (emitted(kind, count)) resolve();
+        else waiting.push({ kind, count, resolve });
+      }),
+  };
+}

@@ -1,0 +1,188 @@
+// The container service (#1450): request checks, the docker calls, the per-run queue and the time limit. In-memory docker, fake clock.
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NAME, harness, hold, makeRoot } from "./containers-helpers.js";
+
+const root = makeRoot();
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+describe("a request is checked strictly", () => {
+  const bad: [string, unknown][] = [
+    ["an unknown op", { op: "exec", runId: "a" }],
+    ["a mounts field", { op: "start", runId: "a", mounts: ["/"] }],
+    ["an image field", { op: "start", runId: "a", image: "x" }],
+    ["an args field", { op: "start", runId: "a", args: ["--privileged"] }],
+    ["a privileged field", { op: "start", runId: "a", privileged: true }],
+    ["a run id with a slash", { op: "status", runId: "a/b" }],
+    ["a run id of 129 characters", { op: "status", runId: "a".repeat(129) }],
+    ["lines 0", { op: "logs", runId: "a", lines: 0 }],
+    ["lines 1001", { op: "logs", runId: "a", lines: 1001 }],
+    ["lines 2.5", { op: "logs", runId: "a", lines: 2.5 }],
+    ["lines on stop", { op: "stop", runId: "a", lines: 5 }],
+    ["text that is not JSON", "not json secret-text"],
+    ["a line of 17 KiB", `{"op":"status","runId":"${"a".repeat(17 * 1024)}"}`],
+  ];
+  it.each(bad)("refuses %s, logs it without the request, and calls no docker", async (_what, body) => {
+    const h = harness(root);
+    expect(await h.req(body)).toMatchObject({ ok: false });
+    expect(h.events).toEqual([{ kind: "refused" }]);
+    expect(h.logs).toHaveLength(1);
+    expect(h.logs[0]).toMatch(/^refused a request: /);
+    expect(h.logs[0]).not.toMatch(/secret-text|privileged|mounts/);
+    expect(h.mem.calls).toEqual([]);
+  });
+});
+
+describe("start, stop, status and logs", () => {
+  it("starts a run with the builder's arguments, and keeps a running container", async () => {
+    const h = harness(root, { now: () => 1_000_000 });
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    const runs = h.mem.calls.filter((c) => c[0] === "run");
+    expect(runs).toHaveLength(1);
+    const a = runs[0] ?? [];
+    expect(a).toContain(NAME);
+    expect(a).toContain(`scf.deadline=${1_000_000 + 120 * 60_000}`);
+    expect(a.filter((x) => x === "--mount")).toHaveLength(1);
+    expect(a).not.toContain("--privileged");
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(1);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("removes a container that exited, and starts again", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" });
+    const box = h.mem.boxes.get(NAME);
+    if (!box) throw new Error("the container was not made");
+    box.status = "exited";
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(2);
+    expect(h.mem.calls).toContainEqual(["rm", "-f", NAME]);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("refuses a run that is unknown or has no workspace, without calling docker", async () => {
+    const h = harness(root);
+    expect(await h.req({ op: "start", runId: "nope" })).toMatchObject({ ok: false });
+    rmSync(join(h.runDir, "workspace"), { recursive: true });
+    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: false });
+    expect(h.mem.calls).toEqual([]);
+  });
+
+  it("stops with rm -f, and reports absent only for 'No such object'", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" });
+    expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(await h.req({ op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
+    expect(h.mem.calls.at(-1)).toEqual(["rm", "-f", NAME]);
+    expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
+    h.mem.fail.add("inspect");
+    const failed = await h.req({ op: "status", runId: "r1" });
+    expect(failed).toMatchObject({ ok: false });
+    expect(failed).not.toHaveProperty("state");
+  });
+
+  it("reads the logs with --tail, 100 lines by default", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" });
+    const five = await h.req({ op: "logs", runId: "r1", lines: 5 });
+    expect(five).toMatchObject({ ok: true });
+    expect(h.mem.calls.at(-1)).toEqual(["logs", "--tail", "5", NAME]);
+    expect(((five as { logs: string }).logs.match(/\n/g) ?? []).length).toBe(5);
+    await h.req({ op: "logs", runId: "r1" });
+    expect(h.mem.calls.at(-1)).toEqual(["logs", "--tail", "100", NAME]);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("gives a short error when docker fails", async () => {
+    const h = harness(root);
+    h.mem.fail.add("run");
+    const r = await h.req({ op: "start", runId: "r1" });
+    expect(r).toMatchObject({ ok: false });
+    expect((r as { error: string }).error.length).toBeLessThanOrEqual(500);
+  });
+
+  it("removes what an unknown outcome of docker run left, so a retry makes one container", async () => {
+    const h = harness(root);
+    h.mem.failAfterRun = true;
+    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: false });
+    expect([...h.mem.boxes.keys()]).toEqual([]);
+    h.mem.failAfterRun = false;
+    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: true });
+    expect([...h.mem.boxes.keys()]).toEqual([NAME]);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("answers busy for the requests beyond eight that wait for one run (held docker, so no timing)", async () => {
+    const h = harness(root);
+    const gate = hold(h.mem, "run");
+    const requests = Array.from({ length: 12 }, () => h.req({ op: "start", runId: "r1" }));
+    await gate.arrived;
+    gate.release();
+    const answers = await Promise.all(requests);
+    expect(answers.filter((r) => !r.ok && /busy/.test(r.error))).toHaveLength(4);
+    expect(answers.filter((r) => r.ok)).toHaveLength(8);
+  });
+});
+
+describe("the time limit", () => {
+  // the deadline is 5 × 20 ms of fake time
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }));
+  afterEach(() => vi.useRealTimers());
+  const short = { minuteMs: 20 };
+  const cfg = { max_minutes: 5 };
+
+  it("removes the container by itself when its time is up", async () => {
+    const h = harness(root, short, cfg);
+    await h.req({ op: "start", runId: "r1" });
+    await vi.advanceTimersByTimeAsync(100);
+    await h.waitFor("expired");
+    expect(h.mem.calls).toContainEqual(["rm", "-f", NAME]);
+    expect(h.mem.boxes.size).toBe(0);
+  });
+
+  it("does not remove a container that replaced the one it was armed for", async () => {
+    const h = harness(root, short, cfg);
+    await h.req({ op: "start", runId: "r1" });
+    const box = h.mem.boxes.get(NAME);
+    if (!box) throw new Error("the container was not made");
+    box.id = "other-id";
+    await vi.advanceTimersByTimeAsync(100);
+    await h.waitFor("expiry-skipped");
+    expect(h.mem.calls.filter((c) => c[0] === "rm")).toEqual([]);
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+  });
+
+  it("tries again after a failed removal, then reports that it could not remove the container", async () => {
+    const h = harness(root, short, cfg);
+    await h.req({ op: "start", runId: "r1" });
+    h.mem.fail.add("rm");
+    await vi.advanceTimersByTimeAsync(100);
+    // each retry is armed 10 ms of fake time after the last try; the loop is bounded
+    for (let i = 0; i < 5 && !h.events.some((e) => e.kind === "expiry-failed"); i++) await vi.advanceTimersByTimeAsync(10);
+    await h.waitFor("expiry-failed");
+    expect(h.mem.calls.filter((c) => c[0] === "rm")).toHaveLength(3);
+  });
+
+  it("keeps the timer when a stop fails, so the expiry still removes the container", async () => {
+    const h = harness(root, short, cfg);
+    await h.req({ op: "start", runId: "r1" });
+    h.mem.fail.add("rm");
+    expect(await h.req({ op: "stop", runId: "r1" })).toMatchObject({ ok: false });
+    h.mem.fail.delete("rm");
+    await vi.advanceTimersByTimeAsync(100);
+    await h.waitFor("expired");
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.events.map((e) => e.kind)).toEqual(["started", "expired"]);
+  });
+
+  it("a stop that succeeds clears the timer", async () => {
+    const h = harness(root, short, cfg);
+    await h.req({ op: "start", runId: "r1" });
+    await h.req({ op: "stop", runId: "r1" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(h.events.map((e) => e.kind)).toEqual(["started", "stopped"]);
+    expect(h.st.runs.size).toBe(0);
+  });
+});
