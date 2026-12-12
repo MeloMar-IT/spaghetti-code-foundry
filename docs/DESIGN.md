@@ -628,8 +628,7 @@ use the same code as before (the server's git).
 - **Runner.** `drive()` (`src/engine/runner.ts`) calls the container versions of context, delivery and plan carry for a
   container run. It checks `engine.lost?.()` after each wait, so a run that lost its owner stops there. The
   empty-workspace `rev-parse` on the host is skipped when containers are on.
-- **Not moved yet.** For a container run these still run git on the server, and move in a later change: the risky check (`riskyGit` in `src/engine/risky-paths.ts`), the repository broker
-  (`src/engine/repo-broker.ts`: push and the other `repo_ops`), the run diff and Ask Foundry look-ups (`runDiff`,
+- **Not moved yet.** For a container run these still run git on the server, and move in a later change: the risky check (`riskyGit` in `src/engine/risky-paths.ts`), the run diff and Ask Foundry look-ups (`runDiff`,
   `runDiffAsync`, `workspace-read.ts`, `workspace-fix.ts`), and the evidence values (`src/evidence/record.ts`,
   `src/evidence/finalize.ts`). Until then a container run's workspace is still read on the host for these.
 - **Tests.** `tests/run-containers-git.test.ts` covers the helper (timeout, byte limit, masking, links in the result folder,
@@ -638,6 +637,51 @@ use the same code as before (the server's git).
   host for the paths fact. `tests/delivery-write.test.ts`, `tests/run-context.test.ts` and `tests/skill-project-pins.test.ts`
   cover the async readers. Nothing has run with a real Docker Engine: a person must check the container git on Docker
   Desktop for macOS.
+
+### Repository broker in the run container (#1472)
+
+With `containers.runs: on`, the repository broker (`src/engine/repo-broker.ts`) carries out `branch`, `status` and `commit`
+in the run container, through `containerGit` (`src/containers/run-git.ts`), and a `push` from a bundle. On this path the
+server never opens the workspace's `.git`, and `unsafeGitSettings` is not used. Runs with `containers.runs: off` use the
+broker as before. The code is in `src/engine/repo-broker-container.ts`.
+
+- **Clone and fetch.** A container run refuses `clone` and `fetch` at once with `no-credential` and a plain message
+  (`CONTAINER_NO_CLONE_FETCH`); no git or `gh` runs. The container clones and fetches itself, with its read-only token.
+- **Local operations.** `containerLocalOp` runs `checkout -B` (from `origin/<from>` when given), `status --porcelain=v1
+  --branch`, and `add -A`, `diff --cached --quiet`, `commit` in the container. A commit with nothing staged is "nothing to
+  commit" and is `done`. The commit identity is the run's, and `user.useConfigOnly=true` is set.
+- **Push, step by step.**
+  1. The container runs `git bundle create -q /scf/results/scf-push-<32 hex>.bundle HEAD` (the name is random and the
+     server's results folder is the same folder on the host).
+  2. `copyBundle` copies the file. It refuses a name that is not that pattern, a results folder that is not the run's
+     `container/results`, a link, a non-file, a file with more than one link, a file over 2 GiB (`MAX_BUNDLE_BYTES`), and a
+     file that changes between the check and the open. It opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, copies in
+     1 MiB chunks, and checks the deadline (the run's timeout) and the abort signal before each chunk. A refused, cancelled
+     or failed copy leaves no destination file. It never throws.
+  3. In a fresh scratch folder `<runDir>/repo-broker/<32 hex>/` the server runs `git init --bare --template=` (the bare
+     repository is `repo.git`), `bundle verify`, and `fetch` of the bundle's `HEAD` into `refs/heads/<branch>`. These run
+     with the safe options of `SAFE_OPTIONS`, `scratchGitEnv` (no global or system config, no prompt, `GIT_ALLOW_PROTOCOL=file`,
+     no replace objects, no lazy fetch) and the bare repository as `cwd`.
+  4. The real remote's branches are fetched with the run's token into `refs/remotes/origin/*`. The pre-push secret scan needs
+     them, and nothing from the container is in that fetch. The pushed commit's `.claude-factory/secret-allow` is read from
+     the bundle with `cat-file` and written into the bare repository, because the hook reads it from there.
+  5. The push runs from the bare repository with the engine's hooks (the pre-push hook and the secret scan), the run's token
+     and `--recurse-submodules=no`. The container's bundle is removed in `finally`, and the scratch folder afterwards.
+  - The server's calls run in this order: `init`, `bundle verify`, `fetch`, `fetch`, `cat-file`, `push`.
+- **Pull request.** `pullRequestInScratch` runs `init --bare` in a fresh scratch folder and then `gh pr create` from it, through
+  the store's `openChangeWith`. The workspace is not the working folder of `gh`. `pullRequestOf` (moved here from
+  `repo-broker.ts`) reads the page of the pull request from the last line.
+- **Cleanup.** A scratch folder that cannot be removed is logged, not a failure, so a finished push or pull request stays
+  `done`. `withScratch` makes the folder under `<runDir>/repo-broker/` (the parent is owned by this user).
+- **Test seam.** `BrokerContext.containerTest` (`ContainerTest`) lets a test replace the container git, the bundle folder,
+  the push URL and the protocol. It is not set in the Foundry.
+- **Tests.** `tests/repo-broker-container.test.ts` (new) runs real local git and the real pre-push hook. It covers
+  `copyBundle` and `toExec`, a hostile workspace `.git/config` (`core.fsmonitor`, `core.hooksPath` pointing at a script that
+  writes a marker) with a control that shows plain git runs those markers, the hook cases (a secret refused, a forged
+  `refs/remotes` ref in the bundle, a `secret-allow` rule, a protected branch), links to `/etc/passwd` and to another run's
+  folder, a corrupt bundle, a failed `bundle create`, a cancelled run, a cleanup failure, `clone` and `fetch` refusal, and
+  the pull request. Nothing has run with a real Docker Engine: a person must check the bundle path on Docker Desktop for
+  macOS, where the owner of a file the container writes may differ.
 
 ### Crash leftovers (#1454)
 
