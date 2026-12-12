@@ -16,10 +16,13 @@
 // cut by a piece boundary is found). A file that cannot be read stops the step: nothing unread counts as tested.
 // Env: FACTORY_DOCKER_BIN (docker), FACTORY_OPEN_BIN (open), FACTORY_DOCKER_PLATFORM (this platform; only "darwin" starts
 //      Docker Desktop), FACTORY_DOCKER_WAIT_SEC (longest wait for the start; 180), FACTORY_DOCKER_POLL_MS (5000).
+//      FACTORY_RUN_DOCKER (#1240; set in run containers): "off" stops a step whose tests need Docker (an administrator allows it per
+//      repository); "on" waits for the run's own Docker on the socket of DOCKER_HOST (GET /version) instead of the host's Docker.
 import { execFile } from "node:child_process";
 import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
 import { basename, join, relative } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { socketOfHost, waitForEngine } from "./containers/engine-wait.mjs";
 
 const USAGE = "usage: test-env docker <run-dir> <test-cmd> | check <marker> <run-dir> [no-hung|<log-name>] | silence <command> [args…]";
 const INFO_LIMIT_MS = 20_000;
@@ -221,10 +224,30 @@ function engineVersion(limitMs = INFO_LIMIT_MS) {
 
 const run = (bin, args) => new Promise((resolve) => execFile(bin, args, { timeout: INFO_LIMIT_MS }, (err) => resolve(!err)));
 
+/** In a run container (#1240): "on" (its own Docker), "off" (none for this repository) or "" (not in a run container). */
+const runDocker = () => (process.env.FACTORY_RUN_DOCKER === "on" || process.env.FACTORY_RUN_DOCKER === "off" ? process.env.FACTORY_RUN_DOCKER : "");
+const SWITCH_HINT = "an administrator can allow it on the repository page (Docker for tests)";
+
+/** Waits for the run's own Docker on its socket, up to FACTORY_DOCKER_WAIT_SEC (default 180). The wait is in tools/containers/engine-wait.mjs. */
+async function ownEngine(runDir) {
+  const waitMs = num(process.env.FACTORY_DOCKER_WAIT_SEC, 180) * 1000;
+  const pollMs = num(process.env.FACTORY_DOCKER_POLL_MS, 1000) || 1000;
+  const socket = socketOfHost(process.env.DOCKER_HOST);
+  if (socket && (await waitForEngine({ socket, waitMs, pollMs }))) {
+    console.log("test-env: the run's own Docker answers");
+    return;
+  }
+  return stop(runDir, `Docker did not start: the run's own Docker did not answer in ${Math.round(waitMs / 1000)} s (check the run container log; the image must have rootless Docker and a writable /scf/docker)`);
+}
+
 async function docker(runDir, cmd) {
   const why = needsDocker(".", cmd);
   if (!why) return;
   console.log(`test-env: the tests need Docker (${why})`);
+  if (runDocker() === "off") {
+    return stop(runDir, `the tests need Docker (${why}), and Docker is off for runs of this repository in run containers; ${SWITCH_HINT}`);
+  }
+  if (runDocker() === "on") return ownEngine(runDir);
   if (await engineVersion()) {
     console.log("test-env: Docker answers");
     return;
@@ -288,7 +311,8 @@ async function check(marker, runDir, third = "") {
     }
     if (!found) return;
     if (found.api) await writeDockerApi(runDir, found.api);
-    return stop(runDir, `not tested: the container tests did not run (${found.cause})`);
+    const off = runDocker() === "off" ? "; Docker is off for runs of this repository — an administrator can allow it on the repository page" : "";
+    return stop(runDir, `not tested: the container tests did not run (${found.cause})${off}`);
   } catch (e) {
     return stop(runDir, `not tested: the test output could not be read (${e.code ?? "error"})`);
   }

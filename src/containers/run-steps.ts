@@ -78,7 +78,12 @@ export interface StepContainer {
   readonly keyVars?: readonly string[];
   /** "name": a program given by a path outside the mapped folders is started by its file name (it is the one of the image). "keep": as given (tests). */
   readonly commands: "name" | "keep";
+  /** The container has a Docker of its own (#1240): steps get `FACTORY_RUN_DOCKER=on` and its socket. */
+  readonly docker?: boolean;
 }
+
+/** Where the run's own Docker listens inside the container (tools/containers/run-docker.mjs has the same path). */
+export const RUN_DOCKER_SOCKET = "/tmp/scf-docker/docker.sock";
 
 /** Why this run cannot run in a container (the run fails before its first step), or undefined. */
 export function containerRunRefusal(s: Pick<RunSummary, "workspace" | "flowDef" | "workdir" | "runDir">): string | undefined {
@@ -132,6 +137,8 @@ export interface StartDeps {
   credentials?: RunCredential[];
   /** The provider key variables of the config (see StepContainer.keyVars). */
   keyVars?: readonly string[];
+  /** The repository may use Docker for tests (#1240): the container gets a Docker of its own. */
+  docker?: boolean;
 }
 
 const box = (runDir: string): string => join(runDir, "container");
@@ -226,7 +233,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     if (gone) removeBox(runDir);
   };
   try {
-    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
   } catch (e) {
     await undo();
@@ -285,6 +292,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     credentialRefs: new Map((d.credentials ?? []).map((c) => [c.value, c.id])),
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
+    docker: d.docker === true,
   };
 }
 
@@ -370,6 +378,13 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     else env[k] = mapText(c, v);
   }
   Object.assign(env, packageCacheEnv(MOUNTS.runCache.target, env.MAVEN_OPTS, posix.join));
+  // set after the step's own variables: a flow cannot turn Docker on, or point at another one
+  delete env.DOCKER_HOST;
+  env.FACTORY_RUN_DOCKER = c.docker ? "on" : "off";
+  if (c.docker) {
+    env.DOCKER_HOST = `unix://${RUN_DOCKER_SOCKET}`;
+    env.TESTCONTAINERS_RYUK_DISABLED = "true";
+  }
   env.HOME = HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";

@@ -13,6 +13,7 @@ import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallatio
 import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
 import { readControllerOff, setRepoController } from "../repos/controller-limits.js";
+import { idsOfRecord, readRunDockerAllowed, recordRunDockerOn, setRepoRunDocker } from "../containers/run-docker.js";
 import { sonarOn, sonarProjectView, readSonarProjects, startSonarProject } from "../sonar-project.js";
 import { ProjectMoveError, moveProjectToGithub, parseMoveBody } from "../repos/move-to-github.js";
 import { type PublishBinding, PUBLISH_WORDS, fingerprint, publishGrantsOf, refusalText } from "../repos/publish-grants.js";
@@ -286,7 +287,21 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       } catch {
         off = undefined; // unreadable: the field is left out, the page says so
       }
-      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}) }));
+      let dockerAllowed: Set<string> | undefined;
+      try {
+        dockerAllowed = readRunDockerAllowed();
+      } catch {
+        dockerAllowed = undefined; // unreadable: the field is left out, the page says so
+      }
+      const dockerOn = (r: RepoRecord): { runDocker: { on: boolean } } | Record<string, never> => {
+        if (!dockerAllowed) return {};
+        try {
+          return { runDocker: { on: recordRunDockerOn(r, dockerAllowed) } };
+        } catch {
+          return {};
+        }
+      };
+      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}), ...dockerOn(r) }));
     });
     return send(res, 200, rows, publicKeys(rows)), true;
   }
@@ -310,6 +325,17 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
     const r = guardedRepos(ctx, () => setRepoController(id, on));
     if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "controller: on for this repository" : "controller: off for this repository");
     return send(res, 200, { on: r.on, foundryOn: ctx.config().controller.enabled }), true;
+  }
+  if (seg.length === 4 && seg[3] === "run-docker" && method === "PUT") {
+    const body = await readJson(req);
+    const on = typeof body === "object" && body !== null ? (body as { on?: unknown }).on : undefined;
+    if (typeof on !== "boolean") throw new HttpError(400, 'the body is { "on": true or false }');
+    const id = seg[2]!;
+    const rec = guardedRepos(ctx, () => getRepo(id));
+    if (!rec) throw new HttpError(404, "no such repository");
+    const r = guardedRepos(ctx, () => setRepoRunDocker({ id, all: idsOfRecord(rec) }, on));
+    if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "run containers: Docker for tests on for this repository" : "run containers: Docker for tests off for this repository");
+    return send(res, 200, { on: r.on }), true;
   }
   if (seg.length === 4 && seg[3] === "ready" && method === "PUT") {
     const body = await readJson(req);

@@ -31,6 +31,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
         .max(MAX_CREDENTIALS)
         .refine((list) => new Set(list.map((c) => c.id)).size === list.length)
         .optional(),
+      /** A Docker of the run's own (#1240). Only `true` or absent; `false` is refused so the flag has one spelling. */
+      docker: z.literal(true).optional(),
     })
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),

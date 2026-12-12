@@ -15,6 +15,7 @@ import { closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSy
 import { constants as osConstants } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { startRunDocker } from "./run-docker.mjs";
 
 export const PROTOCOL = 2;
 /** The run's credentials (#1452): `credentials` mode writes them here from stdin; a step names them by id. */
@@ -663,6 +664,8 @@ async function main(argv) {
       return 2;
     }
     const runner = startStepRunner({ requestsDir: b ?? "/scf/requests", resultsDir: c ?? "/scf/results", secretsDir: d ?? SECRETS_DIR });
+    // a Docker of the run's own (#1240), only when the service started this container with it
+    const docker = process.env.FACTORY_OWN_DOCKER === "1" ? startRunDocker() : undefined;
     await new Promise((resolve) => {
       const done = () => resolve();
       const timer = setTimeout(done, seconds * 1000);
@@ -670,6 +673,7 @@ async function main(argv) {
       process.once("SIGINT", () => (clearTimeout(timer), done()));
     });
     await runner.stop();
+    await docker?.stop();
     return 0;
   }
   if (mode === "relay" && a && b && c) {

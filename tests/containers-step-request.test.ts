@@ -9,6 +9,7 @@ import {
   CONTAINER_PATH,
   DEFAULT_CONTAINER_IMAGE,
   MAX_STEP_REQUEST_BYTES,
+  RUN_DOCKER_SOCKET,
   containerImageRefusal,
   containerStepRefusal,
   RUN_CONTAINER_HINT,
@@ -115,6 +116,44 @@ describe("stepRequest", () => {
     expect(cmd(c, "claude")).toBe("claude");
     expect(cmd(c, join(tools, "x"))).toBe("/scf/tools/x");
     expect(cmd({ ...c, commands: "keep" }, "/Users/someone/.nvm/bin/claude")).toBe("/Users/someone/.nvm/bin/claude");
+  });
+});
+
+describe("the run's own Docker in a step request (#1240)", () => {
+  it("sets FACTORY_RUN_DOCKER=on, the socket and no Ryuk when the container has Docker, over the step's own DOCKER_HOST", () => {
+    const { workspace, c } = makeRun({ docker: true });
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { DOCKER_HOST: "unix:///var/run/docker.sock", FACTORY_RUN_DOCKER: "off" } }));
+    expect(r.env).toMatchObject({ FACTORY_RUN_DOCKER: "on", DOCKER_HOST: `unix://${RUN_DOCKER_SOCKET}`, TESTCONTAINERS_RYUK_DISABLED: "true" });
+    expect(RUN_DOCKER_SOCKET).toBe("/tmp/scf-docker/docker.sock");
+  });
+
+  it("sets FACTORY_RUN_DOCKER=off and no DOCKER_HOST without it, also when the step sets one", () => {
+    const { workspace, c } = makeRun();
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: workspace, env: { DOCKER_HOST: "unix:///var/run/docker.sock", FACTORY_RUN_DOCKER: "on" } }));
+    expect(r.env).toMatchObject({ FACTORY_RUN_DOCKER: "off" });
+    expect(Object.keys(r.env as object)).not.toContain("DOCKER_HOST");
+    expect(Object.keys(r.env as object)).not.toContain("TESTCONTAINERS_RYUK_DISABLED");
+  });
+
+  it("sends docker: true with the start request only when asked, and records it on the container", async () => {
+    const seen: ContainerRequest[] = [];
+    const run = (docker?: boolean) => {
+      const runDir = join(root, `run${n++}`);
+      mkdirSync(runDir, { recursive: true });
+      const client: ContainerClient = {
+        request: async (req): Promise<ContainerResponse> => {
+          seen.push(req);
+          if (req.op === "status") return { ok: true, state: "absent" };
+          if (req.op === "start") writeFileSync(join(runDir, "container", "results", "ready"), JSON.stringify({ protocol: 2 }));
+          return { ok: true };
+        },
+      };
+      return startRunContainer({ client, summary: { runId: "r1", runDir }, log: () => undefined, readyMs: 2000, pollMs: 5, ...(docker === undefined ? {} : { docker }) });
+    };
+    expect((await run(true)).docker).toBe(true);
+    expect((await run()).docker).toBe(false);
+    expect(seen.filter((r) => r.op === "start")).toMatchObject([{ docker: true }, {}]);
+    expect(seen.filter((r) => r.op === "start")[1]).not.toHaveProperty("docker");
   });
 });
 

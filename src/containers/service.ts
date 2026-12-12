@@ -247,7 +247,7 @@ async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: strin
   return refuse(CREDENTIALS_FAILED);
 }
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[]): Promise<ContainerResponse> {
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean): Promise<ContainerResponse> {
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
@@ -280,6 +280,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     limits: { memoryMb: cfg.memory_mb, cpus: cfg.cpus, maxMinutes: cfg.max_minutes },
     deadline,
     mounts,
+    docker: docker === true,
   });
   const r = await run(st, o, args, START_TIMEOUT_MS);
   if (r.code !== 0 || r.timedOut) {
@@ -298,7 +299,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   const failed = await giveCredentials(o, st, runId, name, credentials);
   if (failed) return failed;
   // the ids only (a fixed, checked pattern), never a value
-  o.log(`started the container of run ${runId}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}`);
+  o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}`);
   o.onEvent?.({ kind: "started", runId });
   return { ok: true, state: "running" };
 }
@@ -346,7 +347,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   const req = parsed.data;
   switch (req.op) {
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "status":

@@ -45,6 +45,7 @@ import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containersSocket } from "../containers/requests.js";
+import { runDockerAllowed } from "../containers/run-docker.js";
 import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
@@ -730,7 +731,9 @@ async function drive(
             })
           : undefined;
         for (const line of chosen?.lines ?? []) log(`· run container: ${line}`);
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), ...(chosen ? { credentials: chosen.credentials } : {}), ...opts.containerStart });
+        const docker = runDockerAllowed(scope.ctx.vars);
+        if (docker) log("· run container: Docker for tests is on for this repository (a rootless Docker of its own, removed with the run)");
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), ...(docker ? { docker } : {}),...(chosen ? { credentials: chosen.credentials } : {}), ...opts.containerStart });
       } catch (e) {
         if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
         return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });

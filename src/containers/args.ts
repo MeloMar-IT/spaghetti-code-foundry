@@ -43,6 +43,25 @@ export interface ContainerLimits {
 }
 
 export const PIDS_LIMIT = 512;
+/** Where a run's own Docker keeps its data (#1240): an anonymous volume that `docker rm -v` removes with the container. */
+export const DOCKER_DATA_IN_CONTAINER = "/scf/docker";
+export const DOCKER_PIDS_LIMIT = 4096;
+/**
+ * The loosened profile of a run container that has a Docker of its own (#1240). It replaces `--security-opt no-new-privileges`
+ * and is put in place only after the forbidden-options check of the base list. Nothing in it comes from a caller.
+ * No `--privileged`, no host socket, no host namespaces.
+ */
+export const DOCKER_BLOCK: readonly string[] = Object.freeze([
+  "--security-opt", "seccomp=unconfined",
+  "--security-opt", "apparmor=unconfined",
+  "--security-opt", "systempaths=unconfined",
+  "--cap-add", "SETUID",
+  "--cap-add", "SETGID",
+  "--device", "/dev/net/tun",
+  "--mount", `type=volume,target=${DOCKER_DATA_IN_CONTAINER}`,
+  "-e", "FACTORY_OWN_DOCKER=1",
+  "--label", "scf.docker=1",
+]);
 /** The tmpfs that holds the run's credentials (#1452): written once after the container starts, gone with the container. */
 export const SECRETS_IN_CONTAINER = "/scf/secrets";
 export const CREDENTIALS_FILE = "credentials.json";
@@ -184,6 +203,8 @@ export function startArgs(o: {
   limits: ContainerLimits;
   deadline: number;
   mounts: CheckedMount[];
+  /** A Docker of the run's own (#1240): the fixed `DOCKER_BLOCK` replaces `no-new-privileges`. */
+  docker?: boolean;
 }): string[] {
   const name = containerName(o.installId, o.runId);
   if (!SCANNER_IMAGE_RE.test(o.image) || o.image.length > 400) throw new ContainerRefusal("not a Docker image name");
@@ -215,7 +236,7 @@ export function startArgs(o: {
     "--memory", `${memoryMb}m`,
     "--memory-swap", `${memoryMb}m`,
     "--cpus", String(cpus),
-    "--pids-limit", String(PIDS_LIMIT),
+    "--pids-limit", String(o.docker === true ? DOCKER_PIDS_LIMIT : PIDS_LIMIT),
     "--workdir", MOUNTS.workspace.target,
     ...mounts,
     "--entrypoint", "node",
@@ -225,7 +246,9 @@ export function startArgs(o: {
   // a last check of the finished list, before it can reach Docker
   const bad = args.find(isForbiddenArg);
   if (bad !== undefined) throw new ContainerRefusal("a forbidden Docker option");
-  return args;
+  if (o.docker !== true) return args;
+  const at = args.indexOf("no-new-privileges") - 1;
+  return [...args.slice(0, at), ...DOCKER_BLOCK, ...args.slice(at + 2)];
 }
 
 /**
@@ -240,7 +263,8 @@ export function credentialsArgs(installId: string, runId: string, uid: number, g
   return args;
 }
 
-export const stopArgs =(name: string): string[] => ["rm", "-f", name];
+/** `-v` removes the anonymous volume of a run's own Docker (#1240) with the container. */
+export const stopArgs = (name: string): string[] => ["rm", "-f", "-v", name];
 export const statusArgs = (name: string): string[] => ["inspect", "--format", "{{.State.Status}}", name];
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
 export const listArgs = (installId: string): string[] => ["ps", "-a", "--filter", `label=scf.install=${installId}`, "--format", "{{.Names}}"];
