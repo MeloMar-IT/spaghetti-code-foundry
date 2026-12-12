@@ -708,13 +708,14 @@ export const ConfigSchema = z
     }).strict().prefault({}),
     /**
      * Run containers (#1450): the limits of a container of a run. Limits only, never reservations.
-     * Nothing calls the container service yet.
      */
     containers: z.object({
       image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("node:22-slim"),
       memory_mb: z.number().int().min(256).max(65_536).default(2048),
       cpus: z.number().min(0.5).max(64).default(2),
       max_minutes: z.number().int().min(5).max(1440).default(120),
+      /** #1451: `on` runs every step of a run in that run's own container, started by the container service. */
+      runs: z.enum(["on", "off"]).default("off"),
     }).strict().prefault({}),
     /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the

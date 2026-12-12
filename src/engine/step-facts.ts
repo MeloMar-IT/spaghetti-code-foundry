@@ -13,6 +13,7 @@ export const shellImage = (scope: Scope, engine: Engine): string | undefined => 
  */
 export function shellSandboxed(engine: Engine, scope: Scope, step: Pick<Step, "type"> & { sandbox?: boolean }): boolean | undefined {
   if (step.type !== "shell") return undefined;
+  if (engine.container) return true; // the run container holds the step
   return (runSandbox(engine.summary, engine.config) === "on" && shortEnvRun(engine.summary.owner, engine.summary.workspace)) || Boolean(step.sandbox && shellImage(scope, engine));
 }
 

@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
-import { chmodSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type ContainersConfig, loadConfig } from "../config.js";
 import { ensureInstall } from "../data/install.js";
 import { runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, checkWorkspaceMount, containerName, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, checkRunMounts, containerName, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket } from "./requests.js";
 
@@ -30,6 +31,10 @@ export interface ServiceOptions {
   config: () => ContainersConfig;
   docker: DockerExec;
   log: (line: string) => void;
+  /** The Foundry's tools folder (it holds the step runner); default: the one next to this code. Only tests set it. */
+  toolsDir?: string;
+  /** The engine's hooks folder; default: `hooks` in the data folder. */
+  hooksDir?: string;
   uid?: number;
   gid?: number;
   /** The length of a minute of the time limit; only tests shorten it. */
@@ -42,6 +47,7 @@ export interface ServiceOptions {
   onEvent?: (e: ServiceEvent) => void;
 }
 
+const TOOLS_FOLDER = fileURLToPath(new URL("../../tools", import.meta.url));
 const OP_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 15 * 60_000;
 const RECEIVE_TIMEOUT_MS = 5000;
@@ -207,7 +213,9 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string): Promis
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
-  const mount = checkWorkspaceMount({ runDir, dataDir: o.dataDir, runsDir: o.runsDir, runId });
+  const hooksDir = o.hooksDir ?? join(o.dataDir, "hooks");
+  mkdirSync(hooksDir, { recursive: true });
+  const mounts = checkRunMounts({ runDir, dataDir: o.dataDir, runsDir: o.runsDir, runId, toolsDir: o.toolsDir ?? TOOLS_FOLDER, hooksDir });
   const have = await inspect(o, st, name);
   if (have.kind === "error") return have.response;
   const now = o.now ?? Date.now;
@@ -230,7 +238,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string): Promis
     gid: o.gid ?? 0,
     limits: { memoryMb: cfg.memory_mb, cpus: cfg.cpus, maxMinutes: cfg.max_minutes },
     deadline,
-    mounts: [mount],
+    mounts,
   });
   const r = await run(st, o, args, START_TIMEOUT_MS);
   if (r.code !== 0 || r.timedOut) {

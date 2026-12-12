@@ -34,6 +34,25 @@ describe("a request is checked strictly", () => {
   });
 });
 
+describe("the mounts of a start (#1451)", () => {
+  it("refuses a start when the exchange folders of the run are missing, and calls no docker run", async () => {
+    const h = harness(root);
+    rmSync(join(h.runDir, "container"), { recursive: true });
+    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: false, error: expect.stringMatching(/container folder/) });
+    expect(h.mem.calls.filter((c) => c[0] === "run")).toEqual([]);
+  });
+
+  it("mounts the request folder and the tools and hooks read-only, and starts the runner", async () => {
+    const h = harness(root);
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    const a = h.mem.calls.find((c) => c[0] === "run") ?? [];
+    const mounts = a.filter((_, i) => a[i - 1] === "--mount");
+    expect(mounts.filter((m) => m.endsWith(",readonly")).map((m) => /target=(\S+?),/.exec(m)?.[1])).toEqual(["/scf/requests", "/scf/tools", "/scf/hooks"]);
+    expect(mounts.find((m) => m.includes("target=/scf/results"))).not.toContain("readonly");
+    expect(a.slice(-3)).toEqual(["/scf/tools/containers/step-runner.mjs", "serve", "7200"]);
+  });
+});
+
 describe("start, stop, status and logs", () => {
   it("starts a run with the builder's arguments, and keeps a running container", async () => {
     const h = harness(root, { now: () => 1_000_000 });
@@ -43,7 +62,7 @@ describe("start, stop, status and logs", () => {
     const a = runs[0] ?? [];
     expect(a).toContain(NAME);
     expect(a).toContain(`scf.deadline=${1_000_000 + 120 * 60_000}`);
-    expect(a.filter((x) => x === "--mount")).toHaveLength(1);
+    expect(a.filter((x) => x === "--mount")).toHaveLength(5);
     expect(a).not.toContain("--privileged");
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(1);

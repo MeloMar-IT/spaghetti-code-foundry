@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
 import { AGENT_STDERR_KEEP } from "./output-tail.js";
+import type { StepContainer } from "../containers/run-steps.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
@@ -51,6 +52,8 @@ export interface CodexRunOptions {
   sandboxProfile?: string;
   /** Start Codex at this priority (see ProcessOptions). */
   priority?: RunPriority;
+  /** Run in the run container (#1451). */
+  container?: StepContainer;
   /** Filled with the process time and the bytes it printed (see ProcessMeter). */
   meter?: ProcessMeter;
   /** Where test-slot records its waits: the time limit does not count them. */
@@ -199,6 +202,7 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
       cleanEnv: o.cleanEnv,
       sandboxProfile: o.sandboxProfile,
       priority: o.priority,
+      container: o.container,
       meter: o.meter,
       slotWaits: o.slotWaits,
       stdin: prompt,

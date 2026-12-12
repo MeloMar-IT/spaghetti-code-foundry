@@ -12,6 +12,7 @@ import { refusedCommandReason } from "../agents/command-allow.js";
 import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
+import { containerStepRefusal, type StepContainer } from "../containers/run-steps.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
 import { conflictTreeRepair, developLoopRepair, hotfixMergeRepair, recordRepair, releaseHeldRepairs, repairRecorded, testValuesRepair } from "../monitor/repair-log.js";
@@ -146,6 +147,8 @@ export interface Engine {
   classifier?: OutputClassifier;
   /** The delivery settings, read again for each step. */
   deliverySettings?: () => Config["delivery"];
+  /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
+  container?: StepContainer;
 }
 
 export interface ApprovalDecision {
@@ -516,6 +519,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       return runAgentStep(step, scope, engine, logFile, timeoutMs, meter);
 
     case "shell": {
+      // a step with its own Docker image needs the host's Docker, which a run container does not have: it fails at once
+      const own = containerStepRefusal({ type: step.type, sandbox: step.sandbox }, shellImage(scope, engine), Boolean(engine.container));
+      if (own) return { ok: false, output: own, error: own };
       // A step that works in the repository with a sign-in is refused below plan-only, before any credential is looked up.
       if (wantsRepoAccess(step, scope.depth, scope.flow.name, engine.summary.source)) {
         const stopped = autonomyStop(engine, stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), "repo-access");
@@ -527,9 +533,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // a team's run (#785) is always held by the OS sandbox: the Docker image is not used there
       const held = heldWorkspace(engine.summary.workspace);
       const configured = shellImage(scope, engine);
-      const image = held ? undefined : configured;
+      const image = held || engine.container ? undefined : configured;
       if (held && step.sandbox && configured) engine.log(`    · ${step.id}: a team's run does not use the Docker image; the step runs in the OS sandbox`);
-      else if (step.sandbox && !image && !held) engine.log(`    ⚠ ${step.id}: not sandboxed (no sandbox.docker_image configured)`);
+      else if (step.sandbox && !image && !held && !engine.container) engine.log(`    ⚠ ${step.id}: not sandboxed (no sandbox.docker_image configured)`);
       const env = stepEnv(scope, engine, step);
       const envStop = envStopFile(engine.summary.runDir, logFile);
       clearEnvStop(envStop);
@@ -613,7 +619,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       let egress: Egress | undefined;
       try {
         // A shell step of a user's or a team's run is held in an OS sandbox (a user's step in a Docker image is held by the container).
-        const sb = runSandbox(engine.summary, engine.config);
+        // in a run container the container holds the step: no OS sandbox and none of its refusals
+        const sb = engine.container ? "off" : runSandbox(engine.summary, engine.config);
         if (typeof sb === "object") throw new Error(sb.refused);
         const boxed = held || (short && wrapsStep(sb, step.sandbox ? image : undefined));
         const stepEnvVars = short ? shortEnv(env, engine.config) : env;
@@ -661,6 +668,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           timeoutMs,
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
+          container: engine.container,
           dockerEnv,
           dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs

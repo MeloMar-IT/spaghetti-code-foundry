@@ -8,8 +8,19 @@ import { RUN_ID_RE, runsArchiveDir } from "../engine/state.js";
  * a request names a run id only, the rest is built from the config and from checked folders.
  */
 
-/** The one place later parts extend: the named mounts. In this part there is only the workspace of the run. */
-export const MOUNTS = Object.freeze({ workspace: Object.freeze({ target: "/work", writable: true }) });
+/**
+ * The named mounts of a run container (#1451): the workspace, the request folder (read-only: the server writes step requests there),
+ * the result folder (the runner writes there), the Foundry's tools (read-only; they hold the step runner) and the git hooks (read-only).
+ */
+export const MOUNTS = Object.freeze({
+  workspace: Object.freeze({ target: "/work", writable: true }),
+  requests: Object.freeze({ target: "/scf/requests", writable: false }),
+  results: Object.freeze({ target: "/scf/results", writable: true }),
+  tools: Object.freeze({ target: "/scf/tools", writable: false }),
+  hooks: Object.freeze({ target: "/scf/hooks", writable: false }),
+});
+/** The step runner inside the container (it sits in the tools mount). */
+export const RUNNER_IN_CONTAINER = "/scf/tools/containers/step-runner.mjs";
 export type MountName = keyof typeof MOUNTS;
 
 /** A run id, a mount or a limit that the service refuses. The text is plain and holds no path. */
@@ -99,6 +110,41 @@ function mountText(m: CheckedMount): string {
   return `type=bind,source=${m.host},target=${spec.target}${spec.writable ? "" : ",readonly"}`;
 }
 
+/**
+ * All mounts of a run container: the workspace, the two exchange folders under `<run>/container/` (real folders, no links),
+ * the tools and the hooks. Refused when one is a link, missing, or the data folder or a folder inside the run folders.
+ */
+export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: string; runId: string; toolsDir: string; hooksDir: string }): CheckedMount[] {
+  const workspace = checkWorkspaceMount(o);
+  const realRun = real(resolve(o.runDir));
+  const realData = real(resolve(o.dataDir));
+  const realRuns = real(resolve(o.runsDir));
+  const box = join(resolve(o.runDir), "container");
+  if (!isRealDirectory(box) || real(box) !== join(realRun, "container")) throw new ContainerRefusal("the run has no container folder");
+  const exchange = (name: "requests" | "results"): string => {
+    const dir = join(box, name);
+    if (!isRealDirectory(dir) || real(dir) !== join(realRun, "container", name)) throw new ContainerRefusal(`the container folder "${name}" is not a real folder`);
+    return join(realRun, "container", name);
+  };
+  const tools = real(resolve(o.toolsDir));
+  if (tools === realData || realData.startsWith(tools + sep) || tools.startsWith(realData + sep)) throw new ContainerRefusal("the tools folder is the data folder or inside it");
+  if (!isRealDirectory(tools)) throw new ContainerRefusal("the tools folder is not a real folder");
+  // the hooks folder is the engine's own, inside the data folder; it must be a real folder and not the data or the runs folder
+  if (!isRealDirectory(resolve(o.hooksDir))) throw new ContainerRefusal("the hooks folder is not a real folder");
+  const hooks = real(resolve(o.hooksDir));
+  if (hooks === realData || hooks === realRuns || realData.startsWith(hooks + sep) || hooks.startsWith(realRuns + sep)) throw new ContainerRefusal("the hooks folder is not allowed");
+  const made: [MountName, string][] = [["requests", exchange("requests")], ["results", exchange("results")], ["tools", tools], ["hooks", hooks]];
+  return [
+    workspace,
+    ...made.map(([name, host]) => {
+      mountText({ name, host });
+      const m: CheckedMount = Object.freeze({ name, host });
+      CHECKED.add(m);
+      return m;
+    }),
+  ];
+}
+
 export function containerName(installId: string, runId: string): string {
   if (!/^[\w.-]+$/.test(installId)) throw new ContainerRefusal("not a valid install id");
   if (!RUN_ID_RE.test(runId) || runId.length > 128) throw new ContainerRefusal("not a valid run id");
@@ -123,11 +169,14 @@ export function startArgs(o: {
   if (!Number.isFinite(cpus) || cpus <= 0) throw new ContainerRefusal("not a valid processor limit");
   if (!Number.isInteger(maxMinutes) || maxMinutes < 1) throw new ContainerRefusal("not a valid time limit");
   if (!Number.isSafeInteger(o.deadline) || o.deadline <= 0) throw new ContainerRefusal("not a valid deadline");
-  if (o.mounts.length === 0 || o.mounts.some((m) => typeof m !== "object" || m === null || !CHECKED.has(m))) throw new ContainerRefusal("a mount was not checked");
+  if (o.mounts.some((m) => typeof m !== "object" || m === null || !CHECKED.has(m))) throw new ContainerRefusal("a mount was not checked");
+  // every named mount exactly once, and no other
+  for (const name of Object.keys(MOUNTS)) if (o.mounts.filter((m) => m.name === name).length !== 1) throw new ContainerRefusal(`the mount "${name}" must be given once`);
+  if (o.mounts.length !== Object.keys(MOUNTS).length) throw new ContainerRefusal("a mount that is not known");
   const mounts = o.mounts.flatMap((m) => ["--mount", mountText(m)]);
   const home = HOME_IN_CONTAINER;
   const args = [
-    "run", "-d", "--name", name,
+    "run", "-d", "--init", "--name", name,
     "--label", `scf.install=${o.installId}`,
     "--label", `scf.run=${o.runId}`,
     "--label", `scf.deadline=${o.deadline}`,
@@ -144,8 +193,9 @@ export function startArgs(o: {
     "--pids-limit", String(PIDS_LIMIT),
     "--workdir", MOUNTS.workspace.target,
     ...mounts,
+    "--entrypoint", "node",
     o.image,
-    "sleep", String(maxMinutes * 60),
+    RUNNER_IN_CONTAINER, "serve", String(maxMinutes * 60),
   ];
   // a last check of the finished list, before it can reach Docker
   const bad = args.find(isForbiddenArg);

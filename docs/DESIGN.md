@@ -473,6 +473,49 @@ is how untrusted text travels: as environment variables, never pasted into a com
 pieces (plan phase, test-and-fix loop, review loop, merge). The YAML files are never edited by
 hand.
 
+### Run containers (#1451)
+
+With `containers.runs: on` every step of a run runs in one container made for that run. The steps of the run do not
+touch the server's files: the engine, `run.json`, logs and evidence stay on the server.
+
+- **Lifecycle.** `drive()` in `src/engine/runner.ts` starts the container (`startRunContainer` in
+  `src/containers/run-steps.ts`) before the first step, and stops it in the `finally` before the run is unmarked as
+  running, so a done, failed, interrupted or waiting run stops its container. A resumed run goes through `drive()`
+  again and gets a new container with the same workspace. A run another process took over keeps its container.
+  A failure while starting or saving leaves nothing behind, because the start sits inside the `try` with the stop.
+- **Refusals before the first step.** A team's run (held by the OS sandbox), a flow whose workspace is not `empty`,
+  a run whose folder is not inside its workspace, and `containers.image` still at its default (`node:22-slim`, no
+  Claude, Codex, git or gh) fail the run at once. A shell step with its own `sandbox.docker_image` fails at once
+  (`containerStepRefusal`): the container cannot start another one. The OS sandbox is not used for a run in a container.
+- **Mounts.** `checkRunMounts` in `src/containers/args.ts` checks and builds five mounts, each named and given once:
+  `workspace` at `/work` (read-write), `requests` at `/scf/requests` (read-only), `results` at `/scf/results`
+  (read-write), `tools` at `/scf/tools` (read-only, the Foundry's `tools/` with the step runner) and `hooks` at
+  `/scf/hooks` (read-only). The two exchange folders are `container/requests` and `container/results` in the run folder;
+  they must be real folders, not links. The container runs `node /scf/tools/containers/step-runner.mjs serve <seconds>`
+  with `--init`, so the steps' processes are reaped. The rest of the start options are those of #1450.
+- **Step requests.** The server writes one request per step as `<id>.json` (a 32-hex id) in `container/requests`:
+  protocol version, command, arguments, folder, environment and input, at most 16 MiB. A cancel is `<id>.cancel`.
+  The runner checks every field (`validateRequest`) and rejects a request that is not valid.
+- **Results.** The runner writes `ready` and `heartbeat` in `container/results`, and for each step `<id>/started`,
+  `<id>/stdout`, `<id>/stderr` and `<id>/exit.json`, each written to a temporary file and renamed. The relay
+  (`step-runner.mjs relay`, started on the server by `src/steps/process.ts` for each step) copies the output to the
+  step's own stdout and stderr and exits with the step's exit code. Anything the container wrote is untrusted: the relay
+  reads plain files only (no links, checked with `O_NOFOLLOW`, at most a fixed size), and any doubt fails the step with
+  exit code 125 (`RELAY_FAILED`).
+- **Shared path.** `claude.ts`, `codex.ts` and `shell.ts` all reach the container through `src/steps/process.ts`
+  (the `container` option), so one path serves every step type.
+- **Start time.** The start is timed and kept on the run as `containerStarts` (the last 50 starts, `{ at, ms }`). The
+  run page shows "run container started in N ms", or "started K times, last in N ms" (`containerStartText` in
+  `ui/run-header.js`).
+- **Waiting for the runner.** After the start, the server waits up to 20 seconds for `ready` (polling every 100 ms)
+  and refuses to run steps when it does not come.
+- **Tests.** `tests/run-containers.test.ts` drives a run with a fake service and checks one container per run, the order
+  start, steps, stop, a stop on waiting, and a new container on resume. `tests/containers-step-request.test.ts` and
+  `tests/containers-step-runner.test.ts` check the request, the runner and the relay with the real folders and a
+  real child process (a step runs as a process on this machine, with paths mapped). `tests/containers-args.test.ts`
+  checks the mounts. Nothing has run in a real container: a person must check the mounts and the runner with Docker
+  Desktop on macOS and the Foundry server image.
+
 ### The skill path
 
 Skills reach an agent in a fixed order. Each stage has its own module:
