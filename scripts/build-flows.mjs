@@ -4075,6 +4075,7 @@ const SONAR_DELIVER_STEPS = (() => {
       // No on_failure: an unknown checkout must not be released.
       id: DELIVER_END,
       type: "shell",
+      max_visits: 3, // the loop back to the release checks after a delivery
       // The remote is asked when a push ended without an answer (a lost acknowledgement): the verdict never rests on the step output alone.
       repo_access: true,
       timeout_sec: 600,
@@ -4117,7 +4118,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10", static_check_cmd: "auto", delete_merged_branches: "yes" },
   steps: [
     clone,
     {

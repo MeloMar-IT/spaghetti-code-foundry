@@ -41,6 +41,8 @@ vars:
   release_pr_waits: 120 180
   sonar_fix: yes
   sonar_fix_size: "10"
+  static_check_cmd: auto
+  delete_merged_branches: yes
 var_info:
   github_repo:
     set_by_run: true
@@ -101,6 +103,14 @@ var_info:
     kind: number
     min: 1
     max: 50
+  static_check_cmd:
+    label: Static check command
+    help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks."
+    kind: text
+  delete_merged_branches:
+    label: Delete merged branches
+    help: Delete the feature branch after it is merged.
+    kind: yes_no
 steps:
   - id: clone
     type: shell
@@ -874,6 +884,7 @@ steps:
     max_visits: 3
   - id: sonar_deliver_end
     type: shell
+    max_visits: 3
     repo_access: true
     timeout_sec: 600
     jump_only: true

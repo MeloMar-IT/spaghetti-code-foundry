@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // The git and file work of the SonarQube fix loop of release-daily (#1404). The decisions are in dist/sonar-fix.js.
+// repo-access: remote for deliver-end (it asks the remote whether the push arrived).
 // Usage, in the checkout:  sonar-fix <start|batch|guard|rescan|end> <run-dir>
 //                          sonar-fix claims <run-dir>       (Claude's "SonarQube is wrong" claims and Codex's second opinions; #1405)
 //                          sonar-fix tests <run-dir> <passed|failed|noslot|nocmd> [tested commit]
