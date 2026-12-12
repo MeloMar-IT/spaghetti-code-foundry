@@ -1,3 +1,5 @@
+// test-budget: the file took 21 s to 41 s alone on this machine (20 s budget): the #1473 case runs seven real steps, a parallel pair and a
+// sub-flow through the real step runner, about 15 s; the harness (service and runner in this process) is shared, so splitting it would copy it.
 // Run containers 10a (#1469): a whole run in a run container starts no git on the server in its own folder. The container service is the
 // real one (handleRequest) over an in-memory docker whose `run` starts the step runner in this process; a fake `git` first on the
 // server's PATH records every call the server makes, and then runs the real git.
@@ -8,6 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vit
 import { ConfigSchema, type Config } from "../src/config.js";
 import type { ContainerClient } from "../src/containers/run-steps.js";
 import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
+import { FINAL_CAPTURE } from "../src/containers/workspace-record.js";
+import { readWorkspaceRecord, recordedCommitPatch, recordedRunDiff } from "../src/containers/workspace-record-read.js";
+import { runDiff } from "../src/engine/diff.js";
 import { engineHooksDir } from "../src/engine/guards.js";
 import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { runFlow } from "../src/engine/runner.js";
@@ -178,6 +183,52 @@ describe("a run in a run container (#1469)", () => {
     expect(stepExecs.length).toBeGreaterThan(2); // the two steps and the git of the paths fact
     expect(readdirSync("/tmp").filter((e) => e.startsWith("scf-git-"))).toEqual(scratchBefore);
     expect(existsSync(join(runsDir, "rc1", "container"))).toBe(false);
+  });
+
+  it("records the workspace after every step (also a nested one and the children of a parallel step) and once before the stop; the readers then need no git (#1473)", async () => {
+    resetSandboxCache(false);
+    mkdirSync(join(repo, ".claude-factory", "flows"), { recursive: true });
+    writeFileSync(join(repo, ".claude-factory", "flows", "child.yaml"), "name: child\nworkspace: empty\nsteps:\n  - {id: inner, type: shell, run: 'echo inner > inner.txt'}\n");
+    const commit = "git -c user.name=t -c user.email=t@example.invalid commit -q";
+    const flow = `
+name: records
+workspace: empty
+steps:
+  - {id: clone, type: shell, run: 'git init -q && ${commit} --allow-empty -m one'}
+  - {id: change, type: shell, run: 'echo x > a.txt'}
+  - {id: both, type: parallel, steps: [pa, pb]}
+  - {id: pa, type: shell, run: 'echo a > pa.txt', jump_only: true}
+  - {id: pb, type: shell, run: 'echo b > pb.txt', jump_only: true}
+  - {id: sub, type: flow, flow: child}
+  - {id: done, type: shell, run: 'git add a.txt && ${commit} -m two && echo y > b.txt && git rev-parse HEAD'}
+`;
+    const s = await runFlow(parseFlow(flow), { task: "t", repo, runsDir, claudeBin, codexBin, runId: "rc1", config: conf("on"), containerClient: startService(), containerStart: start });
+    expect(s.status).toBe("succeeded");
+    const runDir = realpathSync(join(runsDir, "rc1"));
+    const head = s.history.find((h) => h.id === "done")?.output.trim().split("\n").at(-1);
+    expect(head).toMatch(/^[0-9a-f]{40}$/);
+    const rec = readWorkspaceRecord(runDir);
+    // the last capture, made before the container stopped, is the one left; its status is of the end of the run
+    expect(rec).toMatchObject({ step: FINAL_CAPTURE, head, branch: expect.any(String) });
+    expect(rec?.status?.untracked).toEqual(expect.arrayContaining(["b.txt", "inner.txt", "pa.txt", "pb.txt"]));
+    expect(rec?.log?.map((c) => c.subject)).toEqual(["two", "one"]);
+    // one capture for each of: clone, change, pa, pb, both, inner, sub, done, and the one before the stop
+    expect(rec?.diff?.file).toBe("workspace-record-9.diff");
+    expect(recordedRunDiff(runDir).patch).toContain("+x");
+    expect(recordedRunDiff(runDir).patch).toContain("+inner");
+    expect(recordedCommitPatch(runDir, rec?.diff?.base, head)).toContain("+x");
+    // the run page and the evidence read the record, and the server's git is not asked once more
+    const before = hostCalls().length;
+    const loaded = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+    expect(runDiff({ ...loaded, workdir: join(tmp, "gone") }).patch).toBe(recordedRunDiff(runDir).patch);
+    const manifest = JSON.parse(readFileSync(join(runDir, "evidence.json"), "utf8"));
+    expect(manifest.git.final).toBe(head);
+    // the base of a container run is the paths base the record was made from, and the stored diff is the recorded commit patch
+    expect(manifest.git.base).toBe(loaded.pathsBaseSha);
+    expect(manifest.diff).toMatchObject({ kind: "diff", path: "evidence.diff" });
+    expect(readFileSync(join(runDir, "evidence.diff"), "utf8")).toContain("+x");
+    expect(hostCalls().filter((c) => insideRun(c, runDir)).map((c) => c.args)).toEqual([]);
+    expect(hostCalls().length).toBe(before);
   });
 
   it("with containers off the recorder sees the server's git in the workspace", async () => {

@@ -61,6 +61,7 @@ import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
 import { deliveryAfterStepInContainer } from "../delivery/write.js";
+import { FINAL_CAPTURE, recordWorkspace } from "../containers/workspace-record.js";
 import { endCheckRound, recordPlanChecks } from "./plan-checks.js";
 import { flowSkillSource, planRunSkills, recheckRunSkills, startRunSkills } from "../skills/run-plan.js";
 import { cloneStepBefore, copyInputFiles, prepareWorkspace, restoreWorkspace, type RunInputFile } from "./workspace.js";
@@ -774,6 +775,8 @@ async function drive(
       if (keptStep) log(`· the run container keeps running: step "${keptStep.stepId}" goes on in it and is picked up when the run resumes`);
       else {
         delete summary.containerStep;
+        // the last look at the workspace, while the container is still there (#1473)
+        await recordWorkspace(engine, FINAL_CAPTURE);
         await stopRunContainer({ client, summary, log });
       }
     }
@@ -1120,6 +1123,11 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
     if (!scope.prefix && engine.container) {
       await deliveryAfterStepInContainer(engine);
+      if (engine.lost?.()) return lostResult();
+    }
+    // the workspace of a run in a container is recorded after every step, also a nested one (#1473)
+    if (engine.container && step.type !== "approval") {
+      await recordWorkspace(engine, scope.prefix + step.id);
       if (engine.lost?.()) return lostResult();
     }
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };

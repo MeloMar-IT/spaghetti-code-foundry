@@ -5,6 +5,7 @@ import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
+import { recordWorkspace } from "../containers/workspace-record.js";
 import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow, Step } from "../flow/schema.js";
@@ -761,6 +762,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           const paths = await stepAfterPaths(engine);
           if (engine.lost?.()) return { id, res };
           const rec = recordStep(sub, scope, engine, res, started, lf, visit, meter, paths);
+          // a child of a parallel step is recorded like any step; the captures of one run never overlap (#1473)
+          if (engine.container && sub.type !== "approval") await recordWorkspace(engine, scope.prefix + id);
           res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
           // a step that still needs a refused command stops the run, not only this branch
           if (res.refusedCommand) engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);
