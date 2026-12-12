@@ -142,7 +142,7 @@ describe("what is described", () => {
     expect(described.find((d) => d.key === "controller.enabled")).toMatchObject({ kind: "yes-no", default: true, control: "generated" });
     expect(described.find((d) => d.key === "controller.max_factor")).toMatchObject({ kind: "number", min: 1.1, max: 10, default: 2 });
     expect(described.find((d) => d.key === "controller.per_day")).toMatchObject({ integer: true, min: 1, max: 50, default: 3 });
-    expect(described).toHaveLength(207);
+    expect(described).toHaveLength(211);
   });
 
   it("describes the look-ups of Ask Foundry, and says that the limits of one call are per model call", () => {

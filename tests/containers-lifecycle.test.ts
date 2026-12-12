@@ -1,0 +1,220 @@
+// The container service's lifecycle (#1450): start-up and reconcile, the socket, the lock and the `scf containers` refusals.
+// The docker calls are in memory; one real-process test is in containers-boundary.test.ts.
+import { connect, createServer } from "node:net";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { containerRequest } from "../src/containers/client.js";
+import { containerName } from "../src/containers/args.js";
+import { containersCommand, startContainerService } from "../src/containers/service.js";
+import { INSTALL, NAME, harness, hold, makeRoot } from "./containers-helpers.js";
+
+const root = makeRoot();
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const closers: (() => Promise<void>)[] = [];
+afterEach(async () => {
+  while (closers.length > 0) await closers.pop()?.();
+});
+
+describe("start-up", () => {
+  beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
+  afterEach(() => vi.useRealTimers());
+
+  it("removes stopped and overdue containers, and keeps the others until their label deadline", async () => {
+    const h = harness(root, { minuteMs: 20, now: () => 10_000 }, { max_minutes: 5 });
+    const label = (deadline: number) => ({ "scf.install": INSTALL, "scf.deadline": String(deadline) });
+    h.mem.boxes.set(containerName(INSTALL, "gone"), { id: "g", status: "exited", labels: label(99_999_999) });
+    h.mem.boxes.set(containerName(INSTALL, "late"), { id: "l", status: "running", labels: label(5_000) });
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label(10_050) });
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    expect([...h.mem.boxes.keys()].sort()).toEqual([NAME, containerName(INSTALL, "late")].sort());
+    await vi.advanceTimersByTimeAsync(0);
+    await h.waitFor("expired");
+    expect(h.mem.boxes.has(NAME)).toBe(true); // retained before its deadline
+    await vi.advanceTimersByTimeAsync(49);
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    await h.waitFor("expired", 2);
+    expect(h.mem.boxes.size).toBe(0);
+  });
+
+  it("answers no request before the containers are reconciled", async () => {
+    const h = harness(root);
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": String(Date.now() + 60_000) } });
+    const list = hold(h.mem, "ps");
+    const starting = startContainerService(h.o);
+    await list.arrived;
+    expect(existsSync(h.o.socketPath)).toBe(false);
+    await expect(containerRequest(h.o.socketPath, { op: "stop", runId: "r1" })).rejects.toThrow();
+    expect(h.mem.calls.filter((c) => c[0] === "rm")).toEqual([]);
+    list.release();
+    const svc = await starting;
+    closers.push(() => svc.close());
+    expect(await containerRequest(h.o.socketPath, { op: "status", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.boxes.has(NAME)).toBe(true);
+  });
+
+  it("fails and leaves no socket or lock when the containers cannot be listed", async () => {
+    const h = harness(root);
+    h.mem.fail.add("ps");
+    await expect(startContainerService(h.o)).rejects.toThrow(/Cannot list/);
+    expect(existsSync(h.o.socketPath)).toBe(false);
+    expect(existsSync(join(h.o.socketPath, "..", "service.lock"))).toBe(false);
+  });
+});
+
+describe("the socket", () => {
+  it("has the modes 0700 and 0600, and answers through the client", async () => {
+    const h = harness(root);
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    expect(statSync(join(h.o.socketPath, "..")).mode & 0o777).toBe(0o700);
+    expect(statSync(h.o.socketPath).mode & 0o777).toBe(0o600);
+    expect(await containerRequest(h.o.socketPath, { op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
+    expect(await containerRequest(h.o.socketPath, { op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(await containerRequest(h.o.socketPath, { op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
+    await expect(containerRequest(h.o.socketPath, { op: "logs", runId: "r1", lines: 0 })).rejects.toThrow();
+  });
+
+  it("refuses a bad line from a client, logs it, and closes the connection", async () => {
+    const h = harness(root);
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    const answer = await new Promise<string>((resolve, reject) => {
+      const c = connect(h.o.socketPath);
+      let buf = "";
+      c.on("data", (d) => (buf += String(d)));
+      c.on("close", () => resolve(buf));
+      c.on("error", reject);
+      c.write('{"op":"start","runId":"r1","mounts":["/"]}\n');
+    });
+    expect(JSON.parse(answer)).toMatchObject({ ok: false });
+    expect(h.logs.some((l) => l.startsWith("refused a request"))).toBe(true);
+    expect(h.mem.calls).toEqual([["ps", "-a", "--filter", `label=scf.install=${INSTALL}`, "--format", "{{.Names}}"]]);
+  });
+
+  it("lets only one of two services start, also at the same time", async () => {
+    const h = harness(root);
+    const both = await Promise.allSettled([startContainerService(h.o), startContainerService(h.o)]);
+    const won = both.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+    expect(won).toHaveLength(1);
+    closers.push(() => won[0]?.close() ?? Promise.resolve());
+    expect(both.find((r) => r.status === "rejected")).toMatchObject({ reason: { message: expect.stringMatching(/already running/) } });
+    await expect(startContainerService(h.o)).rejects.toThrow(/already running/);
+  });
+
+  it("closes: the socket and lock are gone, and an open connection ends", async () => {
+    const h = harness(root);
+    const svc = await startContainerService(h.o);
+    const idle = connect(h.o.socketPath);
+    idle.on("error", () => undefined);
+    await new Promise<void>((resolve) => idle.once("connect", () => resolve()));
+    const ended = new Promise<void>((resolve) => idle.once("close", () => resolve()));
+    await svc.close();
+    await ended;
+    expect(existsSync(h.o.socketPath)).toBe(false);
+    expect(existsSync(join(h.o.socketPath, "..", "service.lock"))).toBe(false);
+  });
+
+  it("closes a client that never sends a line", async () => {
+    const h = harness(root, { receiveMs: 30 });
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    const idle = connect(h.o.socketPath);
+    idle.on("error", () => undefined);
+    await new Promise<void>((resolve) => idle.once("close", () => resolve()));
+  });
+
+  /** Stale: the socket file stays where the listener was, but nothing listens on it any more. */
+  async function staleSocket(h: ReturnType<typeof harness>): Promise<void> {
+    const svc = await startContainerService(h.o);
+    const kept = `${h.o.socketPath}.kept`;
+    renameSync(h.o.socketPath, kept);
+    await svc.close();
+    renameSync(kept, h.o.socketPath);
+  }
+
+  it("replaces a stale socket file", async () => {
+    const h = harness(root);
+    await staleSocket(h);
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    expect(await containerRequest(h.o.socketPath, { op: "status", runId: "r1" })).toMatchObject({ ok: true });
+  });
+
+  it("does not remove a socket that cannot be checked", async () => {
+    const h = harness(root);
+    await staleSocket(h);
+    chmodSync(h.o.socketPath, 0);
+    await expect(startContainerService(h.o)).rejects.toThrow(/not removed/);
+    expect(existsSync(h.o.socketPath)).toBe(true);
+    expect(existsSync(join(h.o.socketPath, "..", "service.lock"))).toBe(false);
+  });
+
+  it("does not delete a file that is not a socket", async () => {
+    const h = harness(root);
+    mkdirSync(join(h.o.socketPath, ".."), { recursive: true });
+    writeFileSync(h.o.socketPath, "precious");
+    await expect(startContainerService(h.o)).rejects.toThrow(/not a socket/);
+    expect(readFileSync(h.o.socketPath, "utf8")).toBe("precious");
+  });
+
+  it("does not remove the socket of a newer service when an older one closes", async () => {
+    const h = harness(root);
+    const old = await startContainerService(h.o);
+    unlinkSync(h.o.socketPath);
+    const newer = createServer();
+    await new Promise<void>((resolve) => newer.listen(h.o.socketPath, () => resolve()));
+    await old.close();
+    expect(existsSync(h.o.socketPath)).toBe(true);
+    await new Promise<void>((resolve) => newer.close(() => resolve()));
+  });
+
+  it("refuses a socket path that is too long, and makes nothing", async () => {
+    const h = harness(root, { socketPath: join(root, "x".repeat(100), "service.sock") });
+    await expect(startContainerService(h.o)).rejects.toThrow(/longer than/);
+    expect(existsSync(join(root, "x".repeat(100)))).toBe(false);
+  });
+
+  it("replaces the lock of a process that is gone", async () => {
+    const h = harness(root);
+    mkdirSync(join(h.o.socketPath, ".."), { recursive: true });
+    writeFileSync(join(h.o.socketPath, "..", "service.lock"), "2147483646\n");
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    expect(readFileSync(join(h.o.socketPath, "..", "service.lock"), "utf8").trim()).toBe(String(process.pid));
+  });
+});
+
+describe("scf containers", () => {
+  const out: string[] = [];
+  const io = { out: (s: string) => void out.push(s) };
+  let n = 0;
+  const home = (): string => {
+    const h = join(root, `home${n++}`);
+    mkdirSync(h, { recursive: true });
+    return h;
+  };
+
+  it("refuses in the Foundry's own container", async () => {
+    expect(await containersCommand([], io, { env: { SCF_CONTAINER: "1" }, uid: 501, home: home() })).toBe(1);
+    expect(out.at(-1)).toMatch(/runs on the host/);
+  });
+
+  it("refuses extra arguments, root and Windows", async () => {
+    expect(await containersCommand(["--x"], io, { env: {}, uid: 501, home: home() })).toBe(2);
+    expect(await containersCommand([], io, { env: {}, uid: 0, home: home() })).toBe(1);
+    expect(out.at(-1)).toMatch(/root/);
+    expect(await containersCommand([], io, { env: {}, uid: 501, platform: "win32", home: home() })).toBe(1);
+    expect(out.at(-1)).toMatch(/Windows/);
+  });
+
+  it("refuses when the install record cannot be read, and makes no folder", async () => {
+    const h = home();
+    writeFileSync(join(h, "install.json"), "not json");
+    expect(await containersCommand([], io, { env: {}, uid: 501, home: h })).toBe(1);
+    expect(out.at(-1)).toMatch(/install record/);
+    expect(existsSync(join(h, "containers"))).toBe(false);
+  });
+});

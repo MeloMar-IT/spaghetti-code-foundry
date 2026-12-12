@@ -707,6 +707,16 @@ export const ConfigSchema = z
       scanner_image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("sonarsource/sonar-scanner-cli"),
     }).strict().prefault({}),
     /**
+     * Run containers (#1450): the limits of a container of a run. Limits only, never reservations.
+     * Nothing calls the container service yet.
+     */
+    containers: z.object({
+      image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("node:22-slim"),
+      memory_mb: z.number().int().min(256).max(65_536).default(2048),
+      cpus: z.number().min(0.5).max(64).default(2),
+      max_minutes: z.number().int().min(5).max(1440).default(120),
+    }).strict().prefault({}),
+    /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
      * window; `evidence_completeness` and `eval_pass_rate`: the lowest shares; `within_days`: the window. Nothing is enforced by these.
      * `owner` (#646): the id of the admin account that approves promotions; not set (or no longer an active admin): the first active admin.
@@ -1197,6 +1207,8 @@ export type WatcherConfig = z.infer<typeof WatcherSchema> & {
   reportRepoId?: string;
 };
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
+/** The settings of the run containers (#1450). */
+export type ContainersConfig = Config["containers"];
 
 /** The SonarQube server address, or undefined when none is set. */
 export function sonarUrl(config: Pick<Config, "sonar">): string | undefined {

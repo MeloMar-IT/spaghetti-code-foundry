@@ -166,6 +166,7 @@ Usage:
                                                  board, find, repos, settings, providers, monitor, flows, blocks, users,
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
+  scf containers                                 Start the container service (the only part that talks to Docker; nothing uses it yet)
   scf analyst run|report|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
@@ -984,6 +985,10 @@ async function main(argv: string[]): Promise<number> {
       return credentialCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }
 
+    case "containers": {
+      const { containersCommand } = await import("./containers/service.js");
+      return containersCommand(positionals.slice(1), { out: (s) => void process.stdout.write(s + "\n") });
+    }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");
       return analystCommand(positionals.slice(1), { cliPath: fileURLToPath(import.meta.url), noWeb: values["no-web"] }, (line) => void process.stdout.write(line + "\n"));

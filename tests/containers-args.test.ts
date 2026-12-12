@@ -1,0 +1,191 @@
+// The arguments of the container service (#1450): the builder, the check of the workspace mount, the settings and the catalogue.
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
+import { FORBIDDEN, MOUNTS, PIDS_LIMIT, checkWorkspaceMount, containerName, startArgs, type CheckedMount } from "../src/containers/args.js";
+import { ConfigSchema } from "../src/config.js";
+import { matchItem } from "../src/data/catalogue.js";
+import { SETTING_TEXTS, describeSettings, isCovered } from "../src/settings/describe.js";
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), "containers-args-")));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const INSTALL = "0123456789abcdef0123456789abcdef";
+let n = 0;
+/** A data folder with `runs/<id>/run.json` and, unless told otherwise, a workspace. */
+function makeData(runId = "r1", workspace = true) {
+  const data = join(root, `data${n++}`);
+  const runsDir = join(data, "runs");
+  const runDir = join(runsDir, runId);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, "run.json"), "{}");
+  if (workspace) mkdirSync(join(runDir, "workspace"));
+  return { data, runsDir, runDir, runId };
+}
+const check = (d: ReturnType<typeof makeData>, runDir = d.runDir, runId = d.runId) => checkWorkspaceMount({ runDir, dataDir: d.data, runsDir: d.runsDir, runId });
+const limits = { memoryMb: 2048, cpus: 2, maxMinutes: 120 };
+const build = (mounts: CheckedMount[], over: Record<string, unknown> = {}) =>
+  startArgs({ installId: INSTALL, runId: "r1", image: "node:22-slim", uid: 501, gid: 20, limits, deadline: 1_800_000_000_000, mounts, ...over });
+const pairs = (a: string[], flag: string) => a.flatMap((x, i) => (x === flag ? [a[i + 1]] : []));
+
+describe("startArgs", () => {
+  const d = makeData();
+  const ws = join(realpathSync(d.runDir), "workspace");
+  const args = build([check(d)]);
+
+  it("builds the whole list from fixed rules", () => {
+    expect(args).toEqual([
+      "run", "-d", "--name", `scf-${INSTALL.slice(0, 12)}-r1`,
+      "--label", `scf.install=${INSTALL}`, "--label", "scf.run=r1", "--label", "scf.deadline=1800000000000",
+      "--user", "501:20", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+      "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
+      "--tmpfs", "/home/scf:rw,nosuid,nodev,size=256m,mode=0700,uid=501,gid=20",
+      "-e", "HOME=/home/scf",
+      "--memory", "2048m", "--memory-swap", "2048m", "--cpus", "2", "--pids-limit", String(PIDS_LIMIT),
+      "--workdir", "/work",
+      "--mount", `type=bind,source=${ws},target=/work`,
+      "node:22-slim", "sleep", "7200",
+    ]);
+    expect(PIDS_LIMIT).toBe(512);
+  });
+
+  it("has exactly one mount, the workspace, and no forbidden or reserving option", () => {
+    expect(pairs(args, "--mount")).toEqual([`type=bind,source=${ws},target=/work`]);
+    for (const f of FORBIDDEN) expect(args.some((a) => a.startsWith(f))).toBe(false);
+    for (const f of ["--network", "--pid", "--ipc", "-v", "--volume"]) expect(args).not.toContain(f);
+    expect(Object.keys(MOUNTS)).toEqual(["workspace"]);
+  });
+
+  it("puts a run id like --privileged into a name and a label, never alone", () => {
+    const e = makeData("--privileged");
+    const a = build([check(e)], { runId: "--privileged" });
+    expect(a).not.toContain("--privileged");
+    expect(a).toContain("scf-0123456789ab---privileged");
+    expect(containerName(INSTALL, "--privileged")).toBe("scf-0123456789ab---privileged");
+  });
+
+  it("refuses bad input", () => {
+    const m = [check(d)];
+    for (const runId of ["a/b", "a b", "..", "x".repeat(129), ""]) expect(() => build(m, { runId })).toThrow();
+    expect(() => build(m, { uid: 0 })).toThrow(/root/);
+    for (const image of ["--rm", "Image:Tag", "", "a b"]) expect(() => build(m, { image })).toThrow();
+    expect(() => build(m, { limits: { ...limits, memoryMb: 0 } })).toThrow();
+    expect(() => build([])).toThrow();
+  });
+
+  it("refuses a mount that checkWorkspaceMount did not make", () => {
+    expect(() => build([{ name: "data", host: d.data } as unknown as CheckedMount])).toThrow(/not checked/);
+    expect(() => build([{ name: "workspace", host: "/", __checked: true } as unknown as CheckedMount])).toThrow(/not checked/);
+    expect(() => build([{ ...check(d) }])).toThrow(/not checked/);
+  });
+
+  it("refuses a mount path with a comma", () => {
+    const e = makeData("r2");
+    const odd = join(e.runDir, "..", "r2");
+    expect(() => check({ ...e, data: e.data }, odd, "r2")).not.toThrow();
+    const c = makeData("r3");
+    const comma = join(c.data, "a,b");
+    mkdirSync(join(comma, "runs", "r3", "workspace"), { recursive: true });
+    writeFileSync(join(comma, "runs", "r3", "run.json"), "{}");
+    expect(() => checkWorkspaceMount({ runDir: join(comma, "runs", "r3"), dataDir: comma, runsDir: join(comma, "runs"), runId: "r3" })).toThrow(/character/);
+  });
+});
+
+describe("checkWorkspaceMount", () => {
+  it("accepts a real workspace", () => {
+    const d = makeData();
+    const m = check(d);
+    expect(m.name).toBe("workspace");
+    expect(m.host).toBe(join(realpathSync(d.runDir), "workspace"));
+  });
+
+  it("refuses a missing workspace and makes nothing", () => {
+    const d = makeData("r1", false);
+    expect(() => check(d)).toThrow(/no workspace/);
+    expect(() => realpathSync(join(d.runDir, "workspace"))).toThrow();
+  });
+
+  it("refuses a workspace that is a link", () => {
+    for (const target of ["data", "/"]) {
+      const d = makeData("r1", false);
+      symlinkSync(target === "data" ? d.data : target, join(d.runDir, "workspace"));
+      expect(() => check(d)).toThrow(/no workspace/);
+    }
+  });
+
+  it("refuses an archived run", () => {
+    const d = makeData("old");
+    const archived = join(d.data, "runs-archive", "old");
+    mkdirSync(join(archived, "workspace"), { recursive: true });
+    expect(() => check(d, archived, "old")).toThrow(/archived/);
+  });
+
+  it("refuses a run folder that is a link: to another run, and out of the data folder", () => {
+    const d = makeData("b");
+    symlinkSync(d.runDir, join(d.runsDir, "a"));
+    expect(() => check(d, join(d.runsDir, "a"), "a")).toThrow(/real folder/);
+    const outside = join(root, `outside${n++}`);
+    mkdirSync(join(outside, "workspace"), { recursive: true });
+    symlinkSync(outside, join(d.runsDir, "c"));
+    expect(() => check(d, join(d.runsDir, "c"), "c")).toThrow(/real folder/);
+  });
+
+  it("refuses a folder above the run folder that is a link elsewhere", () => {
+    const d = makeData("r1", false);
+    const elsewhere = join(root, `elsewhere${n++}`);
+    mkdirSync(join(elsewhere, "r9", "workspace"), { recursive: true });
+    writeFileSync(join(elsewhere, "r9", "run.json"), "{}");
+    const runsLink = join(d.data, "workspaces", "w", "runs");
+    mkdirSync(join(d.data, "workspaces", "w"), { recursive: true });
+    symlinkSync(elsewhere, runsLink);
+    expect(() => check(d, join(runsLink, "r9"), "r9")).toThrow(/link/);
+  });
+
+  it("refuses a run folder named differently from the run id, and an unknown id", () => {
+    const d = makeData("r1");
+    expect(() => check(d, d.runDir, "r2")).toThrow();
+    expect(() => check(d, join(d.runsDir, "nope"), "nope")).toThrow();
+  });
+
+  it("gives a refusal text with no path", () => {
+    const d = makeData("r1", false);
+    try {
+      check(d);
+      expect.unreachable();
+    } catch (e) {
+      expect(String((e as Error).message)).not.toContain(root);
+    }
+  });
+});
+
+describe("the settings and the catalogue", () => {
+  it("has low defaults", () => {
+    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120 });
+  });
+
+  it("refuses values outside the ranges and unknown keys", () => {
+    const bad = (c: Record<string, unknown>) => ConfigSchema.safeParse({ containers: c }).success;
+    for (const c of [{ memory_mb: 255 }, { memory_mb: 65_537 }, { memory_mb: 1.5 }, { cpus: 0.4 }, { cpus: 65 }, { max_minutes: 4 }, { max_minutes: 1441 }, { image: "Bad Image" }, { privileged: true }, { mounts: ["/"] }]) {
+      expect(bad(c)).toBe(false);
+    }
+    expect(bad({ memory_mb: 256, cpus: 0.5, max_minutes: 5 })).toBe(true);
+  });
+
+  it("describes the four keys, drawn by a generated control", () => {
+    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.max_minutes"];
+    for (const k of keys) {
+      expect(isCovered(k)).toBe(true);
+      expect(SETTING_TEXTS[k]?.control).toBeUndefined();
+    }
+    const leaves = describeSettings().filter((l) => l.key.startsWith("containers."));
+    expect(leaves.map((l) => l.key).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual([...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+  });
+
+  it("classifies the folder of the service as machine-local", () => {
+    for (const rel of ["containers", "containers/service.sock", "containers/service.lock"]) {
+      const item = matchItem(rel, rel === "containers" ? "dir" : "file");
+      expect(item?.kind).toBe("machine");
+    }
+  });
+});

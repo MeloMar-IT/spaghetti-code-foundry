@@ -181,6 +181,7 @@ const MACHINE: CatalogueItem[] = [
   tree("lock", "self-update.json.lock", "lock for changing the state of the self-update"),
   item("machine", "self-update.json.claim-*", "who decided about a new version that was not yet confirmed"),
   tree("machine", "self-update-stage", "the build of a new version"),
+  tree("machine", "containers", "the run container service: its socket and start-up lock (this computer only)"),
   tree("machine", "test-slot-waits", "runs waiting for a test slot"),
   item("state", "home-watch.json", "which runs of each repository changed the Keychain or the home folder", VERSIONED),
   tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
