@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { join } from "node:path";
 import { acquireLock, releaseLock } from "../home-migrate.js";
-import { pidAlive, runFile } from "./state.js";
+import { RUN_ID_RE, allRunsDirs, pidAlive, runFile, runsArchiveIn } from "./state.js";
 
 /**
  * One process drives a run at a time (#1074). `<runDir>/driver.lock` names the driver: every start and resume takes it and
@@ -153,6 +153,49 @@ export function runDriverHolder(runDir: string, o: HolderOptions = {}): DriverHo
     return inspect(runDir, o).holder;
   } catch {
     return unreadable();
+  }
+}
+
+/**
+ * The real folders `<runs folder>/<id>` of a run, in every runs folder and the archive (links are never followed), whatever
+ * run.json says. `unsure` is true when a folder could not be inspected for a reason other than "it does not exist".
+ */
+function candidates(runsDir: string, runId: string): { dirs: string[]; unsure: boolean } {
+  const out = { dirs: [] as string[], unsure: false };
+  if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) return out;
+  const archive = runsArchiveIn(runsDir);
+  for (const base of [...allRunsDirs(runsDir), ...(archive ? [archive] : [])]) {
+    const d = join(base, runId);
+    try {
+      if (lstatSync(d).isDirectory()) out.dirs.push(d);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") out.unsure = true;
+    }
+  }
+  return out;
+}
+
+/** The existing run folders of a run id (see `candidates`). Never throws. */
+export function runDirCandidates(runsDir: string, runId: string): string[] {
+  try {
+    return candidates(runsDir, runId).dirs;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Does a live process drive this run? Reads the driver lock of every candidate folder and does not need run.json.
+ * A lock that cannot be read, a folder that cannot be inspected, or a lock of another host counts as driven.
+ */
+export function runIsDriven(runsDir: string, runId: string): boolean {
+  try {
+    const { dirs, unsure } = candidates(runsDir, runId);
+    if (unsure) return true;
+    return dirs.some((d) => runDriverHolder(d) !== undefined);
+  } catch {
+    return true;
   }
 }
 

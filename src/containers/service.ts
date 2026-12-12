@@ -1,16 +1,15 @@
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { dirname, join } from "node:path";
+import { lstatSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type ContainersConfig, loadConfig } from "../config.js";
-import { ensureInstall } from "../data/install.js";
+import type { ContainersConfig } from "../config.js";
+import { runDirCandidates, runIsDriven } from "../engine/run-driver.js";
 import { runDirOf } from "../engine/state.js";
-import { factoryHome } from "../home.js";
-import { inContainer } from "../platform/setup.js";
 import { ContainerRefusal, checkRunMounts, containerName, detailArgs, listArgs, logsArgs, startArgs, statusArgs, stopArgs } from "./args.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
-import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket } from "./requests.js";
+import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -21,7 +20,7 @@ import { type ContainerResponse, ContainerRequestSchema, MAX_REQUEST_BYTES, cont
 export type DockerResult = { code: number; stdout: string; stderr: string; timedOut: boolean };
 export type DockerExec = (args: string[], timeoutMs: number, signal?: AbortSignal) => Promise<DockerResult>;
 
-export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed"; runId?: string };
+export type ServiceEvent = { kind: "refused" | "started" | "stopped" | "expired" | "expiry-skipped" | "expiry-failed" | "orphan-removed"; runId?: string };
 
 export interface ServiceOptions {
   socketPath: string;
@@ -43,6 +42,8 @@ export interface ServiceOptions {
   receiveMs?: number;
   /** The wait between two tries to remove an expired container. */
   retryMs?: number;
+  /** The wait between two sweeps of the containers; only tests shorten it. */
+  sweepMs?: number;
   now?: () => number;
   onEvent?: (e: ServiceEvent) => void;
 }
@@ -57,6 +58,9 @@ const MAX_WAITING_PER_RUN = 8;
 const MAX_LOG_BYTES = 256 * 1024;
 const MAX_ERROR_CHARS = 500;
 const EXPIRY_TRIES = 3;
+export const SWEEP_MS = 5 * 60_000;
+/** How many containers a sweep checks at once (each is one or more docker calls). */
+export const SWEEP_PARALLEL = 4;
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
 interface RunState {
@@ -315,25 +319,89 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   }
 }
 
-/** At start-up: remove this install's containers that stopped or are past their deadline; arm the timers of the others from their labels. */
-async function reconcile(o: ServiceOptions, st: ServiceState): Promise<void> {
+/** Removes `<run folder>/container` (it may hold a step request with secrets). Never follows a link; failures are logged. */
+function removeExchangeFolder(o: ServiceOptions, runId: string): void {
+  for (const dir of runDirCandidates(o.runsDir, runId)) {
+    const folder = join(dir, "container");
+    try {
+      if (!lstatSync(dir).isDirectory()) continue;
+      if (!lstatSync(folder).isDirectory()) continue; // missing, or a link: never followed
+      rmSync(folder, { recursive: true, force: true });
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      o.log(`could not remove the container folder of run ${runId}`);
+    }
+  }
+}
+
+/** The check of one container, run on its run's queue. Returns an error text for a container that cannot be read. */
+async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name: string, now: number): Promise<string | undefined> {
+  const found = await inspect(o, st, name);
+  if (found.kind === "absent") return undefined;
+  if (found.kind === "error") return "Cannot read a container";
+  const driven = runIsDriven(o.runsDir, runId);
+  if (driven) {
+    if (found.status === "running") {
+      // the deadline of the label stays; one that is past (or missing) makes the timer fire at once and remove it, with retries
+      if (runState(st, runId).armedId !== found.id) arm(o, st, runId, name, found.id, found.deadline ?? now);
+      return undefined;
+    }
+    // the engine may still read the result of a stopped container: its exchange folder stays
+    const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+    if (rm.code !== 0 || rm.timedOut) o.log(`could not remove the stopped container of run ${runId}`);
+    else o.log(`removed the stopped container of run ${runId}`);
+    return undefined;
+  }
+  removeExchangeFolder(o, runId);
+  const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+  if (rm.code === 0 && !rm.timedOut) {
+    disarm(st, runId);
+    o.log(`removed the container of run ${runId}: its run is not active`);
+    o.onEvent?.({ kind: "orphan-removed", runId });
+    return undefined;
+  }
+  o.log(`could not remove the container of run ${runId}`);
+  // still there: its deadline removes it in the end, and the next sweep tries again
+  if (found.status === "running" && runState(st, runId).armedId !== found.id) arm(o, st, runId, name, found.id, found.deadline ?? now);
+  return undefined;
+}
+
+/**
+ * Removes this install's containers that stopped or whose run is not active (no live driver lock); arms the deadline timers of
+ * the others from their labels. At start-up a container that cannot be read fails it; a later sweep logs it instead.
+ */
+export async function sweepContainers(o: ServiceOptions, st: ServiceState, atStart = false): Promise<void> {
   const list = await run(st, o, listArgs(o.installId), OP_TIMEOUT_MS);
   if (list.code !== 0 || list.timedOut) throw new Error(`Cannot list the containers: ${cut(list.timedOut ? "docker did not answer in time" : list.stderr)}`);
   const prefix = `scf-${o.installId.slice(0, 12)}-`;
   const now = (o.now ?? Date.now)();
-  for (const name of list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix))) {
-    const runId = name.slice(prefix.length);
-    const found = await inspect(o, st, name);
-    if (found.kind === "absent") continue;
-    if (found.kind === "error") throw new Error("Cannot read a container");
-    if (found.status === "running") {
-      // the deadline of the label stays; one that is past (or missing) makes the timer fire at once and remove it, with retries
-      arm(o, st, runId, name, found.id, found.deadline ?? now);
-    } else {
-      const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
-      if (rm.code !== 0) o.log(`could not remove the stopped container of run ${runId}`);
+  const errors: { runId: string; error: string }[] = [];
+  const names = list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix));
+  // a bounded pool: at most SWEEP_PARALLEL checks (and docker calls) at once; each still waits for its run's queue
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < names.length) {
+      const name = names[next++] ?? "";
+      const runId = name.slice(prefix.length);
+      await enqueue(
+        st,
+        runId,
+        async () => {
+          try {
+            const error = await sweepOne(o, st, runId, name, now);
+            if (error) errors.push({ runId, error });
+          } catch {
+            errors.push({ runId, error: "Cannot read a container" });
+          }
+          return ok();
+        },
+        true,
+      );
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(SWEEP_PARALLEL, names.length) }, worker));
+  if (atStart && errors[0]) throw new Error(errors[0].error);
+  for (const e of errors) o.log(`could not read the container of run ${e.runId}`);
 }
 
 function serve(server: Server, o: ServiceOptions, st: ServiceState, sockets: Set<Socket>): void {
@@ -382,9 +450,20 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
   const server = createServer();
   let ino: number | undefined;
   let closed: Promise<void> | undefined;
+  let sweepTimer: NodeJS.Timeout | undefined;
+  const scheduleSweep = (): void => {
+    if (st.closed) return;
+    sweepTimer = setTimeout(() => {
+      void sweepContainers(o, st)
+        .catch((e: unknown) => o.log(`container sweep failed: ${e instanceof Error ? cut(e.message) : "unknown error"}`))
+        .finally(scheduleSweep);
+    }, o.sweepMs ?? SWEEP_MS);
+    sweepTimer.unref();
+  };
   const close = (): Promise<void> => {
     closed ??= (async () => {
       st.closed = true;
+      if (sweepTimer) clearTimeout(sweepTimer);
       for (const r of st.runs.values()) if (r.timer) clearTimeout(r.timer);
       for (const s of sockets) s.destroy();
       const putBack = shelterForeignSocket(o.socketPath, ino);
@@ -402,7 +481,7 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
   try {
     await clearStaleSocket(o.socketPath);
     // start-up first: no request is served until the containers are reconciled (they share the per-run state)
-    await reconcile(o, st);
+    await sweepContainers(o, st, true);
     serve(server, o, st, sockets);
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -414,6 +493,7 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
     server.on("error", (e) => o.log(`socket error: ${e.message}`));
     ino = socketInode(o.socketPath);
     chmodSync(o.socketPath, 0o600);
+    scheduleSweep();
   } catch (e) {
     await close();
     throw e;
@@ -421,65 +501,3 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
   return { close };
 }
 
-export interface CommandDeps {
-  env?: NodeJS.ProcessEnv;
-  platform?: string;
-  uid?: number;
-  gid?: number;
-  home?: string;
-  docker?: DockerExec;
-}
-
-/** `scf containers`: runs the service in the foreground until SIGINT or SIGTERM. */
-export async function containersCommand(args: string[], io: { out(s: string): void }, deps?: CommandDeps): Promise<number> {
-  const d = deps ?? {};
-  if (args.length > 0) {
-    io.out("Usage: scf containers");
-    return 2;
-  }
-  if (inContainer(d.env ?? process.env)) {
-    io.out("The container service needs a server that runs on the host. It is not available when the Foundry runs in its own container (Compose).");
-    return 1;
-  }
-  if ((d.platform ?? process.platform) === "win32") {
-    io.out("The container service is not available on Windows.");
-    return 1;
-  }
-  const uid = d.uid ?? process.getuid?.();
-  if (uid === undefined || uid === 0) {
-    io.out("The container service must not run as root.");
-    return 1;
-  }
-  const home = d.home ?? factoryHome();
-  const install = ensureInstall(home);
-  if (!install) {
-    io.out("The install record of this data folder cannot be read or written, so the container service does not start.");
-    return 1;
-  }
-  const log = (line: string): void => io.out(`${new Date().toISOString()} ${line}`);
-  try {
-    const service = await startContainerService({
-      socketPath: containersSocket(home),
-      dataDir: home,
-      runsDir: join(home, "runs"),
-      installId: install.id,
-      config: () => loadConfig().containers,
-      docker: d.docker ?? dockerExec("docker"),
-      log,
-      uid,
-      gid: d.gid ?? process.getgid?.() ?? uid,
-    });
-    io.out(`The container service is listening on ${containersSocket(home)}`);
-    await new Promise<void>((resolve) => {
-      const done = (): void => resolve();
-      process.once("SIGINT", done);
-      process.once("SIGTERM", done);
-    });
-    await service.close();
-    io.out(`The container service stopped. Containers keep running (folder ${dirname(containersSocket(home))}).`);
-    return 0;
-  } catch (e) {
-    io.out(`The container service did not start: ${e instanceof Error ? e.message : String(e)}`);
-    return 1;
-  }
-}

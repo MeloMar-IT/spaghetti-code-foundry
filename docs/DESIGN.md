@@ -516,6 +516,31 @@ touch the server's files: the engine, `run.json`, logs and evidence stay on the 
   checks the mounts. Nothing has run in a real container: a person must check the mounts and the runner with Docker
   Desktop on macOS and the Foundry server image.
 
+### Crash leftovers (#1454)
+
+A crash can leave a run container or a workspace behind. The container service finds them and removes them.
+
+- **Sweep.** `sweepContainers` in `src/containers/service.ts` lists the containers with this install's label and checks
+  each one on its run's request queue. It runs at start-up (a failure there stops the service, as before) and then every
+  5 minutes (`SWEEP_MS`). The timer is unref'd, `close()` clears it, and the next sweep is set only after the last one
+  ends, so sweeps never overlap. Containers without the install label are never listed.
+- **Deciding a run is alive.** `runIsDriven` in `src/engine/run-driver.ts` looks for a live `driver.lock` in the run
+  folder, in each candidate place of a run (the runs folder, each workspace's `runs` folder, and the archive). It does not
+  need `run.json`. An unreadable lock, a folder that cannot be inspected or a lock held on another host counts as active,
+  so nothing is removed on doubt.
+- **Removing an orphan.** A container whose run is not active is removed in this order: its `container/` folder (only
+  real directories, never through a link), then the container. The folder goes first, so a crash between the two leaves
+  the container for the next sweep. A failed `docker rm` leaves the container for the next sweep. A running container of
+  an active run is kept and its deadline timer is armed; a stopped one of an active run is removed, its `container/` files
+  stay. The event is `orphan-removed`.
+- **Workspaces.** `cleanRuns` in `src/clean.ts` keeps the workspace of a restart-interrupted run ("interrupted (can be
+  resumed)") unless `includePaused` is set. `cleanLeftWorkspaces` removes the `workspace/` of a run folder that has no
+  `run.json`, when it is older than the limit and no driver holds it. It skips links and live drivers, respects `dryRun`,
+  and lists a workspace as removed only after the removal succeeds.
+- **Tests.** `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` run the sweep against the in-memory
+  fake `docker`, with real folders and real driver locks. `tests/clean-left-behind.test.ts` runs the workspace pass on
+  real folders. Nothing starts a separate driver process.
+
 ### The skill path
 
 Skills reach an agent in a fixed order. Each stage has its own module:

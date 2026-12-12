@@ -986,7 +986,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "containers": {
-      const { containersCommand } = await import("./containers/service.js");
+      const { containersCommand } = await import("./containers/command.js");
       return containersCommand(positionals.slice(1), { out: (s) => void process.stdout.write(s + "\n") });
     }
     case "analyst": {

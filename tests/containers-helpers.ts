@@ -1,6 +1,6 @@
 // Shared helpers of the container service tests (#1450): an in-memory `docker` (no process is started) and a harness of options.
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainersConfig } from "../src/config.js";
 import { containerName } from "../src/containers/args.js";
@@ -104,6 +104,21 @@ export function makeRoot(): string {
 }
 
 let seq = 0;
+
+/** Writes a live driver lock (this process) into a run folder. */
+export function drive(runDir: string): void {
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, "driver.lock"), JSON.stringify({ version: 1, pid: process.pid, host: hostname(), startedAt: new Date().toISOString(), token: "t" }));
+}
+
+/** Makes `runs/<id>` of a harness with its workspace, exchange folders and run.json; returns the run folder. */
+export function addRun(h: { data: string }, runId: string, run: object = {}): string {
+  const dir = join(h.data, "runs", runId);
+  mkdirSync(join(dir, "workspace"), { recursive: true });
+  for (const sub of ["requests", "results"]) mkdirSync(join(dir, "container", sub), { recursive: true });
+  writeFileSync(join(dir, "run.json"), JSON.stringify(run));
+  return dir;
+}
 
 export interface Harness {
   o: ServiceOptions;
