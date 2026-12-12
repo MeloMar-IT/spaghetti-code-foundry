@@ -246,13 +246,12 @@ describe("sonar_deliver_end", () => {
       expect(existsSync(join(runDir, "sonar-delivered"))).toBe(false);
     });
 
-    it("does not ask the remote after a clear refusal", async () => {
+    it("asks the remote also after a refusal by a rule: an earlier try may have arrived", async () => {
       git("remote", "set-url", "origin", join(tmpDir, "gone.git"));
       const refused: [string, string][] = [...outputs().slice(0, 3), ["sonar_deliver_push", "remote: error: GH013: Repository rule violations found"]];
       const r = await end(refused, { FACTORY_FAILED_SONAR_DELIVER_PUSH: "1" });
-      expect(r.exitCode).toBe(0);
-      expect(r.output).toContain("SONAR DELIVER: not delivered — a branch rule or the autonomy level");
-      expect(git("rev-parse", "HEAD")).toBe(base);
+      expect(r.exitCode).toBe(1);
+      expect(r.output).toContain("could not be asked");
     });
   });
 
