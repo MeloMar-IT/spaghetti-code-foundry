@@ -596,6 +596,42 @@ without the service's checks.
   `tests/containers-service-cache.test.ts` checks the wiring in the service. Nothing has run against a real npm install
   or Docker Engine yet.
 
+### Run images (#1459)
+
+The images a run will later use are built from `images/run/`. Nothing pulls or starts them yet (later parts of #1239
+do that), so the Foundry's behaviour is unchanged. The aim is that a run gets only the tools it needs.
+
+- **Base image.** `images/run/base.Dockerfile` is `node:<NODE_VERSION>-bookworm-slim` with Git, `gh` (GitHub's apt
+  repository) and Codex (`@openai/codex`, from npm). Nothing else: no Claude Code, no Java, Python, Go or browser. The
+  image runs as `node` (uid 1000).
+- **Versions.** Every pinned version is one line of `images/run/versions.env`: Node.js, Git, `gh`, Codex, Temurin (Java),
+  Python, Go and Playwright. The Image budget workflow passes each line as a `--build-arg`. A build with a missing
+  version fails: the base and the Python and browser layers check that their `ARG` is set. Change a version there,
+  nowhere else.
+- **Layers.** Each layer is a small Dockerfile on the base, built with `--build-arg BASE_IMAGE=scf-run:base`:
+  - `java.Dockerfile`: the Temurin JDK only. No Maven or Gradle; projects use their own wrappers.
+  - `python.Dockerfile`: Debian's Python 3 with venv and pip. `PIP_NO_CACHE_DIR=1`.
+  - `go.Dockerfile`: the Go toolchain from the official Go image. `GOTOOLCHAIN=local` and `CGO_ENABLED=0`, because the
+    image has no C compiler.
+  - `browser.Dockerfile`: Playwright at the pinned version with headless Chromium (`--only-shell`), in
+    `/opt/ms-playwright`.
+- **Rules every image follows.** A non-root user (`USER node`) after the last `RUN`. No build leftovers: apt lists and
+  `.deb` caches are removed, and the npm and pip caches and `/tmp` are cleared. A new tool in the base needs a reason
+  in the pull request, because every run carries it. A tool that only one kind of run needs belongs in a layer.
+- **Size budget.** The `run-images` job in `.github/workflows/image-budget.yml` builds the base and each layer on every
+  pull request and prints the sizes. `scripts/image-budget.mjs` compares each image with `budget.images[name].image_bytes`
+  in `.github/image-budget.json`. A growth of more than 10% fails the job. An image with no entry passes with "no
+  budget yet", and the printed size is what to commit. The older `image_bytes` and `idle_memory_bytes` keys of the
+  server image still work.
+- **Contents check.** `scripts/image-contents.mjs` reads the listing of every layer of each image (a layer that deletes a
+  file counts, so a file removed later is still found) and fails when it finds Claude Code (a `claude` program, the
+  `@anthropic-ai/claude-code` package, a `~/.local/share/claude` install) or a sign-in, token or key file (`.claude`,
+  `.codex/auth.json`, `gh` hosts, `.netrc`, `.npmrc`, `.git-credentials`, cloud and SSH keys, and similar).
+- **Tests.** `tests/run-images.test.ts` reads the image files and the workflow as text: pinned versions, the non-root
+  user, cache cleanup, no Claude Code, and layers built on the base. `tests/image-budget.test.ts` checks the budget
+  parsing and comparison. The forbidden list and the layer check are covered by the same test file. Nothing has been built on a Docker host yet:
+  a person must run the `run images` job once, because a wrong pin makes it fail.
+
 ### The skill path
 
 Skills reach an agent in a fixed order. Each stage has its own module:
