@@ -47,10 +47,12 @@ import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPub
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containersSocket } from "../containers/requests.js";
 import { runDockerAllowed } from "../containers/run-docker.js";
+import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
-import { lockRoot, markRunning, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
+import { runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
+import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
@@ -95,7 +97,7 @@ interface CommonOptions {
   codexBin?: string;
   /** Tests only: the container service client and how the run container is started (default: the service's socket). */
   containerClient?: ContainerClient;
-  containerStart?: Partial<Pick<StartDeps, "readyMs" | "pollMs" | "commands" | "toolsDir" | "hooksDir">>;
+  containerStart?: Partial<Pick<StartDeps, "readyMs" | "pollMs" | "commands" | "toolsDir" | "hooksDir" | "keptWait">>;
   /** Evals only: folders put first on the PATH of every step (a suite's fake `gh`). */
   pathPrefix?: string[];
   signal?: AbortSignal;
@@ -460,6 +462,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
   if (!retryOver) markRetryStart(summary, from, new Date().toISOString());
+  // a step kept in the run container is picked up only by the resume of a run that a restart interrupted, or that its server stopped
+  // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
+  if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
   Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
@@ -739,8 +744,15 @@ async function drive(
           ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts })
           : undefined;
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
+        const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
       } catch (e) {
+        // a kept step that could not be looked up, or a restart during the lookup: the container and the record stay, and the run is
+        // interrupted as by a restart, so the next resume (and the sweep) find the step still there (#1467)
+        if (e instanceof KeptStepUnknownError || (opts.signal?.aborted && opts.signal.reason === RESTART_INTERRUPT && summary.containerStep)) {
+          log(`! ${(e as Error).message}`);
+          return finish(summary, opts, config, { outcome: "failed", reason: RESTART_INTERRUPTED, next: summary.state.next, lastOutput: "" });
+        }
         if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
         return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
       }
@@ -752,7 +764,15 @@ async function drive(
     result = { outcome: "failed", reason: `internal error: ${(e as Error).message}`, next: summary.state.next, lastOutput: "" };
   } finally {
     // the container goes before the run is marked as no longer running; a run another process took over keeps its container
-    if (box && !lost()) await stopRunContainer({ client, summary, log });
+    // a restart of the server leaves the step that was kept running in the container; every other end removes it (#1467)
+    const keptStep = opts.signal?.reason === RESTART_INTERRUPT ? summary.containerStep : undefined;
+    if (box && !lost()) {
+      if (keptStep) log(`· the run container keeps running: step "${keptStep.stepId}" goes on in it and is picked up when the run resumes`);
+      else {
+        delete summary.containerStep;
+        await stopRunContainer({ client, summary, log });
+      }
+    }
     releaseRunCredentials(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
@@ -1058,10 +1078,14 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       const began = beginStep(engine, scope, step, identity);
       if (began?.denied) res = refuseByPolicy(engine, identity, began.denied);
       else {
+        // only a top-level claude or shell step can go on in the run container through a restart (one record in run.json, #1467)
+        if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
         try {
           res = await executeStep(step, scope, engine, logFile, meter);
         } catch (e) {
           res = { ok: false, output: "", error: (e as Error).message };
+        } finally {
+          engine.keptStepId = undefined;
         }
         ranAndFailed = !res.ok; // before the checks: a command that ran fine is never run again for a failed check
         // a step with repo_ops was checked before its requests ran (repo-requests.ts)

@@ -7,15 +7,17 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { ContainersConfig } from "../config.js";
 import { runDirCandidates, runIsDriven } from "../engine/run-driver.js";
-import { runDirOf } from "../engine/state.js";
+import { runAwaitsResume } from "../engine/running.js";
+import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
 import { ContainerRefusal, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import type { KeptDockerExec } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
 import { PackageCache } from "./package-cache.js";
-import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
+import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -36,6 +38,8 @@ export interface ServiceOptions {
   installId: string;
   config: () => ContainersConfig;
   docker: DockerExec;
+  /** Runs the `docker exec` of a step in a keeper process that outlives this service (#1467). Without it the exec is a child of this service. */
+  keptExec?: KeptDockerExec;
   log: (line: string) => void;
   /** The Foundry's tools folder (it holds the step runner); default: the one next to this code. Only tests set it. */
   toolsDir?: string;
@@ -381,10 +385,13 @@ async function status(o: ServiceOptions, st: ServiceState, runId: string): Promi
 // ── the steps of a run container (#1466) ──
 
 const StepRecordSchema = z.discriminatedUnion("state", [
-  z.object({ v: z.literal(1), state: z.literal("running") }).strict(),
+  // `pid`: the keeper process of the step (#1467); a record of an older service has none
+  z.object({ v: z.literal(1), state: z.literal("running"), pid: z.number().int().positive().optional() }).strict(),
   z.object({ v: z.literal(1), state: z.literal("finished"), code: z.number().int().min(0).max(255) }).strict(),
 ]);
 const MAX_STEP_RECORD_BYTES = 1024;
+/** A running record with no pid (an older service, or a keeper that never started) reads "lost" after this time. */
+const KEEPER_GRACE_MS = 30_000;
 /** The exit code of a step that Docker reported none for (the call timed out, or the code is not 0 to 255): the relay's "failed". */
 const STEP_FAILED = 125;
 
@@ -400,19 +407,32 @@ function writeStepRecord(o: ServiceOptions, runId: string, stepId: string, rec: 
   renameSync(tmp, file);
 }
 
-/** The stored state of a step: a plain file of at most 1 KiB that the service wrote. undefined when it is missing or not understood. */
-function readStepRecord(o: ServiceOptions, runId: string, stepId: string): StepState | undefined {
+/** What the record file says (internal): the pid of the keeper and the age of the file are not part of the answer to a client. */
+type StoredStep = { state: "running"; pid?: number; ageMs: number } | { state: "finished"; code: number };
+
+/** The stored state of a step: a plain file of at most 1 KiB that the service or its keeper wrote. undefined when it is missing or not understood. */
+function readStepRecord(o: ServiceOptions, runId: string, stepId: string): StoredStep | undefined {
   try {
     const file = join(stepStatesDir(o.dataDir, runId), `${stepId}.json`);
-    if (!lstatSync(file).isFile()) return undefined;
+    const st = lstatSync(file);
+    if (!st.isFile()) return undefined;
     const text = readFileSync(file, "utf8");
     if (text.length > MAX_STEP_RECORD_BYTES) return undefined;
     const rec = StepRecordSchema.safeParse(JSON.parse(text));
     if (!rec.success) return undefined;
-    return rec.data.state === "running" ? { state: "running" } : { state: "finished", code: rec.data.code };
+    return rec.data.state === "running" ? { state: "running", ...(rec.data.pid === undefined ? {} : { pid: rec.data.pid }), ageMs: Date.now() - st.mtimeMs } : { state: "finished", code: rec.data.code };
   } catch {
     return undefined;
   }
+}
+
+/** The public state of a step: the wire format of the answer to `step`, which has neither pid nor age. */
+const publicStep = (s: StoredStep): StepState => (s.state === "running" ? { state: "running" } : { state: "finished", code: s.code });
+
+/** A record of a step that runs, with no step of this service behind it and no keeper that lives: the exit code was not seen. */
+function recordLost(s: StoredStep): boolean {
+  if (s.state !== "running") return false;
+  return s.pid === undefined ? s.ageMs > KEEPER_GRACE_MS : !pidAlive(s.pid);
 }
 
 /** Deletes what is kept of the steps of a run: its container is gone for good (a confirmed stop, an expiry, a removal of a run that is not active). */
@@ -444,6 +464,7 @@ async function execStep(o: ServiceOptions, st: ServiceState, runId: string, step
   }
   st.steps.set(key, {});
   const limitMs = o.config().max_minutes * (o.minuteMs ?? 60_000);
+  if (o.keptExec) return keepStep(o, st, runId, stepId, args, limitMs);
   const exec = run(st, o, args, limitMs);
   o.onEvent?.({ kind: "step-started", runId });
   void exec.then(
@@ -464,20 +485,54 @@ async function execStep(o: ServiceOptions, st: ServiceState, runId: string, step
   return ok();
 }
 
+/**
+ * The `docker exec` of a step by a keeper process (#1467): the keeper writes the record of the step, so the step and its exit code
+ * outlive this service. While this service lives it also notes the end of the keeper. The record file stays the one truth: when the
+ * keeper ended without a `finished` record, nothing is stored here and the step reads "lost" (the code was not seen).
+ */
+async function keepStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string, args: string[], limitMs: number): Promise<ContainerResponse> {
+  const key = stepKey(runId, stepId);
+  const file = join(stepStatesDir(o.dataDir, runId), `${stepId}.json`);
+  let kept: ReturnType<NonNullable<ServiceOptions["keptExec"]>>;
+  try {
+    kept = o.keptExec!(args, file, limitMs);
+  } catch {
+    st.steps.delete(key);
+    return refuse("the step could not be started");
+  }
+  o.onEvent?.({ kind: "step-started", runId });
+  await kept.started;
+  void kept.done.then(() => {
+    if (st.closed || !st.steps.has(key)) return; // the service ends, or the container was stopped for good: its records are gone and stay gone
+    const rec = readStepRecord(o, runId, stepId);
+    if (rec?.state === "finished") {
+      st.steps.set(key, { finished: rec.code });
+      o.onEvent?.({ kind: "step-finished", runId });
+    } else {
+      st.steps.delete(key); // the keeper ended without a result: the record says running and the keeper is gone
+      o.log(`could not store the exit code of a step of run ${runId}`);
+    }
+  });
+  return ok();
+}
+
 /** The state of a step, from its file (not queued: a file read). The memory answers when the file cannot be read. */
 function stepState(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): ContainerResponse {
   const mem = st.steps.get(stepKey(runId, stepId));
   const file = readStepRecord(o, runId, stepId);
-  if (file?.state === "finished") return { ok: true, step: file };
+  if (file?.state === "finished") return { ok: true, step: publicStep(file) };
   if (mem?.finished !== undefined) return { ok: true, step: { state: "finished", code: mem.finished } };
-  if (file) return { ok: true, step: file };
+  // a step of an earlier service: its keeper writes the record, and a keeper that is gone left no code
+  if (file && !mem && recordLost(file)) return refuse(STEP_LOST_ERROR);
+  if (file) return { ok: true, step: publicStep(file) };
   return refuse("no such step");
 }
 
-/** Asks the container to stop one step: the runner's `cancel` mode ends its process group. Nothing to do for a step that is not live here. */
+/** Asks the container to stop one step: the runner's `cancel` mode ends its process group. Also for a step that an earlier service started (its record says running). */
 async function cancelStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): Promise<ContainerResponse> {
   const live = st.steps.get(stepKey(runId, stepId));
-  if (!live || live.finished !== undefined) return ok();
+  if (live?.finished !== undefined) return ok();
+  if (!live && readStepRecord(o, runId, stepId)?.state !== "running") return ok();
   const r = await run(st, o, stepCancelArgs(o.installId, runId, stepId, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
   return r.code === 0 && !r.timedOut ? ok() : refuse("the step could not be told to stop");
 }
@@ -561,7 +616,8 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name
     keep.add(runId);
     return "Cannot read a container";
   }
-  const driven = runIsDriven(o.runsDir, runId);
+  // a run that a restart interrupted and that has a step going on in its container is waiting for its resume (#1467): it counts as active
+  const driven = runIsDriven(o.runsDir, runId) || runAwaitsResume(o.runsDir, runId);
   if (driven) {
     if (found.status === "running") {
       // the deadline of the label stays; one that is past (or missing) makes the timer fire at once and remove it, with retries

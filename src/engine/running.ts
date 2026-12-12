@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { factoryHome } from "../flow/load.js";
 import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
-import { appendLiveLog, pidAlive, rewriteRunMark, runDirOf, runFile, saveRun, workspaceFolderIn, workspaceFoldersIn, type RunSummary } from "./state.js";
+import { validKeptStep } from "../containers/kept-steps.js";
+import { allRunsDirs, appendLiveLog, pidAlive, RUN_ID_RE, rewriteRunMark, runDirOf, runFile, saveRun, workspaceFolderIn, workspaceFoldersIn, type RunSummary } from "./state.js";
 
 /**
  * A small "running" marker per run in `<lock folder>/.running`, so `tools/area-lock` can tell that a run is still running
@@ -159,6 +160,32 @@ export const RESTART_INTERRUPTED = "interrupted by a restart of the server — r
 
 /** A run that a restart or the end of its process interrupted, as it is stored. */
 export const restartInterrupted = (r: { status?: string; reason?: string }): boolean => (r.status === "failed" || r.status === "cancelled") && r.reason === RESTART_INTERRUPTED;
+
+/**
+ * Does a run that a restart interrupted wait for its resume with a step that goes on in its run container (#1467)? Reads the
+ * run.json of the run in the runs folders (not the archive). A file that cannot be read counts as waiting: the container then
+ * lives until its time limit, which costs a container and never a running step. Never throws.
+ */
+export function runAwaitsResume(runsDir: string, runId: string): boolean {
+  try {
+    if (!RUN_ID_RE.test(runId)) return false;
+    for (const base of allRunsDirs(runsDir)) {
+      const r = safeRead(join(base, runId, "run.json"), 4_000_000);
+      if ("missing" in r) continue;
+      if (!("text" in r)) return true;
+      try {
+        const run = JSON.parse(r.text) as { status?: string; reason?: string; containerStep?: unknown };
+        // "running" too: the step record is saved before the run is saved as interrupted, and a server that stopped in between left "running"
+        if ((run.status === "running" || restartInterrupted(run)) && validKeptStep(run.containerStep)) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 export interface FreedLock {
   runId: string;

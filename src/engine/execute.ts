@@ -149,6 +149,8 @@ export interface Engine {
   deliverySettings?: () => Config["delivery"];
   /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
   container?: StepContainer;
+  /** The top-level claude or shell step that runs now and may go on in the run container through a restart of the server (#1467). */
+  keptStepId?: string;
 }
 
 export interface ApprovalDecision {

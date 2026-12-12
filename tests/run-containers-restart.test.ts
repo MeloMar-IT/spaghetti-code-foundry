@@ -1,0 +1,405 @@
+// Run containers 8 (#1467): a step in a run container goes on when the server restarts. The container service is the real one
+// (handleRequest) over an in-memory docker whose `run` starts the step runner in this process; "the restart" is an abort with
+// RESTART_INTERRUPT and a second run of resumeRun with the same service, the same container and the same run folder.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ConfigSchema, type Config } from "../src/config.js";
+import type { ContainerRequest } from "../src/containers/requests.js";
+import type { ContainerClient } from "../src/containers/run-steps.js";
+import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
+import { resetSandboxCache } from "../src/engine/os-sandbox.js";
+import { engineHooksDir } from "../src/engine/guards.js";
+import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { resumeRun, runFlow } from "../src/engine/runner.js";
+import { parseFlow } from "../src/flow/load.js";
+import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { INSTALL, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
+
+let tmp: string;
+let data: string;
+let runsDir: string;
+let repo: string;
+let mem: MemoryDocker;
+let requests: ContainerRequest[];
+let runners: Map<string, { stop(): Promise<void>; results: string }>;
+let boxes: Map<string, { opts: Record<string, unknown>; results: string; controllers: Set<AbortController>; running: Set<Promise<number>> }>;
+let stepExecs: string[][];
+let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
+
+beforeEach(() => {
+  tmp = mkdtempSync(join(tmpdir(), "scf-run-restart-"));
+  data = join(tmp, "data");
+  runsDir = join(data, "runs");
+  repo = join(tmp, "repo");
+  mkdirSync(runsDir, { recursive: true });
+  mkdirSync(repo);
+  requests = [];
+  runners = new Map();
+  boxes = new Map();
+  stepExecs = [];
+  mem = memoryDocker();
+  resetSandboxCache(false); // no OS sandbox here: the container holds the steps
+});
+afterEach(async () => {
+  for (const r of runners.values()) await r.stop();
+  resetSandboxCache();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+const mountSource = (args: string[], target: string): string => {
+  const spec = args.filter((_, i) => args[i - 1] === "--mount").find((m) => m.includes(`target=${target}`)) ?? "";
+  return /source=([^,]+)/.exec(spec)?.[1] ?? "";
+};
+
+/** The in-memory docker, but a `run` also starts the step runner on the folders it mounts, and `rm` ends it (as in run-containers.test.ts). */
+function runnerDocker(): DockerExec {
+  return async (args, timeoutMs, signal, input) => {
+    const res = await mem.exec(args, timeoutMs, signal, input);
+    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
+    const mode = args[0] === "exec" ? args.find((a) => a === "step" || a === "cancel") : undefined;
+    if (mode && res.code === 0) {
+      const box = boxes.get(name);
+      const id = args[args.length - 1]!;
+      if (!box) return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
+      if (mode === "cancel") {
+        await cancelStep(box.results, id, 500);
+        return res;
+      }
+      const controller = new AbortController();
+      box.controllers.add(controller);
+      stepExecs.push(args);
+      const done = runStep({ ...box.opts, id, signal: controller.signal }) as Promise<number>;
+      box.running.add(done);
+      const code = await done;
+      box.controllers.delete(controller);
+      return { code, stdout: "", stderr: "", timedOut: false };
+    }
+    if (args[0] === "exec" && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
+    if (args[0] === "run" && res.code === 0) {
+      mkdirSync(join(tmp, `secrets-${name}`), { recursive: true });
+      const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);
+      const results = mountSource(args, "/scf/results");
+      const hostPath = (p: string) => {
+        const hit = maps.find(([t]) => p === t || p.startsWith(`${t}/`));
+        return hit ? hit[1] + p.slice(hit[0].length) : p;
+      };
+      const requestsDir = mountSource(args, "/scf/requests");
+      const r = startStepRunner({ requestsDir, resultsDir: results, heartbeatMs: 50 });
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => ({ ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
+      boxes.set(name, box);
+      runners.set(name, {
+        stop: async () => {
+          for (const c of box.controllers) c.abort(); // the container's processes end with it
+          await Promise.allSettled([...box.running]);
+          await r.stop();
+        },
+        results,
+      });
+    }
+    if (args[0] === "rm" && runners.has(name)) {
+      await runners.get(name)!.stop();
+      runners.delete(name);
+    }
+    return res;
+  };
+}
+
+const TEST_IMAGE = "example.invalid/scf:1";
+const conf = (): Config => ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"] });
+
+function startService(): ContainerClient {
+  const o: ServiceOptions = {
+    socketPath: join(data, "containers", "service.sock"),
+    dataDir: data,
+    runsDir,
+    hooksDir: engineHooksDir(),
+    installId: INSTALL,
+    config: () => ({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
+    docker: runnerDocker(),
+    log: () => undefined,
+    uid: 501,
+    gid: 20,
+  };
+  service = { o, st: newServiceState() };
+  return {
+    request: async (req) => {
+      requests.push(req);
+      return handleRequest(JSON.stringify(req), service.o, service.st);
+    },
+  };
+}
+
+const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
+const codexBin = resolve("tests/fixtures/fake-codex.mjs");
+const start = { readyMs: 5000, pollMs: 10, commands: "keep" as const, keptWait: { windowMs: 3000, stepMs: 10 } };
+const common = (client: ContainerClient) => ({ runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start });
+const go = (yaml: string, client: ContainerClient, over: Record<string, unknown> = {}) => runFlow(parseFlow(yaml), { task: "t", repo, runId: "rc1", ...common(client), ...over });
+const resume = (client: ContainerClient, over: Record<string, unknown> = {}) => resumeRun({ runId: "rc1", ...common(client), ...over });
+const runJson = () => JSON.parse(readFileSync(join(runsDir, "rc1", "run.json"), "utf8"));
+const liveLog = () => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+// the egress container of the run (#1468) is a second `run` and `rm`; only the run container counts here
+const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !c.at(-1)?.endsWith(".egress"))).map((c) => c[0]);
+const runBoxes = () => [...mem.boxes.keys()].filter((n) => !n.endsWith(".egress"));
+const workspace = () => join(runsDir, "rc1", "workspace");
+const release = () => writeFileSync(join(workspace(), "go"), "");
+
+/** The text of every step log of the run, oldest first. */
+const stepLogs = (): string[] => {
+  const dir = join(runsDir, "rc1", "logs");
+  return existsSync(dir)
+    ? readdirSync(dir)
+        .sort((a, b) => a.localeCompare(b))
+        .map((f) => readFileSync(join(dir, f), "utf8"))
+    : [];
+};
+const lines = (text: string): string[] => text.split("\n");
+
+/** Waits for a condition by looking again and again (the events are in other processes' files); gives up after 10 s. */
+async function until(what: string, ok: () => boolean | Promise<boolean>): Promise<void> {
+  const end = Date.now() + 10_000;
+  while (!(await ok())) {
+    if (Date.now() > end) throw new Error(`gave up waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const WAIT = `
+name: wait
+workspace: empty
+steps:
+  - {id: wait, type: shell, run: 'echo one; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo two; exit 3'}
+`;
+const PARTIAL = `
+name: partial
+workspace: empty
+steps:
+  - {id: wait, type: shell, run: 'echo one; printf partial; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo " rest"; exit 3'}
+`;
+const TWO_STEPS = `
+name: two
+workspace: empty
+steps:
+  - {id: first, type: shell, run: 'echo first'}
+  - {id: wait, type: shell, run: 'echo one; i=0; while [ ! -f go ] && [ $i -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; echo two; exit 3'}
+`;
+
+/** Starts the run, waits until the step has printed `one`, and restarts the server (the abort). Returns the first result. */
+async function restartDuringStep(yaml: string, client: ContainerClient, over: Record<string, unknown> = {}) {
+  const controller = new AbortController();
+  const first = go(yaml, client, { signal: controller.signal, ...over });
+  await until("the first line", () => stepLogs().some((t) => lines(t).includes("one")));
+  controller.abort(RESTART_INTERRUPT);
+  return first;
+}
+
+describe("a restart of the server (#1467)", () => {
+  it("leaves the step running, records where its output stopped, and picks it up on resume without repeating anything", async () => {
+    const client = startService();
+    const first = await restartDuringStep(WAIT, client);
+    expect(first.status).toBe("cancelled");
+    expect(first.reason).toBe(RESTART_INTERRUPTED);
+    // no cancel, no cancel file, no removal: the step and the container go on
+    expect(requests.some((q) => q.op === "cancel")).toBe(false);
+    expect(readdirSync(join(runsDir, "rc1", "container", "requests")).filter((f) => f.endsWith(".cancel"))).toEqual([]);
+    expect(dockerOps()).toEqual(["run"]);
+    expect(runBoxes()).toHaveLength(1);
+    const kept = runJson().containerStep;
+    expect(kept).toMatchObject({ stepId: "wait", stdoutBytes: "one\n".length, stderrBytes: 0 });
+    expect(kept.requestId).toMatch(/^[0-9a-f]{32}$/);
+    expect(stepLogs().join("")).not.toContain("two");
+    expect(liveLog()).toMatch(/run container keeps running: step "wait"/);
+
+    const before = requests.length;
+    release();
+    const done = await resume(client);
+    expect(done.status).toBe("failed");
+    expect(done.history.at(-1)?.error).toMatch(/3/); // Docker's exit code, from the step that the restart did not stop
+    expect(stepExecs).toHaveLength(1); // no second `exec`
+    expect(requests.slice(before).filter((q) => q.op === "exec")).toEqual([]);
+    const [old, resumed] = stepLogs();
+    expect(lines(old ?? "")).toContain("one");
+    expect(lines(resumed ?? "")).toContain("two");
+    expect(lines(resumed ?? "")).not.toContain("one"); // nothing before the restart is repeated
+    expect(liveLog()).toMatch(/run container kept from before the restart: step "wait" went on in it/);
+    expect(dockerOps()).toEqual(["run", "rm"]); // removed at the end, as for any run
+    expect(runJson().containerStep).toBeUndefined();
+  });
+
+  it("drops the unfinished line at the restart and reads it whole after the resume", async () => {
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(PARTIAL, client, { signal: controller.signal });
+    await until("the first line", () => stepLogs().some((t) => lines(t).includes("one")));
+    // the step has written `partial`, which has no end of line yet (the relay copies it within a moment)
+    const stdout = (): string => {
+      const dir = [...runners.values()][0]!.results;
+      return readdirSync(dir, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && existsSync(join(dir, e.name, "stdout")))
+        .map((e) => readFileSync(join(dir, e.name, "stdout"), "utf8"))
+        .join("");
+    };
+    await until("the partial line", () => stdout().includes("partial"));
+    controller.abort(RESTART_INTERRUPT);
+    const r = await first;
+    expect(r.reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep.stdoutBytes).toBe("one\n".length); // at the end of the last whole line
+    expect(stepLogs().join("")).not.toContain("partial");
+    release();
+    await resume(client);
+    const [, resumed] = stepLogs();
+    expect(lines(resumed ?? "")).toContain("partial rest");
+    expect(stepExecs).toHaveLength(1);
+  });
+
+  it("stops the step as before, and logs it, when the run cannot be saved at the restart", async () => {
+    const client = startService();
+    const first = await restartDuringStep(WAIT, client, {
+      onUpdate: (s: { containerStep?: unknown }) => {
+        if (s.containerStep) throw new Error("disk full");
+      },
+    });
+    expect(first.status).toBe("cancelled");
+    expect(first.reason).toBe(RESTART_INTERRUPTED);
+    expect(liveLog()).toContain("disk full");
+    expect(requests.some((q) => q.op === "cancel")).toBe(true);
+    expect(mem.boxes.size).toBe(0); // the container is removed as for any other end
+    expect(runJson().containerStep).toBeUndefined();
+  });
+
+  it("stops the step and removes the container when a person cancels (an abort without the restart reason)", async () => {
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(WAIT, client, { signal: controller.signal });
+    await until("the first line", () => stepLogs().some((t) => lines(t).includes("one")));
+    controller.abort();
+    const r = await first;
+    expect(r.status).toBe("cancelled");
+    expect(requests.some((q) => q.op === "cancel")).toBe(true);
+    expect(mem.boxes.size).toBe(0);
+    expect(runJson().containerStep).toBeUndefined();
+  });
+
+  it("uses the exit code and the last output of a step that ended while the server was down", async () => {
+    const client = startService();
+    const first = await restartDuringStep(WAIT, client);
+    const requestId = runJson().containerStep.requestId as string;
+    release();
+    await until("the step to finish", async () => {
+      const r = await client.request({ op: "step", runId: "rc1", stepId: requestId });
+      return r.ok && r.step?.state === "finished";
+    });
+    expect(first.status).toBe("cancelled");
+    const done = await resume(client);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    expect(stepExecs).toHaveLength(1);
+    const [, resumed] = stepLogs();
+    expect(lines(resumed ?? "")).toContain("two");
+    expect(lines(resumed ?? "")).not.toContain("one");
+  });
+
+  it("runs the step again from its start in a new container when the container is gone, and says why", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    await client.request({ op: "stop", runId: "rc1" }); // someone removed the container
+    release();
+    const done = await resume(client);
+    expect(liveLog()).toContain('the step "wait" runs again: the run container is gone');
+    expect(stepExecs).toHaveLength(2);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    const resumed = stepLogs().at(-1) ?? "";
+    expect(lines(resumed)).toEqual(expect.arrayContaining(["one", "two"])); // all of it again, in the new attempt
+    expect(runJson().containerStep).toBeUndefined();
+  });
+
+  it("runs the step again when the service does not know it", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    service.st.steps.clear();
+    rmSync(join(data, "containers", "steps"), { recursive: true, force: true }); // a service that has no record of the step
+    release();
+    await resume(client);
+    expect(liveLog()).toContain('the step "wait" runs again: the run container service does not know the step');
+    expect(stepExecs).toHaveLength(2);
+  });
+
+  it("replaces the container when the run resumes at another step", async () => {
+    const client = startService();
+    await restartDuringStep(TWO_STEPS, client);
+    release();
+    await resume(client, { from: "first" });
+    expect(liveLog()).toContain('the step "wait" runs again: the run resumes at another step');
+    expect(dockerOps().slice(0, 4)).toEqual(["run", "rm", "run", "rm"]);
+    expect(stepExecs).toHaveLength(4); // `first` and `wait` in the first container; both again in the second
+  });
+
+  it("reuses the step when one question to the service fails and the next is answered", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    let failed = false;
+    const flaky: ContainerClient = {
+      request: (req, o) => {
+        if (req.op === "status" && !failed) {
+          failed = true;
+          return Promise.reject(new Error("no answer"));
+        }
+        return client.request(req, o);
+      },
+    };
+    release();
+    const done = await resume(flaky);
+    expect(failed).toBe(true);
+    expect(stepExecs).toHaveLength(1);
+    expect(liveLog()).not.toMatch(/runs again/);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+  });
+
+  it("leaves the container and the record alone when the service stays silent for the whole window, and picks the step up at the next resume", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    const silent: ContainerClient = { request: () => Promise.reject(new Error("no answer")) };
+    const before = dockerOps().length;
+    const failed = await resume(silent, { containerStart: { ...start, keptWait: { windowMs: 60, stepMs: 5 } } });
+    // the run is interrupted as by a restart, so resume and the sweep still find the step
+    expect(failed.status).toBe("failed");
+    expect(failed.reason).toBe(RESTART_INTERRUPTED);
+    expect(liveLog()).toMatch(/could not be looked up/);
+    expect(dockerOps()).toHaveLength(before); // nothing was removed or started
+    expect(runJson().containerStep).toMatchObject({ stepId: "wait" });
+    expect(stepExecs).toHaveLength(1);
+    // the service is back: the step that kept running is taken over, not run again
+    release();
+    const done = await resume(client);
+    expect(stepExecs).toHaveLength(1);
+    expect(liveLog()).not.toMatch(/runs again/);
+    expect(done.history.at(-1)?.error).toMatch(/3/); // Docker's code of the one execution
+    expect(runJson().containerStep).toBeUndefined();
+  });
+
+  it("resumes as before when run.json has no containerStep, or a malformed one", async () => {
+    for (const bad of [undefined, { requestId: "nope", stepId: "wait", stdoutBytes: -1, stderrBytes: 0 }]) {
+      const client = startService();
+      const first = await restartDuringStep(WAIT, client);
+      expect(first.reason).toBe(RESTART_INTERRUPTED);
+      const file = join(runsDir, "rc1", "run.json");
+      const json = JSON.parse(readFileSync(file, "utf8"));
+      if (bad === undefined) delete json.containerStep;
+      else json.containerStep = bad;
+      writeFileSync(file, JSON.stringify(json));
+      release();
+      stepExecs.length = 0;
+      const done = await resume(client);
+      expect(done.history.at(-1)?.error).toMatch(/3/);
+      expect(stepExecs).toHaveLength(1); // the old step was stopped with its container, and the step ran again once
+      expect(runJson().containerStep).toBeUndefined();
+      rmSync(join(runsDir, "rc1"), { recursive: true, force: true });
+      for (const r of runners.values()) await r.stop();
+      runners.clear();
+      mem = memoryDocker();
+      boxes.clear();
+      rmSync(join(workspace(), "go"), { force: true });
+    }
+  });
+});

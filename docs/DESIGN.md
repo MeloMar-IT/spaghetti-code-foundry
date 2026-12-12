@@ -551,6 +551,48 @@ The exit code of a step in a run container is the one Docker reports, never one 
   `.end` write failure, a silent service, and cancel and time limit. Nothing has run against a real Docker Engine: a
   person must check `docker exec` exit codes and `OOMKilled` on Docker Desktop for macOS.
 
+### Run container restarts (#1467)
+
+A step in a run container goes on through a restart of the server or of the container service. The step's record and its
+exit code live outside the server process, so a resumed run reads the step instead of starting it again.
+
+- **What is kept.** Only a top-level `claude` or `shell` step of the run (`engine.keptStepId`, set in `loop()` in
+  `src/engine/runner.ts`). When `drive()` is stopped by `RESTART_INTERRUPT`, `src/steps/process.ts` flushes the step log
+  up to the last complete line, drops the text the redaction filter still holds (an unfinished line, or the tail of a
+  long one), and saves the run's `containerStep` (`{ requestId, stepId, stdoutBytes, stderrBytes }`, see `KeptContainerStep`
+  in `src/engine/state.ts`). The byte counts count only what is in the log (`RawLedger` in `src/steps/raw-ledger.ts`, which
+  keeps every UTF-16 unit with its raw bytes, so a cut inside a character still gives an exact count). The relay is then
+  detached (`follow.detach()`, no `cancel`) and killed with SIGKILL, so the step goes on in the container. If the save fails,
+  the step is stopped as before. Other ends of a run (done, failed, cancelled, waiting) stop the container as before; `drive()`
+  deletes `containerStep` in that case.
+- **Resume.** `startRunContainer` in `src/containers/run-steps.ts` calls `keptStepGone` (`src/containers/kept-steps.ts`)
+  before it removes an earlier container. It asks `status`, then `step`, and retries only questions that got no answer,
+  for up to 30 s. Only a confirmed answer ends the wait: the container is not running, or the service does not know the
+  step, or the run resumes at another step. Then the step runs again and the run log says why. A question that is never
+  answered throws `KeptStepUnknownError`: the container and the record stay, and the run is interrupted again, so the next
+  resume asks again. When the step is still there, no `exec` is sent: `followContainerStep` runs with `attached` and the
+  relay starts at the recorded offsets (`relayTarget` in `run-steps.ts`, the `relay` mode of `step-runner.mjs`). The
+  output already in the log is replayed through the step's parsers (`replayKeptOutput`), so the result of the step is the
+  one it would have had without the restart; it is not logged again. The exit code comes from `step`, which is Docker's.
+- **Keeper.** The service's `docker exec` runs in a detached process, `tools/containers/exec-keeper.mjs`, started by
+  `keptDockerExec` in `src/containers/kept-exec.ts`. The keeper writes `{state:"running", pid}` to the step record, then
+  `{state:"finished", code}` when Docker ends the exec (temp file, then rename). A keeper that ends without a finished
+  record leaves the step "lost" (`STEP_LOST_ERROR`), and the step runs again; a code is never made up. A record with no pid
+  reads "lost" after 30 s (`KEEPER_GRACE_MS`), and a record whose pid is gone reads "lost" at once (`recordLost`). Cancel
+  still works for a step an earlier service started, because its record says running.
+- **Client wait.** `LOST_MS` in `followContainerStep` is 120 s, so a restart of the service does not fail a step that goes on.
+  The relay's heartbeat check still sees a frozen container.
+- **Sweep.** `sweepContainers` treats a run as active while `runAwaitsResume` (`src/engine/running.ts`) finds a valid
+  `containerStep` in its `run.json` (status `running`, or interrupted by a restart). Such a container is kept and its
+  deadline timer is armed, so `containers.max_minutes` still ends it. A file that cannot be read counts as waiting.
+- **Tests.** `tests/kept-steps.test.ts` covers the record and the checks on resume. `tests/raw-ledger.test.ts` covers the
+  byte counts, including a character cut at a chunk boundary. `tests/follow-step-restart.test.ts` covers the follower
+  with `attached` and `detach`. `tests/containers-keeper.test.ts` runs the real keeper process. `tests/run-containers-restart.test.ts`
+  and `tests/run-process-restart.test.ts` run a restart in the middle of a step, a step that finished during the restart, a
+  container gone on resume, and a restart of the service, with real run folders and the fake helper. `tests/containers-sweep.test.ts`
+  covers the sweep. Nothing has run with a real Docker Engine: a person must check a restart of `scf containers` during a
+  step on Docker Desktop for macOS.
+
 ### Crash leftovers (#1454)
 
 A crash can leave a run container or a workspace behind. The container service finds them and removes them.

@@ -6,7 +6,8 @@
 //   step-runner.mjs step <id> [requestsDir resultsDir [secretsDir]]   runs one step and exits with its code (in the container, by `docker exec`)
 //   step-runner.mjs cancel <id> [resultsDir]                   stops the step's process group (in the container, by `docker exec`)
 //   step-runner.mjs credentials [dir]                          writes the run's credentials, read from stdin (in the container)
-//   step-runner.mjs relay <requestsDir> <resultsDir> <id>      the relay (on the server; one per step)
+//   step-runner.mjs relay <requestsDir> <resultsDir> <id> [stdoutBytes stderrBytes]   the relay (on the server; one per step; the byte
+//                                                              counts are what an earlier relay copied: a step that went on through a restart, #1467)
 //
 // The server writes a request file `<id>.json` (and, to cancel, `<id>.cancel`) into the request folder, which the container can
 // only read. The container service starts `step <id>` with `docker exec`; Docker's exit code of that process is the step's exit
@@ -556,7 +557,8 @@ export async function relayStep(o) {
   const reqFile = join(requestsDir, `${id}.json`);
   const cancelFile = join(requestsDir, `${id}.cancel`);
   const stepDir = join(resultsDir, id);
-  const offsets = { stdout: 0, stderr: 0 };
+  // a step that went on through a restart of the server (#1467): the bytes already copied are not copied again
+  const offsets = { stdout: o.from?.stdout ?? 0, stderr: o.from?.stderr ?? 0 };
   const began = Date.now();
   let cancelAt;
   let forced = false;
@@ -683,8 +685,15 @@ export async function relayStep(o) {
 
 // ── command line ──
 
+/** A byte count of the command line: digits only, a safe integer. undefined for anything else. */
+export function parseOffset(text) {
+  if (typeof text !== "string" || !/^[0-9]{1,16}$/.test(text)) return undefined;
+  const n = Number.parseInt(text, 10);
+  return Number.isSafeInteger(n) ? n : undefined;
+}
+
 async function main(argv) {
-  const [mode, a, b, c, d] = argv;
+  const [mode, a, b, c, d, e] = argv;
   if (mode === "credentials") {
     // the service pipes the run's credentials in on stdin (never an argument); nothing is printed but a fixed text on failure
     const chunks = [];
@@ -735,9 +744,15 @@ async function main(argv) {
     const controller = new AbortController();
     process.once("SIGTERM", () => controller.abort());
     process.once("SIGINT", () => controller.abort());
-    return relayStep({ requestsDir: a, resultsDir: b, id: c, stdout: process.stdout, stderr: process.stderr, signal: controller.signal });
+    // optional: the bytes of stdout and stderr that were copied before (#1467); anything but a safe non-negative integer is refused
+    const from = d === undefined && e === undefined ? undefined : { stdout: parseOffset(d), stderr: parseOffset(e) };
+    if (from && (from.stdout === undefined || from.stderr === undefined)) {
+      process.stderr.write("usage: step-runner.mjs relay <requestsDir> <resultsDir> <id> [stdoutBytes stderrBytes]\n");
+      return 2;
+    }
+    return relayStep({ requestsDir: a, resultsDir: b, id: c, stdout: process.stdout, stderr: process.stderr, signal: controller.signal, ...(from ? { from } : {}) });
   }
-  process.stderr.write("usage: step-runner.mjs serve <seconds> | step <id> | cancel <id> | credentials [dir] | relay <requestsDir> <resultsDir> <id>\n");
+  process.stderr.write("usage: step-runner.mjs serve <seconds> | step <id> | cancel <id> | credentials [dir] | relay <requestsDir> <resultsDir> <id> [stdoutBytes stderrBytes]\n");
   return 2;
 }
 
