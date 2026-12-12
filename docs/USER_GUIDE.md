@@ -6311,7 +6311,7 @@ Off by default: runs use the steps as before. With **`containers.runs: on`** (Se
 To turn it on:
 
 1. Run the container service on this computer: `scf containers` (see the command table in chapter 9). It needs Docker and must stay running.
-2. Set **Run container image** (`containers.image`) to the Foundry server image, the one that has git, `gh`, Claude Code and Codex. The default `node:22-slim` has none of them, so runs refuse to start while it is set.
+2. Set **Run container image** (`containers.image`) to the Foundry server image, the one that has git, `gh` and Codex. The default `node:22-slim` has none of them, so runs refuse to start while it is set. The published server image has no Claude Code; a run's Claude Code steps need the local build that adds it back (see "Running in a container" below).
 3. Set `containers.runs` to `on`.
 
 What happens then:
@@ -6336,6 +6336,7 @@ Nothing has been run against a real Docker Engine yet, so check the first run on
 
 The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
 
+- **No Claude Code in the image.** The published server image has Git, `gh` and Codex, but not Claude Code (#1460). A flow's Claude Code steps need Claude Code in the container: the local build in the next part of this work (#1461) adds it back, so until then use Codex steps or a locally built image. The image holds no sign-in, token or key; the agent sign-ins are passed in as described in the run container section above.
 - **Health check.** `GET /api/live` needs no session and answers `{"ok":true}` once the server listens; it returns nothing else. `scf live [--port 4777]` calls it on this computer and exits 0 when the server answers, 1 when not. It uses no shell, curl or wget, so the image needs none of them. A container's HEALTHCHECK can run `scf live`.
 - **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
 - **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.

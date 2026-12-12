@@ -80,6 +80,15 @@ describe("Dockerfile", () => {
     expect(names.filter((n) => SECRETISH.test(n))).toEqual([]);
   });
 
+  it("holds no Claude Code and carries the licence labels and notices", () => {
+    expect(all.flat().filter((l) => /claude|anthropic/i.test(l))).toEqual([]);
+    expect(lastText).toContain('org.opencontainers.image.licenses="FSL-1.1-MIT"');
+    expect(lastText).toContain('com.spaghetti-code-foundry.licenses="/usr/share/licenses/scf"');
+    const notices = last.findIndex((l) => l.startsWith("RUN ") && l.includes("--mount=type=bind,source=images/run/notices.sh") && l.endsWith("notices.sh server"));
+    expect(notices).toBeGreaterThan(-1);
+    expect(notices).toBeLessThan(last.findIndex((l) => l.startsWith("USER ")));
+  });
+
   it("starts through tini", () => {
     expect(lastText).toMatch(/ENTRYPOINT \["\/usr\/bin\/tini", "--", "scf"\]/);
   });
@@ -147,7 +156,7 @@ describe("compose.yaml", () => {
 });
 
 describe("image workflow", () => {
-  interface Step { name?: string; run?: string; if?: string; with?: Record<string, unknown>; uses?: string }
+  interface Step { name?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, unknown>; uses?: string }
   const wf = parse(read(".github/workflows/image.yml")) as {
     on: { push: { tags: string[] } };
     permissions: Record<string, string>;
@@ -185,10 +194,46 @@ describe("image workflow", () => {
 
   it("guards against replacing a published tag before pushing", () => {
     expect(job.steps.some((s) => /imagetools inspect/.test(s.run ?? ""))).toBe(true);
-    const push = job.steps.find((s) => s.with?.push === true);
+    const push = job.steps.find((s) => s.name === "Push");
     expect(push?.if).toMatch(/guard\.outputs\.exists != 'true'/);
-    expect(String(push?.with?.platforms)).toContain("linux/arm64");
-    expect(push?.with?.tags).toBe("${{ env.IMAGE }}:${{ steps.v.outputs.version }}");
+    expect(push?.uses).toBeUndefined();
+    expect(push?.run).toContain("skopeo copy --all --preserve-digests");
+    expect(push?.run).toContain('"docker://$IMAGE:$VERSION"');
+  });
+
+  it("builds both platforms into a local registry, then checks and scans both before the push", () => {
+    const names = job.steps.map((s) => s.name ?? "");
+    const build = job.steps.find((s) => s.name?.startsWith("Build"));
+    expect(String(build?.with?.platforms)).toBe("linux/amd64,linux/arm64");
+    expect(build?.with?.tags).toBe("localhost:5000/scf-server:candidate");
+    const push = names.indexOf("Push");
+    for (const n of ["Check what the image holds", "Scan"]) {
+      const s = job.steps.find((x) => x.name === n);
+      expect(names.indexOf(n), n).toBeGreaterThan(names.indexOf(build?.name ?? ""));
+      expect(names.indexOf(n), n).toBeLessThan(push);
+      expect(s?.if, n).toMatch(/guard\.outputs\.exists != 'true'/);
+      expect(s?.run, n).toContain("$PLATFORMS");
+      expect(s?.run, n).toContain("exit $failed");
+    }
+    const check = job.steps.find((s) => s.name === "Check what the image holds");
+    expect(check?.run).toContain('IMAGE_NAME="server $p" node scripts/image-contents.mjs');
+    expect(job.env.PLATFORMS).toBe("linux/amd64 linux/arm64");
+    const scan = job.steps.find((s) => s.name === "Scan");
+    expect(scan?.run).toContain("node scripts/image-publish.mjs scan");
+    expect(job.env.TRIVY_IMAGE).toMatch(/:\d+\.\d+\.\d+$/);
+  });
+
+  it("does not smoke-test Claude Code", () => {
+    const smoke = job.steps.find((s) => s.name === "Smoke test")?.run ?? "";
+    expect(smoke).toContain('"git --version" "gh --version" "codex --version"');
+    expect(smoke).not.toContain("claude");
+  });
+
+  it("uses the token only in the env of the login step", () => {
+    const withSecret = job.steps.filter((s) => JSON.stringify(s).includes("secrets."));
+    expect(withSecret.map((s) => s.name)).toEqual(["Log in to GHCR"]);
+    expect(withSecret[0]?.env?.REGISTRY_TOKEN).toBe("${{ secrets.GITHUB_TOKEN }}");
+    expect(Object.keys(job.env).filter((k) => /TOKEN/.test(k))).toEqual([]);
   });
 
   it("publishes to the project image name", () => {
