@@ -12,7 +12,9 @@ import { TRACK_FILE_NAME, uncheckedLeftoversLine, type SlotWaitWatch } from "../
 import { DEFAULT_PERMISSION_MODE, autonomyStop, pushLogFor, refuseByPolicy, slotWaitsFor, stepEnv, type Engine, type Scope, type StepResult } from "../engine/execute.js";
 import { type CommitIdentity, ISOLATED_AGENT_ENV, agentNoSignInEnv, heldWorkspace, isolationEnv, stepIsolation, tokenVarNames, userAccount } from "../engine/isolation.js";
 import { evaluationLimits } from "../engine/eval-limits.js";
-import { skillSession } from "../engine/skill-lock.js";
+import { skillDepsInContainer, skillSession } from "../engine/skill-lock.js";
+import { boundContainerGit } from "../containers/run-git.js";
+import { readProjectPinsAsync } from "../skills/project-pins.js";
 import { catalogueTaskText, CATALOGUE_ISSUE_STEP, runSkillCatalogue, type RunCatalogue } from "../skills/run-catalogue.js";
 import { liveCanonicalDeps } from "../skills/run-canonical.js";
 import { discoverSkills } from "../skills/registry.js";
@@ -650,9 +652,14 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     ...(earlier ? { earlierCostUsd: earlier, earlierCostByAccount: Object.fromEntries(earlierByAccount) } : {}),
   });
   // Built once: one log line and the same bytes for every try, retries and fallbacks included.
+  // A run in a container reads the project pins through the container (#1469), once, before the catalogue is built.
+  const containerPins =
+    step.skills === "catalog" && engine.container && engine.summary.workdir && config.skills.selection.exclusive.length > 0
+      ? await readProjectPinsAsync(boundContainerGit(engine.container, engine.summary.workdir, engine.signal))
+      : undefined;
   const canon =
     step.skills === "catalog"
-      ? liveCanonicalDeps({ config, workdir: engine.summary.workdir, home: dataHome(), repository: engine.summary.vars?.github_repo || undefined })
+      ? liveCanonicalDeps({ config, workdir: engine.summary.workdir, home: dataHome(), repository: engine.summary.vars?.github_repo || undefined }, containerPins ? { readPins: () => containerPins } : {})
       : undefined;
   const catalogue =
     step.skills === "catalog"
@@ -723,7 +730,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       meter.slotWaitMs = undefined;
     }
     // Before every session of the agent, retries and fallbacks included: the skills this run locked must still be what they were.
-    const session = skillSession(engine, {}, step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" ? tools : undefined);
+    const session = skillSession(engine, await skillDepsInContainer(engine), step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" ? tools : undefined);
     if ("refused" in session) {
       engine.log(`    ! skill context: rejected (${session.refused})`);
       engine.accessFailed = true;

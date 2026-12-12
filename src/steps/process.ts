@@ -77,6 +77,8 @@ export interface ProcessOptions {
    * copies the output back and gives the exit code. No priority wrapper and no sandbox profile: the container holds the step.
    */
   container?: StepContainer;
+  /** With `container`: called with the id of the request right after it is written (not for a kept step). */
+  onContainerRequest?: (requestId: string) => void;
 }
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -330,6 +332,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
         kept = opts.container.restart?.take();
         stepId = kept ? kept.requestId : writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" });
         relay = relayTarget(opts.container, stepId, kept);
+        if (!kept) opts.onContainerRequest?.(stepId);
       } catch (e) {
         return reject(e);
       }

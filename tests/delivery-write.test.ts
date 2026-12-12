@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { contractDigest, evidenceHeadProblem, verifyDeliveryContract } from "../src/delivery/contract.js";
 import { publicKeyLine } from "../src/delivery/sshsig.js";
-import { DELIVERY_DIR, DELIVERY_WRITE_FAULTS, DEPENDENCY_LOCK_NAMES, deliveryAfterStep, deliveryKeyEnv, deliveryRequirements, deliverySigningKey, parsePullRequestUrl, readBoundedText, readCommitFacts, writeContract } from "../src/delivery/write.js";
+import type { StepContainer } from "../src/containers/run-steps.js";
+import { COMMIT_FACTS_FAULTS, readCommitFactsAsync } from "../src/delivery/git-facts.js";
+import type { AsyncGitCall, GitOutcome } from "../src/engine/local-git.js";
+import { CommitFactsError, DELIVERY_DIR, DELIVERY_WRITE_FAULTS, DEPENDENCY_LOCK_NAMES, deliveryAfterStep, deliveryAfterStepInContainer, deliveryKeyEnv, deliveryRequirements, deliverySigningKey, parsePullRequestUrl, readBoundedText, readCommitFacts, writeContract } from "../src/delivery/write.js";
 import { RUN_DELIVERY_DIR } from "../src/engine/os-sandbox.js";
 import type { Engine } from "../src/engine/execute.js";
 import { canonicalJson, eventHash } from "../src/evidence/canonical.js";
@@ -395,6 +398,78 @@ describe("deliveryAfterStep", () => {
     }
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatch(/^ {2}delivery: the evidence of the run is missing/);
+  });
+});
+
+describe("commit facts and the contract with git in the run container (#1469)", () => {
+  const outcome = (over: Partial<GitOutcome>): GitOutcome => ({ code: 0, stdout: Buffer.alloc(0), stderr: "", timedOut: false, tooLarge: false, ...over });
+  /** A git call on this computer, the stand-in for the container's. */
+  const hostGit = (dir: string, hook: () => void = () => undefined): AsyncGitCall => async (args, o = {}) => {
+    hook();
+    const r = spawnSync("git", [...args], { cwd: dir, input: o.stdin, maxBuffer: 64 * 1024 * 1024 });
+    return outcome({ code: r.status, stdout: r.stdout });
+  };
+  const inBox = (f: Fixture, logs: string[], lost: () => boolean = () => false): Engine =>
+    ({
+      summary: { runDir: f.runDir, runId: RUN, workdir: f.work, vars: { github_repo: REPO }, outputs: { pull_request: PR.url } },
+      config: { delivery: cfg() },
+      deliverySettings: () => cfg({ signing_key_path: f.keyPath }),
+      log: (m: string) => logs.push(m),
+      container: {} as unknown as StepContainer,
+      lost,
+    }) as unknown as Engine;
+
+  /** A scripted git (no process): a commit on branch main with no lock file and no workflow. */
+  const scripted = (hook: () => void = () => undefined): AsyncGitCall => async (args) => {
+    hook();
+    if (args[0] === "rev-parse") return outcome({ stdout: Buffer.from(`${"c".repeat(40)}\n`) });
+    if (args[0] === "symbolic-ref") return outcome({ stdout: Buffer.from("main\n") });
+    if (args[0] === "ls-tree") return outcome({});
+    return outcome({ code: 1 });
+  };
+
+  it("reads the same facts as the host, and gives the fault of a call that failed", async () => {
+    const f = fresh();
+    expect(await readCommitFactsAsync(hostGit(f.work))).toEqual(readCommitFacts(f.work));
+    const fault = async (o: Partial<GitOutcome>) => readCommitFactsAsync(async () => outcome(o)).catch((e: CommitFactsError) => e.fault);
+    expect(await fault({ timedOut: true })).toBe("timeout");
+    expect(await fault({ tooLarge: true })).toBe("tooLarge");
+    expect(await fault({ code: 1 })).toBe("git");
+    expect(await fault({ code: null, failed: "output was masked" })).toBe("git");
+  });
+
+  it("writes the contract from facts read through the container, and the host path writes nothing for such a run", async () => {
+    const f = fresh();
+    const logs: string[] = [];
+    const home = process.env.FACTORY_HOME;
+    process.env.FACTORY_HOME = f.dataDir;
+    try {
+      deliveryAfterStep(inBox(f, logs));
+      expect(logs).toEqual([]);
+      expect(existsSync(f.file(""))).toBe(false);
+      await deliveryAfterStepInContainer(inBox(f, logs), { git: hostGit(f.work) });
+    } finally {
+      process.env.FACTORY_HOME = home;
+    }
+    expect(logs).toEqual(["  delivery: contract 1 written (signed)"]);
+  });
+
+  it("writes nothing when the owner changed during the wait, and logs a fixed fault for a failed read", async () => {
+    const f = fresh();
+    const logs: string[] = [];
+    let lost = false;
+    const home = process.env.FACTORY_HOME;
+    process.env.FACTORY_HOME = f.dataDir;
+    try {
+      await deliveryAfterStepInContainer(inBox(f, logs, () => lost), { git: scripted(() => void (lost = true)) });
+      expect(logs).toEqual([]);
+      expect(existsSync(f.file(""))).toBe(false);
+      await deliveryAfterStepInContainer(inBox(f, logs), { git: async () => outcome({ timedOut: true }) });
+    } finally {
+      process.env.FACTORY_HOME = home;
+    }
+    expect(logs).toEqual([`  delivery: ${COMMIT_FACTS_FAULTS.timeout}`]);
+    expect(existsSync(f.file("contract-1.json"))).toBe(false);
   });
 });
 

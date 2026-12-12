@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { ContextSchemaError } from "../src/context/version.js";
 import { ContextRepositoryError, gitHead } from "../src/context/repository.js";
-import { contextBeforeStep, contextPending, contextSelectFacts, lockRunContext, RUN_CONTEXT_CODES, unlockRunContext, writeRunContext, type RunContextDeps } from "../src/engine/run-context.js";
+import type { AsyncGitCall, GitOutcome } from "../src/engine/local-git.js";
+import { contextBeforeStep, contextBeforeStepInContainer, contextPending, contextSelectFacts, lockRunContext, RUN_CONTEXT_CODES, unlockRunContext, writeRunContext, type RunContextDeps } from "../src/engine/run-context.js";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { COMMIT, memorySnapshot } from "./helpers/context-fixture.js";
@@ -434,6 +435,115 @@ describe("real git", () => {
     expect(writeRunContext({ summary: s, settings, commit: COMMIT, deadlineMs: T0 + 30_000 }, fakes())).toMatchObject({ written: {} });
     const bundle = JSON.parse(readFileSync(join(tmp, "run", "context.json"), "utf8"));
     expect(bundle.repository).not.toHaveProperty("name");
+  });
+});
+
+/**
+ * A scripted repository for the decisions of the container path (no process): one file AGENTS.md at COMMIT. `load: "fail"` makes
+ * the batch read fail; `onCall` runs before every answer. Never rejects.
+ */
+function scriptedRepo(o: { load?: "ok" | "fail"; onCall?: () => void } = {}): AsyncGitCall {
+  const text = "# Rules\n";
+  const blob = "a".repeat(40);
+  const answer = (stdout = "", code = 0): GitOutcome => ({ code, stdout: Buffer.from(stdout), stderr: "", timedOut: false, tooLarge: false });
+  return async (args) => {
+    o.onCall?.();
+    if (args.includes("--is-bare-repository")) return answer("false\n\n");
+    if (args[0] === "rev-parse") return answer(`${COMMIT}\n`);
+    if (args[0] === "ls-tree") return answer(`100644 blob ${blob}    ${text.length}\tAGENTS.md\0`);
+    if (args[0] === "cat-file") return o.load === "fail" ? answer("", 1) : answer(`${blob} blob ${text.length}\n${text}\n`);
+    return answer("", 1);
+  };
+}
+
+/** A git call bound to a folder on this computer: the stand-in for the run container (#1469). Never rejects. */
+function hostGit(dir: string, seen: string[][] = [], over: (args: readonly string[]) => GitOutcome | undefined = () => undefined): AsyncGitCall {
+  return async (args, o = {}) => {
+    seen.push([...args]);
+    const fake = over(args);
+    if (fake) return fake;
+    const r = spawnSync("git", [...args], { cwd: dir, input: o.stdin, maxBuffer: 64 * 1024 * 1024 });
+    return { code: r.status, stdout: r.stdout, stderr: "", timedOut: false, tooLarge: false };
+  };
+}
+
+describe("contextBeforeStepInContainer (#1469)", () => {
+  const repoWith = (list: Record<string, string | Buffer>) => {
+    const repo = join(tmp, "repo");
+    const git = (...a: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...a], { cwd: repo, stdio: "pipe" }).toString();
+    git("init", "-q");
+    for (const [name, body] of Object.entries(list)) {
+      mkdirSync(join(repo, name, ".."), { recursive: true });
+      writeFileSync(join(repo, name), body);
+    }
+    git("add", ".");
+    git("commit", "-qm", "one");
+    return git("rev-parse", "HEAD").trim();
+  };
+  const sourcesOf = (r: unknown): string[] => (r as { written: { bundle: { sources: { content: { path: string } }[] } } }).written.bundle.sources.map((s) => s.content.path).sort();
+
+  it("writes the same sources as the host path, reading through the given git", async () => {
+    files();
+    const head = repoWith({ "AGENTS.md": "# Rules\n", "README.md": "readme\n", "src/code.ts": "export const a = 1;\n" });
+    const host = contextBeforeStep(engineOf(summary()).engine, { now: () => Date.now() });
+    expect(host).toMatchObject({ written: { commit: head } });
+    rmSync(join(tmp, "run", "context.attempt"), { force: true });
+    unlockRunContext(join(tmp, "run"));
+    rmSync(join(tmp, "run", "context"), { recursive: true, force: true });
+    rmSync(join(tmp, "run", "context.json"), { force: true });
+    const seen: string[][] = [];
+    const { engine, lines } = engineOf(summary());
+    const inBox = await contextBeforeStepInContainer(engine, { now: () => Date.now(), git: hostGit(join(tmp, "repo"), seen) });
+    expect(inBox).toMatchObject({ written: { commit: head } });
+    expect(sourcesOf(inBox)).toEqual(sourcesOf(host));
+    expect(seen.some((a) => a[0] === "cat-file")).toBe(true);
+    expect(lines[0]).toContain(head.slice(0, 12));
+  });
+
+  it("still selects a text file that comes after more than 8 binary candidates", async () => {
+    files();
+    const list: Record<string, string | Buffer> = { "AGENTS.md": "# Rules\n" };
+    for (let i = 0; i < 12; i++) list[`assets/img${i}.png`] = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0, 0, i]);
+    list["docs/README.md"] = "the text\n";
+    repoWith(list);
+    const { engine } = engineOf(summary());
+    const r = await contextBeforeStepInContainer(engine, { now: () => Date.now(), git: hostGit(join(tmp, "repo")) });
+    expect(r).toMatchObject({ written: {} });
+    const texts = readdirOf(join(tmp, "run", "context")).map((f) => readFileSync(f, "utf8"));
+    expect(texts).toContain("# Rules\n");
+    expect(texts.some((t) => t.includes("\u0000") || t.startsWith("\u0089PNG"))).toBe(false); // no binary file is selected
+  });
+
+  it("gives repository-read-failed when the files cannot be loaded", async () => {
+    files();
+    const { engine } = engineOf(summary());
+    const git = scriptedRepo({ load: "fail" });
+    expect(await contextBeforeStepInContainer(engine, { now: () => Date.now(), git })).toEqual({ failed: "repository-read-failed" });
+    expect(existsSync(join(tmp, "run", "context.json"))).toBe(false);
+  });
+
+  it("stores the bundle from the scripted repository when nothing is missing", async () => {
+    files();
+    const { engine } = engineOf(summary());
+    expect(await contextBeforeStepInContainer(engine, { now: () => Date.now(), git: scriptedRepo() })).toMatchObject({ written: { commit: COMMIT } });
+  });
+
+  it("stores nothing, and gives the attempt back, when the owner changed during the wait", async () => {
+    files();
+    let lost = false;
+    const { engine } = engineOf(summary());
+    const git = scriptedRepo({ onCall: () => (lost = true) }); // the owner changes while the first call is on its way
+    const r = await contextBeforeStepInContainer({ ...engine, lost: () => lost }, { now: () => Date.now(), git });
+    expect(r).toBe("skipped");
+    expect(existsSync(join(tmp, "run", "context.json"))).toBe(false);
+    expect(existsSync(join(tmp, "run", "context.attempt"))).toBe(false);
+    expect(existsSync(join(tmp, "run", "context"))).toBe(false);
+  });
+
+  it("is skipped without a container or a git of its own", async () => {
+    files();
+    expect(await contextBeforeStepInContainer(engineOf(summary()).engine, { now: () => Date.now() })).toBe("skipped");
+    expect(existsSync(join(tmp, "run", "context.attempt"))).toBe(false);
   });
 });
 

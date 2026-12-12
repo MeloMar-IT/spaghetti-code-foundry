@@ -198,9 +198,27 @@ export async function runDiffAsync(s: RunSummary, opts: DiffOptions & { select?:
 const MAX_PATHS = 5000;
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
+/** An async git call for the paths work: folder, arguments, extra environment, input. Rejects when git fails. */
+export type AsyncGit = (cwd: string, args: string[], extra?: Record<string, string>, input?: string) => Promise<string>;
+
+/** A private git folder that borrows the workspace's objects: the environment of the calls that use it, and how it is removed. */
+export interface PrivateGit {
+  env: Record<string, string>;
+  remove(): Promise<void>;
+}
+
+/** Where the git calls of the paths work run: on the server (default) or in the run container (#1469, src/containers/run-git.ts). */
+export interface PathsGit {
+  make(budgetMs: number, signal?: AbortSignal): AsyncGit;
+  /** `objects` is what `rev-parse --git-path objects` printed in `cwd`. */
+  privateFolder(git: AsyncGit, cwd: string, objects: string, format: string): Promise<PrivateGit>;
+}
+
 export interface PathsOptions extends DiffOptions {
   /** The run's cancel signal: the git calls stop when it fires. */
   signal?: AbortSignal;
+  /** Where git runs. Default: on the server. */
+  via?: PathsGit;
   /** More changed files than this give no answer. Default 5000. */
   maxPaths?: number;
 }
@@ -228,6 +246,27 @@ export function makeAsyncGit(bin: string, budgetMs: number, signal?: AbortSignal
   };
 }
 
+/** The paths work's git on the server: a private folder in a temporary folder, and the workspace's objects by an alternates file. */
+export function hostPathsGit(bin = "git"): PathsGit {
+  return {
+    make: (budgetMs, signal) => makeAsyncGit(bin, budgetMs, signal),
+    async privateFolder(git, cwd, objects, format) {
+      const tmp = await mkdtemp(join(tmpdir(), "factory-paths-"));
+      const remove = async (): Promise<void> => rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+      try {
+        const priv = join(tmp, "git");
+        await git(tmp, ["init", "--quiet", "--bare", "--template=", `--object-format=${format}`, priv]);
+        await mkdir(join(priv, "objects", "info"), { recursive: true });
+        await writeFile(join(priv, "objects", "info", "alternates"), `${resolve(cwd, objects)}\n`);
+        return { env: { GIT_DIR: priv, GIT_WORK_TREE: cwd }, remove };
+      } catch (e) {
+        await remove();
+        throw e;
+      }
+    },
+  };
+}
+
 /**
  * The files the run changed since `base` (a full commit hash): commits, staged, unstaged, new and deleted files, each once, sorted.
  * The work tree is read through a private git folder that borrows the workspace's objects (as runDiff does), and the workspace's
@@ -236,21 +275,18 @@ export function makeAsyncGit(bin: string, budgetMs: number, signal?: AbortSignal
  */
 export async function changedPaths(cwd: string, base: string, opts: PathsOptions = {}): Promise<string[] | undefined> {
   if (!OBJECT_ID.test(base) || /^0+$/.test(base) || opts.signal?.aborted) return undefined;
-  const git = makeAsyncGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS, opts.signal);
-  let tmp: string | undefined;
+  const via = opts.via ?? hostPathsGit(opts.gitBin ?? "git");
+  const git = via.make(opts.budgetMs ?? BUDGET_MS, opts.signal);
+  let priv: PrivateGit | undefined;
   try {
     await git(cwd, ["rev-parse", "--verify", "--quiet", `${base}^{commit}`]);
     const head = (await git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])).trim();
     if (!OBJECT_ID.test(head)) return undefined;
-    const objects = resolve(cwd, (await git(cwd, ["rev-parse", "--git-path", "objects"])).trim());
+    const objects = (await git(cwd, ["rev-parse", "--git-path", "objects"])).trim();
     const format = (await git(cwd, ["rev-parse", "--show-object-format"])).trim();
     if (format !== "sha1" && format !== "sha256") return undefined;
-    tmp = await mkdtemp(join(tmpdir(), "factory-paths-"));
-    const priv = join(tmp, "git");
-    await git(tmp, ["init", "--quiet", "--bare", "--template=", `--object-format=${format}`, priv]);
-    await mkdir(join(priv, "objects", "info"), { recursive: true });
-    await writeFile(join(priv, "objects", "info", "alternates"), `${objects}\n`);
-    const env = { GIT_DIR: priv, GIT_WORK_TREE: cwd };
+    priv = await via.privateFolder(git, cwd, objects, format);
+    const env = priv.env;
     await git(cwd, ["read-tree", head], env);
     // `add` can rebuild a missing blob and `diff --name-only` never reads blobs, so a missing blob would look like no change:
     // every blob of the base and the head must be there (headers only; a missing object is never fetched)
@@ -278,7 +314,7 @@ export async function changedPaths(cwd: string, base: string, opts: PathsOptions
   } catch {
     return undefined;
   } finally {
-    if (tmp) await rm(tmp, { recursive: true, force: true }).catch(() => undefined);
+    if (priv) await priv.remove();
   }
 }
 
@@ -289,7 +325,7 @@ export async function checkoutRoot(s: RunSummary, opts: PathsOptions = {}): Prom
   if (s.flowDef?.workspace === "empty") return existsSync(join(dir, ".git")) ? dir : undefined;
   if (!s.baseSha) return undefined;
   try {
-    const git = makeAsyncGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS, opts.signal);
+    const git = (opts.via ?? hostPathsGit(opts.gitBin ?? "git")).make(opts.budgetMs ?? BUDGET_MS, opts.signal);
     const top = (await git(dir, ["rev-parse", "--show-toplevel"])).trim();
     if (!top) return undefined;
     const [realTop, realDir] = await Promise.all([realpath(top), realpath(dir)]);
@@ -316,7 +352,7 @@ export function ensurePathsBase(s: RunSummary, opts: PathsOptions = {}): Promise
   if (!read) {
     read = (async () => {
       try {
-        const git = makeAsyncGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS, opts.signal);
+        const git = (opts.via ?? hostPathsGit(opts.gitBin ?? "git")).make(opts.budgetMs ?? BUDGET_MS, opts.signal);
         const head = (await git(dir, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])).trim();
         if (OBJECT_ID.test(head) && !/^0+$/.test(head)) s.pathsBaseSha = head;
         else s.pathsBaseLost = true;

@@ -594,6 +594,51 @@ exit code live outside the server process, so a resumed run reads the step inste
   covers the sweep. Nothing has run with a real Docker Engine: a person must check a restart of `scf containers` during a
   step on Docker Desktop for macOS.
 
+### Git in the run container (#1469)
+
+With `containers.runs: on`, the git calls the engine makes on a run's workspace run in the run container, not on the
+server. The server then starts no git on the workspace for these facts while the run goes on. Runs with `containers.runs: off`
+use the same code as before (the server's git).
+
+- **One helper.** `src/containers/run-git.ts` runs git through `runProcess(..., { container })` (`containerGit`), with the
+  safe settings of `SAFE_OPTIONS` (hooks, fsmonitor and filters off), `protocol.allow=never`, and a fixed environment
+  (no global or system config, no lazy fetch, no replace objects). It returns stdout, stderr and the exit code as a
+  `GitOutcome` and never rejects: a git problem is a missing fact, never a failed run. Every call has a timeout
+  (30 s by default) and a byte limit (32 MiB by default); a call past the limit is aborted while it runs.
+- **Result bytes.** The container writes stdout into its result folder. `readResultFile` reads those bytes without following
+  links, refuses a folder outside the results folder or a file that is not a plain file, and checks the folder is the same
+  before and after the read. Output that contains the redaction mark `***` while the run holds credentials is refused
+  ("output was masked"), so a masked fact is never stored.
+- **Container copy.** The helper uses a copy of the container without the restart keeper (#1467), so a git call never
+  takes over the kept step of the run.
+- **Paths fact.** `changedPaths`, `checkoutRoot` and `ensurePathsBase` in `src/engine/diff.ts` take a `PathsGit`
+  strategy (`via`). The server's strategy (`hostPathsGit`) is today's code. `containerPathsGit` runs the same calls in the
+  container; its private git folder is `/tmp/scf-git-<32 hex>` inside the container (the server's temporary folder is not
+  visible there), and it is removed with `containerRemoveScratch`. `step-facts.ts` passes the container strategy when
+  `engine.container` is set.
+- **Plan carry, skill head and pins.** `carryDepsInContainer` (`src/engine/plan-carry.ts`) and `skillDepsInContainer`
+  (`src/engine/skill-lock.ts`) give the async readers of the container. `readProjectPinsAsync`
+  (`src/skills/project-pins.ts`) shares its parser with the sync reader.
+- **Delivery facts.** `readCommitFactsAsync` (`src/delivery/git-facts.ts`) shares its parser with the sync reader.
+  `deliveryAfterStepInContainer` (`src/delivery/write.ts`) reads them through the container; `deliveryAfterStep` does
+  nothing for a container run, so the host does not read the commits.
+- **Context snapshot.** `headCommitAsync` and `openRepositoryAtAsync` (`src/context/repository.ts`) read a commit through
+  the container and load the files in one batch. `contextBeforeStepInContainer` (`src/engine/run-context.ts`) selects
+  files in passes until none is missing.
+- **Runner.** `drive()` (`src/engine/runner.ts`) calls the container versions of context, delivery and plan carry for a
+  container run. It checks `engine.lost?.()` after each wait, so a run that lost its owner stops there. The
+  empty-workspace `rev-parse` on the host is skipped when containers are on.
+- **Not moved yet.** For a container run these still run git on the server, and move in a later change: the risky check (`riskyGit` in `src/engine/risky-paths.ts`), the repository broker
+  (`src/engine/repo-broker.ts`: push and the other `repo_ops`), the run diff and Ask Foundry look-ups (`runDiff`,
+  `runDiffAsync`, `workspace-read.ts`, `workspace-fix.ts`), and the evidence values (`src/evidence/record.ts`,
+  `src/evidence/finalize.ts`). Until then a container run's workspace is still read on the host for these.
+- **Tests.** `tests/run-containers-git.test.ts` covers the helper (timeout, byte limit, masking, links in the result folder,
+  the safe settings) and the paths fact in the container against the host. `tests/run-containers-git-flow.test.ts` runs a
+  real step runner with real git and a fake `git` on `PATH` that records host calls, and shows that no git starts on the
+  host for the paths fact. `tests/delivery-write.test.ts`, `tests/run-context.test.ts` and `tests/skill-project-pins.test.ts`
+  cover the async readers. Nothing has run with a real Docker Engine: a person must check the container git on Docker
+  Desktop for macOS.
+
 ### Crash leftovers (#1454)
 
 A crash can leave a run container or a workspace behind. The container service finds them and removes them.

@@ -1,8 +1,10 @@
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readdirSync, rmdirSync, rmSync } from "node:fs";
+import { boundContainerGit } from "../containers/run-git.js";
+import type { AsyncGitCall } from "./local-git.js";
 import { join } from "node:path";
 import { ContextSettingsSchema, contextSelectorInput } from "../context/settings.js";
 import { ISSUE_FILE, readIssueFiles } from "../context/issue-files.js";
-import { gitHead, openRepositoryAt, ContextRepositoryError, type ContextRepositoryErrorCode, type OpenRepositoryOptions, type RepositorySnapshot } from "../context/repository.js";
+import { BlobNotLoaded, gitHead, headCommitAsync, openRepositoryAt, openRepositoryAtAsync, ContextRepositoryError, type ContextRepositoryErrorCode, type OpenRepositoryOptions, type RepositorySnapshot } from "../context/repository.js";
 import { ContextSelectError, selectContext } from "../context/select.js";
 import { ContextStoreError, writeContextBundle, type ContextStoreErrorCode, type ContextStoreHooks } from "../context/store.js";
 import { ContextSchemaError } from "../context/version.js";
@@ -179,42 +181,62 @@ function removeOwnBundle(runDir: string, bundle: ContextBundle): void {
   for (const f of [...folders].sort((a, b) => depth(b) - depth(a))) attempt(() => rmdirSync(join(runDir, ...f.split("/"))));
 }
 
+type IssueFilesOk = Extract<ReturnType<typeof readIssueFiles>, { ok: unknown }>["ok"];
+type Inputs = { issue: IssueFilesOk; settings: ReturnType<typeof contextSelectorInput> } | { failed: RunContextCode };
+
+/** What the selection needs besides the repository: the issue files of the run and the settings. Never throws a git error. */
+function contextInputs(summary: RunSummary, rawSettings: unknown): Inputs {
+  const ticket = summary.history.filter(isTicketRecord).at(-1);
+  if (!ticket) return { failed: "internal" };
+  if (!/^\d+$/.test(summary.vars.issue ?? "") || !Number.isSafeInteger(Number(summary.vars.issue))) return { failed: "issue-unreadable" };
+  const files = readIssueFiles(summary.runDir, Number(summary.vars.issue), ticket.startedAt);
+  if ("failed" in files) return { failed: files.failed };
+  const settings = ContextSettingsSchema.safeParse(rawSettings);
+  if (!settings.success) return { failed: "select-invalid" };
+  return { issue: files.ok, settings: contextSelectorInput(settings.data) };
+}
+
+function selectFrom(summary: RunSummary, snapshot: RepositorySnapshot, inputs: Exclude<Inputs, { failed: RunContextCode }>, now: () => number): ReturnType<typeof selectContext> {
+  const repo = summary.vars.github_repo;
+  return selectContext({
+    snapshot,
+    runId: summary.runId,
+    now: new Date(now()).toISOString(),
+    task: { issue: inputs.issue.issue },
+    policies: [],
+    ...inputs.settings,
+    ...(repo !== undefined && RepositorySchema.safeParse(repo).success ? { repository: repo } : {}),
+  });
+}
+
+/** Stores the selected bundle, locks it, and checks the deadline before and after. */
+function storeSelected(summary: RunSummary, o: { commit: string; deadlineMs: number }, selected: ReturnType<typeof selectContext>, skippedComments: number, deps: RunContextDeps): RunContextResult {
+  const { bundle, texts } = selected;
+  const now = deps.now ?? Date.now;
+  const runDir = summary.runDir;
+  if (now() >= o.deadlineMs) return { failed: "timeout" };
+  writeContextBundle(runDir, bundle, texts, deps.storeHooks);
+  try {
+    (deps.lock ?? lockRunContext)(runDir);
+  } catch {
+    removeOwnBundle(runDir, bundle);
+    return { failed: "lock-failed" };
+  }
+  if (now() >= o.deadlineMs) {
+    removeOwnBundle(runDir, bundle);
+    return { failed: "timeout" };
+  }
+  return { written: { sources: bundle.sources.length, omitted: bundle.omitted.length, commit: o.commit, skippedComments, bundle } };
+}
+
 export function writeRunContext(o: { summary: RunSummary; settings: unknown; commit: string; deadlineMs: number }, deps: RunContextDeps = {}): RunContextResult {
   const { summary, deadlineMs } = o;
   const now = deps.now ?? Date.now;
-  const runDir = summary.runDir;
   try {
-    const ticket = summary.history.filter(isTicketRecord).at(-1);
-    if (!ticket) return { failed: "internal" };
-    if (!/^\d+$/.test(summary.vars.issue ?? "") || !Number.isSafeInteger(Number(summary.vars.issue))) return { failed: "issue-unreadable" };
-    const files = readIssueFiles(runDir, Number(summary.vars.issue), ticket.startedAt);
-    if ("failed" in files) return { failed: files.failed };
-    const settings = ContextSettingsSchema.safeParse(o.settings);
-    if (!settings.success) return { failed: "select-invalid" };
+    const inputs = contextInputs(summary, o.settings);
+    if ("failed" in inputs) return inputs;
     const snapshot = (deps.openRepository ?? openRepositoryAt)(summary.workdir ?? "", o.commit, { deadlineMs, now });
-    const repo = summary.vars.github_repo;
-    const { bundle, texts } = selectContext({
-      snapshot,
-      runId: summary.runId,
-      now: new Date(now()).toISOString(),
-      task: { issue: files.ok.issue },
-      policies: [],
-      ...contextSelectorInput(settings.data),
-      ...(repo !== undefined && RepositorySchema.safeParse(repo).success ? { repository: repo } : {}),
-    });
-    if (now() >= deadlineMs) return { failed: "timeout" };
-    writeContextBundle(runDir, bundle, texts, deps.storeHooks);
-    try {
-      (deps.lock ?? lockRunContext)(runDir);
-    } catch {
-      removeOwnBundle(runDir, bundle);
-      return { failed: "lock-failed" };
-    }
-    if (now() >= deadlineMs) {
-      removeOwnBundle(runDir, bundle);
-      return { failed: "timeout" };
-    }
-    return { written: { sources: bundle.sources.length, omitted: bundle.omitted.length, commit: o.commit, skippedComments: files.ok.leftComments, bundle } };
+    return storeSelected(summary, o, selectFrom(summary, snapshot, inputs, now), inputs.issue.leftComments, deps);
   } catch (e) {
     return { failed: codeOf(e) };
   }
@@ -231,6 +253,91 @@ export function contextBeforeStep(engine: ContextEngine, deps: RunContextDeps = 
   } catch {
     result = { failed: "internal" };
   }
+  reportContext(engine, result);
+  return result;
+}
+
+export interface ContainerContextDeps extends RunContextDeps {
+  /** Git bound to the workspace; default: the run container of the engine. */
+  git?: AsyncGitCall;
+}
+
+/**
+ * `contextBeforeStep` for a run in a container (#1469): the commit, the listing and the file contents are read through the
+ * container. The selector reads files synchronously, so it runs in passes: a file that is not loaded yet reads as spaces and is
+ * noted; a pass with notes loads them all in one call and selects again. It ends on a pass with nothing missing, or by the
+ * deadline of the attempt. A run whose owner changed meanwhile stores nothing (and its attempt marker is taken back).
+ */
+export async function contextBeforeStepInContainer(engine: ContextEngine & Partial<Pick<Engine, "container" | "signal" | "lost">>, deps: ContainerContextDeps = {}): Promise<"skipped" | RunContextResult> {
+  const { summary } = engine;
+  let result: RunContextResult;
+  try {
+    if (!contextPending(summary)) return "skipped";
+    const now = deps.now ?? Date.now;
+    const deadlineMs = now() + CONTEXT_DEADLINE_MS;
+    const git = deps.git ?? (engine.container && summary.workdir ? boundContainerGit(engine.container, summary.workdir, engine.signal) : undefined);
+    if (!git) return "skipped";
+    const marker = join(summary.runDir, CONTEXT_ATTEMPT_FILE);
+    const done = await attemptInContainer(summary, engine.config.context, deadlineMs, git, deps, () => engine.lost?.() === true);
+    if (done === "lost") {
+      rmSync(marker, { force: true }); // the next owner makes the attempt
+      return "skipped";
+    }
+    result = done;
+  } catch {
+    result = { failed: "internal" };
+  }
+  reportContext(engine, result);
+  return result;
+}
+
+async function attemptInContainer(summary: RunSummary, settings: unknown, deadlineMs: number, git: AsyncGitCall, deps: RunContextDeps, lost: () => boolean): Promise<RunContextResult | "lost"> {
+  try {
+    closeSync(openSync(join(summary.runDir, CONTEXT_ATTEMPT_FILE), "wx", 0o400));
+  } catch {
+    return { failed: "marker-failed" };
+  }
+  const now = deps.now ?? Date.now;
+  try {
+    const commit = await headCommitAsync(git, deadlineMs, now);
+    const inputs = contextInputs(summary, settings);
+    if ("failed" in inputs) return inputs;
+    const snapshot = await openRepositoryAtAsync(git, commit, { deadlineMs, now });
+    const requested = new Set<string>();
+    for (;;) {
+      const missed = new Set<string>();
+      // a file that is not loaded yet reads as spaces of its size; the pass that used it is thrown away
+      const pass: RepositorySnapshot = {
+        commit: snapshot.commit,
+        entries: snapshot.entries,
+        unlisted: snapshot.unlisted,
+        read(path) {
+          try {
+            return snapshot.read(path);
+          } catch (e) {
+            if (!(e instanceof BlobNotLoaded)) throw e;
+            missed.add(path);
+            return new Uint8Array(snapshot.entries.find((x) => x.path === path)?.bytes ?? 0).fill(0x20);
+          }
+        },
+      };
+      const selected = selectFrom(summary, pass, inputs, now);
+      if (missed.size === 0) {
+        if (lost()) return "lost";
+        return storeSelected(summary, { commit, deadlineMs }, selected, inputs.issue.leftComments, deps);
+      }
+      // no progress, or no time left: the files cannot be had
+      if ([...missed].every((p) => requested.has(p)) || now() >= deadlineMs) throw new ContextRepositoryError("read-failed");
+      for (const p of missed) requested.add(p);
+      await snapshot.load([...missed]);
+      if (lost()) return "lost";
+    }
+  } catch (e) {
+    return { failed: codeOf(e) };
+  }
+}
+
+function reportContext(engine: ContextEngine, result: RunContextResult): void {
   try {
     engine.evidence?.contextBundled("written" in result ? { bundle: result.written.bundle } : result);
   } catch {
@@ -250,7 +357,6 @@ export function contextBeforeStep(engine: ContextEngine, deps: RunContextDeps = 
   } catch {
     // a log that fails must not stop the run
   }
-  return result;
 }
 
 function attempt(summary: RunSummary, settings: unknown, deadlineMs: number, deps: RunContextDeps): RunContextResult {
