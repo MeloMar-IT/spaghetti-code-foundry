@@ -1,9 +1,9 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { STEP_RETRY_WAIT_MS, STEP_TRIES, runWithTries } from "../src/self-update-step-tries.js";
-import { rollBack, startGuard, type StepResult } from "../src/self-update-state.js";
-import { V1, STEPS, fixture, git, installV2, removeFixtures } from "./helpers/self-update.js";
+import { mergeInPlace, rollBack, startGuard, type GitRun, type StepResult } from "../src/self-update-state.js";
+import { V1, STEPS, fixture, git, installV2, removeFixtures, updater } from "./helpers/self-update.js";
 
 const FAIL: StepResult = { ok: false, output: "no" };
 const PASS: StepResult = { ok: true, output: "" };
@@ -134,6 +134,12 @@ describe("runWithTries", () => {
 });
 
 describe("self-update steps are tried again", () => {
+  // one checkout for the real-chain merge case; the build case below makes its own
+  let real: ReturnType<typeof fixture>;
+  beforeAll(() => {
+    real = fixture();
+  });
+
   it("installs in place when the build fails once", async () => {
     const f = fixture();
     const once = IN_PLACE_ONLY.replace("%", "[ -e break-once ] || { touch break-once; echo flaky; exit 1; }");
@@ -146,6 +152,124 @@ describe("self-update steps are tried again", () => {
     expect(logs).toContain("failed (try 1 of 3)");
     expect(logs).toContain("try 2 of 3");
   });
+
+  it("installs in place when the merge fails once (real checkout)", async () => {
+    // the one real-chain case for the merge: a lock file makes git refuse the merge until the log releases it
+    const f = real;
+    const lock = join(f.install, ".git", "index.lock");
+    const v2 = f.publish({ "app.txt": "v2\n" });
+    const logs: string[] = [];
+    const t: ReturnType<typeof updater> = updater(f, {
+      busyChanged: () => { if (t.u.busy()) writeFileSync(lock, ""); },
+      log: (m) => { logs.push(m); t.logs.push(m); if (m.includes("failed (try 1 of 3)")) rmSync(lock, { force: true }); },
+    });
+    try {
+      t.idle = false;
+      await t.u.tick(true);
+      t.idle = true;
+      await t.u.tick(true);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+    expect(f.head()).toBe(v2);
+    expect(f.dist()).toBe("v2");
+    expect(f.state().pending?.phase).toBe("installed");
+    expect(f.state().failed).toBeUndefined();
+    expect(logs).toContain(`self-update: the merge of ${v2.slice(0, 7)} failed (try 1 of 3); it is tried again at once`);
+    expect(logs).toContain(`self-update: the merge of ${v2.slice(0, 7)}: try 2 of 3`);
+    expect(t.exits.length).toBe(1);
+  });
+});
+
+describe("the in-place merge is tried again (fake git)", () => {
+  const FROM = "f".repeat(40);
+  const NEW = "e".repeat(40);
+  const OTHER = "d".repeat(40);
+
+  // Scripted git: `merges` gives the result of each merge call in order; a successful merge moves HEAD to NEW.
+  function fakeGit(merges: StepResult[], probeFails = 0) {
+    const st = { head: FROM, merges: 0, probeFails };
+    const run: GitRun = async (_dir, args) => {
+      if (args[0] === "rev-parse" && st.probeFails > 0) {
+        st.probeFails--;
+        return { ok: false, out: "fatal: unable to read the index" };
+      }
+      if (args[0] === "rev-parse") return { ok: true, out: st.head };
+      if (args[0] === "symbolic-ref") return { ok: true, out: "main" };
+      if (args[0] === "--no-optional-locks") return { ok: true, out: "" };
+      if (args[0] === "merge") {
+        const r = merges[Math.min(st.merges++, merges.length - 1)] as StepResult;
+        if (r.ok) st.head = NEW;
+        return { ok: r.ok, out: r.output };
+      }
+      throw new Error(`unexpected git call: ${args.join(" ")}`);
+    };
+    return { st, run };
+  }
+
+  async function merge(run: GitRun, o: { onLog?: (m: string) => void; stopped?: () => boolean } = {}) {
+    const logs: string[] = [];
+    const r = await mergeInPlace({ dir: "checkout", from: FROM, commit: NEW, log: (m) => { logs.push(m); o.onLog?.(m); }, waitMs: 0, run, stopped: o.stopped });
+    return { ...r, logs: logs.join("\n") };
+  }
+
+  it("tries the merge again when it fails once", async () => {
+    const { st, run } = fakeGit([FAIL, PASS]);
+    const r = await merge(run);
+    expect(r.ok).toBe(true);
+    expect(st.merges).toBe(2);
+    expect(st.head).toBe(NEW);
+    expect(r.logs).toContain(`the merge of ${NEW.slice(0, 7)} failed (try 1 of 3)`);
+    expect(r.logs).toContain(`the merge of ${NEW.slice(0, 7)}: try 2 of 3`);
+  });
+
+  it("stops after 3 tries and says so", async () => {
+    const { st, run } = fakeGit([FAIL]);
+    const r = await merge(run);
+    expect(r.ok).toBe(false);
+    expect(r.moved).toBe(false);
+    expect(st.merges).toBe(3);
+    expect(r.logs).toContain("failed (try 3 of 3); no more tries");
+    expect(r.output).toBe("no");
+  });
+
+  it("makes no try when the checkout changed before a retry", async () => {
+    const { st, run } = fakeGit([FAIL, PASS]);
+    const r = await merge(run, { onLog: (m) => { if (m.includes("failed (try 1 of 3)")) st.head = OTHER; } });
+    expect(r.ok).toBe(false);
+    expect(r.moved).toBe(true);
+    expect(st.merges).toBe(1);
+  });
+
+  it("counts a failed probe as a failed try, not as a changed checkout", async () => {
+    const { st, run } = fakeGit([PASS], 1);
+    const r = await merge(run);
+    expect(r.ok).toBe(true);
+    expect(r.moved).toBe(false);
+    expect(st.merges).toBe(1);
+    expect(r.logs).toContain("failed (try 1 of 3)");
+    expect(r.logs).toContain("try 2 of 3");
+  });
+
+  it("stops after 3 failed probes without a merge, and is not 'moved'", async () => {
+    const { st, run } = fakeGit([PASS], 99);
+    const r = await merge(run);
+    expect(r.ok).toBe(false);
+    expect(r.moved).toBe(false);
+    expect(st.merges).toBe(0);
+    expect(r.logs).toContain("failed (try 3 of 3); no more tries");
+    expect(r.output).toBe("git could not read the checkout");
+  });
+
+  it("starts no second try after a stop", async () => {
+    const { st, run } = fakeGit([FAIL, PASS]);
+    let stop = false;
+    const r = await merge(run, { onLog: (m) => { if (m.includes("failed (try 1 of 3)")) stop = true; }, stopped: () => stop });
+    expect(r.ok).toBe(false);
+    expect(r.moved).toBe(false);
+    expect(st.merges).toBe(1);
+    expect(r.logs).not.toContain("try 2 of 3");
+  });
 });
 
 describe("self-update going back is tried again", () => {
@@ -157,6 +281,7 @@ describe("self-update going back is tried again", () => {
     base = f.head();
   });
   beforeEach(() => {
+    rmSync(join(f.install, ".git", "index.lock"), { force: true });
     git(f.install, "reset", "--hard", "--quiet", base);
     rmSync(join(f.install, "break-once"), { force: true });
     rmSync(join(f.install, "break-stop"), { force: true });
@@ -214,6 +339,66 @@ describe("self-update going back is tried again", () => {
     expect(again).toBe(true);
     expect(existsSync(join(f.install, "break-built"))).toBe(true);
     expect(f.state().failed).toMatchObject({ commit: to, back: from, backOk: true });
+  });
+
+  const lockOf = () => join(f.install, ".git", "index.lock");
+  const resetCase = async (onLog: (m: string) => void, stopped?: () => boolean) => {
+    const { from, to } = twoCommits();
+    const logs: string[] = [];
+    writeFileSync(lockOf(), "");
+    try {
+      const ok = await rollBack({ why: "apply", pending: { from, to, phase: "apply" }, log: (m) => { logs.push(m); onLog(m); }, dir: f.install, file: f.file, steps: STEPS, stepRetryWaitMs: 0, stopped });
+      return { ok, from, to, logs: logs.join("\n") };
+    } finally {
+      rmSync(lockOf(), { force: true });
+    }
+  };
+
+  it("goes back when the reset fails once", async () => {
+    const { ok, from, to, logs } = await resetCase((m) => { if (m.includes("failed (try 1 of 3)")) rmSync(lockOf(), { force: true }); });
+    expect(ok).toBe(true);
+    expect(git(f.install, "rev-parse", "HEAD")).toBe(from);
+    expect(logs).toContain(`the reset to ${from.slice(0, 7)} failed (try 1 of 3)`);
+    expect(logs).toContain(`the reset to ${from.slice(0, 7)}: try 2 of 3`);
+    expect(f.state().failed).toMatchObject({ commit: to, backOk: true });
+  });
+
+  it("stops trying the reset after 3 tries", async () => {
+    const { ok, to, logs } = await resetCase(() => {});
+    expect(ok).toBe(false);
+    expect(git(f.install, "rev-parse", "HEAD")).toBe(to);
+    expect(logs).toContain("failed (try 3 of 3); no more tries");
+    expect(logs).toContain("git could not reset the checkout");
+    expect(f.state().failed).toMatchObject({ commit: to, backOk: false });
+  });
+
+  it("a stop after the first failed reset starts no second try", async () => {
+    let stop = false;
+    const { ok, from, logs } = await resetCase((m) => { if (m.includes("failed (try 1 of 3)")) stop = true; }, () => stop);
+    expect(ok).toBe(false);
+    expect(logs).toContain("failed (try 1 of 3)");
+    expect(logs).not.toContain("try 2 of 3");
+    expect(f.state().pending?.phase).toBe("apply");
+    expect(f.state().failed).toBeUndefined();
+    const again = await rollBack({ why: "apply", pending: f.state().pending!, log: () => {}, dir: f.install, file: f.file, steps: STEPS, stepRetryWaitMs: 0 });
+    expect(again).toBe(true);
+    expect(git(f.install, "rev-parse", "HEAD")).toBe(from);
+  });
+
+  it("a changed checkout ends the reset tries", async () => {
+    const edit = join(f.install, "app.txt");
+    const { ok, to, logs } = await resetCase((m) => {
+      if (!m.includes("failed (try 1 of 3)")) return;
+      rmSync(lockOf(), { force: true });
+      writeFileSync(edit, "my local edit\n");
+    });
+    expect(ok).toBe(false);
+    expect(logs).not.toContain("failed (try 2 of 3)"); // try 2 is announced, but ends at the re-check before git runs
+    expect(logs).not.toContain("try 3 of 3");
+    expect(logs).toContain("the checkout changed");
+    expect(readFileSync(edit, "utf8")).toBe("my local edit\n");
+    expect(git(f.install, "rev-parse", "HEAD")).toBe(to);
+    expect(f.state().failed).toMatchObject({ backOk: false });
   });
 
   it("passes the supervisor's stop through the start guard, so the tries end", async () => {
