@@ -7500,7 +7500,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 
 ### SonarQube
 
-The Foundry scans your repositories with a SonarQube Community server that you run yourself; the setup is in [SonarQube setup](SONARQUBE_SETUP.md). With an address set (see [Settings: sonar](#settings-sonar)) and a token stored, each repository gets its own project `scf-repo-<id>`. The daily release scans `develop` after its tests and build, lists the findings in the release pull request and, with `sonar_fix` at `yes`, fixes them on a local branch and delivers the kept fixes to `develop`. A scan that fails never holds the release; the pull request says "Not scanned" and why.
+The Foundry scans your repositories with a SonarQube Community server that you run yourself; the setup is in [SonarQube setup](SONARQUBE_SETUP.md). With an address set (see [Settings: sonar](#settings-sonar)) and a token stored, each repository gets its own project `scf-repo-<id>`. The daily release scans `develop` after its tests and build, lists the findings in the release pull request and, with `sonar_fix` at `yes`, fixes them on a local branch and delivers the kept fixes to `develop`. A scan that fails never holds the release; the pull request says "Not scanned" and why. A step-by-step guide, from starting a server to reading the pull request, is on the website: [How to scan and fix your code with SonarQube](https://spaghetti-code-foundry.com/how-to/sonarqube/).
 
 **What happens to each severity.**
 

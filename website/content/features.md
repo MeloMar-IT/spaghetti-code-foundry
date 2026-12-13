@@ -328,7 +328,7 @@ lists the findings in the release pull request. Claude fixes them in small batch
 and a Codex review decide what is kept. A Medium finding stays open only when Claude and Codex both say SonarQube is
 wrong, and the reason is written to `docs/SONAR_EXCEPTIONS.md`.
 
-Guide: [SonarQube](/guide/#sonarqube)
+Guide: [SonarQube](/guide/#sonarqube) · How-to: [scan and fix with SonarQube](/how-to/sonarqube/)
 
 ## How the Foundry's own code is checked
 

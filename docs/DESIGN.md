@@ -37,7 +37,7 @@ codes, tests, reviews and merges the story, asking a person only when it has to.
 ![Today in the Admin view: what waits for you, what is running and what finished](images/home.png)
 
 Node.js and TypeScript (ESM), no web framework, no database. About 15,000 lines of source and
-2,100 tests.
+about 27,800 tests (counted on 2026-12-13).
 
 ---
 
@@ -2989,7 +2989,7 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
 
 ## 16. Tests
 
-- About 2,100 tests in 78 files (vitest), run before every change is accepted.
+- About 27,800 tests in 1,336 files (vitest, counted on 2026-12-13), run before every change is accepted.
 - **No real services.** Fake `claude`, `codex` and `gh` programs and a local git remote let
   whole flows run in seconds.
 - Each test run has its own temporary data folder.
