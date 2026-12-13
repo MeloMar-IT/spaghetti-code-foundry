@@ -447,6 +447,10 @@ describe("tools/repo-mirror", () => {
     const holder = JSON.parse(readFileSync(join(lockDir(), "holder"), "utf8"));
     expect(holder.pid).toBe(first.child.pid);
     expect(holder.groups).toEqual([groupOf(hang.pid())]);
+    // and so was the start time of the group's leader, as ps tells it
+    const psStart = spawnSync("ps", ["-o", "lstart=", "-p", String(groupOf(hang.pid()))], { env: { ...process.env, LC_ALL: "C", TZ: "UTC0" }, encoding: "utf8" }).stdout.trim().replace(/\s+/g, " ");
+    expect(psStart).not.toBe("");
+    expect(holder.starts[String(groupOf(hang.pid()))]).toBe(psStart);
     const exited = new Promise<NodeJS.Signals | null>((ok) => first.child.once("exit", (_code, sig) => ok(sig)));
     first.child.kill("SIGKILL");
     expect(await exited).toBe("SIGKILL");
@@ -467,6 +471,19 @@ describe("tools/repo-mirror", () => {
       const holder = join(lockDir(), "holder");
       writeFileSync(holder, JSON.stringify({ pid: spawnSync("true").pid, groups: [other.pid] }));
       utimesSync(holder, new Date(0), new Date(0));
+      const r = await clone(dest());
+      expect(r.code, r.err).toBe(0);
+      expect(running(other.pid!)).toBe(true);
+    } finally {
+      other.kill("SIGKILL");
+    }
+  });
+
+  it("ends no process group whose number was reused: its leader has another start time", async () => {
+    const other = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+    try {
+      mkdirSync(lockDir(), { recursive: true });
+      writeFileSync(join(lockDir(), "holder"), JSON.stringify({ pid: spawnSync("true").pid, groups: [other.pid], starts: { [String(other.pid)]: "Thu Jan 1 00:00:00 1970" } }));
       const r = await clone(dest());
       expect(r.code, r.err).toBe(0);
       expect(running(other.pid!)).toBe(true);

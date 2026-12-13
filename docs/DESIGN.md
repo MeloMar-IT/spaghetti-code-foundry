@@ -2330,9 +2330,16 @@ commit no origin ref has; then it exits 1). The cleanup writes `.git/scf-cut-off
 interrupted cleanup is finished by the next try. `feature_branch` calls `recover .` before its own checkout also when
 no mirror id is set. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
 the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
-treated as "GitHub cannot be reached" (exit 10 when the mirror is filled). Names, folders and records live in
-`tools/repo-mirror-names.mjs`. The lock's holder file and the ending of a dead run's git process groups live in
-`tools/repo-mirror-lock.mjs`, so the tests can call them directly (#1448).
+treated as "GitHub cannot be reached" (exit 10 when the mirror is filled), and HEAD is repaired from `head-pending` before
+that verdict, so a fetch that pruned the old default branch does not leave HEAD dangling (#1408). Names, folders and
+records live in `tools/repo-mirror-names.mjs`. The lock's holder file and the ending of a dead run's git process groups
+live in `tools/repo-mirror-lock.mjs`, so the tests can call them directly (#1448). The holder file stores each group
+leader's start time (`starts`, from `ps -o lstart=`). A dead holder's group is signalled only while its leader still has
+that start time (#1408): a reused group number is left alone, and a group whose start time cannot be read keeps the
+lock. Start times have one-second precision, so a reused number whose new leader started in the same second is not
+told apart. A holder file without `starts` (written before this change) is checked against the second it was written.
+Clone records are looked up under the current mirror id only; a record under an older id does not hide a cut-off clone
+from `recover`, which then empties it as an unrecorded clone.
 
 ---
 
