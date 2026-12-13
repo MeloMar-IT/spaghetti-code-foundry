@@ -6,8 +6,8 @@ import type { DockerResult } from "./service.js";
 
 /**
  * The `docker exec` of a step, run by a keeper process of its own (#1467; tools/containers/exec-keeper.mjs). The keeper is detached,
- * so a restart of the container service does not end it, and it writes the step's record: `running` with its pid, then `finished`
- * with the exit code that Docker reported. The next service reads that file. The arguments are an array: no shell, and only
+ * so a restart of the container service does not end it, and it writes the step's record: `running`, then `finished`
+ * with the exit code that Docker reported. Its pid is in a file of its own next to the record (`keeperFileOf`), so the record keeps the format of #1466. The next service reads that file. The arguments are an array: no shell, and only
  * the arguments the service itself built.
  */
 
@@ -17,7 +17,7 @@ const START_WAIT_MS = 3000;
 const START_POLL_MS = 20;
 
 export interface KeptExecution {
-  /** Resolves when the keeper wrote its `running` record (or after a few seconds: the record then stays without a pid and reads "lost" in time). */
+  /** Resolves when the keeper wrote its pid file (or after a few seconds: the record then stays without a pid and reads "lost" in time). */
   started: Promise<void>;
   /** Resolves when the keeper ended. `code` is the keeper's own exit code: the record file, not this, holds the step's result. */
   done: Promise<DockerResult>;
@@ -25,6 +25,12 @@ export interface KeptExecution {
 
 export type KeptDockerExec = (args: string[], recordFile: string, timeoutMs: number) => KeptExecution;
 
+/** The file of the keeper's pid next to a record: `<step>.json` gives `<step>.keeper.json` (the keeper has the same rule). */
+export function keeperFileOf(recordFile: string): string {
+  return `${recordFile.endsWith(".json") ? recordFile.slice(0, -".json".length) : recordFile}.keeper.json`;
+}
+
+/** Reads the keeper file it is given (not the record). */
 const hasPid = (file: string): boolean => {
   try {
     if (!lstatSync(file).isFile()) return false;
@@ -47,7 +53,7 @@ export function keptDockerExec(bin: string, pre: string[] = [], env: NodeJS.Proc
     const started = new Promise<void>((resolve) => {
       const until = Date.now() + (o.startWaitMs ?? START_WAIT_MS);
       const look = (): void => {
-        if (hasPid(recordFile) || Date.now() >= until) return resolve();
+        if (hasPid(keeperFileOf(recordFile)) || Date.now() >= until) return resolve();
         const t = setTimeout(look, START_POLL_MS);
         t.unref();
       };
