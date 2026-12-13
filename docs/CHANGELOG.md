@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed: the macOS file `.DS_Store` is no longer part of the repository, and git ignores it. macOS rewrites it, which left a checkout with local changes, so the self-update waited. Tests: `tests/repo-hygiene.test.ts`.
 - Changed (#1227, SonarQube 7, epic #1220): the user guide has one SonarQube section (chapter 7) with the settings, the daily scan, what happens to each severity and the exceptions file. It now says that `sonar_fix` is on by default and that kept fixes are delivered to `develop`. `docs/SONARQUBE_SETUP.md` and `docs/design/sonarqube/PLAN.md` describe what was built. The README and the website say that the Foundry scans repositories. Tests: `tests/sonar-docs.test.ts`.
 - Fixed: the test of a hanging SonarQube scanner no longer fails on a Mac, where starting the fake scanner can take longer than its 300 ms limit.
 - Changed (#1319): `docs/FLOW_AUTHORING.md` has a new section, "Your flow in a watcher", that lists which settings a watcher may change (tier 1 without approval, tier 2 with approval, tier 3 never), how the save check treats a flow that cannot load, and the test-command rule. The website adds the how-to "Tune a watcher" and updates "Set up GitHub issues" and "Write a flow". Tests: `tests/guide.test.ts`. Docs: `docs/FLOW_AUTHORING.md`, `website/content/how-to/tune-a-watcher.md`, `website/content/how-to/github-issues.md`, `website/content/how-to/write-a-flow.md`, `website/content/features.md`.
