@@ -16,7 +16,7 @@ import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { engineHooksDir } from "../src/engine/guards.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
-import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { cancelStep, checkTools, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
 import { INSTALL, imageId, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
@@ -41,6 +41,8 @@ let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
 let stepEnvs: Record<string, string>[];
 let exchange: string[];
 let serviceLogs: string[];
+/** The folder that stands for the PATH of the run image (#1465): a program in it is a tool the image has. */
+let toolDir: string;
 
 /** All file contents below a folder, one text. */
 function readTree(dir: string): string {
@@ -59,6 +61,9 @@ beforeEach(() => {
   repo = join(tmp, "repo");
   mkdirSync(runsDir, { recursive: true });
   mkdirSync(repo);
+  toolDir = join(tmp, "image-bin");
+  mkdirSync(toolDir);
+  for (const t of ["claude", "codex", "git", "gh"]) writeFileSync(join(toolDir, t), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   order = [];
   calls = [];
   requests = [];
@@ -105,7 +110,9 @@ function runnerDocker(): DockerExec {
       return { code: forcedCode ?? code, stdout: "", stderr: "", timedOut: false };
     }
     // `docker exec -i … credentials`: the runner's own `credentials` mode, on the folder that stands for the container's tmpfs
-    if (args[0] === "exec" && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
+    // `docker exec … check <tools>` (#1465): the runner's own `check` mode, on the folder that stands for the image's PATH
+    if (args[0] === "exec" && args.includes("check") && res.code === 0) return { ...checkTools(args.at(-1), [toolDir]), timedOut: false };
+    if (args[0] === "exec" && args.includes("credentials") && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
     if (args[0] === "run" && res.code === 0) {
       mkdirSync(join(tmp, `secrets-${name}`), { recursive: true });
       const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);
@@ -391,6 +398,24 @@ describe("the credentials of a run container (#1452)", () => {
     expect(start).not.toHaveProperty("credentials");
     expect(mem.calls.some((c) => c[0] === "exec" && c.includes("credentials"))).toBe(false); // steps are run with exec, credentials are not written
     expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run container got no credentials");
+    // the tools of a shell-only run: git and gh (#1465)
+    expect(start).toMatchObject({ tools: ["git", "gh"] });
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run image has git, gh");
+  });
+
+  it("fails the run before its first step when the run image has no claude, and names it (#1465)", async () => {
+    resetSandboxCache(false);
+    rmSync(join(toolDir, "claude"));
+    const client = startService();
+    const s = await go(THREE, client);
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("the run image has no claude");
+    expect(s.reason).not.toContain("scf containers");
+    expect(s.history).toEqual([]);
+    expect(requests.find((r) => r.op === "start")).toMatchObject({ tools: ["claude", "codex", "git", "gh"] });
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run image has no claude");
+    expect(stepExecs).toEqual([]);
+    expect(mem.boxes.size).toBe(0);
   });
 
   it("sends the hosts of the run's proxy with the start, logs them, and puts the run's container on its own network (#1468)", async () => {

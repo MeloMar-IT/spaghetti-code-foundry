@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { afterAll, afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { DOCKER_DATA_IN_CONTAINER } from "../src/containers/args.js";
-import { RUN_DOCKER_SOCKET } from "../src/containers/run-steps.js";
+import { RUN_TOOLS as SERVER_RUN_TOOLS } from "../src/containers/requests.js";
+import { CONTAINER_PATH, RUN_DOCKER_SOCKET } from "../src/containers/run-steps.js";
 import { DOCKER_DATA, DOCKER_SOCKET, startRunDocker } from "../tools/containers/run-docker.mjs";
-import { RELAY_FAILED, cancelStep, makeMasker, parseOffset, readCredentials, relayStep, runStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { RELAY_FAILED, RUN_TOOLS, TOOL_DIRS, cancelStep, checkTools, makeMasker, parseOffset, readCredentials, relayStep, runStep, startStepRunner, validateRequest, writeCredentials } from "../tools/containers/step-runner.mjs";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-runner-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -836,5 +837,86 @@ describe("makeMasker says whether it hid a value (#1469)", () => {
     plain.end();
     expect(plain.masked()).toBe(false); // a literal *** is not a hidden value
     expect(makeMasker([]).masked()).toBe(false);
+  });
+});
+
+describe("the tools of the run image (#1465)", () => {
+  const script = join(process.cwd(), "tools", "containers", "step-runner.mjs");
+  /** The CLI as the container service calls it. */
+  const cli = (...args: string[]) =>
+    new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [script, "check", ...args], { stdio: ["ignore", "pipe", "pipe"] });
+      children.push(child);
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d: Buffer) => (out += d.toString()));
+      child.stderr.on("data", (d: Buffer) => (err += d.toString()));
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, out, err }));
+    });
+  const program = (dir: string, name: string, mode = 0o755) => writeFileSync(join(dir, name), "#!/bin/sh\nexit 0\n", { mode });
+  let toolDir: string;
+  beforeEach(() => {
+    toolDir = join(dirs.work, "bin");
+    mkdirSync(toolDir);
+  });
+
+  it("exits 0 and prints nothing when every tool is a program, also through a symlink", async () => {
+    program(toolDir, "git");
+    program(toolDir, "real-gh");
+    symlinkSync(join(toolDir, "real-gh"), join(toolDir, "gh"));
+    program(toolDir, "claude");
+    expect(await cli("claude,git,gh", toolDir)).toEqual({ code: 0, out: "", err: "" });
+  });
+
+  it("exits 1 and names each missing tool on its own line: absent, not executable, or a folder", async () => {
+    program(toolDir, "git");
+    program(toolDir, "gh", 0o644);
+    mkdirSync(join(toolDir, "codex"));
+    expect(await cli("claude,codex,git,gh", toolDir)).toEqual({ code: 1, out: "claude\ncodex\ngh\n", err: "" });
+  });
+
+  it("looks in the step's PATH folders when no folder is given, so a tool that is not there is missing", async () => {
+    // the real default folders: a tool name that no image has there is reported, and the exit code is 1 or 0, never a usage error
+    const r = await cli("codex,git,gh,claude");
+    expect([0, 1]).toContain(r.code);
+    if (r.code === 1) expect(r.out.split("\n").filter(Boolean).every((l) => RUN_TOOLS.includes(l))).toBe(true);
+    expect(r.err).toBe("");
+  });
+
+  it("the CLI exits 2 with a usage line and nothing on stdout for an unknown name", async () => {
+    const r = await cli("curl");
+    expect(r.code).toBe(2);
+    expect(r.out).toBe("");
+    expect(r.err).toContain("usage: step-runner.mjs check");
+  });
+
+  it.each([
+    ["an unknown name", "curl"],
+    ["a name with a separator", "git;rm"],
+    ["a repeated name", "git,git"],
+    ["an empty list", ""],
+    ["no list", undefined],
+  ])("checkTools refuses %s with code 2 and nothing on stdout", (_what, list) => {
+    const r = checkTools(list as string, [toolDir]);
+    expect(r.code).toBe(2);
+    expect(r.stdout).toBe("");
+    expect(r.stderr).toContain("usage: step-runner.mjs check");
+  });
+
+  it("checkTools refuses a relative folder with code 2", () => {
+    expect(checkTools("git", ["relative/dir"]).code).toBe(2);
+    expect(checkTools("git", ["/abs", "rel"]).code).toBe(2);
+  });
+
+  it("checkTools checks in this process without throwing", () => {
+    program(toolDir, "git");
+    expect(checkTools("git", [toolDir])).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(checkTools("gh", [toolDir])).toMatchObject({ code: 1, stdout: "gh\n" });
+  });
+
+  it("keeps its lists the same as the server's", () => {
+    expect([...RUN_TOOLS]).toEqual([...SERVER_RUN_TOOLS]);
+    expect(TOOL_DIRS.join(":")).toBe(CONTAINER_PATH);
   });
 });

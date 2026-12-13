@@ -76,7 +76,7 @@ function runnerDocker(): DockerExec {
       box.controllers.delete(controller);
       return { code, stdout: "", stderr: "", timedOut: false };
     }
-    if (args[0] === "exec" && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
+    if (args[0] === "exec" && args.includes("credentials") && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
     if (args[0] === "run" && res.code === 0) {
       mkdirSync(join(tmp, `secrets-${name}`), { recursive: true });
       const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);

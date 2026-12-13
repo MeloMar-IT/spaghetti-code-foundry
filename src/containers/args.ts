@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE, runsArchiveDir } from "../engine/state.js";
-import { MAX_EGRESS_HOSTS, STEP_ID_RE, isEgressHost } from "./requests.js";
+import { MAX_EGRESS_HOSTS, RUN_TOOLS, STEP_ID_RE, isEgressHost } from "./requests.js";
 
 /**
  * The arguments of every `docker` call of the container service (#1450). Nothing here comes from a caller:
@@ -387,6 +387,15 @@ export function credentialsArgs(installId: string, runId: string, uid: number, g
   const name = containerName(installId, runId);
   if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
   return checkExec(["exec", "-i", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, "credentials", SECRETS_IN_CONTAINER]);
+}
+
+/** The call that checks the run image for its tools (#1465): the runner's `check` mode, with names from the fixed list only. */
+export function checkToolsArgs(installId: string, runId: string, tools: readonly string[], uid: number, gid: number): string[] {
+  const name = containerName(installId, runId);
+  if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
+  const known: readonly string[] = RUN_TOOLS;
+  if (tools.length === 0 || new Set(tools).size !== tools.length || tools.some((t) => !known.includes(t))) throw new ContainerRefusal("not a valid tool list");
+  return checkExec(["exec", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, "check", tools.join(",")]);
 }
 
 /** The last check of every `docker exec` list, before it can reach Docker. */

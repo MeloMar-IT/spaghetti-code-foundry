@@ -18,6 +18,11 @@ export const PUBLISHED_RUN_PREFIX = "ghcr.io/melomar-it/spaghetti-code-foundry-r
 /** Prefixes of refusals that the engine passes on as they are (no "start `scf containers`" hint). */
 export const IMAGE_MISSING_ERROR = "the run image is not on this computer";
 export const VERSION_MISMATCH_ERROR = "the container service runs another version";
+/** The start of the refusal for a tool the run image lacks (#1465); the engine passes it on as it is. */
+export const TOOL_MISSING_ERROR = "the run image has no";
+export const TOOLS_UNCHECKED = "the tools of the run image could not be checked";
+export const toolMissingText = (tools: readonly string[]): string =>
+  `${TOOL_MISSING_ERROR} ${tools.join(", ")}; build the local run image with \`scf images build\`, or set containers.image to an image that has it`;
 /** The root of this package (it holds `package.json` and `images/local`). */
 export const PACKAGE_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 export const localImagesDir = (root: string = PACKAGE_ROOT): string => join(root, "images", "local");

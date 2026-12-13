@@ -2,7 +2,7 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { credentialsArgs, runNetworkName } from "../src/containers/args.js";
+import { checkToolsArgs, credentialsArgs, runNetworkName } from "../src/containers/args.js";
 import { INSTALL, NAME, harness, hold, imageId, makeRoot } from "./containers-helpers.js";
 
 const root = makeRoot();
@@ -419,5 +419,97 @@ describe("the image of a run (#1462)", () => {
     const h = harness(root, { version: "9.8.7" });
     await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
     expect(await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" })).toEqual({ ok: true, state: "running" });
+  });
+});
+
+describe("the tools check of a start (#1465)", () => {
+  const tools = ["claude", "git", "gh"];
+  const isCheck = (c: string[]): boolean => c[0] === "exec" && c.includes("check");
+  /** A docker whose `check` exec answers as given; every other call is the in-memory docker's. */
+  const answering = (h: ReturnType<typeof harness>, r: { code: number; stdout?: string; timedOut?: boolean }) => {
+    h.o.docker = async (args, t, s, input) => {
+      if (!isCheck(args)) return h.mem.exec(args, t, s, input);
+      h.mem.calls.push(args);
+      return { code: r.code, stdout: r.stdout ?? "", stderr: "container text", timedOut: r.timedOut === true };
+    };
+  };
+
+  it("runs one exec of the step runner's check mode after the credentials, and answers ok", async () => {
+    const h = harness(root);
+    const answer = await h.req({ op: "start", runId: "r1", tools, credentials: [{ id: "claude", value: "fake-credential-value-aaaa" }] });
+    expect(answer).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "exec")).toEqual(["run", "exec", "exec"]);
+    expect(h.mem.calls.at(-1)).toEqual(checkToolsArgs(INSTALL, "r1", tools, 501, 20));
+    expect(h.mem.calls.at(-1)).not.toContain("-i");
+    expect(h.logs.join("\n")).toContain("checked claude, git, gh");
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("makes no check for a start without tools", async () => {
+    const h = harness(root);
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.some(isCheck)).toBe(false);
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
+  it("removes the container, its proxy and network, and names the missing tools from its own list", async () => {
+    const h = harness(root);
+    answering(h, { code: 1, stdout: "claude\ngh\n" });
+    const answer = await h.req({ op: "start", runId: "r1", tools });
+    expect(answer).toMatchObject({ ok: false, error: expect.stringMatching(/^the run image has no claude, gh;/) });
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.st.runs.get("r1")?.timer).toBeUndefined();
+  });
+
+  const unchecked: [string, { code: number; stdout?: string; timedOut?: boolean }][] = [
+    ["a name that was not asked for", { code: 1, stdout: "claude\nnot-a-tool\n" }],
+    ["a name that is not a tool", { code: 1, stdout: "curl\n" }],
+    ["exit 1 with no name", { code: 1, stdout: "" }],
+    ["another exit code", { code: 3, stdout: "claude\n" }],
+    ["a time out", { code: 1, stdout: "claude\n", timedOut: true }],
+  ];
+  it.each(unchecked)("answers a fixed text, repeats nothing the container said, and removes the container for %s", async (_what, r) => {
+    const h = harness(root);
+    answering(h, r);
+    expect(await h.req({ op: "start", runId: "r1", tools })).toEqual({ ok: false, error: "the tools of the run image could not be checked" });
+    expect(h.mem.boxes.size).toBe(0);
+    expect(JSON.stringify(h.logs)).not.toMatch(/container text|not-a-tool|curl/);
+  });
+
+  it("checks a running container again, also after a start without tools and after a failed removal", async () => {
+    const h = harness(root);
+    await h.req({ op: "start", runId: "r1" }); // no tools: nothing was checked
+    expect(await h.req({ op: "start", runId: "r1", tools })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.filter(isCheck)).toHaveLength(1);
+    await h.req({ op: "stop", runId: "r1" });
+
+    const g = harness(root);
+    answering(g, { code: 1, stdout: "claude\n" });
+    g.mem.fail.add("rm");
+    expect(await g.req({ op: "start", runId: "r1", tools })).toMatchObject({ ok: false });
+    expect(g.mem.boxes.size).toBe(2); // the container could not be removed, so it is still there
+    g.mem.fail.clear();
+    expect(await g.req({ op: "start", runId: "r1", tools })).toMatchObject({ ok: false, error: expect.stringMatching(/^the run image has no claude/) });
+    expect(g.mem.calls.filter(isCheck)).toHaveLength(2); // the leftover was not trusted
+    expect(g.mem.boxes.size).toBe(0);
+  });
+
+  const invalid: [string, unknown][] = [
+    ["an unknown tool", ["curl"]],
+    ["a repeated tool", ["git", "git"]],
+    ["an empty list", []],
+    ["a name with a separator", ["git,gh"]],
+  ];
+  it.each(invalid)("refuses %s and calls no docker", async (_what, list) => {
+    const h = harness(root);
+    expect(await h.req({ op: "start", runId: "r1", tools: list })).toEqual({ ok: false, error: "refused: not a valid request" });
+    expect(h.mem.calls).toEqual([]);
+  });
+
+  it("builds the arguments for the fixed list only, and never for root", () => {
+    expect(() => checkToolsArgs(INSTALL, "r1", ["git"], 0, 0)).toThrow(/root/);
+    expect(() => checkToolsArgs(INSTALL, "r1", ["curl"], 501, 20)).toThrow(/tool list/);
+    expect(() => checkToolsArgs(INSTALL, "r1", ["git", "git"], 501, 20)).toThrow(/tool list/);
+    expect(() => checkToolsArgs(INSTALL, "r1", [], 501, 20)).toThrow(/tool list/);
   });
 });
