@@ -1072,6 +1072,7 @@ steps:
       uncommitted in this repository (run `git status` and `git diff HEAD`). Review them strictly for
       correctness, edge cases, security, error handling, test coverage and fit with the existing code.
       Report only real problems, each with file, line, problem and the fix. No style nitpicks.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", also check the change against those rules, and report each one it breaks.
       If review checks given to you ask for a checklist with one answer per item, write it too, before the
       two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].
@@ -1316,6 +1317,7 @@ steps:
       uncommitted in this repository (run `git status` and `git diff HEAD`). Review them strictly for
       correctness, edge cases, security, error handling, test coverage and fit with the existing code.
       Report only real problems, each with file, line, problem and the fix. No style nitpicks.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", also check the change against those rules, and report each one it breaks.
       If review checks given to you ask for a checklist with one answer per item, write it too, before the
       two closing lines; its answers are not problems.
       Start each problem with [high] (wrong behaviour, data loss, security, a crash), [medium] or [low].

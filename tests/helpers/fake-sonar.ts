@@ -70,6 +70,12 @@ export async function startFakeSonar(): Promise<FakeSonar> {
       if (q.has("componentKey") || !q.has("component")) return { status: 400, body: '{"errors":[{"msg":"Unknown parameter"}]}' };
       return { body: JSON.stringify({ current: ce.current, queue: ce.queue }) };
     }
+    // A rule of the server (#1482): its name and an HTML description, unless a test set the path.
+    if (method === "GET" && bare === "/api/rules/show") {
+      const key = new URLSearchParams(path.split("?")[1] ?? "").get("key") ?? "";
+      if (key === "") return { status: 400, body: '{"errors":[{"msg":"The \'key\' parameter is missing"}]}' };
+      return { body: JSON.stringify({ rule: { key, name: `Rule ${key}`, htmlDesc: `<p>Why <code>${key}</code> matters &amp; how to fix it.</p>` } }) };
+    }
     // Like the server for a user who is not a project admin.
     if (method === "GET" && bare === "/api/ce/activity") return { status: 403, body: '{"errors":[{"msg":"Insufficient privileges"}]}' };
     if (method === "GET" && bare === "/api/issues/search") {

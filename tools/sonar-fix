@@ -5,7 +5,9 @@
 //                          sonar-fix claims <run-dir>       (Claude's "SonarQube is wrong" claims and Codex's second opinions; #1405)
 //                          sonar-fix tests <run-dir> <passed|failed|noslot|nocmd> [tested commit]
 //                          sonar-fix verdict <run-dir>      (the review answer on stdin)
-//                          sonar-fix kept <run-dir>         (prints "<branch> <good commit>" when a fix is there to deliver; #1406)
+//                          sonar-fix learn <run-dir>        (the rules the loop fixed, as data for Claude and Codex; #1482)
+//                          sonar-fix learn-commit <run-dir> (the checked lines into CLAUDE.md or AGENTS.md: one commit on the fix branch)
+//                          sonar-fix kept <run-dir>        (prints "<branch> <good commit>" when a fix is there to deliver; #1406)
 //                          sonar-fix deliver-end <run-dir>  (after the delivery to develop: the checkout, the tracking ref and sonar.md)
 // `end` prints "SONAR FIX: deliver <branch> <good>" or "SONAR FIX: nothing to deliver" as its last line.
 // Restarts (#1418): a guard refusal is saved (state.guarded) before the checkout is reset, and a repeat gives it again. An approval is
@@ -14,6 +16,7 @@
 // from a file in the run folder. A handled problem exits 0 with a "SONAR FIX: …" line; exit 1 goes to sonar_fix_end, and
 // from `end` it stops the run, because the checkout could not be put back.
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,6 +32,7 @@ const mod = await import(new URL("../dist/sonar-fix.js", import.meta.url).href);
 const claimsMod = await import(new URL("../dist/sonar-claims.js", import.meta.url).href);
 const exc = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
 const del = await import(new URL("../dist/sonar-deliver.js", import.meta.url).href);
+const learnMod = await import(new URL("../dist/sonar-learn.js", import.meta.url).href);
 const apv = await import(new URL("../dist/sonar-fix-approval.js", import.meta.url).href);
 const runDir = resolve(dirArg);
 const fixDir = join(runDir, mod.FIX_DIR);
@@ -65,10 +69,14 @@ const read = (file) => {
   }
 };
 
+/**
+ * Writes the file whole or not at all. The temporary file has a random name and is created exclusively, so a link that the checkout
+ * tracks at a predictable name is never written through (#1482 review).
+ */
 function writeAtomic(file, content, mode = 0o600) {
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, content, { mode });
+    writeFileSync(tmp, content, { mode, flag: "wx" });
     renameSync(tmp, file);
   } finally {
     rmSync(tmp, { force: true });
@@ -121,7 +129,9 @@ const load = () => {
   return now.state;
 };
 const findingsIn = (dir) => mod.parseFindingsFile(read(join(dir, "sonar-findings.json")));
-const recorded = () => mod.anchors(env.FACTORY_OUT_SONAR_FIX_START ?? "", env.FACTORY_OUT_SONAR_FIX_VERDICT ?? "");
+// The commit of learned rules (#1482) moves the last good commit only through its own output (see anchors); `verdictAnchors` is the loop without it.
+const verdictAnchors = () => mod.anchors(env.FACTORY_OUT_SONAR_FIX_START ?? "", env.FACTORY_OUT_SONAR_FIX_VERDICT ?? "");
+const recorded = () => mod.anchors(env.FACTORY_OUT_SONAR_FIX_START ?? "", env.FACTORY_OUT_SONAR_FIX_VERDICT ?? "", env.FACTORY_OUT_SONAR_LEARN_COMMIT ?? "");
 
 /** The anchors of this run, with the checkout on its fix branch. */
 function onFixBranch() {
@@ -479,6 +489,153 @@ function kept() {
   if (tip === at.good && ok("merge-base", "--is-ancestor", at.base, at.good)) say(`${at.branch} ${at.good}`);
 }
 
+// ── Learned rules (#1482): each rule the loop fixed becomes one checked line in a section of CLAUDE.md (or AGENTS.md) ──
+const learnSay = (s) => say(`SONAR LEARN: ${s}`);
+
+/** The instruction file at a commit: CLAUDE.md, or AGENTS.md when only it is there. `why` when it cannot be used. */
+function instructionsAt(commit) {
+  const has = (f) => ok("cat-file", "-e", `${commit}:${f}`);
+  const name = !has("CLAUDE.md") && has("AGENTS.md") ? "AGENTS.md" : "CLAUDE.md";
+  if (!has(name)) return { name, content: "" };
+  const mode = git("ls-tree", commit, "--", name).split(" ")[0];
+  if (mode !== "100644" && mode !== "100755") return { name, why: `${name} is not a regular file` };
+  if (Number.parseInt(git("cat-file", "-s", `${commit}:${name}`), 10) > learnMod.INSTRUCTIONS_MAX) return { name, why: `${name} is larger than 1 MB` };
+  return { name, content: execFileSync("git", ["show", `${commit}:${name}`], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 }) };
+}
+
+/** What the agents see of one rule: its description, its fixed findings and the diff of their files (cut), all untrusted. */
+function sourceOf(at, candidate, changed) {
+  const files = changed.filter((f) => candidate.findings.some((x) => x.path === f || x.path.endsWith(`:${f}`))).slice(0, 200);
+  const diff =
+    files.length === 0
+      ? ""
+      : execFileSync("git", ["-c", "core.hooksPath=/dev/null", "diff", "--no-color", "--no-ext-diff", "--no-textconv", at.base, at.good, "--", ...files], {
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+        });
+  const { rule, count, description, findings } = candidate;
+  return { rule, count, description, findings, diff: diff.slice(0, learnMod.DIFF_RULE_MAX), cut: diff.length > learnMod.DIFF_RULE_MAX };
+}
+
+/**
+ * What there is to learn, worked out from the state, the file at the verdict's good commit and sonar-rules.json: never from a file
+ * an agent could have written. `skip`: nothing to do here; `nothing`: not now, with the reason.
+ */
+function learnWork() {
+  if (env.FACTORY_VAR_SONAR_FIX !== "yes") return { skip: "sonar_fix is no" };
+  const at = verdictAnchors();
+  if (!at) return { skip: "the branch of the loop is not known" };
+  if (at.good === at.base) return { skip: "no fix was kept" };
+  if (!ok("merge-base", "--is-ancestor", at.base, at.good)) throw new Error("the last good commit does not follow the base");
+  const state = mod.parseState(read(stateFile));
+  if (!state) return { nothing: "the state of the loop could not be read" };
+  const file = instructionsAt(at.good);
+  if (file.why) return { nothing: `${file.why}; nothing is learned` };
+  const section = learnMod.parseRulesSection(file.content);
+  if (section.state === "broken") return { nothing: `the markers of the section in ${file.name} are broken (${section.why}); the file is left alone` };
+  const descriptions = learnMod.parseRulesFile(read(join(runDir, learnMod.RULES_FILE))) ?? new Map();
+  const fixed = mod.fixReport(state, { branch: at.branch, base: at.base, head: at.good }).fixed;
+  const known = section.state === "ok" ? section.rules : [];
+  const plan = learnMod.rulesToLearn(fixed, known, descriptions);
+  const changed = plan.candidates.length === 0 ? [] : git("diff", "--name-only", "-z", at.base, at.good).split("\0").filter((f) => f !== "");
+  const sources = plan.candidates.map((c) => sourceOf(at, c, changed));
+  return { at, file, known, plan, sources, size: learnMod.learnSize(env.FACTORY_VAR_SONAR_LEARN_SIZE) };
+}
+
+/** Claude's lines of the write step, run through the code checks. Only an answer of a Claude step that did not fail counts. */
+function writtenLines(w) {
+  const fresh = learnMod.freshAnswer(num("FACTORY_RAN_SONAR_LEARN_WRITE"), 0, env.FACTORY_FAILED_SONAR_LEARN_WRITE === "1", env.FACTORY_AGENT_OF_SONAR_LEARN_WRITE ?? "", "Claude");
+  const written = fresh ? learnMod.parseWritten(env.FACTORY_OUT_SONAR_LEARN_WRITE ?? "", w.sources.length) : new Map();
+  const passed = [];
+  const dropped = [];
+  w.sources.forEach((source, i) => {
+    const line = written.get(i + 1);
+    if (line === undefined) return dropped.push({ rule: source.rule, why: fresh ? "Claude wrote no line for the rule" : "there is no answer of Claude" });
+    const r = learnMod.checkRuleLine(line, learnMod.copySources(source));
+    if (r.ok) passed.push({ source, line: r.text });
+    else dropped.push({ rule: source.rule, why: r.why });
+  });
+  return { passed, dropped };
+}
+
+/** The lines Codex approved, under the fail-closed reading of its answer. Only a Codex step that ran after the checks and did not fail counts. */
+function approved(passed) {
+  const fresh = learnMod.freshAnswer(num("FACTORY_RAN_SONAR_LEARN_CHECK"), num("FACTORY_RAN_SONAR_LEARN"), env.FACTORY_FAILED_SONAR_LEARN_CHECK === "1", env.FACTORY_AGENT_OF_SONAR_LEARN_CHECK ?? "", "Codex");
+  return { fresh, ...learnMod.approvedLines(passed, { fresh, text: env.FACTORY_OUT_SONAR_LEARN_CHECK ?? "" }) };
+}
+
+function learn() {
+  const w = learnWork();
+  if (w.skip) return learnSay(`skip — ${w.skip}`);
+  if (w.nothing) return learnSay(`nothing — ${w.nothing}`);
+  const { plan } = w;
+  const notes = plan.skipped.map((s) => `not learned ${s.rule}: ${s.why}`);
+  /**
+   * The step keeps only the last 20,000 characters of its output, and a cut would take the route line with it. The data is bounded
+   * (see DATA_MAX); when the whole output is still too long, `instead` is said and no data goes out.
+   */
+  const handOver = (head, data, instead) => {
+    const lines = [head, ...notes, ...data];
+    if (lines.join("\n").length <= learnMod.OUTPUT_MAX) return lines.forEach((l) => say(l));
+    learnSay(instead);
+    notes.slice(0, 20).forEach((l) => say(l.slice(0, 200)));
+  };
+  const line = (s) => `SONAR LEARN: ${s}`;
+  if (plan.candidates.length === 0) {
+    return handOver(line(plan.bumps.length === 0 ? "nothing — no rule of the fixes is new in the section" : `commit — ${plan.bumps.length} counts go up; there is no new rule`), [], "nothing — the notes are too long to hand over");
+  }
+  if (num("FACTORY_RAN_SONAR_LEARN_WRITE") <= num("FACTORY_RAN_SONAR_LEARN")) {
+    return handOver(line(`write — ${plan.candidates.length} new rules`), learnMod.writeData(w.sources), "nothing — the data is too large to hand over; nothing is learned");
+  }
+  const { passed, dropped } = writtenLines(w);
+  const data = [...dropped.map((d) => `dropped ${d.rule}: ${d.why}`), ...learnMod.checkData(passed)];
+  handOver(line(passed.length === 0 ? "commit — no line passed the checks" : `check — ${passed.length} lines`), passed.length === 0 ? data.slice(0, dropped.length) : data, "commit — the data for the check is too large to hand over; no line is added");
+}
+
+function learnCommit() {
+  const v = verdictAnchors();
+  const rec = recorded();
+  if (v && rec && rec.branch === v.branch && rec.good !== v.good) {
+    // this commit was made and recorded already: the same answer, no second commit
+    say(`GOOD: ${rec.good} ${rec.branch}`);
+    say(`AFTER: ${v.good}`);
+    return learnSay("committed — the commit of the learned rules is recorded already");
+  }
+  const w = learnWork();
+  if (w.skip) return learnSay(`skip — ${w.skip}`);
+  if (w.nothing) return learnSay(`nothing — ${w.nothing}`);
+  const { at, file, known, plan, size } = w;
+  if (currentBranch() !== at.branch) throw new Error("the checkout is not on the fix branch");
+  resetTo(at.good);
+  const { passed, dropped } = writtenLines(w);
+  const { fresh, accepted, refused } = approved(passed);
+  const notes = [
+    ...plan.skipped.map((s) => `not learned ${s.rule}: ${s.why}`),
+    ...dropped.map((d) => `dropped ${d.rule}: ${d.why}`),
+    ...refused.map((r) => `not added ${r.source.rule}: ${fresh ? "Codex did not approve the line" : "Codex did not check the line (the step failed, was signed out or was not Codex)"}`),
+  ];
+  const added = accepted.map((a) => ({ rule: a.source.rule, text: a.line, count: a.source.count }));
+  const fits = learnMod.acceptedWithinSize(known, added, size);
+  const full = fits.dropped.map((rule) => `not added ${rule}: the section holds ${size} lines and the rules fixed more often stay`);
+  const changes = [...plan.bumps.map((b) => ({ rule: b.rule, add: b.add })), ...added.map((a) => ({ rule: a.rule, add: a.count, text: a.text }))];
+  const doc = learnMod.withRules(file.content, changes, size);
+  const nothing = (why) => {
+    learnSay(`nothing — ${why}`);
+    [...notes, ...full].forEach((l) => say(l));
+  };
+  if (doc === undefined) return nothing(`the markers of the section in ${file.name} are broken; the file is left alone`);
+  if (doc === file.content) return nothing("no line was added and no count changed");
+  const target = join(git("rev-parse", "--show-toplevel"), file.name);
+  if (regular(target, false) === false) return nothing(`${file.name} is not a regular file`);
+  writeAtomic(target, doc, regular(target, false) === true ? statSync(target).mode & 0o777 : 0o644);
+  git("add", "-f", "--", file.name);
+  git(...identity(), "commit", "-q", "--no-verify", "-m", "SonarQube: learned rules");
+  say(`GOOD: ${head()} ${at.branch}`);
+  say(`AFTER: ${at.good}`);
+  learnSay(`committed — ${fits.kept.length} new rules, ${plan.bumps.length} counts up`);
+  [...notes, ...full].forEach((l) => say(l));
+}
+
 const stepEnv = (id) => ({ out: env[`FACTORY_OUT_SONAR_DELIVER_${id}`] ?? "", ran: num(`FACTORY_RAN_SONAR_DELIVER_${id}`) });
 
 /**
@@ -545,7 +702,7 @@ function deliverEnd() {
   else say("SONAR DELIVER: nothing to deliver");
 }
 
-const commands = { start, batch, claims, guard, tests, rescan, verdict, end, kept, "deliver-end": deliverEnd };
+const commands = { start, batch, claims, guard, tests, rescan, verdict, learn, "learn-commit": learnCommit, end, kept, "deliver-end": deliverEnd };
 if (!Object.hasOwn(commands, command)) {
   process.stderr.write("sonar-fix: unknown command\n");
   process.exit(1);

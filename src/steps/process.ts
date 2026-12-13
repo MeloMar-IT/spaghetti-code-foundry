@@ -34,9 +34,13 @@ export interface ProcessMeter {
   slotWaitMs?: number;
   /** The highest memory (RSS, KB) of the process and its children seen while it ran, over every process that filled this meter. Absent when no reading was taken. */
   peakRssKb?: number;
+  /** True once a process of this meter ran in a container (the run container or `docker run`): its memory belongs to Docker and is not measured (#1433). */
+  memoryUnmeasured?: true;
 }
 
 export interface ProcessOptions {
+  /** The process is only the client of a container (`docker run`): its memory says nothing about the step, so it is not sampled (#1433). */
+  memoryUnavailable?: boolean;
   /** For tests: how the memory of the process is read (only used with `meter`). */
   memory?: PeakMemoryOptions;
   /** Filled when the process settles (see ProcessMeter). */
@@ -307,6 +311,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       opts.meter.ms = undefined;
       opts.meter.printedBytes = undefined;
       opts.meter.slotWaitMs = undefined;
+      if (opts.container || opts.memoryUnavailable) opts.meter.memoryUnmeasured = true;
     }
     // fail before anything starts when the stored credentials cannot be read
     let current: () => Redactor;
@@ -368,7 +373,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       ensureExitHook();
     }
     tracker?.start();
-    const memory = opts.meter && child.pid ? new PeakMemory(child.pid, opts.memory) : undefined;
+    const memory = opts.meter && child.pid && !opts.container && !opts.memoryUnavailable ? new PeakMemory(child.pid, opts.memory) : undefined;
     memory?.start();
     const began = Date.now();
     let printed = 0;

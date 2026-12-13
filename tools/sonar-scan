@@ -59,6 +59,8 @@ const lines = await mod.runSonarScan({
   branch: env.FACTORY_VAR_DEVELOP_BRANCH ?? "develop",
   runId: env.FACTORY_RUN_ID ?? "run",
   env: childEnv,
+  // The rule descriptions are for the learning of the fix loop (#1482): only the first scan reads them (the rescan sets FACTORY_SONAR_RULES=no).
+  rules: env.FACTORY_VAR_SONAR_FIX === "yes" && env.FACTORY_SONAR_RULES !== "no",
   ...(scanMs ? { scanMs } : {}),
   ...(waitMs ? { waitMs } : {}),
   ...(pollMs ? { pollMs } : {}),

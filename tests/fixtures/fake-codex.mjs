@@ -205,6 +205,16 @@ if (prompt.includes("SonarQube second opinion:") && process.env.FAKE_CODEX_OPINI
   }
   answer = say === "GARBAGE" ? "I think it looks fine." : say.replaceAll("\\n", "\n");
 }
+// FAKE_CODEX_LEARN: the answer to the check of the learned rules (a prompt with "SonarQube learning check:"; a backslash and n is a new line).
+// FAIL: the turn fails. Without it the answer echoes the prompt, which approves no line.
+if (prompt.includes("SonarQube learning check:") && process.env.FAKE_CODEX_LEARN) {
+  const say = process.env.FAKE_CODEX_LEARN;
+  if (say === "FAIL") {
+    emit({ type: "turn.failed", error: { message: "the fake Codex failed on purpose" } });
+    process.exit(1);
+  }
+  answer = say.replaceAll("\\n", "\n");
+}
 // Separate answers for checking a plan and for reviewing code, when a test needs them to differ.
 if (prompt.includes("Review this implementation plan") && process.env.FAKE_CODEX_PLAN_VERDICT) answer = process.env.FAKE_CODEX_PLAN_VERDICT;
 if (prompt.includes("Code review, round") && process.env.FAKE_CODEX_CODE_VERDICT) answer = process.env.FAKE_CODEX_CODE_VERDICT;

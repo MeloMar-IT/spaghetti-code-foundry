@@ -4,7 +4,7 @@ import { sonarUrl, type Config } from "../config.js";
 import type { Flow, Step } from "../flow/schema.js";
 import { appBase } from "../public-url.js";
 import { sonarTokenForScan } from "../sonar.js";
-import { ensureSonarProject, sonarOn, type SonarProjectView } from "../sonar-project.js";
+import { ensureSonarProject, sonarOn, type SonarEnsureResult } from "../sonar-project.js";
 import { isShippedFlow } from "./guards.js";
 
 /**
@@ -32,7 +32,7 @@ export function noSonarEnv(...envs: Record<string, string | undefined>[]): Recor
 export interface SonarStepDeps {
   isShipped?: (flow: Flow) => boolean;
   record?: (githubRepo: string, owner: string | undefined) => RepoRecord | undefined;
-  ensure?: (rec: RepoRecord, config: Pick<Config, "sonar">) => Promise<SonarProjectView>;
+  ensure?: (rec: RepoRecord, config: Pick<Config, "sonar">) => Promise<SonarEnsureResult>;
   token?: () => string | undefined | Promise<string | undefined>;
 }
 
@@ -86,6 +86,7 @@ export async function sonarStepEnv(
     const view = await (deps.ensure ?? ((r, c) => ensureSonarProject(r, c, { ...(log ? { log } : {}) })))(rec, config);
     if (view.state === "failed") return give("fail", view.message);
     if (view.state !== "created") return give("fail", "the SonarQube project could not be made");
+    if (view.unverified === true) return give("fail", "the SonarQube project could not be checked");
     const token = await (deps.token ?? (() => sonarTokenForScan(log)))();
     if (token === undefined) return give("fail", "no SonarQube token is stored");
     return give("on", "", {

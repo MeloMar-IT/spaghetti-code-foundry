@@ -94,6 +94,7 @@ export async function runShell(o: {
     meter: o.meter,
     slotWaits: o.slotWaits,
     container: o.container,
+    memoryUnavailable: o.dockerImage ? true : undefined,
   });
   const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs, ...(res.slotWait.pausedMs ? { pausedMs: res.slotWait.pausedMs } : {}) } : {};
   const { output, stderr, scanned, truncated: cut } = shown.end();

@@ -144,6 +144,10 @@ describe("sonarStepEnv: off, fail and on", () => {
   it("fails with a fixed note when the project or the token is missing, or the lookup throws", async () => {
     expect((await run({ d: { ensure: async () => ({ state: "failed", key: "k", at: "x", message: "the server refused" }) } }))?.FOUNDRY_SONAR_NOTE).toBe("the server refused");
     expect((await run({ d: { ensure: async () => ({ state: "not-made" }) } }))?.FOUNDRY_SONAR).toBe("fail");
+    const unverified = await run({ d: { ensure: async () => ({ state: "created", key: "k", at: "x", unverified: true }) } });
+    expect(unverified?.FOUNDRY_SONAR).toBe("fail");
+    expect(unverified?.FOUNDRY_SONAR_NOTE).toBe("the SonarQube project could not be checked");
+    expect(unverified?.FOUNDRY_SONAR_TOKEN).toBe("");
     const noToken = await run({ d: { token: () => undefined } });
     expect(noToken?.FOUNDRY_SONAR).toBe("fail");
     expect(noToken?.FOUNDRY_SONAR_TOKEN).toBe("");

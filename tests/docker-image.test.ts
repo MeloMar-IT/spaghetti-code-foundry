@@ -194,6 +194,50 @@ describe("image workflow", () => {
     expect(smoke).toMatch(/-p 127\.0\.0\.1:4777:4777/);
   });
 
+  describe("smoke test chain (#1416)", () => {
+    const stepOf = () => job.steps.find((s) => s.name === "Smoke test") as Step & { "timeout-minutes"?: number };
+    const smoke = () => stepOf().run ?? "";
+
+    it("checks setup through the published port, in order", () => {
+      const s = smoke();
+      const at = ['"setupNeeded":true', "/api/setup", '= 201', '"setupNeeded":false'].map((p) => s.indexOf(p));
+      expect(at.every((i) => i >= 0)).toBe(true);
+      expect([...at].sort((a, b) => a - b)).toEqual(at);
+      expect(s).toContain("container: requests from");
+    });
+
+    it("runs the peer check in a named second container with the script mounted read-only", () => {
+      const line = smoke().split("\n").find((l) => l.includes("--name scf-smoke-peer")) ?? "";
+      expect(line).toMatch(/^\s*timeout -k \d+ \d+ docker run /);
+      expect(line).toContain("scripts/image-peer-check.mjs:/tmp/peer-check.mjs:ro");
+      expect(smoke()).toContain("--entrypoint node scf:smoke /tmp/peer-check.mjs");
+    });
+
+    it("bounds startup and cleanup", () => {
+      const s = smoke();
+      expect(stepOf()["timeout-minutes"]).toBeGreaterThan(0);
+      const cleanup = /cleanup\(\) \{([\s\S]*?)\n\s*\}/.exec(s)?.[1] ?? "";
+      expect(cleanup).toContain("scf-smoke-peer");
+      expect(cleanup).toContain("scf-smoke ");
+      expect(cleanup).toContain("volume rm -f scf-smoke-data");
+      expect(s.indexOf("trap cleanup EXIT")).toBeGreaterThan(0);
+      expect(s.indexOf("trap cleanup EXIT")).toBeLessThan(s.indexOf("docker run -d"));
+      const lines = s.split("\n").map((l) => l.trim());
+      const curls = lines.filter((l) => /(^|[ (])curl /.test(l));
+      expect(curls.length).toBeGreaterThanOrEqual(4);
+      expect(curls.filter((l) => !l.includes("--max-time"))).toEqual([]);
+      const docker = lines.filter((l) => /(^|[ (])docker (run|inspect|logs|exec|stop|rm)\b/.test(l) && !l.startsWith("#"));
+      expect(docker.filter((l) => !/timeout -k \d+ \d+ docker /.test(l))).toEqual([]);
+    });
+
+    it("uses a random password that is never printed", () => {
+      const s = smoke();
+      expect(s).toContain("pw=$(openssl rand -hex 16)");
+      expect(s).not.toMatch(/echo[^\n]*\$pw/);
+      expect(s.split("\n").filter((l) => l.includes("$pw")).length).toBe(1);
+    });
+  });
+
   it("guards against replacing a published tag before pushing", () => {
     expect(job.steps.some((s) => /imagetools inspect/.test(s.run ?? ""))).toBe(true);
     const push = job.steps.find((s) => s.name === "Push");

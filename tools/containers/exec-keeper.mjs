@@ -5,7 +5,9 @@
 //   exec-keeper.mjs <recordFile> <timeoutMs> -- <bin> <args...>
 //
 // It runs `<bin> <args...>` (the `docker exec ... step <id>` of the service) and writes the state of the step to <recordFile>:
-// `{"v":1,"state":"running","pid":<its own pid>}` first, `{"v":1,"state":"finished","code":<exit code>}` when the command ended.
+// `{"v":1,"state":"running"}` first, `{"v":1,"state":"finished","code":<exit code>}` when the command ended. The record stays in the
+// strict version-1 format of #1466, so an older service that is rolled back still reads it. The keeper's own pid is in a file next
+// to the record, `<step>.keeper.json` = `{"v":1,"pid":<its own pid>}`, written after the record and before the command starts.
 // The service keeps no process of its own for the step, so a restart of the service loses nothing: the next service reads the file.
 // The code is the one Docker reported for the exec, never one that a container wrote. A timeout gives 125. When the finished record
 // cannot be written (after a few tries) the keeper exits with 70 and writes none: the record then stays "running" and reads "lost",
@@ -23,6 +25,11 @@ export const KEEPER_FAILED = 70;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The file of the keeper's own data (its pid) next to a record: `<step>.json` gives `<step>.keeper.json`. The service has the same rule. */
+export function keeperFileOf(recordFile) {
+  return `${recordFile.endsWith(".json") ? recordFile.slice(0, -".json".length) : recordFile}.keeper.json`;
+}
+
 /** Writes the record (temp file, then rename; mode 0600). The folder must exist: it is never made here. */
 function writeRecord(file, rec) {
   if (!existsSync(dirname(file))) throw Object.assign(new Error("the record folder is gone"), { code: "ENOENT" });
@@ -39,7 +46,8 @@ export async function runKeeper(o) {
   const tries = o.tries ?? 5;
   const retryMs = o.retryMs ?? 200;
   try {
-    writeRecord(o.recordFile, { v: 1, state: "running", pid: o.pid ?? process.pid });
+    writeRecord(o.recordFile, { v: 1, state: "running" });
+    writeRecord(keeperFileOf(o.recordFile), { v: 1, pid: o.pid ?? process.pid });
   } catch {
     return KEEPER_FAILED;
   }

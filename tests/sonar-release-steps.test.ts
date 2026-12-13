@@ -374,6 +374,72 @@ describe("runSonarScan: the findings list", () => {
   });
 });
 
+describe("the rule descriptions (#1482)", () => {
+  const rulesUrl = "/api/rules/show";
+  const asked = () => fake.requests.filter((q) => q.path.startsWith(rulesUrl));
+  beforeEach(() => script("sonar-scanner", GOOD_SCANNER));
+
+  it("with rules: writes sonar-rules.json, one plain text per rule, in the order of the fix candidates, with no token", async () => {
+    fake.findings.LOW = { issues: [{ ...issue("LOW"), rule: "ts:S9" }] };
+    fake.findings.HIGH = { issues: [issue("HIGH")] };
+    writeFileSync(join(runDir, "sonar-rules.json"), "stale\n");
+    const lines = await runSonarScan(input({ rules: true, scanMs: 30_000 }));
+    expect(lines).toContain("sonar: rule descriptions — 2 rules");
+    const file = JSON.parse(read("sonar-rules.json") ?? "") as { version: number; rules: Record<string, string> };
+    expect(Object.keys(file.rules)).toEqual(["ts:S1", "ts:S9"]);
+    expect(file.rules["ts:S1"]).toBe("Rule ts:S1: Why ts:S1 matters & how to fix it.");
+    expect(read("sonar-rules.json")).not.toContain(TOKEN);
+    expect(statSync(join(runDir, "sonar-rules.json")).mode & 0o777).toBe(0o600);
+    expect(asked().every((q) => q.method === "GET")).toBe(true);
+  });
+
+  it("without rules: no request to /api/rules/show, and a file of an earlier attempt is removed", async () => {
+    withFindings();
+    writeFileSync(join(runDir, "sonar-rules.json"), "stale\n");
+    await runSonarScan(input({ rules: false, scanMs: 30_000 }));
+    await runSonarScan(input({ scanMs: 30_000 }));
+    expect(asked()).toHaveLength(0);
+    expect(read("sonar-rules.json")).toBeUndefined();
+  });
+
+  it("a rule that fails is left out, and the report and the list stay", async () => {
+    withFindings();
+    fake.set("/api/rules/show?key=ts%3AS1", { status: 500, body: "{}" });
+    const lines = await runSonarScan(input({ rules: true, scanMs: 30_000 }));
+    expect(lines.join("\n")).toContain("sonar: rule descriptions — 0 rules");
+    expect(read("sonar-findings.json")).toBeDefined();
+    expect(read("sonar.md")).toContain("Blocker **1**");
+  });
+
+  describe("through the steps", () => {
+    const run = async (id: string, env: Record<string, string>, vars: Record<string, string> = {}, outputs: [string, string][] = [["verify", `CHECKS: yes\nTESTED: ${SHA}`]]) => {
+      vi.unstubAllEnvs();
+      for (const [k, v] of Object.entries({ FOUNDRY_SONAR: "on", FOUNDRY_SONAR_URL: fake.base, FOUNDRY_SONAR_PROJECT: "scf-repo-1", FOUNDRY_SONAR_SCANNER: "local", FOUNDRY_SONAR_TOKEN: TOKEN, FOUNDRY_SONAR_POLL_MS: "10", ARGS_FILE: join(tmp, "args"), ...env })) vi.stubEnv(k, v);
+      return runShellStepAlone({ flow, stepId: id, workspace: work, runDir, runId: "r-1", fakeTools: bin, outputs, vars: { github_repo: "acme/app", ...vars }, timeoutMs: 30_000 });
+    };
+
+    it("sonar_scan reads them only when sonar_fix is yes", async () => {
+      withFindings();
+      await run("sonar_scan", {}, { sonar_fix: "yes" });
+      expect(asked().length).toBeGreaterThan(0);
+      expect(JSON.parse(read("sonar-rules.json") ?? "{}")).toMatchObject({ version: 1 });
+      fake.reset();
+      await run("sonar_scan", {}, { sonar_fix: "no" });
+      expect(asked()).toHaveLength(0);
+      expect(read("sonar-rules.json")).toBeUndefined();
+    });
+
+    it("the real sonar_fix_rescan step scans again and makes no /api/rules/show request", async () => {
+      withFindings();
+      await run("sonar_fix_rescan", {}, { sonar_fix: "yes" }, [["sonar_fix_tests", `CHECKS: yes\nTESTED: ${SHA}`]]);
+      expect(fake.requests.some((q) => q.path.startsWith("/api/issues/search"))).toBe(true);
+      expect(asked()).toHaveLength(0);
+      expect(existsSync(join(runDir, "sonar-rescan", "sonar-findings.json"))).toBe(true);
+      expect(existsSync(join(runDir, "sonar-rescan", "sonar-rules.json"))).toBe(false);
+    });
+  });
+});
+
 describe("runSonarScan: Docker", () => {
   const dockerLog = () => join(tmp, "docker.log");
   const docker = (run: string) => script("docker", `printf '%s\\n' "$*" >> "${dockerLog()}"\ncase "$1" in run) ${run} ;; *) exit 0 ;; esac`);

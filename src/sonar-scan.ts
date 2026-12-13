@@ -296,6 +296,74 @@ export async function readAllSonarFindings(url: string, token: string, projectKe
   return { ok: true, findings };
 }
 
+/** The most rule descriptions one scan reads, and the most characters of one. */
+export const RULES_MAX = 150;
+export const RULE_TEXT_MAX = 1500;
+const RULE_KEY_RE = /^[\w.-]{1,60}:[\w.-]{1,80}$/;
+
+const ENTITIES: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&nbsp;": " " };
+
+/** Plain text of a piece of HTML: tags removed, a few entities decoded, white space collapsed. Linear in the length of the input. */
+export function htmlToText(html: string): string {
+  let out = "";
+  let inTag = false;
+  for (let i = 0; i < html.length; i++) {
+    const c = html.charAt(i);
+    if (inTag) {
+      if (c === ">") {
+        inTag = false;
+        out += " ";
+      }
+    } else if (c === "<" && /[A-Za-z/!]/.test(html.charAt(i + 1))) {
+      inTag = true;
+    } else {
+      out += c;
+    }
+  }
+  // &amp; last, so that "&amp;lt;" stays "&lt;"
+  const decoded = out.replace(/&(?:lt|gt|quot|#39|apos|nbsp);/g, (e) => ENTITIES[e] ?? e).replaceAll("&amp;", "&");
+  return decoded.split(/\s+/).filter((w) => w !== "").join(" ");
+}
+
+/** The description of one rule from `/api/rules/show`: its name and text as one plain line, length-limited. Empty when there is none. */
+export function ruleText(data: unknown): string {
+  if (!isSonarObject(data) || !isSonarObject(data.rule)) return "";
+  const { name, htmlDesc, descriptionSections } = data.rule;
+  const parts: string[] = [];
+  if (typeof htmlDesc === "string") parts.push(htmlDesc);
+  if (Array.isArray(descriptionSections)) {
+    for (const s of descriptionSections as unknown[]) if (isSonarObject(s) && typeof s.content === "string") parts.push(s.content);
+  }
+  const body = htmlToText(parts.join(" ").slice(0, 20_000));
+  const title = typeof name === "string" ? htmlToText(name.slice(0, 300)) : "";
+  const all = [title, body].filter((p) => p !== "").join(": ");
+  return escapeUnsafe(all).slice(0, RULE_TEXT_MAX);
+}
+
+/**
+ * The descriptions of the rules, one request each (`/api/rules/show`), in the order given; at most `RULES_MAX` valid distinct keys.
+ * A rule whose call fails, or that has no text, is left out. It never throws.
+ */
+export async function readRuleDescriptions(url: string, token: string, ruleKeys: readonly string[], o: CallOptions = {}): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const base = appBase(url);
+  if (!base || !isSonarUrl(base)) return out;
+  const keys = [...new Set(ruleKeys.filter((k) => RULE_KEY_RE.test(k)))].slice(0, RULES_MAX);
+  for (const key of keys) {
+    if (o.signal?.aborted) break;
+    const got = await get(base, token, `/api/rules/show?key=${encodeURIComponent(key)}`, o);
+    const text = got.ok ? ruleText(got.data) : "";
+    if (text !== "") out.set(key, text);
+  }
+  return out;
+}
+
+/** The content of `sonar-rules.json` in the run folder, with the secrets hidden in every text. */
+export function rulesFileContent(rules: ReadonlyMap<string, string>, secrets: SonarSecrets): string {
+  const redactor = sonarRedactor(secrets);
+  return `${JSON.stringify({ version: 1, rules: Object.fromEntries([...rules].map(([k, v]) => [k, redactor.redact(v)])) }, null, 2)}\n`;
+}
+
 /** Escapes what a person cannot see: control characters, and the characters that turn the text direction around. */
 export function escapeUnsafe(s: string): string {
   return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f؜​-‏‪-‮⁠-⁩﻿]/g, (c) => `\\u${(c.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`);

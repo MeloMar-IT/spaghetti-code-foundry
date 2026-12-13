@@ -66,10 +66,12 @@ afterEach(() => {
 });
 
 /** The shipped loop steps, with stand-ins for verify, sonar_scan and contracts. */
-const loop = (severity = "Blocker", key = "B1"): Flow => {
+const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>): Flow => {
   const shipped = loadFlow("release-daily", root).flow;
   const shell = (id: string, run: string) => ({ id, type: "shell", run });
   const findings = JSON.stringify({ version: 1, findings: [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad", security: false }] });
+  // the rule descriptions of the first scan (#1482), when the case has them
+  const rulesFile = rules ? [`printf '%s' '${JSON.stringify({ version: 1, rules })}' > "{{run.dir}}/sonar-rules.json"`] : [];
   return parseFlow(
     JSON.stringify({
       name: "release-daily",
@@ -77,8 +79,8 @@ const loop = (severity = "Blocker", key = "B1"): Flow => {
       vars: shipped.vars,
       steps: [
         shell("verify", `git clone -q '${template}' . && echo "TESTED: $(git rev-parse HEAD)"`),
-        shell("sonar_scan", `printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`),
-        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_")),
+        shell("sonar_scan", [`printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`, ...rulesFile].join("\n")),
+        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn")),
         // The delivery to develop has its own tests (tests/sonar-deliver-flow.test.ts); here it only hands over to contracts.
         { ...shell("sonar_deliver_merge", "true"), jump_only: true },
         { ...shell("sonar_deliver_end", "true"), jump_only: true },
@@ -117,7 +119,7 @@ describe("a claim that SonarQube is wrong", () => {
     vi.stubEnv("FAKE_CODEX_OPINION", "REASON: the check is made elsewhere.\\nOPINION: AGREE");
     const s = await start(undefined, loop("Medium", "M1"));
     expect(s.status).toBe("succeeded");
-    expect(s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"))).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
+    expect(s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"))).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_learn", "sonar_fix_end", "contracts"]);
     expect(idsOf(s, "sonar_fix_opinion")[0]?.output).toContain("OPINION: AGREE");
     const entry = git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:docs/SONAR_EXCEPTIONS.md`);
     expect(entry).toContain("- Key: `M1`");
@@ -177,7 +179,9 @@ describe("the fix loop through the engine", () => {
   it("fixes a finding on the fix branch, checked by Codex, and goes on to contracts on develop", async () => {
     const s = await start();
     expect(s.status).toBe("succeeded");
-    expect(s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"))).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_fix_end", "contracts"]);
+    expect(s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"))).toEqual(["verify", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_fix_batch", "sonar_learn", "sonar_fix_end", "contracts"]);
+    // no rule description is known: the learning step says so and no agent step runs
+    expect(idsOf(s, "sonar_learn")[0]?.output).toMatch(/^SONAR LEARN: nothing/);
     const out = (id: string) => s.history.find((h) => h.id === id)?.output ?? "";
     expect(out("sonar_fix_end")).toContain("1 fixed, 0 dropped, 0 open");
     expect(out("contracts")).toContain("on develop");
@@ -185,6 +189,45 @@ describe("the fix loop through the engine", () => {
     expect(git(s.workdir!, "rev-list", "--count", `develop..${fixBranch}`)).toBe("1");
     expect(existsSync(join(s.runDir, "sonar-fix.json"))).toBe(true);
     expect(JSON.stringify(s.history)).not.toContain(TOKEN);
+  });
+
+  it("learns the rule it fixed: Claude writes, Codex checks, and the fix branch ends with the commit of the line", async () => {
+    vi.stubEnv("FAKE_SONAR_LEARN", "RULE 1: Prefer constants for values that never change.");
+    vi.stubEnv("FAKE_CODEX_LEARN", "LINE 1: OK");
+    const s = await start(undefined, loop("Blocker", "B1", { "ts:S1": "Constants: a value that never changes should not be a variable." }));
+    expect(s.status).toBe("succeeded");
+    const ids = s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"));
+    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_fix_end", "contracts"]);
+    const fixBranch = fixBranchOf(s.workdir!);
+    expect(git(s.workdir!, "rev-list", "--count", `develop..${fixBranch}`)).toBe("2");
+    expect(git(s.workdir!, "log", "-1", "--format=%s", fixBranch)).toBe("SonarQube: learned rules");
+    expect(git(s.workdir!, "show", `${fixBranch}:CLAUDE.md`)).toContain("- Prefer constants for values that never change. (SonarQube ts:S1, fixed 1 times)");
+    expect(idsOf(s, "sonar_fix_end")[0]?.output.trimEnd().split("\n").at(-1)).toBe(`SONAR FIX: deliver ${fixBranch} ${git(s.workdir!, "rev-parse", fixBranch)}`);
+    expect(git(s.workdir!, "symbolic-ref", "--short", "HEAD")).toBe("develop");
+    expect(JSON.stringify(s.history)).not.toContain(TOKEN);
+  });
+
+  it("still learns the rule when its description is far larger than a step keeps of its output", async () => {
+    vi.stubEnv("FAKE_SONAR_LEARN", "RULE 1: Prefer constants for values that never change.");
+    vi.stubEnv("FAKE_CODEX_LEARN", "LINE 1: OK");
+    const huge = `Constants: ${"a value that never changes should not be a variable. ".repeat(900)}`;
+    const s = await start(undefined, loop("Blocker", "B1", { "ts:S1": huge }));
+    expect(s.status).toBe("succeeded");
+    const ids = s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"));
+    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_fix_end", "contracts"]);
+    expect(idsOf(s, "sonar_learn")[0]?.output.length).toBeLessThan(20_000);
+    expect(git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:CLAUDE.md`)).toContain("(SonarQube ts:S1, fixed 1 times)");
+  });
+
+  it("delivers the fix and adds no line when the check by Codex fails", async () => {
+    vi.stubEnv("FAKE_SONAR_LEARN", "RULE 1: Prefer constants for values that never change.");
+    vi.stubEnv("FAKE_CODEX_LEARN", "FAIL");
+    const s = await start(undefined, loop("Blocker", "B1", { "ts:S1": "Constants: a value that never changes should not be a variable." }));
+    expect(s.status).toBe("succeeded");
+    expect(idsOf(s, "sonar_learn_commit")[0]?.output).toContain("not added ts:S1: Codex did not check the line");
+    const fixBranch = fixBranchOf(s.workdir!);
+    expect(git(s.workdir!, "rev-list", "--count", `develop..${fixBranch}`)).toBe("1");
+    expect(git(s.workdir!, "ls-tree", "-r", "--name-only", fixBranch)).not.toContain("CLAUDE.md");
   });
 
   it("stops at the fix step on a Claude usage limit, and a resume finishes the loop", async () => {

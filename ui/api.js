@@ -56,6 +56,8 @@ async function req(method, url, body, stay = false, plain = false, extra = undef
   // a body that is not JSON counts as empty; a time limit that passes while it is read is still an error
   const data = await r.json().catch((e) => {
     if (e?.name === "TimeoutError" || e?.name === "AbortError") throw e;
+    // a cut-off body is not an empty one: only a JSON parse error counts as "not JSON"
+    if (!(e instanceof SyntaxError)) throw e;
     return {};
   });
   const v = r.headers?.get?.("x-config-version");

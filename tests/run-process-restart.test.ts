@@ -9,7 +9,7 @@ import type { StepKeeper } from "../src/containers/kept-steps.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import type { KeptContainerStep } from "../src/engine/state.js";
-import { runProcess } from "../src/steps/process.js";
+import { runProcess, type ProcessMeter } from "../src/steps/process.js";
 import { cancelStep, runStep, startStepRunner } from "../tools/containers/step-runner.mjs";
 
 let tmp: string;
@@ -161,6 +161,55 @@ describe("a container step at a restart of the server (#1467)", () => {
     expect(r.aborted).toBe(true);
     expect(svc.requests.some((q) => q.op === "cancel")).toBe(true);
     expect(r.exitCode).toBe(143);
+  });
+
+  it("does not sample the memory of a container step and marks the meter (#1433)", async () => {
+    const { workspace, keeper, container, log } = boxOf();
+    const { k } = keeper({ kept: () => false });
+    const meter: ProcessMeter = {};
+    let called = false;
+    await runProcess("/bin/sh", ["-c", "echo hi"], {
+      container: container(k),
+      cwd: workspace,
+      env: {},
+      logFile: log,
+      redactor: makeRedactor([]),
+      meter,
+      timeoutMs: 30_000,
+      memory: { firstMs: 1, everyMs: 1, table: async () => { called = true; return []; } },
+    });
+    expect(called).toBe(false);
+    expect(meter.memoryUnmeasured).toBe(true);
+    expect(meter.peakRssKb).toBeUndefined();
+    expect(meter.ms).toBeDefined();
+  });
+
+  it("does not sample the docker client of a step either (memoryUnavailable), and keeps sampling other steps", async () => {
+    const d = mkdtempSync(join(tmpdir(), "mem-na-"));
+    try {
+      // the host process is sampled: its first reading ends the child (no fixed wait; the table call is the event)
+      const stop = new AbortController();
+      let sampled = false;
+      const on: ProcessMeter = {};
+      await runProcess(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], {
+        cwd: d,
+        logFile: join(d, "b.log"),
+        meter: on,
+        timeoutMs: 30_000,
+        signal: stop.signal,
+        memory: { firstMs: 1, everyMs: 1, table: async () => { sampled = true; stop.abort(); return []; } },
+      });
+      expect(sampled).toBe(true);
+      expect(on.memoryUnmeasured).toBeUndefined();
+      // the docker client is not sampled
+      let called = false;
+      const off: ProcessMeter = {};
+      await runProcess("/bin/sh", ["-c", "echo hi"], { cwd: d, logFile: join(d, "a.log"), meter: off, memoryUnavailable: true, timeoutMs: 30_000, memory: { firstMs: 1, everyMs: 1, table: async () => { called = true; return []; } } });
+      expect(off.memoryUnmeasured).toBe(true);
+      expect(called).toBe(false);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 
   it("stops the step as before for an abort that is not the restart", async () => {

@@ -20,7 +20,7 @@ import {
 } from "./self-update-tests.js";
 import { versionLabel } from "./release/commit-tag.js";
 import {
-  addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
+  addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, mergeInPlace, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
   type FailStage, type RetryStage, type UpdateState, type UpdateStep,
 } from "./self-update-state.js";
 import { aboutTime, laterDue, laterExpired, looksLikeLoad, scheduleLater, type TryOutcome } from "./self-update-later.js";
@@ -1268,8 +1268,9 @@ export class SelfUpdater {
         await rollBack({ why: "apply", pending, log: (m) => this.say(`self-update: ${m}`), lines, dir: this.dir, file: this.file, steps: this.steps, stepRetryWaitMs: this.o.stepRetryWaitMs, stopped: () => this.stopped });
         this.leave();
       };
-      const merged = await git(this.dir, ["merge", "--ff-only", "--quiet", commit]);
-      if (!merged.ok) return back([this.safe(merged.out).slice(0, 300)]);
+      const merged = await mergeInPlace({ dir: this.dir, from, commit, log: (m) => this.say(`self-update: ${m}`), stopped: () => this.stopped, waitMs: this.o.stepRetryWaitMs });
+      if (this.stopped) return; // cut off: the supervisor finishes going back at the next start
+      if (!merged.ok) return back([merged.moved ? "the checkout changed" : this.safe(merged.output).slice(0, 300)]);
       const differs = !(await git(this.dir, ["diff", "--quiet", from, commit, "--", "package.json", "package-lock.json"])).ok;
       for (const name of differs ? (["install", "build"] as const) : (["build"] as const)) {
         const step = this.steps.find((s) => s.name === name);

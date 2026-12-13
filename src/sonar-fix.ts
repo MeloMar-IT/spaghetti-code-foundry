@@ -398,17 +398,22 @@ export interface FixAnchors {
 const BRANCH = /^BRANCH: (sonar-fix\/\d{4}-\d{2}-\d{2}(?:-\d{1,4})?)$/gm;
 const BASE = /^BASE: ([0-9a-f]{40})$/gm;
 const GOOD = /^GOOD: ([0-9a-f]{40}) (\S+)$/gm;
+const AFTER = /^AFTER: ([0-9a-f]{40})$/gm;
 
 /**
  * The branch, base and last good commit, from the outputs the engine recorded of `sonar_fix_start` and `sonar_fix_verdict`.
- * A `GOOD:` line of another branch (an earlier attempt of the loop) does not count.
+ * A `GOOD:` line of another branch (an earlier attempt of the loop) does not count. `learnOutput` is the output of `sonar_learn_commit`:
+ * its `GOOD:` line moves the anchor only when its `AFTER:` line names the verdict's good commit.
  */
-export function anchors(startOutput: string, verdictOutput: string): FixAnchors | undefined {
+export function anchors(startOutput: string, verdictOutput: string, learnOutput = ""): FixAnchors | undefined {
   const branch = [...startOutput.matchAll(BRANCH)].at(-1)?.[1];
   const base = [...startOutput.matchAll(BASE)].at(-1)?.[1];
   if (!branch || !base) return undefined;
-  const good = [...verdictOutput.matchAll(GOOD)].filter((m) => m[2] === branch).at(-1)?.[1];
-  return { branch, base, good: good ?? base };
+  const verdictGood = [...verdictOutput.matchAll(GOOD)].filter((m) => m[2] === branch).at(-1)?.[1] ?? base;
+  // The commit of learned rules (#1482) counts only on this branch and only on top of this verdict's good commit.
+  const learned = [...learnOutput.matchAll(GOOD)].filter((m) => m[2] === branch).at(-1)?.[1];
+  const after = [...learnOutput.matchAll(AFTER)].at(-1)?.[1];
+  return { branch, base, good: learned !== undefined && after === verdictGood ? learned : verdictGood };
 }
 
 type Counts = Record<FixSeverity, number>;
