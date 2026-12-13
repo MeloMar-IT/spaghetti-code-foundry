@@ -14,7 +14,10 @@ import {
   readRuleDescriptions,
   readSonarFindings,
   renderNotScanned,
+  renderReturning,
   renderSonarReport,
+  LIST_MAX,
+  type SonarFinding,
   RULE_TEXT_MAX,
   RULES_MAX,
   ruleText,
@@ -499,5 +502,41 @@ describe("analysisSettled and testedCheckout", () => {
     expect(testedCheckout("/w", GOOD, () => undefined)).toBeUndefined();
     expect(testedCheckout("/w", undefined, () => undefined)).toBeUndefined();
     expect(testedCheckout("/w", "not-a-sha", () => "not-a-sha")).toBeUndefined();
+  });
+});
+
+describe("renderReturning (#1483)", () => {
+  const f = (over: Partial<SonarFinding> = {}): SonarFinding => ({ severity: "High", rule: "ts:S1", path: "p:src/a.ts", line: 2, message: "m", ...over });
+
+  it("gives nothing for no finding", () => {
+    expect(renderReturning([], "CLAUDE.md")).toBe("");
+  });
+
+  it("lists severity, rule and place in code spans, and leaves out a missing line", () => {
+    const md = renderReturning([f(), f({ severity: "Low", rule: "ts:S2", line: undefined })], "CLAUDE.md");
+    expect(md).toBe(
+      [
+        "**Found again despite a learned rule**",
+        "",
+        "_The rules of these findings have a learned line in `CLAUDE.md`; the line did not stop them._",
+        "",
+        "- `High` `ts:S1` — `p:src/a.ts:2`",
+        "- `Low` `ts:S2` — `p:src/a.ts`",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("shows at most LIST_MAX entries and counts the rest", () => {
+    const md = renderReturning(Array.from({ length: LIST_MAX + 3 }, () => f()), "AGENTS.md");
+    expect(md.split("\n").filter((l) => l.startsWith("- `"))).toHaveLength(LIST_MAX);
+    expect(md).toContain("- … and 3 more");
+  });
+
+  it("shows hostile text safe", () => {
+    const md = renderReturning([f({ rule: "a`b<b>@someone‮", path: `x/${TOKEN}<i>.ts` })], "CLAUDE.md", makeRedactor([TOKEN]));
+    expect(md).not.toContain(TOKEN);
+    expect(md).not.toContain("<");
+    expect(md).not.toContain("‮");
   });
 });

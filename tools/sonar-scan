@@ -54,6 +54,8 @@ const lines = await mod.runSonarScan({
   signal: cancel.signal,
   runDir: resolve(runDir),
   projectDir,
+  // the scanned commit: the learned rules found again are read from it (#1483)
+  commit: projectDir ? tested : undefined,
   state: env.FOUNDRY_SONAR ?? "off",
   note: env.FOUNDRY_SONAR_NOTE ?? "",
   url: env.FOUNDRY_SONAR_URL ?? "",

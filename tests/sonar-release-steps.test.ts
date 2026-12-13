@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { formatRule, RULES_BEGIN, RULES_END, RULES_HEADING } from "../src/sonar-learn.js";
 import { runSonarScan, type ScanInput } from "../src/sonar-run.js";
 import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 
@@ -25,6 +26,14 @@ const GIT_FAKE = [
   'dir="$2"',
   'if [ "$4" = "--show-toplevel" ]; then printf \'%s\\n\' "$dir"; exit 0; fi',
   'if [ "$3" = "status" ]; then [ -f "$dir/.dirty" ] && printf " M a.txt\\n"; exit 0; fi',
+  // the committed CLAUDE.md (#1483) is the file .committed of the folder, and only at the spec <head>:CLAUDE.md; the file in the folder itself is never asked
+  'if [ "$3" = "cat-file" ] || [ "$3" = "ls-tree" ]; then',
+  '  [ -f "$dir/.committed" ] || exit 1',
+  '  if [ "$3" = "ls-tree" ]; then printf "100644 blob x\\tCLAUDE.md\\n"; exit 0; fi',
+  '  [ "$5" = "$(cat "$dir/.head"):CLAUDE.md" ] || exit 1',
+  '  case "$4" in -e) exit 0;; -s) wc -c < "$dir/.committed" | tr -d " ";; blob) cat "$dir/.committed";; *) exit 1;; esac',
+  '  exit 0',
+  'fi',
   '[ -f "$dir/.head" ] || exit 1',
   'cat "$dir/.head"',
 ].join("\n");
@@ -127,6 +136,24 @@ describe("sonar_scan through the tool", () => {
     expect(r.output).not.toContain(MESSAGE);
     expect(existsSync(join(work, ".scannerwork"))).toBe(false);
     expect(Object.keys(fake.hits).some((k) => k.startsWith("/api/ce/task"))).toBe(true);
+  });
+
+  it("learned rules found again come from the committed CLAUDE.md, not from the file in the folder (#1483)", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    withFindings();
+    const line = formatRule({ rule: "ts:S1", text: "Advice that is long enough", count: 2 });
+    writeFileSync(join(work, ".committed"), [RULES_BEGIN, RULES_HEADING, "", line, RULES_END].join("\n"));
+    writeFileSync(join(work, "CLAUDE.md"), "# nothing learned here\n");
+    const r = await scan(on());
+    expect(r.output).toContain("sonar: found again — 3 open findings of rules with a learned rule");
+    expect(read("sonar.md")).toContain("**Found again despite a learned rule**");
+    // the other way round: no section at the commit, a section in the folder
+    rmSync(join(work, ".committed"));
+    writeFileSync(join(work, "CLAUDE.md"), [RULES_BEGIN, RULES_HEADING, "", line, RULES_END].join("\n"));
+    const again = await scan(on());
+    expect(again.output).not.toContain("found again");
+    expect(read("sonar.md")).not.toContain("Found again");
+    expect(read("sonar.md")).toContain("Blocker **1** · High **2**");
   });
 
   it("when the checks failed: not scanned, and the scanner is not started", async () => {
