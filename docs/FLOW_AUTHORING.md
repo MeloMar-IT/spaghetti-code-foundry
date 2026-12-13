@@ -59,7 +59,7 @@ skills:                       # optional: how the run gets its skills; see "Skil
   ids: [rest-openapi]         # only with mode: explicit
 vars:                         # optional: variables with defaults; the user can override them per run
   test_cmd: npm test
-var_info: {...}               # optional: describes the variables for forms (label, help, kind, range); runs are not checked against it
+var_info: {...}               # optional: describes the variables for forms (label, help, kind, range); a watcher save is checked against it, a run is not
 publish: {...}                # optional: publish the flow to users — leave it out unless asked; see below
 steps: [...]                  # required, at least one
 ```
@@ -129,7 +129,35 @@ The flow is refused when it is saved if:
 - `min` is above `max`, or a choice is listed twice;
 - the default in `vars` does not fit its own entry.
 
-A run is **not** checked against `var_info`. Values from `--var`, from `.claude-factory/config.yaml` and from existing watchers are accepted as before, even if they do not fit. `GET /api/flows/<name>` returns `var_info` with the flow (`{}` when it has none).
+A run is **not** checked against `var_info`. Values from `scf run --var` and from `.claude-factory/config.yaml` are accepted, even if they do not fit. Saving a watcher is checked: see "Your flow in a watcher". A watcher saved earlier still loads and runs. `GET /api/flows/<name>` returns `var_info` with the flow (`{}` when it has none).
+
+## Your flow in a watcher
+
+A watcher of a repository (the Watchers page, or `scf watch`) can run your flow. What you write in `var_info` and `vars` decides what the admin sees and what is refused.
+
+**The form.** The watcher form shows one field for each variable described in `var_info`. A field left at its default is not stored. Variables without a `var_info` entry go in "Variables for each run". **Quick setup** (Careful / Normal / Fast) is shown only for the `issues` source with the `issue-gitflow` flow; for your own flow the admin uses **Advanced settings**.
+
+**Checked when it is saved.** The watcher's `vars` are checked against `var_info`. A problem has the path `vars.<name>` and says how to fix it:
+
+- `number`: must be a number, within `min` and `max`;
+- `yes_no`: must be `yes` or `no`;
+- `choice`: must be one of `choices`;
+- `text` and `list`: any text;
+- a variable with `set_by_run` and a variable with no `var_info` entry are not checked.
+
+`scf watch --preview` prints each variable against the flow's default, and the problems the save would give, without saving or starting anything. The preview reports a flow that cannot be loaded. A confirmed save of such a watcher is refused; switching a watcher off (`enabled: false` alone) is always allowed. A plain `scf watch` leaves a flow that cannot be loaded to the run.
+
+**The test command.** When `test_cmd` names vitest, jest, pytest or a package script and the Foundry cannot read it, the save is refused if `quick_test_cmd` is `auto` or test lanes are on. Lanes count as on when `test_lanes` and `test_sizes` are missing (pytest has no lanes). If your flow does not use lanes, declare `test_lanes: "no"` in `vars`, and give `quick_test_cmd` as a command or `off`.
+
+**Who may change a variable.** The controller (an optional helper that tunes watcher settings) sorts settings by name into tiers:
+
+- Tier 1: may be changed within a safe range and within its limits, while the controller is switched on: `test_slots`, `large_test_slots`, `test_silence_minutes`, `test_limit_small_sec`, `test_limit_medium_sec`, `test_limit_large_sec`, `test_file_budget_sec`, `verify_timeout_min` and `release_pr_waits`.
+- Tier 2: needs an admin's approval of the exact preview. Examples are `test_lanes`, `test_sizes` and `reuse_test_results`.
+- Tier 3: never changed. This holds for commands, gates, branches and secrets, and for every name that has no entry.
+
+Use a tier-1 or tier-2 name only for the same meaning. A name you invent is tier 3, so the controller leaves it alone.
+
+**Step measures.** `scf monitor steps`, `scf monitor changes` and the Trends page group their numbers by flow name and step id. Renaming a step starts a new line, and a before/after comparison uses only the steps that exist in both. Keep step ids stable.
 
 ## Step fields (every type)
 
@@ -702,6 +730,7 @@ steps:
 9. Flows that change code have `one_per_repo: true`.
 10. Every shell step that calls `gh` or the remote has `repo_access: true`; steps that run tests or
     the build do not; no such step has `sandbox: true` or is in a `parallel` step.
+11. Variables a watcher sets are described in `var_info`, and the tier-1 names are used only for their meaning.
 
 ## Complete example
 
