@@ -452,6 +452,14 @@ function absolutePath(p: string): string {
   return p;
 }
 
+/** The label that holds the pinned Claude Code version of a local run image. */
+export const CLAUDE_CODE_LABEL = "com.spaghetti-code-foundry.claude-code";
+/** The pin label of an image (#1463): an empty line when the image has none. */
+export const imagePinArgs = (ref: string): string[] => checkImageCall(["image", "inspect", "--format", `{{index .Config.Labels "${CLAUDE_CODE_LABEL}"}}`, imageRef(ref)]);
+/** The local run image tags and claim tags with their ids (#1463): `<repository>:<tag> sha256:<id>` per line. */
+export const runImageListArgs = (): string[] =>
+  checkImageCall(["image", "ls", "--no-trunc", "--filter", "reference=scf-run", "--filter", "reference=scf-run-claim", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"]);
+
 export const imageInspectArgs = (ref: string): string[] => checkImageCall(["image", "inspect", "--format", "{{.Id}}", imageRef(ref)]);
 export const imagePullArgs = (ref: string): string[] => checkImageCall(["pull", imageRef(ref)]);
 /** Moves a tag onto an image that was built and checked (the promotion of a candidate). */
@@ -469,7 +477,7 @@ export function imageBuildArgs(o: { dockerfile: string; context: string; base: s
     "build", "--quiet", "--pull=false", "--file", dockerfile,
     "--build-arg", `BASE_IMAGE=${imageRef(o.base)}`,
     "--build-arg", `CLAUDE_CODE_VERSION=${o.claudeCodeVersion}`,
-    "--label", `com.spaghetti-code-foundry.claude-code=${o.claudeCodeVersion}`,
+    "--label", `${CLAUDE_CODE_LABEL}=${o.claudeCodeVersion}`,
     "--tag", imageRef(o.tag),
     context,
   ]);

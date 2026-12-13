@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContainersConfig } from "../config.js";
@@ -115,6 +115,22 @@ export const shortImageId = (id: string): string => id.slice(0, 19);
  * caller must not guess an image then, or a pinned run could switch images.
  */
 export function storedRunImage(runDir: string): RunImage | "invalid" | "unreadable" | undefined {
+  const r = runImageRecord(runDir);
+  return r === undefined || r === "unreadable" ? r : r.image;
+}
+
+/** What a run.json says about a run's image (#1463). `status` and `reason` are as stored, not checked. */
+export interface RunImageRecord {
+  status: unknown;
+  reason: unknown;
+  image: RunImage | "invalid" | undefined;
+}
+
+/**
+ * Reads the image fields of the run.json in `runDir`. `undefined`: no record yet. `unreadable`: the record cannot be read or is not
+ * a JSON object. Never throws.
+ */
+export function runImageRecord(runDir: string): RunImageRecord | "unreadable" | undefined {
   let text: string;
   try {
     text = readFileSync(runFile(runDir), "utf8");
@@ -128,8 +144,51 @@ export function storedRunImage(runDir: string): RunImage | "invalid" | "unreadab
     return "unreadable";
   }
   if (typeof parsed !== "object" || parsed === null) return "unreadable";
-  const field = (parsed as { containerImage?: unknown }).containerImage;
-  if (field === undefined) return undefined;
-  const r = RunImageSchema.safeParse(field);
-  return r.success ? r.data : "invalid";
+  const o = parsed as { containerImage?: unknown; status?: unknown; reason?: unknown };
+  let image: RunImageRecord["image"];
+  if (o.containerImage !== undefined) {
+    const r = RunImageSchema.safeParse(o.containerImage);
+    image = r.success ? r.data : "invalid";
+  }
+  return { status: o.status, reason: o.reason, image };
+}
+
+/** The file in the data folder that names the version the last update replaced (#1463): its run image stays, for a way back. */
+export const keptVersionFile = (dataDir: string): string => join(dataDir, "run-image-keep.json");
+
+/** Saves the version an update replaces (written to a temporary file first). False when it cannot be saved. Never throws. */
+export function writeKeptVersion(dataDir: string, version: string): boolean {
+  if (!IMAGE_VERSION_RE.test(version)) return false;
+  const file = keptVersionFile(dataDir);
+  try {
+    writeFileSync(`${file}.tmp`, JSON.stringify({ version }));
+    renameSync(`${file}.tmp`, file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The version that was replaced last: undefined when there is no such file yet, `unreadable` when the file cannot be read or is
+ * not a version (then no image may be removed). Never throws.
+ */
+export function readKeptVersion(dataDir: string): string | undefined | "unreadable" {
+  let text: string;
+  try {
+    text = readFileSync(keptVersionFile(dataDir), "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "unreadable";
+  }
+  try {
+    const v = (JSON.parse(text) as { version?: unknown } | null)?.version;
+    return typeof v === "string" && IMAGE_VERSION_RE.test(v) ? v : "unreadable";
+  } catch {
+    return "unreadable";
+  }
+}
+
+/** Does self-update have to fetch the run image of a new version before it switches (#1463)? Only for the local image of a host install. */
+export function runImageNeeded(c: Pick<ContainersConfig, "runs" | "image">, platform: string = process.platform): boolean {
+  return c.runs === "on" && c.image === DEFAULT_CONTAINER_IMAGE && platform !== "win32";
 }

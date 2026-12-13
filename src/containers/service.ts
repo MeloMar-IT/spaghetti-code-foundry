@@ -16,10 +16,11 @@ import type { KeptDockerExec } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
+import { sweepRunImages } from "./image-sweep.js";
 import { TOOLS_UNCHECKED, containerImageRefusal, imageMissingText, releaseVersion, runImageOf, storedRunImage, toolMissingText, versionMismatchText } from "./run-image.js";
 import { baseVerdict, imageAllowed, imageLabelsArgs, notAllowedText, notOnBaseText, pinNeedsAllow } from "./repo-run-image.js";
 import { PackageCache } from "./package-cache.js";
-import { type ContainerResponse, type RunCredential, type RunImage, type RunTool, IMAGE_ID_RE, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
+import { type ContainerResponse, type RunCredential, type RunImage, type RunTool, IMAGE_ID_RE, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, SELF_UPDATE_STAGE, stepStatesDir } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -100,6 +101,8 @@ export interface ServiceState {
   controller: AbortController;
   inflight: Set<Promise<unknown>>;
   cache?: PackageCache;
+  /** The last problem of the run image sweep that was logged (#1463): a lasting one is logged once. */
+  imageSweep?: { note?: string };
 }
 
 export function newServiceState(): ServiceState {
@@ -717,6 +720,17 @@ async function logs(o: ServiceOptions, st: ServiceState, runId: string, lines: n
 }
 
 /** One request line to one response. The request is checked strictly; a refusal is logged without the request. */
+/**
+ * The run image of the release that self-update staged in the data folder (#1463). The folder is this service's own, so a caller
+ * cannot point it elsewhere. Never throws.
+ */
+async function fetchStagedImage(o: ServiceOptions): Promise<ContainerResponse> {
+  // a dynamic import: images.ts uses this module's `dockerExec`
+  const { fetchRunImage } = await import("./images.js");
+  const r = await fetchRunImage({ root: join(o.dataDir, SELF_UPDATE_STAGE), docker: o.docker });
+  return r.ok ? { ok: true, fetched: { image: r.image, built: r.built } } : { ok: false, error: r.error };
+}
+
 export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceState): Promise<ContainerResponse> {
   if (raw.length > MAX_REQUEST_BYTES) return refused(o, "too long");
   let json: unknown;
@@ -732,6 +746,8 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   }
   const req = parsed.data;
   switch (req.op) {
+    case "image":
+      return fetchStagedImage(o);
     case "start":
       return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools, req.repoImage));
     case "stop":
@@ -873,6 +889,12 @@ export async function sweepContainers(o: ServiceOptions, st: ServiceState, atSta
     recheck,
   );
   cacheOf(o, st).releaseLeftovers(keep);
+  // the old run images that no run needs (#1463); it never throws, and a failure here never fails the sweep
+  try {
+    await sweepRunImages({ call: callOf(o, st), runsDir: o.runsDir, installId: o.installId, own: o.version ?? releaseVersion(), log: o.log, said: (st.imageSweep ??= {}) });
+  } catch {
+    o.log("the run image sweep failed");
+  }
 }
 
 function serve(server: Server, o: ServiceOptions, st: ServiceState, sockets: Set<Socket>): void {

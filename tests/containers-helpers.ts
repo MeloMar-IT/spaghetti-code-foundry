@@ -64,6 +64,8 @@ export interface MemoryDocker {
   networks: Map<string, Net>;
   /** The images on this computer (#1461), by reference. */
   images: Set<string>;
+  /** Tags made with `docker tag`: the id they name (#1463). Every other name has the id of its hash. */
+  tagIds: Map<string, string>;
   /** The labels of an image (#1464), by reference; an image without an entry has none (`null` in the answer). */
   imageLabels: Map<string, Record<string, string>>;
   /** The references a `docker pull` can fetch (#1464); the pull adds them to `images`. */
@@ -81,6 +83,7 @@ const fails = (stderr: string, code = 1): DockerResult => ({ code, stdout: "", s
 /** The docker commands of the service, answered from memory. */
 export function memoryDocker(): MemoryDocker {
   let nextId = 1;
+  const idOfRef = (ref: string): string => mem.tagIds.get(ref) ?? imageId(ref);
   const mem: MemoryDocker = {
     calls: [],
     inputs: [],
@@ -90,6 +93,7 @@ export function memoryDocker(): MemoryDocker {
     gate: new Map(),
     networks: new Map(),
     images: new Set(),
+    tagIds: new Map(),
     imageLabels: new Map(),
     pullable: new Set(),
     proxy: { readyAfter: 0, exitOnStart: false },
@@ -157,13 +161,39 @@ export function memoryDocker(): MemoryDocker {
           if (!mem.pullable.has(last)) return fails(`Error response from daemon: manifest for ${last} not found`);
           mem.images.add(last);
           return ok();
+        case "build":
+          mem.images.add(args[args.indexOf("--tag") + 1] ?? "");
+          return ok("sha256:built\n");
+        case "tag":
+          // the new tag names the same image (#1463)
+          if (!mem.images.has(args[1] ?? "")) return fails(`Error response from daemon: No such image: ${args[1] ?? ""}`);
+          mem.images.add(args[2] ?? "");
+          mem.tagIds.set(args[2] ?? "", idOfRef(args[1] ?? ""));
+          return ok();
         case "image": {
+          // `docker image ls` (#1463): `<repository>:<tag> <id>` for the references of scf-run and its claim tags
+          if (args[1] === "ls") return ok([...mem.images].filter((i) => i.startsWith("scf-run:") || i.startsWith("scf-run-claim:")).map((i) => `${i} ${idOfRef(i)}\n`).join(""));
+          // `docker image rm <ref>`: never forced, so it refuses the last tag of an image that a container uses
+          if (args[1] === "rm") {
+            if (!mem.images.has(last)) return fails(`Error response from daemon: No such image: ${last}`);
+            const id = idOfRef(last);
+            const lastTag = ![...mem.images].some((i) => i !== last && idOfRef(i) === id);
+            if (lastTag && [...mem.boxes.values()].some((b) => b.image !== undefined && idOfRef(b.image) === id)) {
+              return fails(`Error response from daemon: conflict: unable to remove repository reference "${last}" (must force) - container is using its referenced image`);
+            }
+            mem.images.delete(last);
+            mem.tagIds.delete(last);
+            return ok(`Untagged: ${last}\n`);
+          }
           // `docker image inspect --format … <ref>` (#1461)
-          const found = args[1] === "inspect" && (mem.images.has(last) || [...mem.images].some((i) => imageId(i) === last));
+          const found = args[1] === "inspect" && (mem.images.has(last) || [...mem.images].some((i) => idOfRef(i) === last));
           if (!found) return fails(`Error response from daemon: No such image: ${last}`);
           if (after("--format").includes(".Config.Labels")) {
-            const key = [...mem.images].find((i) => i === last || imageId(i) === last) ?? last;
+            const key = [...mem.images].find((i) => i === last || idOfRef(i) === last) ?? last;
             const labels = mem.imageLabels.get(key);
+            // the pin check asks for one label (#1463), the base check for all of them (#1464)
+            const one = /Config\.Labels "([^"]+)"/.exec(after("--format"));
+            if (one) return ok(`${labels?.[one[1] ?? ""] ?? ""}\n`);
             return ok(`${JSON.stringify(labels ?? null)}\n`);
           }
           return ok("sha256:present\n");

@@ -158,7 +158,14 @@ if (cmd === "run" || cmd === "create") {
   // a reference, or the id of an image (#1462): a run pins the id
   const img = state.images[last] ?? Object.values(state.images).find((i) => i.id === last);
   if (!img) fail(`Error response from daemon: No such image: ${last}`);
-  process.stdout.write(`${img.id}\n`);
+  // `--format {{index .Config.Labels "<key>"}}` (#1463): the value of that label, empty when the image has none
+  const format = after("--format");
+  const asked = /Config\.Labels "([^"]+)"/.exec(format);
+  if (asked) process.stdout.write(`${img.labels?.[asked[1]] ?? ""}\n`);
+  else process.stdout.write(`${img.id}\n`);
+} else if (cmd === "image" && argv[1] === "ls") {
+  // `image ls` (#1463): `<repository>:<tag> <id>` of the run images and their claim tags
+  for (const [ref, i] of Object.entries(state.images)) if (/^scf-run(-claim)?:/.test(ref)) process.stdout.write(`${ref} ${i.id}\n`);
 } else if (cmd === "image" && argv[1] === "rm") {
   if (!state.images[last]) fail(`Error response from daemon: No such image: ${last}`);
   delete state.images[last];

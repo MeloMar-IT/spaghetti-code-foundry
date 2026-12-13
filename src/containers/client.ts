@@ -1,9 +1,26 @@
 import { connect } from "node:net";
 import { type ContainerRequest, type ContainerResponse, ContainerRequestSchema, ContainerResponseSchema } from "./requests.js";
+import type { RunImageFetch } from "./images.js";
+
+/**
+ * Asks the service to fetch the run image of the release staged for an update (#1463). Never throws: a service that cannot be
+ * reached is a failed fetch, and the update waits on the running version.
+ */
+export async function fetchRunImageInService(socketPath: string): Promise<RunImageFetch> {
+  try {
+    const r = await containerRequest(socketPath, { op: "image" });
+    if (r.ok && r.fetched) return { ok: true, image: r.fetched.image, built: r.fetched.built };
+    return { ok: false, error: r.ok ? "the container service gave no run image" : r.error };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "the container service could not be reached" };
+  }
+}
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 /** `start` may pull an image. */
 const START_TIMEOUT_MS = 15 * 60_000;
+/** `image` pulls and builds the run image of a release (#1463): up to about 45 minutes. */
+const IMAGE_TIMEOUT_MS = 60 * 60_000;
 const MAX_RESPONSE_BYTES = 512 * 1024;
 
 /**
@@ -15,7 +32,7 @@ export async function containerRequest(socketPath: string, req: ContainerRequest
   const parsed = ContainerRequestSchema.safeParse(req);
   if (!parsed.success) throw new Error("The request to the container service is not valid.");
   const checked = parsed.data;
-  const timeoutMs = o?.timeoutMs ?? (checked.op === "start" ? START_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+  const timeoutMs = o?.timeoutMs ?? (checked.op === "start" ? START_TIMEOUT_MS : checked.op === "image" ? IMAGE_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   return new Promise<ContainerResponse>((resolve, reject) => {
     const socket = connect(socketPath);
     let buf = "";
