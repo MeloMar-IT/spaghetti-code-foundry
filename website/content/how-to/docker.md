@@ -1,0 +1,155 @@
+---
+title: "How to use Docker with the Foundry"
+description: "Run each change in one Docker container shared by its steps, or run the Foundry server in Docker. Switch on, images, network, errors."
+slug: docker
+order: 9
+group: "Configure and extend"
+time: "PT30M"
+---
+
+This page is for admins. Docker can be used in two ways, and they do not combine: **run containers** (each run gets its own container, shared by all its steps, started by a service on the host) and **the server in Docker** (the Foundry itself runs in a container, started with Compose). In Compose, `scf containers` refuses to start: "The container service needs a server that runs on the host. It is not available when the Foundry runs in its own container (Compose)." When you are done, you know which one you need and how to set it up.
+
+## Two ways to use Docker
+
+| | Run containers | The server in Docker |
+|---|---|---|
+| What runs in Docker | Each run, in one container shared by its steps | The Foundry server |
+| How you switch it on | `containers.runs` and `scf containers` | `docker compose up -d` |
+| Default | Off | Not used |
+| More | [Run every step in a run container](/guide/#run-every-step-in-a-run-container) | [Run the server in Docker](/guide/#16-run-the-server-in-docker) |
+
+Each run gets its own container, shared by all its steps. The container is removed when the run ends or waits.
+
+## Before you start
+
+For run containers:
+
+- The Foundry is installed on this computer, with the `scf` command and an admin account. See [Install the Foundry](/how-to/install/).
+- Docker Engine or Docker Desktop. `docker version` must show both a Client and a Server part.
+- This computer is not Windows, and the Foundry does not run as root.
+- Disk space: the images stay on the computer. Check what Docker uses with `docker system df`.
+- Memory: a run container may use up to `containers.memory_mb` (default 2048 MB). The queue starts no more runs at once than the memory of this computer divided by `containers.memory_mb`, and the processors divided by `containers.cpus`. With Docker Desktop, give its virtual machine at least that much memory.
+
+For the server in Docker:
+
+- Docker with Compose: `docker compose version` must print a version.
+
+## Steps
+
+These steps switch on run containers. The server in Docker is the last part of this page.
+
+### 1. Check that Docker works
+
+```sh
+docker version
+docker info
+```
+
+Both must answer without an error. If not, start Docker first.
+
+### 2. Start the container service
+
+```sh
+scf containers
+```
+
+It is the only part that talks to Docker. Leave it running in its own terminal. It prints "The container service is listening on …".
+
+### 3. Build the local run image
+
+```sh
+scf images build
+```
+
+It pulls the published base run image and adds Claude Code at the version pinned for this release. It is tagged `scf-run:<version>` and stays on this computer. At the end it says "Built … It stays on this computer and is never pushed." Build it again after each update of the Foundry.
+
+### 4. Switch on run containers
+
+Open **Administration** → **Settings** → **Run containers**, and set **Run every step in a container** to on. Or set it in `config.yaml`:
+
+```yaml
+containers:
+  runs: on
+```
+
+All the settings of this section:
+
+| Setting | In Settings | Default |
+|---|---|---|
+| `containers.runs` | **Run every step in a container** | `off` |
+| `containers.image` | **Run container image** | `node:22-slim` |
+| `containers.allowed_images` | **Allowed repository run images** | none |
+| `containers.memory_mb` | **Memory limit (MB)** | `2048` |
+| `containers.cpus` | **Processor limit** | `2` |
+| `containers.max_minutes` | **Time limit (minutes)** | `120` |
+
+Only flows with `workspace: empty` run in a container. All built-in flows that work on a repository do. A team's run does not.
+
+### 5. Start a change and watch it
+
+Start a change as usual. The run page shows "run container started in N ms" and the image it uses. The run log says "the run image has …" when the tools check passes.
+
+### 6. Switch run containers off
+
+Set **Run every step in a container** to off. Runs that start or resume afterwards run on the host as before. Keep `scf containers` running until the container runs have ended or are waiting.
+
+## The run images
+
+- **Where they come from.** `scf images build` takes the published base run image, `ghcr.io/melomar-it/spaghetti-code-foundry-run-base`, and adds Claude Code. The result is `scf-run:<version>`. It is never pushed.
+- **Which one a run uses.** Leave `containers.image` at `node:22-slim`: that means the local run image. Any other value is used as it is.
+- **Updates.** Build it again after each update. A self-update builds the new image before it switches, and keeps the old version if the build fails.
+- **Removal of old images.** `scf containers` removes old run images that no run needs. It keeps its own version, the two before it, every newer one, the version an update replaced, and every image a run still holds. Each install marks its images with a tag `scf-run-claim:<version>_<install>`. An image nobody marked is never removed: remove it yourself with `docker image rm`.
+- **A run keeps its image** when it resumes, even if the setting or the local image changed.
+- **A repository's own image.** Build it `FROM ghcr.io/melomar-it/spaghetti-code-foundry-run-base:<version>`, add your tools (and `claude` if a flow has Claude steps), and push it to your registry. On the repository's page, name it by its digest in the **Run image** section. Then an admin adds the exact reference to **Allowed repository run images** (`containers.allowed_images`). Without that entry it is not used. The published layers `-run-java`, `-run-python`, `-run-go` and `-run-browser` are other bases, used the same way.
+
+## What a run can reach
+
+- **Credentials.** The container gets the agent sign-ins of the flow's agents, and a read-only GitHub token for the run's repository (none with a personal token or a deploy key). They live in a memory file and are gone with the container. The Claude token is long-lived: rotate it if you think it leaked.
+- **Network.** A run cannot reach the Foundry server, anything else on this computer, or a local model. It reaches only GitHub, the package registries, the hosts of the flow's models and the workspace's `hosts` list. `docker logs scf-<install>-<run id>.egress` lists each refused host.
+- **Package cache.** npm packages are shared after a check. Gradle, Maven and pip use a cache per run, so they download again.
+- **Docker for tests.** Off by default. An admin can allow it per repository, on the repository's page. It also needs an image that has rootless Docker (the default local image does not) and it loosens the sandbox of the run container: no seccomp or AppArmor profile, and the rights to map users. See [Run every step in a run container](/guide/#run-every-step-in-a-run-container).
+
+## When something is wrong
+
+| What you see | What to do |
+|---|---|
+| `The container service did not start: Cannot list the containers: …` | Docker is stopped. Start Docker, then run `scf containers` again. |
+| `` …; start `scf containers` on this computer (and restart it after an upgrade) `` | The service is not running. Start it, or restart it after an upgrade. |
+| `` the run image is not on this computer: …; build it with `scf images build` `` | Run `scf images build`. |
+| `` the container service runs another version (…) than the server (…); restart `scf containers` `` | Restart `scf containers`. |
+| `` the run image has no …; build the local run image with `scf images build`, or set containers.image to an image that has it `` | A tool is missing in the image. Build the local image, or use an image that has the tool. |
+| `the run container ran out of memory` | Raise **Memory limit (MB)**, and the memory of Docker Desktop. |
+| `the run container stopped` | The container was stopped or removed while the step ran. Resume the change. |
+| `a flow with workspace "…" cannot run in a run container yet (only "empty" can); turn containers.runs off to run it` | Use a flow with `workspace: empty`, or switch run containers off. |
+| `this step has its own Docker image, which a run container cannot use; remove sandbox.docker_image for the step or turn containers.runs off` | Remove `sandbox.docker_image` from the step. |
+| `the run image of this repository is not allowed by an administrator: …; an administrator can add it to containers.allowed_images (Settings, Run containers)` | An admin adds the reference to **Allowed repository run images**. |
+| `` the run image of this repository is not built on the base run image: … has no valid com.spaghetti-code-foundry.base-version label; build it FROM ghcr.io/melomar-it/spaghetti-code-foundry-run-base:<version> `` | Build the repository's image `FROM` the base run image. |
+| A step fails on a host | Add the host to the workspace's `hosts` list. |
+| `The container service must not run as root.` | Start `scf containers` as your own user. |
+
+## Run the server in Docker
+
+Nothing has been checked on a real Docker host yet, so check the first start yourself.
+
+1. Get the files of the release: `git clone --branch v<version> https://github.com/MeloMar-IT/spaghetti-code-foundry.git`. Work in that folder. `compose.yaml` builds the image from `images/local/server.Dockerfile`, so `compose.yaml` alone is not enough.
+2. Make the credential key and keep a copy somewhere safe: `openssl rand -hex 32 > scf-credential-key`. Compose reads it as the Docker secret `scf-credential-key`.
+3. Set the version: `echo "SCF_IMAGE_TAG=<version>" > .env`. Use the version of the release, without the `v`.
+4. Start it: `docker compose up -d`. The first start builds the image on this computer: the published image plus Claude Code.
+5. Wait until `docker compose ps` shows `healthy`, then open `http://localhost:4777`.
+6. Make the first admin on the setup page in the browser (`SCF_TRUST_GATEWAY` is set in the Compose file). Or run `docker compose exec scf scf user create --admin`.
+7. To reach it from another computer, keep the port on `127.0.0.1` (`"127.0.0.1:4777:4777"`). Put an HTTPS proxy on the host in front, and add its host name to **Allowed host names** (`server.allowed_hosts`). Never bind the port to `0.0.0.0`. See [Access from other computers](/guide/#access-from-other-computers).
+
+Run containers are not available in this mode. `scf images build` says: "The run image is for runs on the host. In Compose, build the server image instead: docker compose build --pull". For upgrades, backups and going back, see [Run the server in Docker](/guide/#16-run-the-server-in-docker).
+
+## Check that it worked
+
+- Run containers: a new change shows "run container started in N ms" on its run page.
+- The server in Docker: `docker compose ps` shows `healthy`, and `http://localhost:4777` opens.
+
+## Next steps
+
+- [Keep your code and secrets safe](/how-to/safety/)
+- [Fix common problems](/how-to/troubleshoot/)
+- [Run every step in a run container](/guide/#run-every-step-in-a-run-container)
+- [Running in a container](/guide/#running-in-a-container)
+- [The container settings](/guide/#settings-containers)

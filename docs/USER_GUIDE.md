@@ -6349,7 +6349,7 @@ Nothing has been run against a real Docker Engine yet, so check the first run on
 
 The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
 
-- **No Claude Code in the image.** The published server image has Git, `gh` and Codex, but not Claude Code (#1460). A flow's Claude Code steps need Claude Code in the container: the local build in the next part of this work (#1461) adds it back, so until then use Codex steps or a locally built image. The image holds no sign-in, token or key; the agent sign-ins are passed in as described in the run container section above.
+- **Claude Code in the image.** The published server image has Git, `gh` and Codex, but not Claude Code (#1460). The Compose file of chapter 16 builds the server image on this computer from it and adds Claude Code at the version pinned for the release (#1461); that image is never pushed. The image holds no sign-in, token or key; the agent sign-ins are passed in as described in the run container section above.
 - **Health check.** `GET /api/live` needs no session and answers `{"ok":true}` once the server listens; it returns nothing else. `scf live [--port 4777]` calls it on this computer and exits 0 when the server answers, 1 when not. It uses no shell, curl or wget, so the image needs none of them. A container's HEALTHCHECK can run `scf live`.
 - **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
 - **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
@@ -12890,7 +12890,7 @@ Before you start, you need Docker with Compose (`docker compose version` must pr
 
 ### Start
 
-1. Make an empty folder and save the `compose.yaml` of the repository in it.
+1. Get the files of the release (`git clone --branch v<version> https://github.com/MeloMar-IT/spaghetti-code-foundry.git`) and work in that folder. `compose.yaml` builds the image from `images/local/server.Dockerfile`, so keep the folder as it is: `compose.yaml` alone is not enough.
 2. Make the credential key and keep a copy of it somewhere safe:
 
    ```sh
