@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { z } from "zod";
 import type { PolicyDecision } from "../policy/schema.js";
+import { ranInContainer, recordedHead } from "../containers/workspace-record-read.js";
 import { contextBundleRef, contextTotalBytes, hashContextSources } from "../context/bundle.js";
 import { CONTEXT_OMISSION_REASONS, type ContextBundle, type ContextOmissionReason } from "../context/schema.js";
 import type { RunContextCode } from "../engine/run-context.js";
@@ -90,7 +91,9 @@ function pullRequestOf(vars: Record<string, string> | undefined): PullRequestIde
   return pr.success ? pr.data : undefined;
 }
 
-function headCommit(run: Pick<RunSummary, "workdir" | "baseSha">): string | undefined {
+function headCommit(run: Pick<RunSummary, "workdir" | "baseSha" | "containerStarts" | "runDir">): string | undefined {
+  // a run in a run container: HEAD as the server recorded it during the run; no git on the host (#1473)
+  if (ranInContainer(run)) return recordedHead(run.runDir);
   if (!run.baseSha || !run.workdir || !existsSync(run.workdir)) return undefined;
   try {
     return execFileSync("git", ["rev-parse", "HEAD"], { cwd: run.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim();
@@ -160,7 +163,7 @@ export class RunRecorder {
   }
 
   /** The end of one start of the run: its last event until it is started again. */
-  ended(run: Pick<RunSummary, "status" | "state" | "workdir" | "baseSha" | "branch" | "vars">, o: { failedStep?: StepIdentity; cancelledBy?: Actor } = {}): void {
+  ended(run: Pick<RunSummary, "status" | "state" | "workdir" | "baseSha" | "branch" | "vars" | "containerStarts" | "runDir">, o: { failedStep?: StepIdentity; cancelledBy?: Actor } = {}): void {
     this.put(() => {
       switch (run.status) {
         case "succeeded": {

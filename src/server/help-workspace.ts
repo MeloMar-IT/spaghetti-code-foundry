@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { ranInContainer, readWorkspaceRecord, type WorkspaceRecord } from "../containers/workspace-record-read.js";
 import { DiffTimeout, runDiffAsync } from "../engine/diff.js";
 import type { RunSummary } from "../engine/state.js";
-import { readWorkspaceFile, workspaceLog, workspaceStatus, type FileRefusal, type ReadOptions } from "../engine/workspace-read.js";
+import { readWorkspaceFile, readWorkspaceFileNoFollow, workspaceLog, workspaceStatus, type FileRefusal, type ReadOptions, type WorkspaceStatus } from "../engine/workspace-read.js";
 import { GUARD_MAX, guardExcerpt, scrub, type GuardOptions } from "../help/guard.js";
 import { FILE_LINES_MAX, LOG_DEFAULT, STATUS_ENTRIES, TEXT_CHARS, type ReadFileArgs, type ToolCall, type ToolResult, type WorkspaceDiffArgs, type WorkspaceLogArgs } from "../help/tools.js";
 import { EXCERPT_MAX, type Asker, type Source } from "../help/turn.js";
@@ -46,6 +47,17 @@ const oneLine = (s: string): string => s.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ")
 interface Found {
   run: RunSummary;
   dir: string;
+  /** A run that used a run container: status, log and diff come from the record the server wrote during the run (#1473). */
+  container: boolean;
+}
+
+/** The record of a container run, or undefined (also for a run that never had a container). */
+const recordOf = (w: Found): WorkspaceRecord | undefined => (w.container ? readWorkspaceRecord(w.run.runDir) : undefined);
+
+/** The status of the record, in the shape of the live reader; undefined when the record has none. */
+function recordedStatus(rec: WorkspaceRecord | undefined): WorkspaceStatus | undefined {
+  if (!rec?.status) return undefined;
+  return { ...(rec.branch ? { branch: rec.branch } : {}), ...(rec.head ? { head: rec.head } : {}), ...rec.status };
 }
 
 /** The run and its workspace, when this account may see its changes; else the sentence that says why not. */
@@ -64,7 +76,11 @@ async function workspaceOf(ctx: ApiContext, asker: Asker, id: string): Promise<F
   const run = checkedRun(ctx.scheduler, id, admin ? undefined : user.id);
   if (!run) return NOT_FOUND;
   if (changesHidden(run, admin)) return CHANGES_ADMIN_ONLY;
-  return run.workdir && existsSync(join(run.workdir, ".git")) ? { run, dir: run.workdir } : NO_WORKSPACE;
+  if (ranInContainer(run)) {
+    // the look-ups of the record do not need the checkout; only `read_file` does
+    return readWorkspaceRecord(run.runDir) || (run.workdir && existsSync(join(run.workdir, ".git"))) ? { run, dir: run.workdir ?? "", container: true } : NO_WORKSPACE;
+  }
+  return run.workdir && existsSync(join(run.workdir, ".git")) ? { run, dir: run.workdir, container: false } : NO_WORKSPACE;
 }
 
 /** A source of one look-up. The header and the body together are never longer than an excerpt may be. */
@@ -89,8 +105,10 @@ function guardedList(lines: string[], guard: GuardOptions): { text: string; cut:
 }
 
 async function status(call:Extract<WorkspaceCall, { tool: "workspace_status" }>, w: Found, guard: GuardOptions, o: ReadOptions): Promise<ToolResult> {
-  const s = await workspaceStatus(w.dir, o);
+  const rec = recordOf(w);
+  const s = w.container ? recordedStatus(rec) : await workspaceStatus(w.dir, o);
   if (!s) return nothing(CANNOT_READ);
+  const observedAt = rec?.at ?? new Date().toISOString();
   const named = (kind: string) => (c: { status: string; path: string; from?: string }) => `${kind} ${c.status} ${oneLine(c.from ? `${c.from} -> ${c.path}` : c.path)}`;
   const entries = [...s.staged.map(named("staged")), ...s.unstaged.map(named("not staged")), ...s.untracked.map((p) => `new, untracked ${oneLine(p)}`)];
   const all = guardedList([`branch: ${oneLine(s.branch ?? "(none)")}`, `HEAD: ${s.head?.slice(0, 12) ?? "(no commit yet)"}`, ...entries], guard);
@@ -99,19 +117,21 @@ async function status(call:Extract<WorkspaceCall, { tool: "workspace_status" }>,
   const kept = all.text.split("\n").slice(0, 2 + STATUS_ENTRIES);
   const shown = Math.max(0, kept.length - 2);
   const header = `${s.staged.length} staged, ${s.unstaged.length} not staged, ${s.untracked.length} untracked; ${shown} of ${entries.length} entries below.`;
-  const source = sourceOf(call, "The uncommitted files in the workspace of a run", header, kept.join("\n"), new Date().toISOString());
+  const source = sourceOf(call, "The uncommitted files in the workspace of a run", header, kept.join("\n"), observedAt);
   return { note: `Read the status: ${entries.length} uncommitted entries.`, sources: [source] };
 }
 
 async function log(call:Extract<WorkspaceCall, { tool: "workspace_log" }>, w: Found, guard: GuardOptions, o: ReadOptions): Promise<ToolResult> {
   const args: WorkspaceLogArgs = call.args;
-  const commits = await workspaceLog(w.dir, args.n ?? LOG_DEFAULT, o);
+  const rec = recordOf(w);
+  const commits = w.container ? rec?.log?.slice(0, Math.max(1, Math.trunc(args.n ?? LOG_DEFAULT))) : await workspaceLog(w.dir, args.n ?? LOG_DEFAULT, o);
   if (!commits) return nothing(CANNOT_READ);
+  const observedAt = rec?.at ?? new Date().toISOString();
   if (!commits.length) return nothing("The workspace of this run has no commits yet.");
   const all = guardedList(commits.map((c) => `${c.sha} ${c.date} ${oneLine(c.subject)}`), guard);
   if (typeof all === "string") return nothing(all);
   const header = `The last commits, newest first${all.cut ? " (cut to fit)" : ""}.`;
-  const source = sourceOf(call, "The recent commits in the workspace of a run", header, all.text, new Date().toISOString());
+  const source = sourceOf(call, "The recent commits in the workspace of a run", header, all.text, observedAt);
   return { note: `Read ${commits.length} commit(s).`, sources: [source] };
 }
 
@@ -128,6 +148,10 @@ async function diff(call: Extract<WorkspaceCall, { tool: "workspace_diff" }>, w:
   }
   // a one-path request keeps only the sections that name the path (either side), before the cap of the whole diff applies
   const only = path === undefined ? undefined : (patch: string) => patchSections(patch).filter((s) => s.known && (s.oldPath === path || s.newPath === path)).map((s) => s.text).join("");
+  const rec = recordOf(w);
+  // a run in a container is read from its record only; a record with no diff in it could not be read
+  if (w.container && !rec?.diff) return nothing(CANNOT_READ);
+  const observedAt = rec?.at ?? new Date().toISOString();
   const result = await runDiffAsync(w.run, { budgetMs: o.budgetMs ?? DIFF_BUDGET_MS, ...(o.gitBin ? { gitBin: o.gitBin } : {}), ...(only ? { select: only } : {}) });
   let sections = patchSections(result.patch);
   // the last section of a cut patch is not whole
@@ -150,12 +174,13 @@ async function diff(call: Extract<WorkspaceCall, { tool: "workspace_diff" }>, w:
   const body = cutAtLines(g.text, TEXT_CHARS);
   const header = `Changes of ${kept.length} file(s) since the run started${body.cut ? " (cut to fit)" : ""}.${left}${wasCut}`;
   const title = path === undefined ? "What a run changed" : "What a run changed in one file";
-  return { note: `Read the diff of ${kept.length} file(s).${left}`, sources: [sourceOf(call, title, header, body.text, new Date().toISOString())] };
+  return { note: `Read the diff of ${kept.length} file(s).${left}`, sources: [sourceOf(call, title, header, body.text, observedAt)] };
 }
 
 async function file(call: Extract<WorkspaceCall, { tool: "read_file" }>, w: Found, guard: GuardOptions, o: ReadOptions): Promise<ToolResult> {
   const args: ReadFileArgs = call.args;
-  const read = await readWorkspaceFile(w.dir, args.path, o);
+  // a container run's workspace was written by the agent: one no-follow reader in this process (#1473)
+  const read = w.container ? readWorkspaceFileNoFollow(w.dir, args.path) : await readWorkspaceFile(w.dir, args.path, o);
   if (read.kind === "refused") return nothing(REFUSED_FILE[read.why]);
   // the whole file is guarded first; lines are picked from the cleaned text only, and only when no line was joined
   const whole = guardExcerpt(read.text, guard);

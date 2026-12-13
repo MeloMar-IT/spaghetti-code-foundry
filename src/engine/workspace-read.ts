@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { GUARD_MAX } from "../help/guard.js";
 import { checkWorkspacePath, isInside, isSecretName } from "../help/workspace-paths.js";
+import { readInside, type InsideHook } from "./no-follow-read.js";
+import { parseChanges, parseLog, type Change, type Commit } from "./workspace-parse.js";
+
+export { parseChanges, parseLog, type Change, type Commit };
 import { allowedGitCall, cleanEnv, DiffTimeout, gitPlace, makeAsyncGit } from "./diff.js";
 
 /**
@@ -97,34 +101,12 @@ async function withPrivate<T>(dir: string, o: ReadOptions, use: (p: Private) => 
   }
 }
 
-export interface Change {
-  /** The letter of git: A, M, D, R, C, T or U. */
-  status: string;
-  path: string;
-  /** The old name of a rename or a copy. */
-  from?: string;
-}
-
 export interface WorkspaceStatus {
   branch?: string;
   head?: string;
   staged: Change[];
   unstaged: Change[];
   untracked: string[];
-}
-
-/** The records of `--name-status -z`. */
-function changes(out: string): Change[] {
-  const parts = out.split("\0");
-  const list: Change[] = [];
-  for (let i = 0; i + 1 < parts.length; ) {
-    const status = (parts[i++] ?? "").slice(0, 1);
-    if (status === "R" || status === "C") {
-      const from = parts[i++] ?? "";
-      list.push({ status, from, path: parts[i++] ?? "" });
-    } else list.push({ status, path: parts[i++] ?? "" });
-  }
-  return list;
 }
 
 /** What is not committed in the workspace. Undefined when it could not be read; throws `DiffTimeout` when too slow. */
@@ -135,9 +117,9 @@ export async function workspaceStatus(dir: string, o: ReadOptions = {}): Promise
       const diff = ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--name-status", "-z"];
       // a repository without a commit has no HEAD to compare with: every file of the index is new
       const staged = head
-        ? changes(await git(dir, ["diff", "--cached", ...diff, head], env))
+        ? parseChanges(await git(dir, ["diff", "--cached", ...diff, head], env))
         : (await git(dir, ["ls-files", "-z", "--cached"], env)).split("\0").filter(Boolean).map((path) => ({ status: "A", path }));
-      const unstaged = changes(await git(dir, ["diff", ...diff], env));
+      const unstaged = parseChanges(await git(dir, ["diff", ...diff], env));
       const untracked = (await git(dir, ["ls-files", "-z", "--others", "--exclude-standard", ...(exclude ? [`--exclude-from=${exclude}`] : [])], env)).split("\0").filter(Boolean);
       return { ...(branch ? { branch } : {}), ...(head ? { head } : {}), staged, unstaged, untracked };
     });
@@ -147,12 +129,6 @@ export async function workspaceStatus(dir: string, o: ReadOptions = {}): Promise
   }
 }
 
-export interface Commit {
-  sha: string;
-  date: string;
-  subject: string;
-}
-
 /** The last `n` commits of HEAD, newest first; none when there is no commit yet. Fails like `workspaceStatus`. */
 export async function workspaceLog(dir: string, n: number, o: ReadOptions = {}): Promise<Commit[] | undefined> {
   try {
@@ -160,10 +136,7 @@ export async function workspaceLog(dir: string, n: number, o: ReadOptions = {}):
       if (!head) return [];
       const count = Math.max(1, Math.trunc(n));
       const out = await git(dir, ["log", "--no-color", "--no-decorate", "--no-show-signature", "--no-mailmap", `--max-count=${count}`, "--date=iso-strict", "--format=%h%x1f%ad%x1f%s%x1e", head], env);
-      return out.split("\x1e").map((r) => r.replace(/^\n/, "")).filter(Boolean).map((r) => {
-        const [sha = "", date = "", ...subject] = r.split("\x1f");
-        return { sha, date, subject: subject.join(" ") };
-      });
+      return parseLog(out);
     });
   } catch (e) {
     if (e instanceof DiffTimeout) throw e;
@@ -259,4 +232,19 @@ export async function readWorkspaceFile(dir: string, rel: string, o: ReadOptions
   } catch {
     return { kind: "refused", why: "outside" };
   }
+}
+
+/**
+ * `readWorkspaceFile` for the workspace of a run in a run container (#1473): the one no-follow reader (`readInside`), in this
+ * process, with the same refusals. The agent can write the folder, so a link it planted never leads the server out of it.
+ */
+export function readWorkspaceFileNoFollow(dir: string, rel: string, hook?: InsideHook): FileRead {
+  const asked = checkWorkspacePath(rel);
+  if (!asked.ok) return { kind: "refused", why: asked.why === "secret" ? "secret" : "outside" };
+  const read = readInside(dir, rel, FILE_BYTES_MAX, hook);
+  if (!read.ok) return { kind: "refused", why: read.why === "too-large" ? "too-large" : "outside" };
+  // the name rule also counts for the file a link leads to
+  if (isSecretName(read.rel)) return { kind: "refused", why: "secret" };
+  if (read.bytes.includes(0)) return { kind: "refused", why: "binary" };
+  return { kind: "text", text: read.bytes.toString("utf8") };
 }

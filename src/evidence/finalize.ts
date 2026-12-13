@@ -2,8 +2,9 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { ranInContainer, recordedBase, recordedCommitPatch } from "../containers/workspace-record-read.js";
 import { redactText, secretRedactor, type Redactor } from "../credentials/redact.js";
-import { cleanEnv, SAFE_OPTIONS } from "../engine/diff.js";
+import { cleanEnv, pathsBaseOf, SAFE_OPTIONS } from "../engine/diff.js";
 import { appendLiveLog, type RunSummary } from "../engine/state.js";
 import { canonicalHash, canonicalJson } from "./canonical.js";
 import { readEvidenceChain, splitEvidenceLines } from "./chain.js";
@@ -54,14 +55,15 @@ function once<T>(values: T[]): T[] {
  * `terminalHash`: the hash of the last event; `diff`: the stored diff, when one was made.
  * Throws NotFinalizable when the events are not those of a whole run that ended.
  */
-export function buildRunEvidence(events: readonly EvidenceEvent[], o: { terminalHash: string; flowSha256: string; finalizedAt: string; diff?: ArtifactRef }): RunEvidence {
+export function buildRunEvidence(events: readonly EvidenceEvent[], o: { terminalHash: string; flowSha256: string; finalizedAt: string; diff?: ArtifactRef; base?: string }): RunEvidence {
   const last = events.at(-1);
   const status = terminalStatus(events);
   if (!last || !status) throw new NotFinalizable("the events do not end with the end of the run");
   const created = events.find((e) => e.type !== "run.queued");
   if (created?.type !== "run.created") throw new NotFinalizable("the events do not begin with the start of the run: it was made before evidence existed", true);
   const started = events.find((e) => e.type === "run.started");
-  const base = started?.type === "run.started" ? started.base : undefined;
+  // a run in a run container starts with an empty workspace, so its `run.started` has no base: the caller passes the base the record holds (#1473)
+  const base: { commit: string; repository?: string; branch?: string } | undefined = o.base ? { commit: o.base } : started?.type === "run.started" ? started.base : undefined;
   const final = last.type === "run.completed" ? last.final : undefined;
   const pullRequest = last.type === "run.completed" ? last.pullRequest : undefined;
   const where = final ?? base;
@@ -136,9 +138,17 @@ const DIFF_TIMEOUT_MS = 3_000;
  * Undefined (and no file) when there is nothing to compare, the workspace is gone, or git fails, takes too long or
  * gives more than 20 MB. The same two commits give the same file.
  */
-export function storeRunDiff(run: Pick<RunSummary, "runDir" | "workdir">, base: string | undefined, final: string | undefined, gitBin = "git"): ArtifactRef | undefined {
+export function storeRunDiff(run: Pick<RunSummary, "runDir" | "workdir" | "containerStarts">, base: string | undefined, final: string | undefined, gitBin = "git"): ArtifactRef | undefined {
   const file = join(run.runDir, EVIDENCE_DIFF_FILE);
   try {
+    if (ranInContainer(run)) {
+      // a run in a run container: the patch the server recorded during the run; no git on the host, and the checkout need not be there (#1473)
+      const recorded = recordedCommitPatch(run.runDir, base, final);
+      if (recorded === undefined) throw new Error("nothing to compare");
+      const kept = redactText(recorded);
+      writeWhole(file, kept);
+      return artifactRef("diff", EVIDENCE_DIFF_FILE, kept, false);
+    }
     if (!base || !final || !run.workdir || !existsSync(run.workdir)) throw new Error("nothing to compare");
     const patch = execFileSync(gitBin, [...SAFE_OPTIONS, "diff", "--no-ext-diff", "--no-textconv", "--no-color", base, final, "--"], {
       cwd: run.workdir,
@@ -214,7 +224,9 @@ export function finalizeRunEvidence(run: RunSummary, o: FinalizeOptions = {}): F
     // a stream that stopped after a failed write has no end event: such a run has no manifest
     if (!status || !chain.terminalHash) throw new NotFinalizable("the events do not end with the end of the run");
     if (status !== run.status) throw new NotFinalizable("the events end in another status than the run");
-    const first = buildRunEvidence(chain.events, { terminalHash: chain.terminalHash, flowSha256: flowDefinitionHash(run.flowDef), finalizedAt: chain.events.at(-1)!.time });
+    // the base of a run in a container is the one the record was made from (validated there), else the run's own
+    const containerBase = ranInContainer(run) ? recordedBase(run.runDir, pathsBaseOf(run)) : undefined;
+    const first = buildRunEvidence(chain.events, { terminalHash: chain.terminalHash, flowSha256: flowDefinitionHash(run.flowDef), finalizedAt: chain.events.at(-1)!.time, ...(containerBase ? { base: containerBase } : {}) });
     const diff = storeRunDiff(run, first.git.base, first.git.final, o.gitBin);
     // never before the end of the run, also when the clock was set back in between
     const now = (o.now ?? (() => new Date()))().getTime();

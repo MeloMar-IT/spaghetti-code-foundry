@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import { codexSandbox, stepToolSettings } from "./agents/tool-gate.js";
 import type { Config } from "./config.js";
+import { ranInContainer, readRecordedPatch, readWorkspaceRecord } from "./containers/workspace-record-read.js";
+import { readInside } from "./engine/no-follow-read.js";
 import type { RunSummary } from "./engine/state.js";
 import { REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS, repoToolOf } from "./engine/repo-request.js";
 import { readEvidenceChain, splitEvidenceLines, type ChainFault } from "./evidence/chain.js";
@@ -144,7 +146,7 @@ const listed = (items: string[]): string => items.slice(0, 10).join(", ") + (ite
 
 // ---- reading ----
 
-type RunLike = Pick<RunSummary, "runId" | "runDir" | "flowDef" | "toolProfile" | "outputs"> & Partial<Pick<RunSummary, "repo" | "workdir" | "history" | "heldContent" | "status" | "waiting">>;
+type RunLike = Pick<RunSummary, "runId" | "runDir" | "flowDef" | "toolProfile" | "outputs"> & Partial<Pick<RunSummary, "repo" | "workdir" | "history" | "heldContent" | "status" | "waiting" | "containerStarts">>;
 
 /** Reads the uncommitted and new files of a workspace (the stored diff holds only the commits). Injected by tests. */
 export type WorkspaceReader = (workdir: string, max: number) => ScanSink;
@@ -278,6 +280,29 @@ function scanFile(path: string, source: string, max: number, sink: ScanSink): vo
   }
 }
 
+/**
+ * `readWorkspaceFiles` for a run that used a run container (#1473): the recorded run diff, and the recorded untracked files read
+ * through the one no-follow reader. No git runs. Without a record, a diff or a status the workspace is unscannable: a missing status
+ * means the list of new files is not known. Never throws.
+ */
+export function recordedWorkspaceFiles(run: Pick<RunSummary, "runDir" | "workdir">, max: number): ScanSink {
+  const missing: ScanSink = { texts: [], unscannable: [{ source: "workspace", why: "missing" }] };
+  const rec = readWorkspaceRecord(run.runDir);
+  if (!rec?.diff || !rec.status) return missing;
+  const patch = readRecordedPatch(run.runDir, rec.diff.file, rec.diff.sha256, max);
+  if (patch === undefined) return { texts: [], unscannable: [{ source: "workspace", why: "unreadable" }] };
+  const sink: ScanSink = { texts: [{ source: "workspace diff", text: patch }], unscannable: [] };
+  // a cut diff has a part nobody scanned
+  if (rec.diff.truncated) sink.unscannable.push({ source: "workspace diff", why: "too-big" });
+  for (const name of rec.status.untracked) {
+    const source = `workspace/${name}`;
+    const read = run.workdir ? readInside(run.workdir, name, max) : undefined;
+    if (read?.ok) sink.texts.push({ source, text: read.bytes.toString("utf8") });
+    else sink.unscannable.push({ source, why: read?.why === "outside" ? "not-a-file" : read?.why === "too-large" ? "too-big" : "missing" });
+  }
+  return sink;
+}
+
 /** The uncommitted changes and the new (not ignored) files of a workspace. Reads git; never throws. */
 export function readWorkspaceFiles(workdir: string, max: number): ScanSink {
   const sink: ScanSink = { texts: [], unscannable: [] };
@@ -315,7 +340,11 @@ function readOutput(run: RunLike, manifest: RunEvidence | undefined, max: number
   else if (manifest.git.base && manifest.git.final && manifest.git.base !== manifest.git.final) input.unscannable.push({ source: "diff", why: "missing" });
 
   // the workspace: uncommitted and new files, which the stored diff does not hold
-  if (!run.workdir) input.unscannable.push({ source: "workspace", why: "missing" });
+  if (ranInContainer(run)) {
+    const ws = recordedWorkspaceFiles(run, max);
+    input.texts.push(...ws.texts);
+    input.unscannable.push(...ws.unscannable);
+  } else if (!run.workdir) input.unscannable.push({ source: "workspace", why: "missing" });
   else {
     const ws = readWorkspace(run.workdir, max);
     input.texts.push(...ws.texts);

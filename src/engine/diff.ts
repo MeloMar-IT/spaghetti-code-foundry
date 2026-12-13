@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { ranInContainer, recordedRunDiff } from "../containers/workspace-record-read.js";
 import { isSafeRelativePath } from "../evidence/identity.js";
 import type { RunSummary } from "./state.js";
 import { compareCodeUnits } from "../code-unit-order.js";
@@ -109,6 +110,8 @@ function baseOf(s: RunSummary, cwd: string, git: Git): string | undefined {
  * monitor of the workspace is read or run, and the run's own index and repository are untouched.
  */
 export function runDiff(s: RunSummary, opts: DiffOptions = {}): { base?: string; stat: string; patch: string; truncated: boolean } {
+  // a run that used a run container is read from its record: the server never runs git on that workspace (#1473)
+  if (ranInContainer(s)) return recordedRunDiff(s.runDir);
   const cwd = s.workdir;
   if (!cwd || !existsSync(join(cwd, ".git"))) return { stat: "", patch: "", truncated: false };
   const git = makeGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS);
@@ -151,11 +154,53 @@ export interface DiffResult {
  * `select` takes the wanted part of the patch before the cap applies, so a small file is not lost behind a large one.
  * Every git call goes through `allowedGitCall`.
  */
-export async function runDiffAsync(s: RunSummary, opts: DiffOptions & { select?: (patch: string) => string } = {}): Promise<DiffResult> {
+export async function runDiffAsync(s: RunSummary, opts: LiveDiffOptions = {}): Promise<DiffResult> {
+  // a run that used a run container is read from its record, unless the caller names the git of the container (the recorder, #1473)
+  if (ranInContainer(s) && !opts.via) return recordedRunDiff(s.runDir, opts.select);
+  return liveRunDiffAsync(s, opts);
+}
+
+export interface LiveDiffOptions extends DiffOptions {
+  select?: (patch: string) => string;
+  /** The git of the run container: the diff is collected there (the recorder only). */
+  via?: PathsGit;
+  signal?: AbortSignal;
+}
+
+/** The diff of a run in a run container, collected in the container (#1473). Its base is the paths base: a run container starts with an empty workspace. */
+async function viaRunDiff(s: RunSummary, cwd: string, opts: LiveDiffOptions, via: PathsGit): Promise<DiffResult> {
+  const none: DiffResult = { stat: "", patch: "", truncated: false };
+  const run = via.make(opts.budgetMs ?? BUDGET_MS, opts.signal);
+  const git = (dir: string, args: string[], extra?: Record<string, string>): Promise<string> =>
+    allowedGitCall(gitPlace(args, extra), args) ? run(dir, args, extra) : Promise.reject(new Error("this git call is not allowed"));
+  const base = pathsBaseOf(s) ?? s.baseSha;
+  if (!base) return none;
+  const head = (await git(cwd, ["rev-parse", "HEAD"])).trim();
+  const objects = (await git(cwd, ["rev-parse", "--git-path", "objects"])).trim();
+  const format = (await git(cwd, ["rev-parse", "--show-object-format"])).trim();
+  if (format !== "sha1" && format !== "sha256") throw new Error("the repository uses an object format the diff does not know");
+  const priv = await via.privateFolder(run, cwd, objects, format);
+  try {
+    await git(cwd, ["read-tree", head], priv.env);
+    await git(cwd, ["add", "-A"], priv.env);
+    const cached = ["diff", "--cached", "--no-ext-diff", "--no-textconv"];
+    const stat = await git(cwd, [...cached, "--stat", base], priv.env);
+    let patch = await git(cwd, [...cached, "--no-color", base], priv.env);
+    if (opts.select) patch = opts.select(patch);
+    const truncated = patch.length > MAX_DIFF;
+    if (truncated) patch = patch.slice(0, MAX_DIFF);
+    return { base, stat, patch, truncated };
+  } finally {
+    await priv.remove();
+  }
+}
+
+async function liveRunDiffAsync(s: RunSummary, opts: LiveDiffOptions): Promise<DiffResult> {
   const cwd = s.workdir;
   const none: DiffResult = { stat: "", patch: "", truncated: false };
   if (!cwd || !existsSync(join(cwd, ".git"))) return none;
-  const run = makeAsyncGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS);
+  if (opts.via) return viaRunDiff(s, cwd, opts, opts.via);
+  const run = makeAsyncGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS, opts.signal);
   const git = (dir: string, args: string[], extra?: Record<string, string>): Promise<string> =>
     allowedGitCall(gitPlace(args, extra), args) ? run(dir, args, extra) : Promise.reject(new Error("this git call is not allowed"));
   let base = s.baseSha || undefined;
