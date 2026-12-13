@@ -292,7 +292,8 @@ describe("runSonarScan: what goes wrong", () => {
   it("a hanging scanner and its children are stopped at the limit, before the folder goes", async () => {
     script("sonar-scanner", 'mkdir -p .scannerwork; sleep 60 & echo $! > "$PIDS"; echo $$ >> "$PIDS"; wait');
     const pids = join(tmp, "pids");
-    const lines = await runSonarScan(input({ scanMs: 300, env: { PATH: `${bin}:${process.env.PATH ?? ""}`, PIDS: pids } }));
+    // long enough for a Mac to start a new script (it takes more than 300 ms there); the scanner sleeps far longer
+    const lines = await runSonarScan(input({ scanMs: 5000, env: { PATH: `${bin}:${process.env.PATH ?? ""}`, PIDS: pids } }));
     notScanned("the scanner ran too long and was stopped");
     expect(lines.at(-1)).toContain("NOT SCANNED");
     expect(existsSync(join(work, ".scannerwork"))).toBe(false);
