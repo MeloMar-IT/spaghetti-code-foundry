@@ -128,10 +128,29 @@ describe("ensureSonarProject", () => {
       return { ok: true as const, existed: false };
     };
     const made = await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "found" });
-    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "unknown" })).toEqual(made);
-    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: () => Promise.reject(new Error("no")) })).toEqual(made);
+    const stored = readSonarProjects()[rec.id];
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "unknown" })).toEqual({ ...made, unverified: true });
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: () => Promise.reject(new Error("no")) })).toEqual({ ...made, unverified: true });
+    expect(readSonarProjects()[rec.id]).toEqual(stored);
     expect(makes).toBe(1);
     expect(logs).toContain(`sonar: project ${rec.id} not checked`);
+  });
+
+  it("checks again on the next call after an unverified one", async () => {
+    const rec = add();
+    let makes = 0;
+    const create = async () => {
+      makes++;
+      return { ok: true as const, existed: false };
+    };
+    await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "found" });
+    expect(await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "unknown" })).toHaveProperty("unverified", true);
+    const again = await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "found" });
+    expect(again).not.toHaveProperty("unverified");
+    const remade = await ensureSonarProject(rec, cfg(fake.base), { log, create, find: async () => "missing" });
+    expect(remade).toMatchObject({ state: "created" });
+    expect(remade).not.toHaveProperty("unverified");
+    expect(makes).toBe(2);
   });
 
   /** A folder where the temporary file goes: the save fails. */

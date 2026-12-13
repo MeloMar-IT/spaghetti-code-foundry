@@ -97,8 +97,12 @@ export interface EnsureOptions {
   find?: (url: string, key: string, log?: Log, opts?: SonarCheckOptions) => Promise<SonarProjectFound>;
 }
 
-/** `notSaved`: this call's result could not be written to `sonar-projects.json`; the next call tries again. */
-export type SonarEnsureResult = SonarProjectView & { notSaved?: true };
+/**
+ * `notSaved`: this call's result could not be written to `sonar-projects.json`; the next call tries again.
+ * `unverified`: a project recorded as made could not be checked on the server (timeout, refused token, server down). The
+ * record is kept and the next call checks again.
+ */
+export type SonarEnsureResult = SonarProjectView & { notSaved?: true; unverified?: true };
 
 const inFlight = new Map<string, Promise<SonarEnsureResult>>();
 const background = new Set<Promise<unknown>>();
@@ -152,7 +156,10 @@ export async function ensureSonarProject(rec: RepoRecord, config: SonarConfig, o
       } catch {
         found = "unknown";
       }
-      if (found === "unknown") log?.(`sonar: project ${rec.id} not checked`);
+      if (found === "unknown") {
+        log?.(`sonar: project ${rec.id} not checked`);
+        return { ...entryView(stored), unverified: true };
+      }
       if (found !== "missing") return entryView(stored);
       log?.(`sonar: project ${rec.id} missing on the server, making it again`);
     }

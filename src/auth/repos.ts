@@ -180,16 +180,10 @@ export function upgradeReposV1(f: z.infer<typeof FileV1>, added: string): RepoFi
 /** The shape of version 1 of repos.json. */
 export const ReposFileV1Schema = FileV1;
 
-/** A record as `repos.json` holds it: without the SonarQube switch, which an older version could not read. */
-function withoutSonar(r: RepoRecord): RepoRecord {
-  if (r.settings?.sonar === undefined) return r;
-  const { settings, ...rest } = r;
-  const { sonar: _s, ...others } = settings;
-  return Object.keys(others).length ? { ...rest, settings: others } : rest;
-}
-
 /**
- * Writes the records and the SonarQube switch (two files). Only inside withAuthLock. First the switch file gets the new ids
+ * Writes the records and the SonarQube switch (two files). Only inside withAuthLock. During the #1409 transition the switch
+ * is in both files: the inline `settings.sonar: "off"` is for the #1223 build, which reads only `repos.json`, and goes after
+ * one release (then map the records through a function that drops `settings.sonar`). First the switch file gets the new ids
  * and keeps its old ones, then the records are written, then the old ids are dropped. So a stop or a failed write between
  * the files never turns SonarQube on.
  */
@@ -197,7 +191,7 @@ function save(repos: RepoRecord[]): void {
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
-  writeJsonFile(reposPath(), { version: 2, repos: repos.map(withoutSonar) });
+  writeJsonFile(reposPath(), { version: 2, repos });
   try {
     writeSonarOffLocked(off);
   } catch (e) {
@@ -206,6 +200,24 @@ function save(repos: RepoRecord[]): void {
     console.error("sonar: sonar-off.json not cleaned up");
   }
 }
+/**
+ * Adds the inline `settings.sonar: "off"` to the records that only `sonar-off.json` lists (an #1350 install, or a write that
+ * was cut off between the two files), so a rollback to the #1223 build keeps them off. Run at start-up. Idempotent: it
+ * writes nothing when every listed record already has the field. Returns true when it wrote. Throws a StoreError when
+ * the write fails; the records are then unchanged and the next start tries again.
+ */
+export function backfillSonarSwitch(): boolean {
+  return withAuthLock(() => {
+    const stored = readStored();
+    const off = readSonarOff();
+    const needs = (r: RepoRecord) => off.has(r.id) && r.settings?.sonar !== "off";
+    if (!stored.repos.some(needs)) return false;
+    const repos = stored.repos.map((r) => (needs(r) ? { ...r, settings: { ...r.settings, sonar: "off" as const } } : r));
+    writeJsonFile(reposPath(), { version: 2, repos });
+    return true;
+  });
+}
+
 const keyOfRecord = (r: RepoRecord) => tryParseRepoUrl(r.url)?.key ?? r.url;
 const pathOfRecord = (r: RepoRecord) => r.url.replace(/^https:\/\/github\.com\//, "");
 
