@@ -6360,7 +6360,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
   - `SCF_TRUST_GATEWAY=<IPv4 address>` trusts that address instead. Use it when the traffic comes from another address, for example on Docker Desktop, where the gateway may not be the source.
   - Any other value is ignored, and the start log says why.
   - The start log names the trusted address, or says that the published port is not trusted.
-- **Only this computer.** The port must be bound to `127.0.0.1` on the host. **Warning:** with the trust set, anyone who can reach the published port is treated as this computer, so binding it to another address (`0.0.0.0`, a LAN address, or a bare `4777:4777`) exposes the Foundry to other computers without HTTPS, and passwords and session cookies cross the network unencrypted. Only do it on a network you trust. To serve other computers, put an HTTPS proxy on the host in front (see "Access from other computers"). The proxy reaches the Foundry through the published port, so its requests come from the gateway too and need `SCF_TRUST_GATEWAY`. This setup has not been tried on a real Docker host yet.
+- **Only this computer.** The port must be bound to `127.0.0.1` on the host. **Warning:** with the trust set, anyone who can reach the published port is treated as this computer, so binding it to another address (`0.0.0.0`, a LAN address, or a bare `4777:4777`) exposes the Foundry to other computers without HTTPS, and passwords and session cookies cross the network unencrypted. Only do it on a network you trust. To serve other computers, put an HTTPS proxy on the host in front (see "Access from other computers"). The proxy reaches the Foundry through the published port, so its requests come from the gateway too and need `SCF_TRUST_GATEWAY`. Also add the host name the proxy serves to the allowed host names (`server.allowed_hosts`, or **Allowed host names** in Settings → Network), or the proxy's `Host` header is refused with `forbidden host`. This setup has not been tried on a real Docker host yet.
 - **First admin.** With `SCF_TRUST_GATEWAY` set, create the admin on the setup page in the browser. Without it, run `docker compose exec <service> scf user create --admin` (replace `<service>` with the Compose service name). Without the variable the browser cannot use the published port at all: every request answers `HTTPS required`, unless `allow_insecure_http` is on.
 - **Compose example.** The default binds the port to this computer only:
 
@@ -6374,7 +6374,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
         - SCF_TRUST_GATEWAY=1       # browser access from this computer, without HTTPS
   ```
 
-  Then open `http://localhost:4777`. Remove the `SCF_TRUST_GATEWAY` line to refuse the browser until you set up an HTTPS proxy that the trust rule covers; the admin is then made with `docker compose exec`.
+  Then open `http://localhost:4777`. Remove the `SCF_TRUST_GATEWAY` line to refuse every browser request that comes through the published port (`HTTPS required`); the admin is then made with `docker compose exec`. Without the line, a proxy's forwarded HTTPS is not believed either, so keep the line when an HTTPS proxy on the host must reach the Foundry.
 
 ---
 
