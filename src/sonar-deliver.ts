@@ -92,6 +92,21 @@ export interface FixReportView {
   excepted: SonarListedFinding[];
   dropped: SonarListedFinding[];
   open: SonarListedFinding[];
+  /** The entries added to docs/SONAR_EXCEPTIONS.md in this run. A report of an older version has none. */
+  added: { rule: string; file: string; line?: number }[];
+}
+
+function parseAdded(v: unknown): FixReportView["added"] | undefined {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) return undefined;
+  const out: FixReportView["added"] = [];
+  for (const raw of v as unknown[]) {
+    if (!isSonarObject(raw) || typeof raw.rule !== "string" || typeof raw.file !== "string") return undefined;
+    const { line } = raw;
+    if (line !== undefined && !(isCount(line) && line > 0)) return undefined;
+    out.push({ rule: raw.rule, file: raw.file, ...(line === undefined ? {} : { line }) });
+  }
+  return out;
 }
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -134,8 +149,9 @@ export function parseFixReport(text: string): FixReportView | undefined {
   const excepted = parseList(doc.excepted, true);
   const dropped = parseList(doc.dropped, true);
   const open = parseList(doc.open, true);
-  if (!fixedC || !droppedC || !openC || !exceptedC || !fixed || !excepted || !dropped || !open) return undefined;
-  return { ended, branch, base, head, rounds, counts: { fixed: fixedC, dropped: droppedC, open: openC, excepted: exceptedC }, fixed, excepted, dropped, open };
+  const added = parseAdded(doc.added);
+  if (!fixedC || !droppedC || !openC || !exceptedC || !fixed || !excepted || !dropped || !open || !added) return undefined;
+  return { ended, branch, base, head, rounds, counts: { fixed: fixedC, dropped: droppedC, open: openC, excepted: exceptedC }, fixed, excepted, dropped, open, added };
 }
 
 /** The marker that starts the fix part of sonar.md: everything after it is replaced by a repeat. */
@@ -182,6 +198,13 @@ export function renderFixSection(report: FixReportView | undefined, d: Delivery,
   out.push("", `Fixed: ${parts(report.counts.fixed)}`, `Still open: ${parts(countBy(open))}`);
   const left = sum(report.counts.excepted);
   if (left > 0) out.push(`Left as SonarQube is wrong (Claude and Codex agree): **${left}**`);
+  if (report.added.length > 0) {
+    out.push("", `**Added to \`docs/SONAR_EXCEPTIONS.md\`** (${d.state === "delivered" ? "delivered" : "kept local, not delivered"})`, "");
+    for (const a of report.added.slice(0, LIST_MAX)) {
+      out.push(`- \`${safeText(a.rule, undefined, 100)}\` — \`${safeText(a.file, undefined, 200)}${a.line ? `:${a.line}` : ""}\``);
+    }
+    if (report.added.length > LIST_MAX) out.push(`- … and ${report.added.length - LIST_MAX} more`);
+  }
   if (open.length > 0) {
     const where = d.state === "delivered" ? "fixes delivered" : "fixes kept local, not delivered";
     out.push("", `**Still open** (${where})`, "");

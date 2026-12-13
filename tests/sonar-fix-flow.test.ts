@@ -69,7 +69,7 @@ afterEach(() => {
 const loop = (severity = "Blocker", key = "B1"): Flow => {
   const shipped = loadFlow("release-daily", root).flow;
   const shell = (id: string, run: string) => ({ id, type: "shell", run });
-  const findings = JSON.stringify({ version: 1, findings: [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad" }] });
+  const findings = JSON.stringify({ version: 1, findings: [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad", security: false }] });
   return parseFlow(
     JSON.stringify({
       name: "release-daily",
@@ -98,7 +98,7 @@ const start = (claudeBin?: string, flow: Flow = loop()) =>
 
 /** A finding that the new scan still lists. */
 const stillListed = (impact: string, key: string) => {
-  fake.findings[impact] = { issues: [{ key, rule: "ts:S1", component: "p:a.ts", line: 1, message: "bad", impacts: [{ severity: impact }] }] };
+  fake.findings[impact] = { issues: [{ key, rule: "ts:S1", component: "scf-repo-r1:a.ts", line: 1, message: "bad", impacts: [{ severity: impact }] }] };
   fake.findings.ALL = { total: 1, issues: [] };
 };
 const idsOf = (s: { history: { id: string }[] }, id: string) => s.history.filter((h) => h.id === id);
@@ -121,12 +121,16 @@ describe("a claim that SonarQube is wrong", () => {
     expect(idsOf(s, "sonar_fix_opinion")[0]?.output).toContain("OPINION: AGREE");
     const entry = git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:docs/SONAR_EXCEPTIONS.md`);
     expect(entry).toContain("- Key: `M1`");
+    expect(entry).toContain("- File: `a.ts`");
+    expect(entry).toMatch(/^- Fingerprint: `[0-9a-f]{64}`$/m);
+    expect(entry).toMatch(/^- Date: \d{4}-\d{2}-\d{2}$/m);
     expect(entry).toContain("- Claude: false positive");
     expect(entry).toContain("- Codex: the check is made elsewhere.");
     expect(idsOf(s, "sonar_fix_end")[0]?.output).toContain("1 left as SonarQube is wrong");
     const report = JSON.parse(readFileSync(join(s.runDir, "sonar-fix.json"), "utf8")) as { excepted: { key: string }[]; counts: { excepted: Record<string, number> } };
     expect(report.excepted.map((x) => x.key)).toEqual(["M1"]);
     expect(report.counts.excepted.Medium).toBe(1);
+    expect((report as { added?: unknown }).added).toEqual([{ rule: "ts:S1", file: "a.ts", line: 1 }]);
     expect(fake.requests.filter((r) => r.method !== "GET")).toEqual([]);
     expect(git(s.workdir!, "symbolic-ref", "--short", "HEAD")).toBe("develop");
   });

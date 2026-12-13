@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { loadFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { agreedFileContent, EXCEPTIONS_PATH, withExceptions, type SonarException } from "../src/sonar-exceptions.js";
+import { agreedFileContent, codeFingerprint, EXCEPTIONS_PATH, SECURITY_REASON, withExceptions, type SonarException } from "../src/sonar-exceptions.js";
 import { CLAIMS_MAX, FIX_ROUNDS } from "../src/sonar-fix.js";
 
 // The claim steps of the SonarQube fix loop (#1405): each runs alone on a real git checkout. The loop as a whole is in tests/sonar-fix-flow.test.ts.
@@ -17,9 +17,23 @@ let outputs: Map<string, string>;
 
 const git = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
 const IDENTITY = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
-const finding = (key: string, severity: string) => ({ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad" });
+// the component of SonarQube is "<project key>:<path>"; the code of a.ts is one line
+const finding = (key: string, severity: string, over: Record<string, unknown> = {}) => ({ key, severity, rule: "ts:S1", path: "p:a.ts", line: 1, message: "bad", security: false, ...over });
 const findingsFile = (...findings: unknown[]) => JSON.stringify({ version: 1, projectKey: "p", branch: "develop", taskId: "T1", findings });
-const exception = (key: string, over: Partial<SonarException> = {}): SonarException => ({ key, severity: "Medium", rule: "ts:S1", path: "a.ts", line: 1, claude: "a false alarm", codex: "it is fine", ...over });
+const FP = codeFingerprint("export const a = 1;\n", 1) ?? "";
+const exception = (key: string, over: Partial<SonarException> = {}): SonarException => ({
+  key,
+  severity: "Medium",
+  rule: "ts:S1",
+  path: "a.ts",
+  line: 1,
+  fingerprint: FP,
+  date: "2026-01-02",
+  security: false,
+  claude: "a false alarm",
+  codex: "it is fine",
+  ...over,
+});
 const FILE = () => join(work, EXCEPTIONS_PATH);
 const AGREE = "REASON: it is fine\nOPINION: AGREE";
 
@@ -100,7 +114,7 @@ describe("sonar_fix_claims", () => {
     await started();
     const r = await claim("SONAR IS WRONG: 1 | a false alarm");
     expect(r.output).toContain("ASK: 0");
-    expect(r.output).toContain("```text\n1. Medium | ts:S1 | a.ts:1 | bad\n```");
+    expect(r.output).toContain("```text\n1. Medium | ts:S1 | p:a.ts:1 | bad\n```");
     expect(r.output).toContain("```text\n| a false alarm\n```");
     expect(r.output).not.toMatch(/^SONAR FIX: claims done/m);
     expect(flow.steps.find((s) => s.id === "sonar_fix_claims")?.routes).toEqual([{ if: "^SONAR FIX: claims done", goto: "sonar_fix_guard" }]);
@@ -156,7 +170,8 @@ describe("sonar_fix_guard and the exceptions file", () => {
     expect(r.output).toContain("SONAR FIX: candidate");
     const text = committed();
     expect(text.startsWith("# SonarQube exceptions\n")).toBe(true);
-    expect(text).toContain("- Rule: `ts:S1`\n- File: `a.ts`\n- Line: 1\n- Key: `M1`\n- Claude: a false alarm\n- Codex: it is fine");
+    expect(text).toContain(`- Rule: \`ts:S1\`\n- File: \`a.ts\`\n- Line: 1\n- Severity: Medium\n- Fingerprint: \`${FP}\`\n- Date: `);
+    expect(text).toContain("- Key: `M1`\n- Claude: a false alarm\n- Codex: it is fine");
     expect(git(work, "status", "--porcelain")).toBe("");
     expect(JSON.parse(readFileSync(join(runDir, "sonar-fix", "agreed.json"), "utf8"))).toMatchObject({ version: 1, agreed: [{ key: "M1", severity: "Medium" }] });
   });
@@ -176,7 +191,8 @@ describe("sonar_fix_guard and the exceptions file", () => {
   it("commits the entry also when the file is ignored", async () => {
     await agreed();
     writeFileSync(join(work, ".gitignore"), "docs/SONAR_EXCEPTIONS.md\n");
-    writeFileSync(join(work, "a.ts"), "export const a = 2;\n");
+    // a change elsewhere: the flagged code of a.ts stays as it was, so the entry is still written
+    writeFileSync(join(work, "b.ts"), "export const b = 2;\n");
     expect((await step("sonar_fix_guard")).output).toContain("SONAR FIX: candidate");
     expect(keyLines(committed())).toBe(1);
   });
@@ -240,7 +256,7 @@ describe("sonar_fix_start and the exceptions file", () => {
 
   it("sends a finding that is on the list as a High one", async () => {
     commitList();
-    writeFileSync(join(runDir, "sonar-findings.json"), findingsFile(finding("M1", "High"), finding("M2", "Medium")));
+    writeFileSync(join(runDir, "sonar-findings.json"), findingsFile(finding("M1", "High"), finding("M2", "Medium", { rule: "ts:S2" })));
     await step("sonar_fix_start");
     const batch = (await step("sonar_fix_batch")).output;
     expect(batch).toContain("1. High |");
@@ -250,5 +266,97 @@ describe("sonar_fix_start and the exceptions file", () => {
   it("does not read a file that is not committed: the checkout is not clean", async () => {
     handWritten();
     expect((await step("sonar_fix_start")).output).toContain("SONAR FIX: skip — the checkout is not clean");
+  });
+});
+
+describe("the fingerprint of the flagged code", () => {
+  // Two blank lines first: SonarQube counts them, so the file must be read without trimming.
+  const code = (lead: number, flagged = "l5") => `${"\n".repeat(lead)}l3\nl4\n${flagged}\nl6\nl7\n`;
+  const LINE = 5;
+  const commitCode = (text: string, withEntry?: string) => {
+    writeFileSync(join(work, "a.ts"), text);
+    if (withEntry !== undefined) {
+      mkdirSync(join(work, "docs"), { recursive: true });
+      writeFileSync(FILE(), withEntry);
+    }
+    git(work, "add", "-A");
+    git(work, ...IDENTITY, "commit", "-q", "-m", "code");
+    tested = git(work, "rev-parse", "HEAD");
+    outputs.set("verify", `CHECKS: yes\nTESTED: ${tested}`);
+  };
+  const flag = (line: number, over: Record<string, unknown> = {}) => writeFileSync(join(runDir, "sonar-findings.json"), findingsFile(finding("M1", "Medium", { line, ...over })));
+  /** The agreed claim on the code, and the guard; returns the text of the entries file of the candidate. */
+  const entryFor = async () => {
+    commitCode(code(2));
+    flag(LINE);
+    expect((await agreed()).output).toContain("1 agreed");
+    expect((await step("sonar_fix_guard")).output).toContain("SONAR FIX: candidate");
+    return committed();
+  };
+  /** The committed entry of the flagged code at LINE, as the tool writes it (the fingerprint is the one the start step compares). */
+  const entryOf = (text: string) => withExceptions("", [exception("M1", { fingerprint: codeFingerprint(text, LINE) ?? "" })]) ?? "";
+
+  it("an agreed claim writes the fingerprint of the code at the finding's line and the date of the run", async () => {
+    const text = await entryFor();
+    expect(text).toContain(`- Fingerprint: \`${codeFingerprint(code(2), LINE)}\``);
+    expect(text).toContain("- Severity: Medium");
+    const branch = git(work, "symbolic-ref", "--short", "HEAD");
+    expect(text).toContain(`- Date: ${branch.replace("sonar-fix/", "")}`);
+    expect(text).toContain("- Claude: a false alarm");
+  });
+
+  // The start step only: the committed entry is written directly (the guard is not run), so the matching is the start step's decision.
+  it("a committed entry for the same code skips the finding at start, also when its line moved", async () => {
+    commitCode(code(2), entryOf(code(2)));
+    flag(LINE);
+    expect((await step("sonar_fix_start")).output).toContain("skip — there are no findings to fix");
+    // two more blank lines above: the flagged line is two lines lower, the code around it is the same
+    commitCode(code(4), entryOf(code(2)));
+    flag(LINE + 2);
+    expect((await step("sonar_fix_start")).output).toContain("skip — there are no findings to fix");
+  });
+
+  it("changed flagged code starts the loop again", async () => {
+    commitCode(code(2, "l5 changed"), entryOf(code(2)));
+    flag(LINE);
+    expect((await step("sonar_fix_start")).output).toContain("SONAR FIX: started");
+    expect(git(work, "symbolic-ref", "--short", "HEAD")).toMatch(/^sonar-fix\//);
+  });
+
+  it("a finding that is High is not skipped, also with an entry for the same code", async () => {
+    commitCode(code(2), entryOf(code(2)));
+    flag(LINE, { severity: "High" });
+    expect((await step("sonar_fix_start")).output).toContain("SONAR FIX: started");
+  });
+
+  it("refuses the claim on a file that is not in the checkout, and the finding is fixed", async () => {
+    flag(1, { path: "p:missing.ts" });
+    await started();
+    const r = await claim("SONAR IS WRONG: 1 | a false alarm");
+    expect(r.output).toContain("claims done — 0 agreed, 1 refused");
+    expect(state().items[0]).toMatchObject({ key: "M1", state: "open", noClaim: true });
+  });
+
+  // Wiring through the guard only: the held-back text for a security finding (the rest of the rule is tested with the pure functions).
+  it("the entry of a security finding holds the held-back text, not the reasons", async () => {
+    commitCode(code(2));
+    flag(LINE, { security: true });
+    await agreed();
+    expect((await step("sonar_fix_guard")).output).toContain("SONAR FIX: candidate");
+    const text = committed();
+    expect(text).toContain(`- Reason: ${SECURITY_REASON}`);
+    expect(text).not.toContain("a false alarm");
+    expect(text).not.toContain("it is fine");
+  });
+
+  it("an agreed claim whose flagged code changed in the same round is not written", async () => {
+    commitCode(code(2));
+    flag(LINE);
+    await agreed();
+    // the round changed the flagged line before the guard checks the candidate
+    writeFileSync(join(work, "a.ts"), code(2, "l5 changed in this round"));
+    expect((await step("sonar_fix_guard")).output).toContain("SONAR FIX: candidate");
+    expect(git(work, "ls-tree", "-r", "--name-only", "HEAD")).not.toContain(EXCEPTIONS_PATH);
+    expect(state().items[0]).toMatchObject({ key: "M1", noClaim: true });
   });
 });

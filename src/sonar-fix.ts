@@ -1,7 +1,7 @@
 // The decisions of the SonarQube fix loop of release-daily (#1404). Pure: values in, values out. tools/sonar-fix does the
 // git and file work. Findings, guard reasons and review notes are data: they are shown quoted and never decide a route.
 import { isSonarObject } from "./sonar-check.js";
-import { isExceptionKey, type SonarException } from "./sonar-exceptions.js";
+import { exceptionId, isExceptionDate, isExceptionKey, isFingerprint, type SonarException } from "./sonar-exceptions.js";
 import { escapeUnsafe, findingsDataBlock, SEVERITIES, type SonarListedFinding, type SonarSeverity } from "./sonar-scan.js";
 
 export const FIX_ROUNDS = 3;
@@ -26,6 +26,11 @@ export interface FixItem extends SonarListedFinding {
   /** Claude's and Codex's reasons, for an `excepted` finding. */
   claude?: string;
   codex?: string;
+  /** The file (path from the repository root) and the fingerprint of its flagged code at the tested commit. Set together, for Medium findings. */
+  file?: string;
+  fingerprint?: string;
+  /** An entry for it was agreed and is added to docs/SONAR_EXCEPTIONS.md by the kept fix. */
+  added?: boolean;
 }
 
 /** Claude's claim that SonarQube is wrong about one Medium finding of the batch, and what became of it. */
@@ -60,6 +65,8 @@ export interface FixState {
   ended?: string;
   /** The claims of the batch that is being worked on. */
   claims?: FixClaim[];
+  /** The day the loop started, YYYY-MM-DD: the date of the new entries. */
+  date?: string;
 }
 
 const isSeverity = (v: unknown): v is SonarSeverity => (SEVERITIES as readonly unknown[]).includes(v);
@@ -76,11 +83,20 @@ function parseJson(text: string): unknown {
 
 export function parseFinding(v: unknown): SonarListedFinding | undefined {
   if (!isSonarObject(v)) return undefined;
-  const { key, severity, rule, path, line, message } = v;
+  const { key, severity, rule, path, line, message, security } = v;
   if (typeof key !== "string" || key === "" || !isSeverity(severity)) return undefined;
   if (typeof rule !== "string" || typeof path !== "string" || typeof message !== "string") return undefined;
   if (line !== undefined && !(isCount(line) && line > 0)) return undefined;
-  return { key, severity, rule, path, message, ...(line === undefined ? {} : { line }) };
+  if (security !== undefined && typeof security !== "boolean") return undefined;
+  return { key, severity, rule, path, message, ...(line === undefined ? {} : { line }), ...(security === undefined ? {} : { security }) };
+}
+
+const PROJECT_KEY = /^[\w.:-]{1,400}$/;
+
+/** The project key of `sonar-findings.json`; empty when there is none or it is not plain. */
+export function findingsProjectKey(text: string): string {
+  const doc = parseJson(text);
+  return isSonarObject(doc) && typeof doc.projectKey === "string" && PROJECT_KEY.test(doc.projectKey) ? doc.projectKey : "";
 }
 
 /** The findings of `sonar-findings.json` (version 1); undefined when it cannot be read whole. */
@@ -99,10 +115,23 @@ export function parseFindingsFile(text: string): SonarListedFinding[] | undefine
 function item(v: unknown): FixItem | undefined {
   const f = parseFinding(v);
   if (!f || !isSonarObject(v)) return undefined;
-  const { state, tried, why, noClaim, claude, codex } = v;
+  const { state, tried, why, noClaim, claude, codex, file, fingerprint, added } = v;
   if ((state !== "open" && state !== "fixed" && state !== "dropped" && state !== "excepted") || typeof tried !== "boolean" || typeof why !== "string") return undefined;
   if ((noClaim !== undefined && typeof noClaim !== "boolean") || (claude !== undefined && typeof claude !== "string") || (codex !== undefined && typeof codex !== "string")) return undefined;
-  return { ...f, state, tried, why, ...(noClaim === undefined ? {} : { noClaim }), ...(claude === undefined ? {} : { claude }), ...(codex === undefined ? {} : { codex }) };
+  if ((file === undefined) !== (fingerprint === undefined)) return undefined;
+  if (file !== undefined && (typeof file !== "string" || typeof fingerprint !== "string" || !isFingerprint(fingerprint))) return undefined;
+  if (added !== undefined && typeof added !== "boolean") return undefined;
+  return {
+    ...f,
+    state,
+    tried,
+    why,
+    ...(noClaim === undefined ? {} : { noClaim }),
+    ...(claude === undefined ? {} : { claude }),
+    ...(codex === undefined ? {} : { codex }),
+    ...(typeof file === "string" && typeof fingerprint === "string" ? { file, fingerprint } : {}),
+    ...(added === undefined ? {} : { added }),
+  };
 }
 
 function claim(v: unknown): FixClaim | undefined {
@@ -116,9 +145,10 @@ function claim(v: unknown): FixClaim | undefined {
 export function parseState(text: string): FixState | undefined {
   const doc = parseJson(text);
   if (!isSonarObject(doc) || doc.version !== 1 || !Array.isArray(doc.items)) return undefined;
-  const { round, size, batch, refusals, feedback, ended, sent } = doc;
+  const { round, size, batch, refusals, feedback, ended, sent, date } = doc;
   if (!isCount(round) || !isCount(size) || size < 1 || size > SIZE_MAX || !isCount(refusals) || typeof sent !== "boolean") return undefined;
   if (!isStrings(batch) || !isStrings(feedback) || (ended !== undefined && typeof ended !== "string")) return undefined;
+  if (date !== undefined && (typeof date !== "string" || !isExceptionDate(date))) return undefined;
   const items: FixItem[] = [];
   for (const raw of doc.items as unknown[]) {
     const it = item(raw);
@@ -135,7 +165,7 @@ export function parseState(text: string): FixState | undefined {
       claims.push(c);
     }
   }
-  return { version: 1, round, size, items, batch, refusals, feedback, sent, ...(ended === undefined ? {} : { ended }), ...(claims === undefined ? {} : { claims }) };
+  return { version: 1, round, size, items, batch, refusals, feedback, sent, ...(ended === undefined ? {} : { ended }), ...(claims === undefined ? {} : { claims }), ...(date === undefined ? {} : { date }) };
 }
 
 /** The batch size of `sonar_fix_size`: 1 to 50; 10 for anything else. */
@@ -154,15 +184,29 @@ export function orderFindings(findings: readonly SonarListedFinding[]): SonarLis
     .sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity) || plain(a.path, b.path) || (a.line ?? 0) - (b.line ?? 0) || plain(a.key, b.key));
 }
 
-/** `listed`: the keys of docs/SONAR_EXCEPTIONS.md at the tested commit. A Medium finding on it is not sent to the fix step. */
-export function startState(findings: readonly SonarListedFinding[], size: number, listed: ReadonlySet<string> = new Set()): FixState {
-  const items = orderFindings(findings).map(
-    (f): FixItem =>
-      f.severity === "Medium" && listed.has(f.key)
-        ? { ...f, state: "excepted", tried: true, why: "listed in docs/SONAR_EXCEPTIONS.md" }
-        : { ...f, state: "open", tried: false, why: "" },
-  );
-  return { version: 1, round: 0, size, items, batch: [], refusals: 0, feedback: [], sent: false };
+/** The file and the fingerprint of the flagged code of a finding, by the key of the finding. */
+export type CodeOfFinding = ReadonlyMap<string, { file: string; fingerprint: string }>;
+
+/**
+ * `listed`: the identities (see `exceptionId`) of docs/SONAR_EXCEPTIONS.md at the tested commit. A Medium finding whose rule, file and
+ * fingerprint are listed is not sent to the fix step. `code`: the file and fingerprint of the Medium findings; one without it stays open.
+ */
+export function startState(
+  findings: readonly SonarListedFinding[],
+  size: number,
+  listed: ReadonlySet<string> = new Set(),
+  code: CodeOfFinding = new Map(),
+  date?: string,
+): FixState {
+  const items = orderFindings(findings).map((f): FixItem => {
+    const c = f.severity === "Medium" ? code.get(f.key) : undefined;
+    const where = c ? { file: c.file, fingerprint: c.fingerprint } : {};
+    if (c && listed.has(exceptionId({ rule: f.rule, path: c.file, fingerprint: c.fingerprint }))) {
+      return { ...f, ...where, state: "excepted", tried: true, why: "listed in docs/SONAR_EXCEPTIONS.md" };
+    }
+    return { ...f, ...where, state: "open", tried: false, why: "" };
+  });
+  return { version: 1, round: 0, size, items, batch: [], refusals: 0, feedback: [], sent: false, ...(date === undefined ? {} : { date }) };
 }
 
 const FENCE = "```";
@@ -258,9 +302,10 @@ export function afterReview(state: FixState, verdict: "approve" | "reject", rema
   const items = state.items.map((i): FixItem => {
     const e = agreed.get(i.key);
     if (i.state === "open" && state.batch.includes(i.key) && remaining.has(i.key) && e) {
-      return { ...i, state: "excepted", why: "Claude and Codex agree that SonarQube is wrong", claude: e.claude, codex: e.codex };
+      return { ...i, state: "excepted", why: "Claude and Codex agree that SonarQube is wrong", claude: e.claude, codex: e.codex, added: true };
     }
-    if (i.state === "open" && state.batch.includes(i.key) && !remaining.has(i.key)) return { ...i, state: "fixed" };
+    // an agreed finding that the rescan no longer lists is fixed, and its entry is still in the kept commit
+    if (i.state === "open" && state.batch.includes(i.key) && !remaining.has(i.key)) return { ...i, state: "fixed", ...(e ? { added: true } : {}) };
     if (i.state === "fixed" && remaining.has(i.key)) return { ...i, state: "open", why: "listed again by the new scan" };
     return i;
   });
@@ -273,7 +318,19 @@ export function agreedExceptions(state: FixState): SonarException[] {
   for (const c of state.claims ?? []) {
     const i = sentItems(state).find((x) => x.key === c.key);
     if (c.status !== "agreed" || !i || i.severity !== "Medium" || !isExceptionKey(i.key) || !c.codex) continue;
-    out.push({ key: i.key, severity: i.severity, rule: i.rule, path: i.path, claude: c.reason, codex: c.codex, ...(i.line === undefined ? {} : { line: i.line }) });
+    if (!i.file || !i.fingerprint || !state.date) continue;
+    out.push({
+      key: i.key,
+      severity: i.severity,
+      rule: i.rule,
+      path: i.file,
+      fingerprint: i.fingerprint,
+      date: state.date,
+      security: i.security !== false,
+      claude: c.reason,
+      codex: c.codex,
+      ...(i.line === undefined ? {} : { line: i.line }),
+    });
   }
   return out;
 }
@@ -284,6 +341,22 @@ export function refuseAgreed(state: FixState, why: string): FixState {
   const claims = (state.claims ?? []).map((c): FixClaim => (agreed.has(c.key) ? { ...c, status: "refused", why } : c));
   const items = state.items.map((i): FixItem => (agreed.has(i.key) ? { ...i, noClaim: true } : i));
   return { ...state, claims, items };
+}
+
+/**
+ * An excepted finding whose flagged code no longer has the fingerprint of its entry is open again: a batch changed that code. `now`:
+ * the fingerprint of the flagged code of each finding now, by key; a finding whose code cannot be read has none and is reopened too.
+ */
+export function reopenChanged(state: FixState, now: ReadonlyMap<string, string>): FixState {
+  const items = state.items.map((i): FixItem =>
+    i.state === "excepted" && now.get(i.key) !== i.fingerprint ? { ...i, state: "open", tried: false, why: "the flagged code changed since its entry was made" } : i,
+  );
+  return { ...state, items };
+}
+
+/** The agreed exceptions whose flagged code, as the candidate has it, no longer has their fingerprint (or cannot be read). `now`: by key. */
+export function staleAgreed(agreed: readonly SonarException[], now: ReadonlyMap<string, string>): SonarException[] {
+  return agreed.filter((e) => now.get(e.key) !== e.fingerprint);
 }
 
 export interface FixAnchors {
@@ -324,6 +397,8 @@ export interface FixReport {
   excepted: (SonarListedFinding & { why: string; claude?: string; codex?: string })[];
   /** Still open when the loop ended. */
   open: (SonarListedFinding & { why: string })[];
+  /** The entries added to docs/SONAR_EXCEPTIONS.md in this run: rule and place only. */
+  added: { rule: string; file: string; line?: number }[];
 }
 
 /** The content of `sonar-fix.json`. Without a readable state it holds no findings. */
@@ -331,7 +406,27 @@ export function fixReport(state: FixState | undefined, at: { branch: string; bas
   const items = state?.items ?? [];
   const count = (s: FixItem["state"]): Counts =>
     Object.fromEntries(FIX_SEVERITIES.map((sev) => [sev, items.filter((i) => i.state === s && i.severity === sev).length])) as Counts;
-  const listed = ({ state: _state, tried: _tried, why: _why, noClaim: _noClaim, claude: _claude, codex: _codex, ...f }: FixItem): SonarListedFinding => f;
+  const listed = ({
+    state: _state,
+    tried: _tried,
+    why: _why,
+    noClaim: _noClaim,
+    claude: _claude,
+    codex: _codex,
+    file: _file,
+    fingerprint: _fingerprint,
+    added: _added,
+    ...f
+  }: FixItem): SonarListedFinding => f;
+  const seen = new Set<string>();
+  const added: FixReport["added"] = [];
+  for (const i of items) {
+    if (!i.added || !i.file || !i.fingerprint) continue;
+    const id = exceptionId({ rule: i.rule, path: i.file, fingerprint: i.fingerprint });
+    if (seen.has(id)) continue;
+    seen.add(id);
+    added.push({ rule: i.rule, file: i.file, ...(i.line === undefined ? {} : { line: i.line }) });
+  }
   const reasons = (i: FixItem) => ({ ...(i.claude === undefined ? {} : { claude: i.claude }), ...(i.codex === undefined ? {} : { codex: i.codex }) });
   return {
     version: 1,
@@ -343,5 +438,6 @@ export function fixReport(state: FixState | undefined, at: { branch: string; bas
     dropped: items.filter((i) => i.state === "dropped").map((i) => ({ ...listed(i), why: i.why })),
     excepted: items.filter((i) => i.state === "excepted").map((i) => ({ ...listed(i), why: i.why, ...reasons(i) })),
     open: items.filter((i) => i.state === "open").map((i) => ({ ...listed(i), why: i.why })),
+    added,
   };
 }

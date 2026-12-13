@@ -89,6 +89,7 @@ function takeClaims(state: FixState, answer: string, agent: string): FixState {
     if (agent === "Codex") why = "the fix step ran on Codex, which cannot give the second opinion";
     else if (it.severity !== "Medium") why = `a ${it.severity} finding is always fixed`;
     else if (it.noClaim) why = "the claim was refused before";
+    else if (!it.fingerprint) why = "the flagged code could not be read";
     else if (!isExceptionKey(it.key)) why = "the key of the finding cannot be written down";
     else if (accepted >= CLAIMS_MAX) why = `more than ${CLAIMS_MAX} claims in one send`;
     if (why === undefined) {

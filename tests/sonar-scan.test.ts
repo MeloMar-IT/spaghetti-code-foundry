@@ -157,10 +157,28 @@ describe("readAllSonarFindings", () => {
     const r = await read();
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(r.findings[0]).toEqual({ key: both.key, severity: "Blocker", rule: "ts:S1", path: "proj:src/a.ts", line: 3, message: "a message" });
+    expect(r.findings[0]).toEqual({ key: both.key, severity: "Blocker", rule: "ts:S1", path: "proj:src/a.ts", line: 3, message: "a message", security: false });
     expect(r.findings.map((f) => f.key)).toEqual([both, ...high, ...later, ...medium, ...low].map((i) => i.key));
     expect(searched()).toEqual([listUrl(1), listUrl(2), listUrl(3)]);
     expect(fake.requests.every((q) => q.method === "GET")).toBe(true);
+  });
+  it("marks a finding of type VULNERABILITY or SECURITY_HOTSPOT, or with a security impact, as a security finding", async () => {
+    const vuln = issue("HIGH", { type: "VULNERABILITY" });
+    const spot = issue("HIGH", { type: "SECURITY_HOTSPOT" });
+    const impact = issue("HIGH", { type: "CODE_SMELL", impacts: [{ severity: "HIGH", softwareQuality: "MAINTAINABILITY" }, { severity: "HIGH", softwareQuality: "SECURITY" }] });
+    const smell = issue("HIGH", { type: "CODE_SMELL", impacts: [{ severity: "HIGH", softwareQuality: "MAINTAINABILITY" }] });
+    const plain = issue("HIGH");
+    fake.findings.LOW = { issues: [vuln, spot, impact, smell, plain] };
+    const r = await read();
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(Object.fromEntries(r.findings.map((f) => [f.key, f.security]))).toEqual({
+      [vuln.key]: true,
+      [spot.key]: true,
+      [impact.key]: true,
+      [smell.key]: false,
+      [plain.key]: false,
+    });
   });
   it("maps the old severity, and falls back to the old filter when the server rejects the new one", async () => {
     fake.set(listUrl(1), { status: 400, body: "{}" });
