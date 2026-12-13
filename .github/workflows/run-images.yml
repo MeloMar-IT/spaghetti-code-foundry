@@ -220,10 +220,13 @@ jobs:
                 echo "$name $p: cannot read manifest.json" >&2
                 failed=1
               else
+                # npm's own .npmrc may stay only while it is empty in every layer
+                npm_empty=1
                 for layer in $layers; do
                   tar -tf "$dir/$layer" >> "$list" || failed=1
+                  if tar -tvf "$dir/$layer" | awk '$6 == "usr/local/lib/node_modules/npm/.npmrc" && $3 != "0"' | grep -q .; then npm_empty=0; fi
                 done
-                IMAGE_NAME="$name $p" node scripts/image-contents.mjs < "$list" || failed=1
+                NPM_BUILTIN_EMPTY="$npm_empty" IMAGE_NAME="$name $p" node scripts/image-contents.mjs < "$list" || failed=1
               fi
               rm -rf "$tar_file" "$dir" "$list"
             done
