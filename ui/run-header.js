@@ -175,18 +175,21 @@ export function headerFacts(s, { admin = false, names = null, now = Date.now() }
     const owner = ownerText(s?.owner, names);
     if (owner) out.push({ key: "owner", label: "Owner", text: owner });
     out.push({ key: "cost", label: "Cost", text: money(s?.totalCostUsd) });
-    const container = containerStartText(s?.containerStarts);
+    const container = containerStartText(s?.containerStarts, s?.containerImage);
     if (container) out.push({ key: "container", label: "", text: container });
   }
   return out;
 }
 
 /** The start times of the run containers (#1451) in one sentence, or "" when there is none. */
-export function containerStartText(starts) {
+export function containerStartText(starts, image) {
   const ok = (Array.isArray(starts) ? starts : []).filter((x) => x && Number.isInteger(x.ms) && x.ms >= 0);
   if (!ok.length) return "";
   const last = ok.at(-1).ms;
-  return ok.length === 1 ? `run container started in ${last} ms` : `run container started ${ok.length} times, last in ${last} ms`;
+  const text = ok.length === 1 ? `run container started in ${last} ms` : `run container started ${ok.length} times, last in ${last} ms`;
+  // #1462: the image the run keeps (name and the first 12 hex characters of its id)
+  const known = image && typeof image === "object" && typeof image.ref === "string" && image.ref !== "" && typeof image.id === "string" && /^sha256:[a-f0-9]{64}$/.test(image.id);
+  return known ? `${text}, image ${image.ref} (${image.id.slice(0, 19)})` : text;
 }
 
 const KINDS = { "act-approve": "approve", "act-reject": "reject", "act-resume": "retry", "act-cancel": "cancel" };

@@ -6,7 +6,7 @@ import { containerRequest } from "../src/containers/client.js";
 import { ContainerRefusal, RUNNER_IN_CONTAINER, containerName, credentialsArgs, detailArgs, stepCancelArgs, stepExecArgs } from "../src/containers/args.js";
 import { ContainerRequestSchema, ContainerResponseSchema } from "../src/containers/requests.js";
 import { type DockerExec, dockerExec, startContainerService, sweepContainers } from "../src/containers/service.js";
-import { INSTALL, addRun, drive, harness } from "./containers-helpers.js";
+import { INSTALL, addRun, drive, harness, imageId } from "./containers-helpers.js";
 
 const FAKE_DOCKER = join(import.meta.dirname, "fixtures", "fake-docker.mjs");
 // a short folder: a socket path is limited to 103 bytes
@@ -230,5 +230,24 @@ describe("a step through the socket and a docker script", () => {
     expect(await h.req({ op: "exec", runId: "r1", stepId: marker })).toEqual({ ok: false, error: "refused: not a valid request" });
     expect(h.logs.join("\n")).not.toContain(marker);
     expect((await ask(h, { op: "step", runId: "r1", stepId: "c".repeat(32) })).ok).toBe(false);
+  });
+});
+
+describe("the image of a run through the real chain (#1462)", () => {
+  const CURRENT = "example.invalid/scf-run:test";
+  const OLD = "example.invalid/old:1";
+  const OLD_ID = `sha256:${"b".repeat(64)}`;
+
+  it("answers the image of a start through the client, and a start after a resume uses the stored id", async () => {
+    const seed = { next: 1, boxes: {}, images: { [OLD]: { id: OLD_ID } } };
+    const h = harness(root, { docker: fakeDocker({}, seed), version: "9.8.7" });
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    expect(await containerRequest(h.o.socketPath, { op: "start", runId: "r1", serverVersion: "9.8.7" })).toEqual({ ok: true, state: "running", image: { ref: CURRENT, id: imageId(CURRENT) } });
+    expect(await containerRequest(h.o.socketPath, { op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
+    // the engine saved the image of the first start; the configuration has changed since (the service reads the same run.json)
+    writeFileSync(join(h.runDir, "run.json"), JSON.stringify({ containerImage: { ref: OLD, id: OLD_ID } }));
+    expect(await containerRequest(h.o.socketPath, { op: "start", runId: "r1", serverVersion: "9.8.7" })).toEqual({ ok: true, state: "running", image: { ref: OLD, id: OLD_ID } });
+    expect(await containerRequest(h.o.socketPath, { op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
   });
 });

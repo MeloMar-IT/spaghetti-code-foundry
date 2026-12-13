@@ -750,7 +750,7 @@ async function drive(
           : undefined;
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
         const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, save, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
       } catch (e) {
         // a kept step that could not be looked up, or a restart during the lookup: the container and the record stay, and the run is
         // interrupted as by a restart, so the next resume (and the sweep) find the step still there (#1467)

@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ContainersConfig } from "../config.js";
+import { runFile } from "../engine/state.js";
 import { IMAGE_VERSION_RE, PIN_RE } from "./args.js";
+import { RunImageSchema, type RunImage } from "./requests.js";
 
 /**
  * The local run image (#1461): which image a run uses and why it is refused. Pure and free of Docker, so the engine, the
@@ -97,4 +99,32 @@ export function containerImageRefusal(c: Pick<ContainersConfig, "image" | "runs"
   if (!chosen) return "the version of this server cannot be read, so its run image is not known; set containers.image to an image with git, gh, Codex and Claude Code";
   if (chosen.local && o.present === false) return imageMissingText(chosen.image);
   return undefined;
+}
+
+/** The first 12 hex characters of an image id, with `sha256:`. */
+export const shortImageId = (id: string): string => id.slice(0, 19);
+
+/**
+ * The image stored with a run (#1462), read from its run.json. `undefined`: no record yet, or a record without the field (an
+ * older run). `invalid`: the field is there but not a usable value. `unreadable`: the record cannot be read or is not JSON; the
+ * caller must not guess an image then, or a pinned run could switch images.
+ */
+export function storedRunImage(runDir: string): RunImage | "invalid" | "unreadable" | undefined {
+  let text: string;
+  try {
+    text = readFileSync(runFile(runDir), "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "unreadable";
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return "unreadable";
+  }
+  if (typeof parsed !== "object" || parsed === null) return "unreadable";
+  const field = (parsed as { containerImage?: unknown }).containerImage;
+  if (field === undefined) return undefined;
+  const r = RunImageSchema.safeParse(field);
+  return r.success ? r.data : "invalid";
 }

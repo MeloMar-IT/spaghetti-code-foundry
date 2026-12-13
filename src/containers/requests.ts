@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { z } from "zod";
+import { SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE } from "../engine/state.js";
 
 /** The wire format of the container service (#1450): one JSON line in, one JSON line out. */
@@ -81,6 +82,12 @@ export const StepStateSchema = z.discriminatedUnion("state", [
 ]);
 export type StepState = z.infer<typeof StepStateSchema>;
 
+/** The id Docker gives an image (#1462). */
+export const IMAGE_ID_RE = /^sha256:[a-f0-9]{64}$/;
+/** The image a run container started with: the name it was asked for and the id Docker used. */
+export const RunImageSchema = z.object({ ref: z.string().max(400).regex(SCANNER_IMAGE_RE), id: z.string().regex(IMAGE_ID_RE) }).strict();
+export type RunImage = z.infer<typeof RunImageSchema>;
+
 export const ContainerResponseSchema = z.union([
   z
     .object({
@@ -92,6 +99,10 @@ export const ContainerResponseSchema = z.union([
       oomKilled: z.literal(true).optional(),
       /** The answer to `step`. */
       step: StepStateSchema.optional(),
+      /** #1462: the image of a container that was just started; only sent to a request with `serverVersion`. */
+      image: RunImageSchema.optional(),
+      /** #1462: the image stored with the run, when Docker no longer has it (`image` is then the current one). */
+      imageGone: RunImageSchema.optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: z.string() }).strict(),

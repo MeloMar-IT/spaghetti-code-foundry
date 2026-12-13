@@ -432,36 +432,45 @@ describe("files", () => {
       expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
     });
 
-    it("measures a batched test_develop visit per full test run (#1475)", async () => {
-      const build = async (extra: object, durationMs = 120 * MIN) => {
-        const history = [1, 2, 3, 4, 5].map((n) => rec({ id: "test_develop", visit: n, startedAt: iso(at(150 * MIN)), durationMs, ...extra }));
-        const r = makeRun({ history: history as never }, []);
-        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
-      };
-      expect(find("step-latency-p95", { measures: await build({ testRuns: { full: 3 } }) })).toEqual([]);
-      const f = find("step-latency-p95", { measures: await build({}) });
+    const buildVisits = async (specs: object[]) => {
+      const history = specs.map((s, i) => rec({ id: "run_tests_1", visit: i + 1, startedAt: iso(at(150 * MIN)), durationMs: 120 * MIN, ...s }));
+      const r = makeRun({ history: history as never }, []);
+      return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+    };
+    const minutesOf = (measures: Awaited<ReturnType<typeof buildVisits>>) => measures.flatMap((m) => m.visits.map((v) => Math.round((v.durationMs ?? -1) / MIN)));
+
+    it("judges run_tests_1 visits per full test run (#1474)", async () => {
+      const specs = (runs: object | undefined) => [50, 50, 50, 120, 120].map((m, i) => ({ durationMs: m * MIN, ...(i >= 3 && runs ? { testRuns: runs } : {}) }));
+      expect(find("step-latency-p95", { measures: await buildVisits(specs({ full: 3 })) })).toEqual([]);
+      for (const none of [{ full: 1 }, undefined]) {
+        const f = find("step-latency-p95", { measures: await buildVisits(specs(none)) });
+        expect(f).toHaveLength(1);
+        expect(f[0]!.fingerprint).toBe("step-latency-p95|acme/app|issue-gitflow|run_tests_1");
+        expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 2, p95_minutes: 120, slowest_minutes: 120 });
+      }
+      const missing = specs({ full: 3 }).map((s) => ({ ...s, testRunsMissing: true }));
+      expect(find("step-latency-p95", { measures: await buildVisits(missing) })).toHaveLength(1);
+    });
+
+    it("measures a visit with an unknown or bad test count on its whole working time (#1474)", async () => {
+      const bad = [{ testRuns: { full: 3 }, testRunsMissing: true }, {}, { testRuns: {} }, { testRuns: { below: 3 } }, { testRuns: { full: "3" } }, { testRuns: { full: 2.5 } }, { testRuns: { full: -1 } }];
+      expect(minutesOf(await buildVisits(bad))).toEqual(bad.map(() => 120));
+      expect(minutesOf(await buildVisits([{ testRuns: { full: 2 } }]))).toEqual([60]);
+    });
+
+    it("leaves out slot waits before it divides, and keeps the real end (#1474)", async () => {
+      const m = await buildVisits([{ slotWaitMs: 30 * MIN, testRuns: { full: 2 } }]);
+      expect(minutesOf(m)).toEqual([45]);
+    });
+
+    it("keeps the whole working time of a failed visit, such as a hung rerun cut short by its limit (#1474)", async () => {
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([120]);
+      // a visit that passed after two full runs is still divided
+      expect(minutesOf(await buildVisits([{ ok: true, testRuns: { full: 2 } }]))).toEqual([60]);
+      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      const f = find("step-latency-p95", { measures: await buildVisits(hung) });
       expect(f).toHaveLength(1);
       expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
-      expect(find("step-latency-p95", { measures: await build({ testRunsMissing: true }) })).toEqual([]);
-      const slow = find("step-latency-p95", { measures: await build({ testRuns: { full: 2 } }, 150 * MIN) });
-      expect(slow[0]!.evidence.counts).toMatchObject({ slowest_minutes: 75 });
-    });
-
-    it("takes the slot wait out before dividing by the runs (#1475)", async () => {
-      const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, testRuns: { full: 2 } });
-      expect(v.durationMs).toBe(35 * MIN);
-      expect(v.at).toBe(at(10 * MIN));
-    });
-
-    it("keeps the whole time when the run count is 1, absent, unusable or missing (#1475)", async () => {
-      for (const extra of [{ testRuns: { full: 1 } }, { testRuns: {} }, { testRuns: { full: "x" } }, { testRuns: { full: 2.5 } }]) {
-        expect((await measure({ durationMs: 120 * MIN, ...extra })).durationMs).toBe(120 * MIN);
-      }
-      // an unknown run count: no time sample, but the visit itself is kept
-      const missing = await measure({ durationMs: 120 * MIN, testRuns: { full: 4 }, testRunsMissing: true });
-      expect(missing.durationMs).toBeUndefined();
-      expect(missing.step).toBe("build");
-      expect((await measure({ durationMs: 0, testRuns: { full: 3 } })).durationMs).toBe(0);
     });
 
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {

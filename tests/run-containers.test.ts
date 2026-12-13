@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
-import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
+import { type ContainerRequest, type ContainerResponse, ContainerResponseSchema } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
 import { setRepoRunDocker } from "../src/containers/run-docker.js";
 import { makeRedactor } from "../src/credentials/redact.js";
@@ -17,7 +17,7 @@ import { engineHooksDir } from "../src/engine/guards.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
-import { INSTALL, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
+import { INSTALL, imageId, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
 const codexBin = resolve("tests/fixtures/fake-codex.mjs");
@@ -67,6 +67,7 @@ beforeEach(() => {
   stepExecs = [];
   forcedCode = undefined;
   mem = memoryDocker();
+  serviceImage = TEST_IMAGE;
 });
 afterEach(async () => {
   for (const r of runners.values()) await r.stop();
@@ -143,6 +144,8 @@ function runnerDocker(): DockerExec {
 
 /** A real image name that is not the default (which has no Foundry tools): runs refuse the default. */
 const TEST_IMAGE = "example.invalid/scf:1";
+/** The `containers.image` the service reads on every start; a test changes it between a wait and a resume. */
+let serviceImage = TEST_IMAGE;
 const conf = (runs: "on" | "off" = "on", over: Record<string, unknown> = {}): Config => ConfigSchema.parse({ containers: { runs, image: TEST_IMAGE }, protected_branches: ["main"], ...over });
 
 function startService(): ContainerClient {
@@ -152,7 +155,7 @@ function startService(): ContainerClient {
     runsDir,
     hooksDir: engineHooksDir(),
     installId: INSTALL,
-    config: () => ({ image: TEST_IMAGE, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
+    config: () => ({ image: serviceImage, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
     docker: runnerDocker(),
     log: (l) => serviceLogs.push(l),
     uid: 501,
@@ -163,7 +166,8 @@ function startService(): ContainerClient {
     request: async (req) => {
       calls.push(req.op);
       requests.push(req);
-      return handleRequest(JSON.stringify(req), service.o, service.st);
+      // the answer goes the way of the real client (JSON on the wire, then the strict schema), so a field an engine does not know fails here too
+      return ContainerResponseSchema.parse(JSON.parse(JSON.stringify(await handleRequest(JSON.stringify(req), service.o, service.st))));
     },
   };
 }
@@ -259,6 +263,65 @@ describe("containers.runs: on", () => {
     expect(done.containerStarts).toHaveLength(2);
     expect(done.containerStarts?.every((x) => Number.isInteger(x.ms))).toBe(true);
     expect(existsSync(join(runsDir, "rc1", "container"))).toBe(false);
+  });
+
+  describe("the image of a run (#1462)", () => {
+    const NEXT = "example.invalid/scf:2";
+    const resume = (client: ContainerClient) => resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start, decision: { approved: true } });
+    const runCalls = (): string[][] => mem.calls.filter((c) => c[0] === "run");
+    const log = (): string => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+
+    it("stores the image at the first start and keeps it for the resume after the configuration changed", async () => {
+      const client = startService();
+      expect((await go(GATED, client)).status).toBe("waiting");
+      expect(runJson().containerImage).toEqual({ ref: TEST_IMAGE, id: imageId(TEST_IMAGE) });
+      expect(log()).toMatch(/run container started in \d+ ms with the image example\.invalid\/scf:1 /);
+      serviceImage = NEXT;
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(runCalls()).toHaveLength(2);
+      expect(runCalls()[1]).toContain(imageId(TEST_IMAGE));
+      expect(runCalls()[1]).not.toContain(NEXT);
+      expect(runJson().containerImage).toEqual({ ref: TEST_IMAGE, id: imageId(TEST_IMAGE) });
+    });
+
+    it("saves the image before the step runner is ready, so a stop during the start keeps the pin", async () => {
+      const inner = startService();
+      const stopper = new AbortController();
+      // the service has made the container; the run is stopped before the step runner answers (a restart in that wait)
+      const client: ContainerClient = {
+        request: async (req, o) => {
+          const r = await inner.request(req, o);
+          if (req.op === "start") stopper.abort();
+          return r;
+        },
+      };
+      const s = await go(GATED, client, { signal: stopper.signal });
+      expect(s.status).not.toBe("waiting");
+      expect(runJson().containerImage).toEqual({ ref: TEST_IMAGE, id: imageId(TEST_IMAGE) });
+    });
+
+    it("says that the image is gone, names it, and goes on with the current image", async () => {
+      const client = startService();
+      expect((await go(GATED, client)).status).toBe("waiting");
+      mem.images.delete(TEST_IMAGE);
+      serviceImage = NEXT;
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(log()).toMatch(/! the image this run started with is gone: example\.invalid\/scf:1 \(sha256:[0-9a-f]{12}\)/);
+      expect(runCalls()[1]).toContain(NEXT);
+      expect(runJson().containerImage.ref).toBe(NEXT);
+    });
+
+    it("uses the current image for a run without a stored image, and stores it", async () => {
+      const client = startService();
+      expect((await go(GATED, client)).status).toBe("waiting");
+      const old = runJson();
+      delete old.containerImage;
+      writeFileSync(join(runsDir, "rc1", "run.json"), JSON.stringify(old));
+      serviceImage = NEXT;
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(runCalls()[1]).toContain(NEXT);
+      expect(runJson().containerImage.ref).toBe(NEXT);
+    });
   });
 
   it("removes the container when a step fails", async () => {

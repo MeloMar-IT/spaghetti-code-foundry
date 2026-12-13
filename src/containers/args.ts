@@ -413,6 +413,8 @@ export const statusArgs = (name: string): string[] => ["inspect", "--format", "{
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
 export const listArgs = (installId: string): string[] => ["ps", "-a", "--filter", `label=scf.install=${installId}`, "--format", "{{.Names}}"];
 export const detailArgs = (name: string): string[] => ["inspect", "--format", '{{.Id}} {{.State.Status}} {{index .Config.Labels "scf.deadline"}} {{.State.ExitCode}} {{.State.OOMKilled}}', name];
+/** The id of the image a container uses (#1462). */
+export const containerImageArgs = (name: string): string[] => ["inspect", "--format", "{{.Image}}", name];
 
 /** A version of this package as part of an image tag (#1461): `1.2.3`, with an optional plain suffix. */
 export const IMAGE_VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/;
