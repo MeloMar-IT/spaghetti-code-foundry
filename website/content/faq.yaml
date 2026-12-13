@@ -31,12 +31,13 @@
     sign-ins you set up again, and a check lists them. [Scheduled backups](/guide/#scheduled-backups-and-the-restore-drill)
     write the same file to a folder you choose, and a weekly restore drill checks the newest one. Secrets are only
     included when the file is encrypted.
-- q: How is the Foundry's own code checked?
+- q: How is code checked with SonarQube?
   a: |
     Besides its tests, the maintainers scan it with SonarQube Community, run locally in Docker. The findings of a full
     scan were fixed, or reviewed and left on purpose, and the coding rules learned from them are given to the agents
-    that work on the Foundry. The scan is run by hand: it is not part of CI, and the Foundry has no built-in SonarQube
-    step yet, so it does not scan your projects.
+    that work on the Foundry. That scan is run by hand, not in CI. The Foundry also scans your own repositories: with
+    your own SonarQube server set, the daily release scans `develop` and fixes findings; see
+    [SonarQube in the guide](/guide/#sonarqube).
 - q: Which AI agents and models does it use?
   a: |
     Steps run on Claude Code or OpenAI's Codex CLI, on Anthropic, OpenAI or local models (Ollama, LM Studio).

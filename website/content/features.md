@@ -321,12 +321,21 @@ Guide: [the weekly reliability report](/guide/#the-weekly-reliability-report-and
 Guide: [import a bundle](/guide/#import-a-bundle) · [scheduled backups](/guide/#scheduled-backups-and-the-restore-drill) ·
 [only one active install](/guide/#only-one-active-install)
 
+## SonarQube on your repositories
+
+The Foundry scans your repositories with your own SonarQube Community server. The daily release scans `develop` and
+lists the findings in the release pull request. Claude fixes them in small batches, and a guard, the tests, a new scan
+and a Codex review decide what is kept. A Medium finding stays open only when Claude and Codex both say SonarQube is
+wrong, and the reason is written to `docs/SONAR_EXCEPTIONS.md`.
+
+Guide: [SonarQube](/guide/#sonarqube)
+
 ## How the Foundry's own code is checked
 
 The maintainers scan the Foundry's own code with SonarQube Community, run locally in Docker. The findings of a full
 scan were fixed, or reviewed and left on purpose, and the coding rules learned from them are given to the agents that
-work on the Foundry. The scan is run by hand: it is not part of CI, and the Foundry has no built-in SonarQube step
-yet, so it does not scan your projects.
+work on the Foundry. That scan is run by hand, not in CI. The Foundry can scan your own repositories too: see
+[SonarQube on your repositories](#sonarqube-on-your-repositories).
 
 ## Everything from the command line
 
