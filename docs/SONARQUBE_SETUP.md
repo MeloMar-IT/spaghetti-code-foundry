@@ -176,5 +176,7 @@ Foundry does not use the quality gate: the daily release lists the open findings
 Once the address is set and the token is stored, each repository gets a project, and a **Scan with SonarQube** switch
 in its Run settings (on by default). The daily release scans `develop`, lists the findings in the release pull
 request, and fixes them when the flow variable `sonar_fix` is `yes` (the default). Medium findings that Claude and
-Codex both call wrong go into `docs/SONAR_EXCEPTIONS.md`. The details are in the
-[user guide](USER_GUIDE.md#sonarqube).
+Codex both call wrong go into `docs/SONAR_EXCEPTIONS.md`. For each rule it fixed, the Foundry also adds one learned
+line to `CLAUDE.md` (or `AGENTS.md`), when Codex approves it. The details are in the
+[user guide](USER_GUIDE.md#sonarqube). A step-by-step guide is on the website:
+[How to scan and fix your code with SonarQube](../website/content/how-to/sonarqube.md).
