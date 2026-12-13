@@ -92,6 +92,22 @@ describe("a store that is not confirmed", () => {
     expect(kc.items()["example-service\0example-account"]).toBe("example-value");
   });
 
+  it("is told apart, without the error text, when the read-back throws another error", () => {
+    kc = fakeKeychain();
+    setKeychainBackendForTests({
+      bin: process.env.SCF_SECURITY_BIN as string,
+      run: (args, input) => {
+        if (args[0] === "find-generic-password") throw new Error("boom-detail");
+        return fakeSecurity(args, input ?? "");
+      },
+    });
+    const error = caught(add);
+    expect(error).toBeInstanceOf(KeyWriteUnconfirmed);
+    expect(error).toMatchObject({ code: "failed", message: "the stored value could not be read back" });
+    expect((error as Error).message).not.toContain("boom-detail");
+    expect(kc.items()["example-service\0example-account"]).toBe("example-value");
+  });
+
   it("is not claimed when the Keychain refuses the write", () => {
     kc = fakeKeychain();
     kc.fail("add");
