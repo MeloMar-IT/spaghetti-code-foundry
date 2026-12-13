@@ -269,7 +269,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.step_latency_p95.within_hours": M("Step latency window (hours)", "The time in which step visits are counted."),
   "monitor.repeated_tool_denial.times": M("Repeated tool denial: times", "A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, and git push and Keychain reads and deletes never count."),
   "monitor.repeated_tool_denial.within_hours": M("Repeated tool denial window (hours)", "The time in which refused tool calls are counted."),
-  "monitor.abnormal_output.factor": M("Abnormal output: factor", "A step whose output is more than this many times the median of its flow and step counts as abnormal."),
+  "monitor.abnormal_output.factor": M("Abnormal output: factor", "A step whose output is more than this many times the median of its flow and step counts as abnormal; a report is made when at least 2 visits in one repository are abnormal."),
   "monitor.abnormal_output.min_tokens": M("Abnormal output: least tokens", "Output below this many tokens is never reported as abnormal."),
   "monitor.abnormal_output.min_samples": M("Abnormal output: least visits", "The fewest visits of a step needed to make a median."),
   "monitor.abnormal_output.within_hours": M("Abnormal output window (hours)", "The time in which step visits are counted."),

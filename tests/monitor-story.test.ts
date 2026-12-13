@@ -147,6 +147,17 @@ describe("buildStory", () => {
     }
   });
 
+  it("has its own text for abnormal-output", () => {
+    const fp = "abnormal-output|acme/app|issue-gitflow|address_review_1";
+    const { title, body } = buildStory(finding({ detector: "abnormal-output", fingerprint: fp, about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107 }, steps: ["address_review_1"], flows: ["issue-gitflow"] } }), { lines: [], builtinSteps: { "issue-gitflow": ["address_review_1"] } });
+    expect(title).toBe("A step writes far more output than usual, visit after visit");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(body).toContain("src/monitor/slo-detectors.ts");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(hashIn(body)).toBe(markerHash(fp));
+  });
+
   it("has its own text for develop-red, and names the step only for a built-in flow", () => {
     const build = (flows: string[] | undefined) => buildStory(
       finding({ detector: "develop-red", fingerprint: "develop-red|x", evidence: { counts: { failures_in_a_row: 2, stories: 2 }, steps: ["test_develop"], flows } }),

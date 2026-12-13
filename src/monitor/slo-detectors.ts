@@ -188,13 +188,16 @@ const repeatedToolDenial: Detector = {
   },
 };
 
+/** One visit with far more output is often a large task, not a loop: a step is reported when at least 2 visits in one repository are abnormal. */
+const MIN_ABNORMAL_VISITS = 2;
+
 const abnormalOutput: Detector = {
   name: "abnormal-output",
   repair: "auto",
-  description: "A step wrote far more output than is usual for that step. It may loop or have a task that is too wide.",
+  description: "At least 2 visits of a step in one repository wrote far more output than is usual for that step. It may loop or have a task that is too wide.",
   slo: {
     owner: "repository owner",
-    threshold: (c) => `output above ${c.abnormal_output.factor} × the median of the step and above ${c.abnormal_output.min_tokens} tokens (median of at least ${plural(c.abnormal_output.min_samples, "visit")})`,
+    threshold: (c) => `output above ${c.abnormal_output.factor} × the median of the step and above ${c.abnormal_output.min_tokens} tokens (median of at least ${plural(c.abnormal_output.min_samples, "visit")}), in at least ${MIN_ABNORMAL_VISITS} visits in one repository`,
     window: (c) => hours(c.abnormal_output.within_hours),
     action: "Read the step's transcript for a loop or a task that is too wide, then narrow the prompt or route the step to another model.",
   },
@@ -216,6 +219,7 @@ const abnormalOutput: Detector = {
       }
     }
     for (const [key, f] of found) {
+      if (f.visits.length < MIN_ABNORMAL_VISITS) continue;
       const biggest = Math.max(...f.visits.map((v) => v.tokensOut!));
       out.push({
         detector: "abnormal-output",
