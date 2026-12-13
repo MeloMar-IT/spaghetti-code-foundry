@@ -83,6 +83,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "sonar-off.json", "repositories kept out of SonarQube", VERSIONED),
   item("essential", "controller-off.json", "repositories where the controller changes nothing", VERSIONED),
   item("essential", "run-docker.json", "repositories whose run containers get a Docker of their own for tests", VERSIONED),
+  item("essential", "run-images.json", "the run image each repository names as its own, and the base version its last run found", VERSIONED),
   item("state", "controller-changes.json", "the controller's recent changes, for its limits (ids, setting names and times only)", VERSIONED),
   item("essential", "ai-accounts.json", "shared AI accounts (no secret) and which one each account's runs use", { ...PERSONAL, ...VERSIONED }),
   item("essential", "app-repos.json", "repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),

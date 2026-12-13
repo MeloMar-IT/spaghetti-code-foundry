@@ -47,6 +47,7 @@ import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPub
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containersSocket } from "../containers/requests.js";
 import { runDockerAllowed } from "../containers/run-docker.js";
+import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
 import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
@@ -728,6 +729,10 @@ async function drive(
     // the container starts inside the try whose finally removes it: a failure while starting or saving cannot leave one behind
     if (inContainer) {
       try {
+        // #1464: the repository's own run image; an unreadable setting fails the run before its first step (fail closed)
+        const own = repoRunImageFor(scope.ctx.vars);
+        if (own && "error" in own) throw new Error(own.error);
+        if (own) log(`· run container: the run image of this repository: ${own.image}`);
         // the credentials this run's steps need, chosen here and given to the container with its start (#1452); the log names kinds only
         const chosen = summary.flowDef
           ? await runCredentials({
@@ -750,7 +755,7 @@ async function drive(
           : undefined;
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
         const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, save, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, save, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(own ? { repoImage: own.image, onImageBase: (ref: string, version: string): void => { recordRepoImageBase(own.id, ref, version); } } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
       } catch (e) {
         // a kept step that could not be looked up, or a restart during the lookup: the container and the record stay, and the run is
         // interrupted as by a restart, so the next resume (and the sweep) find the step still there (#1467)

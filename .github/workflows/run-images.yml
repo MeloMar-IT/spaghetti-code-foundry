@@ -170,6 +170,9 @@ jobs:
             layer_args=()
             if [ "$name" != base ]; then
               layer_args=(--build-arg "BASE_IMAGE=$BASE_REF")
+            else
+              # #1464: a repository's own run image is built FROM the base and inherits this label; the service reads it
+              layer_args=(--label "com.spaghetti-code-foundry.base-version=$VERSION")
             fi
             docker buildx build --platform linux/amd64,linux/arm64 "${args[@]}" "${layer_args[@]}" \
               --push -t "$LOCAL-$name:candidate" -f "$source_dir/images/run/$name.Dockerfile" "$source_dir/images/run"

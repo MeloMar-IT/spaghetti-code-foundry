@@ -333,4 +333,16 @@ describe("run-images.yml", () => {
     expect(b).toContain("BASE_IMAGE=$BASE_REF");
     expect(b).toContain("--platform linux/amd64,linux/arm64");
   });
+  it("labels the base image with the release version, and only the base (#1464)", () => {
+    const b = run("Build");
+    const label = '--label "com.spaghetti-code-foundry.base-version=$VERSION"';
+    expect(b).toContain(label);
+    expect(b.split(label)).toHaveLength(2);
+    // the label sits in the branch for the base; the layers keep BASE_IMAGE
+    const layers = b.indexOf('if [ "$name" != base ]');
+    const otherwise = b.indexOf("else", layers);
+    expect(layers).toBeGreaterThanOrEqual(0);
+    expect(b.indexOf("BASE_IMAGE=$BASE_REF", layers)).toBeLessThan(otherwise);
+    expect(b.indexOf(label)).toBeGreaterThan(otherwise);
+  });
 });

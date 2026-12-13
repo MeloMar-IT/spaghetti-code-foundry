@@ -293,6 +293,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
+  "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
+  "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
   "POST repos/:id/safe-points/restore": { path: `repos/${UNKNOWN}/safe-points/restore`, body: { commit: "a".repeat(40), dryRun: true }, user: 404, admin: 404 },
   "POST repos/:id/preview": { path: `repos/${UNKNOWN}/preview`, body: { version: "develop" }, user: 404, admin: 404 },
@@ -1292,6 +1294,42 @@ describe("the Docker-for-tests switch of a repository over HTTP (#1240)", () => 
       expect(readRunDockerAllowed().size).toBe(0);
     } finally {
       writeFileSync(file, original);
+    }
+  });
+});
+
+describe("the own run image of a repository over HTTP (#1464)", () => {
+  const REF = `example.invalid/me/java-run:1@sha256:${"a".repeat(64)}`;
+  it("is named by its owner, only as a digest, and allowed only by an administrator's config", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = `/api/repos/${mine}/run-image`;
+    const view = async (who: TestSession) => (await call(who, "GET", path)).json() as { image: string | null; allowed: boolean; containers: string };
+    const config = (await call(admin, "GET", "/api/config")).json() as { containers: { allowed_images: string[] } };
+    try {
+      expect(await view(ann)).toMatchObject({ image: null, allowed: false });
+      for (const bad of [{ image: "example.invalid/me/java-run:1" }, { image: 5 }, {}, { image: REF, other: 1 }]) expect((await call(ann, "PUT", path, bad)).status).toBe(400);
+      const put = await call(ann, "PUT", path, { image: REF });
+      expect([put.status, put.json()]).toMatchObject([200, { image: REF, allowed: false, base: null }]);
+      expect((await call(bob, "GET", path)).status).toBe(404);
+      expect((await call(bob, "PUT", path, { image: null })).status).toBe(404);
+      expect((await view(admin)).image).toBe(REF);
+      // a user cannot allow it; the list is unchanged
+      const denied = await call(ann, "PUT", "/api/config", { ...config, containers: { ...config.containers, allowed_images: [REF] } });
+      expect(denied.status).toBe(403);
+      expect((await view(ann)).allowed).toBe(false);
+      // only digests are accepted in the list
+      const loose = await call(admin, "PUT", "/api/config", { ...config, containers: { ...config.containers, allowed_images: ["example.invalid/me/java-run:1"] } });
+      expect(loose.status).toBe(400);
+      // an administrator allows it
+      const allowed = await call(admin, "PUT", "/api/config", { ...config, containers: { ...config.containers, allowed_images: [REF] } });
+      expect(allowed.status).toBe(200);
+      expect((await view(ann)).allowed).toBe(true);
+      // an administrator may clear it for any repository
+      expect((await call(admin, "PUT", path, { image: null })).json()).toMatchObject({ image: null, allowed: false });
+      expect(readFileSync(auditPath(), "utf8")).toContain("run image: ");
+    } finally {
+      await call(admin, "PUT", "/api/config", config);
+      await call(admin, "PUT", path, { image: null });
     }
   });
 });

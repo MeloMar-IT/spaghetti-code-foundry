@@ -117,7 +117,7 @@ function startService(): ContainerClient {
     runsDir,
     hooksDir: engineHooksDir(),
     installId: INSTALL,
-    config: () => ({ image: TEST_IMAGE, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
+    config: () => ({ image: TEST_IMAGE, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on", allowed_images: [] }),
     docker: runnerDocker(),
     log: () => undefined,
     uid: 501,

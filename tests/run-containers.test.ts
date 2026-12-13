@@ -9,6 +9,7 @@ import { ConfigSchema, type Config } from "../src/config.js";
 import { type ContainerRequest, type ContainerResponse, ContainerResponseSchema } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
 import { setRepoRunDocker } from "../src/containers/run-docker.js";
+import { readRunImages, runImagesPath, setRepoRunImage } from "../src/containers/repo-run-image.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import { runProcess } from "../src/steps/process.js";
 import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
@@ -146,6 +147,8 @@ function runnerDocker(): DockerExec {
 const TEST_IMAGE = "example.invalid/scf:1";
 /** The `containers.image` the service reads on every start; a test changes it between a wait and a resume. */
 let serviceImage = TEST_IMAGE;
+/** The `containers.allowed_images` the service reads on every start (#1464). */
+let serviceAllowed: string[] = [];
 const conf = (runs: "on" | "off" = "on", over: Record<string, unknown> = {}): Config => ConfigSchema.parse({ containers: { runs, image: TEST_IMAGE }, protected_branches: ["main"], ...over });
 
 function startService(): ContainerClient {
@@ -155,7 +158,7 @@ function startService(): ContainerClient {
     runsDir,
     hooksDir: engineHooksDir(),
     installId: INSTALL,
-    config: () => ({ image: serviceImage, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
+    config: () => ({ image: serviceImage, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on", allowed_images: serviceAllowed }),
     docker: runnerDocker(),
     log: (l) => serviceLogs.push(l),
     uid: 501,
@@ -451,6 +454,123 @@ describe("Docker for tests in a run container (#1240)", () => {
   });
 });
 
+describe("the own run image of a repository (#1464)", () => {
+  const SAY = `name: d\nworkspace: empty\nsteps:\n  - {id: say, type: shell, run: "echo hi"}\n`;
+  const REF = `example.invalid/me/java-run:1@sha256:${"a".repeat(64)}`;
+  const LABEL = "com.spaghetti-code-foundry.base-version";
+  const ID = "repo-image-1";
+  const vars = { repo_id: ID };
+  const log = (): string => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+  const stored = (): { image: string; base?: { version: string } } | undefined => readRunImages()[ID];
+  afterEach(() => {
+    serviceAllowed = [];
+    setRepoRunImage({ id: ID, all: [ID] }, null);
+  });
+
+  it("fails the run before its first step when the image is not allowed, and names the image", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    mem.pullable.add(REF);
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("not allowed by an administrator");
+    expect(s.reason).toContain(REF);
+    expect(s.reason).not.toMatch(/scf containers/);
+    expect(s.history).toHaveLength(0);
+    expect(mem.calls.some((c) => c[0] === "pull" || c[0] === "network")).toBe(false);
+    expect(mem.boxes.size).toBe(0);
+  });
+
+  it("uses an allowed image on an older base, reports it in the run log and records the base on the repository", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    serviceAllowed = [REF];
+    mem.images.add(REF);
+    mem.imageLabels.set(REF, { [LABEL]: "0.0.1" });
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("succeeded");
+    expect(mem.calls.find((c) => c[0] === "run")).toContain(REF);
+    expect(requests.find((r) => r.op === "start")).toMatchObject({ repoImage: REF });
+    expect(log()).toContain("the run image of this repository: " + REF);
+    expect(log()).toMatch(/! run container: the run image .* is built on the base run image 0\.0\.1; this Foundry uses \d+\.\d+\.\d+/);
+    expect(stored()?.base?.version).toBe("0.0.1");
+  });
+
+  it("refuses an image that is not built on the base run image", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    serviceAllowed = [REF];
+    mem.images.add(REF);
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("not built on the base run image");
+    expect(s.reason).toContain(REF);
+  });
+
+  it("sends no repoImage for a repository without one", async () => {
+    resetSandboxCache(false);
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("succeeded");
+    expect(requests.find((r) => r.op === "start")).not.toHaveProperty("repoImage");
+  });
+
+  it("fails closed when run-images.json cannot be read", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    writeFileSync(runImagesPath(), "{ not json");
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("run-images.json");
+    rmSync(runImagesPath(), { force: true });
+  });
+
+  describe("a run that waits and resumes", () => {
+    const resume = (client: ContainerClient) => resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start, decision: { approved: true } });
+    const warnings = (): number => log().split("\n").filter((l) => l.includes("is built on the base run image 0.0.1")).length;
+    const waiting = async (): Promise<ContainerClient> => {
+      resetSandboxCache(false);
+      setRepoRunImage({ id: ID, all: [ID] }, REF);
+      serviceAllowed = [REF];
+      mem.images.add(REF);
+      mem.imageLabels.set(REF, { [LABEL]: "0.0.1" });
+      const client = startService();
+      expect((await go(GATED, client, { vars })).status).toBe("waiting");
+      expect(runJson().containerImage).toEqual({ ref: REF, id: imageId(REF), repo: true });
+      return client;
+    };
+
+    it("reports the base again and records it when the first write was lost", async () => {
+      const client = await waiting();
+      expect(warnings()).toBe(1);
+      // the first write of the base is lost
+      setRepoRunImage({ id: ID, all: [ID] }, null);
+      setRepoRunImage({ id: ID, all: [ID] }, REF);
+      expect(stored()?.base).toBeUndefined();
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(warnings()).toBe(2);
+      expect(stored()?.base?.version).toBe("0.0.1");
+    });
+
+    it("stops at the resume when an administrator removed the image, although the repository setting is unchanged", async () => {
+      const client = await waiting();
+      serviceAllowed = [];
+      const refused = await resume(client);
+      expect(refused.status).toBe("failed");
+      expect(refused.reason).toContain("not allowed by an administrator");
+      expect(mem.boxes.size).toBe(0);
+    });
+
+    it("stops at the resume when an administrator removed the image, although the owner cleared the setting", async () => {
+      const client = await waiting();
+      serviceAllowed = [];
+      setRepoRunImage({ id: ID, all: [ID] }, null);
+      const refused = await resume(client);
+      expect(refused.status).toBe("failed");
+      expect(refused.reason).toContain("not allowed by an administrator");
+    });
+  });
+});
+
 describe("the container is never left behind", () => {
   it("fails the run, and removes the container, when the service refuses the start", async () => {
     mem.fail.add("run");
@@ -723,7 +843,7 @@ function startServiceOptions(): ServiceOptions {
     runsDir,
     hooksDir: engineHooksDir(),
     installId: INSTALL,
-    config: () => ({ image: TEST_IMAGE, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on" }),
+    config: () => ({ image: TEST_IMAGE, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on", allowed_images: [] }),
     docker: memoryDocker().exec,
     log: () => {},
     uid: 501,
