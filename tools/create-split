@@ -14,6 +14,7 @@
 // Env: FACTORY_SPLIT_CONFIRMED, FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_ISSUE, FACTORY_VAR_TRIGGER_LABEL,
 //      FACTORY_VAR_REVIEW_PLAN_LABEL, FACTORY_RUN_ID, FACTORY_FIRST_INFO (the first line of the comment).
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -52,6 +53,16 @@ try {
   fail(String(e?.message || e).split("\n")[0]);
 }
 
+// The dependants are moved onto the parts before the original is closed. Checked before any part is made: without this helper
+// the original would be closed with its dependants still naming it.
+let moveDependantToParts;
+try {
+  ({ moveDependantToParts } = await import(new URL("../dist/refinement/dependants.js", import.meta.url).href));
+  if (typeof moveDependantToParts !== "function") throw new Error("dist/ has no moveDependantToParts (run npm run build)");
+} catch (e) {
+  fail(`could not load the dependency rewrite: ${String(e?.message || e).split("\n")[0]}`);
+}
+
 // ── parse the parts ──
 const text = readFileSync(0, "utf8");
 const parts = [];
@@ -83,7 +94,16 @@ if (done) {
   process.exit(0);
 }
 // ── never split on top of an earlier split, unless the owner approved it (split_gate → approve_split) ──
-if (process.env.FACTORY_SPLIT_CONFIRMED !== "1") {
+// A run that stopped after the parts were made left a marker on the original: it goes on with those parts, and does not make them again.
+// The marker holds a hash of the whole plan: a revised plan must not reuse the parts of another one.
+const planHash = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+const PARTIAL_RE = /^<!-- claude-factory split-partial parts=(\d+(?:,\d+)+) plan=([0-9a-f]{64}) run=\S* -->\s*$/m;
+const partial = (parent.comments ?? []).map((c) => PARTIAL_RE.exec(c.body ?? "")).filter(Boolean).at(-1);
+if (partial && partial[2] !== planHash) {
+  fail(`an earlier run made the parts #${partial[1].split(",").join(", #")} of #${parentNo} from a different plan: not creating new parts. Check those issues, then close or edit them by hand.`);
+}
+const resumed = partial ? partial[1].split(",").map(Number) : undefined;
+if (!resumed && process.env.FACTORY_SPLIT_CONFIRMED !== "1") {
   const r = spawnSync(process.execPath, [fileURLToPath(new URL("./split-family", import.meta.url))], { encoding: "utf8", env: process.env });
   const family = /^FAMILY: *(\S+)\s*$/m.exec(r.stdout ?? "")?.[1];
   if (r.status !== 0 || !family) fail(`could not check #${parentNo} for earlier splits (${(r.stderr || "").trim()}); not creating new parts`);
@@ -97,7 +117,12 @@ const epic = /^\*\*Epic:\*\*.*$/m.exec(parent.body ?? "")?.[0];
 
 // ── create in order, mapping part numbers to the new issue numbers ──
 const created = new Map();
-for (const [i, p] of parts.entries()) {
+if (resumed) {
+  if (resumed.length !== parts.length) fail(`an earlier run made ${resumed.length} parts of #${parentNo}, and this plan has ${parts.length}: not creating new parts. Check the issues by hand.`);
+  parts.forEach((p, i) => created.set(p.n, resumed[i]));
+  console.log(`resumed: the parts ${resumed.map((n) => `#${n}`).join(" ")} were made by an earlier run`);
+}
+for (const [i, p] of resumed ? [] : parts.entries()) {
   const deps = p.deps.map((d) => {
     const m = /^#?(\d+)$/.exec(d);
     if (!m) return d;
@@ -131,6 +156,44 @@ for (const [i, p] of parts.entries()) {
 // Every part exists now. The line tells the Foundry that a failure after this point must not be retried (it would make the parts twice).
 const partRefs = [...created.values()].map((n) => `#${n}`);
 console.log(`SPLIT_PARTS: ${partRefs.join(" ")}`);
+if (!resumed) {
+  const partialComment = [
+    ...(first ? [first, ""] : []),
+    `**Spaghetti Code Foundry:** The parts of this issue were made: ${partRefs.join(", ")}. The issues that depend on it are being updated, and this issue is closed after that.`,
+    "",
+    `<!-- claude-factory split-partial parts=${[...created.values()].join(",")} plan=${planHash} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,
+  ].join("\n");
+  stories.comment(Number(parentNo), partialComment);
+}
+
+// ── the issues that depend on the original: they name its parts instead, before the original is closed ──
+// The original is closed as "not planned", which never counts as done, so its number must leave their "Depends on" text.
+// A dependant that cannot be written stops the close: the run stops, and a run again finishes the job (the partial marker above).
+let open;
+try {
+  open = JSON.parse(stories.openList(300, "number,title,body,labels,state"));
+} catch (e) {
+  fail(`could not read the open issues to update their dependencies: ${String(e?.message || e).split("\n")[0]}`);
+}
+const all = [...open.filter((i) => String(i.number) !== parentNo), { number: Number(parentNo), title: parent.title, state: "OPEN" }];
+const numbers = [...created.values()];
+let failed = 0;
+for (const i of open) {
+  if (numbers.includes(i.number) || String(i.number) === parentNo) continue;
+  try {
+    const moved = moveDependantToParts(i.body ?? "", i.number, Number(parentNo), numbers, all);
+    if (!moved) continue;
+    stories.setBody(i.number, moved.body);
+    console.log(`#${i.number} now depends on ${partRefs.join(", ")}${moved.left ? ` — it still names #${parentNo} by its title: change that by hand` : ""}`);
+  } catch (e) {
+    failed++;
+    console.log(`note: could not update #${i.number}, which depends on #${parentNo}: ${String(e?.message || e).split("\n")[0]}. Change it by hand to name ${partRefs.join(", ")}.`);
+  }
+}
+if (failed) {
+  console.log(`note: ${failed} issue(s) that depend on #${parentNo} were not updated, so #${parentNo} stays open. Run again to finish.`);
+  process.exit(1);
+}
 
 // ── close the original with the list ──
 const list = parts.map((p) => `- #${created.get(p.n)} ${p.title}`).join("\n");
@@ -154,32 +217,6 @@ const comment = [
   `${MARK} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,
 ].join("\n");
 stories.comment(Number(parentNo), comment);
-// Issues that depended on the original now depend on its parts. The original is closed as "not planned", which never
-// counts as done, so its number must leave their "Depends on" text: the parts replace it where it stands.
-try {
-  const dist = (file) => import(new URL(`../dist/${file}`, import.meta.url).href);
-  const { dependencies, foundryDependsOn, mergeDependsOn, removeFromDependsOn } = await dist("queue/deps.js");
-  const { rewriteDependsOn } = await dist("refinement/dependants.js");
-  const open = JSON.parse(stories.openList(300, "number,title,body,labels,state"));
-  const all = [...open.filter((i) => String(i.number) !== parentNo), { number: Number(parentNo), title: parent.title, state: "OPEN" }];
-  const numbers = [...created.values()];
-  for (const i of open) {
-    if (numbers.includes(i.number) || String(i.number) === parentNo) continue;
-    if (!dependencies(i.body ?? "", i.number, all).includes(Number(parentNo))) continue;
-    let body = i.body ?? "";
-    const marked = foundryDependsOn(body).includes(Number(parentNo));
-    if (marked) body = removeFromDependsOn(body, [Number(parentNo)]);
-    const rewritten = rewriteDependsOn(body, Number(parentNo), numbers)?.body;
-    body = rewritten ?? body;
-    // Not written as a number (named by its title, or only in the Foundry's own part): add the parts to that part.
-    if (!rewritten) body = mergeDependsOn(body, numbers, `the parts of a split issue`);
-    stories.setBody(i.number, body);
-    const left = dependencies(body, i.number, all).includes(Number(parentNo));
-    console.log(`#${i.number} now depends on ${partRefs.join(", ")}${left ? ` — it still names #${parentNo} by its title: change that by hand` : ""}`);
-  }
-} catch (e) {
-  console.log(`note: could not update issues that depend on #${parentNo}: ${e.message.split("\n")[0]}`);
-}
 const statusOnParent = (parent.labels ?? []).map((l) => l.name).filter((l) => isStatus(l) || l === trigger);
 if (statusOnParent.length) stories.setLabels(Number(parentNo), undefined, statusOnParent);
 stories.close(Number(parentNo), "not planned");

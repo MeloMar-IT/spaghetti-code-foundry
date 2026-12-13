@@ -29,6 +29,9 @@ export function dependencyText(body: string): string {
  */
 export const DEP_REF_SOURCE = "(?<![\\w/])(?<!\\/[A-Za-z0-9._-]{1,100}[-.])#(\\d+)\\b";
 
+/** Like DEP_REF_SOURCE, but a "#N" in a "(parts of #N)" note, written by a split next to the parts, is not a dependency. Fixed-length lookbehind. */
+export const PERSON_REF_SOURCE = "(?<!\\([Pp]arts of )" + DEP_REF_SOURCE;
+
 /**
  * The source of the pattern for an "owner/name#12" reference to an issue in another GitHub repository:
  * not part of a longer word, path or address ("github.com/owner/name#12" is not one).
@@ -218,7 +221,7 @@ export function dependencies(body: string, self: number, all: DepIssue[], titleL
 
 /** The person's text: "#12" references, and items matching another issue's title. */
 function addPersonsDependencies(text: string, self: number, all: DepIssue[], titleList: TitleIndex | undefined, found: Set<number>): void {
-  for (const m of text.matchAll(new RegExp(DEP_REF_SOURCE, "g"))) found.add(Number(m[1]));
+  for (const m of text.matchAll(new RegExp(PERSON_REF_SOURCE, "g"))) found.add(Number(m[1]));
   const titles = titleList ?? titleIndex(all);
   const selfTitle = ` ${norm(all.find((i) => i.number === self)?.title ?? "")} `;
   for (const raw of text.split(/[;\n]/)) {
@@ -338,6 +341,20 @@ export function withSplitParts(deps: readonly number[], self: number, all: reado
  */
 export function splitDeps(deps: readonly number[], self: number, all: readonly DepIssue[], partOf: ReadonlyMap<number, number>, complete: boolean): number[] {
   return complete ? withSplitParts(deps, self, all, partOf) : [...deps];
+}
+
+/**
+ * Which of these open dependencies were dropped: closed as "not planned" and not a split original (one that has a part in `partOf`),
+ * so nothing will ever make them done. `partOf` must be built from `all`.
+ */
+export function droppedBlockers(blockers: readonly number[], partOf: ReadonlyMap<number, number>, all: readonly DepIssue[]): Set<number> {
+  const originals = new Set(partOf.values());
+  const out = new Set<number>();
+  for (const n of blockers) {
+    const i = all.find((x) => x.number === n);
+    if (i?.state && i.state.toUpperCase() !== "OPEN" && closedNotPlanned(i.stateReason) && !originals.has(n)) out.add(n);
+  }
+  return out;
 }
 
 /** Dependencies that are not done yet. A string list is the old form: { doneLabels }. */

@@ -1297,7 +1297,8 @@ describe("watcher", () => {
       const w = watcher({ wait_for_dependencies: true });
       await w.tick();
       expect(w.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
-      expect(w.status.holds![0]!.reason).toContain("waits for #4");
+      expect(w.status.holds![0]!.reason).toContain("waits for #4 — it was closed as not planned, so it never counts as done");
+      expect(w.status.holds![0]!.next.who).toBe("You");
       expect(scheduler.list()).toHaveLength(0);
       expect(readIssueList("acme/app")?.issues.find((i) => i.number === 4)?.stateReason).toBe("not_planned");
     } finally {
@@ -1347,6 +1348,7 @@ describe("watcher", () => {
       const held = await run([a, b, story("### Depends on\n#4\n")], { wait_for_dependencies: true });
       expect(held.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
       expect(held.status.holds![0]!.reason).toContain("waits for #4");
+      expect(held.status.holds![0]!.next.who).toBe("Another story"); // a split original is never marked as dropped
       expect(scheduler.list()).toHaveLength(0);
     });
 

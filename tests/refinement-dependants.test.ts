@@ -1,5 +1,85 @@
 import { describe, expect, it } from "vitest";
-import { CLOSES_LINE, announcesClose, dependantComment, dependsOnText, findDependants, originalComment, rangeHash, replaceMarker, rewriteDependsOn } from "../src/refinement/dependants.js";
+import { CLOSES_LINE, announcesClose, dependantComment, dependsOnText, findDependants, moveDependantToParts, originalComment, rangeHash, replaceMarker, rewriteDependsOn } from "../src/refinement/dependants.js";
+import { DEPS_MARK, DEPS_MARK_END, crossDependencies, dependencies } from "../src/queue/deps.js";
+
+describe("moveDependantToParts (#1458)", () => {
+  const all = [{ number: 5, title: "Add a feature" }];
+  const move = (body: string) => moveDependantToParts(body, 7, 5, [101, 102], all);
+  it.each([
+    ["a plain line", "Depends on #5.", "Depends on #101, #102 (parts of #5).", [101, 102]],
+    ["a heading section", "### Depends on\n#3, #5", "### Depends on\n#3, #101, #102 (parts of #5)", [3, 101, 102]],
+    ["a bold line", "**Depends on:** #5", "**Depends on:** #101, #102 (parts of #5)", [101, 102]],
+    ["a list item", "### Depends on\n- #5\n- #3", "### Depends on\n- #101, #102 (parts of #5)\n- #3", [3, 101, 102]],
+  ])("puts the parts where the original stood: %s", (_name, body, expected, waitsFor) => {
+    const r = move(body)!;
+    expect(r.body).toBe(expected);
+    expect(r.left).toBe(false);
+    expect(dependencies(r.body, 7, [])).toEqual(waitsFor);
+  });
+
+  it("takes the original out of the Foundry's part and adds the parts there", () => {
+    const body = `Do it.\n\n### Depends on\n${DEPS_MARK}\n- #5\n_Added by the Spaghetti Code Foundry._\n${DEPS_MARK_END}`;
+    const r = move(body)!;
+    expect(r.body).toContain("- #101\n- #102\n");
+    expect(r.body).toContain("_Added by the Spaghetti Code Foundry: the parts of issue 5_");
+    expect(r.body).not.toContain("- #5");
+    expect(r.body.startsWith("Do it.\n\n### Depends on\n")).toBe(true);
+    expect(dependencies(r.body, 7, [])).toEqual([101, 102]);
+  });
+
+  it("handles the original in the person's text and in the Foundry's part", () => {
+    const body = `### Depends on\n#5\n${DEPS_MARK}\n- #5\n- #3\n${DEPS_MARK_END}`;
+    const r = move(body)!;
+    expect(r.left).toBe(false);
+    expect(dependencies(r.body, 7, [])).toEqual([3, 101, 102]);
+  });
+
+  it("keeps Windows line ends", () => {
+    const r = move("### Depends on\r\n- #5\r\n- #3\r\n\r\n### Notes\r\nx")!;
+    expect(r.body).toBe("### Depends on\r\n- #101, #102 (parts of #5)\r\n- #3\r\n\r\n### Notes\r\nx");
+  });
+
+  it("says when the original is named only by its title", () => {
+    const r = move("Depends on: Add a feature")!;
+    expect(r.left).toBe(true);
+    expect(dependencies(r.body, 7, all)).toEqual(expect.arrayContaining([5, 101, 102]));
+  });
+
+  it("gives undefined without the dependency, and without parts", () => {
+    expect(move("Depends on #3.")).toBeUndefined();
+    expect(move("Nothing here")).toBeUndefined();
+    expect(moveDependantToParts("Depends on #5.", 7, 5, [], all)).toBeUndefined();
+  });
+
+  it("keeps every dependency in the 1000-character range when the note makes the text longer", () => {
+    const body = "### Depends on\n#5" + " ".repeat(980) + "#3";
+    const r = move(body)!;
+    const have = dependencies(r.body, 7, []);
+    expect(have).toEqual(expect.arrayContaining([3, 101, 102]));
+    expect(have).not.toContain(5);
+  });
+
+  it("falls back to the Foundry's part when there is no room even without the note, and drops the original", () => {
+    const body = "### Depends on\n#5" + " ".repeat(996) + "#3";
+    const r = move(body)!;
+    const have = dependencies(r.body, 7, []);
+    expect(have).toEqual(expect.arrayContaining([3, 101, 102]));
+    expect(have).not.toContain(5);
+  });
+
+  it("keeps another repository's reference in range when the note does not fit", () => {
+    const body = "### Depends on\n#5" + " ".repeat(970) + "acme/lib#3";
+    const r = move(body)!;
+    expect(crossDependencies(r.body)).toEqual([{ repo: "acme/lib", issue: 3 }]);
+    expect(dependencies(r.body, 7, [])).toEqual([101, 102]);
+    // The note would push acme/lib#3 out of the range, so the parts go in without it (the test was wrong to expect the note here).
+    expect(r.body).toBe("### Depends on\n#101, #102" + " ".repeat(970) + "acme/lib#3");
+  });
+
+  it("does not replace the #5 inside an existing note", () => {
+    expect(rewriteDependsOn("### Depends on\n#101, #102 (parts of #5)", 5, [201])).toBeUndefined();
+  });
+});
 
 describe("Windows line ends", () => {
   const body = "Intro #12\r\n### Depends on\r\n#12\r\n- #13 and #12\r\n\r\n### Notes\r\n#12";

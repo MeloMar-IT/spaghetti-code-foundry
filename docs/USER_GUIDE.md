@@ -5334,7 +5334,12 @@ them for every run and issue at `GET /api/next` (and as `next` on each run). The
   (case is ignored), with the sign-in of this watcher's repository. The first readable issue is the answer,
   whatever its state. A 403 or 404 means "cannot read", never "done", so the story keeps waiting, unless the issue is known to be closed (see below). When it
   is closed as not planned, the story shows in Your turn with the reason, because it will never be
-  done; reopen it or take it out of **Depends on**.
+  done: "waits for #N — it was closed as not planned, so it never counts as done. Reopen it, close it as
+  completed, or change the dependency." The Foundry reports it once, as a finding, however many stories
+  wait for it. An issue closed as not planned because a split replaced it is not held this way (see below).
+  When a story is split, the stories that depended on it get its parts in place of its number: the line
+  reads `#a, #b (parts of #N)`, so nothing waits for the closed original. A line already written with the
+  old number and a parts section is not rewritten; take the old number out of **Depends on** by hand.
   A repository with no sign-in of its own (its method is `none`) is read with the server's own access
   only when you added it and you are an admin. A `none` repository that another user or a team member
   added is never read, and neither is a non-admin's `none` repository, with any sign-in. When no way can
