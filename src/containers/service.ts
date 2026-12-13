@@ -12,7 +12,7 @@ import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
 import { ContainerRefusal, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, containerName, checkToolsArgs, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
-import type { KeptDockerExec } from "./kept-exec.js";
+import { type KeptDockerExec, keeperFileOf } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
@@ -548,12 +548,14 @@ async function status(o: ServiceOptions, st: ServiceState, runId: string): Promi
 // ── the steps of a run container (#1466) ──
 
 const StepRecordSchema = z.discriminatedUnion("state", [
-  // `pid`: the keeper process of the step (#1467); a record of an older service has none
+  // `pid` is only read, from records of builds that wrote it here (#1467). Writers put the pid in `<step>.keeper.json`, so the record stays the #1466 format (rollback, #1471).
   z.object({ v: z.literal(1), state: z.literal("running"), pid: z.number().int().positive().optional() }).strict(),
   z.object({ v: z.literal(1), state: z.literal("finished"), code: z.number().int().min(0).max(255) }).strict(),
 ]);
+/** The keeper's own file next to a record (#1471): its pid. */
+const KeeperFileSchema = z.object({ v: z.literal(1), pid: z.number().int().positive() }).strict();
 const MAX_STEP_RECORD_BYTES = 1024;
-/** A running record with no pid (an older service, or a keeper that never started) reads "lost" after this time. */
+/** A running record with no pid (no keeper file, an older service, or a keeper that never started) reads "lost" after this time. */
 const KEEPER_GRACE_MS = 30_000;
 /** The exit code of a step that Docker reported none for (the call timed out, or the code is not 0 to 255): the relay's "failed". */
 const STEP_FAILED = 125;
@@ -570,6 +572,20 @@ function writeStepRecord(o: ServiceOptions, runId: string, stepId: string, rec: 
   renameSync(tmp, file);
 }
 
+/** The pid in the keeper file of a record; undefined when the file is missing or not understood (it never fails a step on its own). */
+function readKeeperPid(recordFile: string): number | undefined {
+  try {
+    const file = keeperFileOf(recordFile);
+    if (!lstatSync(file).isFile()) return undefined;
+    const text = readFileSync(file, "utf8");
+    if (text.length > MAX_STEP_RECORD_BYTES) return undefined;
+    const rec = KeeperFileSchema.safeParse(JSON.parse(text));
+    return rec.success ? rec.data.pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** What the record file says (internal): the pid of the keeper and the age of the file are not part of the answer to a client. */
 type StoredStep = { state: "running"; pid?: number; ageMs: number } | { state: "finished"; code: number };
 
@@ -583,7 +599,9 @@ function readStepRecord(o: ServiceOptions, runId: string, stepId: string): Store
     if (text.length > MAX_STEP_RECORD_BYTES) return undefined;
     const rec = StepRecordSchema.safeParse(JSON.parse(text));
     if (!rec.success) return undefined;
-    return rec.data.state === "running" ? { state: "running", ...(rec.data.pid === undefined ? {} : { pid: rec.data.pid }), ageMs: Date.now() - st.mtimeMs } : { state: "finished", code: rec.data.code };
+    if (rec.data.state === "finished") return { state: "finished", code: rec.data.code };
+    const pid = rec.data.pid ?? readKeeperPid(file);
+    return { state: "running", ...(pid === undefined ? {} : { pid }), ageMs: Date.now() - st.mtimeMs };
   } catch {
     return undefined;
   }

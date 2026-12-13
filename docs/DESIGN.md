@@ -576,10 +576,13 @@ exit code live outside the server process, so a resumed run reads the step inste
   output already in the log is replayed through the step's parsers (`replayKeptOutput`), so the result of the step is the
   one it would have had without the restart; it is not logged again. The exit code comes from `step`, which is Docker's.
 - **Keeper.** The service's `docker exec` runs in a detached process, `tools/containers/exec-keeper.mjs`, started by
-  `keptDockerExec` in `src/containers/kept-exec.ts`. The keeper writes `{state:"running", pid}` to the step record, then
-  `{state:"finished", code}` when Docker ends the exec (temp file, then rename). A keeper that ends without a finished
-  record leaves the step "lost" (`STEP_LOST_ERROR`), and the step runs again; a code is never made up. A record with no pid
-  reads "lost" after 30 s (`KEEPER_GRACE_MS`), and a record whose pid is gone reads "lost" at once (`recordLost`). Cancel
+  `keptDockerExec` in `src/containers/kept-exec.ts`. The keeper writes `{v:1, state:"running"}` to the step record, then
+  `{state:"finished", code}` when Docker ends the exec (temp file, then rename). Its pid goes to `<step>.keeper.json`
+  (`{v:1, pid}`) next to the record, so the record keeps the strict #1466 format and a rolled-back service can still read it
+  (#1471). A keeper that cannot write its record or its pid file exits before the command starts. A keeper that ends without
+  a finished record leaves the step "lost" (`STEP_LOST_ERROR`), and the step runs again; a code is never made up. A running
+  record with no pid (no keeper file, or an unreadable one) reads "lost" after 30 s (`KEEPER_GRACE_MS`), and a record whose
+  pid is gone reads "lost" at once (`recordLost`). Cancel
   still works for a step an earlier service started, because its record says running.
 - **Client wait.** `LOST_MS` in `followContainerStep` is 120 s, so a restart of the service does not fail a step that goes on.
   The relay's heartbeat check still sees a frozen container.

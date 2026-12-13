@@ -1,3 +1,5 @@
+// test-budget: the four restart cases start real keeper processes and a real service socket (about 3 s to 13 s each alone, more under load);
+// the other cases are in-process or unit-sized. Keep the restart cases few.
 // The keeper of a step and a restart of the container service (#1467). The keeper (tools/containers/exec-keeper.mjs) is a real
 // process that owns the `docker exec` of a step and writes its record; the docker is a Node script (tests/fixtures/fake-docker.mjs).
 import { spawnSync } from "node:child_process";
@@ -6,10 +8,11 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { containerRequest } from "../src/containers/client.js";
 import { containerName } from "../src/containers/args.js";
-import { keptDockerExec } from "../src/containers/kept-exec.js";
+import { z } from "zod";
+import { keeperFileOf, keptDockerExec } from "../src/containers/kept-exec.js";
 import { ContainerResponseSchema } from "../src/containers/requests.js";
 import { dockerExec, startContainerService } from "../src/containers/service.js";
-import { KEEPER_FAILED, runKeeper } from "../tools/containers/exec-keeper.mjs";
+import { KEEPER_FAILED, keeperFileOf as keeperFileOfScript, runKeeper } from "../tools/containers/exec-keeper.mjs";
 import { INSTALL, drive, harness } from "./containers-helpers.js";
 
 const FAKE_DOCKER = join(import.meta.dirname, "fixtures", "fake-docker.mjs");
@@ -49,11 +52,68 @@ describe("runKeeper", () => {
   it("writes running with its pid first, and finished with the code of the command when it ends", async () => {
     const { record, release } = fresh();
     const done = runKeeper({ recordFile: record, timeoutMs: 10_000, bin: process.execPath, args: waiting(release, 3), pid: 4242 });
+    closers.push(async () => {
+      writeFileSync(release, "");
+      await done;
+    });
     await until("the running record", () => existsSync(record));
-    expect(readJson(record)).toEqual({ v: 1, state: "running", pid: 4242 });
+    await until("the keeper file", () => existsSync(keeperFileOf(record)));
+    expect(readJson(record)).toEqual({ v: 1, state: "running" });
+    expect(readJson(keeperFileOf(record))).toEqual({ v: 1, pid: 4242 });
     writeFileSync(release, "");
     expect(await done).toBe(3);
     expect(readJson(record)).toEqual({ v: 1, state: "finished", code: 3 });
+  });
+
+  it("the running record keeps the format of an older service (rollback)", async () => {
+    const { record, release } = fresh();
+    const done = runKeeper({ recordFile: record, timeoutMs: 10_000, bin: process.execPath, args: waiting(release, 0) });
+    closers.push(async () => {
+      writeFileSync(release, "");
+      await done; // the keeper ends whatever the assertions did
+    });
+    await until("the keeper file", () => existsSync(keeperFileOf(record)));
+    // the schema of #1466: only v and state
+    const running = z.object({ v: z.literal(1), state: z.literal("running") }).strict();
+    const finished = z.object({ v: z.literal(1), state: z.literal("finished"), code: z.number().int().min(0).max(255) }).strict();
+    expect(running.safeParse(readJson(record)).success).toBe(true);
+    writeFileSync(release, "");
+    await done;
+    expect(finished.safeParse(readJson(record)).success).toBe(true);
+  });
+
+  it("does not run the command when it cannot write its keeper file", async () => {
+    const { record } = fresh();
+    mkdirSync(keeperFileOf(record)); // a folder where the file goes: the rename fails
+    const marker = join(root, `marker${folders++}`);
+    expect(await runKeeper({ recordFile: record, timeoutMs: 5000, bin: process.execPath, args: ["-e", `require("fs").writeFileSync(${JSON.stringify(marker)}, "")`] })).toBe(KEEPER_FAILED);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("keeperFileOf of the keeper and of the service agree", () => {
+    const rec = join(root, `${STEP}.json`);
+    expect(keeperFileOf(rec)).toBe(keeperFileOfScript(rec));
+    expect(keeperFileOf(rec)).toBe(join(root, `${STEP}.keeper.json`));
+    expect(keeperFileOf(rec)).not.toBe(rec);
+  });
+
+  it("started resolves from the keeper file while the command still runs", async () => {
+    const { record, release } = fresh();
+    const exec = keptDockerExec(process.execPath, [], process.env, { script: KEEPER, startWaitMs: 8000 });
+    const run = exec(waiting(release, 0), record, 10_000);
+    closers.push(async () => {
+      writeFileSync(release, "");
+      await run.done;
+    });
+    let ended = false;
+    void run.done.then(() => {
+      ended = true;
+    });
+    await run.started;
+    expect(existsSync(keeperFileOf(record))).toBe(true);
+    expect(ended).toBe(false);
+    writeFileSync(release, "");
+    await run.done;
   });
 
   it("gives 125 for a command that outlives the time limit, and for one that cannot start", async () => {
@@ -82,7 +142,8 @@ describe("runKeeper", () => {
     mkdirSync(`${record}.keeper.tmp`); // the temporary file cannot be made
     writeFileSync(release, "");
     expect(await done).toBe(KEEPER_FAILED);
-    expect(readJson(record)).toEqual({ v: 1, state: "running", pid: process.pid }); // still running: it reads "lost", the step runs again
+    expect(readJson(record)).toEqual({ v: 1, state: "running" });
+    expect(readJson(keeperFileOf(record))).toEqual({ v: 1, pid: process.pid }); // still running: it reads "lost", the step runs again
   });
 
   it("does not run the command when it cannot write the running record", async () => {
@@ -123,7 +184,8 @@ describe("a restart of the container service alone", () => {
     expect(await ask(h, { op: "exec", runId: "r1", stepId: STEP })).toEqual({ ok: true });
     stepRecord = join(h.data, "containers", "steps", "r1", `${STEP}.json`);
     const record = stepRecord;
-    expect(readJson(record)).toMatchObject({ v: 1, state: "running", pid: expect.any(Number) }); // the keeper wrote it before the answer
+    expect(readJson(record)).toEqual({ v: 1, state: "running" });
+    expect(readJson(keeperFileOf(record))).toMatchObject({ v: 1, pid: expect.any(Number) }); // the keeper wrote it before the answer
     await until("the held step", () => existsSync(join(dir, `state.json.held.${STEP}`)));
     await a.close(); // the service goes; the keeper and its `docker exec` do not
     const restart = async () => {
@@ -158,10 +220,11 @@ describe("a restart of the container service alone", () => {
     await until("the code", async () => JSON.stringify(await ask(h, { op: "step", runId: "r1", stepId: STEP })) === JSON.stringify({ ok: true, step: { state: "finished", code: 143 } }));
   });
 
-  it("keeps the record when the keeper's pid is in it, and the answer to a client has no pid", async () => {
+  it("keeps the keeper's pid in its own file, and the answer to a client has no pid", async () => {
     const { h, record, release, restart } = await afterRestart();
     await restart();
-    expect((readJson(record) as { pid?: number }).pid).toBeGreaterThan(0);
+    expect(readJson(record)).not.toHaveProperty("pid");
+    expect((readJson(keeperFileOf(record)) as { pid?: number }).pid).toBeGreaterThan(0);
     const r = await ask(h, { op: "step", runId: "r1", stepId: STEP });
     expect(ContainerResponseSchema.safeParse(r).success).toBe(true);
     expect(JSON.stringify(r)).not.toContain("pid");
@@ -171,41 +234,62 @@ describe("a restart of the container service alone", () => {
 });
 
 describe("a running record whose keeper is gone", () => {
-  const ask = (h: { o: { socketPath: string } }, req: object) => containerRequest(h.o.socketPath, req as never);
-  async function withRecord(rec: object, ageS = 0) {
-    const h = harness(root, { docker: dockerExec(process.execPath, [FAKE_DOCKER], { ...process.env, FAKE_DOCKER_STATE: join(root, `s${folders++}.json`) }) });
-    const svc = await startContainerService(h.o);
-    closers.push(() => svc.close());
+  // in-process: the record is read by handleRequest directly (no socket, no docker process)
+  const ask = (h: { req(r: unknown): Promise<unknown> }, req: object) => h.req(req);
+  function withRecord(rec: object, ageS = 0, keeper?: unknown) {
+    const h = harness(root);
     const dir = join(h.data, "containers", "steps", "r1");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${STEP}.json`);
     writeFileSync(file, JSON.stringify(rec));
+    if (keeper === "dir") mkdirSync(keeperFileOf(file));
+    else if (keeper !== undefined) writeFileSync(keeperFileOf(file), typeof keeper === "string" ? keeper : JSON.stringify(keeper));
     if (ageS > 0) utimesSync(file, new Date(Date.now() - ageS * 1000), new Date(Date.now() - ageS * 1000));
     return h;
   }
 
-  it("answers lost when the pid is dead", async () => {
+  it("reads the pid from the keeper file: dead means lost, alive means running", async () => {
+    const dead = spawnSync(process.execPath, ["-e", "0"]).pid;
+    const lost = withRecord({ v: 1, state: "running" }, 0, { v: 1, pid: dead });
+    expect(JSON.stringify(await ask(lost, { op: "step", runId: "r1", stepId: STEP }))).toMatch(/lost/);
+    const alive = withRecord({ v: 1, state: "running" }, 120, { v: 1, pid: process.pid });
+    expect(await ask(alive, { op: "step", runId: "r1", stepId: STEP })).toEqual({ ok: true, step: { state: "running" } });
+  });
+
+  it.each([
+    ["not json", "not json"],
+    ["extra keys", { v: 1, pid: 1, x: 1 }],
+    ["a folder", "dir"],
+    ["over 1 KiB", "x".repeat(2048)],
+  ])("a keeper file that is %s counts as no pid", async (_name, keeper) => {
+    const young = withRecord({ v: 1, state: "running" }, 0, keeper);
+    expect(await ask(young, { op: "step", runId: "r1", stepId: STEP })).toEqual({ ok: true, step: { state: "running" } });
+    const old = withRecord({ v: 1, state: "running" }, 120, keeper);
+    expect(JSON.stringify(await ask(old, { op: "step", runId: "r1", stepId: STEP }))).toMatch(/lost/);
+  });
+
+  it("answers lost when the pid is dead (a record of an earlier build with the pid inside)", async () => {
     const dead = spawnSync(process.execPath, ["-e", "0"]).pid; // ended: its pid is free
-    const h = await withRecord({ v: 1, state: "running", pid: dead });
+    const h = withRecord({ v: 1, state: "running", pid: dead });
     const r = await ask(h, { op: "step", runId: "r1", stepId: STEP });
     expect(r).toMatchObject({ ok: false });
     expect(JSON.stringify(r)).toMatch(/lost/);
   });
 
-  it("answers running while the pid lives", async () => {
-    const h = await withRecord({ v: 1, state: "running", pid: process.pid });
+  it("answers running while the pid lives (a record of an earlier build with the pid inside)", async () => {
+    const h = withRecord({ v: 1, state: "running", pid: process.pid });
     expect(await ask(h, { op: "step", runId: "r1", stepId: STEP })).toEqual({ ok: true, step: { state: "running" } });
   });
 
   it("answers lost for a record with no pid after the start grace period, and running before it (an older service's record)", async () => {
-    const old = await withRecord({ v: 1, state: "running" }, 120);
+    const old = withRecord({ v: 1, state: "running" }, 120);
     expect(JSON.stringify(await ask(old, { op: "step", runId: "r1", stepId: STEP }))).toMatch(/lost/);
-    const young = await withRecord({ v: 1, state: "running" });
+    const young = withRecord({ v: 1, state: "running" });
     expect(await ask(young, { op: "step", runId: "r1", stepId: STEP })).toEqual({ ok: true, step: { state: "running" } });
   });
 
   it("still reads a legacy finished record", async () => {
-    const h = await withRecord({ v: 1, state: "finished", code: 7 });
+    const h = withRecord({ v: 1, state: "finished", code: 7 });
     expect(await ask(h, { op: "step", runId: "r1", stepId: STEP })).toEqual({ ok: true, step: { state: "finished", code: 7 } });
   });
 });
