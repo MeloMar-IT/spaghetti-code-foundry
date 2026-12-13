@@ -17,6 +17,9 @@ const NO_STATUS = "The token status could not be loaded.";
 /** Whether a call ended because its time limit passed. */
 const lateError = (e) => e?.name === "TimeoutError" || e?.name === "AbortError";
 
+/** Whether a call ended without a complete answer from the server (no HTTP status, not a preview refusal). */
+const noAnswer = (e) => !e?.preview && !(Number(e?.status) > 0);
+
 /** The state a save answered with, or undefined when the answer is not the expected one. */
 const savedState = (a) => (a?.tokenSet === true ? { tokenSet: true, tokenSetAt: typeof a.tokenSetAt === "string" ? a.tokenSetAt : undefined } : undefined);
 
@@ -74,6 +77,7 @@ export function sonarPanel({ readOnly = false } = {}) {
       let text;
       if (lateError(e)) text = `The server did not answer in time. ${maybe} ${next}`;
       else if (e?.data?.stored === "unknown") text = `${maybe} The Keychain could not confirm it. ${next}`;
+      else if (noAnswer(e)) text = `The connection to the server was lost before it answered. ${maybe} ${next}`;
       else text = explainError(e, { what }).what;
       mount(failed, h("p", { class: "status bad", role: "alert" }, text));
     }

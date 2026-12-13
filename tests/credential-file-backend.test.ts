@@ -6,15 +6,15 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withAuthLock } from "../src/auth/store.js";
 import { clearAiToken, readAiToken, setAiToken } from "../src/auth/ai-token.js";
-import { secretBackend } from "../src/credentials/keychain.js";
+import { addItem, findItem, KeyWriteUnconfirmed, registerFileBackend, secretBackend } from "../src/credentials/keychain.js";
 import { credentialCommand } from "../src/credentials/cli.js";
 import { KeyError } from "../src/credentials/key-source.js";
-import { secretFilePath } from "../src/credentials/secret-file.js";
+import { fileAccounts, fileAdd, fileFind, fileHas, fileRemove, secretFilePath } from "../src/credentials/secret-file.js";
 import { addCredential, credentialsPath, readSecret, removeCredential, rotateKey } from "../src/credentials/store.js";
 import { snapshotData } from "../src/data/backup-snapshot.js";
 import { DEFAULT_SELECTION } from "../src/data/selection.js";
 import { otherPlatform } from "../src/platform/index.js";
-import { hasSonarToken, setSonarToken } from "../src/sonar.js";
+import { hasSonarToken, setSonarToken, SonarTokenUnconfirmed, sonarTokenSetAt } from "../src/sonar.js";
 import { fakeKeychain, fakeToken, type FakeKeychain } from "./helpers/keychain.js";
 
 let dir: string;
@@ -38,6 +38,7 @@ beforeEach(() => {
   kc.clearLog();
 });
 afterEach(() => {
+  useRealFileBackend();
   Object.defineProperty(process, "platform", platform);
   kc.remove();
   for (const k of VARS) {
@@ -242,5 +243,92 @@ describe("a backup", () => {
     const vault = JSON.parse(readFileSync(join(to, "secrets.json"), "utf8")) as { items: { account: string }[] };
     expect(vault.items.map((i) => i.account)).toContain(creds.keyId);
     expect(readFileSync(join(to, "credentials.json"), "utf8")).toBe(readFileSync(credentialsPath(), "utf8"));
+  });
+});
+
+function useRealFileBackend(): void {
+  registerFileBackend({ has: fileHas, find: (s, a) => fileFind(s, a), add: (s, a, v) => fileAdd(s, a, v), remove: fileRemove, accounts: fileAccounts });
+}
+
+/** A backend whose read-back breaks things first, then reads the real file; the file is put back afterwards. */
+function breakReadBack(breakIt: () => () => void): void {
+  registerFileBackend({
+    has: fileHas,
+    add: (s, a, v) => fileAdd(s, a, v),
+    remove: fileRemove,
+    accounts: fileAccounts,
+    find: (s, a) => {
+      const undo = breakIt();
+      try {
+        return fileFind(s, a);
+      } finally {
+        undo();
+      }
+    },
+  });
+}
+const badJson = () => {
+  const before = readFileSync(secretFilePath());
+  writeFileSync(secretFilePath(), "{not json");
+  return () => writeFileSync(secretFilePath(), before);
+};
+const noKey = () => {
+  const was = process.env.SCF_CREDENTIAL_KEY_FILE;
+  delete process.env.SCF_CREDENTIAL_KEY_FILE;
+  return () => {
+    if (was !== undefined) process.env.SCF_CREDENTIAL_KEY_FILE = was;
+  };
+};
+
+describe("a read-back that fails after the store", () => {
+  const S = "example-service";
+  const N = "example-account";
+  const attempt = (): unknown => {
+    try {
+      withAuthLock(() => addItem(S, N, "example-new-value"));
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+
+  it.each([
+    ["a damaged secret file", badJson],
+    ["a missing key", noKey],
+  ])("is not confirmed after %s, and the value is there once it is read again", (_name, breakIt) => {
+    giveKey("k");
+    breakReadBack(breakIt);
+    const error = attempt();
+    expect(error).toBeInstanceOf(KeyWriteUnconfirmed);
+    expect(kc.calls()).toEqual([]);
+    useRealFileBackend();
+    expect(findItem(S, N)).toBe("example-new-value");
+  });
+
+  it("makes setSonarToken throw SonarTokenUnconfirmed and keeps the old time away", () => {
+    giveKey("k");
+    setSonarToken("example-token-a");
+    expect(sonarTokenSetAt()).toBeDefined();
+    breakReadBack(badJson);
+    expect(() => setSonarToken("example-token-b")).toThrow(SonarTokenUnconfirmed);
+    useRealFileBackend();
+    expect(sonarTokenSetAt()).toBeUndefined();
+    expect(hasSonarToken()).toBe(true);
+  });
+
+  it("still gives a plain KeyError when the write itself is refused", () => {
+    giveKey("k");
+    registerFileBackend({
+      has: fileHas,
+      find: (s, a) => fileFind(s, a),
+      remove: fileRemove,
+      accounts: fileAccounts,
+      add: () => {
+        throw new KeyError("failed", "refused");
+      },
+    });
+    const error = attempt();
+    expect(error).toBeInstanceOf(KeyError);
+    expect(error).not.toBeInstanceOf(KeyWriteUnconfirmed);
   });
 });
