@@ -86,6 +86,7 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Smoke test
         if: steps.guard.outputs.exists != 'true'
+        timeout-minutes: 20
         run: |
           set -eu
           docker pull --platform linux/amd64 "$LOCAL_IMAGE"
@@ -94,31 +95,41 @@ jobs:
           openssl rand -hex 32 > "$dir/key"
           chmod 644 "$dir/key"
           cleanup() {
-            docker rm -f scf-smoke > /dev/null 2>&1 || true
-            docker volume rm -f scf-smoke-data > /dev/null 2>&1 || true
+            timeout -k 5 60 docker rm -f scf-smoke scf-smoke-peer > /dev/null 2>&1 || true
+            timeout -k 5 30 docker volume rm -f scf-smoke-data > /dev/null 2>&1 || true
             rm -rf "$dir"
           }
           trap cleanup EXIT
           for c in "git --version" "gh --version" "codex --version"; do
-            docker run --rm --entrypoint sh scf:smoke -c "$c"
+            timeout -k 10 120 docker run --rm --entrypoint sh scf:smoke -c "$c"
           done
-          test "$(docker run --rm --entrypoint id scf:smoke -u)" != "0"
-          docker run -d --name scf-smoke -p 127.0.0.1:4777:4777 \
+          test "$(timeout -k 10 120 docker run --rm --entrypoint id scf:smoke -u)" != "0"
+          timeout -k 10 120 docker run -d --name scf-smoke -p 127.0.0.1:4777:4777 \
             -e SCF_TRUST_GATEWAY=1 \
             -v scf-smoke-data:/data -v "$dir/key:/run/secrets/scf-credential-key:ro" scf:smoke
-          fail() { docker logs scf-smoke || true; exit 1; }
-          docker exec scf-smoke scf credential check | tee "$dir/check.txt"
+          fail() { timeout -k 5 30 docker logs scf-smoke || true; exit 1; }
+          timeout -k 5 60 docker exec scf-smoke scf credential check | tee "$dir/check.txt"
           grep -qi docker "$dir/check.txt" || fail
           status=starting
           for _ in $(seq 1 60); do
-            status=$(docker inspect --format '{{.State.Health.Status}}' scf-smoke)
+            status=$(timeout -k 5 20 docker inspect --format '{{.State.Health.Status}}' scf-smoke)
             [ "$status" = healthy ] && break
             sleep 2
           done
           [ "$status" = healthy ] || fail
-          curl -fsS http://127.0.0.1:4777/ > /dev/null || fail
-          docker stop -t 40 scf-smoke
-          test "$(docker inspect --format '{{.State.ExitCode}}' scf-smoke)" = 0 || fail
+          curl -fsS --max-time 10 http://127.0.0.1:4777/ > /dev/null || fail
+          timeout -k 5 20 docker logs scf-smoke 2>&1 | grep -q 'container: requests from' || fail
+          curl -fsS --max-time 10 http://127.0.0.1:4777/api/session | grep -q '"setupNeeded":true' || fail
+          pw=$(openssl rand -hex 16)
+          code=$(curl -sS --max-time 10 -o "$dir/setup.json" -w '%{http_code}' -H 'Content-Type: application/json' \
+            --data "{\"name\":\"Smoke\",\"email\":\"smoke@example.com\",\"password\":\"$pw\"}" http://127.0.0.1:4777/api/setup)
+          [ "$code" = 201 ] || fail
+          curl -fsS --max-time 10 http://127.0.0.1:4777/api/session | grep -q '"setupNeeded":false' || fail
+          ip=$(timeout -k 5 20 docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' scf-smoke)
+          timeout -k 10 60 docker run --rm --name scf-smoke-peer -v "$PWD/scripts/image-peer-check.mjs:/tmp/peer-check.mjs:ro" \
+            --entrypoint node scf:smoke /tmp/peer-check.mjs "$ip" 4777 || fail
+          timeout -k 10 60 docker stop -t 40 scf-smoke
+          test "$(timeout -k 5 20 docker inspect --format '{{.State.ExitCode}}' scf-smoke)" = 0 || fail
       - name: Check what the image holds
         if: steps.guard.outputs.exists != 'true'
         run: |
