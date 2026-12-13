@@ -290,3 +290,14 @@ describe("image-contents main", () => {
     expect(performance.now() - started).toBeLessThan(2000);
   });
 });
+
+describe("npm's own empty .npmrc", () => {
+  const run = (env: Record<string, string>, input: string) => main({ env, input, out: () => undefined, err: () => undefined });
+  const builtin = "usr/local/lib/node_modules/npm/.npmrc";
+  it("passes only when the caller saw it empty, and no other .npmrc ever does", () => {
+    expect(run({}, builtin)).toBe(1);
+    expect(run({ NPM_BUILTIN_EMPTY: "0" }, builtin)).toBe(1);
+    expect(run({ NPM_BUILTIN_EMPTY: "1" }, builtin)).toBe(0);
+    expect(run({ NPM_BUILTIN_EMPTY: "1" }, `${builtin}\nroot/.npmrc`)).toBe(1);
+  });
+});
