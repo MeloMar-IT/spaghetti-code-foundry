@@ -215,6 +215,15 @@ if (prompt.includes("SonarQube learning check:") && process.env.FAKE_CODEX_LEARN
   }
   answer = say.replaceAll("\\n", "\n");
 }
+// FAKE_CODEX_SKILL: the answer to the check of the skill choice (a prompt with "SonarQube skill check:"); FAIL: the turn fails.
+if (prompt.includes("SonarQube skill check:") && process.env.FAKE_CODEX_SKILL) {
+  const say = process.env.FAKE_CODEX_SKILL;
+  if (say === "FAIL") {
+    emit({ type: "turn.failed", error: { message: "the fake Codex failed on purpose" } });
+    process.exit(1);
+  }
+  answer = say.replaceAll("\\n", "\n");
+}
 // Separate answers for checking a plan and for reviewing code, when a test needs them to differ.
 if (prompt.includes("Review this implementation plan") && process.env.FAKE_CODEX_PLAN_VERDICT) answer = process.env.FAKE_CODEX_PLAN_VERDICT;
 if (prompt.includes("Code review, round") && process.env.FAKE_CODEX_CODE_VERDICT) answer = process.env.FAKE_CODEX_CODE_VERDICT;
