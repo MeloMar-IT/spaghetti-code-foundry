@@ -146,6 +146,7 @@ describe("runProcess with a meter", () => {
     expect(seenKb).toBeGreaterThan(0);
     expect(meter.peakRssKb).toBeGreaterThanOrEqual(seenKb);
     expect(meter.peakRssKb).toBeGreaterThan(1000); // a node process uses more than 1 MB
+    expect(meter.memoryUnmeasured).toBeUndefined();
   });
 
   it("leaves the meter without a memory value when the process ends before the first reading", async () => {
