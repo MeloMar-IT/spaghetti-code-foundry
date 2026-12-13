@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { DEP_REF_SOURCE, dependencies, dependencyRange } from "../queue/deps.js";
+import { PERSON_REF_SOURCE, crossDependencies, dependencies, dependencyRange, foundryDependsOn, mergeDependsOn, removeFromDependsOn, type DepIssue } from "../queue/deps.js";
 import { BOT_MARKER } from "../github.js";
 import { fenceFor } from "./publish.js";
 
@@ -21,7 +21,7 @@ export function rewriteDependsOn(body: string, original: number, parts: readonly
   // Match against the whole body, so a reference that runs past the end of a capped range ("#12" + "3") is not cut short.
   let after = "";
   let at = range.start;
-  for (const m of body.matchAll(new RegExp(DEP_REF_SOURCE, "g"))) {
+  for (const m of body.matchAll(new RegExp(PERSON_REF_SOURCE, "g"))) {
     const from = m.index!;
     if (from < range.start || from + m[0].length > range.end || Number(m[1]) !== original) continue;
     after += body.slice(at, from) + refs(parts);
@@ -30,6 +30,61 @@ export function rewriteDependsOn(body: string, original: number, parts: readonly
   after += body.slice(at, range.end);
   if (after === before) return undefined;
   return { body: body.slice(0, range.start) + after + body.slice(range.end), before, after };
+}
+
+/**
+ * The body of an issue that depended on a split original, moved onto the parts: the original leaves the Foundry's part and the
+ * "Depends on" text; the parts stand where it stood, as "#a, #b (parts of #N)". Undefined when the body does not depend on the original.
+ * `left`: it still names the original (by its title, or because the text is too long to take the note). `all` must hold the original. Pure.
+ */
+export function moveDependantToParts(body: string, self: number, original: number, parts: readonly number[], all: readonly DepIssue[]): { body: string; left: boolean } | undefined {
+  if (!parts.length) return undefined;
+  const before = dependencies(body, self, [...all]);
+  if (!before.includes(original)) return undefined;
+  // Nothing the text named before may drop out of the (1000-character) range: local numbers and other repositories alike.
+  const want = [...new Set([...before.filter((n) => n !== original), ...parts])].filter((n) => n !== self);
+  const crossBefore = crossKeys(body);
+  const holds = (text: string) => {
+    const have = dependencies(text, self, [...all]);
+    const crossHave = crossKeys(text);
+    return want.every((n) => have.includes(n)) && crossBefore.every((k) => crossHave.includes(k));
+  };
+  const base = foundryDependsOn(body).includes(original) ? removeFromDependsOn(body, [original]) : body;
+  const rewrites = [`${refs(parts)} (parts of #${original})`, refs(parts)];
+  let result: string | undefined;
+  for (const piece of rewrites) {
+    const r = rewriteDependsOn(base, original, [piece])?.body;
+    if (r !== undefined && holds(r)) {
+      result = r;
+      break;
+    }
+  }
+  if (result === undefined) {
+    // Not written as a number (named by its title, only in the Foundry's own part), or no room for the note: the original's
+    // number leaves the text, and the parts go to the Foundry's part (which is read in full, not within the range).
+    result = mergeDependsOn(dropRef(base, original), parts, `the parts of #${original}`);
+  }
+  if (!holds(result)) throw new Error(`the parts of #${original} would push a dependency of #${self} out of its "Depends on" text`);
+  return { body: result, left: dependencies(result, self, [...all]).includes(original) };
+}
+
+/** The other-repository references ("owner/name#12") of a body's "Depends on" text, as keys. */
+const crossKeys = (body: string): string[] => crossDependencies(body).map((c) => `${c.repo.toLowerCase()}#${c.issue}`);
+
+/** The body with the "#N" of `original` taken out of the "Depends on" text, with the comma after it. Other text stays. */
+function dropRef(body: string, original: number): string {
+  const range = dependencyRange(body);
+  if (!range) return body;
+  let after = "";
+  let at = range.start;
+  for (const m of body.matchAll(new RegExp(`${PERSON_REF_SOURCE}(?:[ \\t]*,[ \\t]*)?`, "g"))) {
+    const from = m.index!;
+    if (from < range.start || from >= range.end || Number(m[1]) !== original) continue;
+    after += body.slice(at, from);
+    at = from + m[0].length;
+  }
+  after += body.slice(Math.min(at, range.end), range.end);
+  return body.slice(0, range.start) + after + body.slice(range.end);
 }
 
 /** SHA-256 of the "Depends on" text, or undefined without one. A change outside the text does not change it. */

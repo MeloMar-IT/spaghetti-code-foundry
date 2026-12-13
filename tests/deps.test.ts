@@ -2,8 +2,34 @@ import { describe, expect, it } from "vitest";
 import {
   DEPS_MARK, DEPS_MARK_END, DEP_REF_SOURCE, cleanReason, dependencies, dependencyDone, dependencyRange, dependencyText, foundryDependsOn,
   mergeDependsOn, openDependencies, removeFromDependsOn, titleIndex, withoutFoundryPart, crossDependencies, crossState, closedNotPlanned,
-  closedDependencies, splitDeps, withSplitParts,
+  closedDependencies, splitDeps, withSplitParts, PERSON_REF_SOURCE, droppedBlockers,
 } from "../src/queue/deps.js";
+
+describe("the note of a split (#1458)", () => {
+  const refs = (text: string) => [...text.matchAll(new RegExp(PERSON_REF_SOURCE, "g"))].map((m) => Number(m[1]));
+  it("does not read a #N in a (parts of #N) note as a reference", () => {
+    expect(refs("(parts of #5)")).toEqual([]);
+    expect(refs("#3, #101 (Parts of #5)")).toEqual([3, 101]);
+    expect(refs("see #5 (parts)")).toEqual([5]);
+    expect(refs("parts of #5")).toEqual([5]);
+  });
+  it("does not count the note as a dependency, and an old double text still counts #5", () => {
+    expect(dependencies("### Depends on\n#101, #102 (parts of #5)", 9, [])).toEqual([101, 102]);
+    expect(dependencies("### Depends on\n#101 (parts of #5)", 9, [])).toEqual([101]);
+    expect(dependencies("Depends on #5.\n\n### Depends on\n#101, #102 (parts of #5)", 9, [])).toEqual([5]);
+  });
+});
+
+describe("droppedBlockers (#1458)", () => {
+  const issue = (number: number, state: string, stateReason?: string) => ({ number, title: `t${number}`, state, ...(stateReason ? { stateReason } : {}) });
+  const all = [issue(4, "CLOSED", "NOT_PLANNED"), issue(6, "CLOSED", "COMPLETED"), issue(7, "OPEN"), issue(8, "CLOSED", "not_planned"), issue(10, "OPEN")];
+  it("marks an issue closed as not planned, in either spelling", () => {
+    expect([...droppedBlockers([4, 6, 7, 8, 99], new Map(), all)]).toEqual([4, 8]);
+  });
+  it("does not mark a split original (an issue with a part)", () => {
+    expect([...droppedBlockers([4, 8], new Map([[10, 4]]), all)]).toEqual([8]);
+  });
+});
 
 describe("withSplitParts (#1421)", () => {
   const issue = (number: number, state = "OPEN", stateReason?: string) => ({ number, title: `t${number}`, state, ...(stateReason ? { stateReason } : {}) });
