@@ -3,7 +3,8 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rena
 import { join, resolve } from "node:path";
 import { makeRedactor, redactStream } from "./credentials/redact.js";
 import { checkSonar } from "./sonar-check.js";
-import { candidateRules, RULES_FILE } from "./sonar-learn.js";
+import { candidateRules, instructionsAt, INSTRUCTIONS_MAX, parseRulesSection, returningFindings, RULES_FILE, type GitRead, type InstructionsFile } from "./sonar-learn.js";
+import { parseFindingsFile } from "./sonar-fix.js";
 import {
   ALL_MAX,
   analysisSettled,
@@ -19,6 +20,7 @@ import {
   RULES_MAX,
   rulesFileContent,
   renderNotScanned,
+  renderReturning,
   renderSonarReport,
   scannerUrl,
   waitForAnalysis,
@@ -66,6 +68,10 @@ export interface ScanInput {
   pollMs?: number;
   /** Also read the descriptions of the rules of the findings into `sonar-rules.json` (#1482). Only the first scan of the fix loop does. */
   rules?: boolean;
+  /** The scanned commit (full id): the learned rules found again are read from its CLAUDE.md or AGENTS.md (#1483). Missing: not looked up. */
+  commit?: string;
+  /** For tests: the instruction file at a commit. */
+  instructions?: (commit: string) => InstructionsFile | undefined;
   /** For tests. */
   call?: CallOptions;
   killGraceMs?: number;
@@ -270,6 +276,28 @@ async function writeRulesFile(i: ScanInput, findings: SonarListedFinding[]): Pro
   }
 }
 
+/** Reads the git output of `dir` (a checkout); the git calls are the only I/O of `returningPart` when no test hook is given. */
+const gitIn = (dir: string): GitRead => (args) =>
+  execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000, maxBuffer: 2 * INSTRUCTIONS_MAX });
+
+/** The part of `sonar.md` for open findings whose rule has a learned line (#1483). It never throws; any problem gives no part. */
+export function returningPart(i: ScanInput): { text: string; count: number } {
+  const none = { text: "", count: 0 };
+  try {
+    if (!i.commit) return none;
+    const file = (i.instructions ?? ((c: string) => instructionsAt(c, gitIn(i.projectDir))))(i.commit);
+    if (!file) return none;
+    const section = parseRulesSection(file.content);
+    if (section.state !== "ok") return none;
+    const listed = parseFindingsFile(readFileSync(join(i.runDir, FINDINGS_FILE), "utf8"));
+    if (!listed) return none;
+    const found = returningFindings(listed, section);
+    return { text: renderReturning(found, file.name, makeRedactor([i.token])), count: found.length };
+  } catch {
+    return none;
+  }
+}
+
 /** Runs the whole step. Returns the lines for the step output. */
 export async function runSonarScan(i: ScanInput): Promise<string[]> {
   const report = join(i.runDir, "sonar.md");
@@ -329,9 +357,21 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     const read = await readSonarFindings(i.url, i.token, i.projectKey, i.call);
     if (!read.ok) return finish(NOT_SCANNED_PARTIAL);
     if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
-    writeAtomic(report, renderSonarReport(read.findings, i.projectKey, i.branch, makeRedactor([i.token])));
+    const scanReport = renderSonarReport(read.findings, i.projectKey, i.branch, makeRedactor([i.token]));
+    writeAtomic(report, scanReport);
     const got: { findings?: SonarListedFinding[] } = {};
     log(await writeFindingsList(i, task, (f) => void (got.findings = f)));
+    if (got.findings && existsSync(join(i.runDir, FINDINGS_FILE))) {
+      const part = returningPart(i);
+      if (part.count > 0) {
+        try {
+          writeAtomic(report, `${scanReport}\n${part.text}`);
+          log(`sonar: found again — ${part.count} open findings of rules with a learned rule`);
+        } catch {
+          // sonar.md stays as it was
+        }
+      }
+    }
     if (i.rules && got.findings && existsSync(join(i.runDir, FINDINGS_FILE))) log(await writeRulesFile(i, got.findings));
     const c = read.findings.counts;
     return [...lines, `sonar: scanned — ${read.findings.total} open findings (Blocker ${c.Blocker}, High ${c.High}, Medium ${c.Medium}, Low ${c.Low}, Info ${c.Info})`];

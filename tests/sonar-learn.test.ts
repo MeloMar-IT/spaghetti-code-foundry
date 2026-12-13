@@ -10,6 +10,10 @@ import {
   DATA_MAX,
   OUTPUT_MAX,
   formatRule,
+  instructionsAt,
+  INSTRUCTIONS_MAX,
+  returningFindings,
+  type GitRead,
   learnSize,
   parseChecked,
   parseRulesFile,
@@ -320,5 +324,91 @@ describe("the data blocks", () => {
   it("says when the diff was cut, and quotes control characters as escapes", () => {
     expect(writeData([source({ cut: true })])).toContain("The diff of these files (cut):");
     expect(quoteLines("a\u0007b")).toEqual(["| a\\u0007b"]);
+  });
+});
+
+describe("returningFindings (#1483)", () => {
+  const at = (key: string, ruleKey: string, severity: SonarListedFinding["severity"], path: string, line: number): SonarListedFinding => ({ ...finding(key, ruleKey, severity), path, line });
+
+  it("keeps the findings of a learned rule, ordered by severity, path and line; Info is left out, as in the list", () => {
+    const ok = parseRulesSection(section(rule("ts:S1", 2)));
+    const list = [at("k1", "ts:S1", "Info", "a.ts", 1), at("k2", "ts:S1", "Medium", "b.ts", 9), at("k3", "ts:S2", "High", "a.ts", 1), at("k4", "ts:S1", "High", "b.ts", 2), at("k5", "ts:S1", "High", "a.ts", 5)];
+    expect(returningFindings(list, ok).map((f) => f.key)).toEqual(["k5", "k4", "k2"]);
+  });
+
+  it("matches the rule key exactly", () => {
+    const ok = parseRulesSection(section(rule("ts:S1", 2)));
+    expect(returningFindings([at("k", "ts:S10", "High", "a.ts", 1)], ok)).toEqual([]);
+  });
+
+  it("gives nothing for no section, a broken section or an empty one", () => {
+    const list = [at("k", "ts:S1", "High", "a.ts", 1)];
+    expect(returningFindings(list, { state: "none" })).toEqual([]);
+    expect(returningFindings(list, parseRulesSection(`${section(rule("ts:S1", 2))}\n${RULES_BEGIN}`))).toEqual([]);
+    expect(returningFindings(list, parseRulesSection(section()))).toEqual([]);
+  });
+});
+
+describe("instructionsAt (#1483)", () => {
+  const C = "a".repeat(40);
+  /** A fake git over a map of the arguments (the commit in a spec written as @) to the output; a missing entry throws. */
+  const fakeGit = (answers: Record<string, string>) => {
+    const calls: string[][] = [];
+    const git: GitRead = (args) => {
+      calls.push([...args]);
+      const out = answers[args.join(" ").replaceAll(C, "@")];
+      if (out === undefined) throw new Error("exit 1");
+      return out;
+    };
+    return { git, calls };
+  };
+  const files = (name: string, over: Record<string, string> = {}): Record<string, string> => ({
+    [`cat-file -e @:${name}`]: "",
+    [`ls-tree @ -- ${name}`]: `100644 blob 1234\t${name}\n`,
+    [`cat-file -s @:${name}`]: "12\n",
+    [`cat-file blob @:${name}`]: `text of ${name}`,
+    ...over,
+  });
+
+  it("reads CLAUDE.md at the commit, never the working tree", () => {
+    const { git, calls } = fakeGit(files("CLAUDE.md"));
+    expect(instructionsAt(C, git)).toEqual({ name: "CLAUDE.md", content: "text of CLAUDE.md" });
+    expect(calls.every((a) => a.some((x) => x.startsWith(C)))).toBe(true);
+    expect(calls.some((a) => a.includes("-C"))).toBe(false);
+  });
+
+  it("takes AGENTS.md only when it is the only one, and CLAUDE.md when both exist", () => {
+    expect(instructionsAt(C, fakeGit(files("AGENTS.md")).git)?.name).toBe("AGENTS.md");
+    expect(instructionsAt(C, fakeGit({ ...files("AGENTS.md"), ...files("CLAUDE.md") }).git)?.name).toBe("CLAUDE.md");
+  });
+
+  it("has empty content when neither file exists", () => {
+    expect(instructionsAt(C, fakeGit({}).git)).toEqual({ name: "CLAUDE.md", content: "" });
+  });
+
+  it("refuses a symlink, a submodule and a file that is too large, without reading the blob", () => {
+    for (const mode of ["120000", "160000"]) {
+      expect(instructionsAt(C, fakeGit(files("CLAUDE.md", { "ls-tree @ -- CLAUDE.md": `${mode} blob 1\tCLAUDE.md` })).git)).toBeUndefined();
+    }
+    const big = fakeGit(files("CLAUDE.md", { "cat-file -s @:CLAUDE.md": `${INSTRUCTIONS_MAX + 1}\n` }));
+    expect(instructionsAt(C, big.git)).toBeUndefined();
+    expect(big.calls.some((a) => a[1] === "blob")).toBe(false);
+  });
+
+  it("refuses a commit that is not a full id, without a git call", () => {
+    for (const bad of ["HEAD", "a".repeat(39), "--upload-pack=x"]) {
+      const { git, calls } = fakeGit(files("CLAUDE.md"));
+      expect(instructionsAt(bad, git)).toBeUndefined();
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it("gives undefined when reading the blob fails", () => {
+    const inner = fakeGit(files("CLAUDE.md")).git;
+    const git: GitRead = (args) => {
+      if (args[1] === "blob") throw new Error("boom");
+      return inner(args);
+    };
+    expect(instructionsAt(C, git)).toBeUndefined();
   });
 });

@@ -401,3 +401,49 @@ export function candidateRules(findings: readonly SonarListedFinding[], max: num
   }
   return keys;
 }
+
+/** Runs git with `args` and returns its output; throws on a non-zero exit. */
+export type GitRead = (args: readonly string[]) => string;
+
+export interface InstructionsFile {
+  name: "CLAUDE.md" | "AGENTS.md";
+  content: string;
+}
+
+/**
+ * The instruction file of `commit` as git has it, never the working tree (#1483): CLAUDE.md, or AGENTS.md when only that exists.
+ * The same choice as `instructionsAt` in tools/sonar-fix. Neither file: empty content. Undefined when it cannot be trusted
+ * (not a regular file, too large, git failed, or `commit` is not a full commit id).
+ */
+export function instructionsAt(commit: string, git: GitRead): InstructionsFile | undefined {
+  if (!/^[0-9a-f]{40}$/.test(commit)) return undefined;
+  try {
+    const has = (f: string): boolean => {
+      try {
+        git(["cat-file", "-e", `${commit}:${f}`]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const name = !has("CLAUDE.md") && has("AGENTS.md") ? "AGENTS.md" : "CLAUDE.md";
+    if (!has(name)) return { name, content: "" };
+    const mode = git(["ls-tree", commit, "--", name]).split(" ")[0];
+    if (mode !== "100644" && mode !== "100755") return undefined;
+    const size = Number.parseInt(git(["cat-file", "-s", `${commit}:${name}`]), 10);
+    if (!(size <= INSTRUCTIONS_MAX)) return undefined;
+    return { name, content: git(["cat-file", "blob", `${commit}:${name}`]) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The open findings whose rule has a line in the learned-rules section (#1483), in `orderFindings` order. Nothing unless the
+ * section is read. The list (#1402) holds no Info findings, and `orderFindings` leaves them out too, so Info is never reported here.
+ */
+export function returningFindings(findings: readonly SonarListedFinding[], section: RulesSection): SonarListedFinding[] {
+  if (section.state !== "ok") return [];
+  const known = new Set(section.rules.map((r) => r.rule));
+  return orderFindings(findings.filter((f) => known.has(f.rule)));
+}

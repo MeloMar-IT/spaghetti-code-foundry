@@ -405,6 +405,18 @@ export function renderSonarReport(f: SonarFindings, projectKey: string, branch =
   return `${out.join("\n")}\n`;
 }
 
+/** The open findings whose rule already has a learned line (#1483), under their own heading; empty text when there are none. */
+export function renderReturning(findings: readonly SonarFinding[], file: string, redactor: Redactor = emptyRedactor): string {
+  if (findings.length === 0) return "";
+  const out = ["**Found again despite a learned rule**", "", `_The rules of these findings have a learned line in \`${safeText(file, redactor, 20)}\`; the line did not stop them._`, ""];
+  for (const f of findings.slice(0, LIST_MAX)) {
+    const where = f.path ? ` — \`${safeText(f.path, redactor, 200)}${f.line ? `:${f.line}` : ""}\`` : "";
+    out.push(`- \`${safeText(f.severity, redactor, 20)}\` \`${safeText(f.rule, redactor, 100)}\`${where}`);
+  }
+  if (findings.length > LIST_MAX) out.push(`- … and ${findings.length - LIST_MAX} more`);
+  return `${out.join("\n")}\n`;
+}
+
 /** What must never be shown: the token, and the address of the server. */
 export interface SonarSecrets {
   token: string;
