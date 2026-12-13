@@ -156,6 +156,19 @@ describe("the trusted commits", () => {
     expect(anchors(start, verdict)?.good).toBe(SHA.good);
   });
 
+  it("takes the GOOD of the learn commit only on this branch and on top of this verdict's good commit", () => {
+    const branch = "sonar-fix/2026-01-02-2";
+    const verdict = `GOOD: ${SHA.good} ${branch}`;
+    const learned = (b: string, after: string) => `GOOD: ${SHA.other} ${b}\nAFTER: ${after}\nSONAR LEARN: committed`;
+    expect(anchors(start, verdict, learned(branch, SHA.good))?.good).toBe(SHA.other);
+    expect(anchors(start, verdict, learned("sonar-fix/2026-01-01", SHA.good))?.good).toBe(SHA.good);
+    expect(anchors(start, verdict, learned(branch, SHA.base))?.good).toBe(SHA.good);
+    expect(anchors(start, verdict, `GOOD: ${SHA.other} ${branch}`)?.good).toBe(SHA.good);
+    expect(anchors(start, verdict)?.good).toBe(SHA.good);
+    // no fix was kept: the learn commit would be on top of the base
+    expect(anchors(start, "", learned(branch, SHA.base))?.good).toBe(SHA.other);
+  });
+
   it("refuses a bad branch name or sha", () => {
     expect(anchors(`BRANCH: develop\nBASE: ${SHA.base}`, "")).toBeUndefined();
     expect(anchors("BRANCH: sonar-fix/2026-01-02\nBASE: HEAD", "")).toBeUndefined();
