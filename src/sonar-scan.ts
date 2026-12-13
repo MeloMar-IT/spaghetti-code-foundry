@@ -35,6 +35,8 @@ export interface SonarFindings {
 }
 export interface SonarListedFinding extends SonarFinding {
   key: string;
+  /** A security finding (type or impact). Missing: not known (a findings file of an older version); handled as security. */
+  security?: boolean;
 }
 export type AllFindingsResult = { ok: true; findings: SonarListedFinding[] } | { ok: false; why: "partial" | "too-many" };
 
@@ -168,7 +170,12 @@ const nonNegative = (v: unknown): number | undefined => (typeof v === "number" &
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");
 
 /** One listed finding with its key (the key is for de-duplication only; it is never shown). */
-function toFinding(issue: unknown): { key: string; finding: SonarFinding } | undefined {
+function isSecurityIssue(issue: Record<string, unknown>): boolean {
+  if (issue.type === "VULNERABILITY" || issue.type === "SECURITY_HOTSPOT") return true;
+  return Array.isArray(issue.impacts) && (issue.impacts as unknown[]).some((i) => isSonarObject(i) && i.softwareQuality === "SECURITY");
+}
+
+function toFinding(issue: unknown): { key: string; security: boolean; finding: SonarFinding } | undefined {
   if (!isSonarObject(issue)) return undefined;
   const severity = findingSeverity(issue);
   const key = typeof issue.key === "string" && issue.key.length > 0 && issue.key.length <= 300 ? issue.key : undefined;
@@ -176,6 +183,7 @@ function toFinding(issue: unknown): { key: string; finding: SonarFinding } | und
   const line = nonNegative(issue.line);
   return {
     key,
+    security: isSecurityIssue(issue),
     finding: { severity, rule: text(issue.rule, 200), path: text(issue.component, 500), ...(line ? { line } : {}), message: text(issue.message, 1000) },
   };
 }
@@ -278,7 +286,7 @@ export async function readAllSonarFindings(url: string, token: string, projectKe
       // every key the server lists counts, Info too, so a repeated key cannot fill the total
       if (seen.has(found.key)) continue;
       seen.add(found.key);
-      if (found.finding.severity !== "Info") findings.push({ key: found.key, ...found.finding });
+      if (found.finding.severity !== "Info") findings.push({ key: found.key, ...found.finding, security: found.security });
     }
     if (seen.size >= total) break;
     if (issues.length < ALL_PAGE_SIZE) return partial;

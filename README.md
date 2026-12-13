@@ -171,8 +171,10 @@ for the rules coding agents follow in this repository.
 **Code quality with SonarQube.** The maintainers scan the Foundry's own code with SonarQube Community,
 run locally in Docker. The findings of a full scan were fixed, or reviewed and left on purpose. The
 coding rules learned from them are in [CLAUDE.md](CLAUDE.md) and in the `typescript` and `nodejs`
-skills, so agents follow them. The scan is run by hand: it is not part of CI, and the Foundry has no
-built-in SonarQube step yet. To set up your own server, see [SonarQube setup](docs/SONARQUBE_SETUP.md).
+skills, so agents follow them. That scan is run by hand, not in CI. The Foundry itself scans your
+repositories too: with your own SonarQube server set, the daily release scans `develop`, fixes findings and
+keeps an exceptions file; see [SonarQube in the user guide](docs/USER_GUIDE.md#sonarqube). To set up your
+own server, see [SonarQube setup](docs/SONARQUBE_SETUP.md).
 
 ## License
 

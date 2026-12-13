@@ -1025,6 +1025,12 @@ describe("a chain that can never start", () => {
     expect(go(L([issue(1, [7]), issue(7)], { parked: [7] }))[0]!.summary).toBe("1 story waits for #7, which is parked.");
   });
 
+  it("reports a not-planned blocker once, however many stories wait for it (#1458)", () => {
+    const found = go(L([issue(1, [7]), issue(2, [7]), bare(7, { state: "closed", stateReason: "not_planned" })]));
+    expect(found).toHaveLength(1);
+    expect(found[0]!.summary).toBe("2 stories wait for #7, which was closed as not planned.");
+  });
+
   it("is quiet when every dependency is buildable or done", () => {
     expect(go(L([issue(1, [7]), issue(7)]))).toEqual([]);
     expect(go(L([issue(1, [7]), bare(7, { state: "closed", stateReason: "completed" })]))).toEqual([]);

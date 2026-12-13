@@ -89,6 +89,7 @@ const view = (over: Partial<FixReportView> = {}): FixReportView => ({
   excepted: [],
   dropped: [],
   open: [],
+  added: [],
   ...over,
 });
 const asJson = (v: FixReportView) => JSON.stringify({ version: 1, ...v, open: v.open.map((x) => ({ ...x, why: "" })), dropped: v.dropped.map((x) => ({ ...x, why: "" })), excepted: v.excepted.map((x) => ({ ...x, why: "" })) });
@@ -113,6 +114,16 @@ describe("parseFixReport", () => {
     expect(bad({ excepted: [{ ...f("E1", "Medium") }] })).toBeUndefined();
   });
 
+  it("a report without `added` has none; a malformed `added` makes the report unreadable", () => {
+    const base = JSON.parse(asJson(view())) as Record<string, unknown>;
+    const { added: _added, ...old } = base;
+    expect(parseFixReport(JSON.stringify(old))?.added).toEqual([]);
+    expect(parseFixReport(JSON.stringify({ ...base, added: [{ rule: "ts:S1", file: "a.ts", line: 4 }] }))?.added).toEqual([{ rule: "ts:S1", file: "a.ts", line: 4 }]);
+    for (const added of ["x", [{ rule: 1, file: "a.ts" }], [{ rule: "r" }], [{ rule: "r", file: "a.ts", line: 0 }], [null]]) {
+      expect(parseFixReport(JSON.stringify({ ...base, added }))).toBeUndefined();
+    }
+  });
+
   it("gives undefined for a missing or broken file", () => {
     expect(parseFixReport("")).toBeUndefined();
     expect(parseFixReport("{not json")).toBeUndefined();
@@ -134,6 +145,26 @@ describe("renderFixSection", () => {
     expect(lines).toHaveLength(21);
     expect(lines[0]).toContain("**Blocker**");
     expect(lines.at(-1)).toBe("- … and 6 more");
+  });
+
+  it("lists the added entries by rule and place, marks whether they were delivered, and cuts the list at 20", () => {
+    const added = Array.from({ length: 22 }, (_, i) => ({ rule: "ts:S1", file: `p${i}.ts`, line: i + 1 }));
+    const some = renderFixSection(view({ added: added.slice(0, 2) }), { state: "delivered", commit: SHA });
+    expect(some).toContain("**Added to `docs/SONAR_EXCEPTIONS.md`** (delivered)");
+    expect(some).toContain("- `ts:S1` — `p0.ts:1`");
+    const local = renderFixSection(view({ added: added.slice(0, 1) }), { state: "not-delivered", reason: "tests" });
+    expect(local).toContain("(kept local, not delivered)");
+    const many = renderFixSection(view({ added }), { state: "delivered", commit: SHA });
+    expect(many.split("\n").filter((l) => l.startsWith("- `ts:S1`"))).toHaveLength(20);
+    expect(many).toContain("- … and 2 more");
+    expect(renderFixSection(view(), { state: "delivered", commit: SHA })).not.toContain("SONAR_EXCEPTIONS");
+  });
+
+  it("shows an added entry escaped", () => {
+    const text = renderFixSection(view({ added: [{ rule: "r<1>`", file: "a`b@user.ts‮" }] }), { state: "delivered", commit: SHA });
+    const line = text.split("\n").find((l) => l.startsWith("- `")) ?? "";
+    expect(line).not.toMatch(/<1>|@user|‮/);
+    expect(line.length).toBeGreaterThan(5);
   });
 
   it("not delivered with only Medium and Low findings: the list stays, marked as kept local", () => {

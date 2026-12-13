@@ -134,7 +134,7 @@ describe("a story that depends on an issue of another repository (#880)", () => 
     const h = hold(w)!;
     expect(h.next.kind).toBe("dependency");
     expect(h.next.who).toBe("You");
-    expect(h.next.why).toBe("acme/lib#3 was closed as not planned");
+    expect(h.next.why).toBe("#4 waits for acme/lib#3 — it was closed as not planned, so it never counts as done");
     expect(needsUser(h.next)).toBe(true);
     expect(submit).not.toHaveBeenCalled();
     expect(counted()).toEqual([]);

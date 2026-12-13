@@ -12,7 +12,7 @@ export interface WordFacts {
   releaseAt?: string;
   /** Issue numbers a dependency waits for; "owner/name#12" for an issue of another repository. */
   blockers?: (number | string)[];
-  /** `dependency`: issues of other repositories it waits for that were closed as not planned ("owner/name#12"). */
+  /** `dependency`: issues it waits for that were closed as not planned ("owner/name#12"). */
   dropped?: string[];
   /** `dependency`: issues of other repositories it waits for whose repository has no sign-in of its own. */
   unread?: string[];
@@ -79,7 +79,7 @@ const GLOSSARY: Record<NextKind, Words> = {
     help: (f) => (f.unread?.length
       ? `It needs ${f.unread.join(", ")}, and the Foundry may not read it because that repository has no sign-in of its own. Give the repository a sign-in under My repositories, or take it out of Depends on once it is done, and the story goes on.`
       : f.dropped?.length
-      ? `It needs ${f.dropped.join(", ")}, and that was closed as not planned, so it never gets done. Reopen it, or take it out of Depends on, and the story goes on.`
+      ? `It needs ${f.dropped.join(", ")}, and that was closed as not planned, so it never counts as done. Reopen it, close it as completed, or change the dependency, and the story goes on.`
       : `It needs ${list(f)} to be done first. Nothing to do — it starts by itself after that.`),
   },
   red_base: {

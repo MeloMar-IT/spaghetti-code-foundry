@@ -327,8 +327,8 @@ describe("next-step records, one per kind", () => {
   it("puts a story whose other-repository dependency was closed as not planned in Your turn", () => {
     const n = nextStep("dependency", { repo: "acme/app", issue: 4 }, { blockers: [{ issue: 3, repo: "acme/lib", notPlanned: true }, { issue: 9 }] });
     expect(n.who).toBe("You");
-    expect(n.why).toBe("acme/lib#3 was closed as not planned");
-    expect(n.action).toBe("Reopen acme/lib#3, or take it out of Depends on of #4");
+    expect(n.why).toBe("#4 waits for acme/lib#3 — it was closed as not planned, so it never counts as done");
+    expect(n.action).toBe("Reopen it, close it as completed, or change the dependency");
     expect(n.until).toBeUndefined();
     expect(n.status).toBe("waiting for you — acme/lib#3 closed as not planned");
     expect(needsUser(n)).toBe(true);
@@ -337,6 +337,17 @@ describe("next-step records, one per kind", () => {
     expect(up.who).toBe("Another story");
     expect(up.why).toBe("#5 waits for #4, which waits for acme/lib#3, which was closed as not planned and #9, which is to be done");
     expect(up.text).toContain("once you've handled acme/lib#3");
+  });
+
+  it("puts a story whose dependency in its own repository was closed as not planned in Your turn (#1458)", () => {
+    const n = nextStep("dependency", { issue: 5 }, { blockers: [{ issue: 4, notPlanned: true }] });
+    expect(n.who).toBe("You");
+    expect(n.why).toBe("#5 waits for #4 — it was closed as not planned, so it never counts as done");
+    expect(n.action).toBe("Reopen it, close it as completed, or change the dependency");
+    expect(needsUser(n)).toBe(true);
+    const two = nextStep("dependency", { issue: 5 }, { blockers: [{ issue: 4, notPlanned: true }, { issue: 6, notPlanned: true }] });
+    expect(two.why).toBe("#5 waits for #4, #6 — they were closed as not planned, so they never count as done");
+    expect(two.action).toBe("Reopen them, close them as completed, or change the dependency");
   });
 
   it("puts a story whose other-repository dependency cannot be read (no sign-in) in Your turn", () => {
@@ -352,8 +363,8 @@ describe("next-step records, one per kind", () => {
     expect(up.text).toContain("once you've handled acme/lib#3");
     // both kinds together, and two repositories
     const both = nextStep("dependency", { repo: "acme/app", issue: 4 }, { blockers: [{ issue: 2, repo: "acme/x", notPlanned: true }, { issue: 3, repo: "acme/lib", noSignIn: true }] });
-    expect(both.why).toContain("acme/x#2 was closed as not planned; acme/lib#3 could not be read");
-    expect(both.action).toContain("Reopen acme/x#2");
+    expect(both.why).toContain("closed as not planned, so it never counts as done; acme/lib#3 could not be read");
+    expect(both.action).toContain("Reopen it, close it as completed");
     expect(both.action).toContain("give acme/lib a sign-in");
     const two = nextStep("dependency", { repo: "acme/app", issue: 4 }, { blockers: [{ issue: 2, repo: "acme/x", noSignIn: true }, { issue: 3, repo: "acme/lib", noSignIn: true }] });
     expect(two.why).toBe("acme/x#2, acme/lib#3 could not be read: acme/x, acme/lib have no sign-in of its own in the Foundry");
