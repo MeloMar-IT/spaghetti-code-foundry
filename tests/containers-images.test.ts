@@ -4,13 +4,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { ContainerRefusal, PIN_RE, checkImageCall, imageBuildArgs, imageInspectArgs, imagePullArgs, imageRmArgs, imageTagArgs } from "../src/containers/args.js";
-import { buildRunImage, imagesCommand } from "../src/containers/images.js";
+import { ContainerRefusal, PIN_RE, checkImageCall, imageBuildArgs, imageInspectArgs, imagePinArgs, imagePullArgs, imageRmArgs, imageTagArgs, runImageListArgs } from "../src/containers/args.js";
+import { buildRunImage, fetchRunImage, imagesCommand } from "../src/containers/images.js";
 import {
-  DEFAULT_CONTAINER_IMAGE, IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, baseRunImage, containerImageRefusal, imageMissingText, localRunImage, readRelease, runImageOf, versionMismatchText,
+  DEFAULT_CONTAINER_IMAGE, IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, baseRunImage, containerImageRefusal, imageMissingText, localRunImage, readRelease, runImageNeeded, runImageOf, versionMismatchText,
 } from "../src/containers/run-image.js";
 import { ContainerRequestSchema } from "../src/containers/requests.js";
-import { type DockerExec, dockerExec } from "../src/containers/service.js";
+import { type DockerExec, type DockerResult, dockerExec } from "../src/containers/service.js";
+import { fetchRunImageInService } from "../src/containers/client.js";
 import { harness } from "./containers-helpers.js";
 
 const FAKE_DOCKER = join(import.meta.dirname, "fixtures", "fake-docker.mjs");
@@ -301,5 +302,121 @@ describe("the container service and the local image", () => {
   it("takes the version field in the request schema only when it is a version", () => {
     expect(ContainerRequestSchema.safeParse({ op: "start", runId: "r1", serverVersion: "1.2.3" }).success).toBe(true);
     expect(ContainerRequestSchema.safeParse({ op: "start", runId: "r1", serverVersion: "1.2.3; rm" }).success).toBe(false);
+  });
+});
+
+const PIN_KEY = "com.spaghetti-code-foundry.claude-code";
+type FakeImage = { id: string; labels?: Record<string, string> };
+
+/** An in-process `docker` for the local run image (no process): the calls of the build, the pin label of each image. */
+function memImages(seed: Record<string, { id: string; pin?: string }>, o: { failPull?: boolean } = {}) {
+  const images = new Map<string, { id: string; pin?: string }>(Object.entries(seed));
+  const calls: string[][] = [];
+  let builds = 0;
+  const done = (code: number, stdout = "", stderr = ""): DockerResult => ({ code, stdout, stderr, timedOut: false });
+  const exec: DockerExec = async (args) => {
+    calls.push(args);
+    const last = args[args.length - 1] ?? "";
+    if (args[0] === "image" && args[1] === "inspect") {
+      const img = images.get(last);
+      if (!img) return done(1, "", `Error response from daemon: No such image: ${last}`);
+      return done(0, (args[3] ?? "").includes("Labels") ? `${img.pin ?? ""}\n` : `${img.id}\n`);
+    }
+    if (args[0] === "pull") return o.failPull ? done(1, "", "Cannot connect to the Docker daemon") : done(0);
+    if (args[0] === "build") {
+      builds++;
+      const tag = args[args.indexOf("--tag") + 1] ?? "";
+      const label = args.find((a) => a.startsWith(`${PIN_KEY}=`)) ?? "";
+      images.set(tag, { id: `sha256:built${builds}`, pin: label.slice(PIN_KEY.length + 1) });
+      return done(0, "sha256:built\n");
+    }
+    if (args[0] === "tag") {
+      const from = images.get(args[1] ?? "");
+      if (!from) return done(1, "", "No such image");
+      images.set(args[2] ?? "", { ...from });
+      return done(0);
+    }
+    if (args[0] === "image" && args[1] === "rm") {
+      images.delete(last);
+      return done(0);
+    }
+    return done(1, "", `unknown command ${args[0] ?? ""}`);
+  };
+  return { exec, calls, images };
+}
+
+describe("the run image of a new version, fetched before a switch (#1463)", () => {
+  it("builds the pin and list calls so that they pass the image check and never push", () => {
+    expect(imagePinArgs("scf-run:9.8.7")).toEqual(["image", "inspect", "--format", `{{index .Config.Labels "${PIN_KEY}"}}`, "scf-run:9.8.7"]);
+    expect(checkImageCall(runImageListArgs())).toEqual(runImageListArgs());
+    expect(runImageListArgs().slice(0, 2)).toEqual(["image", "ls"]);
+    expect(() => imagePinArgs("UPPER:1")).toThrow(ContainerRefusal);
+    noPush([imagePinArgs("scf-run:9.8.7"), runImageListArgs()]);
+  });
+
+  it("needs the fetch only for the default image with runs on, and not on Windows", () => {
+    expect(runImageNeeded({ runs: "on", image: DEFAULT_CONTAINER_IMAGE }, "linux")).toBe(true);
+    expect(runImageNeeded({ runs: "off", image: DEFAULT_CONTAINER_IMAGE }, "linux")).toBe(false);
+    expect(runImageNeeded({ runs: "on", image: "example.invalid/own:1" }, "linux")).toBe(false);
+    expect(runImageNeeded({ runs: "on", image: DEFAULT_CONTAINER_IMAGE }, "win32")).toBe(false);
+  });
+
+  it("makes no pull or build when the image is there with the pin of the release", async () => {
+    const f = fake({}, { "scf-run:9.8.7": { id: "sha256:old", labels: { [PIN_KEY]: "1.2.3" } } as FakeImage });
+    expect(await fetchRunImage({ docker: f.docker, root: release() })).toEqual({ ok: true, image: "scf-run:9.8.7", built: false });
+    expect(f.calls().map((c) => c.slice(0, 2).join(" "))).toEqual(["image inspect"]);
+  });
+
+  it("builds when the pin differs or the image is missing, with the build sequence and no push", async () => {
+    const other = memImages({ "scf-run:9.8.7": { id: "sha256:old", pin: "1.0.0" } });
+    expect(await fetchRunImage({ docker: other.exec, root: release() })).toEqual({ ok: true, image: "scf-run:9.8.7", built: true });
+    expect(other.images.get("scf-run:9.8.7")?.pin).toBe("1.2.3");
+    // the pin check, then the build's own look at the old tag
+    expect(other.calls.map((c) => c.slice(0, 2).join(" "))).toEqual(["image inspect", "image inspect", `pull ${BASE}`, "build --quiet", "image inspect", "tag scf-run:9.8.7-candidate", "image rm"]);
+    const none = memImages({});
+    expect(await fetchRunImage({ docker: none.exec, root: release() })).toMatchObject({ ok: true, built: true });
+    noPush(none.calls);
+  });
+
+  it("fails with the step named when the pull fails, and keeps the earlier tag", async () => {
+    const m = memImages({ "scf-run:9.8.7": { id: "sha256:old" } }, { failPull: true });
+    const r = await fetchRunImage({ docker: m.exec, root: release() });
+    expect(r.ok).toBe(false);
+    expect(r.ok === false && r.error).toMatch(/^the step "pull the base run image" failed: /);
+    expect(m.images.get("scf-run:9.8.7")?.id).toBe("sha256:old");
+  });
+
+  it("fails without a docker call when the release cannot be read, and never throws", async () => {
+    const m = memImages({});
+    expect(await fetchRunImage({ docker: m.exec, root: release({ env: null }) })).toMatchObject({ ok: false });
+    expect(m.calls).toEqual([]);
+    const boom: DockerExec = () => Promise.reject(new Error("socket closed"));
+    expect(await fetchRunImage({ docker: boom, root: release() })).toEqual({ ok: false, error: "socket closed" });
+  });
+});
+
+describe("the image request of the container service (#1463)", () => {
+  it("is a failed fetch, not an error, when the service cannot be reached", async () => {
+    const r = await fetchRunImageInService(join(root, "no-such-service.sock"));
+    expect(r.ok).toBe(false);
+    expect(r.ok === false && r.error).toMatch(/Cannot reach the container service/);
+  });
+
+  it("fetches the image of the release staged in its own data folder, and names no path of its own", async () => {
+    const h = harness(root, { version: "9.8.7" }, { image: DEFAULT_CONTAINER_IMAGE, runs: "on" });
+    // nothing staged: refused before any docker call
+    expect(await h.req({ op: "image" })).toMatchObject({ ok: false });
+    expect(h.mem.calls).toEqual([]);
+    const stage = join(h.data, "self-update-stage");
+    mkdirSync(join(stage, "images", "local"), { recursive: true });
+    writeFileSync(join(stage, "package.json"), JSON.stringify({ version: "9.8.7" }));
+    writeFileSync(join(stage, "images", "local", "versions.env"), "CLAUDE_CODE_VERSION=1.2.3\n");
+    writeFileSync(join(stage, "images", "local", "run.Dockerfile"), "");
+    // the build starts with the base of the staged release, which proves what was read
+    h.mem.pullable.add(baseRunImage("9.8.7"));
+    expect(await h.req({ op: "image" })).toEqual({ ok: true, fetched: { image: "scf-run:9.8.7", built: true } });
+    expect(h.mem.calls).toContainEqual(["pull", baseRunImage("9.8.7")]);
+    expect(h.mem.images.has("scf-run:9.8.7")).toBe(true);
+    expect(await h.req({ op: "image", path: "/etc" })).toMatchObject({ ok: false });
   });
 });

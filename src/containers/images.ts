@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { inContainer } from "../platform/setup.js";
-import { imageBuildArgs, imageInspectArgs, imagePullArgs, imageRmArgs, imageTagArgs } from "./args.js";
+import { imageBuildArgs, imageInspectArgs, imagePinArgs, imagePullArgs, imageRmArgs, imageTagArgs } from "./args.js";
 import { PACKAGE_ROOT, baseRunImage, candidateRunImage, localImagesDir, localRunImage, readRelease } from "./run-image.js";
 import { type DockerExec, dockerExec } from "./service.js";
 
@@ -68,6 +68,27 @@ export async function buildRunImage(d: BuildDeps): Promise<BuildResult> {
   // the candidate's tag is not needed any more; a failure to remove it leaves a spare tag, not a wrong run image
   await d.docker(imageRmArgs(candidate), INSPECT_MS);
   return { ok: true, image, base, claudeCode: release.claudeCode };
+}
+
+export type RunImageFetch = { ok: true; image: string; built: boolean } | { ok: false; error: string };
+
+/**
+ * Makes sure the run image of the release at `d.root` is on this computer (#1463): nothing is pulled or built when
+ * `scf-run:<version>` is there with the pin of the release. Never throws.
+ */
+export async function fetchRunImage(d: BuildDeps): Promise<RunImageFetch> {
+  try {
+    const root = d.root ?? PACKAGE_ROOT;
+    const release = readRelease(root);
+    if ("error" in release) return { ok: false, error: release.error };
+    const image = localRunImage(release.version);
+    const have = await d.docker(imagePinArgs(image), INSPECT_MS);
+    if (have.code === 0 && !have.timedOut && have.stdout.trim() === release.claudeCode) return { ok: true, image, built: false };
+    const r = await buildRunImage({ ...d, root });
+    return r.ok ? { ok: true, image: r.image, built: true } : { ok: false, error: `the step "${r.step}" failed: ${r.error}` };
+  } catch (e) {
+    return { ok: false, error: tail(e instanceof Error ? e.message : String(e)) || "unexpected error" };
+  }
 }
 
 export interface ImagesCommandDeps {

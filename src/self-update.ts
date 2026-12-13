@@ -25,6 +25,9 @@ import {
 } from "./self-update-state.js";
 import { aboutTime, laterDue, laterExpired, looksLikeLoad, scheduleLater, type TryOutcome } from "./self-update-later.js";
 import { calmLoad, loadPerCore } from "./ops/governor.js";
+import type { RunImageFetch } from "./containers/images.js";
+import { readPackageVersion, writeKeptVersion } from "./containers/run-image.js";
+import { SELF_UPDATE_STAGE } from "./containers/requests.js";
 import { buildStamp, RESTART_CODE } from "./supervise.js";
 import { compareCodeUnits } from "./code-unit-order.js";
 
@@ -44,7 +47,7 @@ export const MAX_STORY_WAIT_MS = 6 * 3_600_000;
 
 export type UpdateReason = "broken_state" | "needs_repair" | "not_git" | "unsupervised" | "wrong_repo" | "unreachable"
   | "not_main" | "local_changes" | "no_fast_forward" | "failed_before" | "building" | "runs" | "retry_wait" | "slot_wait" | "calm_wait" | "needs_restart" | "restart_wait"
-  | "no_good_release" | "notes_unreadable" | "marked_bad" | "later_wait" | "later_calm";
+  | "no_good_release" | "notes_unreadable" | "marked_bad" | "later_wait" | "later_calm" | "image_wait";
 
 /** An active run that makes no progress: it waits for a code-area lock, or nothing of it changed for a long time. */
 export interface StuckRun {
@@ -87,6 +90,12 @@ export interface UpdaterOptions {
   testSlots?: () => number;
   /** Every test slot that may be in use: the failing tests run again alone hold them all. Default: `testSlots`. */
   allTestSlots?: () => number;
+  /**
+   * The run image of a new version (#1463). When `needed()`, a tested commit is switched to only after `fetch()` made its image
+   * available. The container service reads the commit from the stage folder this updater checks it out into; the updater never
+   * touches Docker. A failure keeps the running version. Without it nothing is fetched.
+   */
+  runImage?: { needed: () => boolean; fetch: () => Promise<RunImageFetch> };
   /** When the monitor's last good check ran. Without it, no running time counts for a good note. */
   monitorOkAt?: () => Date | undefined;
   // for tests:
@@ -165,6 +174,10 @@ export class SelfUpdater {
   /** Since when a drained update with no active run waits for a calm machine, and for which commit. */
   private busySince?: { commit: string; at: number };
   private lastAhead = "";
+  /** The tested commit whose run image is on this computer (#1463). In memory only: after a restart the check is made again. */
+  private imageOk?: string;
+  /** The last failed fetch of a run image: the commit, when, and why. */
+  private imageFail?: { commit: string; at: number; error: string };
   /** Why a health restart was asked for. From then on nothing new is built: the restart comes first. */
   private restartFor?: string;
   /** The commit that is being built and tested. */
@@ -439,6 +452,8 @@ export class SelfUpdater {
         await this.reportDue(); // a new bug story is filed in the same round
       } else if (out === "ok") {
         if (!this.drained && this.waitsForCalm(res.commit)) return this.block("calm_wait", res.commit);
+        if (!(await this.imageReady(res.commit))) return;
+        if (!this.o.config().enabled) return this.set(undefined); // switched off while the run image was fetched: no drain
         this.waitForRuns(res.commit);
         this.startDrain(res.commit);
       }
@@ -450,6 +465,8 @@ export class SelfUpdater {
         this.lastAhead = `${res.commit}|${res.tip}`;
         this.say(`self-update: main moved on to ${short(res.tip)}; the tested ${short(res.commit)} is installed first, and ${short(res.tip)} is built and tested after the restart`);
       }
+      if (!(await this.imageReady(res.commit))) return;
+      if (!this.o.config().enabled) return this.set(undefined); // switched off while the run image was fetched: no drain
       this.startDrain(res.commit);
       if (!(await this.runsDone())) {
         this.busySince = undefined;
@@ -526,6 +543,59 @@ export class SelfUpdater {
       const why = res.code === "off" ? "bug stories are switched off" : res.code === "muted" ? "the finding is muted" : "the state file monitor-guard.json cannot be read";
       this.say(`self-update: the bug story for ${what} waits: ${why}`);
     }
+  }
+
+  /**
+   * True when the run image of `commit`'s release is on this computer, or none is needed (#1463). It is made before the queue is
+   * drained, so a failure leaves the running version in place and nothing waits for a pull or a build. After a failure the commit
+   * is tried again when the retry wait has passed; it stays tested, so its tests do not run again. False also when stopped.
+   */
+  private async imageReady(commit: string): Promise<boolean> {
+    const hook = this.o.runImage;
+    if (!hook || !this.imageNeeded() || this.imageOk === commit) return true;
+    const wait = this.o.retryWaitMs ?? RETRY_WAIT_MS;
+    const f = this.imageFail;
+    if (f?.commit === commit && this.now() - f.at < wait) return this.imageBlocked(commit);
+    let r: RunImageFetch;
+    try {
+      await this.cleanStage();
+      const added = await git(this.dir, ["worktree", "add", "--detach", this.stageDir(), commit]);
+      r = added.ok ? await hook.fetch() : { ok: false, error: "the folder to read its release from could not be set up" };
+    } catch (e) {
+      r = { ok: false, error: String((e as Error)?.message ?? e) };
+    } finally {
+      try {
+        await this.cleanStage();
+      } catch {
+        // the next staging removes what is left
+      }
+    }
+    if (this.stopped) return false; // stop() does not kill docker: its result is ignored
+    if (r.ok) {
+      this.imageOk = commit;
+      this.imageFail = undefined;
+      this.say(`self-update: the run image ${r.image} of ${short(commit)} is ready (${r.built ? "built" : "already on this computer"})`);
+      return true;
+    }
+    this.imageFail = { commit, at: this.now(), error: this.safe(r.error).slice(0, 300) };
+    this.lastLogged = ""; // every failed try is logged, with its reason
+    return this.imageBlocked(commit);
+  }
+
+  /** Does this install use run images of its own version (#1463)? A throw counts as no. */
+  private imageNeeded(): boolean {
+    try {
+      return this.o.runImage?.needed() === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The update waits for its run image; a drain that was announced still ends once the runs are done. Always false. */
+  private async imageBlocked(commit: string): Promise<false> {
+    this.block("image_wait", commit);
+    if (this.drained && (await this.runsDone()) && !this.stopped) this.leave();
+    return false;
   }
 
   private startDrain(commit: string) {
@@ -622,7 +692,7 @@ export class SelfUpdater {
     this.runsCommit = undefined;
     const { state } = loadUpdateState(this.file);
     const text = this.text(reason, commit, state.failed);
-    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart", "restart_wait", "no_good_release", "marked_bad", "later_wait", "later_calm"].includes(reason), ...(commit ? { commit } : {}), text };
+    this.update = { waiting: ["not_main", "local_changes", "no_fast_forward", "failed_before", "building", "runs", "retry_wait", "slot_wait", "calm_wait", "needs_restart", "restart_wait", "no_good_release", "marked_bad", "later_wait", "later_calm", "image_wait"].includes(reason), ...(commit ? { commit } : {}), text };
     const key = `${reason}|${commit ?? ""}`;
     if (key !== this.lastLogged) this.say(`self-update: ${text}`);
     this.lastLogged = key;
@@ -636,6 +706,12 @@ export class SelfUpdater {
       const r = state.retry;
       const nextAt = new Date(this.now() + (r ? this.waitLeft(r.at) : 0)).toISOString();
       if (commit) this.tracker.stage({ kind: "retry", commit, tries: r?.tries ?? 1, of: TEST_TRIES, nextAt });
+      return;
+    }
+    if (reason === "image_wait") {
+      const f = this.imageFail;
+      const nextAt = f ? new Date(f.at + (this.o.retryWaitMs ?? RETRY_WAIT_MS)).toISOString() : undefined;
+      this.tracker.stage({ kind: "blocked", reason, ...(commit ? { commit } : {}), ...(nextAt ? { nextAt } : {}) });
       return;
     }
     const later = reason === "later_wait" || reason === "later_calm";
@@ -687,6 +763,11 @@ export class SelfUpdater {
       case "no_good_release": return `An update is waiting (${sha}): this Foundry takes the stable channel, and no newer commit of main has run well on an early install yet.`;
       case "notes_unreadable": return `Self-update does nothing: the update notes of ${repo} could not be read.`;
       case "marked_bad": return `An update is waiting (${sha}): it was marked bad, so it is not installed; the Foundry waits for the next commit that ran well on an early install.`;
+      case "image_wait": {
+        const f = this.imageFail;
+        const m = Math.max(1, Math.ceil((f ? Math.max(0, f.at + (this.o.retryWaitMs ?? RETRY_WAIT_MS) - this.now()) : 0) / 60_000));
+        return `An update is waiting (${sha}): the run image of its version could not be fetched${f ? ` (${f.error})` : ""}. The running version stays; the Foundry tries again in about ${m} minute${m === 1 ? "" : "s"}.`;
+      }
       case "slot_wait":
         return `An update is waiting (${sha}): its tests did not start, because ${this.postponed.cause} (waited ${spell(this.postponed.waitedMs)}). The Foundry tries again at a later check; this is not a failed try.`;
       case "failed_before": {
@@ -892,7 +973,7 @@ export class SelfUpdater {
   }
 
   private stageDir(): string {
-    return join(dirname(this.file), "self-update-stage");
+    return join(dirname(this.file), SELF_UPDATE_STAGE);
   }
 
   private async cleanStage() {
@@ -1171,6 +1252,15 @@ export class SelfUpdater {
       const changed = await this.changed(commit, from, repo);
       if (changed) return this.block(changed, commit);
       if (this.stopped) return;
+      // The version this update replaces keeps its run image, so that a way back to it still has one (#1463). It is saved before the
+      // journal: when it cannot be saved (a full disk), nothing is switched, and the update is tried again after the retry wait.
+      const replaced = readPackageVersion(this.dir);
+      if (replaced && this.imageNeeded() && !writeKeptVersion(dirname(this.file), replaced)) {
+        this.imageOk = undefined;
+        this.imageFail = { commit, at: this.now(), error: "the version it replaces could not be recorded for its run image" };
+        this.lastLogged = "";
+        return this.block("image_wait", commit);
+      }
       if (!updateState((s) => { s.pending = { from, to: commit, phase: "apply" }; }, this.file)) return;
       this.tracker.stage({ kind: "restarting", commit });
       const pending = { from, to: commit, phase: "apply" as const };

@@ -4,9 +4,10 @@ import { connect, createServer } from "node:net";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { containerRequest } from "../src/containers/client.js";
+import { containerRequest, fetchRunImageInService } from "../src/containers/client.js";
 import { containerName } from "../src/containers/args.js";
 import { containersCommand } from "../src/containers/command.js";
+import { baseRunImage } from "../src/containers/run-image.js";
 import { startContainerService } from "../src/containers/service.js";
 import { INSTALL, NAME, addRun, drive, harness, hold, makeRoot } from "./containers-helpers.js";
 
@@ -111,6 +112,36 @@ describe("the periodic sweep", () => {
   });
 });
 
+describe("the run image of an update, through the socket (#1463)", () => {
+  /** Stages a release the way self-update does: a checkout of the commit in the data folder. */
+  const stage = (data: string, version: string): void => {
+    const dir = join(data, "self-update-stage", "images", "local");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(data, "self-update-stage", "package.json"), JSON.stringify({ version }));
+    writeFileSync(join(dir, "versions.env"), "CLAUDE_CODE_VERSION=1.2.3\n");
+    writeFileSync(join(dir, "run.Dockerfile"), "");
+  };
+
+  it("fails while Docker fails and refuses a run; once Docker works, the fetch builds the image and the run starts on it", async () => {
+    const h = harness(root, { version: "9.8.7" }, { image: "node:22-slim", runs: "on" });
+    const svc = await startContainerService(h.o);
+    closers.push(() => svc.close());
+    stage(h.data, "9.8.7");
+    h.mem.fail.add("pull");
+    const failed = await fetchRunImageInService(h.o.socketPath);
+    expect(failed.ok).toBe(false);
+    expect(failed.ok === false && failed.error).toMatch(/pull the base run image/);
+    expect(h.mem.images.has("scf-run:9.8.7")).toBe(false);
+    expect(await containerRequest(h.o.socketPath, { op: "start", runId: "r1", serverVersion: "9.8.7" })).toMatchObject({ ok: false });
+
+    h.mem.fail.delete("pull");
+    h.mem.pullable.add(baseRunImage("9.8.7"));
+    expect(await fetchRunImageInService(h.o.socketPath)).toEqual({ ok: true, image: "scf-run:9.8.7", built: true });
+    expect(await containerRequest(h.o.socketPath, { op: "start", runId: "r1", serverVersion: "9.8.7" })).toMatchObject({ ok: true });
+    expect(h.mem.calls.some((c) => c[0] === "run" && c.includes("scf-run:9.8.7"))).toBe(true);
+  });
+});
+
 describe("the socket", () => {
   it("has the modes 0700 and 0600, and answers through the client", async () => {
     const h = harness(root);
@@ -141,6 +172,8 @@ describe("the socket", () => {
     expect(h.mem.calls).toEqual([
       ["ps", "-a", "--filter", `label=scf.install=${INSTALL}`, "--format", "{{.Names}}"],
       ["network", "ls", "--filter", `label=scf.install=${INSTALL}`, "--filter", "label=scf.role=run", "--format", "{{.Name}}"],
+      // the sweep of old run images (#1463)
+      ["image", "ls", "--no-trunc", "--filter", "reference=scf-run", "--filter", "reference=scf-run-claim", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"],
     ]);
   });
 

@@ -59,6 +59,7 @@ import { ensureInstall, retiredCommand } from "./data/install.js";
 import { StatusComments } from "./queue/status-comment.js";
 import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
 import { keepAbsolutePath } from "./safe-path.js";
+import { runImageNeeded } from "./containers/run-image.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
 ("factory" still works as an alias for "scf".)
@@ -759,6 +760,15 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
+        runImage: {
+          needed: () => runImageNeeded(ctx.config().containers),
+          // the container service fetches it: only it talks to Docker (docs/DESIGN.md)
+          fetch: async () => {
+            const { fetchRunImageInService } = await import("./containers/client.js");
+            const { containersSocket } = await import("./containers/requests.js");
+            return fetchRunImageInService(containersSocket(dataDir()));
+          },
+        },
         fileStory: (s) => ctx.watchers.updateStory(s, suEnv.storyTo),
         testSlots: () => configuredTestSlots(ctx.config().watchers),
         allTestSlots: () => allTestSlots(ctx.config().watchers),

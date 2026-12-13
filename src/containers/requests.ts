@@ -79,6 +79,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("status"), runId: RUN_ID }).strict(),
+  /** #1463: fetches the run image of the release staged by self-update. The folder is the service's own; no caller names a path. */
+  z.object({ op: z.literal("image") }).strict(),
   z.object({ op: z.literal("logs"), runId: RUN_ID, lines: z.number().int().min(1).max(MAX_LOG_LINES).default(DEFAULT_LOG_LINES) }).strict(),
   /** #1466: runs one step (by its request id) in the run's container; the answer comes at once, the step goes on. */
   z.object({ op: z.literal("exec"), runId: RUN_ID, stepId: STEP_ID }).strict(),
@@ -121,6 +123,8 @@ export const ContainerResponseSchema = z.union([
       imageGone: RunImageSchema.optional(),
       /** #1464: the base version label of a repository image, with the reference it was read from (a run's pin may differ from the image the repository names now). */
       imageBase: z.object({ ref: z.string().max(400).regex(DIGEST_IMAGE_RE), version: z.string().regex(BASE_VERSION_RE) }).strict().optional(),
+      /** The answer of `image` (#1463): the run image is on this computer; `built` when it was built now. */
+      fetched: z.object({ image: z.string().max(400), built: z.boolean() }).strict().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: z.string() }).strict(),
@@ -139,3 +143,5 @@ export function packageCachePaths(home: string, runId: string): { shared: string
 export const STEP_LOST_ERROR = "the exit code of this step was lost";
 export const stepStatesDir =(home: string, runId: string): string => join(containersDir(home), "steps", runId);
 export const containersSocket =(home: string): string => join(containersDir(home), "service.sock");
+/** The folder (in the data folder) where self-update checks out a commit to build its run image from (#1463). */
+export const SELF_UPDATE_STAGE = "self-update-stage";

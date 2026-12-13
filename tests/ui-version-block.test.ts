@@ -135,6 +135,13 @@ describe("the Version block", () => {
     expect(start).toContain("it did not start healthy and the Foundry went back to 149719b");
   });
 
+  it("says that the run image could not be fetched and when it is tried again, without the Docker output (#1463)", () => {
+    const [at] = stageTexts({ kind: "blocked", reason: "image_wait", commit: MAIN, nextAt: todayAt(14, 20) });
+    expect(at).toMatch(/^Self-update cannot update to 9581b4d yet: the run image of its version could not be fetched\. The running version stays; the Foundry tries again at \S.*\.$/);
+    const [later] = stageTexts({ kind: "blocked", reason: "image_wait", commit: MAIN });
+    expect(later).toBe("Self-update cannot update to 9581b4d yet: the run image of its version could not be fetched. The running version stays; the Foundry tries again later.");
+  });
+
   it("has run links as its only links, all of them, and no button", () => {
     const runs = Array.from({ length: 12 }, (_, i) => `r${i}`);
     const el = ui.versionView(ui.versionModel(checked({ stage: { kind: "tested", commit: MAIN, since: todayAt(1, 0), runs } }))) as FakeElement;
