@@ -405,6 +405,35 @@ describe("evaluation limits", () => {
   });
 });
 
+describe("enginePorts (the scanner launch, #1352)", () => {
+  const allow = '(allow network-outbound (remote tcp "localhost:43210"))';
+  const deny = '(deny network-outbound (remote ip "*:*"))';
+
+  it("allows the engine's port after the deny, under an outbound limit, and keeps the unix-socket deny", () => {
+    const l = lines(sandboxProfile({ ...base, outbound: ["*:443"], enginePorts: [43210] }, same));
+    expect(l.indexOf(allow)).toBeGreaterThan(l.indexOf(deny));
+    expect(l).toContain("(deny network-outbound (remote unix-socket))");
+  });
+
+  it("allows it under a team's network rule too", () => {
+    const l = lines(sandboxProfile({ ...base, network: { proxyPort: 1, localPorts: [] }, enginePorts: [43210] }, same));
+    expect(l.indexOf(allow)).toBeGreaterThan(l.indexOf(deny));
+    expect(l).toContain("(deny network-outbound (remote unix-socket))");
+  });
+
+  it("refuses what is not a port, and changes nothing without ports", () => {
+    for (const p of [0, 70_000, 1.5, Number.NaN]) expect(() => sandboxProfile({ ...base, enginePorts: [p] }, same), String(p)).toThrow("not a port");
+    expect(sandboxProfile({ ...base, enginePorts: [] }, same)).toBe(sandboxProfile(base, same));
+    expect(sandboxProfile(base, same)).not.toContain("remote tcp");
+  });
+
+  it("is passed on by stepSandboxPaths, and only when there is one", () => {
+    const step = { runDir: "/x/runs/r1", learnings: "" };
+    expect(stepSandboxPaths({ ...step, enginePorts: [5] }).enginePorts).toEqual([5]);
+    expect(stepSandboxPaths(step)).not.toHaveProperty("enginePorts");
+  });
+});
+
 describe("ownDir", () => {
   let dir: string;
   beforeEach(() => {

@@ -30,6 +30,7 @@ import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
 import { sonarStepEnv } from "./sonar-step.js";
+import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
 import { clearForNewTry, readLeftovers, readTestRuns, removeLeftovers, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
@@ -620,6 +621,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       let gone = true;
       let noGh = false;
       let egress: Egress | undefined;
+      let launch: ScannerLaunch | undefined;
       try {
         // A shell step of a user's or a team's run is held in an OS sandbox (a user's step in a Docker image is held by the container).
         // in a run container the container holds the step: no OS sandbox and none of its refusals
@@ -633,17 +635,29 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           // the learnings folder is made here: the step may write the file but not move or remove its folder
           if (env.FACTORY_LEARNINGS_FILE) mkdirSync(dirname(env.FACTORY_LEARNINGS_FILE), { recursive: true });
           const team: Partial<Pick<SandboxPaths, "network" | "shared" | "slots">> = {};
+          // The sandbox denies Unix sockets, so the engine starts the scanner container itself (#1352); the step only asks it to.
+          if (sonar && sonarLaunchWanted(sonar) && engine.summary.workdir) {
+            try {
+              launch = await startScannerLaunch({
+                projectDir: engine.summary.workdir, url: sonar.FOUNDRY_SONAR_URL, projectKey: sonar.FOUNDRY_SONAR_PROJECT, image: sonar.FOUNDRY_SONAR_IMAGE,
+                token: sonar.FOUNDRY_SONAR_TOKEN, runId: engine.summary.runId, signal: engine.signal, log: engine.log,
+              });
+              Object.assign(stepEnvVars, launch.env);
+            } catch {
+              engine.log(`    · ${step.id}: the engine could not start the scanner launch`);
+            }
+          }
           if (held) {
             // a team's step reaches the network only through its own proxy, and has its workspace's cache and test slots (#785)
             const ws = engine.summary.workspace!;
             const cache = workspaceCacheEnv(ws, stepEnvVars);
             egress = await startEgress(shellHosts(ws));
-            Object.assign(stepEnvVars, proxyEnv(egress.port, stepEnvVars, []), cache.env);
+            Object.assign(stepEnvVars, proxyEnv(egress.port, stepEnvVars, launch ? ["127.0.0.1"] : []), cache.env);
             if (keyAccess && stepEnvVars.GIT_SSH_COMMAND) stepEnvVars.GIT_SSH_COMMAND += ` -o ${sshProxyOption(egress.port)}`;
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
           sandboxProfileText = sandboxProfile(
-            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, ...team }),
+            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
           );
         }
         // The step's folder holds its test run records and the waits of test-slot. A container gets it mounted for the records;
@@ -694,6 +708,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           }
           engine.log(`    · ${unfinished}`);
         }
+        if (launch) await launch.close();
         if (egress) {
           const refusedHosts = egress.refused();
           await egress.close();

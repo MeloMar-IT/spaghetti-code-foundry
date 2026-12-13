@@ -260,6 +260,35 @@ describe("runSonarScan: what goes wrong", () => {
     notScanned("the analysis did not finish in time");
   });
 
+  it("a cancel while the analysis is pending ends at once, reads no findings and says so", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    fake.set("/api/ce/task", { body: '{"task":{"status":"IN_PROGRESS"}}' });
+    const cancel = new AbortController();
+    fake.beforeRequest((path) => {
+      if (path.startsWith("/api/ce/task")) cancel.abort();
+    });
+    const started = Date.now();
+    const lines = await runSonarScan(input({ signal: cancel.signal, pollMs: 60_000, waitMs: 600_000 }));
+    expect(Date.now() - started).toBeLessThan(30_000);
+    notScanned("the scan was cancelled");
+    expect(lines.at(-1)).toContain("NOT SCANNED");
+    expect(fake.requests.some((q) => q.path.startsWith("/api/issues/search"))).toBe(false);
+  });
+
+  it("a cancel after the findings were read gives no scanned report and no list", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    withFindings();
+    const cancel = new AbortController();
+    let settledChecks = 0;
+    fake.beforeRequest((path) => {
+      if (path.startsWith("/api/ce/component") && ++settledChecks === 2) cancel.abort();
+    });
+    const lines = await runSonarScan(input({ signal: cancel.signal }));
+    notScanned("the scan was cancelled");
+    expect(read("sonar-findings.json")).toBeUndefined();
+    expect(lines.at(-1)).toContain("NOT SCANNED");
+  });
+
   it("a count that cannot be read, or a finding without a severity: never partial counts", async () => {
     script("sonar-scanner", GOOD_SCANNER);
     fake.set("/api/issues/search", { status: 500, body: "{}" });

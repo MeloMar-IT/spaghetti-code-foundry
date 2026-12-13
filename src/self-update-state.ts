@@ -166,6 +166,44 @@ export function git(dir: string, args: string[], timeoutMs = 120_000): Promise<{
   });
 }
 
+/** Runs one git command; `git` itself is the real one. Tests pass a fake. */
+export type GitRun = (dir: string, args: string[]) => Promise<{ ok: boolean; out: string }>;
+
+/**
+ * Is HEAD `head`, the branch main and the tree clean? "changed": a probe that worked shows something else. "unknown": a probe
+ * failed (a lock, a busy machine) and none of the others shows a change; that is a failed try, not a changed checkout.
+ */
+export async function checkoutState(dir: string, head: string, run: GitRun = git): Promise<"same" | "changed" | "unknown"> {
+  const h = await run(dir, ["rev-parse", "HEAD"]);
+  const b = await run(dir, ["symbolic-ref", "--short", "-q", "HEAD"]);
+  const s = await run(dir, ["--no-optional-locks", "status", "--porcelain"]);
+  if ((h.ok && h.out !== head) || (b.ok && b.out !== "main") || (s.ok && s.out !== "")) return "changed";
+  return h.ok && b.ok && s.ok ? "same" : "unknown";
+}
+
+const UNREADABLE: StepResult = { ok: false, output: "git could not read the checkout" };
+
+/**
+ * The in-place fast-forward to `commit`, tried again on failure (up to the limit of `runWithTries`). Before every try the checkout
+ * must still be `from` on main and clean: otherwise no try is made and `moved` is true. Stops with `stopped`.
+ */
+export async function mergeInPlace(o: { dir: string; from: string; commit: string; log: (m: string) => void; stopped?: () => boolean; waitMs?: number; run?: GitRun }): Promise<{ ok: boolean; moved: boolean; output: string }> {
+  const run = o.run ?? git;
+  let moved = false;
+  const r = await runWithTries(async () => {
+    // the checkout may have changed during the wait: look again before every try
+    const state = await checkoutState(o.dir, o.from, run);
+    if (state === "changed") {
+      moved = true;
+      return { ok: false, output: "", killed: true };
+    }
+    if (state === "unknown") return UNREADABLE; // a failed try: it is tried again within the limit
+    const m = await run(o.dir, ["merge", "--ff-only", "--quiet", o.commit]);
+    return { ok: m.ok, output: m.out };
+  }, { what: `the merge of ${short(o.commit)}`, log: o.log, stopped: o.stopped, waitMs: o.waitMs });
+  return { ok: r.ok, moved, output: r.output };
+}
+
 export const headOf = async (dir: string): Promise<string | undefined> => {
   const r = await git(dir, ["rev-parse", "HEAD"]);
   return r.ok && /^[0-9a-f]{40}$/.test(r.out) ? r.out : undefined;
@@ -448,7 +486,20 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     let refused: string | undefined;
     if ((await headOf(dir)) === to) {
       if ((await branchOf(dir)) === "main" && (await isClean(dir))) {
-        if (!(await git(dir, ["reset", "--hard", "--quiet", from])).ok) refused = "git could not reset the checkout";
+        let moved = false;
+        const reset = await runWithTries(async () => {
+          // the checkout may have changed during the wait: look again before every try
+          const state = await checkoutState(dir, to);
+          if (state === "changed") {
+            moved = true;
+            return { ok: false, output: "", killed: true };
+          }
+          if (state === "unknown") return UNREADABLE; // a failed try: it is tried again within the limit
+          const r = await git(dir, ["reset", "--hard", "--quiet", from]);
+          return { ok: r.ok, output: r.out };
+        },{ what: `the reset to ${short(from)}`, log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped });
+        if (!reset.ok && o.stopped?.()) return false; // stopped while trying: `pending.phase` stays "apply"; the next start goes back
+        if (!reset.ok) refused = moved ? CHANGED : "git could not reset the checkout";
       } else refused = CHANGED;
     }
     if (!refused && ((await headOf(dir)) !== from || !(await isClean(dir)))) refused = CHANGED;
