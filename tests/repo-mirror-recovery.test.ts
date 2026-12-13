@@ -189,6 +189,19 @@ describe("tools/repo-mirror recovery, as real processes", () => {
     expect(commands().filter((l) => /^fetch -q origin\b/.test(l))).toEqual([]);
   });
 
+  it("a record left under the old mirror id (the credential changed) does not hide a cut-off clone", async () => {
+    const oldId = newId(), ws = folder();
+    await killedClone(ws, oldId, cutAtSetUrl());
+    expect(existsSync(recordFor(oldId, ws))).toBe(true);
+    writeFileSync(cmdLog, "");
+
+    const r = await featureBranch(ws, newId());
+    expect(r.ok, r.output + r.stderr).toBe(true);
+    expect(r.output).toContain(CUT_OFF);
+    expect(inRepo(ws, "config", "--get", "remote.origin.url")).toBe(URL);
+    expect(commands().filter((l) => /^fetch -q origin\b/.test(l))).toEqual([]);
+  });
+
   it.each([".git", join(".git", "config")])("feature_branch finishes an interrupted clean-up that already lost %s", async (lost) => {
     const id = newId(), ws = folder();
     await killedClone(ws, id, cutAtSetUrl());
@@ -311,9 +324,9 @@ describe("tools/repo-mirror recovery, as real processes", () => {
 
   describe("when the default branch moved to trunk on GitHub", () => {
     // the mirrors are filled before the move, so the cases below start from a copy that still has main
-    const offlineId = newId(), interruptedId = newId(), reachableId = newId();
+    const offlineId = newId(), interruptedId = newId(), reachableId = newId(), deadlineId = newId();
     beforeAll(() => {
-      for (const id of [offlineId, interruptedId, reachableId]) expect(tool("clone", folder(), id).status).toBe(0);
+      for (const id of [offlineId, interruptedId, reachableId, deadlineId]) expect(tool("clone", folder(), id).status).toBe(0);
       gh.remoteGit("branch", "trunk", "main");
       gh.remoteGit("symbolic-ref", "HEAD", "refs/heads/trunk");
       gh.remoteGit("branch", "-D", "main");
@@ -339,6 +352,26 @@ describe("tools/repo-mirror recovery, as real processes", () => {
       expect(r.stdout).toContain("it may be old");
       expect(inRepo(repoOf(interruptedId), "symbolic-ref", "HEAD")).toBe("refs/heads/trunk");
       expect(existsSync(join(idDir(interruptedId), PENDING))).toBe(false);
+    });
+
+    it("repairs HEAD when the fetch moved the refs and then ran into the deadline, and uses the copy", () => {
+      // the real fetch finishes (it prunes main and gets trunk), then the wrapper stalls until the deadline ends it
+      const pidFile = join(gh.tmp, "deadline.pid"), fetched = join(gh.tmp, "fetched.marker");
+      pidFiles.push(pidFile);
+      const stall = gitWrapper(
+        `case " $* " in *" fetch "*) "${fakeGitPath()}" "$@" || exit $?; touch "${fetched}"; sleep 60 & echo $! > "${pidFile}"; wait ;; esac`,
+      );
+      const ws = folder();
+      const r = tool("clone", ws, deadlineId, { ...stall, FACTORY_MIRROR_GIT_TIMEOUT_SEC: "4" });
+      expect(existsSync(fetched)).toBe(true);
+      expect(spawnSync("git", ["-C", repoOf(deadlineId), "rev-parse", "-q", "--verify", "refs/heads/trunk"]).status).toBe(0);
+      expect(r.status, r.stderr).toBe(10);
+      expect(r.stdout).toContain("it may be old");
+      expect(inRepo(repoOf(deadlineId), "symbolic-ref", "HEAD")).toBe("refs/heads/trunk");
+      expect(existsSync(join(idDir(deadlineId), PENDING))).toBe(false);
+      expect(inRepo(ws, "config", "--get", "remote.origin.url")).toBe(URL);
+      expect(isGone(readFileSync(pidFile, "utf8").trim())).toBe(true);
+      expect(recordsOf(deadlineId)).toEqual([]);
     });
 
     it("follows the new default branch after a fetch that worked", () => {
