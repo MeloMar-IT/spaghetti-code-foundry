@@ -67,7 +67,17 @@ export interface FixState {
   claims?: FixClaim[];
   /** The day the loop started, YYYY-MM-DD: the date of the new entries. */
   date?: string;
+  /** The guard refused the batch of this round and saved its answer before it reset the checkout: a repeat of the guard gives the same answer. */
+  guarded?: { round: number; line: GuardRefusal };
 }
+
+/** The refusals of the guard. Each has its own route line (a "sent back" or "refused" line goes back to the batch). */
+export type GuardRefusal = "sent back" | "refused" | "not committed";
+export const GUARD_LINES: Readonly<Record<GuardRefusal, string>> = {
+  "sent back": "SONAR FIX: sent back — the guard refused the change",
+  refused: "SONAR FIX: refused — the batch is dropped",
+  "not committed": "SONAR FIX: sent back — the entries of the exceptions file are not in the commit",
+};
 
 const isSeverity = (v: unknown): v is SonarSeverity => (SEVERITIES as readonly unknown[]).includes(v);
 const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((s) => typeof s === "string");
@@ -143,7 +153,11 @@ function claim(v: unknown): FixClaim | undefined {
 }
 
 export function parseState(text: string): FixState | undefined {
-  const doc = parseJson(text);
+  return stateFrom(parseJson(text));
+}
+
+/** A state from parsed JSON; undefined when it is not whole. */
+export function stateFrom(doc: unknown): FixState | undefined {
   if (!isSonarObject(doc) || doc.version !== 1 || !Array.isArray(doc.items)) return undefined;
   const { round, size, batch, refusals, feedback, ended, sent, date } = doc;
   if (!isCount(round) || !isCount(size) || size < 1 || size > SIZE_MAX || !isCount(refusals) || typeof sent !== "boolean") return undefined;
@@ -165,7 +179,13 @@ export function parseState(text: string): FixState | undefined {
       claims.push(c);
     }
   }
-  return { version: 1, round, size, items, batch, refusals, feedback, sent, ...(ended === undefined ? {} : { ended }), ...(claims === undefined ? {} : { claims }), ...(date === undefined ? {} : { date }) };
+  let guarded: FixState["guarded"];
+  if (doc.guarded !== undefined) {
+    const g = doc.guarded;
+    if (!isSonarObject(g) || !isCount(g.round) || typeof g.line !== "string" || !Object.hasOwn(GUARD_LINES, g.line)) return undefined;
+    guarded = { round: g.round, line: g.line as GuardRefusal };
+  }
+  return { version: 1, round, size, items, batch, refusals, feedback, sent, ...(guarded === undefined ? {} : { guarded }), ...(ended === undefined ? {} : { ended }), ...(claims === undefined ? {} : { claims }), ...(date === undefined ? {} : { date }) };
 }
 
 /** The batch size of `sonar_fix_size`: 1 to 50; 10 for anything else. */
@@ -219,7 +239,9 @@ export const sentItems = (state: FixState): FixItem[] => state.items.filter((i) 
  * The output of one send, or `done`. A batch that is still set is sent again, with its notes. A batch that was handed out and
  * not yet settled (`sent`) is handed out again unchanged, with no new round: the engine may not have recorded the first answer.
  */
-export function nextBatch(state: FixState): { state: FixState; lines: string[] } {
+export function nextBatch(input: FixState): { state: FixState; lines: string[] } {
+  // a new batch ends the guard visit whose refusal was saved
+  const { guarded: _guarded, ...state } = input;
   const done = (why: string) => ({ state, lines: [`SONAR FIX: done — ${why}`] });
   if (state.ended !== undefined) return done(state.ended);
   let next = state;
@@ -279,6 +301,14 @@ export function afterGuard(state: FixState, passed: boolean, output: string): { 
   if (passed) return { state: settled, result: "pass" };
   if (state.refusals === 0) return { state: { ...withoutClaims(settled), refusals: 1, feedback: quoteFeedback(output) }, result: "sent back" };
   return { state: dropBatch(settled, "refused by the guard"), result: "refused" };
+}
+
+/** The guard's refusal is saved with the state, before the checkout is reset. */
+export const guardSettled = (state: FixState, line: GuardRefusal): FixState => ({ ...state, guarded: { round: state.round, line } });
+
+/** The line of a refusal that was saved and not yet followed by a new batch; undefined when the guard has to decide. */
+export function guardReplay(state: FixState): string | undefined {
+  return state.guarded && state.guarded.round === state.round ? GUARD_LINES[state.guarded.line] : undefined;
 }
 
 export const afterTests = (state: FixState, passed: boolean, why = "the tests failed"): FixState => (passed ? state : dropBatch(state, why));

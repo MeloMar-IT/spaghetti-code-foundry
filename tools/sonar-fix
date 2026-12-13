@@ -10,6 +10,8 @@
 //                          sonar-fix kept <run-dir>        (prints "<branch> <good commit>" when a fix is there to deliver; #1406)
 //                          sonar-fix deliver-end <run-dir>  (after the delivery to develop: the checkout, the tracking ref and sonar.md)
 // `end` prints "SONAR FIX: deliver <branch> <good>" or "SONAR FIX: nothing to deliver" as its last line.
+// Restarts (#1418): a guard refusal is saved (state.guarded) before the checkout is reset, and a repeat gives it again. An approval is
+// written to sonar-fix/approval.json before its GOOD line; the next reader keeps the state of the side the engine recorded.
 // The branch, base and last good commit come only from the step outputs the engine records (FACTORY_OUT_SONAR_FIX_*), never
 // from a file in the run folder. A handled problem exits 0 with a "SONAR FIX: …" line; exit 1 goes to sonar_fix_end, and
 // from `end` it stops the run, because the checkout could not be put back.
@@ -31,12 +33,15 @@ const claimsMod = await import(new URL("../dist/sonar-claims.js", import.meta.ur
 const exc = await import(new URL("../dist/sonar-exceptions.js", import.meta.url).href);
 const del = await import(new URL("../dist/sonar-deliver.js", import.meta.url).href);
 const learnMod = await import(new URL("../dist/sonar-learn.js", import.meta.url).href);
+const apv = await import(new URL("../dist/sonar-fix-approval.js", import.meta.url).href);
 const runDir = resolve(dirArg);
 const fixDir = join(runDir, mod.FIX_DIR);
 const stateFile = join(fixDir, "state.json");
 const agreedFile = join(fixDir, "agreed.json");
 // The scan of the last accepted commit (#1406): what the delivery reports as still open. A rejected round never replaces it.
 const acceptedFile = join(fixDir, "accepted.json");
+// The approval of the verdict step, written before its GOOD line (#1418). The next reader settles it (see settled).
+const approvalFile = join(fixDir, apv.APPROVAL_FILE);
 const reportFile = join(runDir, mod.FIX_REPORT);
 const develop = env.FACTORY_VAR_DEVELOP_BRANCH || "develop";
 const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
@@ -78,10 +83,50 @@ function writeAtomic(file, content, mode = 0o600) {
   }
 }
 const save = (state) => writeAtomic(stateFile, `${JSON.stringify(state)}\n`);
+/**
+ * The state and the accepted scan, with the approval record of the verdict step settled first (#1418): when the engine recorded the
+ * approved commit, the "after" side counts, otherwise the "before" side. The values are always right in memory; `persisted` is false when
+ * they could not be written, and the record stays then, so that a later reader settles it again. A step that changes the state does
+ * not go on until it is persisted (load); a report may (end, deliver-end).
+ */
+function settled() {
+  const plain = () => ({ state: mod.parseState(read(stateFile)), accepted: mod.parseFindingsFile(read(acceptedFile)), persisted: true });
+  if (regular(approvalFile, false) === undefined) return plain();
+  const record = apv.parseApproval(read(approvalFile));
+  if (!record) return { state: undefined, accepted: undefined, persisted: false, unreadable: true };
+  const side = apv.approvalSide(record, recorded());
+  if (side === "drop") {
+    rmSync(approvalFile, { force: true });
+    return plain();
+  }
+  const kept = record[side];
+  let persisted = true;
+  try {
+    save(kept.state);
+  } catch {
+    persisted = false;
+  }
+  try {
+    if (kept.accepted) writeAtomic(acceptedFile, apv.acceptedContent(kept.accepted));
+    else rmSync(acceptedFile, { force: true });
+  } catch {
+    persisted = false;
+  }
+  if (persisted) {
+    try {
+      rmSync(approvalFile, { force: true });
+    } catch {
+      persisted = false;
+    }
+  }
+  return { state: kept.state, accepted: kept.accepted ?? undefined, persisted };
+}
 const load = () => {
-  const state = mod.parseState(read(stateFile));
-  if (!state) throw new Error("the state of the loop could not be read");
-  return state;
+  const now = settled();
+  if (now.unreadable) throw new Error("the approval of the last round could not be read");
+  if (!now.state) throw new Error("the state of the loop could not be read");
+  if (!now.persisted) throw new Error("the approval of the last round could not be saved yet");
+  return now.state;
 };
 const findingsIn = (dir) => mod.parseFindingsFile(read(join(dir, "sonar-findings.json")));
 // The commit of learned rules (#1482) moves the last good commit only through its own output (see anchors); `verdictAnchors` is the loop without it.
@@ -181,6 +226,7 @@ function start() {
   mkdirSync(fixDir, { recursive: true });
   rmSync(reportFile, { force: true, recursive: false });
   rmSync(acceptedFile, { force: true, recursive: false });
+  rmSync(approvalFile, { force: true, recursive: false });
   save(state);
   git("checkout", "-q", "-b", branch, tested);
   say(`BRANCH: ${branch}`);
@@ -264,6 +310,12 @@ const committedIds = () => {
 function guard() {
   const { good } = onFixBranch();
   let state = load();
+  // a refusal saved before a restart is given again: a clean checkout is not "nothing changed"
+  const replay = mod.guardReplay(state);
+  if (replay) {
+    resetTo(good);
+    return say(replay);
+  }
   const agreedNow = mod.agreedExceptions(state);
   if (agreedNow.length > 0) {
     // the flagged code as this round left it: an agreed claim on code this round changed is not written
@@ -293,9 +345,10 @@ function guard() {
   const ran = spawnSync(process.execPath, [tool, good, agreedFile], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   const next = mod.afterGuard(state, ran.status === 0, ran.stdout || "SONAR GUARD: error — the check could not run");
   if (next.result !== "pass") {
+    // saved first, reset second: a restart in between gives the same answer again
+    save(mod.guardSettled(next.state, next.result));
     resetTo(good);
-    save(next.state);
-    return say(next.result === "sent back" ? "SONAR FIX: sent back — the guard refused the change" : "SONAR FIX: refused — the batch is dropped");
+    return say(mod.GUARD_LINES[next.result]);
   }
   git("add", "-A");
   if (agreed.length > 0) git("add", "-f", "--", exc.EXCEPTIONS_PATH);
@@ -303,9 +356,9 @@ function guard() {
   // an agreed finding counts only when its entry is in the candidate commit
   const have = committedIds();
   if (!agreed.every((e) => have.has(exc.exceptionId(e)))) {
+    save(mod.guardSettled(mod.afterGuard(mod.refuseAgreed(state, "the entry is not in the commit"), false, "SONAR GUARD: refused — the exceptions file is not part of the fix").state, "not committed"));
     resetTo(good);
-    save(mod.afterGuard(mod.refuseAgreed(state, "the entry is not in the commit"), false, "SONAR GUARD: refused — the exceptions file is not part of the fix").state);
-    return say("SONAR FIX: sent back — the entries of the exceptions file are not in the commit");
+    return say(mod.GUARD_LINES["not committed"]);
   }
   say(`SONAR FIX: candidate ${head()}`);
 }
@@ -376,9 +429,14 @@ function verdict() {
     return say("SONAR FIX: stop — the checkout is not at the tested fix");
   }
   resetTo("HEAD");
-  say(`GOOD: ${head()} ${branch}`);
-  save(mod.afterReview(state, result, new Set(remaining.map((f) => f.key)), answer));
-  writeAtomic(acceptedFile, `${JSON.stringify({ version: 1, findings: remaining })}\n`);
+  const approved = head();
+  const after = mod.afterReview(state, result, new Set(remaining.map((f) => f.key)), answer);
+  // First the record that ties the commit to its finding state, then the GOOD line, then the state. The record is not removed here:
+  // only a later reader knows whether the engine recorded the GOOD line (see settled).
+  writeAtomic(approvalFile, apv.approvalContent({ branch, commit: approved, before: { state, accepted: mod.parseFindingsFile(read(acceptedFile)) ?? null }, after: { state: after, accepted: remaining } }));
+  say(`GOOD: ${approved} ${branch}`);
+  save(after);
+  writeAtomic(acceptedFile, apv.acceptedContent(remaining));
   say("SONAR FIX: approved — the fix is kept");
 }
 
@@ -410,7 +468,7 @@ function end() {
     say(`SONAR FIX: the checkout could not be put back on ${develop} at the tested commit — the run stops`);
     process.exit(1);
   }
-  const state = mod.parseState(read(stateFile));
+  const state = settled().state;
   const report = mod.fixReport(state, { branch: at?.branch ?? "", base, head: at?.good ?? base });
   try {
     writeAtomic(reportFile, `${JSON.stringify(report, null, 2)}\n`);
@@ -634,7 +692,7 @@ function deliverEnd() {
   const file = join(runDir, "sonar.md");
   if (regular(file, false) === true) {
     const report = del.parseFixReport(read(reportFile));
-    const section = del.renderFixSection(report, outcome, at?.branch, mod.parseFindingsFile(read(acceptedFile)));
+    const section = del.renderFixSection(report, outcome, at?.branch, settled().accepted);
     writeAtomic(file, del.withFixSection(read(file), section), 0o644);
   }
   // The checks run again on a delivered develop (sonar_deliver_end → verify); this marks that the loop and the scan do not start again.

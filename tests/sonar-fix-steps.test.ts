@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll,afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -177,6 +177,22 @@ describe("the gates of a round", () => {
     expect(status()).toBe("");
   });
 
+  it.each([
+    ["a checkout that was reset", false],
+    ["a checkout that was not reset yet", true],
+  ])("gives the guard's refusal again after a restart before its answer was recorded, with %s", async (_name, dirty) => {
+    await started();
+    fix("export const a = 1; // NOSONAR");
+    const first = (await step("sonar_fix_guard")).output;
+    expect(first).toContain("SONAR FIX: sent back — the guard refused the change");
+    if (dirty) fix("export const a = 1; // NOSONAR");
+    const again = await step("sonar_fix_guard");
+    expect(again.output).toBe(first);
+    expect([git(work, "rev-parse", "HEAD"), status()]).toEqual([tested, ""]);
+    expect((await step("sonar_fix_batch")).output).toMatch(/round 2 of 3[\s\S]*\| /);
+    expect(state().batch.length).toBeGreaterThan(0);
+  });
+
   it("commits a clean change as a candidate, and resets and drops it when the tests fail", async () => {
     await started();
     fix("export const a = 2;");
@@ -306,6 +322,84 @@ describe("sonar_fix_verdict", () => {
     await rescan();
     expect((await review("VERDICT: REJECT")).output).toContain("SONAR FIX: rejected");
     expect(accepted()).toEqual(["B1"]);
+  });
+
+  /**
+   * Commits a change by hand, then seeds the tested-commit output and the rescan's findings (the `left` keys, the rest is fixed), and
+   * approves. The test and rescan gates are not run: these cases are about the verdict and its recovery.
+   */
+  const approvedBy = async (text: string, ...left: string[]) => {
+    fix(text);
+    git(work, "add", "-A");
+    git(work, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "fix");
+    outputs.set("sonar_fix_tests", `CHECKS: yes\nTESTED: ${git(work, "rev-parse", "HEAD")}`);
+    mkdirSync(join(runDir, "sonar-rescan"), { recursive: true });
+    writeFileSync(join(runDir, "sonar-rescan", "sonar-findings.json"), findingsFile(left.map((k) => finding(k, k.startsWith("B") ? "Blocker" : "High"))));
+    return review("VERDICT: APPROVE");
+  };
+  const fixDir = () => join(runDir, "sonar-fix");
+
+  it("keeps the approved commit and its findings together when the state was not saved after the GOOD line", async () => {
+    await started();
+    const stateFile = join(fixDir(), "state.json");
+    const stateBefore = readFileSync(stateFile, "utf8");
+    const r = await approvedBy("export const a = 2;");
+    const sha = git(work, "rev-parse", "HEAD");
+    expect(r.output).toContain(`GOOD: ${sha}`);
+    // the saves are atomic, so a stop between the GOOD line and them leaves the old files: put them back
+    writeFileSync(stateFile, stateBefore);
+    rmSync(join(fixDir(), "accepted.json"), { force: true });
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(true);
+    const ended = (await step("sonar_fix_end")).output;
+    expect(report()).toMatchObject({ head: sha, counts: { fixed: { Blocker: 1, High: 1 }, open: { Blocker: 0, High: 0 } } });
+    expect(ended.trimEnd().split("\n").at(-1)).toBe(`SONAR FIX: deliver ${report().branch} ${sha}`);
+  });
+
+  it("takes back an approval whose GOOD line was not recorded, with no earlier scan", async () => {
+    await started();
+    await approvedBy("export const a = 2;");
+    outputs.delete("sonar_fix_verdict");
+    const ended = (await step("sonar_fix_end")).output;
+    expect(report().counts.open).toMatchObject({ Blocker: 1, High: 1 });
+    expect(ended.trimEnd().split("\n").at(-1)).toBe("SONAR FIX: nothing to deliver");
+    expect(existsSync(join(fixDir(), "accepted.json"))).toBe(false);
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(false);
+  });
+
+  it("takes back a later approval whose GOOD line was not recorded, to the scan of the earlier round", async () => {
+    await started({ sonar_fix_size: "1" });
+    // the first round (batch B1) leaves H1 listed; the second round (batch H1) leaves nothing listed
+    await approvedBy("export const a = 2;", "H1");
+    const first = outputs.get("sonar_fix_verdict") ?? "";
+    const firstSha = git(work, "rev-parse", "HEAD");
+    const before = readFileSync(join(fixDir(), "accepted.json"), "utf8");
+    expect((await step("sonar_fix_batch")).output).toContain("round 2 of 3");
+    await approvedBy("export const a = 3;");
+    expect(readFileSync(join(fixDir(), "accepted.json"), "utf8")).not.toBe(before);
+    outputs.set("sonar_fix_verdict", first);
+    const ended = (await step("sonar_fix_end")).output;
+    expect(readFileSync(join(fixDir(), "accepted.json"), "utf8")).toBe(before);
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(false);
+    expect(report()).toMatchObject({ head: firstSha, counts: { fixed: { Blocker: 1, High: 0 }, open: { High: 1 } } });
+    expect(ended.trimEnd().split("\n").at(-1)).toBe(`SONAR FIX: deliver ${report().branch} ${firstSha}`);
+  });
+
+  it("does not go on with a newer step while the approval cannot be saved, and keeps its progress after", async () => {
+    await started();
+    expect((await approvedBy("export const a = 2;")).exitCode).toBe(0);
+    // a folder in the place of accepted.json: the scan cannot be written
+    const accepted = join(fixDir(), "accepted.json");
+    rmSync(accepted);
+    mkdirSync(accepted);
+    const blocked = await step("sonar_fix_batch");
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.output).toContain("could not be saved yet");
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(true);
+    rmSync(accepted, { recursive: true });
+    const next = await step("sonar_fix_batch");
+    expect(next.exitCode).toBe(0);
+    expect(state().items.map((i) => i.state)).toEqual(["fixed", "fixed"]);
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(false);
   });
 
   it("approves nothing when HEAD is not the tested fix", async () => {
