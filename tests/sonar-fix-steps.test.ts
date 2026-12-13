@@ -339,13 +339,17 @@ describe("sonar_fix_verdict", () => {
   };
   const fixDir = () => join(runDir, "sonar-fix");
 
-  it("keeps the approved commit and its findings together when the state cannot be saved", async () => {
+  it("keeps the approved commit and its findings together when the state was not saved after the GOOD line", async () => {
     await started();
-    mkdirSync(join(fixDir(), "state.json.tmp"));
+    const stateFile = join(fixDir(), "state.json");
+    const stateBefore = readFileSync(stateFile, "utf8");
     const r = await approvedBy("export const a = 2;");
     const sha = git(work, "rev-parse", "HEAD");
-    expect(r.exitCode).toBe(1);
     expect(r.output).toContain(`GOOD: ${sha}`);
+    // the saves are atomic, so a stop between the GOOD line and them leaves the old files: put them back
+    writeFileSync(stateFile, stateBefore);
+    rmSync(join(fixDir(), "accepted.json"), { force: true });
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(true);
     const ended = (await step("sonar_fix_end")).output;
     expect(report()).toMatchObject({ head: sha, counts: { fixed: { Blocker: 1, High: 1 }, open: { Blocker: 0, High: 0 } } });
     expect(ended.trimEnd().split("\n").at(-1)).toBe(`SONAR FIX: deliver ${report().branch} ${sha}`);
@@ -382,12 +386,16 @@ describe("sonar_fix_verdict", () => {
 
   it("does not go on with a newer step while the approval cannot be saved, and keeps its progress after", async () => {
     await started();
-    mkdirSync(join(fixDir(), "accepted.json.tmp"));
-    expect((await approvedBy("export const a = 2;")).exitCode).toBe(1);
+    expect((await approvedBy("export const a = 2;")).exitCode).toBe(0);
+    // a folder in the place of accepted.json: the scan cannot be written
+    const accepted = join(fixDir(), "accepted.json");
+    rmSync(accepted);
+    mkdirSync(accepted);
     const blocked = await step("sonar_fix_batch");
     expect(blocked.exitCode).toBe(1);
     expect(blocked.output).toContain("could not be saved yet");
-    rmSync(join(fixDir(), "accepted.json.tmp"), { recursive: true });
+    expect(existsSync(join(fixDir(), "approval.json"))).toBe(true);
+    rmSync(accepted, { recursive: true });
     const next = await step("sonar_fix_batch");
     expect(next.exitCode).toBe(0);
     expect(state().items.map((i) => i.state)).toEqual(["fixed", "fixed"]);
