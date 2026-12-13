@@ -45,7 +45,7 @@ describe("versions.env", () => {
     expect(new Set(versions.keys()).size).toBe(lines.length);
     expect([...versions.values()].filter((v) => v === "latest")).toEqual([]);
     expect([...versions.keys()].sort(byText)).toEqual([
-      "CODEX_VERSION", "GH_VERSION", "GIT_VERSION", "GO_VERSION", "JAVA_VERSION", "NODE_VERSION", "PLAYWRIGHT_VERSION", "PYTHON_VERSION",
+      "CODEX_VERSION", "GH_SHA256_AMD64", "GH_SHA256_ARM64", "GH_VERSION", "GIT_VERSION", "GO_VERSION", "JAVA_VERSION", "NODE_VERSION", "PLAYWRIGHT_VERSION", "PYTHON_VERSION",
     ]);
   });
   it("lists every ARG without a default, except BASE_IMAGE", () => {
@@ -89,7 +89,11 @@ describe("base image", () => {
   const text = lastOf("base").join("\n");
   it("installs git, gh and Codex at the pinned versions", () => {
     expect(text).toContain("git=1:${GIT_VERSION}-*");
-    expect(text).toContain("gh=${GH_VERSION}");
+    // gh comes from its release page, where old versions stay, checked against the pinned hash
+    const all = allLines("base").join("\n");
+    expect(all).toContain("releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.deb");
+    expect(all).toContain("sha256sum -c -");
+    expect(text).toContain("/scf-gh.deb");
     expect(text).toContain("@openai/codex@${CODEX_VERSION}");
   });
   it("holds no tool of a layer, no curl and no compiler", () => {
