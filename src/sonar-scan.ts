@@ -118,7 +118,7 @@ async function get(base: string, token: string, path: string, o: CallOptions): P
   }
 }
 
-export type AnalysisState = "success" | "failed" | "timeout" | "unreadable";
+export type AnalysisState = "success" | "failed" | "timeout" | "unreadable" | "cancelled";
 export interface WaitOptions extends CallOptions {
   limitMs: number;
   pollMs: number;
@@ -126,15 +126,34 @@ export interface WaitOptions extends CallOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** Asks the server about the analysis task until it is done, failed, or the limit has passed. */
+/** A sleep that ends at once when `signal` aborts (it never rejects); its timer and listener are removed on every path. */
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((done) => {
+    if (signal?.aborted) {
+      done();
+      return;
+    }
+    const end = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", end);
+      done();
+    };
+    const timer = setTimeout(end, ms);
+    signal?.addEventListener("abort", end, { once: true });
+  });
+}
+
+/** Asks the server about the analysis task until it is done, failed, the limit has passed, or `signal` aborts ("cancelled"). */
 export async function waitForAnalysis(url: string, token: string, taskId: string, o: WaitOptions): Promise<AnalysisState> {
   const base = appBase(url);
   if (!base || !isSonarUrl(base) || !TASK_ID_RE.test(taskId)) return "unreadable";
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((ok) => setTimeout(ok, ms)));
+  const sleep = o.sleep ?? ((ms: number) => abortableSleep(ms, o.signal));
   const end = Date.now() + o.limitMs;
   let bad = 0;
   for (;;) {
+    if (o.signal?.aborted) return "cancelled";
     const got = await get(base, token, `/api/ce/task?id=${encodeURIComponent(taskId)}`, o);
+    if (o.signal?.aborted) return "cancelled";
     if (got.ok && isSonarObject(got.data) && isSonarObject(got.data.task) && typeof got.data.task.status === "string") {
       bad = 0;
       const status = got.data.task.status;
@@ -145,6 +164,7 @@ export async function waitForAnalysis(url: string, token: string, taskId: string
     }
     if (Date.now() >= end) return "timeout";
     await sleep(o.pollMs);
+    if (o.signal?.aborted) return "cancelled";
   }
 }
 
