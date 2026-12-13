@@ -1,0 +1,344 @@
+#!/usr/bin/env node
+// The git and file work of the learned SonarQube rules for the shipped skills (#1484). The decisions are in dist/sonar-skill.js.
+// No remote access: the flow's shell step fetches, pushes and opens the pull request.
+// Usage, in the checkout:  sonar-skill choose <run-dir>                 (the new rules as data for Claude, then for Codex)
+//                          sonar-skill ready <run-dir>                  (prints "SKILL READY: <branch>" when approved rules are there)
+//                          sonar-skill commit <run-dir> <base-ref>      (one commit on <base-ref> with the approved lines; "SKILL COMMIT: <sha> <branch>")
+//                          sonar-skill verify-branch <run-dir> <ref>    (a branch that is there already changes only the skill files)
+// The rules are worked out from git (the learn commit and the verdict's good commit), never from a file an agent could write. A handled
+// problem exits 0 with a "SONAR SKILL: …" line; exit 1 is an error. The checkout, its index and its refs are never changed.
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+
+const env = process.env;
+const [command, dirArg, refArg] = process.argv.slice(2);
+const say = (s) => process.stdout.write(`${s}\n`);
+const skillSay = (s) => say(`SONAR SKILL: ${s}`);
+if (!command || !dirArg) {
+  process.stderr.write("sonar-skill: usage: sonar-skill <choose|ready|commit|verify-branch> <run-dir> [ref]\n");
+  process.exit(1);
+}
+const fixMod = await import(new URL("../dist/sonar-fix.js", import.meta.url).href);
+const learnMod = await import(new URL("../dist/sonar-learn.js", import.meta.url).href);
+const skillMod = await import(new URL("../dist/sonar-skill.js", import.meta.url).href);
+const pkgMod = await import(new URL("../dist/skills/package.js", import.meta.url).href);
+const resolveMod = await import(new URL("../dist/skills/resolve.js", import.meta.url).href);
+const runDir = resolve(dirArg);
+const workDir = join(runDir, "sonar-skill");
+const FILE_MAX = 1_000_000;
+const FILES_MAX = 200;
+
+// no hook of the checkout runs: agent-written code may have added one
+const run = (extraEnv, ...args) =>
+  execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"], env: { ...env, ...extraEnv } });
+const gitRaw = (...args) => run({}, ...args);
+const git = (...args) => gitRaw(...args).trim();
+const ok = (...args) => {
+  try {
+    git(...args);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const num = (name) => Number.parseInt(env[name] ?? "", 10) || 0;
+const COMMIT_RECORD = "commit.json";
+const read = (file) => {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+};
+function writeAtomic(file, content, mode = 0o600) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode, flag: "wx" });
+    renameSync(tmp, file);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+function identity() {
+  const set = (name) => ok("config", "--get", name);
+  return [...(set("user.name") ? [] : ["-c", "user.name=Spaghetti Code Foundry"]), ...(set("user.email") ? [] : ["-c", "user.email=foundry@users.noreply.invalid"])];
+}
+
+const verdictAnchors = () => fixMod.anchors(env.FACTORY_OUT_SONAR_FIX_START ?? "", env.FACTORY_OUT_SONAR_FIX_VERDICT ?? "");
+const recorded = () => fixMod.anchors(env.FACTORY_OUT_SONAR_FIX_START ?? "", env.FACTORY_OUT_SONAR_FIX_VERDICT ?? "", env.FACTORY_OUT_SONAR_LEARN_COMMIT ?? "");
+
+/** An instruction file at a commit: its text, "" when it is not there, undefined when it is not a regular file or too large. */
+function fileAt(commit, name) {
+  if (!ok("cat-file", "-e", `${commit}:${name}`)) return "";
+  const mode = git("ls-tree", commit, "--", name).split(" ")[0];
+  if (mode !== "100644" && mode !== "100755") return undefined;
+  if (Number.parseInt(git("cat-file", "-s", `${commit}:${name}`), 10) > learnMod.INSTRUCTIONS_MAX) return undefined;
+  return gitRaw("show", `${commit}:${name}`);
+}
+
+/**
+ * The rules this run learned: those in the section at the learn commit that are not in it at the verdict's good commit. `skip`: this
+ * is not for this run; `nothing`: not now, with the reason.
+ */
+function skillWork() {
+  if (env.FACTORY_VAR_SONAR_FIX !== "yes") return { skip: "sonar_fix is no" };
+  if (!skillMod.isOwnRepo(env.FACTORY_SELF_REPO, env.FACTORY_VAR_GITHUB_REPO)) return { skip: "this is not the Foundry's own repository" };
+  const v = verdictAnchors();
+  const rec = recorded();
+  if (!v || !rec) return { skip: "the branch of the loop is not known" };
+  if (rec.branch !== v.branch || rec.good === v.good) return { nothing: "no rule was learned in this run" };
+  const parents = git("rev-list", "--parents", "-n", "1", rec.good).split(" ");
+  if (parents.length !== 2 || parents[1] !== v.good) return { nothing: "the commit of the learned rules does not follow the last kept fix" };
+  const names = gitRaw("diff-tree", "-r", "--name-only", "--no-renames", "-z", v.good, rec.good).split("\0").filter((n) => n !== "");
+  const [name] = names;
+  if (names.length !== 1 || (name !== "CLAUDE.md" && name !== "AGENTS.md")) return { nothing: "the commit of the learned rules changes more than the instruction file" };
+  const before = fileAt(v.good, name);
+  const after = fileAt(rec.good, name);
+  if (before === undefined || after === undefined) return { nothing: `${name} cannot be read` };
+  const rules = skillMod.newRules(before, after);
+  if (rules === undefined) return { nothing: `the section in ${name} cannot be read` };
+  if (rules.length === 0) return { nothing: "no rule is new in the section" };
+  const descriptions = learnMod.parseRulesFile(read(join(runDir, learnMod.RULES_FILE))) ?? new Map();
+  const sources = rules.map((r) => ({ rule: r.rule, text: r.text, description: descriptions.get(r.rule) ?? "" }));
+  return { rules, sources };
+}
+
+/** Claude's choices: only a fresh answer of a Claude step that did not fail counts. */
+function choices(w) {
+  const fresh = learnMod.freshAnswer(num("FACTORY_RAN_SONAR_SKILL_DECIDE"), 0, env.FACTORY_FAILED_SONAR_SKILL_DECIDE === "1", env.FACTORY_AGENT_OF_SONAR_SKILL_DECIDE ?? "", "Claude");
+  const chosen = fresh ? skillMod.parseChoices(env.FACTORY_OUT_SONAR_SKILL_DECIDE ?? "", w.sources.length) : new Map();
+  const items = [];
+  w.sources.forEach((source, i) => {
+    const skill = chosen.get(i + 1);
+    if (skill !== undefined) items.push({ source, rule: w.rules[i], skill });
+  });
+  return { fresh, items };
+}
+
+/** The rules Codex approved, under the fail-closed reading of its answer. */
+function approved(items) {
+  const fresh = learnMod.freshAnswer(num("FACTORY_RAN_SONAR_SKILL_CHECK"), num("FACTORY_RAN_SONAR_SKILL"), env.FACTORY_FAILED_SONAR_SKILL_CHECK === "1", env.FACTORY_AGENT_OF_SONAR_SKILL_CHECK ?? "", "Codex");
+  return { fresh, ...learnMod.approvedLines(items, { fresh, text: env.FACTORY_OUT_SONAR_SKILL_CHECK ?? "" }) };
+}
+
+function choose() {
+  const w = skillWork();
+  if (w.skip) return skillSay(`skip — ${w.skip}`);
+  if (w.nothing) return skillSay(`nothing — ${w.nothing}`);
+  const handOver = (head, notes, data) => {
+    const lines = [head, ...notes, ...data];
+    if (lines.join("\n").length <= learnMod.OUTPUT_MAX) return lines.forEach((l) => say(l));
+    skillSay("nothing — the data is too large to hand over; no rule is added");
+  };
+  if (num("FACTORY_RAN_SONAR_SKILL_DECIDE") <= num("FACTORY_RAN_SONAR_SKILL")) {
+    return handOver(`SONAR SKILL: decide — ${w.sources.length} rules`, [], skillMod.choiceData(w.sources));
+  }
+  const { fresh, items } = choices(w);
+  if (items.length === 0) return skillSay(`nothing — ${fresh ? "no rule fits other projects" : "there is no answer of Claude"}`);
+  handOver(`SONAR SKILL: check — ${items.length} rules`, [], skillMod.checkData(items));
+}
+
+/** The approved rules, or the reason there are none. */
+function approvedWork() {
+  const w = skillWork();
+  if (w.skip) return { line: `skip — ${w.skip}` };
+  if (w.nothing) return { line: `nothing — ${w.nothing}` };
+  const { fresh: claudeFresh, items } = choices(w);
+  if (items.length === 0) return { line: `nothing — ${claudeFresh ? "no rule fits other projects" : "there is no answer of Claude"}` };
+  const { fresh, accepted, refused } = approved(items);
+  const notes = refused.map((r) => `not added ${r.source.rule}: ${fresh ? "Codex did not approve the rule" : "Codex did not check the rule (the step failed, was signed out or was not Codex)"}`);
+  if (accepted.length === 0) return { line: "nothing — no rule was approved", notes };
+  return { accepted, notes };
+}
+
+const branchOf = () => skillMod.skillBranch(env.FACTORY_RUN_ID ?? "");
+
+function ready() {
+  if (env.FACTORY_NO_PUSH) return skillSay("nothing — pushing is off at this autonomy level");
+  const branch = branchOf();
+  if (!branch) return skillSay("nothing — the run id cannot be a branch name");
+  const a = approvedWork();
+  if (a.line) {
+    skillSay(a.line);
+    return (a.notes ?? []).forEach((l) => say(l));
+  }
+  say(`SKILL READY: ${branch}`);
+}
+
+/** The package of a skill at a commit, as files: Map of path (relative to the skill) → { mode, blob }. Throws when it is not a plain package. */
+function skillFilesAt(ref, id) {
+  const prefix = `skills/${id}/`;
+  const files = new Map();
+  for (const entry of gitRaw("ls-tree", "-r", "-z", "--long", ref, "--", prefix).split("\0")) {
+    if (entry === "") continue;
+    const m = /^(\d{6}) blob ([0-9a-f]{40}) +(\d+)\t(.+)$/s.exec(entry);
+    const rel = m?.[4]?.slice(prefix.length);
+    if (!m || !entry.includes(`\t${prefix}`) || rel === undefined || rel.split("/").includes("..")) throw new Error(`skills/${id} has an entry that is not a plain file`);
+    if (m[1] !== "100644" && m[1] !== "100755") throw new Error(`skills/${id}/${rel} is not a regular file`);
+    if (Number.parseInt(m[3] ?? "0", 10) > FILE_MAX) throw new Error(`skills/${id}/${rel} is larger than 1 MB`);
+    files.set(rel, { mode: m[1], blob: m[2] });
+    if (files.size > FILES_MAX) throw new Error(`skills/${id} has too many files`);
+  }
+  if (!files.has("SKILL.md") || !files.has("skill.yaml")) throw new Error(`skills/${id} has no SKILL.md or skill.yaml`);
+  return files;
+}
+const blobText = (sha) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", "cat-file", "blob", sha], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+
+/** Writes the package to a fresh folder (texts of changed files over the blobs) and loads it with the loader of the Foundry. */
+function loadCopy(tag, id, files, over) {
+  // the folder is named like the skill: the loader checks that
+  const dir = join(workDir, "pkg", tag, id);
+  rmSync(dir, { recursive: true, force: true });
+  for (const [rel, f] of files) {
+    const text = over.get(rel) ?? blobText(f.blob);
+    writeAtomic(join(dir, rel), text, 0o600);
+  }
+  return pkgMod.loadSkillPackage(dir);
+}
+
+/** A skill with the rules that fit: the new texts of SKILL.md and skill.yaml, the rules added, and the reasons for the others. */
+function buildSkill(ref, id, rules) {
+  const files = skillFilesAt(ref, id);
+  const notes = [];
+  let md = blobText(files.get("SKILL.md").blob);
+  const added = [];
+  for (const r of rules) {
+    if (skillMod.skillHasRule(md, r)) {
+      notes.push(`not added ${r.rule}: the ${id} skill has it already`);
+      continue;
+    }
+    const next = skillMod.withSkillRule(md, r);
+    let pkg;
+    try {
+      pkg = loadCopy("try", id, files, new Map([["SKILL.md", next]]));
+    } catch {
+      notes.push(`not added ${r.rule}: the ${id} skill would not load with the line`);
+      continue;
+    }
+    const tokens = resolveMod.skillContextTokens(pkg);
+    const budget = skillMod.skillBudget(pkg.metadata);
+    if (tokens > budget) {
+      notes.push(`not added ${r.rule}: the ${id} skill would be ${tokens} tokens, over its budget of ${budget}`);
+      continue;
+    }
+    md = next;
+    added.push(r);
+  }
+  if (added.length === 0) return { id, notes, added };
+  const bumped = skillMod.bumpMinor(blobText(files.get("skill.yaml").blob));
+  if (!bumped) return { id, notes: [...notes, ...added.map((r) => `not added ${r.rule}: skill.yaml of ${id} has no plain version line`)], added: [] };
+  try {
+    loadCopy("final", id, files, new Map([["SKILL.md", md], ["skill.yaml", bumped.yaml]]));
+  } catch {
+    return { id, notes: [...notes, ...added.map((r) => `not added ${r.rule}: the ${id} skill would not load with the new version`)], added: [] };
+  }
+  return { id, notes, added, files, md, bumped };
+}
+
+/** One commit on `base` with the changed skill files, made with a temporary index: the index and the refs of the checkout stay as they are. */
+function commitSkills(base, built) {
+  const index = join(workDir, `index.${randomBytes(6).toString("hex")}`);
+  mkdirSync(workDir, { recursive: true });
+  const withIndex = (...args) => run({ GIT_INDEX_FILE: index }, ...args);
+  try {
+    withIndex("read-tree", base);
+    for (const b of built) {
+      for (const [rel, text] of [["SKILL.md", b.md], ["skill.yaml", b.bumped.yaml]]) {
+        const sha = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "hash-object", "-w", "--stdin"], { input: text, encoding: "utf8", env: { ...env, GIT_INDEX_FILE: index } }).trim();
+        withIndex("update-index", "--cacheinfo", `${b.files.get(rel).mode},${sha},skills/${b.id}/${rel}`);
+      }
+    }
+    const tree = withIndex("write-tree").trim();
+    return withIndex(...identity(), "commit-tree", tree, "-p", base, "-m", "SonarQube: learned rules for the shipped skills").trim();
+  } finally {
+    rmSync(index, { force: true });
+  }
+}
+
+function commit() {
+  if (env.FACTORY_NO_PUSH) return skillSay("nothing — pushing is off at this autonomy level");
+  const branch = branchOf();
+  if (!branch) return skillSay("nothing — the run id cannot be a branch name");
+  if (!/^refs\/sonar-skill\/[a-z0-9-]{1,30}$/.test(refArg ?? "")) throw new Error("the base is not a private ref");
+  if (!ok("rev-parse", "--verify", "-q", `${refArg}^{commit}`)) return skillSay("nothing — the base is not there");
+  const a = approvedWork();
+  if (a.line) {
+    skillSay(a.line);
+    return (a.notes ?? []).forEach((l) => say(l));
+  }
+  const notes = [...a.notes];
+  const built = [];
+  for (const id of skillMod.SKILL_IDS) {
+    const rules = a.accepted.filter((x) => x.skill === id).map((x) => x.rule);
+    if (rules.length === 0) continue;
+    try {
+      const b = buildSkill(refArg, id, rules);
+      notes.push(...b.notes);
+      if (b.added.length > 0) built.push(b);
+    } catch (e) {
+      notes.push(...rules.map((r) => `not added ${r.rule}: ${String(e?.message ?? "the skill cannot be read").slice(0, 150)}`));
+    }
+  }
+  if (built.length === 0) {
+    skillSay("nothing — no rule could be added to a skill");
+    return notes.forEach((l) => say(l));
+  }
+  const sha = commitSkills(refArg, built);
+  // the commit this run made: a retry reuses the remote branch only when its tip is exactly this commit
+  writeAtomic(join(workDir, COMMIT_RECORD), `${JSON.stringify({ sha, branch })}\n`);
+  writeAtomic(join(workDir, "pr.md"), `${skillMod.prText(built.map((b) => ({ skill: b.id, from: b.bumped.from, to: b.bumped.to, rules: b.added })), env.FACTORY_RUN_ID ?? "")}\n`);
+  say(`SKILL COMMIT: ${sha} ${branch}`);
+  skillSay(`ready — ${built.reduce((n, b) => n + b.added.length, 0)} rules in ${built.length} skills`);
+  notes.forEach((l) => say(l));
+}
+
+/** The commit this run made (written by `commit`); undefined when there is none. */
+function madeCommit() {
+  try {
+    const r = JSON.parse(read(join(workDir, COMMIT_RECORD)));
+    return /^[0-9a-f]{40}$/.test(r?.sha ?? "") && typeof r?.branch === "string" ? r : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function verifyBranch() {
+  const refuse = (why) => say(`SKILL BRANCH: refused — ${why}`);
+  if (!/^refs\/sonar-skill\/[a-z0-9-]{1,30}$/.test(refArg ?? "") || !ok("rev-parse", "--verify", "-q", `${refArg}^{commit}`)) return refuse("the branch is not there");
+  // the remote branch is reused only when its tip is the commit this run made: no other commit, no other skill change
+  const made = madeCommit();
+  if (!made || made.branch !== branchOf() || git("rev-parse", refArg) !== made.sha) return refuse("the tip is not the commit this run made");
+  const parents = git("rev-list", "--parents", "-n", "1", refArg).split(" ");
+  if (parents.length !== 2) return refuse("the branch is not one commit on one parent");
+  const names = gitRaw("diff-tree", "-r", "--name-only", "--no-renames", "-z", `${refArg}^`, refArg).split("\0").filter((n) => n !== "");
+  const ids = new Set();
+  for (const n of names) {
+    const m = /^skills\/(typescript|nodejs)\/(?:SKILL\.md|skill\.yaml)$/.exec(n);
+    if (!m) return refuse("the branch changes more than the skill files");
+    ids.add(m[1]);
+  }
+  if (ids.size === 0) return refuse("the branch changes no skill");
+  for (const id of ids) {
+    try {
+      loadCopy("verify", id, skillFilesAt(refArg, id), new Map());
+    } catch (e) {
+      return refuse(`the ${id} skill does not load: ${String(e?.message ?? "error").slice(0, 150)}`);
+    }
+  }
+  say(`SKILL BRANCH: ok ${git("rev-parse", refArg)}`);
+}
+
+const commands = { choose, ready, commit, "verify-branch": verifyBranch };
+if (!Object.hasOwn(commands, command)) {
+  process.stderr.write("sonar-skill: unknown command\n");
+  process.exit(1);
+}
+try {
+  commands[command]();
+} catch (e) {
+  skillSay(`error — ${String(e?.stderr || e?.message || "git failed").replace(/\s+/g, " ").trim().slice(0, 300)}`);
+  process.exitCode = 1;
+}

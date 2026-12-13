@@ -105,7 +105,7 @@ const flowFor = (conflict: boolean): Flow => {
         // The second time (after a delivery) the checkout is already there, on the delivered develop.
         shell("verify", `[ -d .git ] || { git clone -q '${remote}' . && git checkout -q -B develop origin/develop && git config user.name t && git config user.email t@example.invalid; } && printf 'checks\\n' > "{{run.dir}}/checks.md" && echo "CHECKS: yes" && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", sonarScan),
-        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn")),
+        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn") || s.id.startsWith("sonar_skill")),
         ...deliverSteps,
         shell("contracts", 'echo "on $(git rev-parse --abbrev-ref HEAD)"'),
         releasePr,
@@ -133,7 +133,7 @@ describe("the delivery of the kept SonarQube fixes", () => {
     expect(idsAfterFixEnd(s.history.map((h) => h.id))).toEqual(["sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "verify", "sonar_scan", "sonar_fix_start", "contracts", "release_pr", "handoff", "final_ask"]);
     // the learning round ran after the loop, before its end, and its commit was delivered with the fix
     const ids = s.history.map((h) => h.id);
-    expect(ids.slice(ids.indexOf("sonar_learn"), ids.indexOf("sonar_fix_end") + 1)).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_fix_end"]);
+    expect(ids.slice(ids.indexOf("sonar_learn"), ids.indexOf("sonar_fix_end") + 1)).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_fix_end"]);
     expect(s.history.find((h) => h.id === "sonar_fix_end")?.output).toMatch(/^SONAR FIX: deliver sonar-fix\/\d{4}-\d{2}-\d{2} [0-9a-f]{40}$/m);
     expect(git(join(tmp, "remote.git"), "show", "develop:CLAUDE.md")).toContain("- Prefer constants for values that never change. (SonarQube ts:S1, fixed 1 times)");
     // the checks ran again on the delivered commit, and the release is built from that run

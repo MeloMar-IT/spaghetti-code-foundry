@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
@@ -40,6 +40,8 @@ beforeAll(async () => {
   bin = join(root, "bin");
   mkdirSync(template);
   mkdirSync(bin);
+  symlinkSync(resolve("tests/fixtures/fake-gh.sh"), join(bin, "gh"));
+  chmodSync(resolve("tests/fixtures/fake-gh.sh"), 0o755);
   script(join(bin, "sonar-scanner"), '#!/bin/sh\nmkdir -p .scannerwork && printf "ceTaskId=T1\\n" > .scannerwork/report-task.txt\n');
   git(template, "init", "-q", "-b", "develop");
   writeFileSync(join(template, "a.ts"), "export const a = 1;\n");
@@ -66,7 +68,7 @@ afterEach(() => {
 });
 
 /** The shipped loop steps, with stand-ins for verify, sonar_scan and contracts. */
-const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>): Flow => {
+const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>, source = template): Flow => {
   const shipped = loadFlow("release-daily", root).flow;
   const shell = (id: string, run: string) => ({ id, type: "shell", run });
   const findings = JSON.stringify({ version: 1, findings: [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad", security: false }] });
@@ -78,9 +80,9 @@ const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>):
       workspace: "empty",
       vars: shipped.vars,
       steps: [
-        shell("verify", `git clone -q '${template}' . && echo "TESTED: $(git rev-parse HEAD)"`),
+        shell("verify", `git clone -q '${source}' . && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", [`printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`, ...rulesFile].join("\n")),
-        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn")),
+        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn") || s.id.startsWith("sonar_skill")),
         // The delivery to develop has its own tests (tests/sonar-deliver-flow.test.ts); here it only hands over to contracts.
         { ...shell("sonar_deliver_merge", "true"), jump_only: true },
         { ...shell("sonar_deliver_end", "true"), jump_only: true },
@@ -197,7 +199,9 @@ describe("the fix loop through the engine", () => {
     const s = await start(undefined, loop("Blocker", "B1", { "ts:S1": "Constants: a value that never changes should not be a variable." }));
     expect(s.status).toBe("succeeded");
     const ids = s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"));
-    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_fix_end", "contracts"]);
+    // not the Foundry's own repository: the skill step is visited once and skips
+    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_fix_end", "contracts"]);
+    expect(idsOf(s, "sonar_skill")[0]?.output).toMatch(/^SONAR SKILL: skip — this is not the Foundry's own repository/);
     const fixBranch = fixBranchOf(s.workdir!);
     expect(git(s.workdir!, "rev-list", "--count", `develop..${fixBranch}`)).toBe("2");
     expect(git(s.workdir!, "log", "-1", "--format=%s", fixBranch)).toBe("SonarQube: learned rules");
@@ -214,7 +218,7 @@ describe("the fix loop through the engine", () => {
     const s = await start(undefined, loop("Blocker", "B1", { "ts:S1": huge }));
     expect(s.status).toBe("succeeded");
     const ids = s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"));
-    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_fix_end", "contracts"]);
+    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_fix_end", "contracts"]);
     expect(idsOf(s, "sonar_learn")[0]?.output.length).toBeLessThan(20_000);
     expect(git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:CLAUDE.md`)).toContain("(SonarQube ts:S1, fixed 1 times)");
   });
@@ -228,6 +232,45 @@ describe("the fix loop through the engine", () => {
     const fixBranch = fixBranchOf(s.workdir!);
     expect(git(s.workdir!, "rev-list", "--count", `develop..${fixBranch}`)).toBe("1");
     expect(git(s.workdir!, "ls-tree", "-r", "--name-only", fixBranch)).not.toContain("CLAUDE.md");
+  });
+
+  it("on the Foundry's own repository, a learned rule goes into a shipped skill through a pull request to develop (#1484)", async () => {
+    // the running Foundry is a checkout of acme/app; the release repository has the skills
+    const self = join(tmp, "self");
+    mkdirSync(self);
+    git(self, "init", "-q", "-b", "develop");
+    git(self, "remote", "add", "origin", "https://github.com/acme/app.git");
+    git(self, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x");
+    vi.stubEnv("FACTORY_SELF_DIR", self);
+    const source = join(tmp, "source");
+    cpSync(template, source, { recursive: true });
+    for (const id of ["typescript", "nodejs"]) {
+      cpSync(resolve("skills", id), join(source, "skills", id), { recursive: true });
+      const file = join(source, "skills", id, "SKILL.md");
+      const md = readFileSync(file, "utf8");
+      // room for the line: the real skills are close to their budgets
+      writeFileSync(file, /budget-coder-tokens: "\d+"/.test(md) ? md.replace(/budget-coder-tokens: "\d+"/, 'budget-coder-tokens: "5000"') : md.replace(/\n---\n/, '\nmetadata:\n  budget-coder-tokens: "5000"\n---\n'));
+    }
+    git(source, "add", "-A");
+    git(source, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "skills");
+    const ghLog = join(tmp, "gh.log");
+    vi.stubEnv("FAKE_GH_LOG", ghLog);
+    vi.stubEnv("FAKE_SONAR_LEARN", "RULE 1: Prefer constants for values that never change.");
+    vi.stubEnv("FAKE_CODEX_LEARN", "LINE 1: OK");
+    vi.stubEnv("FAKE_SONAR_SKILL", "RULE 1: typescript");
+    vi.stubEnv("FAKE_CODEX_SKILL", "LINE 1: OK");
+    const s = await start(undefined, loop("Blocker", "B1", { "ts:S1": "Constants: a value that never changes should not be a variable." }, source));
+    expect(s.status).toBe("succeeded");
+    const ids = s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"));
+    expect(ids.slice(ids.indexOf("sonar_learn_commit"))).toEqual(["sonar_learn_commit", "sonar_skill", "sonar_skill_decide", "sonar_skill", "sonar_skill_check", "sonar_skill_pr", "sonar_fix_end", "contracts"]);
+    const branches = git(source, "branch", "--format=%(refname:short)").split("\n").filter((b) => b.startsWith("sonar-skill/"));
+    expect(branches).toEqual([`sonar-skill/${basename(s.runDir)}`]);
+    expect(git(source, "show", `${branches[0]}:skills/typescript/SKILL.md`)).toContain("- Prefer constants for values that never change. (SonarQube ts:S1)");
+    expect(readFileSync(ghLog, "utf8").split("\n").filter((l) => l.startsWith("gh pr create"))).toHaveLength(1);
+    expect(readFileSync(ghLog, "utf8")).toContain("--base develop");
+    // the release goes on from develop; the checkout has no sonar-skill ref
+    expect(git(s.workdir!, "symbolic-ref", "--short", "HEAD")).toBe("develop");
+    expect(git(s.workdir!, "for-each-ref", "refs/sonar-skill")).toBe("");
   });
 
   it("stops at the fix step on a Claude usage limit, and a resume finishes the loop", async () => {

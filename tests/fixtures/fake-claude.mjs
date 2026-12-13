@@ -220,6 +220,8 @@ if (process.env.FAKE_SONAR_FIX && prompt.startsWith("SonarQube fix:")) {
 if (process.env.FAKE_SONAR_FIX_SAY && prompt.startsWith("SonarQube fix:")) sonarSay = process.env.FAKE_SONAR_FIX_SAY.replaceAll("\\n", "\n");
 // FAKE_SONAR_LEARN: the answer of the learning turn of release-daily (a prompt that starts "SonarQube learning:"; a backslash and n is a new line).
 if (process.env.FAKE_SONAR_LEARN && prompt.startsWith("SonarQube learning:")) sonarSay = process.env.FAKE_SONAR_LEARN.replaceAll("\\n", "\n");
+// FAKE_SONAR_SKILL: the answer of the skill choice of release-daily (a prompt that starts "SonarQube skill choice:"; a backslash and n is a new line).
+if (process.env.FAKE_SONAR_SKILL && prompt.startsWith("SonarQube skill choice:")) sonarSay = process.env.FAKE_SONAR_SKILL.replaceAll("\\n", "\n");
 // FAKE_HANG_IMPLEMENT: the coding turn ("Implement GitHub issue below") leaves half-done.txt in the folder and hangs until it is killed (a time-out).
 if (process.env.FAKE_HANG_IMPLEMENT && prompt.includes("Implement GitHub issue below")) {
   writeFileSync("half-done.txt", "unfinished\n");
