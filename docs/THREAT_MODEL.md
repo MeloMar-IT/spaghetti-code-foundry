@@ -706,6 +706,8 @@ With `containers.runs: on` (#1451, #1452) every step of a run runs in one contai
 - **A value the agent has already read.** The redaction in the run's log hides a credential value in output the server records; it does not stop the agent from using a value it was given.
 - **Unchecked Docker behaviour.** The tests use fake services and no Docker Engine. `docker exec -i` stdin on Docker Desktop for macOS, and a tmpfs with `uid=`/`gid=` under `--read-only`, are checked by reading the code only.
 
+**What the server does with the workspace (#1472).** With `containers.runs: on`, the repository broker does not open the workspace's `.git` for `branch`, `status`, `commit` or `push`: the container runs those git calls. A push comes as a `git bundle` of `HEAD` that the container writes to its results folder. The server copies it without following links (a link, a non-file, a file with more than one link, or one over 2 GiB is refused), verifies it and fetches it into a fresh bare repository the server makes in the run's own folder, then pushes from there with the run's token. So a `.git/config` the agent wrote (`core.fsmonitor`, `core.hooksPath`, a filter, a global or system setting) is never run by the server on this path, and the `unsafeGitSettings` check is not used. The pre-push secret scan and the protected-branch rule still run. A container run cannot clone or fetch through the broker, so it has no server-side checkout to read. Not checked with a real Docker Engine: a person must confirm on Docker Desktop for macOS that the server can read and remove the bundle the container writes, since the file's owner may differ.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

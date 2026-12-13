@@ -1,8 +1,16 @@
-# Run the Foundry from the published image: docker compose up -d
+# Build the server image (the published image plus Claude Code) and run it: docker compose up -d --build
+# Upgrade: set the new SCF_IMAGE_TAG, then docker compose build --pull && docker compose up -d
 name: scf
 services:
   scf:
-    image: ghcr.io/melomar-it/spaghetti-code-foundry:${SCF_IMAGE_TAG:?set SCF_IMAGE_TAG in .env}
+    # Built here from the published image of that tag, plus Claude Code at the release's pin (images/local/server.Dockerfile).
+    image: scf-server:${SCF_IMAGE_TAG:?set SCF_IMAGE_TAG in .env}
+    pull_policy: build
+    build:
+      context: images/local
+      dockerfile: server.Dockerfile
+      args:
+        SCF_IMAGE_TAG: ${SCF_IMAGE_TAG:?set SCF_IMAGE_TAG in .env}
     restart: unless-stopped
     # Only this computer reaches the port. SCF_TRUST_GATEWAY is safe only because of this.
     ports:

@@ -413,3 +413,55 @@ export const statusArgs = (name: string): string[] => ["inspect", "--format", "{
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
 export const listArgs = (installId: string): string[] => ["ps", "-a", "--filter", `label=scf.install=${installId}`, "--format", "{{.Names}}"];
 export const detailArgs = (name: string): string[] => ["inspect", "--format", '{{.Id}} {{.State.Status}} {{index .Config.Labels "scf.deadline"}} {{.State.ExitCode}} {{.State.OOMKilled}}', name];
+/** The id of the image a container uses (#1462). */
+export const containerImageArgs = (name: string): string[] => ["inspect", "--format", "{{.Image}}", name];
+
+/** A version of this package as part of an image tag (#1461): `1.2.3`, with an optional plain suffix. */
+export const IMAGE_VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/;
+/** The pinned Claude Code version: exact `x.y.z`. */
+export const PIN_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
+
+/**
+ * The last check of every `docker image`, `pull`, `build` and `tag` list of `scf images build` (#1461): the command never pushes
+ * and never exports an image, so `push`, `--push`, `--output`, `-o` and `--load` are refused.
+ */
+export function checkImageCall(args: readonly string[]): string[] {
+  const first = args[0];
+  if (first !== "image" && first !== "pull" && first !== "build" && first !== "tag") throw new ContainerRefusal("a forbidden Docker option");
+  const bad = (a: string): boolean => a === "push" || a.startsWith("--push") || a.startsWith("--output") || a.startsWith("--load") || (a.startsWith("-o") && !a.startsWith("--"));
+  if (args.some(bad)) throw new ContainerRefusal("a forbidden Docker option");
+  return [...args];
+}
+
+function imageRef(ref: string): string {
+  if (typeof ref !== "string" || !SCANNER_IMAGE_RE.test(ref) || ref.length > 400) throw new ContainerRefusal("not a Docker image name");
+  return ref;
+}
+
+function absolutePath(p: string): string {
+  if (typeof p !== "string" || !p.startsWith("/") || /[\u0000-\u001f]/.test(p)) throw new ContainerRefusal("not a usable path");
+  return p;
+}
+
+export const imageInspectArgs = (ref: string): string[] => checkImageCall(["image", "inspect", "--format", "{{.Id}}", imageRef(ref)]);
+export const imagePullArgs = (ref: string): string[] => checkImageCall(["pull", imageRef(ref)]);
+/** Moves a tag onto an image that was built and checked (the promotion of a candidate). */
+export const imageTagArgs = (from: string, to: string): string[] => checkImageCall(["tag", imageRef(from), imageRef(to)]);
+/** Removes a tag (the candidate's, after the promotion). */
+export const imageRmArgs = (ref: string): string[] => checkImageCall(["image", "rm", imageRef(ref)]);
+
+/** The build of the local run image: the published base plus Claude Code at the pin. Docker tags only when the build succeeds. */
+export function imageBuildArgs(o: { dockerfile: string; context: string; base: string; claudeCodeVersion: string; tag: string }): string[] {
+  if (!PIN_RE.test(o.claudeCodeVersion)) throw new ContainerRefusal("not a Claude Code version");
+  const dockerfile = absolutePath(o.dockerfile);
+  const context = absolutePath(o.context);
+  if (dirname(dockerfile) !== context) throw new ContainerRefusal("the Dockerfile is not inside the build folder");
+  return checkImageCall([
+    "build", "--quiet", "--pull=false", "--file", dockerfile,
+    "--build-arg", `BASE_IMAGE=${imageRef(o.base)}`,
+    "--build-arg", `CLAUDE_CODE_VERSION=${o.claudeCodeVersion}`,
+    "--label", `com.spaghetti-code-foundry.claude-code=${o.claudeCodeVersion}`,
+    "--tag", imageRef(o.tag),
+    context,
+  ]);
+}

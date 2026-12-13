@@ -432,6 +432,47 @@ describe("files", () => {
       expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
     });
 
+    const buildVisits = async (specs: object[]) => {
+      const history = specs.map((s, i) => rec({ id: "run_tests_1", visit: i + 1, startedAt: iso(at(150 * MIN)), durationMs: 120 * MIN, ...s }));
+      const r = makeRun({ history: history as never }, []);
+      return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+    };
+    const minutesOf = (measures: Awaited<ReturnType<typeof buildVisits>>) => measures.flatMap((m) => m.visits.map((v) => Math.round((v.durationMs ?? -1) / MIN)));
+
+    it("judges run_tests_1 visits per full test run (#1474)", async () => {
+      const specs = (runs: object | undefined) => [50, 50, 50, 120, 120].map((m, i) => ({ durationMs: m * MIN, ...(i >= 3 && runs ? { testRuns: runs } : {}) }));
+      expect(find("step-latency-p95", { measures: await buildVisits(specs({ full: 3 })) })).toEqual([]);
+      for (const none of [{ full: 1 }, undefined]) {
+        const f = find("step-latency-p95", { measures: await buildVisits(specs(none)) });
+        expect(f).toHaveLength(1);
+        expect(f[0]!.fingerprint).toBe("step-latency-p95|acme/app|issue-gitflow|run_tests_1");
+        expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 2, p95_minutes: 120, slowest_minutes: 120 });
+      }
+      const missing = specs({ full: 3 }).map((s) => ({ ...s, testRunsMissing: true }));
+      expect(find("step-latency-p95", { measures: await buildVisits(missing) })).toHaveLength(1);
+    });
+
+    it("measures a visit with an unknown or bad test count on its whole working time (#1474)", async () => {
+      const bad = [{ testRuns: { full: 3 }, testRunsMissing: true }, {}, { testRuns: {} }, { testRuns: { below: 3 } }, { testRuns: { full: "3" } }, { testRuns: { full: 2.5 } }, { testRuns: { full: -1 } }];
+      expect(minutesOf(await buildVisits(bad))).toEqual(bad.map(() => 120));
+      expect(minutesOf(await buildVisits([{ testRuns: { full: 2 } }]))).toEqual([60]);
+    });
+
+    it("leaves out slot waits before it divides, and keeps the real end (#1474)", async () => {
+      const m = await buildVisits([{ slotWaitMs: 30 * MIN, testRuns: { full: 2 } }]);
+      expect(minutesOf(m)).toEqual([45]);
+    });
+
+    it("keeps the whole working time of a failed visit, such as a hung rerun cut short by its limit (#1474)", async () => {
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([120]);
+      // a visit that passed after two full runs is still divided
+      expect(minutesOf(await buildVisits([{ ok: true, testRuns: { full: 2 } }]))).toEqual([60]);
+      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      const f = find("step-latency-p95", { measures: await buildVisits(hung) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+    });
+
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {
       expect(interruptedBeforeEnd({ status: "failed", reason: 123 as never })).toBe(false);
       expect(interruptedBeforeEnd({ status: "failed", reason: "interruptedX" })).toBe(false);

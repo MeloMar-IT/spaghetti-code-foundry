@@ -4203,7 +4203,7 @@ log; none calls an AI or GitHub.
 | Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
-| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
+| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
 | Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
@@ -6311,20 +6311,22 @@ Off by default: runs use the steps as before. With **`containers.runs: on`** (Se
 To turn it on:
 
 1. Run the container service on this computer: `scf containers` (see the command table in chapter 9). It needs Docker and must stay running.
-2. Set **Run container image** (`containers.image`) to the Foundry server image, the one that has git, `gh` and Codex. The default `node:22-slim` has none of them, so runs refuse to start while it is set. The published server image has no Claude Code; a run's Claude Code steps need the local build that adds it back (see "Running in a container" below).
-3. Set `containers.runs` to `on`.
+2. Build the local run image: `scf images build`. It pulls the base run image of this version and adds Claude Code at the version pinned for this release, then tags it `scf-run:<version>` on this computer. It is never pushed. Rebuild it after each update of the Foundry.
+3. Leave **Run container image** (`containers.image`) at its default, `node:22-slim`: with it, runs use `scf-run:<version>`. Any other image you set is used as it is (an override). Runs refuse to start while the local image is missing, and the message says to run `scf images build`.
+4. Set `containers.runs` to `on`.
 
 What happens then:
 
 - Before the first step, the server asks the service to start the run's container; after the run ends (done, failed, stopped or waiting), it stops the container. A run that waits for you has no container while it waits; when you resume it, it gets a new container with the same workspace.
 - **A restart keeps the step.** When the server restarts, a step that is running in the container keeps running there, and the container stays. When the run resumes, the log continues from where it stopped (no line is repeated), and the step ends with its real exit code. If the step finished while the server was down, its result is kept. If the container or the step is gone by then, the step runs again in a new container, and the run log says why. A run that the restart interrupts keeps its container until it resumes or its time limit (`containers.max_minutes`) ends, whichever comes first. Restarting `scf containers` alone also keeps the step running.
-- The time to start the container is shown on the run page ("run container started in N ms").
+- The time to start the container is shown on the run page ("run container started in N ms"), with the image the run uses.
+- **A run keeps its image.** At its first container start, the run stores the image it used, with its id (digest), in `run.json`. When the run resumes after a wait or a restart, its container starts from that same image, even if `containers.image` or the local image has changed since. If that image has been removed, the run log says so, names the image, and the run goes on with the current one. A run that was started before this change has no stored image and uses the current one.
 - A step's result comes from Docker, not from the container. If the container ran out of memory, the step fails with "the run container ran out of memory" in its log; if the container was stopped or removed while the step ran, it fails with "the run container stopped". Raise `containers.memory_mb` if a step runs out of memory. A time limit or a cancel still ends the step. Restart `scf containers` after an upgrade, or container steps fail with a hint to do so.
 - The engine, `run.json`, the logs and the evidence stay on the server. Only the workspace is writable inside the container.
 - **The run page and Ask Foundry without git on the server.** At the end of each step, the run's diff, status and commits are recorded in the run folder (`workspace-record.json`), from inside the container. The run page, Ask Foundry's status, log and diff, and the evidence read that record, so they work without a checkout on the server. Ask Foundry's **read a file** still needs the checkout. Ask Foundry does not change the workspace of a container run: a fix is refused with "This run worked in a run container, so Ask Foundry does not change its workspace."
 - A file the workspace links to (a symbolic link to `/etc`, or into another run's folder) is never read from the server for a container run: the repository profile, Ask Foundry's file reads and the eval controls refuse it.
 - If the server or the machine crashes, a container can be left running. `scf containers` checks at its start and then every 5 minutes, and removes each of this Foundry's containers whose run is no longer active. A container of a run that is still active, and containers of other installs, are never touched.
-- A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image. It fails with the reason; set `containers.runs` to `off` to run it as before.
+- A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image when its local run image `scf-run:<version>` is missing (the message says to run `scf images build`). It fails with the reason; set `containers.runs` to `off` to run it as before.
 - A shell step with its own Docker image (`sandbox.docker_image` in the flow) fails at once with a message, because a container cannot start another container. Remove the image from the step, or turn `containers.runs` off.
 - Limits (`containers.memory_mb`, `containers.cpus`, `containers.max_minutes`) apply to the run's container as before.
 - **Network.** A run's container cannot reach the Foundry server or anything else on this computer, including a local model (Ollama, LM Studio). It has its own internal network, and reaches the outside only through a small proxy container of the run, which lets through only the hosts of the run's list: GitHub, the package registries, the hosts of the flow's agents' models and the workspace's `hosts`. A step that needs another host fails until the workspace's `hosts` list adds it. The run log shows the network lines (`· run container: network: …`). The proxy's own log (`docker logs scf-<install>-<run id>.egress`) lists each refused host. The run's proxy and network are removed with the container.
@@ -10708,6 +10710,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
 | `scf monitor steps [days]` | Print the measures of each flow and step over the last days (default 7, at most 90): runs, failed runs with their kind, median and longest time, waits for a test slot, time paused, time lost to the network, retries and peak memory. Reads `step-stats*.jsonl` in the data folder only; works when the server is not running |
 | `scf monitor changes [days]` | Print whether each recent change of a repository watcher's settings made the steps better or worse (default 30 days, at most 90): the failed share, the median time and the slot wait before and after, over a period that fits the setting. The answer is "unclear" when there are too few steps, the steps are not the same, step lines of the period are lost or damaged, or a run has no queue time in its id. Reads local files only; works when the server is not running |
+| `scf images build` | Build the local run image `scf-run:<version>` on this computer: the published base run image of this version plus Claude Code at the version pinned for this release. It is never pushed. A failed step is named in the message, and the image used before stays in use. Not available inside the Compose container or on Windows |
 | `scf containers` | Start the container service in the foreground (Ctrl-C stops it; containers keep running). It is the only part that talks to Docker, listens on a Unix socket `containers/service.sock` in the data folder (only your account can use it) and has no network port. Not available inside the Compose container, on Windows or as root. With `containers.runs: on`, every step of a run runs in a container that this service starts; with `off` (the default), runs do not use it. At start-up and every 5 minutes it removes this install's containers whose run is no longer active |
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
@@ -11625,7 +11628,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
-| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot and overload pauses) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
+| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot and overload pauses, per full test run) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
@@ -12866,6 +12869,8 @@ Before you start, you need Docker with Compose (`docker compose version` must pr
    docker compose up -d
    ```
 
+   The first start builds the server image on this computer: the published image of the tag, plus Claude Code at the version pinned for this release. The built image is never pushed.
+
 5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
    `http://localhost:4777`.
 
@@ -12914,10 +12919,10 @@ Keep the bundle outside the volume. Without `--encrypt` the bundle leaves out th
 
 1. Back up first (above).
 2. Change the tag in `.env` to the new version: `SCF_IMAGE_TAG=<new version>`.
-3. Pull the image and start it again:
+3. Build the new server image from the published one and start it again:
 
    ```sh
-   docker compose pull
+   docker compose build --pull
    docker compose up -d
    ```
 

@@ -1,6 +1,6 @@
 import { mkdirSync, readdirSync } from "node:fs";
 import { repoAccess } from "../auth/repos.js";
-import { isPlainHttpsUrl, PullRequestIdentitySchema, RepositorySchema, type PullRequestIdentity, type StepIdentity } from "../evidence/identity.js";
+import { isPlainHttpsUrl, RepositorySchema, type PullRequestIdentity, type StepIdentity } from "../evidence/identity.js";
 import { validGithubName } from "../auth/repo-url.js";
 import { makeRedactor } from "../credentials/redact.js";
 import { combineDecisions } from "../policy/compose.js";
@@ -17,6 +17,7 @@ import { heldWorkspace, stepIsolated, stepIsolation, noMachineSignIn } from "./i
 import { repositoryFact } from "./policy-hooks.js";
 import { appTokenAccess, ghConfigDir, removeGhConfigDir, repoNoCredentialEnv, repoTokenEnv } from "./repo-access.js";
 import { LOCAL_OPERATIONS, otherRepository, REPO_OPERATIONS, RepoRequestSchema, repoToolOf, tailBytes, unsafeGitSettings, type RepoEvidenceOperation, type RepoOperation, type RepoRefusal, type RepoRequest } from "./repo-request.js";
+import { CONTAINER_NO_CLONE_FETCH, containerLocalOp, containerPush, pullRequestInScratch, pullRequestOf, type ContainerBroker, type ContainerTest } from "./repo-broker-container.js";
 import { storeFor } from "../stories/store.js";
 import { shortEnv, shortEnvRun } from "./short-env.js";
 
@@ -26,7 +27,7 @@ export { REPO_OPERATIONS, RepoRequestSchema, type RepoRefusal, type RepoRequest 
  * The repository broker: carries out one repository operation on the server. The target is always the run's own repository;
  * a request that names another one is asked at repository.access and always refused (other-repository);
  * the credential is the narrowest one the grant allows, and every outcome is recorded as one `repo.operation` event.
- * No process goes through a shell. Nothing calls it yet.
+ * No process goes through a shell. On a run container the git work goes into the container (repo-broker-container.ts).
  */
 
 export type RepoGrant = Extract<ToolGrant, { kind: "git" | "github" }>;
@@ -59,6 +60,8 @@ export interface BrokerContext {
   step: StepIdentity;
   logFile: string;
   exec?: BrokerExec;
+  /** Tests only: replaces parts of the run container's broker. */
+  containerTest?: ContainerTest;
 }
 export interface BrokerResult {
   outcome: "done" | "failed" | "refused";
@@ -210,6 +213,12 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     return refuse("no-credential");
   }
 
+  // 1c. a run container: the container clones and fetches itself, the broker does not
+  if (engine.container && (req.op === "clone" || req.op === "fetch")) {
+    engine.log(`    ! repository broker: a ${req.op} request was refused (in a run container it is not done by the broker)`);
+    return refuse("no-credential", CONTAINER_NO_CLONE_FETCH);
+  }
+
   // 2. the target
   const target = resolveTarget(vars);
   if (!target) return refuse("no-target");
@@ -260,12 +269,13 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   if (!cwd) return reply("failed", "the run has no workspace");
   const short = shortEnvRun(owner);
   const plain = (o: Record<string, string | undefined>) => (short ? shortEnv(o, engine.config) : o);
-  const run = (cmd: "git" | "gh", args: string[], env: Record<string, string | undefined>, stdin?: string) =>
-    exec(cmd, args, { cwd, env, ...(stdin !== undefined ? { stdin } : {}), cleanEnv: short, ...(st.token ? { pinnedSecrets: [st.token] } : {}), timeoutMs, signal: engine.signal, ownGroup: true });
+  const run = (cmd: "git" | "gh", args: string[], env: Record<string, string | undefined>, stdin?: string, dir = cwd) =>
+    exec(cmd, args, { cwd: dir, env, ...(stdin !== undefined ? { stdin } : {}), cleanEnv: short, ...(st.token ? { pinnedSecrets: [st.token] } : {}), timeoutMs, signal: engine.signal, ownGroup: true });
   if (req.op === "clone") {
     mkdirSync(cwd, { recursive: true });
     if (readdirSync(cwd).length > 0) return refuse("not-empty");
-  } else {
+  } else if (!engine.container) {
+    // on a run container the server never opens the workspace's git settings
     const listing = await run("git", ["config", "--list", "--null", "--no-includes"], plain({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_CONFIG_PARAMETERS: "", GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined, GIT_INDEX_FILE: undefined, LC_ALL: "C" }));
     if (listing.exitCode !== 0 || listing.timedOut || listing.aborted || unsafeGitSettings(listing.stdout).length > 0) return refuse("unsafe-git-settings");
   }
@@ -320,6 +330,20 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     }
     return reply("done", extra?.text ?? text, "", extra?.pr);
   };
+
+  // a run container: git runs in the container, a push goes from a bundle through a bare repository of the server
+  if (engine.container) {
+    const cb: ContainerBroker = { container: engine.container, workdir: cwd, runDir: engine.summary.runDir, timeoutMs, signal: engine.signal, who, url: access.url, pushEnv: exact, plain, server: (cmd, args, e, o) => run(cmd, args, e, o.stdin, o.cwd), log: engine.log, test: ctx.containerTest };
+    if (req.op === "push") return finish(await containerPush(cb, req.branch));
+    if (req.op === "pull-request") {
+      const { r, pr } = await pullRequestInScratch(cb, req, target.fact);
+      return finish(r, { pr });
+    }
+    if (req.op === "branch" || req.op === "status" || req.op === "commit") {
+      const r = await containerLocalOp(cb, req);
+      return r.exitCode === 0 && req.op === "commit" && r.stdout === "nothing to commit" ? reply("done", "nothing to commit") : finish(r);
+    }
+  }
 
   const u = access.url;
   switch (req.op) {
@@ -466,12 +490,4 @@ function brokerEnv(ctx: BrokerContext, ghDir: string, access: Access | undefined
   if (who) Object.assign(env, { GIT_AUTHOR_NAME: who.name, GIT_COMMITTER_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_EMAIL: who.email });
   if (access) Object.assign(env, access.kind === "token" ? repoTokenEnv(access, env as Record<string, string>, ghDir) : repoNoCredentialEnv(env as Record<string, string>, ghDir));
   return env;
-}
-
-/** The pull request a `gh pr create` printed: its page, on the last line. */
-function pullRequestOf(stdout: string, repository: string): PullRequestIdentity | undefined {
-  const line = stdout.trim().split("\n").pop()?.trim() ?? "";
-  const m = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/([1-9]\d{0,9})$/.exec(line);
-  const pr = m ? PullRequestIdentitySchema.safeParse({ repository, number: Number(m[1]), url: line }) : undefined;
-  return pr?.success ? pr.data : undefined;
 }

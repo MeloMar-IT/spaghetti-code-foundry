@@ -207,6 +207,8 @@ export interface RunSummary {
   resumeLog?: { at: string; from: string }[];
   /** When each run container was started and how long it took in ms, the last 50 (#1451). */
   containerStarts?: { at: string; ms: number }[];
+  /** #1462: the image of the first run container (name and Docker's image id). Later containers of the run use it while Docker has it. Absent on older runs. */
+  containerImage?: { ref: string; id: string };
   /** Set only while a run that a restart interrupted waits for its resume (#1467): the step that goes on in the run container, and the bytes of its output already in the step log. */
   containerStep?: KeptContainerStep;
   /** Process that last started or resumed the run. */
