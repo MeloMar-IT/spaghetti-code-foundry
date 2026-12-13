@@ -135,6 +135,36 @@ describe("scf monitor", () => {
     expect(run("monitor", "changes", "abc").code).toBe(1);
   });
 
+  it("steps reports an unreadable file and exits 1, with what it read", () => {
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    writeFileSync(join(home, "step-stats.jsonl"), JSON.stringify({ v: 1, at, runId: "r1", flow: "story", step: "build", visit: 1, type: "shell", ok: true, ms: 2000 }) + "\n");
+    mkdirSync(join(home, "step-stats.1.jsonl"));
+    const out: string[] = [];
+    expect(monitorStepsCommand([], (l) => out.push(l))).toBe(1);
+    expect(out[1]).toBe("  story/build: 1 run, median 2.0s, longest 2.0s");
+    expect(out.at(-1)).toMatch(/^the step measures are incomplete: 1 file of step-stats\*\.jsonl could not be read$/);
+    rmSync(join(home, "step-stats.jsonl"));
+    const only: string[] = [];
+    expect(monitorStepsCommand([], (l) => only.push(l))).toBe(1);
+    expect(only).toEqual(["no step measures could be read: 1 file of step-stats*.jsonl could not be read"]);
+  });
+
+  it("steps notes lost lines but exits 0", () => {
+    const at = new Date(Date.now() - 3600_000).toISOString();
+    const good = JSON.stringify({ v: 1, at, runId: "r1", flow: "story", step: "build", visit: 1, type: "shell", ok: true, ms: 2000 });
+    writeFileSync(join(home, "step-stats.jsonl"), `${good}\n{"v":1,"at":"${at}","runId":\n`);
+    const out: string[] = [];
+    expect(monitorStepsCommand([], (l) => out.push(l))).toBe(0);
+    expect(out.at(-1)).toMatch(/^1 line of the step measures could not be used/);
+  });
+
+  it("steps notes damaged lines when no usable line is left", () => {
+    writeFileSync(join(home, "step-stats.jsonl"), '{"v":1,"at":"2026-12-09T10:00:00.000Z","runId":\n');
+    const out: string[] = [];
+    expect(monitorStepsCommand([], (l) => out.push(l), new Date("2026-12-10T10:00:00.000Z"))).toBe(0);
+    expect(out).toEqual(["1 line of the step measures could not be used (a crash or a cut line); the numbers may be off", "no step measures in the last 7 days"]);
+  });
+
   it("steps with a wrong day count throws the usage", () => {
     for (const args of [["abc"], ["0"], ["91"], ["1", "2"]]) {
       expect(() => monitorStepsCommand(args, () => {})).toThrow(/scf monitor steps/);
