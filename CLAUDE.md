@@ -77,7 +77,8 @@ npm run flows          # regenerate flows/*.yaml (node scripts/build-flows.mjs; 
     Only this computer is reached with plain `http`.
   - In HTML and UI code: every input, select and textarea has a label, and no `autofocus` attribute.
   - When you fix a finding of a rule that is not listed here, add the rule here (and to the `typescript` or `nodejs`
-    skill when it fits other repositories) in the same change.
+    skill when it fits other repositories) in the same change. The SonarQube fix loop does this itself for the rules it learns: the
+    Foundry-kept section of this file, and a pull request to the `typescript` or `nodejs` skill (#1484).
 - Security rules: enforce permissions on the server; never put untrusted text (issue text, step
   output, task) into shell commands — use the `$FACTORY_…` environment variables; secrets never
   appear in API responses, logs or agent environments.
