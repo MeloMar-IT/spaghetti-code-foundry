@@ -281,7 +281,7 @@ describe("checkRunMounts", () => {
 
 describe("the settings and the catalogue", () => {
   it("has low defaults", () => {
-    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off" });
+    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", allowed_images: [] });
   });
 
   it("takes on and off for containers.runs and nothing else", () => {
@@ -299,12 +299,14 @@ describe("the settings and the catalogue", () => {
     expect(bad({ memory_mb: 256, cpus: 0.5, max_minutes: 5 })).toBe(true);
   });
 
-  it("describes the five keys, drawn by a generated control", () => {
-    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.max_minutes", "containers.runs"];
+  it("describes the keys, drawn by a generated control", () => {
+    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.max_minutes", "containers.runs", "containers.allowed_images"];
     for (const k of keys) {
       expect(isCovered(k)).toBe(true);
       expect(SETTING_TEXTS[k]?.control).toBeUndefined();
     }
+    // #1464: the allow list is a list of texts, drawn as a list control with a label
+    expect(describeSettings().find((l) => l.key === "containers.allowed_images")?.kind).toBe("list");
     const leaves = describeSettings().filter((l) => l.key.startsWith("containers."));
     expect(leaves.map((l) => l.key).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual([...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
   });

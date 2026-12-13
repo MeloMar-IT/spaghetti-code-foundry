@@ -14,6 +14,7 @@ import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
 import { IMAGE_MISSING_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED, VERSION_MISMATCH_ERROR, releaseVersion, shortImageId } from "./run-image.js";
+import { IMAGE_NOT_ALLOWED_ERROR, IMAGE_NOT_ON_BASE_ERROR, baseLine } from "./repo-run-image.js";
 import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunImage, type RunCredential, type RunTool, type StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
@@ -151,6 +152,10 @@ export interface StartDeps {
   hosts?: string[];
   /** The tools the run needs (#1465); the service checks that the run image has them. */
   tools?: readonly RunTool[];
+  /** The run image the run's repository names as its own (#1464), by its digest; the service uses it only when an administrator allowed it. */
+  repoImage?: string;
+  /** Called with the image and the base version the service found on it (#1464); the engine records it on the repository for that image only. */
+  onImageBase?: (ref: string, version: string) => void;
   /** The step that the resumed run starts at, and the keeper of the step in flight (#1467): a step kept through a restart is reused. */
   resumeAt?: string;
   keeper?: StepKeeper;
@@ -267,17 +272,19 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   };
   let image: RunImage | undefined;
   let imageGone: RunImage | undefined;
+  let imageBase: { ref: string; version: string } | undefined;
   try {
     const serverVersion = releaseVersion();
-    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}), ...(d.repoImage ? { repoImage: d.repoImage } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
     image = r.image;
     imageGone = r.imageGone;
+    imageBase = r.imageBase;
   } catch (e) {
     await undo();
     if (d.signal?.aborted) throw new Error("cancelled while the run container started");
     // the image is missing or the service is of another version: the text says what to do, not "start the service"
-    if ([IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED].some((p) => message(e).startsWith(p))) throw new Error(message(e));
+    if ([IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED, IMAGE_NOT_ALLOWED_ERROR, IMAGE_NOT_ON_BASE_ERROR].some((p) => message(e).startsWith(p))) throw new Error(message(e));
     throw fail(`the run container could not be started: ${message(e)}`);
   }
   // #1462: the image is saved before the wait for the step runner, so a stop or a crash during that wait keeps the pin of the run
@@ -290,6 +297,17 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
       throw e;
     }
   } else if (imageGone) delete summary.containerImage;
+  // #1464: the base of the image the service read it from (a run's pin may be another image than the repository names now):
+  // reported in the log whatever the setting is now, and recorded only for that image (the callback checks it)
+  if (imageBase) {
+    const line = baseLine(imageBase.ref, imageBase.version, releaseVersion());
+    if (line) d.log(line);
+    try {
+      d.onImageBase?.(imageBase.ref, imageBase.version);
+    } catch (e) {
+      d.log(`! the base of the run image could not be recorded on the repository: ${message(e)}`);
+    }
+  }
   // the step runner writes `ready` first thing; an old service would start a container without it
   // counted from the answer of the start: an image pull may take minutes, and the runner gets its full wait after it
   const readyBy = Date.now() + (d.readyMs ?? READY_WAIT_MS);

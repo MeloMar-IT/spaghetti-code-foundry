@@ -436,6 +436,8 @@ export function isSonarUrl(s: string): boolean {
 }
 /** A Docker image reference: lower case name, optional :tag, optional @sha256: digest. */
 export const SCANNER_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]{0,199}(?::\w[\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
+/** #1464: an image named by its digest: `name[:tag]@sha256:<64 hex>`. */
+export const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]{0,199}(?::\w[\w.-]{0,127})?@sha256:[a-f0-9]{64}$/;
 
 export const OtlpSchema = z
   .object({
@@ -717,6 +719,8 @@ export const ConfigSchema = z
       max_minutes: z.number().int().min(5).max(1440).default(120),
       /** #1451: `on` runs every step of a run in that run's own container, started by the container service. */
       runs: z.enum(["on", "off"]).default("off"),
+      /** #1464: the run images a repository may name as its own, each by its digest. Only an exact entry is used. */
+      allowed_images: z.array(z.string().max(400).regex(DIGEST_IMAGE_RE, "an allowed run image is named by its digest: name@sha256:…")).max(100).default([]),
     }).strict().prefault({}),
     /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the

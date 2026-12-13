@@ -14,6 +14,8 @@ import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection
 import { StoreError } from "../auth/store.js";
 import { readControllerOff, setRepoController } from "../repos/controller-limits.js";
 import { idsOfRecord, readRunDockerAllowed, recordRunDockerOn, setRepoRunDocker } from "../containers/run-docker.js";
+import { checkRunImageInput, repoRunImageOf, runImageView, setRepoRunImage } from "../containers/repo-run-image.js";
+import { releaseVersion } from "../containers/run-image.js";
 import { sonarOn, sonarProjectView, readSonarProjects, startSonarProject } from "../sonar-project.js";
 import { ProjectMoveError, moveProjectToGithub, parseMoveBody } from "../repos/move-to-github.js";
 import { type PublishBinding, PUBLISH_WORDS, fingerprint, publishGrantsOf, refusalText } from "../repos/publish-grants.js";
@@ -769,6 +771,18 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
     if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
     return send(res, 200, readyView(rec.definitionOfReady)), true;
+  }
+  if (seg.length === 3 && seg[2] === "run-image" && (method === "GET" || method === "PUT")) {
+    const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
+    if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
+    if (method === "PUT") {
+      const body: unknown = await readJson(req);
+      const image = guardedRepos(ctx, () => checkRunImageInput(body));
+      const r = guardedRepos(ctx, () => setRepoRunImage({ id: rec.id, all: idsOfRecord(rec) }, image));
+      if (r.changed) auditAction(ctx.diagLog, user.id, "repo-change", rec.id, image === null ? "run image: the Foundry's image" : `run image: ${image}`);
+    }
+    const view = guardedRepos(ctx, () => runImageView(repoRunImageOf(rec), ctx.config().containers, releaseVersion()));
+    return send(res, 200, view), true;
   }
   if (seg.length === 3 && seg[2] === "preview" && UUID_RE.test(seg[1]!)) return previewRoutes(ctx, req, res, seg[1]!, method, user);
   if (seg.length === 2 && method === "DELETE") {

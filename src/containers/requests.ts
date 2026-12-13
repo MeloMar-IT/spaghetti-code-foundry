@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { SCANNER_IMAGE_RE } from "../config.js";
+import { DIGEST_IMAGE_RE, SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE } from "../engine/state.js";
 
 /** The wire format of the container service (#1450): one JSON line in, one JSON line out. */
@@ -73,6 +73,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
         .optional(),
       /** The version of the server (#1461): the service refuses when it runs another one, so it never uses another release's run image. Absent: an old engine. */
       serverVersion: z.string().max(50).regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/).optional(),
+      /** #1464: the run image the run's repository names as its own, by its digest. The service uses it only when `containers.allowed_images` lists it. */
+      repoImage: z.string().max(400).regex(DIGEST_IMAGE_RE).optional(),
     })
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
@@ -93,10 +95,13 @@ export const StepStateSchema = z.discriminatedUnion("state", [
 ]);
 export type StepState = z.infer<typeof StepStateSchema>;
 
+/** The value of the base version label of a run image (#1464): a plain X.Y.Z. */
+export const BASE_VERSION_RE = /^\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 /** The id Docker gives an image (#1462). */
 export const IMAGE_ID_RE = /^sha256:[a-f0-9]{64}$/;
 /** The image a run container started with: the name it was asked for and the id Docker used. */
-export const RunImageSchema = z.object({ ref: z.string().max(400).regex(SCANNER_IMAGE_RE), id: z.string().regex(IMAGE_ID_RE) }).strict();
+/** `repo` (#1464): the image was chosen as a repository's own image. Stored with the run, so a later start checks the pin by it, not by the current global image. */
+export const RunImageSchema = z.object({ ref: z.string().max(400).regex(SCANNER_IMAGE_RE), id: z.string().regex(IMAGE_ID_RE), repo: z.literal(true).optional() }).strict();
 export type RunImage = z.infer<typeof RunImageSchema>;
 
 export const ContainerResponseSchema = z.union([
@@ -114,6 +119,8 @@ export const ContainerResponseSchema = z.union([
       image: RunImageSchema.optional(),
       /** #1462: the image stored with the run, when Docker no longer has it (`image` is then the current one). */
       imageGone: RunImageSchema.optional(),
+      /** #1464: the base version label of a repository image, with the reference it was read from (a run's pin may differ from the image the repository names now). */
+      imageBase: z.object({ ref: z.string().max(400).regex(DIGEST_IMAGE_RE), version: z.string().regex(BASE_VERSION_RE) }).strict().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: z.string() }).strict(),

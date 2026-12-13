@@ -11,12 +11,13 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, containerImageArgs, imageInspectArgs, checkCacheMounts, checkRunMounts, containerName, checkToolsArgs, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, containerName, checkToolsArgs, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import type { KeptDockerExec } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
 import { TOOLS_UNCHECKED, containerImageRefusal, imageMissingText, releaseVersion, runImageOf, storedRunImage, toolMissingText, versionMismatchText } from "./run-image.js";
+import { baseVerdict, imageAllowed, imageLabelsArgs, notAllowedText, notOnBaseText, pinNeedsAllow } from "./repo-run-image.js";
 import { PackageCache } from "./package-cache.js";
 import { type ContainerResponse, type RunCredential, type RunImage, type RunTool, IMAGE_ID_RE, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
@@ -70,6 +71,8 @@ export interface ServiceOptions {
 const TOOLS_FOLDER = fileURLToPath(new URL("../../tools", import.meta.url));
 const OP_TIMEOUT_MS = 30_000;
 const START_TIMEOUT_MS = 15 * 60_000;
+/** The pull of a repository's own run image (#1464). */
+const PULL_TIMEOUT_MS = 10 * 60_000;
 const RECEIVE_TIMEOUT_MS = 5000;
 const CLOSE_WAIT_MS = 5000;
 const MAX_CONNECTIONS = 64;
@@ -320,7 +323,7 @@ async function proxyState(o: ServiceOptions, st: ServiceState, runId: string): P
   return PROXY_DOWN_STATES.has(status) ? "down" : "unknown";
 }
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string, requiredTools?: RunTool[]): Promise<ContainerResponse> {
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string, requiredTools?: RunTool[], repoImage?: string): Promise<ContainerResponse> {
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
@@ -333,6 +336,15 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   const have = await inspect(o, st, name);
   if (have.kind === "error") return have.response;
   const now = o.now ?? Date.now;
+  const cfg = o.config();
+  // #1464: a repository's own image is checked against the allow list on every start (a resume and a kept container included),
+  // from the image stored with the run, before any credentials are given
+  const pinned = storedRunImage(runDir);
+  const repoPin = typeof pinned === "object" && pinNeedsAllow(pinned) ? pinned : undefined;
+  if (repoPin && !imageAllowed(cfg.allowed_images, repoPin.ref)) {
+    o.log(`run ${runId}: its repository image ${repoPin.ref} is no longer allowed; the start is refused`);
+    return refuse(notAllowedText(repoPin.ref));
+  }
   if (have.kind === "found") {
     const proxy = have.status === "running" ? await proxyState(o, st, runId) : "down";
     if (proxy === "unknown") return refuse("the state of the run's proxy could not be read; the run container is left as it is");
@@ -340,15 +352,16 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
       if (runState(st, runId).armedId !== have.id) arm(o, st, runId, name, have.id, have.deadline ?? now(), 1);
       // a running container is checked again: nothing proves that an earlier check of these tools passed
       const failed = (await giveCredentials(o, st, runId, name, credentials, true)) ?? (await checkRunTools(o, st, runId, name, requiredTools, true));
-      return failed ?? { ok: true, state: "running" };
+      if (failed) return failed;
+      const base = repoPin && serverVersion !== undefined ? await readPinBase(o, st, runId, repoPin, own) : undefined;
+      return { ok: true, state: "running", ...(base ? { imageBase: base } : {}) };
     }
     disarm(st, runId);
     const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
     if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
     forgetSteps(o, st, runId);
   }
-  const cfg = o.config();
-  const chosen = await imageForStart(o, st, runId, runDir, cfg, own);
+  const chosen = await imageForStart(o, st, runId, runDir, cfg, own, repoImage, serverVersion !== undefined);
   if (chosen.kind === "refuse") return chosen.response;
   await cacheOf(o, st).prepare(runId); // the run's own cache, filled from the shared one; it never waits for a merge
   mounts.push(...checkCacheMounts({ dataDir: o.dataDir, runId }));
@@ -420,10 +433,38 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   o.onEvent?.({ kind: "started", runId });
   // the image fields only for an engine that sent its version: older engines parse the answer strictly
   if (usedId === undefined) return { ok: true, state: "running" };
-  return { ok: true, state: "running", image: { ref: chosen.ref, id: usedId }, ...(chosen.gone ? { imageGone: chosen.gone } : {}) };
+  return { ok: true, state: "running", image: { ref: chosen.ref, id: usedId, ...(chosen.repo ? { repo: true as const } : {}) }, ...(chosen.gone ? { imageGone: chosen.gone } : {}), ...(chosen.base ? { imageBase: chosen.base } : {}) };
 }
 
-type ImageChoice = { kind: "use"; image: string; ref: string; gone?: RunImage } | { kind: "refuse"; response: ContainerResponse };
+/** The base version of a repository image, with the reference of the image it was read from (#1464). */
+type ImageBase = { ref: string; version: string };
+type ImageChoice = { kind: "use"; image: string; ref: string; gone?: RunImage; base?: ImageBase; repo?: true } | { kind: "refuse"; response: ContainerResponse };
+
+/** The labels of an image as an object, or undefined (a Docker failure, or text that is not a JSON object). `missing`: Docker has no such image. */
+async function readLabels(o: ServiceOptions, st: ServiceState, ref: string): Promise<{ labels: unknown } | { missing: true } | { failed: DockerResult | undefined }> {
+  const r = await run(st, o, imageLabelsArgs(ref), OP_TIMEOUT_MS);
+  if (r.timedOut) return { failed: r };
+  if (r.code !== 0) return r.stderr.includes("No such image") ? { missing: true } : { failed: r };
+  try {
+    return { labels: JSON.parse(r.stdout.trim()) as unknown };
+  } catch {
+    return { failed: undefined };
+  }
+}
+
+/**
+ * The base version of a repository image that a run already started with (#1464), read by the id of the stored image. Best effort:
+ * it never fails a start (the image passed the checks once); it only lets the engine log the older-base line and record the base again.
+ */
+async function readPinBase(o: ServiceOptions, st: ServiceState, runId: string, pin: RunImage, server: string | undefined): Promise<ImageBase | undefined> {
+  const r = await readLabels(o, st, pin.id);
+  if (!("labels" in r)) {
+    o.log(`run ${runId}: the labels of its repository image ${pin.ref} could not be read`);
+    return undefined;
+  }
+  const v = baseVerdict(r.labels, server);
+  return v.kind === "not-on-base" ? undefined : { ref: pin.ref, version: v.base };
+}
 
 /**
  * The image of a new run container (#1462). A run that has a stored image uses it by its id while Docker still has it; when Docker
@@ -431,18 +472,25 @@ type ImageChoice = { kind: "use"; image: string; ref: string; gone?: RunImage } 
  * (never from a request) and checked before it reaches a Docker argument. A record that cannot be read, or another Docker failure,
  * refuses the start: the image is never changed by a guess.
  */
-async function imageForStart(o: ServiceOptions, st: ServiceState, runId: string, runDir: string, cfg: ContainersConfig, own: string | undefined): Promise<ImageChoice> {
+async function imageForStart(o: ServiceOptions, st: ServiceState, runId: string, runDir: string, cfg: ContainersConfig, own: string | undefined, repoImage?: string, wantsBase = false): Promise<ImageChoice> {
   const stored = storedRunImage(runDir);
   if (stored === "unreadable") return { kind: "refuse", response: refuse("the record of the run could not be read, so its image is not known; try again") };
   let gone: RunImage | undefined;
   if (stored === "invalid") o.log(`run ${runId}: the image stored with the run is not valid; the current image is used`);
   else if (stored) {
+    // #1464: a repository's image stays allowed only while the administrator's list names it
+    const repoPin = pinNeedsAllow(stored);
+    if (repoPin && !imageAllowed(cfg.allowed_images, stored.ref)) return { kind: "refuse", response: refuse(notAllowedText(stored.ref)) };
     const seen = await run(st, o, imageInspectArgs(stored.id), OP_TIMEOUT_MS);
-    if (!seen.timedOut && seen.code === 0) return { kind: "use", image: stored.id, ref: stored.ref };
+    if (!seen.timedOut && seen.code === 0) {
+      const base = repoPin && wantsBase ? await readPinBase(o, st, runId, stored, own) : undefined;
+      return { kind: "use", image: stored.id, ref: stored.ref, ...(base ? { base } : {}), ...(repoPin ? { repo: true as const } : {}) };
+    }
     if (seen.timedOut || !seen.stderr.includes("No such image")) return { kind: "refuse", response: dockerError(seen) };
     o.log(`run ${runId}: its image ${stored.ref} is gone; the current image is used`);
     gone = stored;
   }
+  if (repoImage !== undefined) return repoImageForStart(o, st, runId, cfg, own, repoImage, gone);
   const chosen = runImageOf(cfg, own);
   if (!chosen) return { kind: "refuse", response: refuse(containerImageRefusal({ ...cfg, runs: "on" }, { version: undefined }) ?? "the run image is not known") };
   if (chosen.local) {
@@ -452,6 +500,28 @@ async function imageForStart(o: ServiceOptions, st: ServiceState, runId: string,
     if (seen.code !== 0 || seen.timedOut) return { kind: "refuse", response: dockerError(seen) };
   }
   return { kind: "use", image: chosen.image, ref: chosen.image, ...(gone ? { gone } : {}) };
+}
+
+/**
+ * The own image of the run's repository (#1464). Refused before any Docker call when the administrator's list does not name it
+ * exactly. Pulled by its digest when Docker has not got it; its labels must show the base version (a compatibility check: the
+ * administrator approved the exact digest). An older or newer base is used as it is; the engine reports it.
+ */
+async function repoImageForStart(o: ServiceOptions, st: ServiceState, runId: string, cfg: ContainersConfig, own: string | undefined, ref: string, gone: RunImage | undefined): Promise<ImageChoice> {
+  if (!imageAllowed(cfg.allowed_images, ref)) return { kind: "refuse", response: refuse(notAllowedText(ref)) };
+  let read = await readLabels(o, st, ref);
+  if ("missing" in read) {
+    o.log(`run ${runId}: pulling its repository image ${ref}`);
+    const pulled = await run(st, o, imagePullArgs(ref), PULL_TIMEOUT_MS);
+    if (pulled.timedOut || pulled.code !== 0) return { kind: "refuse", response: dockerError(pulled) };
+    read = await readLabels(o, st, ref);
+  }
+  if ("missing" in read) return { kind: "refuse", response: refuse(`docker has no image ${ref} after the pull`) };
+  if ("failed" in read) return { kind: "refuse", response: read.failed ? dockerError(read.failed) : refuse(`the labels of the run image ${ref} could not be read`) };
+  const verdict = baseVerdict(read.labels, own);
+  if (verdict.kind === "not-on-base") return { kind: "refuse", response: refuse(notOnBaseText(ref)) };
+  o.log(`run ${runId}: the run image of its repository is ${ref}`);
+  return { kind: "use", image: ref, ref, base: { ref, version: verdict.base }, repo: true, ...(gone ? { gone } : {}) };
 }
 
 /** The id of the image a container uses, only when Docker answers with a well-formed one. */
@@ -663,7 +733,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   const req = parsed.data;
   switch (req.op) {
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools, req.repoImage));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "status":

@@ -64,6 +64,10 @@ export interface MemoryDocker {
   networks: Map<string, Net>;
   /** The images on this computer (#1461), by reference. */
   images: Set<string>;
+  /** The labels of an image (#1464), by reference; an image without an entry has none (`null` in the answer). */
+  imageLabels: Map<string, Record<string, string>>;
+  /** The references a `docker pull` can fetch (#1464); the pull adds them to `images`. */
+  pullable: Set<string>;
   /** How the proxy container behaves: it prints `listening` after `readyAfter` looks (never: `Infinity`), or exits when it starts. */
   proxy: { readyAfter: number; exitOnStart: boolean };
 }
@@ -86,6 +90,8 @@ export function memoryDocker(): MemoryDocker {
     gate: new Map(),
     networks: new Map(),
     images: new Set(),
+    imageLabels: new Map(),
+    pullable: new Set(),
     proxy: { readyAfter: 0, exitOnStart: false },
     exec: async (args, _timeoutMs, _signal, input) => {
       mem.calls.push(args);
@@ -146,9 +152,22 @@ export function memoryDocker(): MemoryDocker {
           const want = after("--filter").replace(/^label=/, "");
           return ok([...mem.boxes].filter(([, b]) => `scf.install=${b.labels["scf.install"]}` === want).map(([name]) => `${name}\n`).join(""));
         }
-        case "image":
+        case "pull":
+          // `docker pull <ref>` (#1464): only what `mem.pullable` names can be fetched
+          if (!mem.pullable.has(last)) return fails(`Error response from daemon: manifest for ${last} not found`);
+          mem.images.add(last);
+          return ok();
+        case "image": {
           // `docker image inspect --format … <ref>` (#1461)
-          return args[1] === "inspect" && (mem.images.has(last) || [...mem.images].some((i) => imageId(i) === last)) ? ok("sha256:present\n") : fails(`Error response from daemon: No such image: ${last}`);
+          const found = args[1] === "inspect" && (mem.images.has(last) || [...mem.images].some((i) => imageId(i) === last));
+          if (!found) return fails(`Error response from daemon: No such image: ${last}`);
+          if (after("--format").includes(".Config.Labels")) {
+            const key = [...mem.images].find((i) => i === last || imageId(i) === last) ?? last;
+            const labels = mem.imageLabels.get(key);
+            return ok(`${JSON.stringify(labels ?? null)}\n`);
+          }
+          return ok("sha256:present\n");
+        }
         default:
           return fails(`unknown command ${cmd}`);
       }
@@ -270,7 +289,7 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
     runsDir: join(data, "runs"),
     toolsDir,
     installId: INSTALL,
-    config: () => ({ image: "example.invalid/scf-run:test", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", ...config }),
+    config: () => ({ image: "example.invalid/scf-run:test", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", allowed_images: [], ...config }),
     docker: mem.exec,
     log: (l) => logs.push(l),
     uid: 501,

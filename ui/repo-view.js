@@ -245,6 +245,60 @@ function ciPart(id) {
   return { el };
 }
 
+/** The lines the "Run image" section shows for the server's answer (#1464): where the image stands, all as text. */
+export function runImageText(v) {
+  const lines = [];
+  if (!v || !v.image) return ["The Foundry's run image is used."];
+  if (v.containers === "off") lines.push("Used only when Run every step in a container is on.");
+  if (!v.allowed) {
+    lines.push("Waiting for an administrator to allow it (Settings, Allowed repository run images). Until then, runs in a container fail before their first step.");
+    return lines;
+  }
+  lines.push("Allowed by an administrator.");
+  if (!v.base) lines.push("Not checked yet: the next run in a container checks it.");
+  else if (v.base.verdict === "older") lines.push(`Built on the base run image ${v.base.version}; this Foundry uses ${v.foundry ?? "a newer version"}. Build it again on the new base.`);
+  else if (v.base.verdict === "newer") lines.push(`Built on the base run image ${v.base.version}, which is newer than this Foundry (${v.foundry ?? "unknown"}). Update the Foundry.`);
+  else lines.push(`Built on the base run image ${v.base.version}.`);
+  return lines;
+}
+
+/** The "Run image" section (#1464): the image of this repository's own, named by its digest. No input when read-only. */
+export function runImagePart(id, { readOnly = false } = {}) {
+  const el = h("div", {});
+  let loads = 0;
+  const inputId = `run-image-${id}`;
+  const draw = (v, problem) => {
+    const input = h("input", { id: inputId, type: "text", value: v?.image ?? "", placeholder: "ghcr.io/me/java-run:1@sha256:…", size: 60 });
+    const send = (image) => {
+      const my = ++loads;
+      Promise.resolve().then(() => api.setRepoRunImage(id, image)).then(
+        (next) => { if (my === loads) draw(next); },
+        (e) => { if (my === loads) draw(v, explainError(e, { what: "Could not save the run image." }).what); });
+    };
+    mount(el,
+      h("p", { class: "muted" }, "Runs of this repository in a container can use an image of its own. Name it by its digest (name@sha256:…); it is used only after an administrator allows that exact image."),
+      v?.image ? h("div", {}, `Image: ${v.image}`) : null,
+      runImageText(v).map((line) => h("div", { class: "muted" }, line)),
+      problem ? h("div", { class: "status bad" }, problem) : null,
+      readOnly ? null : h("div", { class: "field" },
+        h("label", { for: inputId }, "Image (name@sha256:…)"),
+        input,
+        h("div", { class: "row" },
+          h("button", { type: "button", onClick: () => send(input.value) }, "Save"),
+          h("button", { type: "button", onClick: () => send(null) }, "Use the Foundry's image"),
+          h("button", { type: "button", onClick: reload }, "Read again"))));
+  };
+  function reload() {
+    const my = ++loads;
+    mount(el, loadingState("Loading the run image…", { rows: 2 }));
+    Promise.resolve().then(() => api.repoRunImage(id)).then(
+      (v) => { if (my === loads) draw(v); },
+      (e) => { if (my === loads) mount(el, outcomesNote("the run image", e, reload)); });
+  }
+  reload();
+  return { el };
+}
+
 /** The sections of the view, in order: { id, title, tone?, show(ctx), draw(ctx) }. "danger" stays last; new sections go before it. */
 export const SECTIONS = [
   { id: "overview", title: "Overview", show: () => true, draw: overview },
@@ -253,6 +307,7 @@ export const SECTIONS = [
   { id: "preview", title: "Preview", show: () => true, draw: (ctx) => ctx.part(`preview:${ctx.repo.id}`, () => previewPart(ctx.repo.id)).el },
   { id: "safe-points", title: SAFE.title, show: () => true, draw: (ctx) => ctx.part(`safe:${ctx.repo.id}`, () => safePointsPart(ctx.repo.id)).el },
   { id: "github-ci", title: "GitHub CI", show: () => true, draw: (ctx) => ctx.part(`ci:${ctx.repo.id}`, () => ciPart(ctx.repo.id)).el },
+  { id: "run-image", title: "Run image", show: () => true, draw: (ctx) => ctx.part(`run-image:${ctx.repo.id}`, () => runImagePart(ctx.repo.id, { readOnly: ctx.readOnly })).el },
   { id: "danger", title: "Dangerous actions", tone: "fail", show: () => true, draw: danger },
 ];
 

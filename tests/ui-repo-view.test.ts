@@ -24,6 +24,8 @@ let gates: { reposGet?: (() => void)[]; put?: (() => void)[]; test?: (() => void
 let testResult: any;
 let previewAnswer: any; // the GET of /preview; "fail" answers 500
 let ciAnswer: any; // the GET of /ci; "fail" answers 500
+let runImageAnswer: any; // the answer to GET and PUT of /run-image (#1464); "fail" answers 500
+let runImageSent: string[]; // the bodies of the PUTs of /run-image
 const realFetch = globalThis.fetch;
 const APP_URL = "https://github.com/apps/foundry-app/installations/new";
 const SSH = "git@github.com:o/a.git";
@@ -53,6 +55,8 @@ beforeEach(() => {
   testResult = goodConn();
   previewAnswer = { state: "stopped" };
   ciAnswer = { watched: false, branches: [] };
+  runImageAnswer = { image: null, allowed: false, base: null, foundry: "1.3.0", containers: "on" };
+  runImageSent = [];
   methodsAnswer = { methods: ["github-token", "https-token", "ssh-deploy-key", "none"], githubApp: { available: false } };
   delete (globalThis as any).location;
   (document as any).getElementById("modal-root").replaceChildren();
@@ -66,6 +70,10 @@ beforeEach(() => {
       return reply(runsAnswer.filter((r) => !status || r.status === status));
     }
     if (init.method === "GET" && url.endsWith("/safe-points")) return reply({ branch: "develop", gitflow: true, complete: true, points: [{ commit: "a".repeat(40), short: "aaaaaaa", branch: "develop", at: "2026-11-01T10:00:00.000Z", release: false, changes: [{ issue: 1, title: "One" }], by: { kind: "you" } }] });
+    if (url.endsWith("/run-image")) {
+      if (init.method === "PUT") runImageSent.push(init.body ?? "");
+      return runImageAnswer === "fail" ? reply({ error: "down" }, 500) : reply(runImageAnswer);
+    }
     if (init.method === "GET" && url.endsWith("/ci")) return ciAnswer === "fail" ? reply({ error: "down" }, 500) : reply(ciAnswer);
     if (init.method === "GET" && url.endsWith("/preview")) return previewAnswer === "fail" ? reply({ error: "down" }, 500) : reply(previewAnswer);
     if (init.method === "GET" && url.startsWith("/api/outcomes")) return reply({ values: { flows: [] }, definitions: [], measures: [] });
@@ -152,7 +160,7 @@ describe("a source that returns foreign and back", () => {
 describe("the sections", () => {
   it("draws Overview, Connection and Dangerous actions in that order, the last one as a fail card", async () => {
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
     expect(section("danger").attrs.class).toContain("scf-card--fail");
     expect(section("overview").attrs.class).toContain("scf-card--neutral");
     expect(button(section("danger"), "Generate a new key")).toBeUndefined();
@@ -313,7 +321,7 @@ describe("the sections", () => {
       ...view.SECTIONS,
     ];
     await show(rec(), { sections });
-    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
+    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
     expect(view.SECTIONS.at(-1).id).toBe("danger");
   });
 });
@@ -352,7 +360,7 @@ describe("unknown repository, name and loading", () => {
   it("tolerates a failed methods call", async () => {
     methodsAnswer = undefined;
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
   });
 });
 
@@ -361,7 +369,7 @@ describe("read-only", () => {
     methodsAnswer = { methods: ["github-app"], githubApp: { available: true, installUrl: APP_URL } };
     const c = { ...badConn(), checks: [{ check: "github-api", ok: false, code: "app-not-installed", message: "The app is not installed." }] };
     await show(rec({ method: "github-app", connection: c }), { readOnly: true });
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
     expect(buttons()).toEqual([]);
     expect(walk(main()).some((e) => e.attrs.href === APP_URL)).toBe(false);
     expect(section("danger").textContent).toContain("Remove is not available in a read-only view.");
@@ -663,6 +671,84 @@ describe("shared helpers", () => {
     ui.fillRuns(el, [{ status: "running", vars: { github_repo: "o/a" } }], { github: "o/a" });
     expect(el.textContent).toBe("1");
     expect(el.attrs.title).toBeUndefined();
+  });
+});
+
+describe("the Run image section (#1464)", () => {
+  const REF = `example.invalid/me/java-run:1@sha256:${"a".repeat(64)}`;
+  const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
+  const input = () => walk(section("run-image")).find((e) => e.tag === "input");
+  const text = () => section("run-image").textContent;
+
+  it("tells in words where each state stands", () => {
+    const t = (v: object) => view.runImageText({ image: REF, allowed: true, base: null, foundry: "1.3.0", containers: "on", ...v }).join(" ");
+    expect(view.runImageText(undefined)).toEqual(["The Foundry's run image is used."]);
+    expect(view.runImageText({ image: null })).toEqual(["The Foundry's run image is used."]);
+    expect(t({ allowed: false })).toContain("Waiting for an administrator to allow it");
+    expect(t({ allowed: false })).toContain("fail before their first step");
+    expect(t({})).toContain("Allowed by an administrator.");
+    expect(t({})).toContain("Not checked yet");
+    expect(t({ base: { version: "1.2.0", at: "x", verdict: "older" } })).toContain("Built on the base run image 1.2.0; this Foundry uses 1.3.0");
+    expect(t({ base: { version: "1.4.0", at: "x", verdict: "newer" } })).toContain("newer than this Foundry");
+    expect(t({ base: { version: "1.3.0", at: "x", verdict: "same" } })).toContain("Built on the base run image 1.3.0.");
+    expect(t({ containers: "off" })).toContain("Used only when Run every step in a container is on.");
+  });
+
+  it("has a labelled input for the image", async () => {
+    await show(rec());
+    await settle();
+    const el = input();
+    expect(el).toBeDefined();
+    const label = walk(section("run-image")).find((e) => e.tag === "label");
+    expect(label?.attrs.for).toBe(el!.attrs.id);
+    expect(label?.textContent).toContain("Image");
+    expect(text()).toContain("The Foundry's run image is used.");
+  });
+
+  it("saves the image with a PUT and shows the answer", async () => {
+    await show(rec());
+    await settle();
+    input()!.value = ` ${REF} `;
+    runImageAnswer = { image: REF, allowed: false, base: null, foundry: "1.3.0", containers: "on" };
+    press(button(section("run-image"), "Save"));
+    await settle();
+    expect(runImageSent.map((b) => JSON.parse(b))).toEqual([{ image: ` ${REF} ` }]);
+    expect(text()).toContain("Waiting for an administrator to allow it");
+    expect(text()).toContain(REF);
+  });
+
+  it("puts back the Foundry's image with null", async () => {
+    runImageAnswer = { image: REF, allowed: true, base: null, foundry: "1.3.0", containers: "on" };
+    await show(rec());
+    await settle();
+    expect(text()).toContain("Allowed by an administrator.");
+    runImageAnswer = { image: null, allowed: false, base: null, foundry: "1.3.0", containers: "on" };
+    press(button(section("run-image"), "Use the Foundry's image"));
+    await settle();
+    expect(runImageSent.map((b) => JSON.parse(b))).toEqual([{ image: null }]);
+    expect(text()).toContain("The Foundry's run image is used.");
+  });
+
+  it("shows an error when the save fails, and keeps the form", async () => {
+    await show(rec());
+    await settle();
+    runImageAnswer = "fail";
+    press(button(section("run-image"), "Save"));
+    await settle();
+    expect(text()).toContain("Could not save the run image.");
+    expect(input()).toBeDefined();
+  });
+
+  it("shows an error when loading fails", async () => {
+    runImageAnswer = "fail";
+    await show(rec());
+    await settle();
+    expect(text()).toContain("Could not load the run image.");
+  });
+
+  it("has no input in the read-only preview", () => {
+    const part = view.runImagePart("r1", { readOnly: true });
+    expect(walk(part.el).some((e) => e.tag === "input")).toBe(false);
   });
 });
 
