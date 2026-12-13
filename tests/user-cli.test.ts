@@ -1,3 +1,4 @@
+// test-budget: most tests start the real `scf` CLI in a child process (about 45 starts, 2–15 s each on a loaded machine), which is what these tests check; the file alone takes 47–200 s, so the 20 s budget is not met.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import { startProviderSession } from "../src/auth/provider-users.js";
 import { readSessions } from "../src/auth/sessions.js";
 import { createServiceAccount } from "../src/auth/service-accounts.js";
 import { createUserWithLink, listUsers, startSession, verifyPassword } from "../src/auth/users.js";
+import { waitUntil } from "./helpers/gate-wait.js";
 import { freePort } from "./helpers/port.js";
 
 const CLI = resolve("dist/cli.js");
@@ -648,8 +650,8 @@ describe("accounts and sessions", () => {
 });
 
 describe("scf serve", () => {
-  /** Starts the server, waits for the banner and the line after it, stops it, and returns what it printed. */
-  async function banner(): Promise<string> {
+  /** Starts the server, waits until `until` is printed (or fails when it exits first), stops it, and returns all it printed. */
+  async function banner(until: string): Promise<string> {
     const port = await freePort();
     const repo = join(tmp, "repo");
     mkdirSync(repo, { recursive: true });
@@ -658,24 +660,32 @@ describe("scf serve", () => {
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
+    let err = "";
+    let exited = false;
+    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    child.once("exit", () => (exited = true));
+    child.once("error", (e) => { err += String(e); exited = true; });
     child.stdout.on("data", (d) => (out += d));
-    child.stderr.resume();
+    child.stderr.on("data", (d) => (err += d));
     try {
-      const until = Date.now() + 15_000;
-      while (!out.includes("Ctrl+C to stop") && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
-      await new Promise((r) => setTimeout(r, 500));
-      return out;
+      await waitUntil(() => {
+        if (out.includes(until)) return true;
+        if (exited) throw new Error(`the server exited before it printed ${JSON.stringify(until)}: ${err.slice(-2000)}`);
+        return false;
+      }, `the server to print ${JSON.stringify(until)}`, 50_000);
     } finally {
       child.kill();
+      await closed;
     }
+    return out;
   }
 
   it("prints a hint while there is no admin, and not after", async () => {
     const hint = "no admin account yet — open the UI to create one, or run: scf user create --admin";
-    expect(await banner()).toContain(hint);
+    expect(await banner(hint + "\n")).toContain(hint);
     expect(create().code).toBe(0);
-    const after = await banner();
+    const after = await banner("Ctrl+C to stop\n");
     expect(after).toContain("Ctrl+C to stop");
     expect(after).not.toContain("no admin account");
-  }, 40_000);
+  }, 120_000);
 });
