@@ -101,7 +101,7 @@ for (const name of [
   "close_when_merged", "revise_above_risk", "review_twice_above_risk", "reuse_test_results", "flow_check", "agent_quick_tests",
   "merge_batch_size", "test_sizes", "test_activity", "test_size_rules", "test_lanes", "quarantine_max", "test_rules",
   "propose_testing_doc", "branch_prefix", "timezone", "deps_labels", "deps_majors_go", "deps_ignore", "code_label", "ready_label",
-  "sonar_fix", "sonar_fix_size", "focus", "max_stories", "labels", "summary_issue",
+  "sonar_fix", "sonar_fix_size", "sonar_learn_size", "focus", "max_stories", "labels", "summary_issue",
 ]) rules[`vars.${name}`] = t2(RUNS);
 
 export const SETTING_TIERS: Readonly<Record<string, TierRule>> = Object.freeze(rules);

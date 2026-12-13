@@ -172,6 +172,8 @@ steps:
       {{task}}
 
       Check correctness, edge cases, security, readability and test coverage.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", also check
+      the change against those rules, and report each one it breaks.
       Be specific: file, line, problem, fix. End your answer with exactly one line:
       VERDICT: APPROVE   or   VERDICT: CHANGES
     pass_if: "^VERDICT: APPROVE\\s*$"

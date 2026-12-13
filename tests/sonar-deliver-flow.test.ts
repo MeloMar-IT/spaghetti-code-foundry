@@ -65,6 +65,9 @@ beforeEach(() => {
   vi.stubEnv("PATH", `${bin}:${process.env.PATH ?? ""}`);
   vi.stubEnv("FAKE_SONAR_FIX", "a.ts export const a = 2;");
   vi.stubEnv("FAKE_CODEX_VERDICT", "Fine.\nVERDICT: APPROVE");
+  // the learning round (#1482): Claude writes one line, Codex approves it
+  vi.stubEnv("FAKE_SONAR_LEARN", "RULE 1: Prefer constants for values that never change.");
+  vi.stubEnv("FAKE_CODEX_LEARN", "LINE 1: OK");
   vi.stubEnv("FAKE_GH_LOG", join(tmp, "gh.log"));
 });
 afterEach(() => {
@@ -84,6 +87,8 @@ const flowFor = (conflict: boolean): Flow => {
     // as the shipped step: after a delivery the checks run again, and the report with its fix part stays
     '[ ! -f "{{run.dir}}/sonar-delivered" ] || exit 0',
     `printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`,
+    // the rule descriptions of the first scan (#1482)
+    `printf '%s' '${JSON.stringify({ version: 1, rules: { "ts:S1": "Constants: a value that never changes should not be a variable." } })}' > "{{run.dir}}/sonar-rules.json"`,
     `printf '%s\\n' '### SonarQube on \`develop\`' '' '**1** open finding' > "{{run.dir}}/sonar.md"`,
     ': > "{{run.dir}}/sonar.on"',
     ...(conflict ? [moveDevelop] : []),
@@ -100,7 +105,7 @@ const flowFor = (conflict: boolean): Flow => {
         // The second time (after a delivery) the checkout is already there, on the delivered develop.
         shell("verify", `[ -d .git ] || { git clone -q '${remote}' . && git checkout -q -B develop origin/develop && git config user.name t && git config user.email t@example.invalid; } && printf 'checks\\n' > "{{run.dir}}/checks.md" && echo "CHECKS: yes" && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", sonarScan),
-        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_")),
+        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn")),
         ...deliverSteps,
         shell("contracts", 'echo "on $(git rev-parse --abbrev-ref HEAD)"'),
         releasePr,
@@ -126,6 +131,11 @@ describe("the delivery of the kept SonarQube fixes", () => {
     const s = await runFlow(flowFor(false), options());
     expect(s.status).toBe("succeeded");
     expect(idsAfterFixEnd(s.history.map((h) => h.id))).toEqual(["sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "verify", "sonar_scan", "sonar_fix_start", "contracts", "release_pr", "handoff", "final_ask"]);
+    // the learning round ran after the loop, before its end, and its commit was delivered with the fix
+    const ids = s.history.map((h) => h.id);
+    expect(ids.slice(ids.indexOf("sonar_learn"), ids.indexOf("sonar_fix_end") + 1)).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_fix_end"]);
+    expect(s.history.find((h) => h.id === "sonar_fix_end")?.output).toMatch(/^SONAR FIX: deliver sonar-fix\/\d{4}-\d{2}-\d{2} [0-9a-f]{40}$/m);
+    expect(git(join(tmp, "remote.git"), "show", "develop:CLAUDE.md")).toContain("- Prefer constants for values that never change. (SonarQube ts:S1, fixed 1 times)");
     // the checks ran again on the delivered commit, and the release is built from that run
     const verifyRuns = s.history.filter((h) => h.id === "verify");
     expect(verifyRuns).toHaveLength(2);
@@ -147,6 +157,7 @@ describe("the delivery of the kept SonarQube fixes", () => {
     expect(idsAfterFixEnd(s.history.map((h) => h.id))).toEqual(["sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_end", "contracts", "release_pr", "handoff", "final_ask"]);
     const remote = join(tmp, "remote.git");
     expect(git(remote, "show", "develop:a.ts")).toBe("export const a = 3;");
+    expect(git(remote, "ls-tree", "--name-only", "develop")).not.toContain("CLAUDE.md");
     const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(s.history.find((h) => h.id === "verify")?.output ?? "")?.[1];
     expect(tested).toMatch(/^[0-9a-f]{40}$/);
     expect([git(s.workdir!, "rev-parse", "HEAD"), git(s.workdir!, "rev-parse", "refs/remotes/origin/develop")]).toEqual([tested, tested]);

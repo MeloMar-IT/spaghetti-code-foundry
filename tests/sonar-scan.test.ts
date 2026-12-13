@@ -7,11 +7,17 @@ import {
   findingsDataBlock,
   findingsFileContent,
   findingSeverity,
+  htmlToText,
   parseReportTask,
   readAllSonarFindings,
+  readRuleDescriptions,
   readSonarFindings,
   renderNotScanned,
   renderSonarReport,
+  RULE_TEXT_MAX,
+  RULES_MAX,
+  ruleText,
+  rulesFileContent,
   safeText,
   scannerUrl,
   waitForAnalysis,
@@ -258,6 +264,59 @@ describe("findingsDataBlock and findingsFileContent", () => {
     expect(content).not.toContain("sonar.example.invalid");
     expect(content).toContain("[redacted]");
     expect(JSON.parse(content)).toMatchObject({ version: 1, projectKey: "scf-repo-1", branch: "develop", taskId: "T1", findings: [{ key: "K-h", severity: "High", line: 7 }] });
+  });
+});
+
+describe("the rule descriptions (#1482)", () => {
+  const secrets = { token: TOKEN, url: "https://sonar.example.invalid:9000/sq/" };
+  const rulePath = (key: string) => `/api/rules/show?key=${encodeURIComponent(key)}`;
+  beforeEach(() => fake.reset());
+
+  it("turns HTML into plain text: no tags, entities decoded once, white space collapsed", () => {
+    expect(htmlToText("<p>Use <code>a &lt; b</code> &amp;lt; now</p>\n\n<ul><li>one</li></ul>")).toBe("Use a < b &lt; now one");
+    expect(htmlToText("a < b and 3 > 2")).toBe("a < b and 3 > 2");
+    expect(htmlToText("text <unclosed")).toBe("text");
+    expect(htmlToText("<".repeat(50_000))).toBe("<".repeat(50_000));
+  });
+
+  it("reads the name and the text of a rule, from htmlDesc or the description sections, and limits the length", () => {
+    expect(ruleText({ rule: { name: "Close it", htmlDesc: "<p>Why.</p>" } })).toBe("Close it: Why.");
+    expect(ruleText({ rule: { name: "N", descriptionSections: [{ key: "a", content: "<p>One</p>" }, { key: "b", content: "<p>Two</p>" }] } })).toBe("N: One Two");
+    expect(ruleText({ rule: { htmlDesc: `<p>${"word ".repeat(1000)}</p>` } }).length).toBeLessThanOrEqual(RULE_TEXT_MAX);
+    expect(ruleText({ rule: { name: "N\u0007", htmlDesc: "x" } })).not.toContain("\u0007");
+    expect(ruleText({})).toBe("");
+    expect(ruleText(null)).toBe("");
+  });
+
+  it("asks once for each valid rule in the order given, with the token, and skips a rule that fails", async () => {
+    fake.set(rulePath("ts:S2"), { status: 404, body: "{}" });
+    const got = await readRuleDescriptions(fake.base, TOKEN, ["ts:S3", "ts:S2", "ts:S3", "not a key", "ts:S1"]);
+    expect([...got.keys()]).toEqual(["ts:S3", "ts:S1"]);
+    expect(got.get("ts:S1")).toBe("Rule ts:S1: Why ts:S1 matters & how to fix it.");
+    expect(fake.requests.map((r) => r.path)).toEqual([rulePath("ts:S3"), rulePath("ts:S2"), rulePath("ts:S1")]);
+    expect(fake.headers[rulePath("ts:S1")]?.authorization).toBe(`Basic ${Buffer.from(`${TOKEN}:`).toString("base64")}`);
+  });
+
+  it("asks for at most RULES_MAX rules, and nothing when the address is not a server's", async () => {
+    const keys = Array.from({ length: RULES_MAX + 5 }, (_, i) => `ts:S${i}`);
+    expect((await readRuleDescriptions(fake.base, TOKEN, keys)).size).toBe(RULES_MAX);
+    expect(fake.requests).toHaveLength(RULES_MAX);
+    fake.reset();
+    expect((await readRuleDescriptions("not a url", TOKEN, ["ts:S1"])).size).toBe(0);
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("stops when it is cancelled", async () => {
+    const stop = new AbortController();
+    stop.abort();
+    expect((await readRuleDescriptions(fake.base, TOKEN, ["ts:S1"], { signal: stop.signal })).size).toBe(0);
+  });
+
+  it("writes valid JSON with the token and the address hidden", () => {
+    const content = rulesFileContent(new Map([["ts:S1", `see ${secrets.url} ${TOKEN}`]]), secrets);
+    expect(content).not.toContain(TOKEN);
+    expect(content).not.toContain("sonar.example.invalid");
+    expect(JSON.parse(content)).toMatchObject({ version: 1, rules: { "ts:S1": expect.stringContaining("[redacted]") as string } });
   });
 });
 

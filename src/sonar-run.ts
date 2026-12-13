@@ -3,6 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rena
 import { join, resolve } from "node:path";
 import { makeRedactor, redactStream } from "./credentials/redact.js";
 import { checkSonar } from "./sonar-check.js";
+import { candidateRules, RULES_FILE } from "./sonar-learn.js";
 import {
   ALL_MAX,
   analysisSettled,
@@ -13,7 +14,10 @@ import {
   NOT_SCANNED_UNFINISHED,
   parseReportTask,
   readAllSonarFindings,
+  readRuleDescriptions,
   readSonarFindings,
+  RULES_MAX,
+  rulesFileContent,
   renderNotScanned,
   renderSonarReport,
   scannerUrl,
@@ -60,6 +64,8 @@ export interface ScanInput {
   scanMs?: number;
   waitMs?: number;
   pollMs?: number;
+  /** Also read the descriptions of the rules of the findings into `sonar-rules.json` (#1482). Only the first scan of the fix loop does. */
+  rules?: boolean;
   /** For tests. */
   call?: CallOptions;
   killGraceMs?: number;
@@ -232,14 +238,36 @@ export async function publishFindingsList(file: string, src: FindingsListSource)
 }
 
 /** The list of the finished analysis `task`, read and written through `publishFindingsList`. */
-function writeFindingsList(i: ScanInput, task: string): Promise<string> {
+function writeFindingsList(i: ScanInput, task: string, listed: (findings: SonarListedFinding[]) => void): Promise<string> {
   const call: CallOptions = { ...i.call, ...(i.signal ? { signal: i.signal } : {}) };
   return publishFindingsList(join(i.runDir, FINDINGS_FILE), {
     read: () => readAllSonarFindings(i.url, i.token, i.projectKey, call),
     settled: () => analysisSettled(i.url, i.token, i.projectKey, task, call),
     signal: i.signal,
-    content: (findings) => findingsFileContent(findings, i.projectKey, i.branch, task, { token: i.token, url: i.url }),
+    content: (findings) => {
+      listed(findings);
+      return findingsFileContent(findings, i.projectKey, i.branch, task, { token: i.token, url: i.url });
+    },
   });
+}
+
+/** The descriptions of the rules of the findings (#1482), written whole or not at all. It never throws; a problem here is one log line. */
+async function writeRulesFile(i: ScanInput, findings: SonarListedFinding[]): Promise<string> {
+  const file = join(i.runDir, RULES_FILE);
+  try {
+    const call: CallOptions = { ...i.call, ...(i.signal ? { signal: i.signal } : {}) };
+    const rules = await readRuleDescriptions(i.url, i.token, candidateRules(findings, RULES_MAX), call);
+    if (i.signal?.aborted) return "sonar: no rule descriptions — the scan was cancelled";
+    writeAtomic(file, rulesFileContent(rules, { token: i.token, url: i.url }));
+    return `sonar: rule descriptions — ${rules.size} rules`;
+  } catch {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      // nothing more to do: the fix loop learns nothing without the file
+    }
+    return "sonar: no rule descriptions — they could not be written";
+  }
 }
 
 /** Runs the whole step. Returns the lines for the step output. */
@@ -252,6 +280,7 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
   // a list of an earlier attempt must never be read
   try {
     rmSync(join(i.runDir, FINDINGS_FILE), { force: true });
+    rmSync(join(i.runDir, RULES_FILE), { force: true });
   } catch {
     log("sonar: could not remove the old findings list");
   }
@@ -301,7 +330,9 @@ export async function runSonarScan(i: ScanInput): Promise<string[]> {
     if (!read.ok) return finish(NOT_SCANNED_PARTIAL);
     if (!(await analysisSettled(i.url, i.token, i.projectKey, task, i.call))) return finish(NOT_SCANNED_CHANGED);
     writeAtomic(report, renderSonarReport(read.findings, i.projectKey, i.branch, makeRedactor([i.token])));
-    log(await writeFindingsList(i, task));
+    const got: { findings?: SonarListedFinding[] } = {};
+    log(await writeFindingsList(i, task, (f) => void (got.findings = f)));
+    if (i.rules && got.findings && existsSync(join(i.runDir, FINDINGS_FILE))) log(await writeRulesFile(i, got.findings));
     const c = read.findings.counts;
     return [...lines, `sonar: scanned — ${read.findings.total} open findings (Blocker ${c.Blocker}, High ${c.High}, Medium ${c.Medium}, Low ${c.Low}, Info ${c.Info})`];
   } catch {
