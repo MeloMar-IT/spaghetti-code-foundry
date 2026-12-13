@@ -31,3 +31,4 @@
 14-ask-foundry: "Ask Foundry, the help assistant in the app: what it knows, how sure it is, watching and fixing runs, and how admins switch it on."
 15-sharing-metrics: "Sharing metrics: who is asked, what is shared and never, the preview, the admin switch, the daily push, removal of data and the public totals."
 16-run-the-server-in-docker: "Run the server in Docker: start it with Compose, the first admin, the credential key secret, the data volume, backups, upgrades and going back."
+17-which-setting-does-what: "Which setting does what: each setting in config.yaml and the admin pages, with its default, its values and when it takes effect."

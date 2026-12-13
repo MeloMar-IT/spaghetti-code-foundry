@@ -31,6 +31,7 @@ Formerly **claude-factory**. The command is now `scf` (`factory` still works), t
 - [12. Ideas (refinement)](#12-ideas-refinement)
 - [13. Self-repair (for admins)](#13-self-repair-for-admins)
 - [14. Ask Foundry](#14-ask-foundry)
+- [17. Which setting does what](#17-which-setting-does-what)
 
 ---
 
@@ -6372,6 +6373,8 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
 ---
 
 ## 7. Settings and safety
+
+For what each setting does, its default and the values it takes, see [chapter 17](#17-which-setting-does-what).
 
 **Where to find it.** Settings and the pages about people and access are under **Administration**. Admins see it in the sidebar when they use the Admin view (choose the view in the account menu). **Administration** opens on **Overview**, and a row at the top of the page lists its pages in three groups:
 
@@ -12969,3 +12972,462 @@ image. How the agents sign in is in [Claude and Codex in plain words](#claude-an
   [Only one active install](#only-one-active-install)).
 - **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
   your own host before you rely on it.
+
+## 17. Which setting does what
+
+This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts` and the texts in `src/settings/describe.ts`). Do not edit it by hand: run `npm run docs:settings`. Most settings are keys of `config.yaml` in the data folder; the start-up settings are not. Change a setting as an admin on the page named under **Where**; **Takes effect** says when a change applies.
+
+### Settings: server
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `server.listen` | **Listen on:** The address the server answers on: 127.0.0.1 or ::1 for this computer only, 0.0.0.0 or :: for all networks. | `127.0.0.1` | `127.0.0.1`, `::1`, `0.0.0.0` or `::` | after a restart | Settings |
+| `server.allowed_hosts` | **Allowed host names:** Host names, besides localhost, that people may type to reach this page. | none | list | at once | Settings |
+| `server.allow_insecure_http` | **Allow plain HTTP:** Accept other computers over plain HTTP, which sends passwords and cookies unencrypted. | `false` | `true` or `false` | at once | Settings |
+| `server.public_url` | **Public address:** The https address of this server for links in notifications and in the Foundry's issue comments; empty uses this Mac's local address. | not set | text | at once | Settings |
+| `server.memory_limit_mb` | **Memory limit (MB):** When the server's memory stays above this, it restarts at the next safe moment and the monitor files one bug story with the samples; 0 turns this off. | `2048` | whole number from 0 to 1048576 | at once | Settings |
+
+### Settings: general
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `runs_archive_days` | **Move old runs to the archive after (days):** Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list. | `30` | whole number from 1 to 3650 | at once | Settings |
+| `default_model` | **Default model:** The model of agent steps that name none in the step, the flow or a routing rule. | not set | text | when a run starts or resumes | Models |
+| `cost_limits` | **Enforce cost limits:** Stop runs at the run, step and daily budgets; off still records costs but never stops a run because of money. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `daily_budget_usd` | **Daily budget ($):** When today's spending reaches this, runs pause and resume the next day. | not set | number, more than 0 | when a run starts or resumes | Settings |
+| `simple_project_daily_budget_usd` | **Daily cap per Simple project ($):** A project whose owner uses the Simple view pauses for the day when its runs of today reach this; empty means no default cap. | `5` | number, at least 0 | at once | Settings |
+| `concurrency` | **Runs at the same time:** The most runs that work at the same time, over all repositories. | `2` | whole number, more than 0 | at once | Settings |
+| `bug_slots_percent` | **Slots for bug fixes:** The most of the runs at the same time, in percent, that bug stories take while other stories wait (at least one bug story; 100 is no limit). | `33` | whole number from 1 to 100 | at once | Settings |
+| `protected_branches` | **Protected branches:** Pushes to these branches are refused during runs; glob patterns are allowed. | `main`, `master`, `develop`, `release/*` | list | when a run starts or resumes | Settings |
+| `hotfix_to_main` | **Hotfixes:** Build bug stories of the built-in issue-gitflow on a hotfix branch and merge them into main without a person. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `isolate_agents` | **Isolate agents:** Run agent steps without your personal setup: no MCP servers, plugins, skills, hooks or user settings. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `secret_scan` | **Secret scan:** Refuse pushes whose new commits add secrets such as API keys, private keys or .env files. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+
+### Settings: audit
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `audit.retention_days` | **Keep the audit log (days):** Audit lines older than this are removed when the server starts and once a day. | `180` | whole number from 1 to 3650 | at once | Settings |
+
+### Settings: router
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `router.fallback` | **Fallback models:** Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets. | none | list | when a run starts or resumes | Models |
+| `router.fallback_on` | **Fall back on:** Whether a rate limit, a used-up budget or both make an agent step try the fallback models. | `rate_limit`, `budget` | list | when a run starts or resumes | Models |
+
+### Settings: limits
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `limits.issue_cost_usd` | **Spending limit per issue ($):** The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit. | not set | number, more than 0 | when a run starts or resumes | Settings |
+| `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
+| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
+| `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
+
+### Settings: ui
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `ui.redesign` | **Redesigned pages:** Show the redesigned pages, which are still being built. | `false` | `true` or `false` | at once | Settings |
+
+### Settings: simple
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `simple.help_contact` | **Help contact:** Who people in the Simple view can ask, shown as plain text on their Help page, for example a name and an e-mail address; empty hides the line. | not set | text | at once | Settings |
+| `simple.hidden_starters` | **Hidden starters:** Ids of built-in starters that are not offered for a new project, where an own starter of yours is always offered and an empty list offers all. | none | list, at most 50 | at once | Settings |
+| `simple.projects_folder` | **Projects folder:** An absolute path outside the Foundry data folder where new projects from a starter are made; not set means scf-projects in the home folder of the person who runs the Foundry. | not set | text | at once | Settings |
+
+### Settings: governor
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `governor.priority` | **Priority of runs:** How much processor time the agents, builds and tests of a run leave to your other programs; background can slow runs a lot on macOS. | `low` | `normal`, `low` or `background` | when a run starts or resumes | Settings |
+| `governor.floor` | **Lowest runs at the same time:** The lowest number of runs at once the governor may go down to; 0 stops new runs while the machine is overloaded, not set means half of Runs at the same time (at least 2), and a higher number than that setting counts as that setting. | not set | whole number, at least 0 | at once | Settings |
+| `governor.usage_percent` | **Slow down at this share of a weekly limit (%):** When about this share (1 to 100) of the Claude or Codex weekly limit is used, the limits helper keeps the runs at once at 1, or at Lowest runs at the same time when that is higher, until the reset; needs scf limits auto on and a reading (scf limits set), and not set means it only slows down when a limit would be reached before its reset. | not set | whole number from 1 to 100 | at once | Settings |
+| `governor.reserve_cores` | **Cores kept free:** How many cores the governor leaves free for your other programs when it works out how many runs fit; a higher number means fewer runs next to them. | `2` | number, at least 0 | at once | Settings |
+| `governor.busy_runs` | **Runs while you use the machine:** The most runs at once while busy mode is on (the switch in the top bar, or a listed program runs), and new run processes then start at background priority; 0 stops new runs. | `2` | whole number, at least 0 | at once | Settings |
+| `governor.busy_apps` | **Programs that mean you use the machine:** Names of programs that turn busy mode on while they run, as Activity Monitor shows them; needs the load governor (scf governor install). | none | list, at most 50 | at once | Settings |
+
+### Settings: watchdog
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `watchdog.pump_minutes` | **Queue stands still (minutes):** When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you. | `30` | whole number from 5 to 1440 | at once | Settings |
+| `watchdog.watcher_minutes` | **Watchers stand still (minutes):** When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours. | `30` | whole number from 5 to 1440 | at once | Settings |
+
+### Settings: reliability
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.release_installed` | **Target: release installed in time:** The share of commits of main (0 to 1) the self-update should install within the hours below. | `0.95` | number from 0 to 1 | at once | Settings |
+| `reliability.branches_green` | **Target: develop and main not red:** The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour. | `0.99` | number from 0 to 1 | at once | Settings |
+| `reliability.fault_found` | **Target: fault found in time:** The share of faults (0 to 1) the monitor should find within the minutes below of their first evidence. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.health_up` | **Target: server answers:** The share of minutes (0 to 1) in which the server should answer its health route. | `0.995` | number from 0 to 1 | at once | Settings |
+| `reliability.release_hours` | **Release install limit (hours):** How long after the self-update first sees a commit of main its install may take before it counts as late. | `24` | number from 1 to 720 | at once | Settings |
+| `reliability.found_minutes` | **Fault found limit (minutes):** How long after its first evidence a fault may take to be found before it counts as late. | `60` | whole number from 1 to 1440 | at once | Settings |
+
+### Settings: backup
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `backup.folder` | **Backup folder:** The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups. | not set | text | at once | Settings |
+| `backup.every_hours` | **Back up every (hours):** How often a backup is made (24 is daily); a failed backup is tried again after an hour. | `24` | whole number from 1 to 720 | at once | Settings |
+| `backup.keep` | **Backups to keep:** How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched. | `14` | whole number from 1 to 365 | at once | Settings |
+| `backup.passphrase_file` | **Backup passphrase file:** The full path of a file only you can read with a passphrase on its first line, to encrypt the backups and take the secrets along; empty leaves the secrets out. | not set | text | at once | Settings |
+
+### Settings: sonar
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `sonar.url` | **SonarQube server:** The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or \[::1\]); empty means not set; with an address, the daily release scans develop. | not set | text | at once | Settings |
+| `sonar.scanner` | **How the scanner starts:** docker runs the scanner image; local runs sonar-scanner from PATH. | `docker` | `docker` or `local` | at once | Settings |
+| `sonar.scanner_image` | **Scanner image:** The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference. | `sonarsource/sonar-scanner-cli` | text | at once | Settings |
+
+### Settings: containers
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `containers.image` | **Run container image:** The Docker image of a run container; the default (node:22-slim) means the local run image of this version (build it with scf images build), and any other value is used as it is. | `node:22-slim` | text | at once | Settings |
+| `containers.memory_mb` | **Memory limit (MB):** The most memory one run container may use, a limit and never a reservation; with Run every step in a container on, it also lowers the runs at once to what this computer holds. | `2048` | whole number from 256 to 65536 | at once | Settings |
+| `containers.cpus` | **Processor limit:** The most processors one run container may use, a limit and never a reservation; with Run every step in a container on, it also lowers the runs at once to what this computer holds. | `2` | number from 0.5 to 64 | at once | Settings |
+| `containers.max_minutes` | **Time limit (minutes):** After this time the container service removes a run container, a limit and never a reservation. | `120` | whole number from 5 to 1440 | at once | Settings |
+| `containers.runs` | **Run every step in a container:** on: every step of a run runs in a container of its own that the container service (scf containers) starts for the run and removes when it ends or waits; off: steps run as before. | `off` | `on` or `off` | at once | Settings |
+| `containers.allowed_images` | **Allowed repository run images:** The run images repositories may name as their own, each by its digest (name@sha256:…); a repository's image is used only when it is in this list and Run every step in a container is on. | none | list, at most 100 | at once | Settings |
+
+### Settings: governance
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `governance.auto_demote` | **Automatic demotion:** Whether the monitor lowers a repository or flow by one autonomy level when a new critical finding (or a new major one of policy-service-failure or evidence-finalization) names it; off, only people lower a level. | `true` | `true` or `false` | at once | Settings |
+| `governance.promotion.min_runs` | **Fewest runs:** How many runs a repository or flow needs in the window before it can earn the next autonomy level; fewer runs fail the evidence and policy checks. | `10` | whole number from 1 to 10000 | at once | Settings |
+| `governance.promotion.evidence_completeness` | **Evidence completeness:** The lowest share of runs (0 to 1) in the window that must have complete evidence for the next autonomy level. | `0.95` | number from 0 to 1 | at once | Settings |
+| `governance.promotion.eval_pass_rate` | **Eval pass rate:** The lowest share of eval results (0 to 1) of the newest eval report of a flow that must have passed for the next autonomy level. | `0.9` | number from 0 to 1 | at once | Settings |
+| `governance.promotion.within_days` | **Window in days:** How many days back (1 to 90) the runs and policy decisions count for the next autonomy level. | `30` | whole number from 1 to 90 | at once | Settings |
+
+### Settings: notify
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `notify.macos` | **macOS notifications:** Show a macOS notification when something waits for you. | `true` | `true` or `false` | at once | Settings |
+| `notify.slack_webhook` | **Slack webhook:** The Slack address that gets the same notifications; it is never shown. | not set | text | at once | Settings |
+| `notify.command` | **Command:** A shell command run when a run ends, with $FACTORY\_STATUS, $FACTORY\_RUN\_ID and $FACTORY\_MESSAGE set. | not set | text | when a run starts or resumes | Settings |
+| `notify.on` | **Run the command when a run is:** The run outcomes that run the command. | `succeeded`, `failed`, `stopped`, `waiting` | list | when a run starts or resumes | Settings |
+| `notify.successes` | **Notify on success:** Also notify when a run succeeds. | `false` | `true` or `false` | at once | Settings |
+| `notify.throttle_minutes` | **Minutes between notifications:** At most one notification in this many minutes. | `5` | whole number, at least 1 | at once | Settings |
+| `notify.quiet_hours.from` | **Quiet hours from:** No notifications from this time, on this computer's clock. | not set | text | at once | Settings |
+| `notify.quiet_hours.to` | **Quiet hours to:** No notifications until this time. | not set | text | at once | Settings |
+| `notify.daily_summary_at` | **Daily summary at:** The time, as HH:MM, a short summary is sent once a day. | not set | text | at once | Settings |
+
+### Settings: mail
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `mail.host` | **Mail server:** The host name of the SMTP server that sends e-mail, for example smtp.example.org; empty means e-mail is off. | not set | text | at once | Settings |
+| `mail.port` | **Port:** The port of the mail server; not set means 587 for starttls, 465 for tls and 25 for none. | not set | whole number from 1 to 65535 | at once | Settings |
+| `mail.security` | **Security:** starttls upgrades a plain connection, tls is encrypted from the start, and none is not encrypted, so a password is then sent only to this computer (localhost, 127.0.0.1 or \[::1\]). | `starttls` | `starttls`, `tls` or `none` | at once | Settings |
+| `mail.user` | **User:** The sign-in name at the mail server; leave empty when the server needs no sign-in. | not set | text | at once | Settings |
+| `mail.from` | **Sender address:** The address the e-mails come from, for example foundry@example.org. | not set | text | at once | Settings |
+
+### Settings: failure_summary
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `failure_summary.enabled` | **Failure summary:** Ask a small model for one sentence on why a run failed; off uses the rules text only. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `failure_summary.model` | **Failure summary model:** The model that writes the sentence, such as haiku, or ollama:\<model\> for a local one. | `haiku` | text | when a run starts or resumes | Settings |
+
+### Settings: help
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `help.enabled` | **Ask Foundry:** Switch on the help assistant; off, nobody can ask. | `false` | `true` or `false` | at once | Settings |
+| `help.actions` | **Ask Foundry may propose actions:** Lets Ask Foundry propose to resume or cancel a person's own run, and later carry it out after they confirm; off, it only explains. | `false` | `true` or `false` | at once | Settings |
+| `help.act_alone` | **Ask Foundry may act alone:** With actions on, Ask Foundry resumes a failed run, restarts a failed story or watches a run without asking first, when the person asks for it in the question, and says so; off, every action needs a press. | `false` | `true` or `false` | at once | Settings |
+| `help.paused` | **Pause Ask Foundry:** Emergency stop: nobody can ask, try again or check a page; an answer that is looking things up is stopped, other running answers finish and history stays readable. | `false` | `true` or `false` | at once | Settings |
+| `help.audience` | **Who may ask:** Every account, administrators only, or administrators and the pilot accounts; not set means every account. | not set | `everyone`, `admins` or `pilot` | at once | Settings |
+| `help.keep_days` | **Keep conversations (days):** A conversation nobody changed for this many days is deleted; not set means 90. | not set | whole number from 1 to 3650 | at once | Settings |
+| `help.model` | **Ask Foundry model:** The model that answers, a Claude Code target; not set means the default model. | not set | text | at once | Settings |
+| `help.timeout_seconds` | **Time for one answer (seconds):** One model call of an answer that takes longer is stopped. | `60` | whole number from 5 to 600 | at once | Settings |
+| `help.max_parallel` | **Answers at the same time:** Turns answered at the same time, over all accounts. | `1` | whole number from 1 to 8 | at once | Settings |
+| `help.max_queued` | **Questions that may wait:** Turns that may wait for a free place; one more is refused. | `10` | whole number from 0 to 100 | at once | Settings |
+| `help.turns_per_user_per_day` | **Questions per account per day:** Turns one account may start per day, counted in UTC. | `30` | whole number from 1 to 10000 | at once | Settings |
+| `help.max_cost_usd_per_turn` | **Most cost of one answer ($):** The most one model call of an answer may cost; not applied without cost limits or for a model without a price. | `0.1` | number, more than 0, at most 100 | at once | Settings |
+| `help.daily_budget_usd` | **Daily budget of Ask Foundry ($):** The most all turns of a day may cost together; not set means no daily limit. | not set | number, more than 0 | at once | Settings |
+| `help.investigate.enabled` | **Ask Foundry may look things up:** While it answers, Ask Foundry can read the runs the person may see; it changes nothing, and off means one model call per answer. | `true` | `true` or `false` | at once | Settings |
+| `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
+| `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
+| `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
+
+### Settings: bot
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `bot.name` | **Commit author name:** The name on commits of runs; without it your git name is used. | not set | text | when a run starts or resumes | Settings |
+| `bot.email` | **Commit author email:** The e-mail on commits of runs; without it your git e-mail is used. | not set | text | when a run starts or resumes | Settings |
+| `bot.gh_token_env` | **Bot token variable:** The name of a server variable that holds the bot's GitHub token, used as GH\_TOKEN. | not set | text | when a run starts or resumes | Settings |
+
+### Settings: github_app
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `github_app.app_id` | **App ID:** The ID of the GitHub App. | not set | text | at once | Settings |
+| `github_app.installation_id` | **Installation ID:** Only for the bot identity: runs then commit and comment as the app. | not set | text | when a run starts or resumes | Settings |
+| `github_app.private_key_path` | **Private key file:** The .pem file of the app, readable only by the server's account. | not set | text | at once | Settings |
+| `github_app.slug` | **App name (slug):** The last part of https://github.com/apps/\<name\>. | not set | text | at once | Settings |
+
+### Settings: step_env
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `step_env.pass` | **Variables for all steps:** Variables of the server that every step of a user's run may also see; a name, or a prefix ending in \_\*. | none | list, at most 100 | when a run starts or resumes | Settings |
+| `step_env.agent_pass` | **Variables for agent steps:** Variables of the server that only agent steps of a user's run may also see; a name, or a prefix ending in \_\*. | none | list, at most 100 | when a run starts or resumes | Settings |
+
+### Settings: sandbox
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `sandbox.claude` | **Sandbox Claude Code:** The default for flows that do not set their own: run Claude Code inside the sandbox. | not set | `true` or `false` | when a run starts or resumes | Settings |
+| `sandbox.docker_image` | **Docker image:** The default Docker image for flows that do not set their own sandbox. | not set | text | when a run starts or resumes | Settings |
+| `sandbox.user_runs` | **OS sandbox for user runs:** required: a shell step of a user's run runs in the OS sandbox or the run is refused; off: it may run without it. | `required` | `required` or `off` | when a run starts or resumes | Settings |
+| `sandbox.user_read` | **Extra readable paths:** Absolute paths a sandboxed shell step of a user's run may read, besides its own folder. | none | list, at most 50 | when a run starts or resumes | Settings |
+
+### Settings: monitor
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `monitor.enabled` | **Monitor on:** Whether the monitor checks the Foundry; off is risky: self-repair, SLO checks and CI watching stop, Your turn tells you at once and Health turns red after 2 hours. | `true` | `true` or `false` | at once | Problems |
+| `monitor.report_to_own` | **Bug stories to the own repository:** Without a repository for bug stories, write them to the Foundry's own connected repository; set when the built-in monitor is edited. | `false` | `true` or `false` | at once | Problems |
+| `monitor.wait_hours` | **Long wait (hours):** A story that waited longer than this without starting is reported, with what it waits for. | `6` | number from 1 to 720 | at once | Problems |
+| `monitor.restart_loop.resumes` | **Resumes before a restart loop:** The same run resumed more than this many times within the time below is reported. | `5` | whole number from 1 to 49 | at once | Problems |
+| `monitor.restart_loop.within_minutes` | **Restart loop window (minutes):** The time in which the resumes of one run are counted. | `10` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.watcher_error.checks` | **Failed checks of a watcher:** A watcher whose check failed more than this many checks in a row is reported. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.github_limit.percent` | **GitHub limit used (percent):** More than this share of GitHub's hourly request limit used is reported. | `80` | number from 1 to 100 | at once | Problems |
+| `monitor.watcher_silent.intervals` | **Silent watcher (intervals):** An enabled watcher that finished no check for this many times its interval is reported. | `5` | number from 1 to 1000 | at once | Problems |
+| `monitor.unexplained_failure.runs` | **Unexplained failures:** This many failed runs with an error the Foundry cannot explain are reported. | `1` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.unexplained_failure.within_hours` | **Unexplained failures window (hours):** The time in which unexplained failures are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.stuck_run.extra_minutes` | **Stuck run: extra minutes:** A run that wrote nothing to its log for longer than its step's timeout plus this many minutes is reported. | `10` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.stuck_run.no_timeout_minutes` | **Stuck run: minutes without a timeout:** The time a step without a timeout may stay silent before its run is reported. | `120` | whole number from 1 to 10080 | at once | Problems |
+| `monitor.same_step_failing.issues` | **Same step failing: issues:** The same step of the same flow ending a run as failed for this many different issues is reported. | `3` | whole number from 2 to 1000 | at once | Problems |
+| `monitor.same_step_failing.within_hours` | **Same step failing window (hours):** The time in which the failures of the same step are counted. | `24` | whole number from 1 to 168 | at once | Problems |
+| `monitor.label_mismatch.checks` | **Label mismatch (checks):** An issue label that did not match its newest run for more than this many checks is reported. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.orphan_lock.minutes` | **Orphan lock (minutes):** A lock held by a run that is not running for longer than this is reported. | `10` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.disk_low.percent` | **Disk nearly full (percent free):** A problem is reported when less than this share of the disk of the data folder is free; 0 turns it off. | `10` | number from 0 to 100 | at once | Problems |
+| `monitor.queue_stalled.minutes` | **Queue stalled (minutes):** Queued jobs with free slots and nothing started for this long are reported. | `15` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.restart_overdue.hours` | **Restart overdue (hours):** A new version is installed and the server waited longer than this to restart. | `2` | number from 0.1 to 168 | at once | Problems |
+| `monitor.monitor_blind.minutes` | **Blind monitor (minutes):** A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported. | `60` | whole number from 5 to 1440 | at once | Problems |
+| `monitor.develop_red.failures` | **Develop red: failures:** The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named). | `2` | whole number from 1 to 100 | at once | Problems |
+| `monitor.develop_red.within_hours` | **Develop red window (hours):** How far back the failed tests after merges are looked at. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.slow_step.factor` | **Slow step: factor:** A step that took more than this many times its usual time counts as slow. | `3` | number from 1.5 to 100 | at once | Problems |
+| `monitor.slow_step.times` | **Slow step: times:** A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.slow_step.within_hours` | **Slow step window (hours):** The time in which slow steps are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.policy_service_failure.decisions` | **Policy service failure: decisions:** A report is made when this many policy decisions say the policy was unavailable or invalid. | `1` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.policy_service_failure.within_hours` | **Policy service failure window (hours):** The time in which policy decisions that failed are counted. | `1` | whole number from 1 to 720 | at once | Problems |
+| `monitor.evidence_finalization.runs` | **Evidence not finalized: runs:** A report is made when this many ended runs have no evidence manifest or an incomplete evidence stream. | `1` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.evidence_finalization.within_hours` | **Evidence not finalized window (hours):** How far back ended runs are checked for a missing evidence manifest. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count). | `60` | number from 1 to 10080 | at once | Problems |
+| `monitor.step_latency_p95.min_visits` | **Step latency: least visits:** The fewest visits of a step needed before its p95 is judged. | `5` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.step_latency_p95.within_hours` | **Step latency window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.repeated_tool_denial.within_hours` | **Repeated tool denial window (hours):** The time in which refused tool calls are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.abnormal_output.factor` | **Abnormal output: factor:** A step whose output is more than this many times the median of its flow and step counts as abnormal; a report is made when at least 2 visits in one repository are abnormal. | `5` | number from 1.5 to 100 | at once | Problems |
+| `monitor.abnormal_output.min_tokens` | **Abnormal output: least tokens:** Output below this many tokens is never reported as abnormal. | `20000` | whole number from 1 to 10000000 | at once | Problems |
+| `monitor.abnormal_output.min_samples` | **Abnormal output: least visits:** The fewest visits of a step needed to make a median. | `5` | whole number from 2 to 1000 | at once | Problems |
+| `monitor.abnormal_output.within_hours` | **Abnormal output window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.report_to` | **Repository for bug stories:** The repository where the monitor writes bug stories; without it findings are only shown. | not set | text | at once | Problems |
+| `monitor.gap_epic` | **Epic for gap stories:** The issue number of the epic that stories for the gaps of a postmortem are part of; without it they have no epic line. | not set | whole number, at least 1 | at once | Problems |
+| `monitor.report_limits.per_day` | **Bug stories per day:** The most new bug stories the monitor writes in one day. | `3` | whole number from 1 to 50 | at once | Problems |
+| `monitor.report_limits.per_check` | **Bug stories per check:** The most new bug stories the monitor writes in one check. | `1` | whole number from 1 to 3 | at once | Problems |
+| `monitor.cooldown_minutes` | **Quiet time after start (minutes):** For this long after the server started no bug story is made; 0 means no quiet time. | `10` | whole number from 0 to 1440 | at once | Problems |
+| `monitor.investigate.enabled` | **Investigate before a bug story:** Before a bug story is filed, an agent that can only read looks at the finding: it files no story for a one-off, and asks you when only a person can fix it. | `true` | `true` or `false` | at once | Problems |
+| `monitor.investigate.per_finding_usd` | **Investigation: limit per finding (USD):** The most one investigation may cost; it is also under the daily limit for investigations and the daily budget. | `0.5` | number from 0.05 to 10 | at once | Problems |
+| `monitor.investigate.per_day_usd` | **Investigation: limit per day (USD):** The most all investigations of one day may cost, under the daily budget; when it is used up, the story is made from the fixed template. | `3` | number from 0 to 100 | at once | Problems |
+| `monitor.investigate.timeout_seconds` | **Investigation: time limit (seconds):** An investigation that takes longer is stopped, and the story is made from the fixed template. | `120` | whole number from 30 to 600 | at once | Problems |
+| `monitor.fix_wait_days` | **Days to wait for a fix:** A closed bug story whose fix is not running yet is watched anyway after this many days. | `7` | whole number from 1 to 365 | at once | Problems |
+| `monitor.breaker.new_findings` | **Breaker: new findings:** Bug stories stop when more than this many different findings first appear within the window below. | `5` | whole number from 1 to 499 | at once | Problems |
+| `monitor.breaker.within_minutes` | **Breaker window (minutes):** The time in which new findings are counted. | `60` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.breaker.failed_fixes` | **Breaker: failed fixes:** Bug stories stop when the newest runs of bug stories, this many, all failed. | `3` | whole number from 1 to 100 | at once | Problems |
+
+### Settings: controller
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `controller.enabled` | **Controller on:** Off means the controller changes, offers and rolls back nothing in any repository; a repository can also turn it off on its own page. | `true` | `true` or `false` | at once | Settings |
+| `controller.per_day` | **Changes per repository a day:** The most changes the controller makes by itself in one repository in 24 hours; a change an admin approves is not counted. | `3` | whole number from 1 to 50 | at once | Settings |
+| `controller.same_setting_hours` | **Hours before the same setting again:** How long the controller waits before it changes the same watcher setting again, also after it rolled that setting back. | `24` | whole number from 1 to 168 | at once | Settings |
+| `controller.max_factor` | **Largest step:** How far the controller moves a whole-number setting at once: 2 means at most double or half. | `2` | number from 1.1 to 10 | at once | Settings |
+
+### Settings: skills
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `skills.builtin` | **Built-in skills:** Scan the skills shipped with the Foundry. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.roots` | **Skill folders:** Extra folders, managed by an administrator, where skill packages are read from. | none | list, at most 20 | when a run starts or resumes | Settings |
+| `skills.repository` | **Repository skills:** Also read the skills in the repository's own skills folder; off means repository skills are never loaded. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.releases.allow_unreleased` | **Allow unreleased skills:** For development only: folders that are not an approved release are loaded too. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.releases.approved` | **Approved releases:** The catalogue releases this installation accepts, each with its catalogue id, version and digest, and optionally the local folder (artifact) that 'scf skills release adopt' copies it from. | none | list of `catalogue`, `version`, `digest`, `key`, `signature`, `artifact`, at most 50 | when a run starts or resumes | Settings |
+| `skills.releases.keys` | **Trusted release keys:** Ed25519 public keys of the publishers you trust; once set, every approved release must be signed by one of them. | none | list of `id`, `ed25519`, at most 10 | when a run starts or resumes | Settings |
+| `skills.releases.deployment.repository` | **Deployment repository:** The GitHub repository (owner/name or host/owner/name) that holds your deployed config, where 'scf skills release propose' opens its pull request. | not set | text | when a run starts or resumes | Settings |
+| `skills.releases.deployment.file` | **Deployment config file:** The YAML config file in the deployment repository, relative to its top, whose skills.releases.approved list the pull request extends. | not set | text | when a run starts or resumes | Settings |
+| `skills.catalogue.max_candidates` | **Catalogue: most skills:** The most skills a planner's catalogue lists. | `20` | whole number from 1 to 50 | when a run starts or resumes | Settings |
+| `skills.catalogue.max_tokens` | **Catalogue: size limit:** The size limit of the catalogue a planner gets, in tokens. | `2000` | whole number from 100 to 20000 | when a run starts or resumes | Settings |
+| `skills.catalogue.include` | **Catalogue: always include:** Skill ids that are always in the catalogue. | none | list, at most 50 | when a run starts or resumes | Settings |
+| `skills.catalogue.exclude` | **Catalogue: never include:** Skill ids that are never in the catalogue; this wins over the list of ids to include. | none | list, at most 500 | when a run starts or resumes | Settings |
+| `skills.selection.max_skills` | **Selection: most skills:** The most skills the resolver may select for one plan. | `6` | whole number from 1 to 20 | when a run starts or resumes | Settings |
+| `skills.selection.max_skill_tokens` | **Selection: size of one skill:** The size limit of one selected skill, in tokens. | `5000` | whole number from 100 to 20000 | when a run starts or resumes | Settings |
+| `skills.selection.max_tokens` | **Selection: size limit:** The size limit of all selected skills together, in tokens. | `15000` | whole number from 100 to 100000 | when a run starts or resumes | Settings |
+| `skills.selection.include` | **Selection: always select:** Skill ids that are always selected; this is not an approval, they still need a pin. | none | list, at most 20 | when a run starts or resumes | Settings |
+| `skills.selection.exclude` | **Selection: never select:** Skill ids that are never selected. | none | list, at most 500 | when a run starts or resumes | Settings |
+| `skills.selection.exclusive` | **Selection: one skill per capability:** Capabilities only one skill may provide in a run; a run offers, locks and loads only the canonical provider, and stops on a tie it cannot settle. | none | list, at most 200 | when a run starts or resumes | Settings |
+| `skills.review.max_tokens` | **Review checks: size limit:** The size limit of the review checks a reviewer session gets, in tokens. | `3000` | whole number from 100 to 20000 | when a run starts or resumes | Settings |
+| `skills.review.max_skill_tokens` | **Review checks: size of one skill:** The size limit of the review checks of one skill, in tokens. | `1000` | whole number from 50 to 5000 | when a run starts or resumes | Settings |
+| `skills.unresolved.unknown` | **Unknown skill:** What to do with a requested skill that does not exist. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.missing` | **Missing skill:** What to do with a requested skill that is not installed. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.untrusted` | **Untrusted skill:** What to do with a requested skill that is not from an approved release. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.conflict` | **Conflicting skill:** What to do with a requested skill that conflicts with another one. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.oversized` | **Oversized skill:** What to do with a requested skill that does not fit the size limits. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.high_risk` | **High-risk terms:** Ids, categories and capabilities that count as high risk; a high-risk skill always stops the run. | `migration`, `migrations`, `security`, `messaging`, `kafka`, `rabbitmq`, `amqp`, `queue`, `outbox` | list, at most 50 | when a run starts or resumes | Settings |
+| `skills.tools.shell` | **Skills may ask for a shell:** Whether a skill may ask for the shell tool. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.tools.network` | **Skills may ask for the network:** Whether a skill may ask for network access. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.tools.filesystem` | **Skills file access:** The most file access a skill may ask for. | `write` | `read` or `write` | when a run starts or resumes | Settings |
+| `skills.tools.missing` | **Skill tool not available:** What to do when a tool a skill asks for is not available. | `stop` | `stop` or `degrade` | when a run starts or resumes | Settings |
+| `skills.update_check.folder` | **Catalogue clone for source checks:** Absolute path of a clone of the catalogue repository; the server checks its due skill sources there and opens pull requests with its own git and gh sign-in; not set means off. | not set | text | at once | Settings |
+| `skills.update_check.every` | **Look for due source checks every:** How often the server looks for due sources, like 30m or 6h, from 5m to 24h; each source keeps its own update cadence. | `1h` | text | at once | Settings |
+| `skills.authoring.repository` | **Skill gaps: repository:** The skill-library repository (owner/name) where the Foundry opens an issue by itself when a skill is missing; it must be marked as a skill library, and not set means off. | empty | text | at once | Settings |
+| `skills.authoring.label` | **Skill gaps: label:** The label of a new skill-gap issue; it starts the skill-write watcher of that repository. | `Factory_go` | text | at once | Settings |
+| `skills.authoring.max_open` | **Skill gaps: most open issues:** The Foundry opens no new skill-gap issue while this many are open. | `5` | whole number from 1 to 50 | at once | Settings |
+| `skills.authoring.max_per_day` | **Skill gaps: most new issues a day:** The most new skill-gap issues in 24 hours; 0 opens none. | `3` | whole number from 0 to 20 | at once | Settings |
+
+### Settings: self_update
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `self_update.enabled` | **Self-update:** Build, test and restart on new commits of main of the Foundry's own repository without a person. | `false` | `true` or `false` | at once | Settings |
+| `self_update.repo` | **Self-update repository:** The repository, as owner/name, that updates may come from. | not set | text | at once | Settings |
+| `self_update.channel` | **Update channel:** early follows main, stable takes only commits that ran well on an early install, and automatic is early only when the GitHub login can push to the repository. | not set | `early` or `stable` | at once | Settings |
+
+### Settings: policy
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `policy.enforce` | **Enforced built-in rules:** Rule ids of the built-in policy (foundry.baseline), such as path-forbidden, that decide in block mode and are asked first; a deny stops the step or the run (at a push it is only recorded), and if the built-in policy cannot be used, the steps of those rules are denied. | none | list | when a run starts or resumes | Settings |
+
+### Settings: promotion
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `promotion.enforce` | **Use only promoted versions:** Whether a new run checks that its flow, sub-flows, policy packs, model routes and tool profile are promoted (scf promote): off does not check, warn logs what is not promoted, on refuses the run, and scf run --local-test is always allowed. | `warn` | `off`, `warn` or `on` | when a run starts or resumes | Settings |
+
+### Settings: auto_retry
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `auto_retry.timeouts` | **Retries after a time limit:** How often a story of a watcher is tried again by itself when a step ran out of time, counted per story over all its runs, where 0 turns it off and a time limit then goes to Needs you as before, and a run you start yourself is never retried. | `2` | whole number, at least 0 | when a run starts or resumes | Settings |
+
+### Settings: contracts
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `contracts.enabled` | **Contract suites:** Lets tools/contracts run the contract suites that a repository declares in its .claude-factory/config.yaml; when off it prints one line and runs nothing, and a repository can also turn its own off. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `contracts.nightly_tools` | **Tools checked every night:** The tools whose contract suites the flow contracts-nightly runs against the real tool, as far as the repository lists them under contracts.tools; claude and codex are paid and are never run against the real tool here. | `git`, `npm`, `security`, `gh` | list, at most 50 | when a run starts or resumes | Settings |
+| `contracts.release` | **Contract check at release:** Lets release-daily run the contract suites against the real tools, once for each release run, when the repository lists a tool as release under contracts.tools; a real claude or codex call can cost model tokens, and a difference never holds the release. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `contracts.release_tools` | **Tools checked at release:** The tools whose contract suites release-daily runs against the real tool, as far as the repository lists them under contracts.tools; claude and codex also need a sign-in of their own for this check, else they are skipped. | `claude`, `codex`, `git`, `npm`, `security`, `gh` | list, at most 50 | when a run starts or resumes | Settings |
+
+### Settings: restarts
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `restarts.drain_limit_minutes` | **Longest wait for a restart (minutes):** When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop and resume after the restart; 0 waits for the runs as before. | `60` | whole number from 0 to 10080 | at once | Settings |
+
+### Settings: delivery
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `delivery.signing_key_path` | **Signing key:** An absolute path to an unencrypted Ed25519 key, which must be in delivery-keys in the data folder (sandboxed steps cannot read it); without it, contracts are unsigned; applies from the next step. | not set | text | at once | Settings |
+| `delivery.required_checks` | **Required checks:** The CI checks a delivery contract requires; applies from the next step. | none | list, at most 500 | at once | Settings |
+| `delivery.artifacts` | **Required artifacts:** The artifacts a delivery contract requires; applies from the next step. | none | list, at most 500 | at once | Settings |
+| `delivery.provenance` | **Provenance required:** Whether a delivery contract requires provenance; applies from the next step. | `false` | `true` or `false` | at once | Settings |
+
+### Settings: metrics_sharing
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `metrics_sharing.allowed` | **Ask to share metrics:** Whether each account is asked once to share the numbers-only metrics of its runs and can change it in Account settings; off, nobody is asked, nothing is sent, and the answers given are kept. | `true` | `true` or `false` | at once | Settings |
+
+### Lists of records
+
+| Setting | What it does | Fields | Takes effect |
+| --- | --- | --- | --- |
+| `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
+| `providers` | **Providers:** Where a model runs: its kind, address, key variable and default model. | `kind`, `base_url`, `api_key_env`, `default_model` | when a run starts or resumes |
+| `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `model` | when a run starts or resumes |
+
+### Set at start-up
+
+| Setting | What it is | How to change |
+| --- | --- | --- |
+| `FACTORY_HOME` | Data folder | Set FACTORY\_HOME before the start. |
+| `port` | Port | Start with --port. |
+| `repo` | Repository | Start with --repo, or in the folder. |
+| `FACTORY_CLAUDE_BIN` | Claude Code program | Set FACTORY\_CLAUDE\_BIN before the start. |
+| `FACTORY_CODEX_BIN` | Codex program | Set FACTORY\_CODEX\_BIN before the start. |
+| `FACTORY_GH_BIN` | GitHub program | Set FACTORY\_GH\_BIN before the start. |
+
+### Other settings
+
+| Setting | Where it is managed |
+| --- | --- |
+| `roles.coder` | Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control. |
+| `roles.reviewer` | Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control. |
+| `roles.repositories.*.coder` | Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control. |
+| `roles.repositories.*.reviewer` | Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control. |
+| `help.disabled_accounts` | A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up. |
+| `help.pilot_accounts` | A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up. |
+| `governance.owner` | An account id cannot be typed sensibly; the owner who approves a promotion is set in config.yaml, and a control on the account page is a follow-up. |
+| `skills.releases.auto_key.id` | Names the private key file for automatic approval on the server; it has no control in the interface. |
+| `skills.releases.auto_key.file` | Names the private key file for automatic approval on the server; it has no control in the interface. |
+| `help.sensitive_patterns` | The one-per-line list control trims lines and cannot hold a newline, which would change privacy patterns; a lossless pattern editor is a follow-up. |
+| `delivery.repositories.*.required_checks` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `delivery.repositories.*.artifacts` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `delivery.repositories.*.provenance` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `policy.mandatory` | Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
+| `policy.repositories` | Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
+| `policy.packs` | Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
+| `providers.*.price.input_per_mtok` | Only a provider that reports tokens but no cost needs a price; a field on the Models page is a follow-up. |
+| `providers.*.price.output_per_mtok` | Only a provider that reports tokens but no cost needs a price; a field on the Models page is a follow-up. |
+| `context.max_sources` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.max_source_bytes` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.max_total_bytes` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.classification` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.max_classification` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.consumers` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.task_max_age_seconds` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
+| `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
+| `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.command` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.args` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.env` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.public_key` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.scope` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.acts_for` | Services start programs with the Foundry's rights: whose work one sees is set in config.yaml only, and the Health page shows its problem read-only (#876). |
+| `workspaces.*.id` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.name` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.members` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.hosts` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
+| `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
+| `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
+| `usage.prices.*.output_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
+| `retired.keep_days` | Used once, when an install is retired; it is set in config.yaml, and a Settings control is a follow-up. |
+| `telemetry.keep_days` | Telemetry is a new local file for operators; a Settings control is a follow-up. |
+| `telemetry.local` | Telemetry is a new local file for operators; a Settings control is a follow-up. |
+| `telemetry.otlp.enabled` | The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication. |
+| `telemetry.otlp.endpoint` | The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication. |
+| `metrics_sharing.endpoint` | Where the shared metrics go is set in config.yaml only, like the OTLP address: a change sends the reports elsewhere (#889). |
+| `metrics_sharing.timeout_ms` | Where the shared metrics go is set in config.yaml only, like the OTLP address: a change sends the reports elsewhere (#889). |
+| `telemetry.otlp.timeout_ms` | The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication. |
