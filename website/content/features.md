@@ -223,6 +223,13 @@ loop turns them into bug changes. The **Problems** page shows what the monitor f
 
 ![The Problems page: the monitor's sentence, the findings with their state, and the detectors](../../docs/images/problems.png)
 
+Setting up a watcher is short. **Quick setup** asks three questions, or you pick **Careful**, **Normal** or **Fast**.
+**Save watcher** shows a preview of the change before anything is saved. **Check my setup** looks for wrong or risky
+values, every change of a watcher is kept under **Recent changes** with **Undo**, and the **Trends** page shows whether
+a change helped.
+
+How-to: [check and tune a watcher](/how-to/tune-a-watcher/)
+
 Guide: [the Problems page](/guide/#the-problems-page)
 
 ## Projects without GitHub

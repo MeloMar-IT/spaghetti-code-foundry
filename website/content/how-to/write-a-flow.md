@@ -97,6 +97,8 @@ scf run my-flow --task "Add a --json flag to the export command" --var test_cmd=
 
 In **Flow settings**, open **Publish to users** and tick "Available to users". For each variable choose *hidden*, *fixed* or *user fills in*. A published flow cannot have sub-flow steps, and a shell step must read an input as `$FACTORY_VAR_NAME`.
 
+To give the flow to a watcher, describe its variables in `var_info`. The watcher form then shows a field for each one, and saving a watcher checks its values against them. [The flow format](/flow-format/#your-flow-in-a-watcher) lists what is checked and which variable names the controller may change.
+
 ## Check that it worked
 
 - The editor header says **Valid** and **Saved**.
