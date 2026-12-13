@@ -4,7 +4,8 @@
 // Env (given by the engine to this one built-in step only): FOUNDRY_SONAR (on|fail|off), FOUNDRY_SONAR_NOTE, FOUNDRY_SONAR_URL,
 //   FOUNDRY_SONAR_PROJECT, FOUNDRY_SONAR_SCANNER (docker|local), FOUNDRY_SONAR_IMAGE, FOUNDRY_SONAR_TOKEN;
 //   FACTORY_OUT_VERIFY, FACTORY_VAR_DEVELOP_BRANCH, FACTORY_RUN_ID. FOUNDRY_SONAR_SCAN_MS, FOUNDRY_SONAR_WAIT_MS and FOUNDRY_SONAR_POLL_MS
-//   can only make the limits shorter.
+//   can only make the limits shorter. In the OS sandbox also FOUNDRY_SONAR_LAUNCH_PORT and FOUNDRY_SONAR_LAUNCH_KEY: the engine starts the
+//   scanner container (the sandbox cannot reach Docker) and this tool only asks it to.
 import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -44,7 +45,12 @@ const pollMs = shorter("FOUNDRY_SONAR_POLL_MS", 3000);
 // A stop of the step (the engine ends the process) cancels the scan: the scanner and its container are stopped first.
 const cancel = new AbortController();
 for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.once(sig, () => cancel.abort());
+// In the OS sandbox the step cannot reach Docker: the engine starts the scanner container and gives the step a port and a one-time key.
+const launchPort = Number.parseInt(env.FOUNDRY_SONAR_LAUNCH_PORT ?? "", 10);
+const launchKey = env.FOUNDRY_SONAR_LAUNCH_KEY ?? "";
+const launch = Number.isSafeInteger(launchPort) && launchPort >= 1 && launchPort <= 65535 && /^[0-9a-f]{64}$/.test(launchKey) ? { port: launchPort, key: launchKey } : undefined;
 const lines = await mod.runSonarScan({
+  ...(launch ? { launch } : {}),
   signal: cancel.signal,
   runDir: resolve(runDir),
   projectDir,

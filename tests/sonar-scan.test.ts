@@ -1,7 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeRedactor, redactStream } from "../src/credentials/redact.js";
 import { testedCheckout } from "../src/sonar-run.js";
 import {
+  abortableSleep,
   analysisSettled,
   escapeUnsafe,
   findingsDataBlock,
@@ -81,6 +82,61 @@ describe("waitForAnalysis", () => {
   it("says unreadable for an answer that is no task", async () => {
     fake.set("/api/ce/task", { body: '{"nothing":1}' });
     expect(await wait()).toBe("unreadable");
+  });
+  describe("with a cancel signal", () => {
+    const pending = () => fake.set("/api/ce/task", { body: '{"task":{"status":"PENDING"}}' });
+    it("an aborted signal gives cancelled without a request", async () => {
+      const ctl = new AbortController();
+      ctl.abort();
+      expect(await waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal })).toBe("cancelled");
+      expect(fake.requests).toHaveLength(0);
+    });
+    it("an abort in the poll sleep ends it at once, with no second request", async () => {
+      pending();
+      const ctl = new AbortController();
+      let entered!: () => void;
+      const inSleep = new Promise<void>((ok) => (entered = ok));
+      // the sleep is the default one (abortableSleep); the test only learns when it starts
+      const sleep = (ms: number) => {
+        entered();
+        return abortableSleep(ms, ctl.signal);
+      };
+      const done = waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal, sleep });
+      await inSleep;
+      ctl.abort();
+      expect(await done).toBe("cancelled");
+      expect(fake.requests.filter((q) => q.path.startsWith("/api/ce/task"))).toHaveLength(1);
+    });
+    it("the default sleep also ends at once on an abort", async () => {
+      pending();
+      const ctl = new AbortController();
+      const done = waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal });
+      await vi.waitFor(() => expect(fake.requests).toHaveLength(1));
+      ctl.abort();
+      expect(await done).toBe("cancelled");
+    });
+    it("an abort while a request is in flight gives cancelled", async () => {
+      fake.set("/api/ce/task", { hang: true });
+      const ctl = new AbortController();
+      const done = waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal });
+      await vi.waitFor(() => expect(fake.requests).toHaveLength(1));
+      ctl.abort();
+      expect(await done).toBe("cancelled");
+    });
+  });
+});
+
+describe("abortableSleep", () => {
+  it("returns at once when the signal aborts, also when it is aborted already, and leaves no listener", async () => {
+    const ctl = new AbortController();
+    const slept = abortableSleep(60_000, ctl.signal);
+    ctl.abort();
+    await slept;
+    await abortableSleep(60_000, ctl.signal);
+    const live = new AbortController();
+    const spy = vi.spyOn(live.signal, "removeEventListener");
+    await abortableSleep(1, live.signal);
+    expect(spy).toHaveBeenCalledWith("abort", expect.any(Function));
   });
 });
 

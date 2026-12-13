@@ -110,6 +110,8 @@ export interface SandboxPaths {
   outbound?: string[];
   /** A team's step (#785): all outbound IP is denied except the proxy port and the ports of a local model endpoint, on localhost. An evaluation limit narrows it. */
   network?: { proxyPort?: number; localPorts: number[] };
+  /** Localhost TCP ports of the engine's own services for this step (the scanner launch, #1352): allowed whatever the network rules say. */
+  enginePorts?: number[];
   /** The one mirror folder of this step (`<data>/mirrors/<owner>/<name>/<id>`): read and write. No other mirror is named (#1325). */
   mirrorDir?: string;
   /** Folders the step may read and write (the workspace cache); read-only for a read-only workspace. */
@@ -285,6 +287,11 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
     out.push('(deny network-outbound (remote ip "*:*"))');
     for (const e of outbound) out.push(`(allow network-outbound (remote tcp ${quote(e)}))`);
   }
+  // the engine's own services of this step (#1352): always allowed, also under a team's network rule or an evaluation limit
+  for (const p of paths.enginePorts ?? []) {
+    if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error("not a port");
+    out.push(`(allow network-outbound (remote tcp "localhost:${p}"))`);
+  }
   out.push("(deny lsopen)", "(deny appleevent-send)", "(deny job-creation)");
   return out.join("\n");
 }
@@ -300,7 +307,7 @@ function onPath(name: string, path = process.env.PATH ?? ""): string | undefined
 }
 
 /** The profile paths of one step of a run (see the notes in `sandboxProfile`). */
-export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
+export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; enginePorts?: number[]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
   const data = process.env.FACTORY_HOME ?? factoryHome();
   const programs = [process.execPath, onPath("git"), o.claudeBin ? (isAbsolute(o.claudeBin) ? o.claudeBin : onPath(o.claudeBin)) : onPath("claude"), o.codexBin ? (isAbsolute(o.codexBin) ? o.codexBin : onPath(o.codexBin)) : onPath("codex")];
   const limit = evaluationLimits();
@@ -325,6 +332,7 @@ export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?:
     ...(o.mirrorDir ? { mirrorDir: o.mirrorDir } : {}),
     ...(o.pushLogDir ? { pushLogDir: o.pushLogDir } : {}),
     ...(o.network ? { network: o.network } : {}),
+    ...(o.enginePorts && o.enginePorts.length > 0 ? { enginePorts: o.enginePorts } : {}),
     ...(o.shared ? { shared: o.shared } : {}),
     ...(o.readOnly ? { readOnly: o.readOnly } : {}),
     ...(o.slots ? { slots: o.slots } : {}),
