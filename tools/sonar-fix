@@ -38,8 +38,9 @@ const develop = env.FACTORY_VAR_DEVELOP_BRANCH || "develop";
 const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
 
 // no hook of the checkout runs: agent-written code may have added one
-const git = (...args) =>
-  execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).trim();
+const gitRaw = (...args) =>
+  execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });
+const git = (...args) => gitRaw(...args).trim();
 const ok = (...args) => {
   try {
     git(...args);
@@ -91,13 +92,58 @@ function resetTo(sha) {
   git("clean", "-fdq");
 }
 
-/** The keys of docs/SONAR_EXCEPTIONS.md at a commit: only what was committed counts. */
+/** The identities of the entries of docs/SONAR_EXCEPTIONS.md at a commit: only what was committed counts. */
 function listedAt(commit) {
   try {
-    return exc.listedKeys(git("show", `${commit}:${exc.EXCEPTIONS_PATH}`));
+    return exc.listedIds(gitRaw("show", `${commit}:${exc.EXCEPTIONS_PATH}`));
   } catch {
     return new Set();
   }
+}
+
+/**
+ * The fingerprint of the flagged code of each item that has a file, by key. `readText` gives the text of a file (it may throw: the item
+ * then has no fingerprint). Not trimmed: the line numbers must stay right.
+ */
+function fingerprintsAt(items, readText) {
+  const texts = new Map();
+  const out = new Map();
+  for (const i of items) {
+    if (!i.file) continue;
+    if (!texts.has(i.file)) {
+      try {
+        texts.set(i.file, readText(i.file));
+      } catch {
+        texts.set(i.file, undefined);
+      }
+    }
+    const text = texts.get(i.file);
+    const fingerprint = text === undefined ? undefined : exc.codeFingerprint(text, i.line);
+    if (fingerprint) out.set(i.key, fingerprint);
+  }
+  return out;
+}
+
+/** The file and the fingerprint of the flagged code of every Medium finding, read at the commit (not trimmed: line numbers must stay right). */
+function codeAt(commit, findings, projectKey) {
+  const texts = new Map();
+  const code = new Map();
+  for (const f of findings) {
+    if (f.severity !== "Medium") continue;
+    const file = exc.repoPath(f.path, projectKey);
+    if (!file) continue;
+    if (!texts.has(file)) {
+      try {
+        texts.set(file, gitRaw("show", `${commit}:${file}`));
+      } catch {
+        texts.set(file, undefined);
+      }
+    }
+    const text = texts.get(file);
+    const fingerprint = text === undefined ? undefined : exc.codeFingerprint(text, f.line);
+    if (fingerprint) code.set(f.key, { file, fingerprint });
+  }
+  return code;
 }
 
 function start() {
@@ -108,16 +154,18 @@ function start() {
   if (mod.orderFindings(findings).length === 0) return skip("there are no findings to fix");
   if (!tested) return skip("develop has no tested commit");
   // a Medium finding that the committed exceptions file lists is not sent again
-  const state = mod.startState(findings, mod.fixSize(env.FACTORY_VAR_SONAR_FIX_SIZE), listedAt(tested));
+  const now = new Date();
+  const two = (n) => String(n).padStart(2, "0");
+  const date = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+  const projectKey = mod.findingsProjectKey(read(join(runDir, "sonar-findings.json")));
+  const state = mod.startState(findings, mod.fixSize(env.FACTORY_VAR_SONAR_FIX_SIZE), listedAt(tested), codeAt(tested, findings, projectKey), date);
   if (!state.items.some((i) => i.state === "open")) return skip("there are no findings to fix");
   // an interrupted start may have left the checkout on its new branch
   if (currentBranch().startsWith("sonar-fix/") && clean()) git("checkout", "-q", develop);
   if (currentBranch() !== develop) return skip("the checkout is not on the develop branch");
   if (!clean()) return skip("the checkout is not clean");
   if (head() !== tested) return skip("the checkout is not at the tested commit");
-  const now = new Date();
-  const two = (n) => String(n).padStart(2, "0");
-  const day = `sonar-fix/${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+  const day = `sonar-fix/${date}`;
   let branch = day;
   for (let n = 2; ok("rev-parse", "-q", "--verify", `refs/heads/${branch}`); n++) branch = `${day}-${n}`;
   mkdirSync(fixDir, { recursive: true });
@@ -131,7 +179,10 @@ function start() {
 }
 
 function batch() {
-  const next = mod.nextBatch(load());
+  const state = load();
+  // an excepted finding is checked again before the batch: a batch of an earlier round may have changed its code
+  const now = fingerprintsAt(state.items.filter((i) => i.state === "excepted"), (file) => gitRaw("show", `${head()}:${file}`));
+  const next = mod.nextBatch(mod.reopenChanged(state, now));
   save(next.state);
   for (const line of next.lines) say(line);
 }
@@ -192,9 +243,9 @@ function writeExceptions(good, agreed) {
   return "";
 }
 
-const committedKeys = () => {
+const committedIds = () => {
   try {
-    return exc.listedKeys(git("show", `HEAD:${exc.EXCEPTIONS_PATH}`));
+    return exc.listedIds(gitRaw("show", `HEAD:${exc.EXCEPTIONS_PATH}`));
   } catch {
     return new Set();
   }
@@ -203,6 +254,16 @@ const committedKeys = () => {
 function guard() {
   const { good } = onFixBranch();
   let state = load();
+  const agreedNow = mod.agreedExceptions(state);
+  if (agreedNow.length > 0) {
+    // the flagged code as this round left it: an agreed claim on code this round changed is not written
+    const top = git("rev-parse", "--show-toplevel");
+    const now = fingerprintsAt(agreedNow.map((e) => ({ key: e.key, file: e.path, line: e.line })), (file) => readFileSync(join(top, file), "utf8"));
+    if (mod.staleAgreed(agreedNow, now).length > 0) {
+      state = mod.refuseAgreed(state, "the flagged code changed in this round");
+      save(state);
+    }
+  }
   if (mod.agreedExceptions(state).length > 0) {
     const why = writeExceptions(good, mod.agreedExceptions(state));
     if (why) {
@@ -230,8 +291,8 @@ function guard() {
   if (agreed.length > 0) git("add", "-f", "--", exc.EXCEPTIONS_PATH);
   if (!ok("diff", "--cached", "--quiet")) git(...identity(), "commit", "-q", "--no-verify", "-m", `SonarQube fix, round ${state.round}`);
   // an agreed finding counts only when its entry is in the candidate commit
-  const have = committedKeys();
-  if (!agreed.every((e) => have.has(e.key))) {
+  const have = committedIds();
+  if (!agreed.every((e) => have.has(exc.exceptionId(e)))) {
     resetTo(good);
     save(mod.afterGuard(mod.refuseAgreed(state, "the entry is not in the commit"), false, "SONAR GUARD: refused — the exceptions file is not part of the fix").state);
     return say("SONAR FIX: sent back — the entries of the exceptions file are not in the commit");
