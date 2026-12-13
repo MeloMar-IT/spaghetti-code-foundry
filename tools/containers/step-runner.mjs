@@ -6,6 +6,7 @@
 //   step-runner.mjs step <id> [requestsDir resultsDir [secretsDir]]   runs one step and exits with its code (in the container, by `docker exec`)
 //   step-runner.mjs cancel <id> [resultsDir]                   stops the step's process group (in the container, by `docker exec`)
 //   step-runner.mjs credentials [dir]                          writes the run's credentials, read from stdin (in the container)
+//   step-runner.mjs check <tool,...> [folder...]               checks that the image has the tools (fixed names), exit 1 names the missing ones (#1465)
 //   step-runner.mjs relay <requestsDir> <resultsDir> <id> [stdoutBytes stderrBytes]   the relay (on the server; one per step; the byte
 //                                                              counts are what an earlier relay copied: a step that went on through a restart, #1467)
 //
@@ -16,9 +17,9 @@
 // `<id>.end` (the step is over) and it never decides the exit code: it returns 0, or 125 when the copy is not complete and safe.
 // Everything the container wrote is untrusted: the relay reads plain files only, and any doubt fails the step (125).
 import { spawn } from "node:child_process";
-import { closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startRunDocker } from "./run-docker.mjs";
 
@@ -697,8 +698,44 @@ export function parseOffset(text) {
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
+/** The tools a run may need (#1465): a copy of RUN_TOOLS in src/containers/requests.ts (a test compares them). */
+export const RUN_TOOLS = Object.freeze(["claude", "codex", "git", "gh"]);
+/** Where a step looks for a program: the step's PATH (CONTAINER_PATH in src/containers/run-steps.ts; a test compares them). */
+export const TOOL_DIRS = Object.freeze(["/usr/local/bin", "/usr/bin", "/bin"]);
+const CHECK_USAGE = "usage: step-runner.mjs check <tool,...> [absolute folder...]  (tools: claude, codex, git, gh)\n";
+
+/** A program this user can run: a file (after following links) with the execute permission. */
+function isProgram(path) {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Checks that the run image has the tools in `list` (comma-separated names from RUN_TOOLS, nothing else) in the step's PATH
+ * folders (#1465). Never throws. code 0: all there; 1: stdout names each missing tool on its own line; 2: a usage error.
+ */
+export function checkTools(list, dirs = TOOL_DIRS) {
+  const usage = { code: 2, stdout: "", stderr: CHECK_USAGE };
+  if (typeof list !== "string" || !Array.isArray(dirs) || dirs.length > 8 || dirs.some((d) => typeof d !== "string" || !isAbsolute(d))) return usage;
+  const names = list.split(",");
+  if (names.length > RUN_TOOLS.length || new Set(names).size !== names.length || names.some((n) => !RUN_TOOLS.includes(n))) return usage;
+  const missing = names.filter((n) => !dirs.some((d) => isProgram(join(d, n))));
+  return { code: missing.length > 0 ? 1 : 0, stdout: missing.map((n) => `${n}\n`).join(""), stderr: "" };
+}
+
 async function main(argv) {
   const [mode, a, b, c, d, e] = argv;
+  if (mode === "check") {
+    const r = checkTools(a, argv.length > 2 ? argv.slice(2) : undefined); // no folders given: the step's PATH
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    return r.code;
+  }
   if (mode === "credentials") {
     // the service pipes the run's credentials in on stdin (never an argument); nothing is printed but a fixed text on failure
     const chunks = [];
@@ -757,7 +794,7 @@ async function main(argv) {
     }
     return relayStep({ requestsDir: a, resultsDir: b, id: c, stdout: process.stdout, stderr: process.stderr, signal: controller.signal, ...(from ? { from } : {}) });
   }
-  process.stderr.write("usage: step-runner.mjs serve <seconds> | step <id> | cancel <id> | credentials [dir] | relay <requestsDir> <resultsDir> <id> [stdoutBytes stderrBytes]\n");
+  process.stderr.write("usage: step-runner.mjs serve <seconds> | step <id> | cancel <id> | credentials [dir] | check <tool,...> | relay <requestsDir> <resultsDir> <id> [stdoutBytes stderrBytes]\n");
   return 2;
 }
 

@@ -44,6 +44,10 @@ export function isEgressHost(s: string): boolean {
   return name.split(".").every((l) => HOST_LABEL.test(l));
 }
 
+/** The tools a run container may be checked for (#1465): a fixed list, never free text. tools/containers/step-runner.mjs keeps a copy; a test compares them. */
+export const RUN_TOOLS = ["claude", "codex", "git", "gh"] as const;
+export type RunTool = (typeof RUN_TOOLS)[number];
+
 /** Only a run id (and `lines` for `logs`, `credentials` and `hosts` for `start`). No other field is allowed: the service builds every Docker argument itself. */
 export const ContainerRequestSchema = z.discriminatedUnion("op", [
   z
@@ -59,6 +63,13 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
       docker: z.literal(true).optional(),
       /** The hosts the run's egress proxy lets through (#1468); without it the proxy allows nothing. */
       hosts: z.array(z.string().max(260).refine(isEgressHost)).max(MAX_EGRESS_HOSTS).optional(),
+      /** The tools the run needs (#1465): the service checks that the run image has them and refuses the start when one is missing. Absent: no check. */
+      tools: z
+        .array(z.enum(RUN_TOOLS))
+        .min(1)
+        .max(RUN_TOOLS.length)
+        .refine((list) => new Set(list).size === list.length)
+        .optional(),
       /** The version of the server (#1461): the service refuses when it runs another one, so it never uses another release's run image. Absent: an old engine. */
       serverVersion: z.string().max(50).regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/).optional(),
     })

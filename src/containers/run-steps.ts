@@ -13,8 +13,8 @@ import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js"
 import { containerRequest } from "./client.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
-import { IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, releaseVersion } from "./run-image.js";
-import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunCredential, type StepState } from "./requests.js";
+import { IMAGE_MISSING_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED, VERSION_MISMATCH_ERROR, releaseVersion } from "./run-image.js";
+import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunCredential, type RunTool, type StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
 const heldCredentials = new Map<string, readonly string[]>();
@@ -147,6 +147,8 @@ export interface StartDeps {
   docker?: boolean;
   /** The hosts the run's proxy lets through (#1468); sent with the start. Without it the proxy allows nothing. */
   hosts?: string[];
+  /** The tools the run needs (#1465); the service checks that the run image has them. */
+  tools?: readonly RunTool[];
   /** The step that the resumed run starts at, and the keeper of the step in flight (#1467): a step kept through a restart is reused. */
   resumeAt?: string;
   keeper?: StepKeeper;
@@ -263,13 +265,13 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   };
   try {
     const serverVersion = releaseVersion();
-    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
   } catch (e) {
     await undo();
     if (d.signal?.aborted) throw new Error("cancelled while the run container started");
     // the image is missing or the service is of another version: the text says what to do, not "start the service"
-    if (message(e).startsWith(IMAGE_MISSING_ERROR) || message(e).startsWith(VERSION_MISMATCH_ERROR)) throw new Error(message(e));
+    if ([IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED].some((p) => message(e).startsWith(p))) throw new Error(message(e));
     throw fail(`the run container could not be started: ${message(e)}`);
   }
   // the step runner writes `ready` first thing; an old service would start a container without it

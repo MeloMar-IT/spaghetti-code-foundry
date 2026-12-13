@@ -1,6 +1,6 @@
 // The credentials a run container gets (#1452): which ones, from where, and that no value reaches a line. Unit tests: every source is injected.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type CredentialDeps, flowAgentTargets, releaseRunCredentials, runCredentials } from "../src/containers/credentials.js";
+import { type CredentialDeps, flowAgentTargets, releaseRunCredentials, runCredentials, runTools } from "../src/containers/credentials.js";
 import { redactText } from "../src/credentials/redact.js";
 import { containerSignInEnv } from "../src/engine/short-env.js";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -176,5 +176,27 @@ describe("the lines and the hidden values", () => {
     expect(redactText(`token ${GH} end`)).not.toContain(GH);
     releaseRunCredentials("r1");
     expect(redactText(`token ${GH} end`)).toContain(GH);
+  });
+});
+
+describe("the tools the run image must have (#1465)", () => {
+  const tools = (over: Partial<Parameters<typeof runTools>[0]> = {}) => runTools({ flow: CLAUDE, config: cfg(), repo: "/repo", load, ...over });
+
+  it("is git and gh for a shell-only flow, and adds the agent a step uses", () => {
+    expect(tools({ flow: SHELL })).toEqual(["git", "gh"]);
+    expect(tools({ flow: CLAUDE })).toEqual(["claude", "git", "gh"]);
+    expect(tools({ flow: CODEX })).toEqual(["codex", "git", "gh"]);
+  });
+
+  it("counts a sub-flow and a fallback", () => {
+    expect(tools({ flow: flow("  - {id: a, type: flow, flow: codex}") })).toEqual(["codex", "git", "gh"]);
+    expect(tools({ config: cfg({ router: { fallback: ["codex"] } }) })).toEqual(["claude", "codex", "git", "gh"]);
+  });
+
+  it("asks for git and gh only when the walk fails", () => {
+    const broken = (): never => {
+      throw new Error("cannot load");
+    };
+    expect(tools({ flow: flow("  - {id: a, type: flow, flow: codex}"), load: broken })).toEqual(["git", "gh"]);
   });
 });

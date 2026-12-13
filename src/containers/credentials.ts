@@ -7,7 +7,7 @@ import type { ContainerRepoToken } from "../engine/repo-broker.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow } from "../flow/schema.js";
 import { inheritedEnv } from "../steps/process.js";
-import { CREDENTIAL_VALUE, MAX_CREDENTIALS, type RunCredential } from "./requests.js";
+import { CREDENTIAL_VALUE, MAX_CREDENTIALS, RUN_TOOLS, type RunCredential, type RunTool } from "./requests.js";
 import { holdRunCredentials } from "./run-steps.js";
 
 export { releaseRunCredentials } from "./run-steps.js";
@@ -107,6 +107,21 @@ function signInOf(t: Target, d: CredentialDeps, env: NodeJS.ProcessEnv): { value
     if (v) values.push(v);
   }
   return { values };
+}
+
+/**
+ * The tools the run image must have (#1465): `git` and `gh` always, `claude` and `codex` when an agent target of the flow uses them
+ * (the same walk as the credentials: sub-flows, every router visit and the fallbacks). Never throws: when the walk fails, only
+ * `git` and `gh` are asked for.
+ */
+export function runTools(d: Pick<CredentialDeps, "flow" | "config" | "repo" | "roles" | "load">): RunTool[] {
+  const wanted = new Set<string>(["git", "gh"]);
+  try {
+    for (const t of flowAgentTargets(d.flow, d.config, d.repo, d.load ?? loadFlow, d.roles)) wanted.add(t.agent);
+  } catch {
+    // the walk failed: the run still needs git and gh
+  }
+  return RUN_TOOLS.filter((t) => wanted.has(t));
 }
 
 /**

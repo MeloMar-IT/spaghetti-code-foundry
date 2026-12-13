@@ -11,14 +11,14 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, imageInspectArgs, checkCacheMounts, checkRunMounts, containerName, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, imageInspectArgs, checkCacheMounts, checkRunMounts, containerName, checkToolsArgs, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import type { KeptDockerExec } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
-import { containerImageRefusal, imageMissingText, releaseVersion, runImageOf, versionMismatchText } from "./run-image.js";
+import { TOOLS_UNCHECKED, containerImageRefusal, imageMissingText, releaseVersion, runImageOf, toolMissingText, versionMismatchText } from "./run-image.js";
 import { PackageCache } from "./package-cache.js";
-import { type ContainerResponse, type RunCredential, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
+import { type ContainerResponse, type RunCredential, type RunTool, type StepState, ContainerRequestSchema, STEP_LOST_ERROR, MAX_REQUEST_BYTES, containersSocket, stepStatesDir } from "./requests.js";
 
 /**
  * The container service (#1450): the only part of the Foundry that talks to Docker. It listens on a Unix socket (mode 0600
@@ -270,13 +270,39 @@ async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: strin
   const args = credentialsArgs(o.installId, runId, o.uid ?? 0, o.gid ?? 0);
   const r = await run(st, o, args, OP_TIMEOUT_MS, JSON.stringify(credentials));
   if (r.code === 0 && !r.timedOut) return undefined;
+  await removeStarted(o, st, runId, name, networkCreated);
+  o.log(`could not give the credentials to the container of run ${runId}`);
+  return refuse(CREDENTIALS_FAILED);
+}
+
+/** Removes a container that must not run (a failed credentials write or tools check), with its proxy and, when this start made it, its network. */
+async function removeStarted(o: ServiceOptions, st: ServiceState, runId: string, name: string, networkCreated: boolean): Promise<void> {
   const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
   if (rm.code === 0 && !rm.timedOut) {
     disarm(st, runId);
     await undoPrepared(callOf(o, st), o.installId, runId, networkCreated, o.log); // the proxy goes with the container; the network when this start made it
   }
-  o.log(`could not give the credentials to the container of run ${runId}`);
-  return refuse(CREDENTIALS_FAILED);
+}
+
+/**
+ * Checks that the run image has the tools the run needs (#1465): the step runner's `check` mode, run in the container. Exit 0 is
+ * ok. Exit 1 must name only requested tools (one per line); then the start is refused with those names, which come from this
+ * server's own list. Any other outcome is a fixed "could not be checked". What the container wrote is never repeated.
+ * The container is removed on every refusal.
+ */
+async function checkRunTools(o: ServiceOptions, st: ServiceState, runId: string, name: string, required: RunTool[] | undefined, networkCreated: boolean): Promise<ContainerResponse | undefined> {
+  if (!required || required.length === 0) return undefined;
+  const r = await run(st, o, checkToolsArgs(o.installId, runId, required, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
+  if (r.code === 0 && !r.timedOut) return undefined;
+  let text = TOOLS_UNCHECKED;
+  if (r.code === 1 && !r.timedOut) {
+    const lines = r.stdout.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+    const valid: readonly string[] = required;
+    if (lines.length > 0 && lines.every((l) => valid.includes(l))) text = toolMissingText(required.filter((t) => lines.includes(t)));
+  }
+  await removeStarted(o, st, runId, name, networkCreated);
+  o.log(`run ${runId}: ${text}`);
+  return refuse(text);
 }
 
 const PROXY_DOWN_STATES = new Set(["created", "exited", "dead", "paused", "restarting", "removing"]);
@@ -294,7 +320,7 @@ async function proxyState(o: ServiceOptions, st: ServiceState, runId: string): P
   return PROXY_DOWN_STATES.has(status) ? "down" : "unknown";
 }
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string): Promise<ContainerResponse> {
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string, requiredTools?: RunTool[]): Promise<ContainerResponse> {
   const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
@@ -312,7 +338,8 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     if (proxy === "unknown") return refuse("the state of the run's proxy could not be read; the run container is left as it is");
     if (proxy === "running") {
       if (runState(st, runId).armedId !== have.id) arm(o, st, runId, name, have.id, have.deadline ?? now(), 1);
-      const failed = await giveCredentials(o, st, runId, name, credentials, true);
+      // a running container is checked again: nothing proves that an earlier check of these tools passed
+      const failed = (await giveCredentials(o, st, runId, name, credentials, true)) ?? (await checkRunTools(o, st, runId, name, requiredTools, true));
       return failed ?? { ok: true, state: "running" };
     }
     disarm(st, runId);
@@ -380,8 +407,10 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   arm(o, st, runId, name, id, deadline);
   const failed = await giveCredentials(o, st, runId, name, credentials, prepared.networkCreated);
   if (failed) return failed;
+  const unchecked = await checkRunTools(o, st, runId, name, requiredTools, prepared.networkCreated);
+  if (unchecked) return unchecked;
   // the ids only (a fixed, checked pattern), never a value
-  o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}`);
+  o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}${requiredTools?.length ? `, checked ${requiredTools.join(", ")}` : ""}`);
   o.onEvent?.({ kind: "started", runId });
   return { ok: true, state: "running" };
 }
@@ -587,7 +616,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
   const req = parsed.data;
   switch (req.op) {
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "status":

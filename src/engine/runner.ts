@@ -15,7 +15,7 @@ import { loadConfig, loadRepoVars, type Config } from "../config.js";
 import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
-import { releaseRunCredentials, runCredentials } from "../containers/credentials.js";
+import { releaseRunCredentials, runCredentials, runTools } from "../containers/credentials.js";
 import { runEgressHosts } from "../containers/hosts.js";
 import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
@@ -749,8 +749,11 @@ async function drive(
           ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts })
           : undefined;
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
+        // the tools the run needs: the service checks the run image for them before the first step (#1465)
+        const tools = summary.flowDef ? runTools({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary) }) : undefined;
         const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...opts.containerStart });
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...(tools ? { tools } : {}), ...opts.containerStart });
+        if (tools) log(`· run container: the run image has ${tools.join(", ")}`);
       } catch (e) {
         // a kept step that could not be looked up, or a restart during the lookup: the container and the record stay, and the run is
         // interrupted as by a restart, so the next resume (and the sweep) find the step still there (#1467)
@@ -759,6 +762,7 @@ async function drive(
           return finish(summary, opts, config, { outcome: "failed", reason: RESTART_INTERRUPTED, next: summary.state.next, lastOutput: "" });
         }
         if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
+        log(`! ${(e as Error).message}`);
         return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
       }
       engine.container = box;
