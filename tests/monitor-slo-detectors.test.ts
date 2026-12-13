@@ -216,27 +216,45 @@ describe("repeated-tool-denial", () => {
 describe("abnormal-output", () => {
   const samples = (tokens: number[], over: Partial<StepVisit> = {}) => measured({ visits: tokens.map((t) => visit({ tokensOut: t, ...over })) });
   const base = [4000, 4000, 4000, 4000, 4000];
-  it("finds a visit above factor × median and above the least tokens", () => {
-    const f = find("abnormal-output", { measures: [samples([...base, 25000])] });
+  it("finds a step with 2 visits above factor × median and above the least tokens", () => {
+    const f = find("abnormal-output", { measures: [samples([...base, 25000, 25000])] });
     expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ fingerprint: "abnormal-output|acme/app|issue-gitflow|build", severity: "minor", about: "project", repo: "acme/app", evidence: { counts: { visits: 1, largest_tokens: 25000, median_tokens: 4000 } } });
-    expect(find("abnormal-output", { measures: [samples([...base, 20000])] })).toEqual([]);
+    expect(f[0]).toMatchObject({ fingerprint: "abnormal-output|acme/app|issue-gitflow|build", severity: "minor", about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 25000, median_tokens: 4000 } } });
+    expect(find("abnormal-output", { measures: [samples([...base, 20000, 20000])] })).toEqual([]);
+    expect(find("abnormal-output", { measures: [samples([...base, 25000, 20000])] })).toEqual([]);
+  });
+  it("does not report one large visit, as for address_review_1 in #1477", () => {
+    const one = [10107, 10107, 10107, 10107, 10107, 50827];
+    expect(find("abnormal-output", { measures: [samples(one, { step: "address_review_1" })] })).toEqual([]);
+    const f = find("abnormal-output", { measures: [samples([...one, 50827], { step: "address_review_1" })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "abnormal-output|acme/app|issue-gitflow|address_review_1", severity: "minor", about: "project", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107 } } });
   });
   it("needs more than the least tokens, enough samples and the window", () => {
-    expect(find("abnormal-output", { measures: [samples([1000, 1000, 1000, 1000, 1000, 15000])] })).toEqual([]);
-    expect(find("abnormal-output", { measures: [samples([4000, 4000, 4000, 25000])] })).toEqual([]);
-    const old = samples([...base, 25000]);
+    expect(find("abnormal-output", { measures: [samples([1000, 1000, 1000, 1000, 1000, 15000, 15000])] })).toEqual([]);
+    const few = withConfig({ abnormal_output: { min_samples: 8 } });
+    expect(find("abnormal-output", { config: few, measures: [samples([...base, 25000, 25000])] })).toEqual([]);
+    expect(find("abnormal-output", { config: few, measures: [samples([...base, 4000, 25000, 25000])] })).toHaveLength(1);
+    const old = samples([...base, 25000, 25000]);
     old.visits[5]!.at = at(25 * HOUR);
     expect(find("abnormal-output", { measures: [old] })).toEqual([]);
   });
   it("ignores visits without tokens, takes the median across repositories and reports per repository", () => {
-    const m = samples([...base, 25000]);
+    const m = samples([...base, 25000, 25000]);
     m.visits.push(visit({ tokensOut: undefined }));
     expect(find("abnormal-output", { measures: [m] })).toHaveLength(1);
-    const a = samples([4000, 4000, 4000]);
-    const b = measured({ repo: "acme/other", visits: [4000, 4000, 25000].map((t) => visit({ tokensOut: t, repo: "acme/other" })) });
-    const f = find("abnormal-output", { measures: [a, b] });
+    const other = (tokens: number[]) => measured({ repo: "acme/other", visits: tokens.map((t) => visit({ tokensOut: t, repo: "acme/other" })) });
+    expect(find("abnormal-output", { measures: [samples([4000, 4000, 4000, 25000]), other([4000, 4000, 25000])] })).toEqual([]);
+    const f = find("abnormal-output", { measures: [samples([4000, 4000, 4000]), other([4000, 25000, 25000])] });
     expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/other|issue-gitflow|build"]);
+  });
+  it("says in its threshold and description that it needs 2 visits in one repository", () => {
+    const info = detectorInfo(config).find((d) => d.name === "abnormal-output");
+    expect(info?.slo?.threshold).toContain("in at least 2 visits in one repository");
+    const d = SLO_DETECTORS.find((x) => x.name === "abnormal-output")?.description ?? "";
+    expect(d).toContain("At least 2 visits");
+    expect(d.length).toBeLessThanOrEqual(240);
+    expect(d.split(/\. /)).toHaveLength(2);
   });
   it("makes nothing from missing data", () => {
     expect(find("abnormal-output")).toEqual([]);
