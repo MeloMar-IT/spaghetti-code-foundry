@@ -449,13 +449,17 @@ describe("files", () => {
         expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 2, p95_minutes: 120, slowest_minutes: 120 });
       }
       const missing = specs({ full: 3 }).map((s) => ({ ...s, testRunsMissing: true }));
-      expect(find("step-latency-p95", { measures: await buildVisits(missing) })).toHaveLength(1);
+      expect(find("step-latency-p95", { measures: await buildVisits(missing) })).toEqual([]);
     });
 
     it("measures a visit with an unknown or bad test count on its whole working time (#1474)", async () => {
-      const bad = [{ testRuns: { full: 3 }, testRunsMissing: true }, {}, { testRuns: {} }, { testRuns: { below: 3 } }, { testRuns: { full: "3" } }, { testRuns: { full: 2.5 } }, { testRuns: { full: -1 } }];
+      const bad = [{}, { testRuns: {} }, { testRuns: { below: 3 } }, { testRuns: { full: "3" } }, { testRuns: { full: 2.5 } }, { testRuns: { full: -1 } }];
       expect(minutesOf(await buildVisits(bad))).toEqual(bad.map(() => 120));
       expect(minutesOf(await buildVisits([{ testRuns: { full: 2 } }]))).toEqual([60]);
+      // an unrecorded count gives no time sample at all; a failed visit keeps its whole time
+      const unrecorded = await buildVisits([{ testRuns: { full: 3 }, testRunsMissing: true }]);
+      expect(unrecorded[0]!.visits.map((v) => v.durationMs)).toEqual([undefined]);
+      expect(minutesOf(await buildVisits([{ ok: false, testRunsMissing: true }]))).toEqual([120]);
     });
 
     it("leaves out slot waits before it divides, and keeps the real end (#1474)", async () => {
