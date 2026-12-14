@@ -30,6 +30,8 @@ steps:
     allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm *)", "Bash(npx *)", "Bash(git diff*)"]
     prompt: |
       A reviewer requested changes. Address every point:
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.review.output}}
     on_success: review

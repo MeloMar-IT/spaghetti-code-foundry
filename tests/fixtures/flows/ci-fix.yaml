@@ -75,6 +75,7 @@ steps:
       CI is failing on the default branch. Find the root cause and fix it with the smallest
       correct change. Do not disable, skip or loosen tests or checks. Use `git log` to see which
       recent commits could have caused it.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.ci_logs.output}}
 
@@ -146,6 +147,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       The tests failed. Fix the code so they pass (change tests only if they are wrong).
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
       Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
       `https://example.invalid/...` or clearly fake placeholders.
 
@@ -193,6 +196,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       A reviewer requested changes. Address every point:
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.review.output}}
     on_success: run_tests
@@ -263,6 +268,8 @@ steps:
     prompt: |
       CI failed on this branch. Find the cause in the output below and fix the code.
       Do not disable or skip checks.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.wait_ci.output}}
     on_success: push_ci_fix

@@ -13,7 +13,11 @@ export const LINE_MAX = 200;
 export const LINE_MIN = 10;
 /** A line may not copy this many words in a row from a finding message or from the diff. */
 export const COPY_RUN = 6;
+/** The most new rules one batch hands to the agents. */
 export const CANDIDATES_MAX = 20;
+/** The most batches of one run: the fix loop fixes at most 150 findings (3 rounds of 50), so every rule it fixed has a place. */
+export const LEARN_BATCHES_MAX = 8;
+const NEW_RULES_MAX = CANDIDATES_MAX * LEARN_BATCHES_MAX;
 export const SIZE_DEFAULT = 30;
 export const SIZE_MAX = 100;
 /** The instruction file the section goes to is not read when it is larger. */
@@ -101,11 +105,12 @@ const render = (rules: readonly LearnedRule[]): string => [RULES_BEGIN, RULES_HE
 
 /**
  * The file with the changes in the section; the text outside the section is never touched. A known rule only gets a higher count.
- * Undefined when the section is broken. Without a change the file is returned as it is.
+ * `doc` is undefined when the section is broken; without a change the file is returned as it is. `added` and `dropped` are the new
+ * rules inside and outside the section, from the same ranking (after the counts went up) that the section is written from.
  */
-export function withRules(file: string, changes: readonly RuleChange[], size: number): string | undefined {
+export function sectionWithRules(file: string, changes: readonly RuleChange[], size: number): { doc: string | undefined; added: string[]; dropped: string[] } {
   const section = parseRulesSection(file);
-  if (section.state === "broken") return undefined;
+  if (section.state === "broken") return { doc: undefined, added: [], dropped: [] };
   const existing = section.state === "ok" ? section.rules : [];
   const counted = new Map(existing.map((r) => [r.rule, { ...r }]));
   const added = new Map<string, LearnedRule>();
@@ -114,11 +119,18 @@ export function withRules(file: string, changes: readonly RuleChange[], size: nu
     if (known) known.count += c.add;
     else if (c.text !== undefined && !added.has(c.rule)) added.set(c.rule, { rule: c.rule, text: c.text, count: c.add });
   }
-  if (changes.length === 0 || (section.state === "none" && added.size === 0)) return file;
-  const ranked = rankRules([...counted.values()], [...added.values()], size).kept;
-  if (section.state === "ok") return file.slice(0, section.start) + render(ranked) + file.slice(section.end);
+  if (changes.length === 0 || (section.state === "none" && added.size === 0)) return { doc: file, added: [], dropped: [] };
+  const ranked = rankRules([...counted.values()], [...added.values()], size);
+  const inside = ranked.kept.map((r) => r.rule).filter((r) => added.has(r));
+  const outside = ranked.dropped.filter((r) => added.has(r));
+  if (section.state === "ok") return { doc: file.slice(0, section.start) + render(ranked.kept) + file.slice(section.end), added: inside, dropped: outside };
   const lead = file === "" ? "" : file.endsWith("\n") ? "\n" : "\n\n";
-  return `${file}${lead}${render(ranked)}\n`;
+  return { doc: `${file}${lead}${render(ranked.kept)}\n`, added: inside, dropped: outside };
+}
+
+/** The file of `sectionWithRules`. */
+export function withRules(file: string, changes: readonly RuleChange[], size: number): string | undefined {
+  return sectionWithRules(file, changes, size).doc;
 }
 
 export interface RuleToLearn {
@@ -130,7 +142,7 @@ export interface RuleToLearn {
 }
 
 export interface LearnPlan {
-  /** New rules, highest count first, at most `CANDIDATES_MAX`. */
+  /** Every new rule, highest count first; they are learned in batches (see `learnBatch`). */
   candidates: RuleToLearn[];
   /** Rules that are in the section already: their counts go up. */
   bumps: { rule: string; add: number }[];
@@ -165,16 +177,76 @@ export function rulesToLearn(fixed: readonly SonarListedFinding[], known: readon
     fresh.push({ rule, count: findings.length, description, findings });
   }
   fresh.sort((a, b) => b.count - a.count || plain(a.rule, b.rule));
-  // The findings of these rules are fixed already, so a later daily run does not see them again: the output says so.
-  for (const r of fresh.slice(CANDIDATES_MAX)) skipped.push({ rule: r.rule, why: `more than ${CANDIDATES_MAX} new rules in one run; this rule is not learned` });
-  return { candidates: fresh.slice(0, CANDIDATES_MAX), bumps, skipped };
+  // Only the accepted lines are cut to the section size, at the end: a refused line leaves its place to a later rule (#1488).
+  for (const r of fresh.slice(NEW_RULES_MAX)) skipped.push({ rule: r.rule, why: `more than ${NEW_RULES_MAX} new rules in one run; this rule is not learned` });
+  return { candidates: fresh.slice(0, NEW_RULES_MAX), bumps, skipped };
 }
 
-/** The rules that fit in the section once the size limit is applied to the accepted lines. */
-export function acceptedWithinSize(existing: readonly LearnedRule[], accepted: readonly LearnedRule[], size: number): { kept: LearnedRule[]; dropped: string[] } {
-  const r = rankRules(existing, accepted, size);
-  const added = new Set(accepted.map((a) => a.rule));
-  return { kept: r.kept.filter((k) => added.has(k.rule)), dropped: r.dropped.filter((d) => added.has(d)) };
+/**
+ * The next batch: the first `CANDIDATES_MAX` candidates that were not tried yet. `index` counts from 1, `total` is the number of
+ * batches of the run, `left` is how many candidates are still untried after this batch.
+ */
+export function learnBatch(candidates: readonly RuleToLearn[], tried: ReadonlySet<string>): { batch: RuleToLearn[]; index: number; total: number; left: number } {
+  const untried = candidates.filter((c) => !tried.has(c.rule));
+  const batch = untried.slice(0, CANDIDATES_MAX);
+  return {
+    batch,
+    index: Math.floor((candidates.length - untried.length) / CANDIDATES_MAX) + 1,
+    total: Math.ceil(candidates.length / CANDIDATES_MAX),
+    left: untried.length - batch.length,
+  };
+}
+
+/** What the earlier batches of this run gave. Only tools/sonar-fix writes it, into the run folder. */
+export interface LearnProgress {
+  /** The last good commit of the fix loop that the batches learn from. */
+  good: string;
+  /** The place in the run history of the `sonar_learn` visit whose batch was saved last. */
+  learnRan: number;
+  tried: string[];
+  accepted: LearnedRule[];
+  notes: string[];
+}
+
+export const PROGRESS_FILE = "learn.json";
+const NOTES_KEPT = 500;
+const NOTE_MAX = 300;
+
+export const progressContent = (p: LearnProgress): string =>
+  `${JSON.stringify({ version: 1, ...p, notes: p.notes.slice(0, NOTES_KEPT).map((n) => n.slice(0, NOTE_MAX)) })}\n`;
+
+/** An accepted line as read back: it passes the code checks again. */
+function acceptedRule(v: unknown): LearnedRule | undefined {
+  if (!isSonarObject(v)) return undefined;
+  const { rule, text, count } = v;
+  if (!isRuleKey(rule) || typeof text !== "string" || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return undefined;
+  const checked = checkRuleLine(text, []);
+  return checked.ok ? { rule, text: checked.text, count } : undefined;
+}
+
+/** `none`: there is no progress for this good commit. `broken`: the file cannot be trusted. */
+export function parseProgress(text: string, good: string): LearnProgress | "none" | "broken" {
+  if (text === "") return "none";
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch {
+    return "broken";
+  }
+  if (!isSonarObject(doc) || doc.version !== 1 || typeof doc.good !== "string") return "broken";
+  if (doc.good !== good) return "none";
+  const { learnRan, tried, accepted, notes } = doc;
+  if (typeof learnRan !== "number" || !Number.isSafeInteger(learnRan) || learnRan < 0) return "broken";
+  if (!Array.isArray(tried) || tried.length > NEW_RULES_MAX || !tried.every(isRuleKey)) return "broken";
+  if (!Array.isArray(accepted) || accepted.length > NEW_RULES_MAX) return "broken";
+  if (!Array.isArray(notes) || notes.length > NOTES_KEPT || !notes.every((n): n is string => typeof n === "string" && n.length <= NOTE_MAX)) return "broken";
+  const rules: LearnedRule[] = [];
+  for (const raw of accepted as unknown[]) {
+    const r = acceptedRule(raw);
+    if (!r) return "broken";
+    rules.push(r);
+  }
+  return { good, learnRan, tried, accepted: rules, notes };
 }
 
 /** Control characters, the soft hyphen, and the characters that are invisible or turn the text direction (as code points, so that no raw one is in this file). */

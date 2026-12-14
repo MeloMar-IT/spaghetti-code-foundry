@@ -145,6 +145,13 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
   console.log(`wrote ${dir}/${name}.yaml (${flow.steps.length} steps)`);
 }
 
+/**
+ * The sentence every coding step that starts its own session gets about the learned SonarQube rules (#1488). The blocks/*.yaml coders
+ * have the same sentence. A step that continues a coding session (`resume`) has it from there.
+ */
+const SONAR_RULES_FOLLOW =
+  'If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.';
+
 const ticketStart = () => {
   const s = steps("github-repo", "pull-ticket", "pull-repo", "plan", "push-plan", "code", "run-tests", "code-review");
   // After someone answers the questions, re-read the ticket and plan again.
@@ -337,6 +344,7 @@ write("pr-feedback", {
         "CI is failing on the default branch. Find the root cause and fix it with the smallest",
         "correct change. Do not disable, skip or loosen tests or checks. Use `git log` to see which",
         "recent commits could have caused it.",
+        SONAR_RULES_FOLLOW,
         "",
         "{{steps.ci_logs.output}}",
         "",
@@ -381,6 +389,7 @@ write("pr-feedback", {
         "",
         "{{task}}",
         "",
+        SONAR_RULES_FOLLOW,
         "Keep the change focused and safe to merge. If nothing needs to be done, change nothing",
         "and answer with exactly: NOTHING_TO_DO",
         "Otherwise finish with a short summary of what you changed and why.",
@@ -1764,6 +1773,7 @@ const STORY_DEVELOP = {};
         "",
         FOLLOW_PLAN,
         "Follow the repository's CLAUDE.md conventions.",
+        `- ${SONAR_RULES_FOLLOW}`,
         "- Add or update tests for everything you change.",
         `- ${FIXTURE_RULE}`,
         "- Do not add new dependencies. Do not change: {{vars.forbidden_paths}}",
@@ -2955,6 +2965,7 @@ const STORY_DEVELOP = {};
       "{{steps.pull_ticket.output}}",
       "",
       "Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.",
+      SONAR_RULES_FOLLOW,
       "Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run",
       "git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).",
       "A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.",
@@ -3877,6 +3888,7 @@ const SONAR_FIX_STEPS = [
       "Never write that line for a Blocker, High or Low finding. Do not edit docs/SONAR_EXCEPTIONS.md: the Foundry writes it.",
       "",
       "Rules:",
+      `- ${SONAR_RULES_FOLLOW}`,
       "- Fix the cause. The behaviour of the program stays the same.",
       "- Do not silence SonarQube: no NOSONAR or other suppression comment, no change to the scanner's settings or exclusions.",
       "- Do not delete, skip or weaken a test.",
@@ -3998,9 +4010,11 @@ const SONAR_FIX_STEPS = [
   // CLAUDE.md (or AGENTS.md). sonar_learn works out the data and is visited twice (as sonar_fix_claims is): before Claude writes, and
   // after, when it runs the code checks on the lines. Codex checks them; sonar_learn_commit works everything out again from the state and
   // commits the section on the fix branch, where sonar_fix_end and the delivery take it as the last good commit. Failures learn nothing.
+  // More than 20 new rules go in batches (#1488): sonar_learn_commit sends each batch but the last back to sonar_learn, and only the last
+  // visit commits. The visit limits are for LEARN_BATCHES_MAX (8, src/sonar-learn.ts) batches.
   sonarFixShell("sonar_learn", {
     description: "Which fixed rules are new for the section of learned rules; run the code checks on Claude's lines",
-    max_visits: 2,
+    max_visits: 16, // LEARN_BATCHES_MAX * 2
     routes: [
       { if: "^SONAR LEARN: (skip|nothing)", goto: "sonar_fix_end" },
       { if: "^SONAR LEARN: commit", goto: "sonar_learn_commit" },
@@ -4013,7 +4027,7 @@ const SONAR_FIX_STEPS = [
     id: "sonar_learn_write",
     type: "claude",
     jump_only: true,
-    max_visits: 1,
+    max_visits: 8,
     model: "claude-sonnet-5-5",
     permission_mode: "dontAsk",
     allowed_tools: ["Read", "Glob", "Grep"],
@@ -4042,7 +4056,7 @@ const SONAR_FIX_STEPS = [
     id: "sonar_learn_check",
     type: "claude",
     jump_only: true,
-    max_visits: 1,
+    max_visits: 8,
     skill_role: "reviewer",
     agent: "codex",
     skip_if_signed_out: true,
@@ -4069,9 +4083,9 @@ const SONAR_FIX_STEPS = [
   },
   sonarFixShell("sonar_learn_commit", {
     description: "Commit the checked lines to CLAUDE.md or AGENTS.md on the fix branch, on top of the last kept fix",
-    max_visits: 2,
+    max_visits: 8,
     // Only on the Foundry's own repository (#1484): a rule that was learned may fit the shipped skills.
-    routes: [{ if: "^SONAR LEARN: committed", goto: "sonar_skill" }],
+    routes: [{ if: "^SONAR LEARN: next", goto: "sonar_learn" }, { if: "^SONAR LEARN: committed", goto: "sonar_skill" }],
     on_success: "sonar_fix_end",
     run: `${SONAR_FIX_TOOL} learn-commit "{{run.dir}}"`,
   }),

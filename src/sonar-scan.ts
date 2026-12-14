@@ -360,22 +360,45 @@ export function ruleText(data: unknown): string {
   return escapeUnsafe(all).slice(0, RULE_TEXT_MAX);
 }
 
+/** How many rule descriptions are read at the same time, and how long reading all of them may take (#1488). */
+export const RULES_CONCURRENCY = 4;
+export const RULES_BUDGET_MS = 5 * 60_000;
+
+export interface RuleReadOptions extends CallOptions {
+  /** The limit for all descriptions together; `timeoutMs` stays the limit of one call. */
+  budgetMs?: number;
+}
+
 /**
- * The descriptions of the rules, one request each (`/api/rules/show`), in the order given; at most `RULES_MAX` valid distinct keys.
- * A rule whose call fails, or that has no text, is left out. It never throws.
+ * The descriptions of the rules, one request each (`/api/rules/show`), in the order given; at most `RULES_MAX` valid distinct keys,
+ * `RULES_CONCURRENCY` requests at a time. After `budgetMs`, or when `signal` aborts, the running requests are ended, no new one starts
+ * and what was read is returned. A rule whose call fails, or that has no text, is left out. It never throws.
  */
-export async function readRuleDescriptions(url: string, token: string, ruleKeys: readonly string[], o: CallOptions = {}): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
+export async function readRuleDescriptions(url: string, token: string, ruleKeys: readonly string[], o: RuleReadOptions = {}): Promise<Map<string, string>> {
   const base = appBase(url);
-  if (!base || !isSonarUrl(base)) return out;
+  if (!base || !isSonarUrl(base)) return new Map();
   const keys = [...new Set(ruleKeys.filter((k) => RULE_KEY_RE.test(k)))].slice(0, RULES_MAX);
-  for (const key of keys) {
-    if (o.signal?.aborted) break;
-    const got = await get(base, token, `/api/rules/show?key=${encodeURIComponent(key)}`, o);
-    const text = got.ok ? ruleText(got.data) : "";
-    if (text !== "") out.set(key, text);
+  const texts = keys.map(() => "");
+  const stop = new AbortController();
+  const end = () => stop.abort();
+  const timer = setTimeout(end, o.budgetMs ?? RULES_BUDGET_MS);
+  o.signal?.addEventListener("abort", end, { once: true });
+  if (o.signal?.aborted) end();
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < keys.length && !stop.signal.aborted) {
+      const at = next++;
+      const got = await get(base, token, `/api/rules/show?key=${encodeURIComponent(keys[at] ?? "")}`, { ...o, signal: stop.signal });
+      if (got.ok) texts[at] = ruleText(got.data);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(RULES_CONCURRENCY, keys.length) }, () => worker()));
+  } finally {
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", end);
   }
-  return out;
+  return new Map(keys.flatMap((key, i): [string, string][] => (texts[i] ? [[key, texts[i]]] : [])));
 }
 
 /** The content of `sonar-rules.json` in the run folder, with the secrets hidden in every text. */

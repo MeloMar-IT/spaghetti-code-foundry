@@ -42,6 +42,8 @@ const agreedFile = join(fixDir, "agreed.json");
 const acceptedFile = join(fixDir, "accepted.json");
 // The approval of the verdict step, written before its GOOD line (#1418). The next reader settles it (see settled).
 const approvalFile = join(fixDir, apv.APPROVAL_FILE);
+// What the earlier batches of the learning gave (#1488).
+const progressFile = join(fixDir, learnMod.PROGRESS_FILE);
 const reportFile = join(runDir, mod.FIX_REPORT);
 const develop = env.FACTORY_VAR_DEVELOP_BRANCH || "develop";
 const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
@@ -227,6 +229,7 @@ function start() {
   rmSync(reportFile, { force: true, recursive: false });
   rmSync(acceptedFile, { force: true, recursive: false });
   rmSync(approvalFile, { force: true, recursive: false });
+  rmSync(progressFile, { force: true, recursive: false });
   save(state);
   git("checkout", "-q", "-b", branch, tested);
   say(`BRANCH: ${branch}`);
@@ -537,14 +540,21 @@ function learnWork() {
   const fixed = mod.fixReport(state, { branch: at.branch, base: at.base, head: at.good }).fixed;
   const known = section.state === "ok" ? section.rules : [];
   const plan = learnMod.rulesToLearn(fixed, known, descriptions);
-  const changed = plan.candidates.length === 0 ? [] : git("diff", "--name-only", "-z", at.base, at.good).split("\0").filter((f) => f !== "");
-  const sources = plan.candidates.map((c) => sourceOf(at, c, changed));
-  return { at, file, known, plan, sources, size: learnMod.learnSize(env.FACTORY_VAR_SONAR_LEARN_SIZE) };
+  const saved = plan.candidates.length === 0 ? "none" : learnMod.parseProgress(read(progressFile), at.good);
+  if (saved === "broken") return { nothing: "the progress of the learning could not be read; nothing is learned" };
+  const progress = saved === "none" ? { good: at.good, learnRan: 0, tried: [], accepted: [], notes: [] } : saved;
+  const batch = learnMod.learnBatch(plan.candidates, new Set(progress.tried));
+  const changed = batch.batch.length === 0 ? [] : git("diff", "--name-only", "-z", at.base, at.good).split("\0").filter((f) => f !== "");
+  const sources = batch.batch.map((c) => sourceOf(at, c, changed));
+  return { at, file, plan, progress, batch, sources, size: learnMod.learnSize(env.FACTORY_VAR_SONAR_LEARN_SIZE) };
 }
 
-/** Claude's lines of the write step, run through the code checks. Only an answer of a Claude step that did not fail counts. */
+/**
+ * Claude's lines of the write step, run through the code checks. Only an answer of a Claude step that did not fail counts, and only one
+ * given after the batch before: an answer is never applied to another batch.
+ */
 function writtenLines(w) {
-  const fresh = learnMod.freshAnswer(num("FACTORY_RAN_SONAR_LEARN_WRITE"), 0, env.FACTORY_FAILED_SONAR_LEARN_WRITE === "1", env.FACTORY_AGENT_OF_SONAR_LEARN_WRITE ?? "", "Claude");
+  const fresh = learnMod.freshAnswer(num("FACTORY_RAN_SONAR_LEARN_WRITE"), w.progress.learnRan,env.FACTORY_FAILED_SONAR_LEARN_WRITE === "1", env.FACTORY_AGENT_OF_SONAR_LEARN_WRITE ?? "", "Claude");
   const written = fresh ? learnMod.parseWritten(env.FACTORY_OUT_SONAR_LEARN_WRITE ?? "", w.sources.length) : new Map();
   const passed = [];
   const dropped = [];
@@ -584,8 +594,12 @@ function learn() {
   if (plan.candidates.length === 0) {
     return handOver(line(plan.bumps.length === 0 ? "nothing — no rule of the fixes is new in the section" : `commit — ${plan.bumps.length} counts go up; there is no new rule`), [], "nothing — the notes are too long to hand over");
   }
+  if (w.sources.length === 0) return handOver(line("commit — every new rule was tried"), [], "commit — every new rule was tried");
   if (num("FACTORY_RAN_SONAR_LEARN_WRITE") <= num("FACTORY_RAN_SONAR_LEARN")) {
-    return handOver(line(`write — ${plan.candidates.length} new rules`), learnMod.writeData(w.sources), "nothing — the data is too large to hand over; nothing is learned");
+    const { index, total } = w.batch;
+    // after the first batch, a commit keeps the lines that were accepted already
+    const tooLarge = w.progress.tried.length === 0 ? "nothing — the data is too large to hand over; nothing is learned" : "commit — the data of this batch is too large to hand over; its rules are not learned";
+    return handOver(line(`write — ${w.sources.length} new rules${total > 1 ? ` (batch ${index} of ${total})` : ""}`), learnMod.writeData(w.sources), tooLarge);
   }
   const { passed, dropped } = writtenLines(w);
   const data = [...dropped.map((d) => `dropped ${d.rule}: ${d.why}`), ...learnMod.checkData(passed)];
@@ -604,24 +618,45 @@ function learnCommit() {
   const w = learnWork();
   if (w.skip) return learnSay(`skip — ${w.skip}`);
   if (w.nothing) return learnSay(`nothing — ${w.nothing}`);
-  const { at, file, known, plan, size } = w;
+  const { at, file, plan, progress, batch, size } = w;
   if (currentBranch() !== at.branch) throw new Error("the checkout is not on the fix branch");
+  const nextBatch = (index) => learnSay(`next — batch ${index} of ${batch.total}`);
+  // The batch of this sonar_learn visit is saved already (a repeat of this step): the same answer, and the next batch is not touched.
+  if (progress.tried.length > 0 && progress.learnRan === num("FACTORY_RAN_SONAR_LEARN")) return nextBatch(batch.index);
   resetTo(at.good);
   const { passed, dropped } = writtenLines(w);
   const { fresh, accepted, refused } = approved(passed);
-  const notes = [
-    ...plan.skipped.map((s) => `not learned ${s.rule}: ${s.why}`),
+  const batchNotes = [
     ...dropped.map((d) => `dropped ${d.rule}: ${d.why}`),
     ...refused.map((r) => `not added ${r.source.rule}: ${fresh ? "Codex did not approve the line" : "Codex did not check the line (the step failed, was signed out or was not Codex)"}`),
   ];
-  const added = accepted.map((a) => ({ rule: a.source.rule, text: a.line, count: a.source.count }));
-  const fits = learnMod.acceptedWithinSize(known, added, size);
-  const full = fits.dropped.map((rule) => `not added ${rule}: the section holds ${size} lines and the rules fixed more often stay`);
+  const added = [...progress.accepted, ...accepted.map((a) => ({ rule: a.source.rule, text: a.line, count: a.source.count }))];
+  if (batch.left > 0) {
+    const tried = [...progress.tried, ...batch.batch.map((c) => c.rule)];
+    mkdirSync(fixDir, { recursive: true });
+    writeAtomic(progressFile, learnMod.progressContent({ good: at.good, learnRan: num("FACTORY_RAN_SONAR_LEARN"), tried, accepted: added, notes: [...progress.notes, ...batchNotes] }));
+    return nextBatch(batch.index + 1);
+  }
   const changes = [...plan.bumps.map((b) => ({ rule: b.rule, add: b.add })), ...added.map((a) => ({ rule: a.rule, add: a.count, text: a.text }))];
-  const doc = learnMod.withRules(file.content, changes, size);
+  const result = learnMod.sectionWithRules(file.content, changes, size);
+  const { doc } = result;
+  const notes = [
+    ...plan.skipped.map((s) => `not learned ${s.rule}: ${s.why}`),
+    ...progress.notes,
+    ...batchNotes,
+    ...result.dropped.map((rule) => `not added ${rule}: the section holds ${size} lines and the rules fixed more often stay`),
+  ];
+  // the step keeps only the end of its output: the notes of many batches must not push the lines above them out of it
+  const sayNotes = () => {
+    let used = 0;
+    let shown = 0;
+    while (shown < notes.length && used + notes[shown].length < learnMod.DATA_MAX) used += notes[shown++].length + 1;
+    notes.slice(0, shown).forEach((l) => say(l));
+    if (shown < notes.length) say(`… and ${notes.length - shown} more`);
+  };
   const nothing = (why) => {
     learnSay(`nothing — ${why}`);
-    [...notes, ...full].forEach((l) => say(l));
+    sayNotes();
   };
   if (doc === undefined) return nothing(`the markers of the section in ${file.name} are broken; the file is left alone`);
   if (doc === file.content) return nothing("no line was added and no count changed");
@@ -632,8 +667,8 @@ function learnCommit() {
   git(...identity(), "commit", "-q", "--no-verify", "-m", "SonarQube: learned rules");
   say(`GOOD: ${head()} ${at.branch}`);
   say(`AFTER: ${at.good}`);
-  learnSay(`committed — ${fits.kept.length} new rules, ${plan.bumps.length} counts up`);
-  [...notes, ...full].forEach((l) => say(l));
+  learnSay(`committed — ${result.added.length} new rules, ${plan.bumps.length} counts up`);
+  sayNotes();
 }
 
 const stepEnv = (id) => ({ out: env[`FACTORY_OUT_SONAR_DELIVER_${id}`] ?? "", ran: num(`FACTORY_RAN_SONAR_DELIVER_${id}`) });

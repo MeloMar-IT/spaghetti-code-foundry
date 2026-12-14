@@ -156,7 +156,8 @@ describe("wiring of release-daily", () => {
   const byId = (id: string) => flow.steps.find((s) => s.id === id);
   it("routes the commit of learned rules to the skill steps", () => {
     const commit = byId("sonar_learn_commit");
-    expect(commit?.routes).toEqual([{ if: "^SONAR LEARN: committed", goto: "sonar_skill" }]);
+    // the first route sends the next batch of rules back to sonar_learn (#1488)
+    expect(commit?.routes).toEqual([{ if: "^SONAR LEARN: next", goto: "sonar_learn" }, { if: "^SONAR LEARN: committed", goto: "sonar_skill" }]);
     expect(commit?.on_success).toBe("sonar_fix_end");
     expect(byId("sonar_skill")?.routes).toEqual([
       { if: "^SONAR SKILL: (skip|nothing)", goto: "sonar_fix_end" },
