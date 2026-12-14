@@ -387,13 +387,15 @@ export const NO_CONTAINER_TOKEN = {
   personalToken: "the repository signs in with a personal token, which cannot be limited to reading",
 } as const;
 
-export type ContainerRepoToken = { token: string; expires?: number } | { none: string };
+/** `signIn`: there is no token only because of how the repository signs in, and the policy does not deny reading it. */
+export type ContainerRepoToken = { token: string; expires?: number } | { none: string; signIn?: true };
 
 /**
  * The read-only GitHub token a run container gets (#1452): a GitHub App installation token with `contents: read` for the
  * run's own repository, and nothing else. Never a machine credential, and never a personal token or a deploy key: they cannot be
  * limited to reading. The checks of the broker come first (autonomy level, tool profile, `repository.access` policy); a refusal
- * means no token request at all. Never throws. The answer is a token or a fixed reason, never a text of GitHub.
+ * means no token request at all. Never throws. The answer is a token or a fixed reason, never a text of GitHub. A reason that
+ * comes from how the repository signs in is marked `signIn` when the policy does not deny reading it (#1508).
  */
 export async function containerRepoToken(o: { engine: Pick<Engine, "config" | "summary" | "policy" | "toolProfile">; vars: Record<string, string> }): Promise<ContainerRepoToken> {
   const { engine } = o;
@@ -414,12 +416,19 @@ export async function containerRepoToken(o: { engine: Pick<Engine, "config" | "s
       const granted = profile.grants.find((g) => g.kind === read.kind && (g.operations as readonly string[]).includes(read.operation));
       if (!granted || granted.credential === "none") return { none: NO_CONTAINER_TOKEN.noCredential };
     }
+    // the repository.access policy, asked with the credential the read would use
+    const denied = (credential: "repository" | "machine") =>
+      engine.policy?.at("repository.access", { repository: target.fact, step: "run-container", tool: toolNameOf("git", "fetch"), credential, isolated: true })?.denied;
+    const signIn = (none: string, credential: "repository" | "machine"): ContainerRepoToken => (denied(credential) ? { none } : { none, signIn: true });
     const picked = pickCredential(engine, target, "repository");
-    if ("refusal" in picked) return { none: picked.refusal === "deploy-key" ? NO_CONTAINER_TOKEN.deployKey : NO_CONTAINER_TOKEN.noApp };
-    if (picked.level !== "repository" || picked.source !== "app") return { none: NO_CONTAINER_TOKEN.personalToken };
-    // the repository.access policy, asked with the credential this token would be
-    const answer = engine.policy?.at("repository.access", { repository: target.fact, step: "run-container", tool: toolNameOf("git", "fetch"), credential: "repository", isolated: true });
-    if (answer?.denied) return { none: NO_CONTAINER_TOKEN.policy };
+    if ("refusal" in picked) {
+      if (picked.refusal === "deploy-key") return signIn(NO_CONTAINER_TOKEN.deployKey, "repository");
+      // only the server's own access gives something to ask with; a repository the owner may not use has nothing
+      const server = repoAccess(engine.summary.owner, target.fact, { unlisted: "admin-server" }).kind === "server";
+      return server ? signIn(NO_CONTAINER_TOKEN.noApp, "machine") : { none: NO_CONTAINER_TOKEN.noApp };
+    }
+    if (picked.level !== "repository" || picked.source !== "app") return signIn(NO_CONTAINER_TOKEN.personalToken, "repository");
+    if (denied("repository")) return { none: NO_CONTAINER_TOKEN.policy };
     const t = await appTokenAccess(picked.access, engine.config, 20_000, APP_PERMISSIONS.fetch);
     return t.ok ? { token: t.token, expires: t.expires } : { none: t.reason };
   } catch {

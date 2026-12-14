@@ -2,7 +2,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { containerRepoVisibility, releaseRunCredentials, runCredentials } from "../src/containers/credentials.js";
+import { parseFlow } from "../src/flow/load.js";
 import { addRepo, reposPath } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
@@ -972,5 +974,76 @@ describe("the read-only token of a run container (#1452)", () => {
     const refused = await ask(rig({ config: { github_app: app.config() } }));
     expect(none(refused)).toMatch(/app/i);
     expect(JSON.stringify(refused)).not.toContain("403");
+  });
+});
+
+describe("a run container and a private repository (#1508)", () => {
+  const flow = parseFlow('name: t\nsteps:\n  - {id: a, type: shell, run: "true"}\n');
+  /** The real chain from the stored repository to the reason to stop; only `fetch` and `gh` are fakes. */
+  async function check(r: Rig, answer: { fetch?: () => Response; gh?: () => string } = {}) {
+    const fetchFake = vi.fn(async () => {
+      if (!answer.fetch) throw new Error("offline");
+      return answer.fetch();
+    });
+    const ghFake = vi.fn(async (_args: string[]) => {
+      if (!answer.gh) throw new Error("gh: not signed in");
+      return answer.gh();
+    });
+    const vars = r.engine.summary.vars as Record<string, string>;
+    const chosen = await runCredentials({
+      runId: "vis",
+      config: r.engine.config,
+      flow,
+      repo: tmp,
+      vars,
+      env: {},
+      repoToken: () => containerRepoToken({ engine: r.engine, vars }),
+      visibility: () => containerRepoVisibility({ vars, owner: r.engine.summary.owner }, r.engine.config, { fetch: fetchFake, gh: ghFake, env: {} }),
+    });
+    releaseRunCredentials("vis");
+    return { stop: chosen.stop, fetchFake, ghFake };
+  }
+  const repoAnswer = (isPrivate: boolean, status = 200) => () => new Response(JSON.stringify({ private: isPrivate }), { status });
+  const deny = (r: Rig) => {
+    (r.engine as { policy?: RunPolicy }).policy = new RunPolicy({ runId: "r", packs: [{ layer: "mandatory", id: "p1", problem: "policy.unavailable", detail: "x" }], base: {}, log: () => {}, evidence: r.engine.evidence });
+    return r;
+  };
+
+  it("stops with a personal token only when GitHub says the repository is private", async () => {
+    tokenRepo(admin);
+    expect((await check(rig(), { fetch: repoAnswer(true) })).stop).toContain(NO_CONTAINER_TOKEN.personalToken);
+    for (const fetch of [repoAnswer(false), repoAnswer(true, 404), undefined]) {
+      expect((await check(rig(), { fetch })).stop).toBeUndefined();
+    }
+  });
+
+  it("asks the server's gh login for an admin's unlisted repository", async () => {
+    const found = await check(rig(), { gh: () => "true\n" });
+    expect(found.stop).toContain(NO_CONTAINER_TOKEN.noApp);
+    expect(found.ghFake.mock.calls[0]![0]).toEqual(["api", "repos/acme/app", "--jq", ".private"]);
+    expect((await check(rig(), { gh: () => "false\n" })).stop).toBeUndefined();
+    expect((await check(rig())).stop).toBeUndefined();
+  });
+
+  it("looks nothing up with a deploy key, or for a user who may not use the repository", async () => {
+    addRepo(admin.id, { url: "git@github.com:acme/app.git", method: "ssh-deploy-key", key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n" } as never);
+    for (const r of [rig(), rig({ owner: user.id })]) {
+      const found = await check(r, { fetch: repoAnswer(true), gh: () => "true" });
+      expect(found.stop).toBeUndefined();
+      expect(found.ghFake).not.toHaveBeenCalled();
+    }
+  });
+
+  it("looks nothing up when the policy denies reading the repository", async () => {
+    const denied = async () => {
+      const found = await check(deny(rig()), { fetch: repoAnswer(true), gh: () => "true" });
+      expect(found.stop).toBeUndefined();
+      expect(found.fetchFake).not.toHaveBeenCalled();
+      expect(found.ghFake).not.toHaveBeenCalled();
+      expect(await containerRepoToken({ engine: deny(rig()).engine, vars: { github_repo: "acme/app" } })).not.toHaveProperty("signIn");
+    };
+    await denied(); // the server's access
+    tokenRepo(admin);
+    await denied(); // a personal token
   });
 });

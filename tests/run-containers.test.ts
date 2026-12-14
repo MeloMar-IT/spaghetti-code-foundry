@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { createUser } from "../src/auth/users.js";
+import { TEST_PASSWORD } from "./helpers/session.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { type ContainerRequest, type ContainerResponse, ContainerResponseSchema } from "../src/containers/requests.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
@@ -665,6 +667,49 @@ describe("the container is never left behind", () => {
     expect(s.reason).toMatch(/step runner/);
     expect(s.reason).toMatch(/scf containers/);
     expect(plain.boxes.size).toBe(0);
+  });
+});
+
+describe("a private repository without a GitHub token (#1508)", () => {
+  let owner: string;
+  beforeAll(async () => {
+    owner = (await createUser({ name: "Admin", email: "admin-1508@example.invalid", password: TEST_PASSWORD, role: "admin" })).id;
+  });
+  const gh = vi.fn<() => Promise<string>>();
+  beforeEach(() => void gh.mockReset());
+  const over = () => ({
+    owner,
+    vars: { github_repo: "acme/app" },
+    config: conf("on", { bot: { name: "T", email: "t@example.invalid" } }),
+    containerVisibility: { gh, env: {} },
+  });
+
+  it("fails before the container starts and before any step, with the reason", async () => {
+    gh.mockResolvedValue("true\n");
+    const s = await go(GATED, startService(), over());
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("the repository is private and a run container gets no GitHub token for it");
+    expect(s.containerStarts).toBeUndefined();
+    expect(s.history).toEqual([]);
+    expect(dockerOps()).toEqual([]);
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("no GitHub token:");
+  });
+
+  it("runs a public repository", async () => {
+    gh.mockResolvedValue("false\n");
+    const s = await go(`name: p\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "true"}\n`, startService(), over());
+    expect(s.status).toBe("succeeded");
+    expect(dockerOps()).toEqual(["run", "rm"]);
+    expect(gh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not check a resume of a run that has run a step", async () => {
+    gh.mockResolvedValueOnce("false\n").mockResolvedValue("true\n");
+    const client = startService();
+    expect((await go(GATED, client, over())).status).toBe("waiting");
+    const done = await resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, containerClient: client, containerStart: start, decision: { approved: true }, ...over() });
+    expect(done.status).toBe("succeeded");
+    expect(gh).toHaveBeenCalledTimes(1);
   });
 });
 

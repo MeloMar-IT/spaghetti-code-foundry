@@ -78,7 +78,7 @@ if (cmd === "run" || cmd === "create") {
   save(state);
 } else if (cmd === "inspect") {
   const box = state.boxes[last];
-  if (!box) fail(`Error: No such object: ${last}`);
+  if (!box) fail(`error: no such object: ${last}`); // as Docker 29 writes it
   const format = after("--format");
   if (format === "{{.Image}}") process.stdout.write(`${box.image?.startsWith("sha256:") ? box.image : imageIdOf(box.image ?? "")}\n`);
   else if (format.includes(".Id")) process.stdout.write(`${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);

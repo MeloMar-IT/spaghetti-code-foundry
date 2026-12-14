@@ -27,6 +27,7 @@ For run containers:
 - The Foundry is installed on this computer, with the `scf` command and an admin account. See [Install the Foundry](/how-to/install/).
 - Docker Engine or Docker Desktop. `docker version` must show both a Client and a Server part.
 - This computer is not Windows, and the Foundry does not run as root.
+- Private repositories: a run container gets a GitHub token only for a repository that signs in with the GitHub App. A private repository that uses the machine's own `gh` login, a personal token or a deploy key gets none, and its runs stop before the first step. Connect such a repository with the GitHub App first (on its page), or leave run containers off for it. Public repositories run without a token.
 - Disk space: the images stay on the computer. Check what Docker uses with `docker system df`.
 - Memory: a run container may use up to `containers.memory_mb` (default 2048 MB). The queue starts no more runs at once than the memory of this computer divided by `containers.memory_mb`, and the processors divided by `containers.cpus`. With Docker Desktop, give its virtual machine at least that much memory.
 
@@ -120,6 +121,7 @@ Set **Run every step in a container** to off. Runs that start or resume afterwar
 | `` the run image has no …; build the local run image with `scf images build`, or set containers.image to an image that has it `` | A tool is missing in the image. Build the local image, or use an image that has the tool. |
 | `the run container ran out of memory` | Raise **Memory limit (MB)**, and the memory of Docker Desktop. |
 | `the run container stopped` | The container was stopped or removed while the step ran. Resume the change. |
+| `the repository is private and a run container gets no GitHub token for it (…); connect the repository with the GitHub App on its page, or switch run containers off (Settings, Run containers)` | Connect the repository with the GitHub App on its page, or switch run containers off. |
 | `a flow with workspace "…" cannot run in a run container yet (only "empty" can); turn containers.runs off to run it` | Use a flow with `workspace: empty`, or switch run containers off. |
 | `this step has its own Docker image, which a run container cannot use; remove sandbox.docker_image for the step or turn containers.runs off` | Remove `sandbox.docker_image` from the step. |
 | `the run image of this repository is not allowed by an administrator: …; an administrator can add it to containers.allowed_images (Settings, Run containers)` | An admin adds the reference to **Allowed repository run images**. |
