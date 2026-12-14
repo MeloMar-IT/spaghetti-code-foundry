@@ -2,10 +2,15 @@ import { aiAccountSignIn, CLAUDE_LOGIN_VARS, CODEX_LOGIN_VARS } from "../agents/
 import { fallbackTargets, LOCAL_KINDS, resolveTarget, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
 import { readAiToken } from "../auth/ai-token.js";
 import type { RunAiAccounts } from "../auth/ai-accounts.js";
+import { validGithubName } from "../auth/repo-url.js";
+import { repoAccess } from "../auth/repos.js";
 import type { Config } from "../config.js";
+import { targetVisibility, type TargetDeps } from "../engine/reference-repos.js";
 import type { ContainerRepoToken } from "../engine/repo-broker.js";
+import type { RunSummary } from "../engine/state.js";
 import { loadFlow } from "../flow/load.js";
 import type { Flow } from "../flow/schema.js";
+import { gh } from "../github.js";
 import { inheritedEnv } from "../steps/process.js";
 import { CREDENTIAL_VALUE, MAX_CREDENTIALS, RUN_TOOLS, type RunCredential, type RunTool } from "./requests.js";
 import { holdRunCredentials } from "./run-steps.js";
@@ -37,12 +42,43 @@ export interface CredentialDeps {
   load?: typeof loadFlow;
   /** The read-only GitHub token of the run's repository (see `containerRepoToken`). Not called for a run without a repository. */
   repoToken: () => Promise<ContainerRepoToken>;
+  /**
+   * Whether the run's repository is known to be private (see `containerRepoVisibility`). Given only for a run that has not
+   * started work; asked only when the token is missing because of how the repository signs in (#1508).
+   */
+  visibility?: () => Promise<"private" | "unknown">;
 }
 
 export interface ChosenCredentials {
   credentials: RunCredential[];
   /** One line for each kind of credential (or why there is none). No value is in any line. */
   lines: string[];
+  /** Why the run must not start: its repository is private and the container gets no token for it. */
+  stop?: string;
+}
+
+const privateRepoStop = (reason: string): string =>
+  `the repository is private and a run container gets no GitHub token for it (${reason}); connect the repository with the GitHub App on its page, or switch run containers off (Settings, Run containers)`;
+
+export type ContainerVisibilityDeps = TargetDeps & { gh?: typeof gh };
+
+/**
+ * Whether the run's GitHub repository is private, on an authenticated `private: true` only: asked with the repository's own
+ * sign-in, and with the server's `gh` login when the run uses the server's access. Nothing reaches the run. Never throws.
+ */
+export async function containerRepoVisibility(summary: Pick<RunSummary, "vars" | "owner">, config: Pick<Config, "github_app" | "bot">, deps?: ContainerVisibilityDeps): Promise<"private" | "unknown"> {
+  try {
+    const repo = summary.vars?.github_repo?.trim() ?? "";
+    if (!validGithubName(repo)) return "unknown"; // also a local project: it has no GitHub repository
+    const opts: ContainerVisibilityDeps = deps ?? {};
+    if ((await targetVisibility({ vars: { github_repo: repo }, owner: summary.owner }, config, opts)) === "private") return "private";
+    const access = (opts.access ?? ((o, n) => repoAccess(o, n, { unlisted: "admin-server" })))(summary.owner, repo);
+    if (access.kind !== "server") return "unknown";
+    const out = await (opts.gh ?? gh)(["api", `repos/${repo}`, "--jq", ".private"], undefined, 10_000);
+    return out.trim() === "true" ? "private" : "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 /** How deep sub-flows are looked into (the engine's own limit). */
@@ -177,6 +213,7 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
     else if (!found.note) lines.push(rejected ? `no agent sign-in for ${kindText(t)}: the value cannot be given to a container` : `no agent sign-in for ${kindText(t)}: none is set`);
   }
 
+  let stop: string | undefined;
   if (!d.vars.github_repo?.trim()) {
     lines.push("no GitHub token: the run has no repository");
   } else {
@@ -186,11 +223,19 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
     } catch {
       token = { none: "the token could not be made" };
     }
-    if ("none" in token) lines.push(`no GitHub token: ${token.none}`);
-    else if (add("github", token.token)) lines.push("GitHub token (read-only, the run's repository)");
+    if ("none" in token) {
+      lines.push(`no GitHub token: ${token.none}`);
+      if (token.signIn && d.visibility) {
+        try {
+          if ((await d.visibility()) === "private") stop = privateRepoStop(token.none);
+        } catch {
+          // not known: the run goes on
+        }
+      }
+    } else if (add("github", token.token)) lines.push("GitHub token (read-only, the run's repository)");
     else lines.push("no GitHub token: the token cannot be given to a container");
   }
   if (credentials.length === 0) lines.push("the run container got no credentials");
   holdRunCredentials(d.runId, credentials);
-  return { credentials, lines };
+  return { credentials, lines, ...(stop ? { stop } : {}) };
 }

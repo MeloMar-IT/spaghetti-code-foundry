@@ -15,7 +15,7 @@ import { loadConfig, loadRepoVars, type Config } from "../config.js";
 import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
-import { releaseRunCredentials, runCredentials, runTools } from "../containers/credentials.js";
+import { containerRepoVisibility, releaseRunCredentials, runCredentials, runTools, type ContainerVisibilityDeps } from "../containers/credentials.js";
 import { runEgressHosts } from "../containers/hosts.js";
 import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
@@ -101,6 +101,8 @@ interface CommonOptions {
   codexBin?: string;
   /** Tests only: the container service client and how the run container is started (default: the service's socket). */
   containerClient?: ContainerClient;
+  /** Tests only: how the visibility of the run's repository is looked up for a run container (#1508). */
+  containerVisibility?: ContainerVisibilityDeps;
   containerStart?: Partial<Pick<StartDeps, "readyMs" | "pollMs" | "commands" | "toolsDir" | "hooksDir" | "keptWait">>;
   /** Evals only: folders put first on the PATH of every step (a suite's fake `gh`). */
   pathPrefix?: string[];
@@ -734,6 +736,8 @@ async function drive(
         const own = repoRunImageFor(scope.ctx.vars);
         if (own && "error" in own) throw new Error(own.error);
         if (own) log(`· run container: the run image of this repository: ${own.image}`);
+        // a run with work behind it is never refused for its sign-in: a kept step's result must still be picked up (#1508)
+        const fresh = summary.history.length === 0 && !summary.containerStep;
         // the credentials this run's steps need, chosen here and given to the container with its start (#1452); the log names kinds only
         const chosen = summary.flowDef
           ? await runCredentials({
@@ -745,9 +749,11 @@ async function drive(
               accounts: summary.aiAccounts,
               roles: runRoles(summary),
               repoToken: () => containerRepoToken({ engine, vars: scope.ctx.vars }),
+              ...(fresh ? { visibility: () => containerRepoVisibility({ vars: scope.ctx.vars, owner: summary.owner }, config, opts.containerVisibility) } : {}),
             })
           : undefined;
         for (const line of chosen?.lines ?? []) log(`· run container: ${line}`);
+        if (chosen?.stop) throw new Error(chosen.stop);
         const docker = runDockerAllowed(scope.ctx.vars);
         if (docker) log("· run container: Docker for tests is on for this repository (a rootless Docker of its own, removed with the run)");
         // the hosts the run's proxy lets through: GitHub, the package registries, the workspace's hosts and the model hosts (#1468)
