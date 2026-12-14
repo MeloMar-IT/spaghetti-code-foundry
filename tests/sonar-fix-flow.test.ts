@@ -82,7 +82,8 @@ const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>, 
       steps: [
         shell("verify", `git clone -q '${source}' . && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", [`printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`, ...rulesFile].join("\n")),
-        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn") || s.id.startsWith("sonar_skill")),
+        // sonar_skill_pending (#1498) is not a step of the loop: it runs before the release starts
+        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn") || (s.id.startsWith("sonar_skill") && s.id !== "sonar_skill_pending")),
         // The delivery to develop has its own tests (tests/sonar-deliver-flow.test.ts); here it only hands over to contracts.
         { ...shell("sonar_deliver_merge", "true"), jump_only: true },
         { ...shell("sonar_deliver_end", "true"), jump_only: true },

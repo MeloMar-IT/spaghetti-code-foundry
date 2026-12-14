@@ -105,7 +105,8 @@ const flowFor = (conflict: boolean): Flow => {
         // The second time (after a delivery) the checkout is already there, on the delivered develop.
         shell("verify", `[ -d .git ] || { git clone -q '${remote}' . && git checkout -q -B develop origin/develop && git config user.name t && git config user.email t@example.invalid; } && printf 'checks\\n' > "{{run.dir}}/checks.md" && echo "CHECKS: yes" && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", sonarScan),
-        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn") || s.id.startsWith("sonar_skill")),
+        // sonar_skill_pending (#1498) is not a step of the loop: it runs before the release starts
+        ...shipped.steps.filter((s) => s.id.startsWith("sonar_fix_") || s.id.startsWith("sonar_learn") || (s.id.startsWith("sonar_skill") && s.id !== "sonar_skill_pending")),
         ...deliverSteps,
         shell("contracts", 'echo "on $(git rev-parse --abbrev-ref HEAD)"'),
         releasePr,
