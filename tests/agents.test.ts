@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { excusedRefusal, ruleAllows } from "../src/agents/command-allow.js";
-import { analystSet, claudeIsolated, codexSandbox, sessionToResume } from "../src/agents/run.js";
+import { analystSet, claudeIsolated, codexSandbox, readOnlyNote, sessionToResume } from "../src/agents/run.js";
 import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_VARS, needsClaudeSignIn, parseSpec, providerKeyVars, resolveTarget, stepRoute, toTarget } from "../src/agents/targets.js";
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
 import { envAiTokenVar } from "../src/auth/ai-token.js";
@@ -71,6 +71,25 @@ describe("Keychain deny rules", () => {
     expect(ruleAllows("Bash(security delete-*)", "security list-keychains")).toBe(false);
     expect(excusedRefusal({ source: "claude", tool: "Bash", command: "FOO=1 security dump-keychain" }, ["Bash(security *)"])).toBe(false);
   });
+});
+
+describe("read-only note", () => {
+  const step = (over: Partial<ClaudeStep>) => ({ id: "r", type: "claude", prompt: "p", ...over }) as ClaudeStep;
+  const tools = ["Read", "Glob", "Grep"];
+  const note = "you have no shell of your own";
+
+  it("is given to a read-only step without a shell rule", () => {
+    expect(readOnlyNote(step({ permission_mode: "dontAsk", allowed_tools: tools }), {}, tools)).toContain(note);
+    expect(readOnlyNote(step({ permission_mode: "plan" }), {}, undefined)).toContain(note);
+  });
+
+  it("is not given to a step that can write or has a shell rule", () => {
+    const rules = ["Read", "Bash(git log*)"];
+    expect(readOnlyNote(step({ permission_mode: "acceptEdits" }), {}, undefined)).toBeUndefined();
+    expect(readOnlyNote(step({ permission_mode: "dontAsk", allowed_tools: rules }), {}, rules)).toBeUndefined();
+    expect(readOnlyNote(step({ permission_mode: "plan" }), {}, ["Bash(git diff*)"])).toBeUndefined();
+  });
+
 });
 
 describe("providerKeyVars", () => {

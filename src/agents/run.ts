@@ -536,6 +536,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
+    systemPrompt: [o.bounded.system, readOnlyNote(step, d, allowRules)].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
@@ -845,6 +846,13 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     fallbackFrom = target.label;
     target = next;
   }
+}
+
+const NO_SHELL_NOTE = "This step is read-only: you have no shell of your own. Read and search files with Read, Glob and Grep, not with shell commands. Where the prompt asks for a git command, run that command alone, without pipes, redirects or further commands.";
+
+/** The note for a session that is read-only and was granted no shell rule; undefined otherwise. */
+export function readOnlyNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined): string | undefined {
+  return readOnlyStep(step, defaults) && !rules?.some((r) => /^Bash\b/.test(r)) ? NO_SHELL_NOTE : undefined;
 }
 
 /** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */

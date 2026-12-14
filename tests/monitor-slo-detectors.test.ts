@@ -1,16 +1,18 @@
+// test-budget: the file runs about 20 s alone, mostly the cases that write run folders and evidence files (SloInputCache); the detector cases are unit tests.
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
+import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
 import type { LowTarget } from "../src/reliability/budget.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
-import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
+import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { emitRunMeasured } from "../src/monitor/measures.js";
@@ -205,6 +207,17 @@ describe("repeated-tool-denial", () => {
   });
   it("makes nothing from missing data", () => {
     expect(find("repeated-tool-denial")).toEqual([]);
+  });
+  it("names the steps and flows, unique, sorted and at most 5", () => {
+    const run = (flow: string, ids: string[]) => measured({ flow, toolDenials: ids.map((step) => denial({ step })) });
+    const [f] = find("repeated-tool-denial", { measures: [run("z", ["f", "e", "d", "c"]), run("a", ["b", "a", "a"])] });
+    expect(f!.fingerprint).toBe("repeated-tool-denial|acme/app|Bash");
+    expect(f!.evidence.steps).toEqual(["a", "b", "c", "d", "e"]);
+    expect(f!.evidence.flows).toEqual(["a", "z"]);
+  });
+  it("has no steps key when no denial names a step", () => {
+    const [f] = find("repeated-tool-denial", { measures: [1, 2, 3].map(() => measured({ toolDenials: [denial()] })) });
+    expect(f!.evidence).not.toHaveProperty("steps");
   });
   it("names the tool before the colon", () => {
     expect(deniedTool("Bash: mkdir out")).toBe("Bash");
@@ -559,6 +572,96 @@ describe("files", () => {
       const out = await new SloInputCache().build(runs, stamps(runs), NOW, config);
       expect(out.measures.every((m) => m.toolDenials.every((d) => d.expected === undefined))).toBe(true);
       expect(find("repeated-tool-denial", { measures: out.measures })).toHaveLength(1);
+    });
+
+    const readers = { permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"] };
+    const flowOf = (step: object, defaults: object = {}) => ({ name: "f", defaults, steps: [{ id: "review_1", type: "claude", ...step }] });
+    /** Three runs, each with a failed visit of `review_1` and its refusals. */
+    const reviews = async (flowDef: unknown, denied: string[]) => {
+      const runs = [1, 2, 3].map(() => makeRun({ flowDef: flowDef as never, history: [rec({ id: "review_1", type: "claude", ok: false, denied })] as never }, []));
+      return (await new SloInputCache().build(runs, stamps(runs), NOW, config)).measures;
+    };
+    const three = ["Bash: ls", "Bash: grep -rn x src | head", "Bash: cat a"];
+
+    it("does not count lookups refused in a read-only step, also when it failed", async () => {
+      const measures = await reviews(flowOf(readers), three);
+      expect(measures[0]!.toolDenials).toMatchObject([{ tool: "Bash", count: 3, expected: 3, step: "review_1" }]);
+      expect(find("repeated-tool-denial", { measures })).toEqual([]);
+    });
+
+    it("counts a refused command of a failed read-only step that the read tools cannot replace", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf(readers), ["Bash: npm test", "Bash: ls"]) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence).toMatchObject({ counts: { denials: 3, runs: 3 }, steps: ["review_1"] });
+    });
+
+    it("counts a failed review's command that only looks like a lookup", async () => {
+      for (const command of ["find . \"-exec\" npm test \";\"", "rg \"--pre=./generate\" x", "./scripts/ls"]) {
+        const f = find("repeated-tool-denial", { measures: await reviews(flowOf(readers), [`Bash: ${command}`]) });
+        expect(f.map((x) => x.evidence.counts), command).toEqual([{ denials: 3, runs: 3 }]);
+      }
+    });
+
+    it("counts a lookup whose recorded command may be cut", async () => {
+      const cut = `Bash: grep ${"x".repeat(75)}`;
+      expect((await reviews(flowOf(readers), [cut]))[0]!.toolDenials[0]!.expected).toBeUndefined();
+    });
+
+    it("counts them when the step has a shell rule, and names the step and flow", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf({ ...readers, allowed_tools: [...readers.allowed_tools, "Bash(git log*)"] }), three) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence).toMatchObject({ steps: ["review_1"], flows: ["issue-gitflow"] });
+    });
+
+    it("counts shell refusals of a plan-mode step that is granted a Bash rule", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf({ permission_mode: "plan", allowed_tools: ["Bash(git diff*)"] }), three) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence).toMatchObject({ steps: ["review_1"] });
+    });
+
+    it("still counts other tools in a read-only step", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf(readers), ["Edit: a.ts"]) });
+      expect(f.map((x) => x.fingerprint)).toEqual(["repeated-tool-denial|acme/app|Edit"]);
+    });
+
+    it("counts as before for a run without a usable saved flow", async () => {
+      for (const flowDef of [undefined, { steps: "x" }, flowOf({ ...readers, allowed_tools: "Read" })]) {
+        expect(find("repeated-tool-denial", { measures: await reviews(flowDef, three) })).toHaveLength(1);
+      }
+    });
+
+    it("counts a visit of a read-only step that only the evidence knows: its outcome and command are unknown", async () => {
+      const id = "20261001-140000-abcd";
+      const r = makeRun({ runId: id, flowDef: flowOf(readers) as never }, [started(0, 20, id, "review_1"), toolDenied(1, 19, id, "Bash", "review_1")]);
+      const out = await new SloInputCache().build([r], stamps([r]), NOW, config);
+      expect(out.measures[0]!.toolDenials).toMatchObject([{ tool: "Bash", count: 1, step: "review_1" }]);
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+    });
+
+    it("takes a step as shell free only when its saved flow says it is read-only", () => {
+      const step = { id: "review_1" };
+      expect(shellFreeStep(flowOf(readers), step)).toBe(true);
+      expect(shellFreeStep(flowOf({ permission_mode: "plan" }), step)).toBe(true);
+      expect(shellFreeStep(flowOf({}, readers), step)).toBe(true);
+      expect(shellFreeStep(flowOf({ ...readers, allowed_tools: ["Bash"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ permission_mode: "plan", allowed_tools: ["Bash(git diff*)"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ permission_mode: "plan" }, { allowed_tools: ["Bash(git log*)"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ ...readers, allowed_tools: ["Edit"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ ...readers, type: "shell" }), step)).toBe(false);
+      expect(shellFreeStep(flowOf(readers), { id: "other" })).toBe(false);
+      expect(shellFreeStep(flowOf(readers), { id: "review_1", parent: "build" })).toBe(false);
+      expect(shellFreeStep(flowOf(readers), { id: "build/review_1" })).toBe(false);
+    });
+
+    it("takes odd saved flow data as not shell free", () => {
+      const odd = [undefined, null, "x", { steps: "x" }, { steps: [null] }, flowOf({ ...readers, allowed_tools: "Read" }), flowOf({ ...readers, allowed_tools: [1] }), flowOf({ permission_mode: 1 }), { ...flowOf(readers), defaults: "x" }];
+      expect(odd.map((f) => shellFreeStep(f, { id: "review_1" }))).toEqual(odd.map(() => false));
+    });
+
+    it("knows the read-only steps of the built-in issue flow", () => {
+      const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
+      const free = ["plan", "review_1", "implement", "force_split"].map((id) => shellFreeStep(flow, { id }));
+      expect(free).toEqual([true, true, false, false]);
     });
 
     it("reports refused commands of failed steps and not of steps that ended ok", async () => {

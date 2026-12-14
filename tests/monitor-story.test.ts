@@ -147,6 +147,17 @@ describe("buildStory", () => {
     }
   });
 
+  it("names the step of a repeated-tool-denial only when a built-in flow of the finding has it", () => {
+    const lines = (flows: string[], names: string[]) => buildStory(
+      finding({ detector: "repeated-tool-denial", fingerprint: "repeated-tool-denial|acme/app|Bash", evidence: { counts: { denials: 3, runs: 2 }, flows, steps: names } }),
+      { lines: undefined, builtinSteps: steps },
+    ).body.split("\n").filter((l) => /^- (?:Flow|Step):/.test(l));
+    expect(lines(["issue-gitflow"], ["build"])).toEqual(["- Flow: issue-gitflow", "- Step: `build`"]);
+    expect(lines(["daily", "issue-gitflow"], ["build"])).toEqual(["- Flow: daily, issue-gitflow", "- Step: `build`"]);
+    expect(lines(["my-private-flow"], ["build"])).toEqual(["- Flow: a custom flow", "- Step: a step"]);
+    expect(lines(["issue-gitflow", "my-private-flow"], ["own_step"])).toEqual(["- Flow: issue-gitflow", "- Step: a step"]);
+  });
+
   it("has its own text for abnormal-output", () => {
     const fp = "abnormal-output|acme/app|issue-gitflow|address_review_1";
     const { title, body } = buildStory(finding({ detector: "abnormal-output", fingerprint: fp, about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107 }, steps: ["address_review_1"], flows: ["issue-gitflow"] } }), { lines: [], builtinSteps: { "issue-gitflow": ["address_review_1"] } });

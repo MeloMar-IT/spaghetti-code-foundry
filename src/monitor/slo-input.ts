@@ -7,7 +7,9 @@ import { parseEvidenceEventLine } from "../evidence/parse.js";
 import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "../evidence/schema.js";
 import { EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { perRunWorkMs, workMs } from "../estimate.js";
-import { deliberateRefusal } from "../agents/command-allow.js";
+import { readOnlyStep } from "../flow/schema.js";
+import { deliberateRefusal, lookupCommand } from "../agents/command-allow.js";
+import { DENIED_HINT_CHARS } from "../steps/claude.js";
 import { ownerRepo } from "./detectors.js";
 
 // The input of the SLO detectors: plain data from the run.json and the evidence files of the runs, nothing else.
@@ -33,8 +35,10 @@ export interface ToolDenial {
   repo?: string;
   count: number;
   at: number;
-  /** Of `count`, the refusals the Foundry expects (Bash only): a command it always refuses, or any shell command in a visit whose record has ok: true. Absent when 0. */
+  /** Of `count`, the refusals the Foundry expects (Bash only): a command it always refuses, any shell command in a visit whose record has ok: true, or a command of a read-only step that only reads or searches. Absent when 0. */
   expected?: number;
+  /** The record id of the visit. */
+  step?: string;
 }
 export interface MeasuredRun {
   runId: string;
@@ -74,6 +78,38 @@ export function deniedTool(text: string): string | undefined {
 /** A run whose process was gone before it ended: saved by markRunInterrupted, or shown so by the scheduler. */
 export function interruptedBeforeEnd(run: Pick<RunSummary, "status" | "reason">): boolean {
   return run.status === "failed" && typeof run.reason === "string" && /^interrupted\b/.test(run.reason);
+}
+
+const isObject = (v: unknown): v is object => typeof v === "object" && v !== null && !Array.isArray(v);
+const isStrings = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === "string");
+
+/** The tool settings of a step or of the flow's defaults; undefined when they do not have the expected shape. */
+function toolSettings(v: unknown): { permission_mode?: string; allowed_tools?: string[] } | undefined {
+  if (v === undefined) return {};
+  if (!isObject(v)) return undefined;
+  const mode = "permission_mode" in v ? v.permission_mode : undefined;
+  const tools = "allowed_tools" in v ? v.allowed_tools : undefined;
+  if (mode !== undefined && typeof mode !== "string") return undefined;
+  if (tools !== undefined && !isStrings(tools)) return undefined;
+  return { ...(mode !== undefined ? { permission_mode: mode } : {}), ...(tools !== undefined ? { allowed_tools: tools } : {}) };
+}
+
+/**
+ * Whether the visit is of a read-only agent step of the run's saved flow that was granted no shell rule.
+ * Steps of sub-flows and data of an unexpected shape give false.
+ */
+export function shellFreeStep(flowDef: unknown, rec: { id: string; parent?: string }): boolean {
+  if (rec.parent || rec.id.includes("/")) return false;
+  if (!isObject(flowDef) || !("steps" in flowDef) || !Array.isArray(flowDef.steps)) return false;
+  const steps: unknown[] = flowDef.steps;
+  const found = steps.find((s) => isObject(s) && "id" in s && s.id === rec.id && "type" in s && s.type === "claude");
+  if (found === undefined) return false;
+  const step = toolSettings(found);
+  const defaults = toolSettings("defaults" in flowDef ? flowDef.defaults : undefined);
+  if (step === undefined || defaults === undefined || !readOnlyStep(step, defaults)) return false;
+  // the same test as the note in run.ts: a granted Bash rule means the step may use a shell, even in plan mode
+  const tools = step.allowed_tools ?? defaults.allowed_tools ?? [];
+  return !tools.some((t) => /^Bash\b/.test(t));
 }
 
 type Tools = Map<string, { count: number; at: number }>;
@@ -216,17 +252,26 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
       if (tool) fromRecord.set(tool, { count: (fromRecord.get(tool)?.count ?? 0) + 1, at: 0 });
     }
     const at = Number.isFinite(end) ? end : runEnd;
-    const deliberate = (Array.isArray(rec.denied) ? rec.denied : []).filter((d) => deniedTool(d) === "Bash" && deliberateRefusal(d.slice(d.indexOf(":") + 1).trim())).length;
+    const id = rec.id;
+    const shellFree = shellFreeStep(run.flowDef, { id, parent });
+    // refusals meant to happen: always refused, or (read-only step) a whole lookup command that Read, Glob and Grep replace
+    const meant = (Array.isArray(rec.denied) ? rec.denied : []).filter((d) => {
+      if (deniedTool(d) !== "Bash") return false;
+      const hint = d.slice(d.indexOf(":") + 2);
+      return deliberateRefusal(hint.trim()) || (shellFree && hint.length < DENIED_HINT_CHARS && lookupCommand(hint.trim()));
+    }).length;
     out.toolDenials.push(...reconcile(fromRecord, facts?.segments.get(key)?.[n]?.tools, at).map((d) => {
-      const exp = d.tool === "Bash" ? (rec.ok === true ? d.count : Math.min(d.count, deliberate)) : 0;
-      return { ...d, ...(exp > 0 ? { expected: exp } : {}), ...(repo ? { repo } : {}) };
+      const exp = d.tool === "Bash" ? (rec.ok === true ? d.count : Math.min(d.count, meant)) : 0;
+      return { ...d, step: id, ...(exp > 0 ? { expected: exp } : {}), ...(repo ? { repo } : {}) };
     }));
   }
   // visits that only the evidence knows (the record was lost or cut)
   for (const [key, segs] of facts?.segments ?? []) {
     segs.forEach((seg, i) => {
       if (i < (used.get(key) ?? 0)) return;
-      out.toolDenials.push(...reconcile(new Map(), seg.tools, runEnd).map((d) => ({ ...d, ...(repo ? { repo } : {}) })));
+      // the outcome and the commands are unknown here, so every refusal counts
+      const id = key.slice(0, key.lastIndexOf("#"));
+      out.toolDenials.push(...reconcile(new Map(), seg.tools, runEnd).map((d) => ({ ...d, step: id, ...(repo ? { repo } : {}) })));
     });
   }
   return out;

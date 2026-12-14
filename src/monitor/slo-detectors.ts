@@ -151,16 +151,17 @@ const repeatedToolDenial: Detector = {
   name: "repeated-tool-denial",
   repair: "ask",
   ask: "Allow the refused tool in the step (for a shell command, only that command), or change the prompt so the step does not need it.",
-  description: "The agent was refused the same tool again and again in one repository (shell commands only in steps that failed or whose outcome is unknown, never git push). Its steps may lack a tool they need, or ask for one they should not use.",
+  description: "The agent was refused the same tool again and again in one repository (shell commands only in failed or unknown steps, not lookups in read-only ones, never git push). Its steps may lack a tool they need, or ask for one they should not use.",
   slo: {
     owner: "repository owner",
-    threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository${Math.min(c.repeated_tool_denial.times, MIN_RUNS) > 1 ? `, in at least ${plural(MIN_RUNS, "run")}` : ""} (a shell command counts only in a step that failed or whose outcome is unknown; never git push or Keychain reads and deletes)`,
+    threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository${Math.min(c.repeated_tool_denial.times, MIN_RUNS) > 1 ? `, in at least ${plural(MIN_RUNS, "run")}` : ""} (a shell command counts only in a step that failed or whose outcome is unknown; in a read-only step such as a reviewer not when it only reads or searches, never git push or Keychain reads and deletes)`,
     window: (c) => hours(c.repeated_tool_denial.within_hours),
-    action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; for a shell command allow only that command (for example with `allow_commands`), never all of Bash. Otherwise change the prompt so the agent does not ask for it.",
+    action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; for a shell command allow only that command (for example with `allow_commands`), never all of Bash. A read-only step (a reviewer, a planner with a skill catalogue) gets no shell on purpose: there change the prompt. Otherwise change the prompt so the agent does not ask for it.",
   },
   run({ now, config, measures }) {
     const { times, within_hours } = config.repeated_tool_denial;
-    const groups = new Map<string, { repo: string; tool: string; count: number; runs: Set<string>; at: number[] }>();
+    const groups = new Map<string, { repo: string; tool: string; count: number; runs: Set<string>; at: number[]; steps: Set<string>; flows: Set<string> }>();
+    const first5 = (s: Set<string>) => [...s].sort(compareCodeUnits).slice(0, 5);
     for (const m of measures ?? []) {
       for (const d of m.toolDenials) {
         if (!inWindow(d.at, now, within_hours)) continue;
@@ -168,10 +169,12 @@ const repeatedToolDenial: Detector = {
         if (counted <= 0) continue;
         const repo = d.repo ?? "";
         const key = `${repo}|${d.tool}`;
-        const g = groups.get(key) ?? { repo, tool: d.tool, count: 0, runs: new Set(), at: [] };
+        const g = groups.get(key) ?? { repo, tool: d.tool, count: 0, runs: new Set(), at: [], steps: new Set(), flows: new Set() };
         g.count += counted;
         g.runs.add(m.runId);
         g.at.push(d.at);
+        if (d.step) g.steps.add(d.step);
+        g.flows.add(m.flow);
         groups.set(key, g);
       }
     }
@@ -180,8 +183,8 @@ const repeatedToolDenial: Detector = {
       detector: "repeated-tool-denial",
       fingerprint: `repeated-tool-denial|${key}`,
       severity: "minor" as const,
-      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}${g.tool === "Bash" ? ", in steps that failed or whose outcome is unknown" : ""}.`,
-      evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`], ...(g.repo ? { repos: [g.repo] } : {}) },
+      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}${g.tool === "Bash" ? ", in steps that failed or whose outcome is unknown (lookups in read-only steps do not count)" : ""}.`,
+      evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`], ...(g.repo ? { repos: [g.repo] } : {}), ...(g.steps.size ? { steps: first5(g.steps) } : {}), ...(g.flows.size ? { flows: first5(g.flows) } : {}) },
       about: "project" as const,
       ...(g.repo ? { repo: g.repo } : {}),
     }));

@@ -416,8 +416,8 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const flows = (Array.isArray(ev.flows) ? ev.flows : []).map((x) => safeId(x)).filter((x): x is string => !!x && x in o.builtinSteps);
   const customFlow = Array.isArray(ev.flows) && ev.flows.length > flows.length;
   const flowName = flows.length ? flows.join(", ") : customFlow ? "a custom flow" : undefined;
-  const flowKey = flows[0] ?? ""; // a step is only named when it is a step of the built-in flow
-  const stepNames = (Array.isArray(ev.steps) ? ev.steps : []).slice(0, 5).map((s) => (typeof s === "string" && /^[\w-]{1,40}$/.test(s) && (o.builtinSteps[flowKey] ?? []).includes(s) ? `\`${s}\`` : "a step"));
+  // a step is only named when it is a step of one of the finding's built-in flows
+  const stepNames = (Array.isArray(ev.steps) ? ev.steps : []).slice(0, 5).map((s) => (typeof s === "string" && /^[\w-]{1,40}$/.test(s) && flows.some((id) => (o.builtinSteps[id] ?? []).includes(s)) ? `\`${s}\`` : "a step"));
   const stepText = stepNames.length ? [...new Set(stepNames)].join(", ") : undefined;
   const times = (Array.isArray(ev.times) ? ev.times : []).slice(0, 5).map(timeText).filter((x): x is string => !!x);
   const counts = countText(ev.counts);
