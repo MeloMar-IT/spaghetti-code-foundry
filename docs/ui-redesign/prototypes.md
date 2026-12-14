@@ -96,6 +96,7 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/operations` | admin | Administration, Overview (title only) | yes | |
 | `#/problems` | admin | Health band and panel; Administration, Problems (title only) | yes | |
 | `#/problems/:id` | admin | Administration, Problems (title only) | yes | |
+| `#/trends` | admin | Administration, Trends (title only) | yes | |
 | `#/models` | admin | Administration, Models (title only) | yes | |
 | `#/models/:name` | admin | Administration, Models, name | yes | |
 | `#/dashboard` | admin | Administration, Dashboard (title only) | yes | |

@@ -284,10 +284,10 @@ export function startEgress(allow: readonly string[], o: EgressOptions = {}): Pr
 }
 
 /** The proxy variables of a step: the usual names for every tool, and the JVM's own settings. `noProxy` is the list of hosts that bypass it (a local model). */
-export function proxyEnv(port: number, env: Record<string, string | undefined>, noProxy: readonly string[] = []): Record<string, string> {
-  const url = `http://127.0.0.1:${port}`;
+export function proxyEnv(port: number, env: Record<string, string | undefined>, noProxy: readonly string[] = [], host = "127.0.0.1"): Record<string, string> {
+  const url = `http://${host}:${port}`;
   const np = noProxy.join(",");
-  const java = [`-Dhttps.proxyHost=127.0.0.1`, `-Dhttps.proxyPort=${port}`, `-Dhttp.proxyHost=127.0.0.1`, `-Dhttp.proxyPort=${port}`, ...(noProxy.length ? [`-Dhttp.nonProxyHosts=${noProxy.join("|")}`] : [])].join(" ");
+  const java = [`-Dhttps.proxyHost=${host}`, `-Dhttps.proxyPort=${port}`, `-Dhttp.proxyHost=${host}`, `-Dhttp.proxyPort=${port}`, ...(noProxy.length ? [`-Dhttp.nonProxyHosts=${noProxy.join("|")}`] : [])].join(" ");
   return {
     HTTPS_PROXY: url,
     https_proxy: url,

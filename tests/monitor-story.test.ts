@@ -147,6 +147,28 @@ describe("buildStory", () => {
     }
   });
 
+  it("names the step of a repeated-tool-denial only when a built-in flow of the finding has it", () => {
+    const lines = (flows: string[], names: string[]) => buildStory(
+      finding({ detector: "repeated-tool-denial", fingerprint: "repeated-tool-denial|acme/app|Bash", evidence: { counts: { denials: 3, runs: 2 }, flows, steps: names } }),
+      { lines: undefined, builtinSteps: steps },
+    ).body.split("\n").filter((l) => /^- (?:Flow|Step):/.test(l));
+    expect(lines(["issue-gitflow"], ["build"])).toEqual(["- Flow: issue-gitflow", "- Step: `build`"]);
+    expect(lines(["daily", "issue-gitflow"], ["build"])).toEqual(["- Flow: daily, issue-gitflow", "- Step: `build`"]);
+    expect(lines(["my-private-flow"], ["build"])).toEqual(["- Flow: a custom flow", "- Step: a step"]);
+    expect(lines(["issue-gitflow", "my-private-flow"], ["own_step"])).toEqual(["- Flow: issue-gitflow", "- Step: a step"]);
+  });
+
+  it("has its own text for abnormal-output", () => {
+    const fp = "abnormal-output|acme/app|issue-gitflow|address_review_1";
+    const { title, body } = buildStory(finding({ detector: "abnormal-output", fingerprint: fp, about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107 }, steps: ["address_review_1"], flows: ["issue-gitflow"] } }), { lines: [], builtinSteps: { "issue-gitflow": ["address_review_1"] } });
+    expect(title).toBe("A step writes far more output than usual, visit after visit");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(body).toContain("src/monitor/slo-detectors.ts");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(hashIn(body)).toBe(markerHash(fp));
+  });
+
   it("has its own text for develop-red, and names the step only for a built-in flow", () => {
     const build = (flows: string[] | undefined) => buildStory(
       finding({ detector: "develop-red", fingerprint: "develop-red|x", evidence: { counts: { failures_in_a_row: 2, stories: 2 }, steps: ["test_develop"], flows } }),
@@ -162,6 +184,57 @@ describe("buildStory", () => {
       const lines = build(flows).body.split("\n");
       expect(lines).toContain("- Step: a step");
       expect(lines).not.toContain("- Step: `test_develop`");
+    }
+  });
+
+  it("has its own text for step-latency-p95", () => {
+    const fp = "step-latency-p95|acme/app|issue-gitflow|run_tests";
+    const { title, body } = buildStory(
+      finding({ detector: "step-latency-p95", fingerprint: fp, about: "foundry", repo: "acme/app", evidence: { counts: { visits: 5, p95_minutes: 61, slowest_minutes: 120 }, steps: ["run_tests"], flows: ["issue-gitflow"] } }),
+      { lines: [], builtinSteps: { "issue-gitflow": ["run_tests"] } },
+    );
+    expect(title).toBe("A step's working-time p95 is above the monitor's limit");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(body).toContain("src/monitor/slo-detectors.ts");
+    expect(body).toContain("p95 minutes: 61");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(hashIn(body)).toBe(markerHash(fp));
+  });
+
+  it("keeps count keys with a short number and leaves out longer ones", () => {
+    const { body } = buildStory(
+      finding({ detector: "step-latency-p95", fingerprint: "step-latency-p95|a|b|c", evidence: { counts: { p95_minutes: 3, k1234_x: 9, runs: 2 } } }),
+      { lines: [] },
+    );
+    expect(body).toContain("p95 minutes: 3");
+    expect(body).toContain("runs: 2");
+    expect(body).not.toContain("k1234");
+  });
+
+  it("has its own text for test-leftovers, and names the step only for a built-in flow", () => {
+    const build = (flows: string[] | undefined) => buildStory(
+      finding({ detector: "test-leftovers", fingerprint: "test-leftovers|acme/app", about: "project", repo: "acme/app", evidence: { counts: { runs_in_a_row: 6, processes: 49 }, steps: ["run_tests"], flows, repos: ["acme/app"] } }),
+      { lines: [], builtinSteps: { "issue-gitflow": ["run_tests"] } },
+    );
+    const { title, body } = build(["issue-gitflow"]);
+    expect(title).toBe("The tests of a watched repository leave processes running");
+    expect(title).not.toBe("The monitor found a problem of the Foundry");
+    for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
+    expect(body.match(/- \[ \]/g)).toHaveLength(2);
+    expect(hashIn(body)).toBe(markerHash("test-leftovers|acme/app"));
+    expect(body).toContain("tools/test-slot");
+    expect(body).toContain("src/monitor/work-detectors.ts");
+    expect(body).toContain("runs in a row: 6");
+    expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(body).not.toContain("acme/app");
+    expect(body).not.toContain("a person checks this");
+    expect(body.split("\n")).toContain("- Flow: issue-gitflow");
+    expect(body.split("\n")).toContain("- Step: `run_tests`");
+    for (const flows of [undefined, ["my-private-flow"]]) {
+      const b = build(flows).body;
+      expect(b.split("\n")).toContain("- Step: a step");
+      expect(b).not.toContain("my-private-flow");
     }
   });
 

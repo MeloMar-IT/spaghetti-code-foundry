@@ -299,6 +299,8 @@ function itemValue(out: string | undefined): string | undefined {
   return value;
 }
 
+const READ_BACK_FAILED = "the stored value could not be read back";
+
 /**
  * Stores a one-line value and reads it back; an item that does not hold it is removed again.
  * Throws `KeyWriteUnconfirmed` when the item may hold the value but that could not be checked.
@@ -310,8 +312,8 @@ export function addItem(service: string, account: string, value: string): void {
   try {
     held = findItem(service, account);
   } catch (e) {
-    if (e instanceof KeyError && e.code === "failed") throw new KeyWriteUnconfirmed(e.message);
-    throw e;
+    // the write is done: whatever went wrong now, it is not known what the store holds
+    throw new KeyWriteUnconfirmed(e instanceof KeyError ? e.message : READ_BACK_FAILED);
   }
   if (held !== value) {
     try {

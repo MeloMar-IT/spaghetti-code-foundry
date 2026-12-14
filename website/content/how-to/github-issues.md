@@ -31,7 +31,11 @@ Choose **Administration** in the sidebar, then **Watchers** under **Operations**
 - **Flow:** `issue-gitflow`.
 - **Label:** `Factory_go`.
 
-The options are in three groups, collapsed by default: **Labels**, **Dependencies** and **Comments**. Each control shows its default and one sentence on what it does. Under **Comments** you can set a questions check; the built-in `epic-questions` flow asks every open question for all new issues up front.
+For a new issues watcher the form starts with **Quick setup**: three questions (how much a person checks before the Foundry builds, where the tests run, how many changes run at once) and three presets, **Careful**, **Normal** and **Fast**. **Normal** keeps the defaults. A preset fills the fields below it, so you can still change them. Quick setup is shown only for the **Issues** source with `issue-gitflow`.
+
+The raw settings are in the closed **Advanced settings** section: the flow, the label and the option groups **Labels**, **Dependencies** and **Comments**, and the variables. Each control shows its default and one sentence on what it does. Under **Comments** you can set a questions check; the built-in `epic-questions` flow asks every open question for all new issues up front.
+
+Press **Save watcher**. The Foundry shows a preview: the settings after the change, each value that differs, and every problem. Press **Confirm and save** to save exactly what you saw, or **Cancel** to save nothing.
 
 ### 3. Add a daily release watcher
 
@@ -64,6 +68,7 @@ Once a day the release pull request from `develop` to `main` shows up under **Ne
 
 ## Check that it worked
 
+- The change you saved is listed under **Recent changes** on the **Watchers** page.
 - The issue gets a status label, such as `factory:working`, and one status comment that says what happens next.
 - The watcher's row on the **Watchers** page shows the last successful check. Open the watcher and press **Check now** to check at once.
 - The change shows on the **Board** and under **Changes**, where its page shows the five phases.
@@ -73,5 +78,6 @@ Once a day the release pull request from `develop` to `main` shows up under **Ne
 
 - [Approve plans and answer questions](/how-to/approve-and-answer/)
 - [Merge the daily release](/how-to/daily-release/)
+- [Check and tune a watcher](/how-to/tune-a-watcher/)
 - [Follow your work on Today and the board](/how-to/board/)
 - [User guide: Why is nothing happening?](/guide/#why-is-nothing-happening)

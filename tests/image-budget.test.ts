@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
-import { BUDGET_FILE, compare, main, parseBytes, parseMemUsage, readBudget } from "../scripts/image-budget.mjs";
+import { BUDGET_FILE, compare, compareImages, main, parseBytes, parseImageSizes, parseMemUsage, readBudget } from "../scripts/image-budget.mjs";
 
 const read = (p: string): string => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const MiB = 1024 ** 2;
@@ -125,6 +125,97 @@ describe("main", () => {
   });
 });
 
+describe("readBudget with images", () => {
+  it("accepts images alone, with the server keys, and the old file", () => {
+    expect(readBudget('{"images":{"base":{"image_bytes":5}}}')).toEqual({ images: { base: { image_bytes: 5 } } });
+    const both = '{"image_bytes":5,"idle_memory_bytes":7,"images":{"java":{"image_bytes":9}}}';
+    expect(readBudget(both)).toMatchObject({ image_bytes: 5, images: { java: { image_bytes: 9 } } });
+    expect(readBudget('{"image_bytes": 5, "idle_memory_bytes": 7}')).toEqual({ image_bytes: 5, idle_memory_bytes: 7 });
+  });
+  it("rejects a bad images entry", () => {
+    const bad = [
+      '{"images":[]}', '{"images":null}', '{"images":{"Base":{"image_bytes":1}}}', '{"images":{"../x":{"image_bytes":1}}}',
+      '{"images":{"base":5}}', '{"images":{"base":{"idle_memory_bytes":1}}}', '{"images":{"base":{"image_bytes":0}}}',
+    ];
+    for (const b of bad) expect(() => readBudget(b), b).toThrow();
+  });
+});
+
+describe("parseImageSizes", () => {
+  it("reads pairs separated by spaces, new lines or commas", () => {
+    expect(parseImageSizes("base=100 java=2GB")).toEqual({ base: 100, java: 2e9 });
+    expect(parseImageSizes(" base=1\njava=2\n")).toEqual({ base: 1, java: 2 });
+    expect(parseImageSizes("base=1,java=2")).toEqual({ base: 1, java: 2 });
+  });
+  it("rejects bad input", () => {
+    for (const bad of ["", "base", "Base=1", "base=1 base=2", "base=abc", "base=0"]) {
+      expect(() => parseImageSizes(bad), bad).toThrow(/Cannot read a size/);
+    }
+  });
+});
+
+describe("compareImages", () => {
+  const budget = { images: { java: { image_bytes: 1000 } } };
+  it("passes equal, lower and exactly +10%", () => {
+    for (const n of [1000, 10, 1100]) expect(compareImages({ java: n }, budget).ok).toBe(true);
+  });
+  it("fails above +10% and names the image, value, budget and limit", () => {
+    const r = compareImages({ java: 1101 }, budget);
+    expect(r.ok).toBe(false);
+    const line = r.lines[0] ?? "";
+    for (const part of ["image java", "over budget", "1101", "budget 1000", "limit 1100"]) expect(line).toContain(part);
+  });
+  it("passes an image without a budget and lists it", () => {
+    expect(compareImages({ go: 5 }, budget)).toMatchObject({ ok: true, missing: ["go"] });
+  });
+});
+
+describe("main with IMAGE_SIZES", () => {
+  function run(env: Record<string, string>, file?: string) {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = main({ env, readFile: () => file, out: (s) => out.push(s), err: (s) => err.push(s) });
+    return { code, out: out.join(""), err: err.join("") };
+  }
+  const json = (out: string): unknown => JSON.parse(out.slice(out.indexOf("{\n")));
+
+  it("passes with no budget file and prints the whole file to commit", () => {
+    const r = run({ IMAGE_SIZES: "base=100 java=200" });
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("no budget yet");
+    const printed = json(r.out);
+    expect(printed).toEqual({ images: { base: { image_bytes: 100 }, java: { image_bytes: 200 } } });
+    expect(readBudget(JSON.stringify(printed))).toEqual(printed);
+  });
+  it("fails over budget and keeps the other entries in the printed file", () => {
+    const file = '{"image_bytes":5,"idle_memory_bytes":7,"images":{"base":{"image_bytes":100},"go":{"image_bytes":50}}}';
+    const r = run({ IMAGE_SIZES: "base=111 java=200" }, file);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("image base: over budget");
+    const printed = json(r.out);
+    expect(printed).toEqual({
+      image_bytes: 5, idle_memory_bytes: 7,
+      images: { base: { image_bytes: 111 }, go: { image_bytes: 50 }, java: { image_bytes: 200 } },
+    });
+    expect(readBudget(JSON.stringify(printed))).toEqual(printed);
+  });
+  it("passes within budget without a JSON block", () => {
+    const r = run({ IMAGE_SIZES: "base=110" }, '{"images":{"base":{"image_bytes":100}}}');
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain("{");
+  });
+  it("returns 2 for a size it cannot read", () => {
+    const r = run({ IMAGE_SIZES: "base=big" });
+    expect(r.code).toBe(2);
+    expect(r.err).toContain("Cannot read a size");
+  });
+  it("keeps the images entries in server mode output", () => {
+    const r = run({ IMAGE_SIZE: "1000", IDLE_MEMORY: "2000B / 7GiB" }, '{"images":{"base":{"image_bytes":100}}}');
+    expect(r.code).toBe(0);
+    expect(json(r.out)).toEqual({ images: { base: { image_bytes: 100 } }, image_bytes: 1000, idle_memory_bytes: 2000 });
+  });
+});
+
 describe("the committed budget file", () => {
   it("is valid when present", () => {
     const text = existsSync(new URL(`../${BUDGET_FILE}`, import.meta.url)) ? read(BUDGET_FILE) : undefined;
@@ -166,8 +257,13 @@ describe("image-budget workflow", () => {
     expect(measure).toContain('sleep "$IDLE_SECONDS"');
     expect(measure).toContain("docker stats --no-stream");
     expect(Number.parseInt(jobs[0]?.env.IDLE_SECONDS ?? "", 10)).toBeGreaterThan(0);
-    const compareStep = steps.find((s) => s.run === "node scripts/image-budget.mjs");
+    const compareStep = wf.jobs.budget?.steps.find((s) => s.run === "node scripts/image-budget.mjs");
     expect(Object.keys(compareStep?.env ?? {}).sort((a, b) => (a < b ? -1 : 1))).toEqual(["IDLE_MEMORY", "IMAGE_SIZE"]);
+  });
+  it("compares the run images with IMAGE_SIZES only", () => {
+    const compareStep = wf.jobs["run-images"]?.steps.find((s) => s.run === "node scripts/image-budget.mjs");
+    expect(Object.keys(compareStep?.env ?? {})).toEqual(["IMAGE_SIZES"]);
+    expect(Object.keys(wf.jobs)[0]).toBe("budget");
   });
   it("uses the documented budget file", () => {
     expect(BUDGET_FILE).toBe(".github/image-budget.json");

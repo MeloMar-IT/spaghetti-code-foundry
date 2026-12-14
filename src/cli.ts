@@ -59,6 +59,7 @@ import { ensureInstall, retiredCommand } from "./data/install.js";
 import { StatusComments } from "./queue/status-comment.js";
 import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
 import { keepAbsolutePath } from "./safe-path.js";
+import { runImageNeeded } from "./containers/run-image.js";
 
 const usage = () => `Spaghetti Code Foundry (scf) — run custom flows of headless Claude Code + shell steps
 ("factory" still works as an alias for "scf".)
@@ -166,6 +167,8 @@ Usage:
                                                  board, find, repos, settings, providers, monitor, flows, blocks, users,
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
+  scf containers                                 Start the container service (the only part that talks to Docker; runs use it when containers.runs is on)
+  scf images build                               Build the local run image (the published base with Claude Code at this release's version); never pushed
   scf analyst run|report|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
@@ -717,10 +720,9 @@ async function main(argv: string[]): Promise<number> {
       serverStarted(ctx);
       ctx.supervisor = supervisorView(supervisor, installedSupervisor);
       const n = ctx.config().watchers.filter((w) => w.enabled).length;
-      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n`);
       const { adminHint } = await import("./auth/cli.js");
       const hint = adminHint();
-      if (hint) process.stdout.write(`  ${hint}\n`);
+      process.stdout.write(`Spaghetti Code Foundry → ${url}\n  repo: ${repo}\n  data: ${factoryHome()}\n  watchers: ${n}\n${values.dev ? `  gallery: ${url}/gallery/\n` : ""}  Ctrl+C to stop\n${hint ? `  ${hint}\n` : ""}`);
       if (cmd === "ui" && !values["no-open"] && !process.env.FACTORY_NO_OPEN && process.platform === "darwin") execFile("open", [url]);
       // While the server waits to restart nothing queued starts, so only the active runs are waited for (queued jobs are saved).
       const queueIdle = () => restartIdle(ctx.scheduler);
@@ -757,6 +759,15 @@ async function main(argv: string[]): Promise<number> {
           return { runs: s.runs, all: s.active > 0 && s.runs.length === s.active };
         },
         interrupt: (ids) => ctx.scheduler.interrupt(ids),
+        runImage: {
+          needed: () => runImageNeeded(ctx.config().containers),
+          // the container service fetches it: only it talks to Docker (docs/DESIGN.md)
+          fetch: async () => {
+            const { fetchRunImageInService } = await import("./containers/client.js");
+            const { containersSocket } = await import("./containers/requests.js");
+            return fetchRunImageInService(containersSocket(dataDir()));
+          },
+        },
         fileStory: (s) => ctx.watchers.updateStory(s, suEnv.storyTo),
         testSlots: () => configuredTestSlots(ctx.config().watchers),
         allTestSlots: () => allTestSlots(ctx.config().watchers),
@@ -984,6 +995,15 @@ async function main(argv: string[]): Promise<number> {
       return credentialCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }
 
+    case "containers": {
+      const { containersCommand } = await import("./containers/command.js");
+      return containersCommand(positionals.slice(1), { out: (s) => void process.stdout.write(s + "\n") });
+    }
+    case "images": {
+      const { imagesCommand } = await import("./containers/images.js");
+      const out = (line: string): void => void process.stdout.write(line + "\n");
+      return imagesCommand(positionals.slice(1), { out });
+    }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");
       return analystCommand(positionals.slice(1), { cliPath: fileURLToPath(import.meta.url), noWeb: values["no-web"] }, (line) => void process.stdout.write(line + "\n"));

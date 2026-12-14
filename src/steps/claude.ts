@@ -3,6 +3,7 @@ import { accessSync, constants, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AGENT_STDERR_KEEP, scanSplitter } from "./output-tail.js";
+import type { StepContainer } from "../containers/run-steps.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
@@ -125,6 +126,8 @@ export interface ClaudeRunOptions {
   sandboxProfile?: string;
   /** Start Claude at this priority (see ProcessOptions). */
   priority?: RunPriority;
+  /** Run in the run container (#1451). */
+  container?: StepContainer;
   /** Filled with the process time and the bytes it printed (see ProcessMeter). */
   meter?: ProcessMeter;
   /** Where test-slot records its waits: the time limit does not count them. */
@@ -303,9 +306,12 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   return args;
 }
 
+/** The most of a refused command a `denied` entry keeps: an entry this long may be cut. */
+export const DENIED_HINT_CHARS = 80;
+
 function describeToolUse(name: string, input: Record<string, unknown> = {}): string {
   const hint = input.file_path ?? input.command ?? input.pattern ?? input.description;
-  const s = typeof hint === "string" ? hint.replace(/\s+/g, " ").slice(0, 80) : "";
+  const s = typeof hint === "string" ? hint.replace(/\s+/g, " ").slice(0, DENIED_HINT_CHARS) : "";
   return s ? `${name}: ${s}` : name;
 }
 
@@ -362,6 +368,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     cleanEnv: o.cleanEnv,
     sandboxProfile: o.sandboxProfile,
     priority: o.priority,
+    container: o.container,
     meter: o.meter,
     slotWaits: o.slotWaits,
     stdin: o.prompt,

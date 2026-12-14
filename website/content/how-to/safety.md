@@ -81,6 +81,8 @@ steps:
     sandbox: true
 ```
 
+To run each change in its own container, shared by its steps, see [Use Docker with the Foundry](/how-to/docker/).
+
 On macOS, every step of a user's run is held by an operating-system sandbox: it cannot read your account's home, the data folder, other runs or the Keychain. If this computer cannot sandbox a user's run, the run does not start, unless you tick **Allow user runs without the OS sandbox**.
 
 ### 8. Keep teams apart on one Mac

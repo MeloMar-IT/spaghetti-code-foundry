@@ -1,8 +1,10 @@
 # Set up SonarQube Community for the Foundry
 
 This guide starts a SonarQube Community server in Docker, outside the Foundry, and scans a project by hand. The
-Foundry step that scans with it is **not built yet**: see [the design](design/sonarqube/PLAN.md). Everything up to "Try it by
-hand" works today, and section 5 checks the Foundry's connection to the server. Version details change between SonarQube releases, so check the
+Foundry has built-in support for it: a connection check, a project for each repository, the daily scan of `develop`,
+fixes and an exceptions file. How to use it is in the [user guide](USER_GUIDE.md#sonarqube); how it is built is in
+[the design](design/sonarqube/PLAN.md). Section 5 connects the Foundry to the server, and section 6 says what it does
+with it. Version details change between SonarQube releases, so check the
 [official documentation](https://docs.sonarsource.com/sonarqube-community-build/) for the version you run.
 
 ## What you need
@@ -86,7 +88,7 @@ database (H2) is not used here: SonarQube says it is for trials only and cannot 
 
 1. **Administration → Security → Users → Create user.** Name it `scf-scanner`.
 2. **Administration → Security → Global Permissions.** Give that user **Execute Analysis** and **Create Projects**.
-   Nothing more. The user who creates a project can administer it, which lets the Foundry delete its own throwaway projects.
+   Nothing more. The Foundry makes one project for each repository (`scf-repo-<id>`) and does not delete projects.
 3. Sign in as `scf-scanner` (a private window helps), open **My Account → Security** and generate a **User token**
    (not a global analysis token, and not a token of `admin`). Give it only the rights of `scf-scanner`: Execute
    Analysis and Create Projects. Name it `scf`. Copy it at once, because the server shows it only one time.
@@ -96,7 +98,7 @@ database (H2) is not used here: SonarQube says it is for trials only and cannot 
 
 ## 4. Try it by hand
 
-Do this on one repository before any Foundry change, to see what SonarQube reports and how long it takes.
+Optional: do this on one repository to see what SonarQube reports and how long it takes.
 
 ```bash
 export SONAR_TOKEN='paste the token here'
@@ -127,7 +129,7 @@ Note the time the scan took and how many findings it reported. Delete the trial 
 (**Project Settings → Deletion**), so it does not sit on the server.
 
 A first scan counts every line as new code, so the quality gate result on a trial project is not meaningful. The
-Foundry design works around this by looking only at findings on the lines a story changed.
+Foundry does not use the quality gate: the daily release lists the open findings for each severity.
 
 ## Keep it private
 
@@ -168,3 +170,13 @@ Foundry design works around this by looking only at findings on the lines a stor
 4. Choose **Check connection**. It asks the server for its status and for the user of the token, and runs no scan. It
    uses the saved address and the stored token. **Reachable** means a scan can work. For the other answers, see
    [Problems](#problems).
+
+## 6. What the Foundry does with it
+
+Once the address is set and the token is stored, each repository gets a project, and a **Scan with SonarQube** switch
+in its Run settings (on by default). The daily release scans `develop`, lists the findings in the release pull
+request, and fixes them when the flow variable `sonar_fix` is `yes` (the default). Medium findings that Claude and
+Codex both call wrong go into `docs/SONAR_EXCEPTIONS.md`. For each rule it fixed, the Foundry also adds one learned
+line to `CLAUDE.md` (or `AGENTS.md`), when Codex approves it. The details are in the
+[user guide](USER_GUIDE.md#sonarqube). A step-by-step guide is on the website:
+[How to scan and fix your code with SonarQube](../website/content/how-to/sonarqube.md).

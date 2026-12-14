@@ -136,7 +136,7 @@ export function testRunsOf(briefs: RunBrief[]): NonNullable<DetectorInput["testR
   return briefs.flatMap((b) => {
     if (!b.testLeftovers || isRefinementRun(b.source) || !["succeeded", "failed", "stopped"].includes(b.status)) return [];
     const repo = ownerRepo({ vars: { github_repo: b.githubRepo } } as unknown as RunSummary);
-    return repo ? [{ repo, ...b.testLeftovers }] : [];
+    return repo ? [{ repo, ...(b.flow ? { flow: b.flow } : {}), ...b.testLeftovers }] : [];
   });
 }
 

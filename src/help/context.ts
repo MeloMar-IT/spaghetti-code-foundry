@@ -203,6 +203,7 @@ export const HELP_PAGES: readonly HelpPage[] = [
   { id: "library", path: "#/library", title: "Library", roles: A },
   admin("operations", "Overview"),
   admin("problems", "Problems"),
+  admin("trends", "Trends"),
   admin("watchers", "Watchers"),
   { id: "problem", path: "#/problems/:id", title: "Problem", roles: A, entity: "problem" },
   { id: "watcher", path: "#/watchers/:id", title: "Watcher", roles: A },

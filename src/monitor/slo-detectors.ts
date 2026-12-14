@@ -105,13 +105,16 @@ function groupVisits(input: DetectorInput, hours: number, keep: (v: StepVisit) =
   return groups;
 }
 
+/** With fewer than 20 visits the nearest-rank p95 is the slowest visit: one slow visit alone is not reported. `min_visits: 1` reports it. */
+const MIN_SLOW_VISITS = 2;
+
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "The slowest usual visits of a step take longer than the limit. Something may be slow, such as a tool, a model or the machine.",
+  description: "At least 2 visits of a step (1 when least visits is 1) and its p95 are above the limit, not counting waits for a test slot or pauses, and counted per full test run. Something may be slow, such as a tool, a model or the machine.",
   slo: {
     owner: "admin",
-    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes, from at least ${plural(c.step_latency_p95.min_visits, "visit")}`,
+    threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes of working time per full test run, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it`,
     window: (c) => hours(c.step_latency_p95.within_hours),
     action: "Look at the slowest visits of the step, then speed up its tool, model or machine, or give it a longer timeout.",
   },
@@ -125,12 +128,14 @@ const stepLatencyP95: Detector = {
       if (times.length < min_visits) continue;
       const p = p95(times);
       if (p <= minutes * MIN) continue;
+      const slow = times.filter((t) => t > minutes * MIN).length;
+      if (slow < Math.min(MIN_SLOW_VISITS, min_visits)) continue;
       out.push({
         detector: "step-latency-p95",
         fingerprint: `step-latency-p95|${key}`,
         severity: "minor",
-        summary: `Step ${g.step} of flow ${g.flow} has a p95 of ${minutesOf(p)} minutes over ${plural(times.length, "visit")}, above ${minutes}.`,
-        evidence: { counts: { visits: times.length, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        summary: `Step ${g.step} of flow ${g.flow} has a p95 of ${minutesOf(p)} minutes over ${plural(times.length, "visit")}, above ${minutes}; ${plural(slow, "visit")} above the limit.`,
+        evidence: { counts: { visits: times.length, slow_visits: slow, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
         about: "foundry",
         ...(g.repo ? { repo: g.repo } : {}),
       });
@@ -146,16 +151,17 @@ const repeatedToolDenial: Detector = {
   name: "repeated-tool-denial",
   repair: "ask",
   ask: "Allow the refused tool in the step (for a shell command, only that command), or change the prompt so the step does not need it.",
-  description: "The agent was refused the same tool again and again in one repository (shell commands only in steps that failed or whose outcome is unknown, never git push). Its steps may lack a tool they need, or ask for one they should not use.",
+  description: "The agent was refused the same tool again and again in one repository (shell commands only in failed or unknown steps, not lookups in read-only ones, never git push). Its steps may lack a tool they need, or ask for one they should not use.",
   slo: {
     owner: "repository owner",
-    threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository${Math.min(c.repeated_tool_denial.times, MIN_RUNS) > 1 ? `, in at least ${plural(MIN_RUNS, "run")}` : ""} (a shell command counts only in a step that failed or whose outcome is unknown; never git push or Keychain reads and deletes)`,
+    threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository${Math.min(c.repeated_tool_denial.times, MIN_RUNS) > 1 ? `, in at least ${plural(MIN_RUNS, "run")}` : ""} (a shell command counts only in a step that failed or whose outcome is unknown; in a read-only step such as a reviewer not when it only reads or searches, never git push or Keychain reads and deletes)`,
     window: (c) => hours(c.repeated_tool_denial.within_hours),
-    action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; for a shell command allow only that command (for example with `allow_commands`), never all of Bash. Otherwise change the prompt so the agent does not ask for it.",
+    action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; for a shell command allow only that command (for example with `allow_commands`), never all of Bash. A read-only step (a reviewer, a planner with a skill catalogue) gets no shell on purpose: there change the prompt. Otherwise change the prompt so the agent does not ask for it.",
   },
   run({ now, config, measures }) {
     const { times, within_hours } = config.repeated_tool_denial;
-    const groups = new Map<string, { repo: string; tool: string; count: number; runs: Set<string>; at: number[] }>();
+    const groups = new Map<string, { repo: string; tool: string; count: number; runs: Set<string>; at: number[]; steps: Set<string>; flows: Set<string> }>();
+    const first5 = (s: Set<string>) => [...s].sort(compareCodeUnits).slice(0, 5);
     for (const m of measures ?? []) {
       for (const d of m.toolDenials) {
         if (!inWindow(d.at, now, within_hours)) continue;
@@ -163,10 +169,12 @@ const repeatedToolDenial: Detector = {
         if (counted <= 0) continue;
         const repo = d.repo ?? "";
         const key = `${repo}|${d.tool}`;
-        const g = groups.get(key) ?? { repo, tool: d.tool, count: 0, runs: new Set(), at: [] };
+        const g = groups.get(key) ?? { repo, tool: d.tool, count: 0, runs: new Set(), at: [], steps: new Set(), flows: new Set() };
         g.count += counted;
         g.runs.add(m.runId);
         g.at.push(d.at);
+        if (d.step) g.steps.add(d.step);
+        g.flows.add(m.flow);
         groups.set(key, g);
       }
     }
@@ -175,21 +183,24 @@ const repeatedToolDenial: Detector = {
       detector: "repeated-tool-denial",
       fingerprint: `repeated-tool-denial|${key}`,
       severity: "minor" as const,
-      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}${g.tool === "Bash" ? ", in steps that failed or whose outcome is unknown" : ""}.`,
-      evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`], ...(g.repo ? { repos: [g.repo] } : {}) },
+      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}${g.tool === "Bash" ? ", in steps that failed or whose outcome is unknown (lookups in read-only steps do not count)" : ""}.`,
+      evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`], ...(g.repo ? { repos: [g.repo] } : {}), ...(g.steps.size ? { steps: first5(g.steps) } : {}), ...(g.flows.size ? { flows: first5(g.flows) } : {}) },
       about: "project" as const,
       ...(g.repo ? { repo: g.repo } : {}),
     }));
   },
 };
 
+/** One visit with far more output is often a large task, not a loop: a step is reported when at least 2 visits in one repository are abnormal. */
+const MIN_ABNORMAL_VISITS = 2;
+
 const abnormalOutput: Detector = {
   name: "abnormal-output",
   repair: "auto",
-  description: "A step wrote far more output than is usual for that step. It may loop or have a task that is too wide.",
+  description: "At least 2 visits of a step in one repository wrote far more output than is usual for that step. It may loop or have a task that is too wide.",
   slo: {
     owner: "repository owner",
-    threshold: (c) => `output above ${c.abnormal_output.factor} × the median of the step and above ${c.abnormal_output.min_tokens} tokens (median of at least ${plural(c.abnormal_output.min_samples, "visit")})`,
+    threshold: (c) => `output above ${c.abnormal_output.factor} × the median of the step and above ${c.abnormal_output.min_tokens} tokens (median of at least ${plural(c.abnormal_output.min_samples, "visit")}), in at least ${MIN_ABNORMAL_VISITS} visits in one repository`,
     window: (c) => hours(c.abnormal_output.within_hours),
     action: "Read the step's transcript for a loop or a task that is too wide, then narrow the prompt or route the step to another model.",
   },
@@ -211,6 +222,7 @@ const abnormalOutput: Detector = {
       }
     }
     for (const [key, f] of found) {
+      if (f.visits.length < MIN_ABNORMAL_VISITS) continue;
       const biggest = Math.max(...f.visits.map((v) => v.tokensOut!));
       out.push({
         detector: "abnormal-output",

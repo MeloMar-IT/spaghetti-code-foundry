@@ -15,7 +15,7 @@ function dataHome() {
 }
 
 /** [owner, name] in lowercase, or undefined. The same rule as mirrorRepoParts() in src/engine/repo-mirror.ts. */
-function repoParts(github) {
+export function repoParts(github) {
   const m = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9_-][a-z0-9_.-]*)$/.exec((github ?? "").toLowerCase());
   if (!m) return undefined;
   return m[2] === ".." || m[2].endsWith(".git") ? undefined : [m[1], m[2]];
@@ -96,17 +96,48 @@ export function cleanupVerdict({ record, hasConfig, origin }) {
 /** The record of a clone into this folder that has not ended; it is in the mirror folder, outside the workspace. */
 export const recordOf = (idDir, dest) => join(idDir, `clone-${createHash("sha256").update(realpathSync(dest)).digest("hex")}`);
 
-function emptyDest(dest) {
+/** The file in .git that marks a clone cut off by recover (#1394); it is removed after the config, last of all but .git. */
+export const CUT_OFF_MARK = "scf-cut-off";
+
+/**
+ * Empties a folder and removes the evidence last: every other entry, then the entries of .git other than config and the
+ * marker, then .git/config, then the marker, then .git. A cleanup that is cut off keeps the evidence for the next try.
+ * Never throws.
+ */
+export function emptyFolder(dest) {
+  const rm = (p) => rmSync(p, { recursive: true, force: true });
   try {
-    for (const f of readdirSync(dest)) rmSync(join(dest, f), { recursive: true, force: true });
+    for (const f of readdirSync(dest)) if (f !== ".git") rm(join(dest, f));
+    const git = join(dest, ".git");
+    if (existsSync(git)) {
+      for (const f of readdirSync(git)) if (f !== "config" && f !== CUT_OFF_MARK) rm(join(git, f));
+      rm(join(git, "config"));
+      rm(join(git, CUT_OFF_MARK));
+      rm(git);
+    }
   } catch {
     // the caller sees a folder that is not empty and clones again, which fails clearly
   }
 }
 
+/**
+ * Local work, from `git status --porcelain --ignored` and `git rev-list --all --not <origin refs>`. Any output, or any
+ * failure of git, counts as work: unknown is never deleted.
+ */
+export function hasLocalWork({ status, revs }) {
+  return status.code !== 0 || status.out.trim() !== "" || revs.code !== 0 || revs.out.trim() !== "";
+}
+
+/** True for an absolute local path .../mirrors/<owner>/<name>/<32 hex>/repo.git of the repository `parts` ([owner, name]). */
+export function mirrorCheckout(origin, parts) {
+  if (typeof origin !== "string" || !parts || !origin.startsWith("/") || origin.includes("://")) return false;
+  const m = /\/mirrors\/([^/]+)\/([^/]+)\/[0-9a-f]{32}\/repo\.git\/?$/.exec(origin);
+  return !!m && m[1].toLowerCase() === parts[0] && m[2].toLowerCase() === parts[1];
+}
+
 /** Empties a clone that did not end; its record stays until the folder is really empty. */
 export function dropClone(dest, record) {
-  emptyDest(dest);
+  emptyFolder(dest);
   try {
     if (readdirSync(dest).length === 0) rmSync(record, { force: true });
   } catch {

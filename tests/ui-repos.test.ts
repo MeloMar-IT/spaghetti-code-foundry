@@ -90,6 +90,7 @@ beforeEach(() => {
     if (init.method === "GET" && url.endsWith("/preview")) return reply({ state: "stopped" });
     if (init.method === "GET" && url.endsWith("/safe-points")) return reply({ branch: "main", gitflow: false, complete: true, points: [] });
     if (init.method === "GET" && url.endsWith("/ci")) return reply({ watched: false, branches: [] });
+    if (init.method === "GET" && url.endsWith("/run-image")) return reply({ image: null, allowed: false, base: null, foundry: null, containers: "off" });
     if (init.method === "GET") {
       gets++;
       const snapshot = [...repos];

@@ -9,7 +9,8 @@
 //                                3  the mirror is not used and <dest> is left empty: the caller clones from GitHub as before
 //                                2  wrong usage
 //   repo-mirror recover <dest> empties <dest> when this tool started a clone into it that was cut off; run it before <dest> is
-//                              used again. Exit 0: nothing to do, or done; 1: could not tell or could not empty it; 2: usage.
+//                              used again. Without a record (#1394, also with another or no mirror id) it also empties a checkout
+//                              whose origin is a mirror folder of this repository, if it holds no local work (else exit 1, so that nothing resets it). Exit 0: nothing to do, or done; 1: could not tell or could not empty it; 2: usage.
 //   repo-mirror path           prints the mirror folder (exit 3 when there is none)
 //
 // The mirror is <data>/mirrors/<owner>/<name>/<FACTORY_MIRROR_ID>/repo.git. The server makes the id from the run owner and the
@@ -20,24 +21,23 @@
 // Before a clone, `clone-<SHA-256 of dest>` is written next to repo.git, and removed once origin is set. `recover` deletes only
 // with that record, under the lock, and only when origin of <dest> is not $FACTORY_REPO_URL.
 // Next to repo.git: `lock.<n>/` (the highest n is the lock; its `holder` file has the run's pid, the git process groups it
-// runs, and pid null once released), `fetched` (epoch ms of the last full update, written after a fetch that worked).
+// runs with each leader's start time, and pid null once released), `fetched` (epoch ms of the last full update, written after a fetch that worked).
 // A lock folder is made complete and then renamed to its number, so only one run gets each number. A lock is taken over only
-// when its holder process is gone, and after that holder's git groups are ended (none after a restart of the computer, when
-// their numbers may belong to other programs). Age never breaks a live holder's lock.
+// when its holder process is gone, and after that holder's git groups are ended, only while the leader has the recorded start
+// time (none after a restart of the computer, when their numbers may belong to other programs). Age never breaks a live holder's lock.
+// The holder file and the ending of a dead holder's git groups are in repo-mirror-lock.mjs.
 // Env: SCF_HOME / FACTORY_HOME (the data folder, like area-lock), FACTORY_VAR_GITHUB_REPO, FACTORY_REPO_URL, FACTORY_MIRROR_ID,
 // FACTORY_LOCAL_REPO_DIR (set: not used), FACTORY_MIRROR_WAIT_SEC (900), FACTORY_MIRROR_POLL_MS (200),
 // FACTORY_MIRROR_GIT_TIMEOUT_SEC (600).
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, fsyncSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { uptime } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { cleanupVerdict, dropClone, headRepair, locate, readRecord, recordOf, urlProblem } from "./repo-mirror-names.mjs";
+import { endGroups, holderFile, processStart, signalGroup, stateOf, writeHolder } from "./repo-mirror-lock.mjs";
+import { CUT_OFF_MARK, cleanupVerdict, dropClone, emptyFolder, hasLocalWork, headRepair, locate, mirrorCheckout, readRecord, recordOf, repoParts, urlProblem } from "./repo-mirror-names.mjs";
 
 const NOT_USED = 3, OFFLINE = 10;
 const PENDING = "head-pending"; // the default branch a fetch is about to move HEAD to (see update())
-const NO_HOLDER_STALE_MS = 30_000;
-const GROUP_END_MS = 5_000;
 // the command starts only after a line on stdin, which comes once the group is in the holder file. Stdin closes when this
 // process ends, so the command then never starts.
 const GATE = 'read -r _ || exit 1; exec "$@" </dev/null';
@@ -52,27 +52,20 @@ const say = (line) => console.log(`MIRROR: ${line}`);
 
 // ── child processes ──────────────────────────────────────────────────────────────────────────────────────────────────
 
-const state = { child: undefined, childDone: undefined, locked: undefined, groups: [], dest: undefined, record: undefined, cleanDest: false };
+const state = { child: undefined, childDone: undefined, locked: undefined, groups: [], starts: {}, dest: undefined, record: undefined, cleanDest: false };
 
-/** Signals a whole process group (git-retry's shell and the git it runs); a gone group is not an error. */
-function signalGroup(pgid, signal) {
-  try {
-    process.kill(-pgid, signal);
-  } catch {
-    // the group is gone already
-  }
-}
 const killGroup = (child, signal) => signalGroup(child.pid, signal);
 
 /** The holder file now lists this process and the groups it runs. Written before a group's command starts. */
 function writeGroups() {
-  if (state.locked) writeHolder(state.locked, { pid: process.pid, groups: state.groups });
+  if (state.locked) writeHolder(state.locked, { pid: process.pid, groups: state.groups, starts: state.starts });
 }
 
 /** A group that ended leaves the holder file (a failed write is ignored: a gone group is skipped later). */
 function forgetGroup(pid) {
   if (pid === undefined) return;
   state.groups = state.groups.filter((g) => g !== pid);
+  delete state.starts[pid];
   try { writeGroups(); } catch { /* the group is gone already */ }
 }
 
@@ -115,6 +108,7 @@ function run(cmd, args, { env, cwd, echo = true } = {}) {
     if (child.pid === undefined) return; // not started: 'error' ends the call
     try {
       state.groups.push(child.pid);
+      state.starts[child.pid] = processStart(child.pid) ?? null;
       writeGroups();
     } catch (e) {
       killGroup(child, "SIGKILL");
@@ -134,48 +128,7 @@ const gaveUp = (r) => r.timedOut || /git-retry: network error, gave up after/.te
 
 // ── the lock ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-const pidAlive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === "EPERM";
-  }
-};
-
-/** Whether a process group still has a process (a group we may not signal counts as there). */
-const groupAlive = (pgid) => {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (e) {
-    return e?.code === "EPERM";
-  }
-};
-
 const LOCK_NAME = /^lock\.(\d+)$/;
-
-/** The holder file of a lock folder, parsed; undefined when there is none or it is not JSON. */
-const holderFile = (dir) => {
-  try {
-    return JSON.parse(readFileSync(join(dir, "holder"), "utf8"));
-  } catch {
-    return undefined;
-  }
-};
-
-/** Writes the holder file: flushed to disk in a temporary file, then renamed over the old one. */
-function writeHolder(dir, holder) {
-  const tmp = join(dir, `holder.${process.pid}.tmp`);
-  const fd = openSync(tmp, "w");
-  try {
-    writeSync(fd, JSON.stringify(holder));
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, join(dir, "holder"));
-}
 
 /** The lock folders of this mirror, lowest number first. */
 const generations = (idDir) =>
@@ -184,45 +137,6 @@ const generations = (idDir) =>
     .filter(Boolean)
     .map((m) => ({ n: Number.parseInt(m[1], 10), dir: join(idDir, m[0]) }))
     .sort((a, b) => a.n - b.n);
-
-/** "live": its holder runs; "dead": it is gone (`groups`: its git groups); "free": released, or no holder for 30 s. */
-function stateOf(dir) {
-  const h = holderFile(dir);
-  if (Number.isInteger(h?.pid) && h.pid > 0) {
-    if (pidAlive(h.pid)) return { state: "live" };
-    const booted = Date.now() - uptime() * 1000;
-    const groups = Array.isArray(h.groups) && statSync(join(dir, "holder")).mtimeMs > booted ? h.groups.filter((g) => Number.isInteger(g) && g > 0) : [];
-    return { state: "dead", groups };
-  }
-  if (h && h.pid === null) return { state: "free" };
-  try {
-    return { state: Date.now() - statSync(dir).mtimeMs > NO_HOLDER_STALE_MS ? "free" : "live" };
-  } catch {
-    return { state: "free" }; // gone already
-  }
-}
-
-/** Waits until a process group is gone, for at most GROUP_END_MS. */
-async function waitGroupGone(pgid) {
-  const limit = Date.now() + GROUP_END_MS;
-  while (groupAlive(pgid)) {
-    if (Date.now() > limit) return false;
-    await sleep(pollMs());
-  }
-  return true;
-}
-
-/** Ends what a dead holder started: SIGTERM, then SIGKILL. True when none of those groups is left. */
-async function endGroups(pgids) {
-  for (const g of pgids) {
-    if (!groupAlive(g)) continue;
-    signalGroup(g, "SIGTERM");
-    if (await waitGroupGone(g)) continue;
-    signalGroup(g, "SIGKILL");
-    if (!(await waitGroupGone(g))) return false;
-  }
-  return true;
-}
 
 /** A folder with this process as holder, made in full before it is renamed to its lock number. */
 function newLockFolder(idDir) {
@@ -239,7 +153,7 @@ async function tryTake(idDir) {
     const s = stateOf(top.dir);
     if (s.state === "live") return false;
     // a dead holder's git may still write into the mirror: it must be gone first
-    if (s.state === "dead" && !(await endGroups(s.groups))) return false;
+    if (s.state === "dead" && !(await endGroups(s, pollMs()))) return false;
   }
   const n = (top?.n ?? 0) + 1;
   const dir = join(idDir, `lock.${n}`);
@@ -398,12 +312,65 @@ async function checkoutOrigin(idDir, dest) {
   return { hasConfig: true, origin: o.out.trim() };
 }
 
+/** The git facts of local work: changes, ignored files, and commits (on any branch or in a stash) that no origin ref has. */
+async function localWorkOf(dest) {
+  const status = await git(["-C", dest, "status", "--porcelain", "--ignored"], { echo: false });
+  const revs = await git(["-C", dest, "rev-list", "--all", "--not", "--glob=refs/remotes/origin/*"], { echo: false });
+  return hasLocalWork({ status, revs });
+}
+
+const isCurrentMirror = (idDir, origin) => !!idDir && typeof origin === "string" && origin.replace(/\/+$/, "") === join(idDir, "repo.git");
+
+/**
+ * Whether dest is a clone that was cut off (#1394), found without a clone record: its origin is a mirror folder of this
+ * repository. A cleanup that was already started (the marker in .git) may also have lost its config; it goes on. Undefined: leave it.
+ */
+async function cutOffOrigin(dest, parts) {
+  const resuming = existsSync(join(dest, ".git", CUT_OFF_MARK));
+  let c;
+  try {
+    c = await checkoutOrigin(dest, dest);
+  } catch {
+    return undefined; // git cannot tell
+  }
+  if (c.hasConfig ? !mirrorCheckout(c.origin, parts) : !resuming) return undefined;
+  return { resuming, origin: c.origin };
+}
+
+/** #1394: no clone record to reach. Empties dest only when it is a cut-off clone and holds no local work. */
+async function recoverUnrecorded(idDir, dest) {
+  const parts = repoParts(process.env.FACTORY_VAR_GITHUB_REPO);
+  if (process.env.FACTORY_LOCAL_REPO_DIR || !parts) return 0;
+  const first = await cutOffOrigin(dest, parts);
+  if (!first) return 0;
+  const lock = !!idDir && (first.resuming || isCurrentMirror(idDir, first.origin));
+  if (lock && !(await acquire(idDir)).got) throw new Error("waited too long for another run");
+  try {
+    const now = lock ? await cutOffOrigin(dest, parts) : first; // read again under the lock
+    if (!now) return 0;
+    if (!now.resuming) {
+      if (await localWorkOf(dest)) {
+        // failing stops feature_branch: it would reset --hard and clean this checkout, and fetch from the mirror folder
+        say("a checkout with local work is left as it is");
+        return 1;
+      }
+      // the marker goes in before anything is removed: an interrupted cleanup then finishes on the next try
+      writeFileSync(join(dest, ".git", CUT_OFF_MARK), "");
+    }
+    emptyFolder(dest);
+    if (readdirSync(dest).length > 0) throw new Error("the folder could not be emptied");
+    say("a clone that was cut off is removed");
+    return 0;
+  } finally {
+    if (lock) release();
+  }
+}
+
 async function recover(folder) {
   const idDir = locate().dir;
-  if (!idDir) return 0;
   const dest = realpathSync(folder); // absolute: git runs in another folder
-  const record = recordOf(idDir, dest);
-  if (!existsSync(record)) return 0;
+  const record = idDir ? recordOf(idDir, dest) : "";
+  if (!idDir || !existsSync(record)) return recoverUnrecorded(idDir, dest);
   // taking the lock ends the git that a killed run left behind: it must not write into dest while it is emptied
   if (!(await acquire(idDir)).got) throw new Error("waited too long for another run");
   try {
@@ -474,6 +441,7 @@ async function clone(dest) {
     if (typeof result === "object") return notUsed(result.why);
     let code = 0;
     if (result === "offline") {
+      await repairHead(idDir);
       if (!(await filled(idDir))) return notUsed("GitHub cannot be reached and there is no local copy yet");
       say(`GitHub cannot be reached — using the local copy from ${new Date(readFetched(idDir)).toISOString()}; it may be old`);
       code = OFFLINE;

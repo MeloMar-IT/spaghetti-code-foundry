@@ -81,7 +81,7 @@ export interface DetectorInput {
   /** How often in a row the repair of each thing failed (see repair-state.ts). */
   repairs?: RepairSubject[];
   /** Every ended run whose tests were checked for processes left behind, of any age: "in a row" is not bound to a time window. */
-  testRuns?: ({ repo: string } & RunLeftovers)[];
+  testRuns?: ({ repo: string; flow?: string } & RunLeftovers)[];
   /** The times of the full runs of the Foundry's own tests, and its load-sensitive test files. */
   selfTests?: SelfTests;
   /** GitHub CI workflows that are red on main, from the state file of ci-watch.ts. */

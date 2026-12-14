@@ -54,6 +54,10 @@ const BLOCKED = {
     const t = timeText(nextAt);
     return `${CANNOT}${commit ? ` to ${short(commit)}` : ""} yet: ${failedWhy(f)}. It looked like a busy machine; the Foundry tries it again ${t ? `at ${t}` : "later"}.`;
   },
+  image_wait: ({ commit, nextAt }) => {
+    const t = timeText(nextAt);
+    return `${CANNOT}${commit ? ` to ${short(commit)}` : ""} yet: the run image of its version could not be fetched. The running version stays; the Foundry tries again ${t ? `at ${t}` : "later"}.`;
+  },
   later_calm: ({ commit, failed: f }) => `${CANNOT}${commit ? ` to ${short(commit)}` : ""} yet: ${failedWhy(f)}. It looked like a busy machine; it is tried again once the machine is calm.`,
   failed_before: ({ commit, failed: f }) => {
     const why = failedWhy(f);

@@ -1,0 +1,877 @@
+// Run containers 2 (#1451): every step of a run goes through the run container. The container service is the real one (handleRequest) over
+// an in-memory docker whose `run` starts the step runner in this process; the agents are the fake claude and codex.
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { ConfigSchema, type Config } from "../src/config.js";
+import { type ContainerRequest, type ContainerResponse, ContainerResponseSchema } from "../src/containers/requests.js";
+import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
+import { setRepoRunDocker } from "../src/containers/run-docker.js";
+import { readRunImages, runImagesPath, setRepoRunImage } from "../src/containers/repo-run-image.js";
+import { makeRedactor } from "../src/credentials/redact.js";
+import { runProcess } from "../src/steps/process.js";
+import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
+import { resetSandboxCache } from "../src/engine/os-sandbox.js";
+import { engineHooksDir } from "../src/engine/guards.js";
+import { resumeRun, runFlow } from "../src/engine/runner.js";
+import { parseFlow } from "../src/flow/load.js";
+import { cancelStep, checkTools, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
+import { INSTALL, imageId, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
+
+const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
+const codexBin = resolve("tests/fixtures/fake-codex.mjs");
+
+let tmp: string;
+let data: string;
+let runsDir: string;
+let repo: string;
+let mem: MemoryDocker;
+let order: string[];
+let calls: string[];
+let requests: ContainerRequest[];
+let runners: Map<string, { stop(): Promise<void>; results: string }>;
+/** The run containers of the in-memory docker: where `exec … step` runs the step (#1466). */
+let boxes: Map<string, { opts: Record<string, unknown>; results: string; controllers: Set<AbortController>; running: Set<Promise<number>> }>;
+/** The `docker exec … step` calls, and a code that replaces what the step gave (Docker's word, not the container's). */
+let stepExecs: string[][];
+let forcedCode: number | undefined;
+let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
+/** The environment each step got, the text of the exchange folders before the container went, and the service's log lines. */
+let stepEnvs: Record<string, string>[];
+let exchange: string[];
+let serviceLogs: string[];
+/** The folder that stands for the PATH of the run image (#1465): a program in it is a tool the image has. */
+let toolDir: string;
+
+/** All file contents below a folder, one text. */
+function readTree(dir: string): string {
+  return readdirSync(dir, { withFileTypes: true })
+    .map((e) => (e.isDirectory() ? readTree(join(dir, e.name)) : readFileSync(join(dir, e.name), "utf8")))
+    .join("\n");
+}
+
+beforeEach(() => {
+  stepEnvs = [];
+  exchange = [];
+  serviceLogs = [];
+  tmp = mkdtempSync(join(tmpdir(), "scf-run-containers-"));
+  data = join(tmp, "data");
+  runsDir = join(data, "runs");
+  repo = join(tmp, "repo");
+  mkdirSync(runsDir, { recursive: true });
+  mkdirSync(repo);
+  toolDir = join(tmp, "image-bin");
+  mkdirSync(toolDir);
+  for (const t of ["claude", "codex", "git", "gh"]) writeFileSync(join(toolDir, t), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  order = [];
+  calls = [];
+  requests = [];
+  runners = new Map();
+  boxes = new Map();
+  stepExecs = [];
+  forcedCode = undefined;
+  mem = memoryDocker();
+  serviceImage = TEST_IMAGE;
+});
+afterEach(async () => {
+  for (const r of runners.values()) await r.stop();
+  resetSandboxCache();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+const mountSource = (args: string[], target: string): string => {
+  const spec = args.filter((_, i) => args[i - 1] === "--mount").find((m) => m.includes(`target=${target}`)) ?? "";
+  return /source=([^,]+)/.exec(spec)?.[1] ?? "";
+};
+
+/** The in-memory docker, but a `run` also starts the step runner on the folders it mounts, and `rm` ends it. */
+function runnerDocker(): DockerExec {
+  return async (args, timeoutMs, signal, input) => {
+    const res = await mem.exec(args, timeoutMs, signal, input);
+    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
+    // `docker exec … step <id>` and `… cancel <id>` (#1466): the runner's own modes, on the folders that stand for the container's mounts
+    const mode = args[0] === "exec" ? args.find((a) => a === "step" || a === "cancel") : undefined;
+    if (mode && res.code === 0) {
+      const box = boxes.get(name);
+      const id = args[args.length - 1]!;
+      if (!box) return { code: 1, stdout: "", stderr: "No such container", timedOut: false };
+      if (mode === "cancel") {
+        await cancelStep(box.results, id, 500);
+        return res;
+      }
+      const controller = new AbortController();
+      box.controllers.add(controller);
+      stepExecs.push(args);
+      const done = runStep({ ...box.opts, id, signal: controller.signal }) as Promise<number>;
+      box.running.add(done);
+      const code = await done;
+      box.controllers.delete(controller);
+      return { code: forcedCode ?? code, stdout: "", stderr: "", timedOut: false };
+    }
+    // `docker exec -i … credentials`: the runner's own `credentials` mode, on the folder that stands for the container's tmpfs
+    // `docker exec … check <tools>` (#1465): the runner's own `check` mode, on the folder that stands for the image's PATH
+    if (args[0] === "exec" && args.includes("check") && res.code === 0) return { ...checkTools(args.at(-1), [toolDir]), timedOut: false };
+    if (args[0] === "exec" && args.includes("credentials") && res.code === 0) writeCredentials(input ?? "", join(tmp, `secrets-${name}`));
+    if (args[0] === "run" && res.code === 0) {
+      mkdirSync(join(tmp, `secrets-${name}`), { recursive: true });
+      const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);
+      const results = mountSource(args, "/scf/results");
+      const hostPath = (p: string) => {
+        const hit = maps.find(([t]) => p === t || p.startsWith(`${t}/`));
+        return hit ? hit[1] + p.slice(hit[0].length) : p;
+      };
+      const requestsDir = mountSource(args, "/scf/requests");
+      const r = startStepRunner({ requestsDir, resultsDir: results, heartbeatMs: 50 });
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
+      boxes.set(name, box);
+      runners.set(name, {
+        stop: async () => {
+          // the container's processes end with it
+          for (const c of box.controllers) c.abort();
+          await Promise.allSettled([...box.running]);
+          await r.stop();
+        },
+        results,
+      });
+      order.push("start");
+    }
+    if (args[0] === "rm" && runners.has(name)) {
+      const r = runners.get(name)!;
+      exchange.push(readTree(dirname(r.results))); // the request and result files, before the container folder goes
+      order.push(`handled ${readdirSync(r.results, { withFileTypes: true }).filter((e) => e.isDirectory() && existsSync(join(r.results, e.name, "exit.json"))).length}`);
+      await r.stop();
+      runners.delete(name);
+      order.push("stop");
+    }
+    return res;
+  };
+}
+
+/** A real image name that is not the default (which has no Foundry tools): runs refuse the default. */
+const TEST_IMAGE = "example.invalid/scf:1";
+/** The `containers.image` the service reads on every start; a test changes it between a wait and a resume. */
+let serviceImage = TEST_IMAGE;
+/** The `containers.allowed_images` the service reads on every start (#1464). */
+let serviceAllowed: string[] = [];
+const conf = (runs: "on" | "off" = "on", over: Record<string, unknown> = {}): Config => ConfigSchema.parse({ containers: { runs, image: TEST_IMAGE }, protected_branches: ["main"], ...over });
+
+function startService(): ContainerClient {
+  const o: ServiceOptions = {
+    socketPath: join(data, "containers", "service.sock"),
+    dataDir: data,
+    runsDir,
+    hooksDir: engineHooksDir(),
+    installId: INSTALL,
+    config: () => ({ image: serviceImage, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on", allowed_images: serviceAllowed }),
+    docker: runnerDocker(),
+    log: (l) => serviceLogs.push(l),
+    uid: 501,
+    gid: 20,
+  };
+  service = { o, st: newServiceState() };
+  return {
+    request: async (req) => {
+      calls.push(req.op);
+      requests.push(req);
+      // the answer goes the way of the real client (JSON on the wire, then the strict schema), so a field an engine does not know fails here too
+      return ContainerResponseSchema.parse(JSON.parse(JSON.stringify(await handleRequest(JSON.stringify(req), service.o, service.st))));
+    },
+  };
+}
+
+const start = { readyMs: 5000, pollMs: 10, commands: "keep" as const };
+const go = (yaml: string, client: ContainerClient, over: Record<string, unknown> = {}) =>
+  runFlow(parseFlow(yaml), { task: "t", repo, runsDir, claudeBin, codexBin, runId: "rc1", config: conf(), containerClient: client, containerStart: start, ...over });
+const runJson = (id = "rc1") => JSON.parse(readFileSync(join(runsDir, id, "run.json"), "utf8"));
+/** The calls that make or remove the run container (not its proxy, #1468). */
+const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !c.at(-1)?.endsWith(".egress"))).map((c) => c[0]);
+
+const THREE = `
+name: three
+workspace: empty
+steps:
+  - {id: say, type: shell, run: 'echo "$HOME|$FACTORY_TOOLS|$GIT_CONFIG_VALUE_0|$FACTORY_WORKDIR|$(pwd)"'}
+  - {id: write, type: claude, prompt: "WRITE a.txt from-claude"}
+  - {id: code, type: claude, agent: codex, prompt: "SAY from-codex"}
+`;
+const GATED = `
+name: gated
+workspace: empty
+steps:
+  - {id: before, type: shell, run: "echo before"}
+  - {id: gate, type: approval, message: "Go?"}
+  - {id: after, type: shell, run: "echo after"}
+`;
+
+describe("containers.runs: off", () => {
+  it("makes no container request and leaves no container folder", async () => {
+    let asked = 0;
+    const s = await go(THREE, { request: () => Promise.reject(new Error(`asked ${++asked}`)) }, { config: conf("off") });
+    expect(s.status).toBe("succeeded");
+    expect(asked).toBe(0);
+    expect(existsSync(join(runsDir, "rc1", "container"))).toBe(false);
+    expect(s.containerStarts).toBeUndefined();
+    expect(s.history[0]?.output).not.toContain("/scf/tools");
+  });
+});
+
+describe("containers.runs: on", () => {
+  it("runs a shell, a claude and a codex step through one container: start, three requests, stop", async () => {
+    resetSandboxCache(false); // no OS sandbox here: the container holds the steps
+    const client = startService();
+    const s = await go(THREE, client);
+    // the codex step names its own home folder (<run>/home), which the container does not have yet: it is refused, not run without it
+    expect(s.history[2]?.error).toMatch(/folder of the run/);
+    expect(s.status).toBe("failed");
+    expect(order).toEqual(["start", "handled 2", "stop"]);
+    expect(dockerOps()).toEqual(["run", "rm"]);
+    expect(calls[0]).toBe("status");
+    expect(calls.at(-1)).toBe("stop");
+    // the shell step saw the container's folders, and the hooks of the push protection point to the read-only mount
+    expect(s.history[0]?.output).toContain("/home/scf|/scf/tools|/scf/hooks|/work|");
+    expect(readFileSync(join(runsDir, "rc1", "workspace", "a.txt"), "utf8")).toContain("from-claude");
+    // the start time is recorded, whole milliseconds, and saved in run.json
+    expect(s.containerStarts).toHaveLength(1);
+    expect(Number.isInteger(runJson().containerStarts[0].ms)).toBe(true);
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toMatch(/run container started in \d+ ms/);
+    expect(existsSync(join(runsDir, "rc1", "container"))).toBe(false);
+  });
+
+  it("runs a user's run without the OS sandbox refusal where the sandbox is not supported", async () => {
+    resetSandboxCache(false);
+    const before = process.env.SCF_USER_SANDBOX; // the test environment turns the user sandbox off
+    delete process.env.SCF_USER_SANDBOX;
+    onTestFinished(() => {
+      if (before !== undefined) process.env.SCF_USER_SANDBOX = before;
+    });
+    const client = startService();
+    const bot = { bot: { name: "T", email: "t@example.invalid" } }; // gives the owner's commits a name
+    const off = await go(`name: u\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "true"}\n`, { request: () => Promise.reject(new Error("no")) }, { owner: "user-without-account", config: conf("off", bot), runId: "rc0" });
+    expect(off.status).toBe("failed");
+    expect(off.reason).toMatch(/cannot hold a user's run in a sandbox/); // the refusal that the container makes unnecessary
+    const on = await go(`name: u\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "true"}\n`, client, { owner: "user-without-account", config: conf("on", bot) });
+    expect(on.reason).toBeUndefined();
+    expect(on.status).toBe("succeeded");
+  });
+
+  it("removes the container when the run waits for approval, and starts a new one on resume", async () => {
+    const client = startService();
+    const first = await go(GATED, client);
+    expect(first.status).toBe("waiting");
+    expect(dockerOps()).toEqual(["run", "rm"]);
+    const firstId = [...mem.calls].find((c) => c[0] === "run");
+    expect(firstId).toBeDefined();
+    const ids = mem.calls.length;
+    const done = await resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start, decision: { approved: true } });
+    expect(done.status).toBe("succeeded");
+    expect(dockerOps()).toEqual(["run", "rm", "run", "rm"]);
+    expect(mem.calls.length).toBeGreaterThan(ids);
+    expect(order).toEqual(["start", "handled 1", "stop", "start", "handled 1", "stop"]);
+    expect(done.containerStarts).toHaveLength(2);
+    expect(done.containerStarts?.every((x) => Number.isInteger(x.ms))).toBe(true);
+    expect(existsSync(join(runsDir, "rc1", "container"))).toBe(false);
+  });
+
+  describe("the image of a run (#1462)", () => {
+    const NEXT = "example.invalid/scf:2";
+    const resume = (client: ContainerClient) => resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start, decision: { approved: true } });
+    const runCalls = (): string[][] => mem.calls.filter((c) => c[0] === "run");
+    const log = (): string => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+
+    it("stores the image at the first start and keeps it for the resume after the configuration changed", async () => {
+      const client = startService();
+      expect((await go(GATED, client)).status).toBe("waiting");
+      expect(runJson().containerImage).toEqual({ ref: TEST_IMAGE, id: imageId(TEST_IMAGE) });
+      expect(log()).toMatch(/run container started in \d+ ms with the image example\.invalid\/scf:1 /);
+      serviceImage = NEXT;
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(runCalls()).toHaveLength(2);
+      expect(runCalls()[1]).toContain(imageId(TEST_IMAGE));
+      expect(runCalls()[1]).not.toContain(NEXT);
+      expect(runJson().containerImage).toEqual({ ref: TEST_IMAGE, id: imageId(TEST_IMAGE) });
+    });
+
+    it("saves the image before the step runner is ready, so a stop during the start keeps the pin", async () => {
+      const inner = startService();
+      const stopper = new AbortController();
+      // the service has made the container; the run is stopped before the step runner answers (a restart in that wait)
+      const client: ContainerClient = {
+        request: async (req, o) => {
+          const r = await inner.request(req, o);
+          if (req.op === "start") stopper.abort();
+          return r;
+        },
+      };
+      const s = await go(GATED, client, { signal: stopper.signal });
+      expect(s.status).not.toBe("waiting");
+      expect(runJson().containerImage).toEqual({ ref: TEST_IMAGE, id: imageId(TEST_IMAGE) });
+    });
+
+    it("says that the image is gone, names it, and goes on with the current image", async () => {
+      const client = startService();
+      expect((await go(GATED, client)).status).toBe("waiting");
+      mem.images.delete(TEST_IMAGE);
+      serviceImage = NEXT;
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(log()).toMatch(/! the image this run started with is gone: example\.invalid\/scf:1 \(sha256:[0-9a-f]{12}\)/);
+      expect(runCalls()[1]).toContain(NEXT);
+      expect(runJson().containerImage.ref).toBe(NEXT);
+    });
+
+    it("uses the current image for a run without a stored image, and stores it", async () => {
+      const client = startService();
+      expect((await go(GATED, client)).status).toBe("waiting");
+      const old = runJson();
+      delete old.containerImage;
+      writeFileSync(join(runsDir, "rc1", "run.json"), JSON.stringify(old));
+      serviceImage = NEXT;
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(runCalls()[1]).toContain(NEXT);
+      expect(runJson().containerImage.ref).toBe(NEXT);
+    });
+  });
+
+  it("removes the container when a step fails", async () => {
+    const client = startService();
+    const s = await go(`name: f\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo oops; exit 3"}\n`, client);
+    expect(s.status).toBe("failed");
+    expect(s.history[0]?.output).toContain("oops");
+    expect(dockerOps()).toEqual(["run", "rm"]);
+    expect(mem.boxes.size).toBe(0);
+  });
+
+});
+
+describe("the credentials of a run container (#1452)", () => {
+  // a clearly fake value, not shaped like a token
+  const TOKEN = "fake-server-claude-sign-in-0001";
+  const CLAUDE_ONLY = `name: c\nworkspace: empty\nsteps:\n  - {id: say, type: claude, prompt: "SHOWVARS CLAUDE_CODE_OAUTH_TOKEN"}\n  - {id: hash, type: claude, prompt: "SHOWHASH CLAUDE_CODE_OAUTH_TOKEN"}\n`;
+  const withToken = () => {
+    const before = process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    process.env.CLAUDE_CODE_OAUTH_TOKEN = TOKEN;
+    onTestFinished(() => {
+      if (before === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+      else process.env.CLAUDE_CODE_OAUTH_TOKEN = before;
+    });
+  };
+  /** Every file below a folder, as one text. */
+  const wholeRun = () => readTree(join(runsDir, "rc1"));
+
+  it("gives the Claude step the token through the container, and leaves it in no file, log or docker argument", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const s = await go(CLAUDE_ONLY, client);
+    expect(s.status).toBe("succeeded");
+    // the start carried the sign-in, and the service wrote it with one exec whose arguments hold no value
+    const startRequest = requests.find((r) => r.op === "start");
+    expect(startRequest).toMatchObject({ op: "start", credentials: [{ id: "claude", value: TOKEN }] });
+    expect(mem.calls.map((c) => c[0])).toContain("exec");
+    expect(mem.inputs).toHaveLength(1);
+    // the step got the value (filled in by the runner), the same one the server holds
+    expect(stepEnvs.some((e) => e.CLAUDE_CODE_OAUTH_TOKEN === TOKEN)).toBe(true);
+    expect(s.history[1]?.output).toContain(`hash of CLAUDE_CODE_OAUTH_TOKEN: ${createHash("sha256").update(TOKEN).digest("hex")}`);
+    // nowhere else
+    expect(JSON.stringify(mem.calls)).not.toContain(TOKEN);
+    expect(serviceLogs.join("\n")).not.toContain(TOKEN);
+    expect(serviceLogs.join("\n")).toContain("with the credentials claude");
+    expect(exchange.length).toBeGreaterThan(0);
+    for (const text of exchange) expect(text).not.toContain(TOKEN);
+    // the first step printed the value on purpose (SHOWVARS): the runner hid it before the file was written
+    expect(exchange.join("\n")).toContain("CLAUDE_CODE_OAUTH_TOKEN=***");
+    expect(wholeRun()).not.toContain(TOKEN);
+    expect(s.history[0]?.output).not.toContain(TOKEN);
+    // the run log names the kind, never the value
+    const log = readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+    expect(log).toContain("agent sign-in for claude (anthropic)");
+    expect(log).toContain("no GitHub token: the run has no repository");
+  });
+
+  it("gives a shell-only run no credentials and calls no exec", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n`, client);
+    expect(s.status).toBe("succeeded");
+    const start = requests.find((r) => r.op === "start");
+    expect(start).toMatchObject({ op: "start", runId: "rc1" });
+    expect(start).not.toHaveProperty("credentials");
+    expect(mem.calls.some((c) => c[0] === "exec" && c.includes("credentials"))).toBe(false); // steps are run with exec, credentials are not written
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run container got no credentials");
+    // the tools of a shell-only run: git and gh (#1465)
+    expect(start).toMatchObject({ tools: ["git", "gh"] });
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run image has git, gh");
+  });
+
+  it("fails the run before its first step when the run image has no claude, and names it (#1465)", async () => {
+    resetSandboxCache(false);
+    rmSync(join(toolDir, "claude"));
+    const client = startService();
+    const s = await go(THREE, client);
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("the run image has no claude");
+    expect(s.reason).not.toContain("scf containers");
+    expect(s.history).toEqual([]);
+    expect(requests.find((r) => r.op === "start")).toMatchObject({ tools: ["claude", "codex", "git", "gh"] });
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("the run image has no claude");
+    expect(stepExecs).toEqual([]);
+    expect(mem.boxes.size).toBe(0);
+  });
+
+  it("sends the hosts of the run's proxy with the start, logs them, and puts the run's container on its own network (#1468)", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n  - {id: b, type: claude, prompt: "SAY hi"}\n`, client);
+    expect(s.status).toBe("succeeded");
+    const start = requests.find((r) => r.op === "start") as { hosts?: string[] } | undefined;
+    expect(start?.hosts).toEqual(expect.arrayContaining(["github.com", "registry.npmjs.org", "api.anthropic.com:443"]));
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toMatch(/· run container: network: \d+ hosts through the run's proxy: .*api\.anthropic\.com:443/);
+    const run = mem.calls.find((c) => c[0] === "run");
+    expect(run?.[run.indexOf("--network") + 1]).toBe(`scf-${INSTALL.slice(0, 12)}-rc1`);
+    expect(mem.networks.has(`scf-${INSTALL.slice(0, 12)}-rc1`)).toBe(false); // gone with the container
+    expect(mem.boxes.size).toBe(0);
+  });
+
+  it("still starts when the credentials cannot be written, and fails the run with a fixed text and no value", async () => {
+    resetSandboxCache(false);
+    withToken();
+    mem.fail.add("exec");
+    const client = startService();
+    const s = await go(CLAUDE_ONLY, client);
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("the credentials could not be given to the run container");
+    expect(s.reason).not.toContain(TOKEN);
+    expect(wholeRun()).not.toContain(TOKEN);
+    expect(mem.boxes.size).toBe(0);
+  });
+});
+
+describe("Docker for tests in a run container (#1240)", () => {
+  const SAY = `name: d\nworkspace: empty\nsteps:\n  - {id: say, type: shell, run: 'echo "$FACTORY_RUN_DOCKER|$DOCKER_HOST"'}\n`;
+  const startOf = () => requests.find((r) => r.op === "start");
+  // the data folder of a test run is shared by its tests: leave the switch off
+  afterEach(() => void setRepoRunDocker({ id: "repo-docker-1", all: ["repo-docker-1", "other-repo"] }, false));
+
+  it("sends docker: true and gives the steps the run's own Docker when the repository is allowed", async () => {
+    resetSandboxCache(false);
+    setRepoRunDocker({ id: "repo-docker-1", all: ["repo-docker-1"] }, true);
+    const s = await go(SAY, startService(), { vars: { repo_id: "repo-docker-1" } });
+    expect(s.status).toBe("succeeded");
+    expect(startOf()).toMatchObject({ op: "start", docker: true });
+    expect(mem.calls.find((c) => c[0] === "run")).toContain("seccomp=unconfined");
+    expect(s.history[0]?.output).toContain("on|unix:///tmp/scf-docker/docker.sock");
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("Docker for tests is on for this repository");
+  });
+
+  it("sends no docker field, and steps get FACTORY_RUN_DOCKER=off and no DOCKER_HOST, when the repository is not allowed", async () => {
+    resetSandboxCache(false);
+    setRepoRunDocker({ id: "other-repo", all: ["other-repo"] }, true);
+    const s = await go(SAY, startService(), { vars: { repo_id: "repo-docker-1" } });
+    expect(s.status).toBe("succeeded");
+    expect(startOf()).not.toHaveProperty("docker");
+    expect(mem.calls.find((c) => c[0] === "run")).toContain("no-new-privileges");
+    expect(s.history[0]?.output).toContain("off|");
+    expect(s.history[0]?.output).not.toContain("docker.sock");
+  });
+});
+
+describe("the own run image of a repository (#1464)", () => {
+  const SAY = `name: d\nworkspace: empty\nsteps:\n  - {id: say, type: shell, run: "echo hi"}\n`;
+  const REF = `example.invalid/me/java-run:1@sha256:${"a".repeat(64)}`;
+  const LABEL = "com.spaghetti-code-foundry.base-version";
+  const ID = "repo-image-1";
+  const vars = { repo_id: ID };
+  const log = (): string => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+  const stored = (): { image: string; base?: { version: string } } | undefined => readRunImages()[ID];
+  afterEach(() => {
+    serviceAllowed = [];
+    setRepoRunImage({ id: ID, all: [ID] }, null);
+  });
+
+  it("fails the run before its first step when the image is not allowed, and names the image", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    mem.pullable.add(REF);
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("not allowed by an administrator");
+    expect(s.reason).toContain(REF);
+    expect(s.reason).not.toMatch(/scf containers/);
+    expect(s.history).toHaveLength(0);
+    expect(mem.calls.some((c) => c[0] === "pull" || c[0] === "network")).toBe(false);
+    expect(mem.boxes.size).toBe(0);
+  });
+
+  it("uses an allowed image on an older base, reports it in the run log and records the base on the repository", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    serviceAllowed = [REF];
+    mem.images.add(REF);
+    mem.imageLabels.set(REF, { [LABEL]: "0.0.1" });
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("succeeded");
+    expect(mem.calls.find((c) => c[0] === "run")).toContain(REF);
+    expect(requests.find((r) => r.op === "start")).toMatchObject({ repoImage: REF });
+    expect(log()).toContain("the run image of this repository: " + REF);
+    expect(log()).toMatch(/! run container: the run image .* is built on the base run image 0\.0\.1; this Foundry uses \d+\.\d+\.\d+/);
+    expect(stored()?.base?.version).toBe("0.0.1");
+  });
+
+  it("refuses an image that is not built on the base run image", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    serviceAllowed = [REF];
+    mem.images.add(REF);
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("not built on the base run image");
+    expect(s.reason).toContain(REF);
+  });
+
+  it("sends no repoImage for a repository without one", async () => {
+    resetSandboxCache(false);
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("succeeded");
+    expect(requests.find((r) => r.op === "start")).not.toHaveProperty("repoImage");
+  });
+
+  it("fails closed when run-images.json cannot be read", async () => {
+    resetSandboxCache(false);
+    setRepoRunImage({ id: ID, all: [ID] }, REF);
+    writeFileSync(runImagesPath(), "{ not json");
+    const s = await go(SAY, startService(), { vars });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("run-images.json");
+    rmSync(runImagesPath(), { force: true });
+  });
+
+  describe("a run that waits and resumes", () => {
+    const resume = (client: ContainerClient) => resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start, decision: { approved: true } });
+    const warnings = (): number => log().split("\n").filter((l) => l.includes("is built on the base run image 0.0.1")).length;
+    const waiting = async (): Promise<ContainerClient> => {
+      resetSandboxCache(false);
+      setRepoRunImage({ id: ID, all: [ID] }, REF);
+      serviceAllowed = [REF];
+      mem.images.add(REF);
+      mem.imageLabels.set(REF, { [LABEL]: "0.0.1" });
+      const client = startService();
+      expect((await go(GATED, client, { vars })).status).toBe("waiting");
+      expect(runJson().containerImage).toEqual({ ref: REF, id: imageId(REF), repo: true });
+      return client;
+    };
+
+    it("reports the base again and records it when the first write was lost", async () => {
+      const client = await waiting();
+      expect(warnings()).toBe(1);
+      // the first write of the base is lost
+      setRepoRunImage({ id: ID, all: [ID] }, null);
+      setRepoRunImage({ id: ID, all: [ID] }, REF);
+      expect(stored()?.base).toBeUndefined();
+      expect((await resume(client)).status).toBe("succeeded");
+      expect(warnings()).toBe(2);
+      expect(stored()?.base?.version).toBe("0.0.1");
+    });
+
+    it("stops at the resume when an administrator removed the image, although the repository setting is unchanged", async () => {
+      const client = await waiting();
+      serviceAllowed = [];
+      const refused = await resume(client);
+      expect(refused.status).toBe("failed");
+      expect(refused.reason).toContain("not allowed by an administrator");
+      expect(mem.boxes.size).toBe(0);
+    });
+
+    it("stops at the resume when an administrator removed the image, although the owner cleared the setting", async () => {
+      const client = await waiting();
+      serviceAllowed = [];
+      setRepoRunImage({ id: ID, all: [ID] }, null);
+      const refused = await resume(client);
+      expect(refused.status).toBe("failed");
+      expect(refused.reason).toContain("not allowed by an administrator");
+    });
+  });
+});
+
+describe("the container is never left behind", () => {
+  it("fails the run, and removes the container, when the service refuses the start", async () => {
+    mem.fail.add("run");
+    const client = startService();
+    const s = await go(THREE, client);
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/run container could not be started/);
+    expect(s.reason).toMatch(/scf containers/);
+    expect(mem.boxes.size).toBe(0);
+    expect(order).toEqual([]);
+  });
+
+  it("fails the run with the hint when the service cannot be reached (no step ran)", async () => {
+    const s = await go(THREE, { request: () => Promise.reject(new Error("Cannot reach the container service: ENOENT")) });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/did not answer/);
+    expect(s.reason).toMatch(/scf containers/);
+    expect(s.history).toEqual([]);
+  });
+
+  it("is cancelled during the start without a container left", async () => {
+    const controller = new AbortController();
+    const client = startService();
+    const slow: ContainerClient = {
+      request: async (req, o) => {
+        if (req.op === "start") controller.abort();
+        return client.request(req, o);
+      },
+    };
+    const s = await go(THREE, slow, { signal: controller.signal });
+    expect(s.status).toBe("cancelled");
+    expect(mem.boxes.size).toBe(0);
+  });
+
+  it("removes the container when saving fails after the start", async () => {
+    const client = startService();
+    let saves = 0;
+    const s = await go(THREE, client, {
+      onUpdate: () => {
+        // the first save after the start throws; the run ends as failed and the container is still removed
+        if (order.includes("start") && saves++ === 0) throw new Error("disk full");
+      },
+    });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/disk full/);
+    expect(mem.boxes.size).toBe(0);
+    expect(dockerOps()).toEqual(["run", "rm"]);
+  });
+
+  it("keeps going, and logs the leftover, when the service refuses the stop at the end", async () => {
+    const client = startService();
+    mem.fail.add("rm");
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n`, client);
+    expect(s.status).toBe("succeeded");
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toMatch(/run container could not be removed/);
+    expect(existsSync(join(runsDir, "rc1", "container", "requests"))).toBe(true);
+  });
+
+  it("fails the run with the restart hint when the container has no step runner", async () => {
+    // an old service: the container starts, but nothing writes the ready file
+    const o: ServiceOptions = { ...(startServiceOptions()) };
+    const plain = memoryDocker();
+    o.docker = plain.exec;
+    const client: ContainerClient = { request: async (req) => handleRequest(JSON.stringify(req), o, newServiceState()) };
+    const s = await go(THREE, client, { containerStart: { ...start, readyMs: 100 } });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/step runner/);
+    expect(s.reason).toMatch(/scf containers/);
+    expect(plain.boxes.size).toBe(0);
+  });
+});
+
+describe("runProcess with a container (the shared path of claude, codex and shell steps)", () => {
+  /** The folders of a container by hand and a runner on them, as the container would run it. */
+  function boxOf() {
+    const base = join(tmp, "box");
+    const workspace = join(base, "workspace");
+    const requestsDir = join(base, "container", "requests");
+    const resultsDir = join(base, "container", "results");
+    for (const d of [workspace, requestsDir, resultsDir]) mkdirSync(d, { recursive: true });
+    const runner = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
+    const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
+    // a stand-in for the container service: `exec` runs the step with the runner's `step` mode, and `step` answers with a code that
+    // the test may set (Docker's word); `status` is what the test says the container is
+    const svc = {
+      requests: [] as ContainerRequest[],
+      /** Replaces the code of every finished step. */
+      forcedCode: undefined as number | undefined,
+      refuseExec: false,
+      status: (): ContainerResponse => ({ ok: true, state: "running" }),
+      onExec: (_id: string): void => undefined,
+      finished: new Map<string, number>(),
+      controllers: new Set<AbortController>(),
+      /** Every step this fake started: teardown aborts and awaits them, so none outlives its test. */
+      running: new Set<Promise<unknown>>(),
+    };
+    const client: ContainerClient = {
+      request: async (req) => {
+        svc.requests.push(req);
+        switch (req.op) {
+          case "exec": {
+            if (svc.refuseExec) return { ok: false, error: "refused: not a valid request" };
+            svc.onExec(req.stepId);
+            const controller = new AbortController();
+            svc.controllers.add(controller);
+            const step = (runStep({ ...opts, id: req.stepId, signal: controller.signal }) as Promise<number>).then((code) => svc.finished.set(req.stepId, svc.forcedCode ?? code));
+            svc.running.add(step);
+            return { ok: true };
+          }
+          case "step": {
+            const code = svc.finished.get(req.stepId);
+            return { ok: true, step: code === undefined ? { state: "running" } : { state: "finished", code } };
+          }
+          case "status":
+            return svc.status();
+          case "cancel":
+            await cancelStep(resultsDir, req.stepId, 500);
+            return { ok: true };
+          default:
+            return { ok: false, error: "not used here" };
+        }
+      },
+    };
+    runners.set("box", {
+      stop: async () => {
+        for (const c of svc.controllers) c.abort();
+        await Promise.allSettled([...svc.running]); // the steps end before the folders are removed
+        await runner.stop();
+      },
+      results: resultsDir,
+    });
+    const container: StepContainer = { runId: "r1", runDir: base, requestsDir, resultsDir, roots: [{ host: workspace, target: "/work" }], relayScript: resolve("tools/containers/step-runner.mjs"), client, pollMs: { step: 10, status: 20, lost: 3000, final: 200 }, commands: "keep" };
+    return { workspace, container, log: join(base, "step.log"), svc, resultsDir, requestsDir };
+  }
+
+  it("relays input, output, the exit code and the log, with the server's redaction in the path", async () => {
+    const { workspace, container, log } = boxOf();
+    const seen: string[] = [];
+    const r = await runProcess("/bin/sh", ["-c", "cat; echo err >&2; pwd; exit 5"], { container, cwd: workspace, env: {}, stdin: "hello\n", logFile: log, onLine: (l) => seen.push(l), redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(5);
+    expect(r.stdout).toBe(`hello\n${realpathSync(workspace)}\n`);
+    expect(seen).toEqual(["hello", realpathSync(workspace)]);
+    expect(readFileSync(log, "utf8")).toContain("err");
+    expect(readdirSync(container.requestsDir).filter((f) => f.endsWith(".json"))).toEqual([]); // the request (with its environment) is gone
+  });
+
+  it("cancels: the abort ends the step and the result says aborted", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    const controller = new AbortController();
+    const done = runProcess("/bin/sh", ["-c", "echo up; sleep 30"], { container, cwd: workspace, env: {}, logFile: log, signal: controller.signal, redactor: makeRedactor([]), onLine: () => controller.abort() });
+    const r = await done;
+    expect(r.aborted).toBe(true);
+    expect(r.exitCode).toBe(143);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true); // the service was asked to stop the step
+  });
+
+  it("times out: the time limit ends the step", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    const r = await runProcess("/bin/sh", ["-c", "sleep 30"], { container, cwd: workspace, env: {}, logFile: log, timeoutMs: 300, redactor: makeRedactor([]) });
+    expect(r.timedOut).toBe(true);
+    expect(r.exitCode).toBe(143);
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true);
+  });
+
+  it("takes the exit code from Docker: an exit.json that says 0 does not decide it (#1466)", async () => {
+    const { workspace, container, log, svc, resultsDir } = boxOf();
+    svc.forcedCode = 3;
+    const r = await runProcess("/bin/sh", ["-c", "echo done"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    const written = readdirSync(resultsDir).filter((e) => /^[0-9a-f]{32}$/.test(e));
+    expect(JSON.parse(readFileSync(join(resultsDir, written[0]!, "exit.json"), "utf8")).code).toBe(0); // the container said 0
+    expect(r.exitCode).toBe(3); // Docker said 3
+    expect(r.stdout).toBe("done\n");
+  });
+
+  it("says out of memory, and fails the step, when the container was killed for its memory", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.forcedCode = 137;
+    svc.status = () => ({ ok: true, state: "running", oomKilled: true });
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(137);
+    expect(readFileSync(log, "utf8")).toContain("out of memory");
+  });
+
+  it("sees an out-of-memory kill or a removal that came after the last poll (the final look)", async () => {
+    for (const [after, text, code] of [
+      [{ ok: true, state: "exited", exitCode: 137, oomKilled: true }, "out of memory", 137],
+      [{ ok: true, state: "absent" }, "the run container stopped", 125],
+    ] as const) {
+      const { workspace, container, log, svc } = boxOf();
+      svc.forcedCode = 137;
+      // healthy while the step runs; changed the moment it finishes
+      let over = false;
+      svc.status = () => (over ? after : { ok: true, state: "running" });
+      svc.onExec = () => void setTimeout(() => (over = true), 0);
+      const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+      expect(r.exitCode, text).toBe(code);
+      expect(readFileSync(log, "utf8"), text).toContain(text);
+      rmSync(log);
+    }
+  });
+
+  it.each([
+    ["absent", { ok: true, state: "absent" } as const],
+    ["exited", { ok: true, state: "exited", exitCode: 137, oomKilled: true } as const],
+  ])("fails the step (125, 'the run container stopped') when Docker's code is 0 and the container is %s", async (_what, after) => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.forcedCode = 0;
+    let over = false;
+    svc.status = () => (over ? after : { ok: true, state: "running" });
+    svc.onExec = () => void setTimeout(() => (over = true), 0);
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("the run container stopped");
+  });
+
+  it("a step that exits 0 in a running container stays 0, although the out-of-memory flag was set earlier (the flag stays)", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.forcedCode = 0;
+    svc.status = () => ({ ok: true, state: "running", oomKilled: true });
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(0);
+  });
+
+  it("fails the step (125, 'the run container stopped') when the container is gone while it runs", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.status = () => ({ ok: true, state: "absent" });
+    const r = await runProcess("/bin/sh", ["-c", "sleep 30"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("the run container stopped");
+    expect(svc.requests.some((q) => q.op === "cancel")).toBe(true); // the step process is told to stop
+  });
+
+  it("fails the step (125) with the restart hint when the service refuses `exec` (an old service)", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    svc.refuseExec = true;
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("restart `scf containers`");
+  });
+
+  it("fails the step (125) in bounded time when the end marker cannot be written, although the heartbeat is healthy", async () => {
+    const { workspace, container, log, svc, requestsDir } = boxOf();
+    // a folder where the temporary file of the marker should be: the write fails
+    svc.onExec = (id) => mkdirSync(join(requestsDir, `${id}.end.tmp`));
+    const began = Date.now();
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(Date.now() - began).toBeLessThan(8000);
+  });
+
+  it("fails the step (125) when the service stops answering", async () => {
+    const { workspace, container, log, svc } = boxOf();
+    const slow: StepContainer = { ...container, client: { request: (q, o) => (q.op === "exec" ? svc.requests.push(q) && Promise.resolve({ ok: true }) : Promise.reject(new Error(`no answer ${String(o?.timeoutMs)}`))) }, pollMs: { step: 10, status: 20, lost: 100, final: 20 } };
+    const r = await runProcess("/bin/sh", ["-c", "true"], { container: slow, cwd: workspace, env: {}, logFile: log, redactor: makeRedactor([]) });
+    expect(r.exitCode).toBe(125);
+    expect(readFileSync(log, "utf8")).toContain("did not answer");
+  });
+
+  it("rejects a step whose folder is outside the workspace, and writes nothing", async () => {
+    const { container, log } = boxOf();
+    await expect(runProcess("/bin/sh", ["-c", "true"], { container, cwd: tmpdir(), env: {}, logFile: log, redactor: makeRedactor([]) })).rejects.toThrow(/outside the workspace/);
+    expect(readdirSync(container.requestsDir)).toEqual([]);
+  });
+});
+
+function startServiceOptions(): ServiceOptions {
+  return {
+    socketPath: join(data, "containers", "service.sock"),
+    dataDir: data,
+    runsDir,
+    hooksDir: engineHooksDir(),
+    installId: INSTALL,
+    config: () => ({ image: TEST_IMAGE, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on", allowed_images: [] }),
+    docker: memoryDocker().exec,
+    log: () => {},
+    uid: 501,
+    gid: 20,
+  };
+}

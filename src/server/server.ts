@@ -38,6 +38,7 @@ import { WatcherManager } from "../queue/watchers.js";
 import { RESET_DRAIN_MS, closeResets } from "./forgot-password.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
+import { mailNotifyRoutes } from "./api-mail-notify.js";
 import { adminRoutes } from "./api-admin.js";
 import { mailRoutes } from "./api-mail.js";
 import { autonomyRoutes } from "./api-autonomy.js";
@@ -91,7 +92,7 @@ import { epicRoutes } from "./api-epics.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
-import { getRepo, listAllRepos } from "../auth/repos.js";
+import { backfillSonarSwitch, getRepo, listAllRepos } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import { effectiveLimits } from "../auth/limits.js";
 import { type BlockedWatcher, effectiveRepoWatchers, listRepoWatchers, removeOrphanWatchers, repoWatchersMtime, watcherRepoProblem } from "../repos/watchers.js";
@@ -263,7 +264,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -593,6 +594,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       }
     } catch (e) {
       log(`! repo-watchers: leftover watchers could not be removed: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
+    }
+    // The SonarQube switch of an older install goes into repos.json too, so a rollback keeps those repositories off (#1409).
+    try {
+      if (backfillSonarSwitch()) log("repos: the SonarQube switch was written into repos.json (#1409)");
+    } catch (e) {
+      log(`! repos: the SonarQube switch could not be written to repos.json: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
     }
     // Existing watchers of config.yaml move to their repositories (the store first, the file second) before they are read.
     if (moveConfigWatchers({ log }).changed) config = readConfig();

@@ -129,7 +129,7 @@ export interface BlockerInfo {
   issue: number;
   /** The blocker is in another repository ("owner/name"); it has no record here. */
   repo?: string;
-  /** (`repo`) It was closed as not planned: the story waits for the owner. */
+  /** It was closed as not planned (and is not a split original): the story waits for the owner. */
   notPlanned?: true;
   /** (`repo`) Its repository has no sign-in of its own in the Foundry: the story waits for the owner. */
   noSignIn?: true;
@@ -551,8 +551,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       if (dropped.length) {
         const many = dropped.length > 1;
         who = "You";
-        why = `${dropped.join(", ")} ${many ? "were" : "was"} closed as not planned`;
-        action = `Reopen ${dropped.join(", ")}, or take ${many ? "them" : "it"} out of Depends on of ${ref}`;
+        why = `${ref} waits for ${dropped.join(", ")} — ${many ? "they were" : "it was"} closed as not planned, so ${many ? "they never count" : "it never counts"} as done`;
+        action = many ? "Reopen them, close them as completed, or change the dependency" : "Reopen it, close it as completed, or change the dependency";
         say = action.charAt(0).toLowerCase() + action.slice(1);
         until = undefined;
       }

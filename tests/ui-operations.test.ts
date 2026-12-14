@@ -58,6 +58,13 @@ describe("queueSummary", () => {
   it("gives zeros for nothing", () => {
     for (const q of [{}, undefined]) expect(ui.queueSummary(q)).toMatchObject({ running: 0, waiting: 0, first: [], more: 0 });
   });
+  it("says why the computer holds runs back, and only then", () => {
+    const why = "2 processors, at most 2 per run container";
+    expect(ui.queueSummary({ active: [], pending: [], concurrency: 3, host: { runs: 1, why } }).host)
+      .toBe(`Fewer runs at once: this computer has room for 1 run container (${why}).`);
+    expect(ui.queueSummary({ active: [], pending: [], host: { runs: 0, why } }).host).toContain("room for 0 run containers");
+    expect(ui.queueSummary({ active: [], pending: [], concurrency: 3 }).host).toBeNull();
+  });
 });
 
 describe("limitSummary", () => {

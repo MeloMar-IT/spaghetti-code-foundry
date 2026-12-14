@@ -159,7 +159,7 @@ const show = async (r: any, opts: object = {}) => {
 describe("the admin view", () => {
   it("draws the sections in order, with Transfer inside the danger section", async () => {
     await show(rec());
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "watchers", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "branches", "run-settings", "agent-roles", "release-recipe", "release-tag", "watchers", "danger"]);
     expect(button(section("danger"), "Transfer")).toBeDefined();
     expect(button(section("danger"), "Remove")).toBeDefined();
     expect(section("branches").textContent).toContain("develop");
@@ -212,7 +212,7 @@ describe("the admin view", () => {
     const r = rec();
     all = [r];
     await view.renderRepo(main(), { id: r.id, nav: () => {} });
-    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "danger"]);
+    expect(ids()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
     // (/api/flows is allowed: the user view asks it for the "Review this repository" button)
     expect(gets.filter((u) => u.startsWith("/api/admin/") || u.startsWith("/api/watchers"))).toEqual([]);
   });
@@ -692,11 +692,73 @@ describe("Watchers", () => {
     expect(section("watchers").textContent).not.toContain("could not be loaded");
   });
 
+  it("says what the controller does in plain words (#1317)", () => {
+    expect(sections.controllerText({ on: true, foundryOn: true })).toContain("on: it may change");
+    expect(sections.controllerText({ on: false, foundryOn: true })).toBe("off for this repository");
+    expect(sections.controllerText({ on: true, foundryOn: false })).toContain("off for the whole Foundry");
+    expect(sections.controllerText(undefined)).toBe("could not be read");
+  });
+
+  it("Turn off sends the switch; a repository without the field has no button (#1317)", async () => {
+    const r = rec({ controller: { on: true, foundryOn: true } });
+    await show(r);
+    expect(section("watchers").textContent).toContain("on: it may change");
+    press(action("controller-toggle"));
+    await settle();
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/controller`, body: { on: false } }]);
+    all = [];
+    await show(rec());
+    expect(section("watchers").textContent).toContain("could not be read");
+    expect(action("controller-toggle")).toBeUndefined();
+  });
+
+  it("says what Docker for tests means in plain words (#1240)", () => {
+    expect(sections.runDockerText(undefined)).toBe("could not be read");
+    expect(sections.runDockerText({ on: true })).toContain("On:");
+    expect(sections.runDockerText({ on: false })).toBe("Off");
+  });
+
+  it("Allow asks first, with the trade-off, and sends the switch only after the confirmation (#1240)", async () => {
+    const r = rec({ runDocker: { on: false } });
+    await show(r);
+    expect(section("run-settings").textContent).toContain("Docker for tests (run containers): Off");
+    press(action("run-docker-toggle"));
+    await flush();
+    expect(root().textContent).toContain("Allow Docker for tests?");
+    expect(root().textContent).toContain("host's Docker is never shared");
+    press(button(root(), "Cancel"));
+    await settle();
+    expect(sent).toEqual([]);
+    press(action("run-docker-toggle"));
+    await flush();
+    press(button(root(), "Allow Docker"));
+    await settle();
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/run-docker`, body: { on: true } }]);
+  });
+
+  it("Turn off sends false at once, without a dialog (#1240)", async () => {
+    const r = rec({ runDocker: { on: true } });
+    await show(r);
+    expect(section("run-settings").textContent).toContain("On: its run containers get a Docker of their own");
+    press(action("run-docker-toggle"));
+    await settle();
+    expect(sent).toEqual([{ method: "PUT", url: `/api/admin/repos/${r.id}/run-docker`, body: { on: false } }]);
+  });
+
+  it("draws no Docker button without the field or when read-only (#1240)", async () => {
+    await show(rec());
+    expect(section("run-settings").textContent).toContain("could not be read");
+    expect(action("run-docker-toggle")).toBeUndefined();
+    await show(rec({ runDocker: { on: false } }), { readOnly: true });
+    expect(action("run-docker-toggle")).toBeUndefined();
+  });
+
   it("draws no buttons in a read-only view", async () => {
-    const r = rec();
+    const r = rec({ controller: { on: false, foundryOn: true } });
     watchers = [watcher({ id: "w", repoId: r.id })];
     await show(r, { readOnly: true });
     expect(section("watchers").textContent).toContain("w");
+    expect(action("controller-toggle")).toBeUndefined();
     for (const name of ["watcher-add", "watcher-toggle-w", "watcher-delete-w", "branches", "run-settings", "ready-edit", "transfer"]) expect(action(name), name).toBeUndefined();
   });
 });

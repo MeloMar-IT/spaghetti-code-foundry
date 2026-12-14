@@ -12,6 +12,10 @@ import { githubKey, githubNameOf, tryParseRepoUrl } from "../auth/repo-url.js";
 import { type InstallProblem, type RepoApp, installUrl, repoApp, repoInstallation } from "../github-app.js";
 import { type Code, ConnectError, TEST_TIMEOUT_MS, blockedResult, testConnection } from "../repos/connect.js";
 import { StoreError } from "../auth/store.js";
+import { readControllerOff, setRepoController } from "../repos/controller-limits.js";
+import { idsOfRecord, readRunDockerAllowed, recordRunDockerOn, setRepoRunDocker } from "../containers/run-docker.js";
+import { checkRunImageInput, repoRunImageOf, runImageView, setRepoRunImage } from "../containers/repo-run-image.js";
+import { releaseVersion } from "../containers/run-image.js";
 import { sonarOn, sonarProjectView, readSonarProjects, startSonarProject } from "../sonar-project.js";
 import { ProjectMoveError, moveProjectToGithub, parseMoveBody } from "../repos/move-to-github.js";
 import { type PublishBinding, PUBLISH_WORDS, fingerprint, publishGrantsOf, refusalText } from "../repos/publish-grants.js";
@@ -279,7 +283,27 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
       const level = repoLevels();
       const sonar = readSonarProjects(ctx.diagLog);
       const config = ctx.config();
-      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar) }));
+      let off: Set<string> | undefined;
+      try {
+        off = readControllerOff();
+      } catch {
+        off = undefined; // unreadable: the field is left out, the page says so
+      }
+      let dockerAllowed: Set<string> | undefined;
+      try {
+        dockerAllowed = readRunDockerAllowed();
+      } catch {
+        dockerAllowed = undefined; // unreadable: the field is left out, the page says so
+      }
+      const dockerOn = (r: RepoRecord): { runDocker: { on: boolean } } | Record<string, never> => {
+        if (!dockerAllowed) return {};
+        try {
+          return { runDocker: { on: recordRunDockerOn(r, dockerAllowed) } };
+        } catch {
+          return {};
+        }
+      };
+      return all.map((r) => ({ ...adminRow(r, users, lists, remotes.get(r.id)), autonomy: level(r.id), sonar: sonarProjectView(r, config, sonar), ...(off ? { controller: { on: !off.has(r.id), foundryOn: config.controller.enabled } } : {}), ...dockerOn(r) }));
     });
     return send(res, 200, rows, publicKeys(rows)), true;
   }
@@ -293,6 +317,27 @@ async function adminRepos(ctx: ApiContext, req: IncomingMessage, res: ServerResp
     if (r.changed.includes("sonar") && sonarOn(ctx.config(), r.repo.settings)) startSonarProject(ctx.config, r.repo.id, ctx.diagLog);
     const row = adminRow(r.repo, undefined, undefined, r.repo.method === "local" ? await localHasRemote(r.repo.url) : undefined);
     return send(res, 200, row, publicKeys([row])), true;
+  }
+  if (seg.length === 4 && seg[3] === "controller" && method === "PUT") {
+    const body = await readJson(req);
+    const on = typeof body === "object" && body !== null ? (body as { on?: unknown }).on : undefined;
+    if (typeof on !== "boolean") throw new HttpError(400, 'the body is { "on": true or false }');
+    const id = seg[2]!;
+    if (!guardedRepos(ctx, () => getRepo(id))) throw new HttpError(404, "no such repository");
+    const r = guardedRepos(ctx, () => setRepoController(id, on));
+    if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "controller: on for this repository" : "controller: off for this repository");
+    return send(res, 200, { on: r.on, foundryOn: ctx.config().controller.enabled }), true;
+  }
+  if (seg.length === 4 && seg[3] === "run-docker" && method === "PUT") {
+    const body = await readJson(req);
+    const on = typeof body === "object" && body !== null ? (body as { on?: unknown }).on : undefined;
+    if (typeof on !== "boolean") throw new HttpError(400, 'the body is { "on": true or false }');
+    const id = seg[2]!;
+    const rec = guardedRepos(ctx, () => getRepo(id));
+    if (!rec) throw new HttpError(404, "no such repository");
+    const r = guardedRepos(ctx, () => setRepoRunDocker({ id, all: idsOfRecord(rec) }, on));
+    if (r.changed) auditAction(ctx.diagLog, by, "repo-change", id, on ? "run containers: Docker for tests on for this repository" : "run containers: Docker for tests off for this repository");
+    return send(res, 200, { on: r.on }), true;
   }
   if (seg.length === 4 && seg[3] === "ready" && method === "PUT") {
     const body = await readJson(req);
@@ -726,6 +771,18 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
     if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
     return send(res, 200, readyView(rec.definitionOfReady)), true;
+  }
+  if (seg.length === 3 && seg[2] === "run-image" && (method === "GET" || method === "PUT")) {
+    const rec = guardedRepos(ctx, () => getRepo(seg[1]!));
+    if (!rec || (rec.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
+    if (method === "PUT") {
+      const body: unknown = await readJson(req);
+      const image = guardedRepos(ctx, () => checkRunImageInput(body));
+      const r = guardedRepos(ctx, () => setRepoRunImage({ id: rec.id, all: idsOfRecord(rec) }, image));
+      if (r.changed) auditAction(ctx.diagLog, user.id, "repo-change", rec.id, image === null ? "run image: the Foundry's image" : `run image: ${image}`);
+    }
+    const view = guardedRepos(ctx, () => runImageView(repoRunImageOf(rec), ctx.config().containers, releaseVersion()));
+    return send(res, 200, view), true;
   }
   if (seg.length === 3 && seg[2] === "preview" && UUID_RE.test(seg[1]!)) return previewRoutes(ctx, req, res, seg[1]!, method, user);
   if (seg.length === 2 && method === "DELETE") {

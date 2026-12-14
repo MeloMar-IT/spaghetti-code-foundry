@@ -5,6 +5,7 @@ import { copyFile, cp, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writ
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Config } from "../config.js";
+import { ranInContainer } from "../containers/workspace-record-read.js";
 import { factoryHome } from "../flow/load.js";
 import { guardExcerpt, type GuardOptions } from "../help/guard.js";
 import type { FixKind } from "../help/workspace-commands.js";
@@ -34,12 +35,15 @@ export const CHANGED_MAX = 200;
 export const FIX_REFUSALS = {
   team: "Ask Foundry cannot fix the workspace of a run of a team's workspace yet.",
   folder: "This run does not work in a copy of its own, so Ask Foundry does not change its workspace.",
+  container: "This run worked in a run container, so Ask Foundry does not change its workspace.",
   missing: "The workspace of this run is no longer there.",
   sandbox: "This computer cannot hold the commands in a sandbox, so Ask Foundry does not run them.",
 } as const;
 
 /** Why the workspace of the run cannot be fixed; undefined when it can. Only a clone inside the run's own folder. */
 export function fixRefusal(run: RunSummary, available: () => boolean = sandboxAvailable): string | undefined {
+  // the agent could write that workspace, and a fix would run git and commands on it from the server (#1473)
+  if (ranInContainer(run)) return FIX_REFUSALS.container;
   if (heldWorkspace(run.workspace)) return FIX_REFUSALS.team;
   if (run.flowDef?.workspace === "inplace" || run.flowDef?.workspace === "worktree") return FIX_REFUSALS.folder;
   if (!run.workdir || !existsSync(run.workdir)) return FIX_REFUSALS.missing;

@@ -42,7 +42,9 @@ export function queueSummary(queue) {
     next: p.next?.text ?? "",
     owner: p.ownerName ?? "",
   }));
-  return { running: active.length, waiting: pending.length, concurrency: queue?.concurrency, first, more: Math.max(0, pending.length - QUEUE_SHOWN) };
+  // #1453: the computer's own limit holds the runs back (only the admin view carries it)
+  const host = queue?.host ? `Fewer runs at once: this computer has room for ${queue.host.runs} run container${queue.host.runs === 1 ? "" : "s"} (${queue.host.why}).` : null;
+  return { running: active.length, waiting: pending.length, concurrency: queue?.concurrency, host, first, more: Math.max(0, pending.length - QUEUE_SHOWN) };
 }
 
 /** GET /api/info and GET /api/stats; each part is null when its source is missing. */
@@ -142,6 +144,7 @@ export async function renderOperations(main, { readOnly = false } = {}) {
 
     const queueBody = q ? [
       h("p", {}, `${q.running} running of ${q.concurrency ?? "?"} at the same time · ${q.waiting} waiting`),
+      q.host ? h("p", { class: "muted" }, q.host) : null,
       q.first.length ? h("ul", {}, q.first.map((p) => h("li", {},
         p.runId ? h("span", { class: "mono" }, p.runId) : null, p.runId ? " " : null, p.what,
         p.next ? h("span", { class: "muted" }, " · " + p.next) : null,

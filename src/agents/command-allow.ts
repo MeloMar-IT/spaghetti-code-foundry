@@ -328,6 +328,38 @@ export function deliberateRefusal(command: string): boolean {
   });
 }
 
+/** Programs whose work the tools Read, Glob and Grep do. */
+const LOOKUP_PROGRAMS: ReadonlySet<string> = new Set(["cat", "cd", "find", "grep", "head", "ls", "pwd", "rg", "sed", "tail", "wc"]);
+/**
+ * Arguments (quotes resolved) that make a lookup program run a command or write. A word that starts an expansion
+ * (`$…`, `{…`) may become one of them.
+ */
+const LOOKUP_UNSAFE: Readonly<Record<string, RegExp>> = {
+  find: /^(?:[${]|-(?:exec|execdir|ok|okdir|delete|fprint0?|fprintf|fls)$)/,
+  rg: /^(?:[${]|--(?:pre|hostname-bin)(?:=|$))/,
+};
+/** `sed` only as a printer of line ranges. */
+const SED_RANGE = /^\d+(?:,\d+)?p$/;
+
+/**
+ * Does `command` only read or search, so that Read, Glob and Grep can do its work? Every simple command of it must.
+ * Anything else, a redirect that writes and command substitution are false. So is a program named by a path or
+ * after `VAR=value`: it may be another program.
+ */
+export function lookupCommand(command: string): boolean {
+  if (/`|\$\(/.test(command)) return false;
+  const plain = command.replace(/ ?2>(?:&1|\/dev\/null)/g, "");
+  if (/[<>]/.test(plain.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, ""))) return false;
+  const parts = commandParts(plain);
+  return parts.length > 0 && parts.every((p) => {
+    const [program, ...args] = shellWords(p) ?? [];
+    if (!program || !LOOKUP_PROGRAMS.has(program)) return false;
+    if (program === "sed") return args[0] === "-n" && SED_RANGE.test(args[1] ?? "") && args.slice(2).every((a) => !a.startsWith("-"));
+    const unsafe = LOOKUP_UNSAFE[program];
+    return !unsafe || !args.some((a) => unsafe.test(a));
+  });
+}
+
 /** Is `command` one simple command the session's rules let through (no shell syntax, not gated, not denied)? */
 export function allowedCommand(command: string, allowRules: readonly string[] | undefined): boolean {
   // globs and `~` expand before the gate sees the argv, so the logged words would differ (#1326 review)

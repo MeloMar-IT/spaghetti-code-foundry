@@ -1,9 +1,9 @@
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { StepRecord } from "../src/engine/state.js";
-import { failureOf, inspectStepStats, olderStepStatsFile, parseStepStat, readStepStats, recordStepStat, stepStatOf, stepSummaryLine, summarizeStepStats, type StepStat } from "../src/monitor/step-stats.js";
+import { failureOf, inspectStepStats, olderStepStatsFile, parseStepStat, readStepStats, recordStepStat, statRepoName, stepStatOf, stepSummaryLine, summarizeStepStats, type StepStat } from "../src/monitor/step-stats.js";
 
 let dir: string;
 let file: string;
@@ -144,5 +144,65 @@ describe("summarizeStepStats", () => {
   });
   it("writes one line per group", () => {
     expect(stepSummaryLine(summarizeStepStats(list)[1]!)).toBe("a/t: 3 runs, 2 failed (timeout 1, error 1), median 3.0s, longest 9.0s, slot wait 0.1s, paused 0.0s, network 0.4s, 1 retries, memory 120 MB");
+  });
+});
+
+describe("names, dropped records and rotation (#1433)", () => {
+  const recAll = rec({ retried: { blips: 9_999_999_999, models: 0 }, slotWaitMs: 9_999_999_999, pausedMs: 9_999_999_999, netLostMs: 9_999_999_999, ok: false, envFailed: true, durationMs: 9_999_999_999 });
+  it("cuts names by their size in the line", () => {
+    for (const ch of ["\u0001", "中", "\u{1F600}"]) {
+      const name = ch.repeat(200);
+      const s = stepStatOf({ runId: name, flow: name, vars: { github_repo: name } }, { ...recAll, id: name }, { peakRssKb: 9e9, memoryUnmeasured: true })!;
+      expect(Buffer.byteLength(JSON.stringify(s))).toBeLessThanOrEqual(1024);
+      expect(recordStepStat(s, { file })).toBe(true);
+      expect(readStepStats({ file })).toContainEqual(s);
+      for (const n of [s.runId, s.flow, s.step, s.repo ?? ""]) expect(/[\uD800-\uDBFF]$/.test(n)).toBe(false);
+      rmSync(file);
+    }
+  });
+  it("keeps ASCII names as before", () => {
+    expect(stepStatOf(run, rec({ id: "s".repeat(200) }))?.step).toBe("s".repeat(120));
+    expect(statRepoName("A".repeat(200))).toBe("a".repeat(120));
+  });
+  it("reports a dropped record", () => {
+    const errors: string[] = [];
+    expect(recordStepStat(stat({ runId: "x".repeat(5000) }), { file, onError: (m) => errors.push(m) })).toBe(false);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).not.toContain(dir);
+    expect(recordStepStat(undefined, { file, onError: (m) => errors.push(m) })).toBe(false);
+    expect(errors).toHaveLength(2);
+    expect(recordStepStat(undefined, { file, onError: () => { throw new Error("x"); } })).toBe(false);
+  });
+  const line = (step: string) => JSON.stringify(stat({ step, at: "2026-12-01T10:00:00.000Z" })) + "\n";
+  it("keeps every line when the file rotates between the two reads", () => {
+    const older = olderStepStatsFile(file);
+    writeFileSync(older, line("a") + line("b"));
+    writeFileSync(file, line("c") + line("d"));
+    let calls = 0;
+    const r = inspectStepStats({ file, between: () => { calls++; if (calls === 1) { renameSync(file, older); writeFileSync(file, line("e")); } } });
+    expect(r.stats.map((s) => s.step)).toEqual(["c", "d", "e"]);
+    expect(r.unreadable).toBe(0);
+  });
+  it("gives up after a bounded number of tries and counts the read as incomplete", () => {
+    let calls = 0;
+    writeFileSync(file, line("a"));
+    const r = inspectStepStats({ file, between: () => { calls++; renameSync(file, olderStepStatsFile(file)); writeFileSync(file, line(`n${calls}`)); } });
+    expect(calls).toBe(3);
+    expect(r.unreadable).toBe(1);
+    expect(r.stats.length).toBeGreaterThan(0);
+  });
+  it("counts a file that cannot be read once, and keeps the other", () => {
+    mkdirSync(olderStepStatsFile(file));
+    writeFileSync(file, line("a"));
+    const r = inspectStepStats({ file });
+    expect(r.unreadable).toBe(1);
+    expect(r.stats).toHaveLength(1);
+  });
+  it("parses the memoryUnmeasured flag and counts it", () => {
+    expect(parseStepStat(JSON.stringify({ ...stat(), memoryUnmeasured: "yes" }))).toBeUndefined();
+    expect(parseStepStat(JSON.stringify({ ...stat(), memoryUnmeasured: true }))?.memoryUnmeasured).toBe(true);
+    const sum = summarizeStepStats([stat({ memoryUnmeasured: true }), stat({ memoryUnmeasured: true }), stat()])[0]!;
+    expect(sum.memoryUnmeasured).toBe(2);
+    expect(stepSummaryLine(sum)).toContain("memory not measured in 2 runs (container)");
   });
 });

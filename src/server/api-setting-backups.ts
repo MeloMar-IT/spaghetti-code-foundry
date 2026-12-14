@@ -84,6 +84,7 @@ function controllerDeps(ctx: ApiContext): ControllerDeps {
     },
     audit: (by, repoId, lines) => auditActions(ctx.diagLog, by, "repo-change", repoId, lines),
     onSaved: () => ctx.watchers.sync(),
+    settings: () => ctx.config().controller,
   };
 }
 

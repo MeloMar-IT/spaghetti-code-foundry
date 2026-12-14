@@ -9,6 +9,7 @@ import { breakerNow, breakerWhy, currentState, describeEntry, loadGuard, MAX_MUT
 import { activeMutes, addMute, endMute, muteFor, MuteError } from "../monitor/mutes.js";
 import { markerHash } from "../monitor/story.js";
 import { REPAIRS } from "../monitor/repairs.js";
+import { TREND_DAYS_DEFAULT, TREND_DAYS_MAX, trendsView } from "../monitor/trends.js";
 import { detectorInfo } from "../monitor/work-detectors.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import type { ApiContext, Route } from "./server.js";
@@ -127,6 +128,15 @@ function muteFailure(e: unknown): never {
   throw new HttpError(MUTE_STATUS[e.code], e.code === "unreadable" ? UNREADABLE : e.message);
 }
 
+/** `?days=` of the trends: a whole number from 1 to 30, default 7. */
+export function parseTrendDays(params: URLSearchParams): number {
+  const raw = params.get("days");
+  if (raw === null) return TREND_DAYS_DEFAULT;
+  const n = /^\d{1,2}$/.test(raw) ? Number.parseInt(raw, 10) : 0;
+  if (n < 1 || n > TREND_DAYS_MAX) throw new HttpError(400, `days must be a whole number from 1 to ${TREND_DAYS_MAX}`);
+  return n;
+}
+
 /** The off switch of the monitor's bug stories, and the mutes (admin only; the rules are in permissions.ts). */
 export const monitorRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] !== "monitor" || seg.length > 3) return false;
@@ -231,6 +241,10 @@ export const monitorRoutes: Route = async (ctx, req, res, seg, method, user) => 
       if (p.kind === "run" && p.runId && mine(p.githubRepo, p.issue) && !runs.some((r) => r.id === p.runId)) runs.push({ id: p.runId, status: "queued" });
     }
     return send(res, 200, { id: seg[2], evidence: evidenceLines(f.evidence), stories: [...stories.values()], runs }), true;
+  }
+  if (seg[1] === "trends" && seg.length === 2 && method === "GET") {
+    const days = parseTrendDays(new URL(req.url ?? "/", "http://x").searchParams);
+    return send(res, 200, trendsView({ days, target: ctx.config().monitor.report_to })), true;
   }
   if (seg[1] === "story" && seg.length === 2 && method === "POST") {
     const body = await readJson(req);

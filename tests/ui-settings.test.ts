@@ -138,7 +138,8 @@ describe("Settings → Ask Foundry", () => {
     expect(t.indexOf("Simple view")).toBe(t.indexOf("Ask Foundry") + 1);
     expect(t.indexOf("Delivery")).toBe(t.indexOf("Simple view") + 1);
     expect(t.indexOf("SonarQube")).toBe(t.indexOf("Delivery") + 1);
-    expect(t.indexOf("E-mail")).toBe(t.indexOf("SonarQube") + 1);
+    expect(t.indexOf("Run containers")).toBe(t.indexOf("SonarQube") + 1);
+    expect(t.indexOf("E-mail")).toBe(t.indexOf("Run containers") + 1);
     expect(t.indexOf("Notifications")).toBe(t.indexOf("E-mail") + 1);
   });
 

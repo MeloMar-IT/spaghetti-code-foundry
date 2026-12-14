@@ -1,17 +1,28 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeRedactor, redactStream } from "../src/credentials/redact.js";
 import { testedCheckout } from "../src/sonar-run.js";
 import {
+  abortableSleep,
   analysisSettled,
   escapeUnsafe,
   findingsDataBlock,
   findingsFileContent,
   findingSeverity,
+  htmlToText,
   parseReportTask,
   readAllSonarFindings,
+  readRuleDescriptions,
   readSonarFindings,
   renderNotScanned,
+  renderReturning,
   renderSonarReport,
+  LIST_MAX,
+  type SonarFinding,
+  RULE_TEXT_MAX,
+  RULES_CONCURRENCY,
+  RULES_MAX,
+  ruleText,
+  rulesFileContent,
   safeText,
   scannerUrl,
   waitForAnalysis,
@@ -81,6 +92,61 @@ describe("waitForAnalysis", () => {
   it("says unreadable for an answer that is no task", async () => {
     fake.set("/api/ce/task", { body: '{"nothing":1}' });
     expect(await wait()).toBe("unreadable");
+  });
+  describe("with a cancel signal", () => {
+    const pending = () => fake.set("/api/ce/task", { body: '{"task":{"status":"PENDING"}}' });
+    it("an aborted signal gives cancelled without a request", async () => {
+      const ctl = new AbortController();
+      ctl.abort();
+      expect(await waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal })).toBe("cancelled");
+      expect(fake.requests).toHaveLength(0);
+    });
+    it("an abort in the poll sleep ends it at once, with no second request", async () => {
+      pending();
+      const ctl = new AbortController();
+      let entered!: () => void;
+      const inSleep = new Promise<void>((ok) => (entered = ok));
+      // the sleep is the default one (abortableSleep); the test only learns when it starts
+      const sleep = (ms: number) => {
+        entered();
+        return abortableSleep(ms, ctl.signal);
+      };
+      const done = waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal, sleep });
+      await inSleep;
+      ctl.abort();
+      expect(await done).toBe("cancelled");
+      expect(fake.requests.filter((q) => q.path.startsWith("/api/ce/task"))).toHaveLength(1);
+    });
+    it("the default sleep also ends at once on an abort", async () => {
+      pending();
+      const ctl = new AbortController();
+      const done = waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal });
+      await vi.waitFor(() => expect(fake.requests).toHaveLength(1));
+      ctl.abort();
+      expect(await done).toBe("cancelled");
+    });
+    it("an abort while a request is in flight gives cancelled", async () => {
+      fake.set("/api/ce/task", { hang: true });
+      const ctl = new AbortController();
+      const done = waitForAnalysis(fake.base, TOKEN, "task1", { limitMs: 600_000, pollMs: 60_000, signal: ctl.signal });
+      await vi.waitFor(() => expect(fake.requests).toHaveLength(1));
+      ctl.abort();
+      expect(await done).toBe("cancelled");
+    });
+  });
+});
+
+describe("abortableSleep", () => {
+  it("returns at once when the signal aborts, also when it is aborted already, and leaves no listener", async () => {
+    const ctl = new AbortController();
+    const slept = abortableSleep(60_000, ctl.signal);
+    ctl.abort();
+    await slept;
+    await abortableSleep(60_000, ctl.signal);
+    const live = new AbortController();
+    const spy = vi.spyOn(live.signal, "removeEventListener");
+    await abortableSleep(1, live.signal);
+    expect(spy).toHaveBeenCalledWith("abort", expect.any(Function));
   });
 });
 
@@ -157,10 +223,28 @@ describe("readAllSonarFindings", () => {
     const r = await read();
     expect(r.ok).toBe(true);
     if (!r.ok) return;
-    expect(r.findings[0]).toEqual({ key: both.key, severity: "Blocker", rule: "ts:S1", path: "proj:src/a.ts", line: 3, message: "a message" });
+    expect(r.findings[0]).toEqual({ key: both.key, severity: "Blocker", rule: "ts:S1", path: "proj:src/a.ts", line: 3, message: "a message", security: false });
     expect(r.findings.map((f) => f.key)).toEqual([both, ...high, ...later, ...medium, ...low].map((i) => i.key));
     expect(searched()).toEqual([listUrl(1), listUrl(2), listUrl(3)]);
     expect(fake.requests.every((q) => q.method === "GET")).toBe(true);
+  });
+  it("marks a finding of type VULNERABILITY or SECURITY_HOTSPOT, or with a security impact, as a security finding", async () => {
+    const vuln = issue("HIGH", { type: "VULNERABILITY" });
+    const spot = issue("HIGH", { type: "SECURITY_HOTSPOT" });
+    const impact = issue("HIGH", { type: "CODE_SMELL", impacts: [{ severity: "HIGH", softwareQuality: "MAINTAINABILITY" }, { severity: "HIGH", softwareQuality: "SECURITY" }] });
+    const smell = issue("HIGH", { type: "CODE_SMELL", impacts: [{ severity: "HIGH", softwareQuality: "MAINTAINABILITY" }] });
+    const plain = issue("HIGH");
+    fake.findings.LOW = { issues: [vuln, spot, impact, smell, plain] };
+    const r = await read();
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(Object.fromEntries(r.findings.map((f) => [f.key, f.security]))).toEqual({
+      [vuln.key]: true,
+      [spot.key]: true,
+      [impact.key]: true,
+      [smell.key]: false,
+      [plain.key]: false,
+    });
   });
   it("maps the old severity, and falls back to the old filter when the server rejects the new one", async () => {
     fake.set(listUrl(1), { status: 400, body: "{}" });
@@ -258,6 +342,126 @@ describe("findingsDataBlock and findingsFileContent", () => {
     expect(content).not.toContain("sonar.example.invalid");
     expect(content).toContain("[redacted]");
     expect(JSON.parse(content)).toMatchObject({ version: 1, projectKey: "scf-repo-1", branch: "develop", taskId: "T1", findings: [{ key: "K-h", severity: "High", line: 7 }] });
+  });
+});
+
+describe("the rule descriptions (#1482)", () => {
+  const secrets = { token: TOKEN, url: "https://sonar.example.invalid:9000/sq/" };
+  const rulePath = (key: string) => `/api/rules/show?key=${encodeURIComponent(key)}`;
+  beforeEach(() => fake.reset());
+
+  it("turns HTML into plain text: no tags, entities decoded once, white space collapsed", () => {
+    expect(htmlToText("<p>Use <code>a &lt; b</code> &amp;lt; now</p>\n\n<ul><li>one</li></ul>")).toBe("Use a < b &lt; now one");
+    expect(htmlToText("a < b and 3 > 2")).toBe("a < b and 3 > 2");
+    expect(htmlToText("text <unclosed")).toBe("text");
+    expect(htmlToText("<".repeat(50_000))).toBe("<".repeat(50_000));
+  });
+
+  it("reads the name and the text of a rule, from htmlDesc or the description sections, and limits the length", () => {
+    expect(ruleText({ rule: { name: "Close it", htmlDesc: "<p>Why.</p>" } })).toBe("Close it: Why.");
+    expect(ruleText({ rule: { name: "N", descriptionSections: [{ key: "a", content: "<p>One</p>" }, { key: "b", content: "<p>Two</p>" }] } })).toBe("N: One Two");
+    expect(ruleText({ rule: { htmlDesc: `<p>${"word ".repeat(1000)}</p>` } }).length).toBeLessThanOrEqual(RULE_TEXT_MAX);
+    expect(ruleText({ rule: { name: "N\u0007", htmlDesc: "x" } })).not.toContain("\u0007");
+    expect(ruleText({})).toBe("");
+    expect(ruleText(null)).toBe("");
+  });
+
+  it("asks once for each valid rule in the order given, with the token, and skips a rule that fails", async () => {
+    fake.set(rulePath("ts:S2"), { status: 404, body: "{}" });
+    const got = await readRuleDescriptions(fake.base, TOKEN, ["ts:S3", "ts:S2", "ts:S3", "not a key", "ts:S1"]);
+    expect([...got.keys()]).toEqual(["ts:S3", "ts:S1"]);
+    expect(got.get("ts:S1")).toBe("Rule ts:S1: Why ts:S1 matters & how to fix it.");
+    // several run at the same time, so they reach the server in any order
+    expect(fake.requests.map((r) => r.path).sort((a, b) => a.localeCompare(b))).toEqual([rulePath("ts:S1"), rulePath("ts:S2"), rulePath("ts:S3")]);
+    expect(fake.headers[rulePath("ts:S1")]?.authorization).toBe(`Basic ${Buffer.from(`${TOKEN}:`).toString("base64")}`);
+  });
+
+  it("asks for at most RULES_MAX rules, and nothing when the address is not a server's", async () => {
+    const keys = Array.from({ length: RULES_MAX + 5 }, (_, i) => `ts:S${i}`);
+    expect((await readRuleDescriptions(fake.base, TOKEN, keys)).size).toBe(RULES_MAX);
+    expect(fake.requests).toHaveLength(RULES_MAX);
+    fake.reset();
+    expect((await readRuleDescriptions("not a url", TOKEN, ["ts:S1"])).size).toBe(0);
+    expect(fake.requests).toHaveLength(0);
+  });
+
+  it("stops when it is cancelled", async () => {
+    const stop = new AbortController();
+    stop.abort();
+    expect((await readRuleDescriptions(fake.base, TOKEN, ["ts:S1"], { signal: stop.signal })).size).toBe(0);
+  });
+
+  describe("reading many descriptions (#1488)", () => {
+    const keys = Array.from({ length: 10 }, (_, i) => `ts:S${i}`);
+    const keyOf = (url: string) => new URL(url).searchParams.get("key") ?? "";
+    const answer = (key: string) => new Response(JSON.stringify({ rule: { name: `Rule ${key}` } }), { status: 200 });
+    afterEach(() => vi.useRealTimers());
+    /** Lets the pending promises run until `ok` holds; no timer is involved, so a fake clock is not advanced. */
+    const settleUntil = async (ok: () => boolean) => {
+      for (let i = 0; i < 1000 && !ok(); i++) await Promise.resolve();
+    };
+
+    /** A fake server that holds every request until the test answers it, or it is aborted. */
+    const holding = () => {
+      const asked: string[] = [];
+      const open = new Map<string, () => void>();
+      const fetch = (url: string, init?: RequestInit) =>
+        new Promise<Response>((done, fail) => {
+          const key = keyOf(url);
+          asked.push(key);
+          open.set(key, () => {
+            open.delete(key);
+            done(answer(key));
+          });
+          init?.signal?.addEventListener("abort", () => fail(new Error("aborted")), { once: true });
+        });
+      return { asked, open, fetch };
+    };
+
+    it("reads a few at a time and keeps the order given, when the answers come back the other way round", async () => {
+      const server = holding();
+      const reading = readRuleDescriptions("http://localhost:9000", TOKEN, keys, { fetch: server.fetch });
+      let most = 0;
+      for (let answered = 0; answered < keys.length; answered++) {
+        await vi.waitFor(() => expect(server.open.size).toBeGreaterThan(0));
+        most = Math.max(most, server.open.size);
+        [...server.open.values()].at(-1)?.();
+      }
+      expect([...(await reading).keys()]).toEqual(keys);
+      expect(most).toBe(RULES_CONCURRENCY);
+    });
+
+    it("ends the running requests and starts no other one when the time for all of them is over", async () => {
+      // a fake clock: the budget does not depend on how fast this machine is
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const server = holding();
+      const reading = readRuleDescriptions("http://localhost:9000", TOKEN, keys, { fetch: server.fetch, budgetMs: 500 });
+      await settleUntil(() => server.asked.length === RULES_CONCURRENCY);
+      server.open.get("ts:S1")?.();
+      // the rule answered first is read, and its worker starts the next one: then the time is over
+      await settleUntil(() => server.asked.length === RULES_CONCURRENCY + 1);
+      vi.advanceTimersByTime(500);
+      // the rule read in time stays; the call returns without an answer to the others
+      expect([...(await reading).keys()]).toEqual(["ts:S1"]);
+      expect(server.asked).toEqual(keys.slice(0, RULES_CONCURRENCY + 1));
+    });
+
+    it("ends the running requests when it is cancelled", async () => {
+      const server = holding();
+      const stop = new AbortController();
+      const reading = readRuleDescriptions("http://localhost:9000", TOKEN, keys, { fetch: server.fetch, signal: stop.signal });
+      await vi.waitFor(() => expect(server.asked).toHaveLength(RULES_CONCURRENCY));
+      stop.abort();
+      expect((await reading).size).toBe(0);
+      expect(server.asked).toHaveLength(RULES_CONCURRENCY);
+    });
+  });
+
+  it("writes valid JSON with the token and the address hidden", () => {
+    const content = rulesFileContent(new Map([["ts:S1", `see ${secrets.url} ${TOKEN}`]]), secrets);
+    expect(content).not.toContain(TOKEN);
+    expect(content).not.toContain("sonar.example.invalid");
+    expect(JSON.parse(content)).toMatchObject({ version: 1, rules: { "ts:S1": expect.stringContaining("[redacted]") as string } });
   });
 });
 
@@ -366,5 +570,41 @@ describe("analysisSettled and testedCheckout", () => {
     expect(testedCheckout("/w", GOOD, () => undefined)).toBeUndefined();
     expect(testedCheckout("/w", undefined, () => undefined)).toBeUndefined();
     expect(testedCheckout("/w", "not-a-sha", () => "not-a-sha")).toBeUndefined();
+  });
+});
+
+describe("renderReturning (#1483)", () => {
+  const f = (over: Partial<SonarFinding> = {}): SonarFinding => ({ severity: "High", rule: "ts:S1", path: "p:src/a.ts", line: 2, message: "m", ...over });
+
+  it("gives nothing for no finding", () => {
+    expect(renderReturning([], "CLAUDE.md")).toBe("");
+  });
+
+  it("lists severity, rule and place in code spans, and leaves out a missing line", () => {
+    const md = renderReturning([f(), f({ severity: "Low", rule: "ts:S2", line: undefined })], "CLAUDE.md");
+    expect(md).toBe(
+      [
+        "**Found again despite a learned rule**",
+        "",
+        "_The rules of these findings have a learned line in `CLAUDE.md`; the line did not stop them._",
+        "",
+        "- `High` `ts:S1` — `p:src/a.ts:2`",
+        "- `Low` `ts:S2` — `p:src/a.ts`",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("shows at most LIST_MAX entries and counts the rest", () => {
+    const md = renderReturning(Array.from({ length: LIST_MAX + 3 }, () => f()), "AGENTS.md");
+    expect(md.split("\n").filter((l) => l.startsWith("- `"))).toHaveLength(LIST_MAX);
+    expect(md).toContain("- … and 3 more");
+  });
+
+  it("shows hostile text safe", () => {
+    const md = renderReturning([f({ rule: "a`b<b>@someone‮", path: `x/${TOKEN}<i>.ts` })], "CLAUDE.md", makeRedactor([TOKEN]));
+    expect(md).not.toContain(TOKEN);
+    expect(md).not.toContain("<");
+    expect(md).not.toContain("‮");
   });
 });

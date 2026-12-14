@@ -2,9 +2,12 @@ import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams
 import { accessSync, constants, createWriteStream, statSync } from "node:fs";
 import { getPriority } from "node:os";
 import { resolve as resolvePath } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import type { KeptContainerStep } from "../engine/state.js";
+import { followContainerStep, relayTarget, RELAY_FAILED, writeStepRequest, type StepContainer, type StepFollower } from "../containers/run-steps.js";
 import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
+import { replayKeptOutput } from "../containers/kept-steps.js";
+import { ByteSplitter, RawLedger, type RawPiece, type Stream } from "./raw-ledger.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
 import { PeakMemory, type PeakMemoryOptions } from "./proc-memory.js";
 import { pausedLine, readSlotWaits, slotClock, waitedLine, type SlotWaitWatch } from "./slot-waits.js";
@@ -31,9 +34,13 @@ export interface ProcessMeter {
   slotWaitMs?: number;
   /** The highest memory (RSS, KB) of the process and its children seen while it ran, over every process that filled this meter. Absent when no reading was taken. */
   peakRssKb?: number;
+  /** True once a process of this meter ran in a container (the run container or `docker run`): its memory belongs to Docker and is not measured (#1433). */
+  memoryUnmeasured?: true;
 }
 
 export interface ProcessOptions {
+  /** The process is only the client of a container (`docker run`): its memory says nothing about the step, so it is not sampled (#1433). */
+  memoryUnavailable?: boolean;
   /** For tests: how the memory of the process is read (only used with `meter`). */
   memory?: PeakMemoryOptions;
   /** Filled when the process settles (see ProcessMeter). */
@@ -69,6 +76,13 @@ export interface ProcessOptions {
   slotWaits?: SlotWaitWatch;
   /** Start the command (and so its children) at this priority, behind `nice` and `taskpolicy` outside any sandbox. Unset or "normal": as it is. */
   priority?: RunPriority;
+  /**
+   * Run the command in the run container (#1451): the request is written to the container's request folder and a relay process
+   * copies the output back and gives the exit code. No priority wrapper and no sandbox profile: the container holds the step.
+   */
+  container?: StepContainer;
+  /** With `container`: called with the id of the request right after it is written (not for a kept step). */
+  onContainerRequest?: (requestId: string) => void;
 }
 
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
@@ -277,6 +291,7 @@ export function busyPriority(p: RunPriority | undefined, busy: boolean): RunPrio
 
 /** Spawn a process, tee stdout/stderr into a log file, and collect output. While busy mode holds, a process with a priority starts at background. */
 export async function runProcess(cmd: string, args: string[], given: ProcessOptions): Promise<ProcessResult> {
+  if (given.container) return startProcess(cmd, args, { ...given, priority: undefined, sandboxProfile: undefined }, undefined);
   const priority = busyPriority(given.priority, busyHolds());
   const opts: ProcessOptions = priority === given.priority ? given : { ...given, priority };
   let machine: PriorityMachine | undefined;
@@ -296,6 +311,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       opts.meter.ms = undefined;
       opts.meter.printedBytes = undefined;
       opts.meter.slotWaitMs = undefined;
+      if (opts.container || opts.memoryUnavailable) opts.meter.memoryUnmeasured = true;
     }
     // fail before anything starts when the stored credentials cannot be read
     let current: () => Redactor;
@@ -311,18 +327,45 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     } catch (e) {
       return reject(e);
     }
+    // a step in the run container: its request is written first; a request that cannot be written fails the step
+    let relay: { cmd: string; args: string[] } | undefined;
+    let stepId: string | undefined;
+    // a step that went on through a restart of the server (#1467): no new request, the relay starts where the old one stopped
+    let kept: KeptContainerStep | undefined;
+    if (opts.container) {
+      try {
+        kept = opts.container.restart?.take();
+        stepId = kept ? kept.requestId : writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" });
+        relay = relayTarget(opts.container, stepId, kept);
+        if (!kept) opts.onContainerRequest?.(stepId);
+      } catch (e) {
+        return reject(e);
+      }
+    }
     const log = createWriteStream(opts.logFile, { flags: "a" });
+    if (kept) log.write("↻ this step went on through a restart of the server; its earlier output is in the log of the interrupted attempt\n");
     let logError: NodeJS.ErrnoException | undefined;
     const grouped = Boolean(opts.ownGroup || opts.groupKill);
     const wrapped = Boolean(machine && priorityPrefix(opts.priority, machine).length);
-    const target = spawnTarget(cmd, args, opts.sandboxProfile, opts.priority, machine);
+    const target = relay ?? spawnTarget(cmd, args, opts.sandboxProfile, opts.priority, machine);
+    // the relay waits for the runner in the container to end a step that was asked to stop (up to 8 s), so it is not killed before
+    const graceMs = opts.container ? 9000 : 5000;
     // stdio is "pipe" for all three, so the streams exist
     const child = localExecutor.start(target, {
       cwd: opts.cwd,
-      env: mergeEnv(opts.env, opts.cleanEnv),
+      env: opts.container ? {} : mergeEnv(opts.env, opts.cleanEnv),
       stdio: ["pipe", "pipe", "pipe"],
       ...(grouped ? { detached: true } : {}),
     }) as ChildProcessWithoutNullStreams;
+    // the exit code of a container step is Docker's, told by the container service; the relay only copies the output (#1466)
+    const follow: StepFollower | undefined = opts.container && stepId ? followContainerStep(opts.container, stepId, { attached: kept !== undefined }) : undefined;
+    let followFailed = false;
+    void follow?.done.then((o) => {
+      if (!o.failed) return;
+      // the relay waits for an end marker that cannot be written: it is stopped now, and the step fails (the step itself is over)
+      followFailed = true;
+      child.kill("SIGKILL");
+    });
     const unmark = child.pid ? markStep(opts.logFile, child.pid) : () => {};
     const tracker = opts.groupKill && child.pid ? new ProcessTracker(child.pid, { everyMs: opts.trackEveryMs ?? 10_000 }) : undefined;
     if (grouped && child.pid) {
@@ -330,7 +373,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       ensureExitHook();
     }
     tracker?.start();
-    const memory = opts.meter && child.pid ? new PeakMemory(child.pid, opts.memory) : undefined;
+    const memory = opts.meter && child.pid && !opts.container && !opts.memoryUnavailable ? new PeakMemory(child.pid, opts.memory) : undefined;
     memory?.start();
     const began = Date.now();
     let printed = 0;
@@ -357,6 +400,9 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     const lines = opts.onLine ? new LineSplitter((l) => void (l.trim() && opts.onLine!(l)), opts.maxLine ?? MAX_LINE) : undefined;
     let timedOut = false;
     let aborted = false;
+    // the raw bytes of each stream that are in the log (#1467), and the splitters that cut each stream into characters
+    const ledger = new RawLedger({ stdout: kept?.stdoutBytes ?? 0, stderr: kept?.stderrBytes ?? 0 });
+    const splitters: Record<Stream, ByteSplitter> = { stdout: new ByteSplitter(), stderr: new ByteSplitter() };
 
     let killedAt = 0;
     let killTimer: NodeJS.Timeout | undefined;
@@ -384,8 +430,9 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       const first = !killedAt;
       killedAt ||= Date.now();
       logPace.release(); // a paused stream would never end, and the step would never close
+      follow?.stop(); // the container service ends the step in its container; the relay waits for it
       if (!killTimer) {
-        killTimer = setTimeout(hardKill, 5000);
+        killTimer = setTimeout(hardKill, graceMs);
         if (!grouped) killTimer.unref(); // a group is waited for, so its timer must stay
       }
       // before the group goes: the children that left it still point to their parents
@@ -409,7 +456,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       let hard = 0;
       while (groupAlive(pid) || anyPidAlive(extra)) {
         const now = Date.now();
-        if (!hard && now - killedAt >= 5000) {
+        if (!hard && now - killedAt >= graceMs) {
           signalTree("SIGKILL");
           hard = now + 1000;
         }
@@ -418,8 +465,39 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
         await new Promise((r) => setTimeout(r, 50));
       }
     };
+    // The server restarts (#1467): a container step is left running. The log is flushed, the text the filter still holds is dropped
+    // (it is not in the log), and the run records the bytes that are: the next relay starts right after them. "detaching": output that
+    // arrives meanwhile waits.
+    let phase: "run" | "detaching" | "detached" = "run";
+    const waiting: (() => void)[] = [];
+    const resumeFeed = () => {
+      phase = "run";
+      for (const w of waiting.splice(0)) w();
+    };
+    const detach = () => {
+      const restart = opts.container?.restart;
+      const requestId = stepId;
+      if (!restart || !requestId || !follow) return false;
+      phase = "detaching";
+      logPace.release();
+      // an empty write is done when everything before it is in the file; no text is fed meanwhile (output waits), so the counts are final
+      log.write("", () => {
+        if (phase !== "detaching") return; // the step ended meanwhile
+        if (killedAt) return resumeFeed(); // it was stopped for another reason
+        if (restart.kept({ requestId, stdoutBytes: ledger.committed.stdout, stderrBytes: ledger.committed.stderr })) {
+          phase = "detached";
+          follow.detach();
+          signalTree("SIGKILL"); // not SIGTERM: the relay would then write the cancel file
+        } else {
+          resumeFeed();
+          kill(); // the run could not be saved: the step is stopped as it was before
+        }
+      });
+      return true;
+    };
     const onAbort = () => {
       aborted = true;
+      if (phase === "run" && !killedAt && !logError && opts.container?.restart?.keeps(opts.signal?.reason) && detach()) return;
       kill();
     };
     // A log that cannot be written (a folder that is gone, a full disk) fails the step: the transcript would be missing or cut.
@@ -455,21 +533,33 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     const logFilter = redactStream(logPace.write, current);
     const outFilter = redactStream(outputSink("stdout", stdout, opts.onText, lines), current);
     const errFilter = redactStream(outputSink("stderr", stderr, opts.onText), current);
-    const outDecoder = new StringDecoder("utf8");
-    const errDecoder = new StringDecoder("utf8");
-    const feed = (filter: ReturnType<typeof redactStream>, text: string) => {
-      if (!text) return;
-      logFilter.write(text);
-      filter.write(text);
+    const feed = (name: Stream, piece: RawPiece) => {
+      if (piece.text === "" && piece.raw === 0) return;
+      ledger.add(name, piece);
+      logFilter.write(piece.text);
+      ledger.sync(logFilter.held()); // what the log filter released is in the log now
+      (name === "stdout" ? outFilter : errFilter).write(piece.text);
     };
-    child.stdout.on("data", (buf: Buffer) => {
+    const onData = (name: Stream, buf: Buffer): void => {
+      if (phase === "detaching") return void waiting.push(() => onData(name, buf));
+      if (phase === "detached") return; // not in the log, not counted: the next relay reads it again
       printed += buf.length;
-      feed(outFilter, outDecoder.write(buf));
-    });
-    child.stderr.on("data", (buf: Buffer) => {
-      printed += buf.length;
-      feed(errFilter, errDecoder.write(buf));
-    });
+      feed(name, splitters[name].push(buf));
+    };
+    // The output the log has already (#1467): the parsers and collectors of this step (the result of a model, the text a check scans) get
+    // it again, so the step ends with the same result as one that was never interrupted. It is not logged again and not counted.
+    if (kept && opts.container) {
+      for (const name of ["stdout", "stderr"] as const) {
+        const splitter = new ByteSplitter();
+        const sink = name === "stdout" ? outFilter : errFilter;
+        const bytes = name === "stdout" ? kept.stdoutBytes : kept.stderrBytes;
+        const ok = replayKeptOutput(opts.container.resultsDir, kept.requestId, name, bytes, (chunk) => sink.write(splitter.push(chunk).text));
+        sink.write(splitter.end().text);
+        if (!ok) log.write(`! the earlier ${name} of this step could not be read again; the result of the step may miss it\n`);
+      }
+    }
+    child.stdout.on("data", (buf: Buffer) => onData("stdout", buf));
+    child.stderr.on("data", (buf: Buffer) => onData("stderr", buf));
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -478,6 +568,8 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       opts.signal?.removeEventListener("abort", onAbort);
     };
     child.on("error", (err) => {
+      follow?.stop();
+      void follow?.result(RELAY_FAILED);
       if (child.pid) liveGroups.delete(child.pid);
       unmark();
       cleanup();
@@ -488,15 +580,33 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     });
     child.on("close", (code) => {
       cleanup();
-      if (grouped && child.pid && killedAt) void groupGone().then(() => settle(code));
-      else settle(code);
+      if (phase === "detaching") resumeFeed(); // the step ended by itself while the log was flushed
+      if (phase === "detached") return settleDetached();
+      const finish = (exit: number | null) => {
+        if (grouped && child.pid && killedAt) void groupGone().then(() => settle(exit));
+        else settle(exit);
+      };
+      if (!follow) return finish(code);
+      // the relay copied everything (0): the exit code is the one Docker reported; any other relay result stands
+      void follow.result(followFailed ? RELAY_FAILED : code).then((o) => finish(o.failed ? RELAY_FAILED : o.code));
     });
+    // The relay was killed and the run holds the step's record. The filters are not ended: the held part of a line is neither written nor saved.
+    const settleDetached = () => {
+      clearTimeout(killTimer);
+      unmark();
+      if (child.pid) liveGroups.delete(child.pid);
+      measure();
+      log.end((err?: Error | null) => {
+        if (err || logError) return reject(new Error(`could not write the log file (${(err as NodeJS.ErrnoException | null | undefined)?.code ?? logError?.code ?? "error"})`));
+        resolve({ exitCode: null, ...collected(stdout, stderr), timedOut: false, aborted: true });
+      });
+    };
     const settle = (code: number | null) => {
       clearTimeout(killTimer);
       unmark();
       if (child.pid) liveGroups.delete(child.pid);
-      feed(outFilter, outDecoder.end());
-      feed(errFilter, errDecoder.end());
+      feed("stdout", splitters.stdout.end());
+      feed("stderr", splitters.stderr.end());
       outFilter.end();
       errFilter.end();
       logFilter.end();
@@ -527,6 +637,6 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     };
 
     child.stdin.on("error", () => {}); // process may exit before reading stdin
-    child.stdin.end(opts.stdin ?? "");
+    child.stdin.end(opts.container ? "" : (opts.stdin ?? "")); // the input of a container step is in its request file
   });
 }

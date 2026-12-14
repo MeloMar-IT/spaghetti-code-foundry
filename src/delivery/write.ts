@@ -11,7 +11,9 @@ import { PullRequestIdentitySchema, RepositorySchema, type PullRequestIdentity }
 import { evidenceIncomplete } from "../evidence/stream.js";
 import { EVIDENCE_EVENTS_FILE } from "../evidence/version.js";
 import { buildDeliveryContract, contractDigest, DeliveryContractError, deliveryContractText, evidenceHeadProblem, isLocalTestRun, LOCAL_TEST_INELIGIBLE, signDeliveryContract } from "./contract.js";
-import { CommitFactsError, readCommitFacts, type CommitFactsOptions } from "./git-facts.js";
+import { boundContainerGit } from "../containers/run-git.js";
+import type { AsyncGitCall } from "../engine/local-git.js";
+import { CommitFactsError, readCommitFacts, readCommitFactsAsync, type CommitFacts, type CommitFactsOptions } from "./git-facts.js";
 import { DeliveryContractSchema, type DeliveryContract } from "./schema.js";
 import { publicKeyLine, readSigningKey } from "./sshsig.js";
 
@@ -87,6 +89,8 @@ export interface WriteContractInput {
   pullRequest: PullRequestIdentity;
   delivery: Config["delivery"];
   git?: Omit<CommitFactsOptions, "reuse">;
+  /** The facts read already (in the run container, #1469) instead of reading them here. May throw `CommitFactsError`. */
+  commitFacts?: () => CommitFacts;
   maxEvidenceBytes?: number;
   /** The run is a local test: nothing is written. */
   localTest?: boolean;
@@ -283,10 +287,12 @@ function write(input: WriteContractInput): WrittenContract | undefined {
   if (prev && evidenceHeadProblem(events, prev) !== undefined) return fail("evidence");
 
   // 4. the git facts
-  const facts = readCommitFacts(input.workdir, {
-    ...input.git,
-    ...(prev ? { reuse: { commit: prev.commit, dependencyLocks: prev.dependencyLock.files, ciWorkflows: prev.ciWorkflows } } : {}),
-  });
+  const facts = input.commitFacts
+    ? input.commitFacts()
+    : readCommitFacts(input.workdir, {
+        ...input.git,
+        ...(prev ? { reuse: { commit: prev.commit, dependencyLocks: prev.dependencyLock.files, ciWorkflows: prev.ciWorkflows } } : {}),
+      });
 
   // 5. build
   const req = deliveryRequirements(delivery, repository);
@@ -354,22 +360,61 @@ function write(input: WriteContractInput): WrittenContract | undefined {
   return { sequence: n + 1, signed: sig !== undefined, digest: contractDigest(text) };
 }
 
-/** Called after a top-level step: writes a contract when the run has a pull request of its own repository. Never throws. */
+/** What a contract of this run is about, or undefined when the run has no pull request of its own repository (yet). */
+function deliveryTarget(engine: Engine): { workdir: string; repo: string; pullRequest: PullRequestIdentity } | undefined {
+  const s = engine.summary;
+  const url = s.outputs?.pull_request;
+  const repo = s.vars?.github_repo;
+  if (typeof url !== "string" || typeof repo !== "string" || !s.workdir || !existsSync(s.workdir)) return undefined;
+  const pullRequest = parsePullRequestUrl(url, repo);
+  return pullRequest ? { workdir: s.workdir, repo, pullRequest } : undefined;
+}
+
+function writeFor(engine: Engine, target: { workdir: string; repo: string; pullRequest: PullRequestIdentity }, commitFacts?: () => CommitFacts): void {
+  const s = engine.summary;
+  const delivery = (engine.deliverySettings ?? (() => engine.config.delivery))();
+  try {
+    const w = writeContract({ runDir: s.runDir, runId: s.runId, dataDir: process.env.FACTORY_HOME ?? factoryHome(), workdir: target.workdir, repository: target.repo, pullRequest: target.pullRequest, delivery, localTest: s.localTest === true, ...(commitFacts ? { commitFacts } : {}) });
+    if (w) engine.log(`  delivery: contract ${w.sequence} written (${w.signed ? "signed" : "unsigned"})`);
+  } catch (e) {
+    engine.log(`  delivery: ${e instanceof DeliveryWriteError || e instanceof CommitFactsError ? e.message : DELIVERY_WRITE_FAULTS.write}`);
+  }
+}
+
+/**
+ * Called after a top-level step: writes a contract when the run has a pull request of its own repository. Never throws.
+ * A run in a container does nothing here: its git facts are read in the container by `deliveryAfterStepInContainer`.
+ */
 export function deliveryAfterStep(engine: Engine): void {
   try {
-    const s = engine.summary;
-    const url = s.outputs?.pull_request;
-    const repo = s.vars?.github_repo;
-    if (typeof url !== "string" || typeof repo !== "string" || !s.workdir || !existsSync(s.workdir)) return;
-    const pullRequest = parsePullRequestUrl(url, repo);
-    if (!pullRequest) return;
-    const delivery = (engine.deliverySettings ?? (() => engine.config.delivery))();
+    if (engine.container) return;
+    const target = deliveryTarget(engine);
+    if (target) writeFor(engine, target);
+  } catch {
+    // never fails a step
+  }
+}
+
+/**
+ * `deliveryAfterStep` for a run in a container (#1469): the commit facts are read through the container first, then the contract
+ * is written from them. A run whose owner changed during that wait writes nothing. Never rejects.
+ */
+export async function deliveryAfterStepInContainer(engine: Engine, deps: { git?: AsyncGitCall } = {}): Promise<void> {
+  try {
+    const target = engine.container ? deliveryTarget(engine) : undefined;
+    if (!target || !engine.container) return;
+    const git = deps.git ?? boundContainerGit(engine.container, target.workdir, engine.signal);
+    let result: CommitFacts | CommitFactsError;
     try {
-      const w = writeContract({ runDir: s.runDir, runId: s.runId, dataDir: process.env.FACTORY_HOME ?? factoryHome(), workdir: s.workdir, repository: repo, pullRequest, delivery, localTest: s.localTest === true });
-      if (w) engine.log(`  delivery: contract ${w.sequence} written (${w.signed ? "signed" : "unsigned"})`);
+      result = await readCommitFactsAsync(git);
     } catch (e) {
-      engine.log(`  delivery: ${e instanceof DeliveryWriteError || e instanceof CommitFactsError ? e.message : DELIVERY_WRITE_FAULTS.write}`);
+      result = e instanceof CommitFactsError ? e : new CommitFactsError("git");
     }
+    if (engine.lost?.()) return; // the run has another owner now: nothing is written for it
+    writeFor(engine, target, () => {
+      if (result instanceof CommitFactsError) throw result;
+      return result;
+    });
   } catch {
     // never fails a step
   }

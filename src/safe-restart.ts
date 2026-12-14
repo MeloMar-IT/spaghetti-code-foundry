@@ -6,7 +6,7 @@ import type { ApiContext } from "./server/server.js";
 import { RESTART_CODE } from "./supervise.js";
 
 /** Steps of the built-in flows that must not be cut: cutting one can leave a branch or a release half-done. */
-export const UNCUTTABLE_STEPS: readonly string[] = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish"];
+export const UNCUTTABLE_STEPS: readonly string[] = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish", "sonar_deliver_merge", "sonar_deliver_push"];
 
 /** How long a restart at a safe moment waits for the self-updater (`hold`). The tests of an update take 19 to 31 minutes. */
 export const UPDATE_HOLD_MS = 45 * 60_000;

@@ -11,6 +11,7 @@
 //   story pr-find <branch> | pr-review-decision <branch>       print the address or the review decision of the branch's pull request
 //   story pr-list --head <branch> --base <branch>              the open pull requests of a branch pair, as JSON
 //   story pr-open --head <branch> [--base <branch>] --title <title> [--draft]   open a pull request with stdin as its text (live gh)
+//                                                              pr-find and pr-open take --timeout-sec <1-3600>: gh is stopped after it
 //   story pr-edit <pr> --title <title>                         change the title and text (stdin) of a pull request
 //   story pr-comment <pr>                                      post stdin as a comment on a pull request
 //   story pr-ready <pr> [--undo]                               mark a pull request ready, or back to a draft
@@ -38,6 +39,7 @@ const branchOk = (v) => !v.startsWith("-") && !/\s/.test(v);
 // switches, required (flags that must be given; a value may be empty unless it is in `nonEmpty`), branches (flags whose value is a branch),
 // issue (needs FACTORY_VAR_ISSUE), stdin (reads the text), run (the result: a string is printed, a number is the exit status).
 // A Map: a name such as "constructor" must not find an entry.
+const timeoutMs = (c) => (c.values.has("--timeout-sec") ? Number.parseInt(c.values.get("--timeout-sec"), 10) * 1000 : undefined);
 const read = (method) => ({ issue: true, run: (c) => c.store[method](c.issue) });
 const prText = (method) => ({ arg: "pr", run: (c) => c.store[method](Number(c.arg)) });
 const live = (method, arg, gated) => ({ arg, gated, run: (c) => c.store[method](arg === "pr" ? Number(c.arg) : c.arg) });
@@ -69,15 +71,15 @@ const COMMANDS = new Map([
     values: ["--limit"], switches: ["--comments"], required: ["--limit"], limit: "--limit",
     run: (c) => c.store.stepOpenStories({ limit: Number(c.values.get("--limit")), comments: c.switches.has("--comments") }),
   }],
-  ["pr-find", { arg: "branch", run: (c) => c.store.stepFindChange(c.arg) }],
+  ["pr-find", { arg: "branch", values: ["--timeout-sec"], run: (c) => c.store.stepFindChange(c.arg, timeoutMs(c)) }],
   ["pr-review-decision", { arg: "branch", run: (c) => c.store.stepReviewDecision(c.arg) }],
   ["pr-list", {
     values: ["--head", "--base"], required: ["--head", "--base"], branches: ["--head", "--base"],
     run: (c) => c.store.stepListChanges({ head: c.values.get("--head"), base: c.values.get("--base") }),
   }],
   ["pr-open", {
-    gated: true, stdin: true, values: ["--head", "--base", "--title"], switches: ["--draft"], required: ["--head", "--title"], branches: ["--head", "--base"],
-    run: (c) => c.store.stepOpenChange({ head: c.values.get("--head"), base: c.values.get("--base") || undefined, title: c.values.get("--title"), body: c.text, draft: c.switches.has("--draft") }),
+    gated: true, stdin: true, values: ["--head", "--base", "--title", "--timeout-sec"], switches: ["--draft"], required: ["--head", "--title"], branches: ["--head", "--base"],
+    run: (c) => c.store.stepOpenChange({ head: c.values.get("--head"), base: c.values.get("--base") || undefined, title: c.values.get("--title"), body: c.text, draft: c.switches.has("--draft") }, timeoutMs(c)),
   }],
   ["pr-edit", {
     arg: "pr", stdin: true, values: ["--title"], required: ["--title"],
@@ -135,6 +137,8 @@ for (const f of spec.nonEmpty ?? []) if (values.get(f) === "" || (repeats.get(f)
 for (const f of spec.branches ?? []) if (values.has(f) && !branchOk(values.get(f))) fail(`not a branch: ${values.get(f)}`);
 for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
 if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail(`${sub} needs ${spec.anyOf.join(" or ")}`);
+const limitSec = values.get("--timeout-sec");
+if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");
 if (spec.limit && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
 
 let lib;
@@ -177,5 +181,7 @@ try {
   // What gh printed before it failed, then gh's own text with no prefix: a step that matches on it keeps working.
   if (typeof e?.stdout === "string") process.stdout.write(e.stdout);
   process.stderr.write(String(e?.stderr || e?.message || e));
+  // a call that was stopped at --timeout-sec says nothing itself
+  if (e?.killed === true && values.has("--timeout-sec")) process.stderr.write("\ngh: timeout — the call was stopped at its time limit\n");
   process.exitCode = 1;
 }

@@ -158,6 +158,20 @@ const WatcherSchema = z
     no("reference_private_ok", w.reference_private_ok !== undefined);
   });
 
+/** The watcher-settings controller (#1317): a Foundry-wide switch and the limits of the changes it makes by itself (tier 1). */
+const ControllerSchema = z
+  .object({
+    /** Off: the controller changes, offers, approves and rolls back nothing in any repository. */
+    enabled: z.boolean().default(true),
+    /** At most this many changes per repository in a rolling 24 hours. */
+    per_day: z.number().int().min(1).max(50).default(3),
+    /** The same watcher setting is changed again only after this many hours. */
+    same_setting_hours: z.number().int().min(1).max(168).default(24),
+    /** A whole-number setting changes by at most this factor (up or down) per change. */
+    max_factor: z.number().min(1.1).max(10).default(2),
+  })
+  .strict();
+
 /** Thresholds of the monitor watcher. */
 const MonitorSchema = z
   .object({
@@ -201,7 +215,7 @@ const MonitorSchema = z
     policy_service_failure: z.object({ decisions: z.number().int().min(1).max(1000).default(1), within_hours: z.number().int().min(1).max(720).default(1) }).strict().prefault({}),
     /** `runs` runs ended over 2 minutes ago without evidence.json (or with an incomplete stream), within `within_hours`. */
     evidence_finalization: z.object({ runs: z.number().int().min(1).max(1000).default(1), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
-    /** The p95 of a step's durations is above `minutes`, from at least `min_visits` visits within `within_hours`. */
+    /** The p95 of a step's working time (without waits for a test slot and overload pauses) is above `minutes`, from at least `min_visits` visits within `within_hours`. */
     step_latency_p95: z.object({ minutes: z.number().min(1).max(10080).default(60), min_visits: z.number().int().min(1).max(1000).default(5), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
     /** The same tool was refused `times` times in one repository within `within_hours`, in at least 2 runs (1 run when `times` is 1). */
     repeated_tool_denial: z.object({ times: z.number().int().min(1).max(1000).default(3), within_hours: z.number().int().min(1).max(720).default(24) }).strict().prefault({}),
@@ -422,6 +436,8 @@ export function isSonarUrl(s: string): boolean {
 }
 /** A Docker image reference: lower case name, optional :tag, optional @sha256: digest. */
 export const SCANNER_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]{0,199}(?::\w[\w.-]{0,127})?(?:@sha256:[a-f0-9]{64})?$/;
+/** #1464: an image named by its digest: `name[:tag]@sha256:<64 hex>`. */
+export const DIGEST_IMAGE_RE = /^[a-z0-9][a-z0-9._/-]{0,199}(?::\w[\w.-]{0,127})?@sha256:[a-f0-9]{64}$/;
 
 export const OtlpSchema = z
   .object({
@@ -693,6 +709,20 @@ export const ConfigSchema = z
       scanner_image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("sonarsource/sonar-scanner-cli"),
     }).strict().prefault({}),
     /**
+     * Run containers (#1450): the limits of a container of a run. Limits only, never reservations.
+     * #1453: with `runs` on, the queue also starts no more runs at once than this computer holds.
+     */
+    containers: z.object({
+      image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("node:22-slim"),
+      memory_mb: z.number().int().min(256).max(65_536).default(2048),
+      cpus: z.number().min(0.5).max(64).default(2),
+      max_minutes: z.number().int().min(5).max(1440).default(120),
+      /** #1451: `on` runs every step of a run in that run's own container, started by the container service. */
+      runs: z.enum(["on", "off"]).default("off"),
+      /** #1464: the run images a repository may name as its own, each by its digest. Only an exact entry is used. */
+      allowed_images: z.array(z.string().max(400).regex(DIGEST_IMAGE_RE, "an allowed run image is named by its digest: name@sha256:…")).max(100).default([]),
+    }).strict().prefault({}),
+    /**
      * Governance (#645): what a component must show before it earns the next autonomy level. `min_runs`: the fewest runs in the
      * window; `evidence_completeness` and `eval_pass_rate`: the lowest shares; `within_days`: the window. Nothing is enforced by these.
      * `owner` (#646): the id of the admin account that approves promotions; not set (or no longer an active admin): the first active admin.
@@ -862,6 +892,8 @@ export const ConfigSchema = z
     watchers: z.array(WatcherSchema).default([]),
     /** Thresholds of the monitor watcher. */
     monitor: MonitorSchema.prefault({}),
+    /** The watcher-settings controller: its switch and limits (#1317). */
+    controller: ControllerSchema.prefault({}),
     /** Where approved skill packages are read from. Personal agent folders (.claude, .codex) are never scanned. */
     skills: z
       .object({
@@ -1181,6 +1213,8 @@ export type WatcherConfig = z.infer<typeof WatcherSchema> & {
   reportRepoId?: string;
 };
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
+/** The settings of the run containers (#1450). */
+export type ContainersConfig = Config["containers"];
 
 /** The SonarQube server address, or undefined when none is set. */
 export function sonarUrl(config: Pick<Config, "sonar">): string | undefined {
@@ -1189,6 +1223,7 @@ export function sonarUrl(config: Pick<Config, "sonar">): string | undefined {
 export type ServerConfig = z.infer<typeof ServerSchema>;
 export type SkillsConfig = Config["skills"];
 export type SelfUpdateConfig = z.infer<typeof SelfUpdateSchema>;
+export type ControllerSettings = z.infer<typeof ControllerSchema>;
 export type MonitorConfig = z.infer<typeof MonitorSchema>;
 export type ProviderConfig = z.infer<typeof ProviderSchema>;
 export type RouterConfig = z.infer<typeof RouterSchema>;

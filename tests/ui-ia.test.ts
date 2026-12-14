@@ -129,8 +129,8 @@ describe("the navigation lists", () => {
 
   it("lists the secondary pages of a destination", () => {
     const adm = ia.subnavFor("admin", "administration");
-    expect(adm.map((l: any) => l.label)).toEqual(["Overview", "Problems", "Watchers", "Models", "Dashboard", "Users", "All repositories", "Credentials", "AI accounts", "Audit", "Autonomy", "Settings", "Maintenance"]);
-    expect(adm.map((l: any) => l.section)).toEqual([...Array(5).fill("operations"), ...Array(6).fill("access"), "system", "system"]);
+    expect(adm.map((l: any) => l.label)).toEqual(["Overview", "Problems", "Trends", "Watchers", "Models", "Dashboard", "Users", "All repositories", "Credentials", "AI accounts", "Audit", "Autonomy", "Settings", "Maintenance"]);
+    expect(adm.map((l: any) => l.section)).toEqual([...Array(6).fill("operations"), ...Array(6).fill("access"), "system", "system"]);
     expect(ia.subnavFor("admin", "flows").map((l: any) => l.href)).toEqual(["#/flows", "#/library"]);
     expect(ia.subnavFor("admin", "flows").every((l: any) => l.section === undefined)).toBe(true);
     expect(ia.subnavFor("admin", "repos")).toEqual([]);
@@ -228,6 +228,9 @@ describe("resolve for an admin", () => {
     expect(r("#/problems/00000000000000a1").back).toBe("#/problems");
     expect(r("#/problems")).toMatchObject({ hash: "#/problems", redirected: false });
     expect(r("#/problems").page.id).toBe("problems");
+    expect(r("#/trends")).toMatchObject({ hash: "#/trends", redirected: false, dest: "administration" });
+    expect(r("#/trends").page.id).toBe("trends");
+    expect(crumbs("#/trends")).toEqual([["Administration", "#/operations"], ["Trends", null]]);
     expect(r("#/watchers/w-1").page.id).toBe("watcher");
     expect(r("#/problems/abc").page.id).toBe("problem");
   });

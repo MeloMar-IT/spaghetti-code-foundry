@@ -23,6 +23,7 @@ Formerly **claude-factory**. The command is now `scf` (`factory` still works), t
 - [6. Automate with watchers](#6-automate-with-watchers)
   - **[Label cheat sheet: which label does what](#the-label-pipeline-one-label--plan--code--one-pull-request)**
 - [7. Settings and safety](#7-settings-and-safety)
+  - [SonarQube](#sonarqube)
   - [Automatic skills](#automatic-skills)
 - [8. Costs, dashboard and evals](#8-costs-dashboard-and-evals)
 - [9. Command line](#9-command-line)
@@ -31,6 +32,7 @@ Formerly **claude-factory**. The command is now `scf` (`factory` still works), t
 - [12. Ideas (refinement)](#12-ideas-refinement)
 - [13. Self-repair (for admins)](#13-self-repair-for-admins)
 - [14. Ask Foundry](#14-ask-foundry)
+- [17. Which setting does what](#17-which-setting-does-what)
 
 ---
 
@@ -136,7 +138,7 @@ lists every place of the Admin view and the pages in it:
 | **Board** | Board | `#/board`. Admin view only. Where every change is, in columns per repository |
 | **Repositories** | My repositories | `#/repos`. The repositories you work in, and how the Foundry signs in to them. In the Advanced view the place itself is called **My repositories** |
 | **Flows** | Flows, Library | Admin view only. Flows: your flows and the built-in ones: edit, create, run. Library: reusable blocks of steps to drop into flows |
-| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
+| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | `#/operations`. Admin view only. Overview: what needs attention, on one page; the Problems page lists what the monitor found. Watchers: automatic runs from GitHub issues, PR comments, red CI, or a schedule. Models: which agents and models are available, and which model runs which step. Dashboard: spend, success rate, where runs fail, eval results. Users: the accounts: add, edit, block and delete them. All repositories: the repositories of all accounts, their settings, and transfer to another account. Credentials: the stored credentials of all accounts, without any secret. AI accounts: the shared AI accounts for Claude and Codex steps; add and remove them, no secret is shown. Audit: who did what, with filters and a CSV export. Autonomy: the autonomy level of every repository and flow, and the requests that wait. Settings: budget, safety, notifications, bot identity. Maintenance: clean up old run workspaces |
 
 Which of these places you see depends on your view:
 
@@ -570,7 +572,7 @@ The tool `tools/repo-mirror` updates it with one fetch, under a lock. A run that
 mirror fetched since it started does not fetch again, so runs that start together fetch once. The clone then points
 `origin` at the real GitHub address, so pushes still go to GitHub. When a run is killed during a fetch, the next run
 ends the git it left behind before it uses the mirror. A lock is never taken from a run that is still alive.
-A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder.
+A clone that was cut off (the run stopped before `origin` was set) is emptied before the next run uses its folder, also when the run has no record of it. A checkout with uncommitted changes or commits that GitHub does not have is left as it is, and the step stops with a message.
 
 - **Who reads it.** Only runs whose owner and stored credential (token, GitHub App or deploy key) made the mirror
   read it. The id is a hash of them, never the token, and a step can read and write only its own mirror folder.
@@ -590,6 +592,11 @@ A clone that was cut off (the run stopped before `origin` was set) is emptied be
 An agent step (Claude Code or Codex) may run only the commands its tools allow. A step in a code flow can also ask for
 one of three named sets of extra commands in its flow file, with `allow_commands` (see
 [Flow authoring](FLOW_AUTHORING.md)). Only steps that can write may ask for them; a reviewer or read-only step may not.
+
+A read-only Claude step (a reviewer, or a step with `dontAsk` or `plan`) that has no `Bash` rule has no shell. The
+Foundry tells it so in its system prompt: read and search files with Read, Glob and Grep, and where the prompt asks for
+a git command, run that command alone. A refused shell command in such a step does not count toward the "repeated tool
+denial" problem when it only reads or searches, also when the step failed.
 
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
   are installed on the computer are allowed. Each call goes through a checked gate (`tools/image-gate.mjs`). The gate
@@ -2272,7 +2279,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for another run in the same code | Another run is changing the same part of the code. Nothing to do — it goes on when that run is finished. |
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
 | waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
-| waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted. |
+| waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near, or this computer has room for fewer run containers. Nothing to do — it starts by itself when there is room. |
 | waits for your decision | Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
@@ -4076,6 +4083,8 @@ Only admins see the Watchers page. No watcher name or status shows anywhere else
 
 **Suggestions.** When the controller proposes a change that needs an approval (a tier-2 setting, such as a command, a gate or a branch name), the watcher's page shows a card above **Check my setup**. The card gives the setting, the reason, the expected effect and the change. **Approve** shows a fresh preview and saves the change only when you confirm it; it is saved with a backup, so **Undo** works under **Recent changes**. **Dismiss** removes the suggestion; the same value is not offered again, but a different value is. Only active admins see the cards, and not in read-only view. Nothing offers suggestions yet, so no card shows in a current install.
 
+**Switch and limits.** The controller can be turned off for the whole Foundry (**Settings › Controller**, the setting `controller.enabled`, on by default) or for one repository (**Turn off** on the repository's page, under **Watchers**; admins only, and audited). With either switch off, nothing is changed: the controller refuses tier-1 changes, previews, suggestions, approvals and rollbacks, and the refusal says which switch is off. The switch is checked again after each wait, so turning it off during a check stops the change. Tier-1 changes are also limited: at most `controller.per_day` changes (default 3) per repository in 24 hours, the same setting is not changed again within `controller.same_setting_hours` (default 24) hours, also after a rollback, and a whole-number setting moves by at most `controller.max_factor` (default 2) at a time, so 2 means at most double or half. A change an admin approves is not counted. When the controller's own files cannot be read or written, it changes nothing. The limits are kept in `controller-changes.json`, the switches in `controller-off.json`.
+
 ### Watchers of a repository (API)
 
 The page uses these routes. A watcher stored for a connected repository has the same options as one in `config.yaml`, except `github_repo` and `owner`: they come from the
@@ -4198,12 +4207,12 @@ log; none calls an AI or GitHub.
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
 | Restart overdue | a new version is installed and the server has not restarted | major | more than 2 hours |
 | Develop is red | the tests after merges into develop failed for several different stories in a row, and those failures share a test file or cannot be named (a story that fails on different, named tests does not count toward the same cause) | critical | 2 different stories in a row, looking back 24 hours |
-| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
+| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
-| Step latency p95 | the p95 of a step's durations, per repository, flow and step, is above the limit (approval and flow steps are not counted) | minor | p95 above 60 minutes, from at least 5 visits, in the last 24 hours |
+| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
-| Abnormal output | a step's output tokens are above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits) | minor | in the last 24 hours |
+| Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits). One visit with far more output is not reported, because it is often a large task and not a loop | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
 
@@ -4269,10 +4278,12 @@ Notes:
   still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
   command (for example with `allow_commands`), not all of Bash.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
-  `within_hours`, rebuilt about once an hour. Both sides leave out the time a step waited for a test
+  `within_hours`, rebuilt about once an hour. A visit that ran several full test suites is compared
+  per full test run, so a batched merge with five suites is not slow only because it ran five. Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
   A visit whose pauses and waits together are longer than the visit counts as 0 work time.
+  A short visit that only reused an earlier test pass (no test run of its own, at most 2 minutes of work) is left out of both sides, so it is never a usual time and never reported as slow.
 - The monitor keeps running while a new version waits for the server to restart.
 - The five service-level detectors (policy service failed, evidence not finalized, step latency
   p95, repeated tool denial, abnormal output) read only local files: `run.json` and the evidence
@@ -4673,6 +4684,16 @@ sidebar, then **Problems** under **Operations**.
   **Back to default** removes the setting from `config.yaml`, so the default applies. It is enabled
   only when the setting is in the file. A comment on the same line goes with it; comment lines above
   it stay. A section left empty goes too.
+
+#### The Trends page
+
+**Trends** (`#/trends`, admins only) puts three things on one page: what waits for you, what the setting changes did, and how the steps move. To open it, switch to the **Admin** view, choose **Administration** in the sidebar, then **Trends** under **Operations**. It only reads; it changes nothing.
+
+- **Waiting for you.** The controller's suggestions that wait for an approval, as cards with **Approve** and **Dismiss** (the same cards as on a watcher's page; in a read-only view they have no buttons). Each card links to its watcher. Without a suggestion the page says "No suggestions wait for you." Below them one sentence on the monitor's problems: "N problems of the monitor wait for you", with a link to the [Problems page](#the-problems-page). If the findings file cannot be read, the sentence says so.
+- **Setting changes.** Each change of a repository watcher's settings in the last 30 days, with the same verdict as `scf monitor changes`: when, the watcher, the names of the settings that changed, the outcome (`better`, `worse`, `unclear`, or `so far` while the period is still open), the reason, and the failed share, median and slot wait before and after. No value of a setting is shown. If the setting history cannot be read, the section says so.
+- **Steps.** For each flow and step: the failed share and the median time of the last days against the days before. Pick the period with **Period** (7, 14 or 30 days; 7 is the default). Held, limit and network failures are not counted. A side with fewer than 5 steps shows "too few runs" and no direction. Steps that got better or worse are listed first; the others are under **Other steps**. If some step measures are lost or cannot be read, the page says so, and the numbers may be off.
+
+The same data is at `GET /api/monitor/trends?days=N` (admins only; `days` is a whole number from 1 to 30, default 7; any other value gives 400).
 
 ### How issue watchers use labels
 
@@ -5321,7 +5342,12 @@ them for every run and issue at `GET /api/next` (and as `next` on each run). The
   (case is ignored), with the sign-in of this watcher's repository. The first readable issue is the answer,
   whatever its state. A 403 or 404 means "cannot read", never "done", so the story keeps waiting, unless the issue is known to be closed (see below). When it
   is closed as not planned, the story shows in Your turn with the reason, because it will never be
-  done; reopen it or take it out of **Depends on**.
+  done: "waits for #N — it was closed as not planned, so it never counts as done. Reopen it, close it as
+  completed, or change the dependency." The Foundry reports it once, as a finding, however many stories
+  wait for it. An issue closed as not planned because a split replaced it is not held this way (see below).
+  When a story is split, the stories that depended on it get its parts in place of its number: the line
+  reads `#a, #b (parts of #N)`, so nothing waits for the closed original. A line already written with the
+  old number and a parts section is not rewritten; take the old number out of **Depends on** by hand.
   A repository with no sign-in of its own (its method is `none`) is read with the server's own access
   only when you added it and you are an admin. A `none` repository that another user or a team member
   added is never read, and neither is a non-admin's `none` repository, with any sign-in. When no way can
@@ -6193,8 +6219,8 @@ removes). While the disk of the data folder is under `monitor.disk_low.percent` 
 is 1 day instead, so the folder goes sooner; the log of the clean-up says so. A failed or stopped run that ended within
 that time keeps its workspace, so it can be resumed as before. A `git worktree` command that does not answer within
 30 s is stopped, and the folder is removed anyway.
-Never touched: a run that is running, queued, waiting for a decision, driven by another process or holding a code
-area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
+Never touched: a run that is running, queued, waiting for a decision, driven by another process, interrupted by a
+restart (it can be resumed; `scf clean --include-paused` removes it anyway), or holding a code area, and a run whose work folder is not its own `workspace/` folder (a run in place works in the folder of a
 project, also a local project's own folder). The clean-up reads the run list from the run index and opens a
 `run.json` only for a run that still has a `workspace/` folder, one at a time. A removed workspace is written to
 `run.json` as `workspaceRemovedAt`; the run page shows under **Technical details → Workspace** that it was removed
@@ -6259,7 +6285,7 @@ Every 5 minutes it checks, in this order, and stops at the first reason that app
 4. `main` can be read from GitHub. Nothing new: nothing to do.
 5. The checkout is on `main` and has no local changes (untracked files count). Only then does it fetch.
 6. The same commit did not fail after its last try. It waits for a newer commit. (A failed try is tried again 20 minutes later, up to 3 tries in all; the wait is shown in the health line. A commit whose start failed once is tried again when the machine is calm, see below; after a second failed start it waits for a newer commit.)
-7. The checkout can fast-forward to `main`.
+7. The checkout can fast-forward to `main`. A failed fast-forward is tried again after 30 seconds, up to 3 tries in all, and each try is written to the log. Going back to the old commit is tried the same way. Before each try the checkout must still be the same commit on `main` with no local changes; if it changed, no new try is made and the update goes back.
 
 Then it builds and tests the new commit in a separate folder (`npm ci`, `npm run build`, `npm test`). The tests take a test slot like the tests of stories: the number of test slots is the `test_slots` of the enabled watchers (2 when none is set). They never run without a slot: they wait up to 90 minutes for a free one. If none comes free, the tests are postponed: the health line says the update is waiting because its tests did not start, the log says how long they waited, and it is not a failed try. The next try comes at a later check. Their own 2-hour limit starts when they start, and a run that hits it counts as a failed try (the log says the tests ran out of time). If the tests fail, they run again after 20 minutes, up to 3 tries in all, and the health line says which try it is. A failed set-up of the build folder, a failed install (`npm ci`) or a failed build is tried again the same way: the 3 tries are shared by all stages of one commit, and each try first removes a leftover build folder (even one left locked) so that it starts clean. The log and the health line name the stage and the try, for example "failed at install (try 2 of 3)". The log and the health line after a third failure in the tests name the failing tests (at most 20 are kept). When the third try of one commit fails in the tests, it also files one bug story for that commit, titled as the monitor's self-update story, with the failing tests. A failure in set-up, install or build at the third try gets the finding only. You do not need a monitor watcher for the story. It goes to `monitor.report_to` if that is set, else to the repository the self-update names. A try that ran out of time counts the same. If the story cannot be filed (for example GitHub does not answer), it is tried again after 5 minutes, then after 10, 20 and so on, up to 6 hours apart; the wait survives a restart. If bug stories are switched off, the finding is muted, or the state file `monitor-guard.json` cannot be read, the story waits and is checked every 5 minutes. The service log says when a story is filed or waits. A commit gets one story, and a later failed commit does not replace it. Until the last try ends, the old version keeps running; a failure after the last try gets a monitor finding. The monitor shows the same failure as a finding that asks you first (see "The monitor: the Foundry checks itself"): its own check files no story. It takes up the story above when that is in `monitor.report_to`; while the finding has none there, **Approve** in Your turn makes or takes up the story. The story names the failing tests (at most 20), with private data removed; a name that cannot be cleaned with certainty is left out, and the story says so. A further failure of the same commit files no second story; a new commit given up in the tests files a new one. A commit whose tests fail once or twice files no story. When all pass, no new runs start (queued runs wait and start after the restart), the watchers keep checking and queue their work, and the server restarts when the active runs are done. If the runs take longer than `restarts.drain_limit_minutes` (default 60), the restart switches to a restart at a safe moment (see **Longest wait for a restart** in section 7): the other runs stop and resume after the update's restart, and if the update has not restarted the server about 5 minutes later (not counting the build and the install), the safe-moment restart does it.
 
@@ -6291,10 +6317,45 @@ To try a blocked commit again, run `scf update retry` (or `scf update retry <com
 
 When the health line says "Self-update is stopped", the checkout needs a person: run `git status`, `npm ci`, `npm run build`, then delete `self-update.json` in the data folder. Going back does not undo changes the bad version made in the data folder.
 
+### Run every step in a run container
+
+Off by default: runs use the steps as before. With **`containers.runs: on`** (Settings → **Run every step in a container**), every step of a run (agent steps and shell steps) runs in one container made for that run, so runs cannot touch each other, the server or the host.
+
+To turn it on:
+
+1. Run the container service on this computer: `scf containers` (see the command table in chapter 9). It needs Docker and must stay running.
+2. Build the local run image: `scf images build`. It pulls the base run image of this version and adds Claude Code at the version pinned for this release, then tags it `scf-run:<version>` on this computer. It is never pushed. Rebuild it after each update of the Foundry.
+3. Leave **Run container image** (`containers.image`) at its default, `node:22-slim`: with it, runs use `scf-run:<version>`. Any other image you set is used as it is (an override). Runs refuse to start while the local image is missing, and the message says to run `scf images build`.
+4. Set `containers.runs` to `on`.
+
+What happens then:
+
+- Before the first step, the server asks the service to start the run's container; after the run ends (done, failed, stopped or waiting), it stops the container. A run that waits for you has no container while it waits; when you resume it, it gets a new container with the same workspace.
+- **A restart keeps the step.** When the server restarts, a step that is running in the container keeps running there, and the container stays. When the run resumes, the log continues from where it stopped (no line is repeated), and the step ends with its real exit code. If the step finished while the server was down, its result is kept. If the container or the step is gone by then, the step runs again in a new container, and the run log says why. A run that the restart interrupts keeps its container until it resumes or its time limit (`containers.max_minutes`) ends, whichever comes first. Restarting `scf containers` alone also keeps the step running.
+- The time to start the container is shown on the run page ("run container started in N ms"), with the image the run uses.
+- **A run keeps its image.** At its first container start, the run stores the image it used, with its id (digest), in `run.json`. When the run resumes after a wait or a restart, its container starts from that same image, even if `containers.image` or the local image has changed since. If that image has been removed, the run log says so, names the image, and the run goes on with the current one. A run that was started before this change has no stored image and uses the current one.
+- A step's result comes from Docker, not from the container. If the container ran out of memory, the step fails with "the run container ran out of memory" in its log; if the container was stopped or removed while the step ran, it fails with "the run container stopped". Raise `containers.memory_mb` if a step runs out of memory. A time limit or a cancel still ends the step. Restart `scf containers` after an upgrade, or container steps fail with a hint to do so.
+- The engine, `run.json`, the logs and the evidence stay on the server. Only the workspace is writable inside the container.
+- **The run page and Ask Foundry without git on the server.** At the end of each step, the run's diff, status and commits are recorded in the run folder (`workspace-record.json`), from inside the container. The run page, Ask Foundry's status, log and diff, and the evidence read that record, so they work without a checkout on the server. Ask Foundry's **read a file** still needs the checkout. Ask Foundry does not change the workspace of a container run: a fix is refused with "This run worked in a run container, so Ask Foundry does not change its workspace."
+- A file the workspace links to (a symbolic link to `/etc`, or into another run's folder) is never read from the server for a container run: the repository profile, Ask Foundry's file reads and the eval controls refuse it.
+- **Updates and old images.** A self-update builds the new version's run image before it switches; if that fails, the update stops and the old version keeps running. `scf containers` then removes old run images that no run needs. It keeps its own version, the two before it, every newer one, the version the update replaced, and every image a run still holds. Several installs on one computer share these images: each marks the ones it uses with a tag `scf-run-claim:<version>_<install>`, and removes only an image it marked itself and that no other install marks. An image nobody marked (for example from before this version) is never removed; remove it by hand with `docker image rm`.
+- If the server or the machine crashes, a container can be left running. `scf containers` checks at its start and then every 5 minutes, and removes each of this Foundry's containers whose run is no longer active. A container of a run that is still active, and containers of other installs, are never touched.
+- A run refuses at once, before its first step, when it cannot run in a container: a team's run, a flow whose workspace is not `empty`, or the default image when its local run image `scf-run:<version>` is missing (the message says to run `scf images build`). It fails with the reason; set `containers.runs` to `off` to run it as before.
+- **Tools.** Before the first step, the server checks that the run image has the tools the flow needs: `git` and `gh` always, and `claude` and/or `codex` when an agent step uses them. A run whose image lacks one fails at once, before its first step, with "the run image has no <tool>" (the run log and the run page show it), and its container is removed. Set `containers.image` to an image that has the tool, or build the local run image with `scf images build`. The run log says "the run image has …" when the check passes.
+- A shell step with its own Docker image (`sandbox.docker_image` in the flow) fails at once with a message, because a container cannot start another container. Remove the image from the step, or turn `containers.runs` off.
+- Limits (`containers.memory_mb`, `containers.cpus`, `containers.max_minutes`) apply to the run's container as before.
+- **Network.** A run's container cannot reach the Foundry server or anything else on this computer, including a local model (Ollama, LM Studio). It has its own internal network, and reaches the outside only through a small proxy container of the run, which lets through only the hosts of the run's list: GitHub, the package registries, the hosts of the flow's agents' models and the workspace's `hosts`. A step that needs another host fails until the workspace's `hosts` list adds it. The run log shows the network lines (`· run container: network: …`). The proxy's own log (`docker logs scf-<install>-<run id>.egress`) lists each refused host. The run's proxy and network are removed with the container.
+- **Credentials.** A run's container gets only what its steps need: the agent sign-in for each agent and provider the flow uses (none when the flow has no agent step), and a read-only GitHub token for the run's repository (none when the run has no repository, or when the repository uses a personal token or a deploy key). The credentials live in a memory file in the container and are gone when it is removed. The run log says which kinds it gave, and why there is no GitHub token. The stored Claude token is a long-lived token: the copy in the container stays valid after the run, so rotate it if you think it leaked. See "Run containers (#1238)" in `docs/THREAT_MODEL.md` for what an agent in a container can and cannot do.
+- **Package cache.** npm packages downloaded in one run are kept in a shared cache, so the next run's container does not fetch them again. A run cannot change what another run reads from it: a run writes only to its own cache, and the service copies a finished run's npm entries into the shared cache after checking each one (the content must match its sha512, and the registry must publish the same checksum for that version). Entries that fail the check are dropped and logged. Gradle, Maven and pip use only the run's own cache for now, so they download again in each run. Runs outside a container keep one cache per workspace, as before.
+- **Docker for tests.** Some repositories' tests start databases or other containers (Testcontainers, Compose), and a run container has no Docker of its own. On the repository's page, an admin can allow **Docker for tests (run containers)**: the run containers of that repository then get a rootless Docker of their own, which is stopped and removed with the run (its data volume goes with it). Off by default; allowing it loosens the run container's sandbox (no seccomp or AppArmor profile, and the rights to map users), but the host's Docker is never shared and there is no `--privileged` or host socket. It works only with `containers.runs: on` and an image that has rootless Docker. Where it is off and the tests need Docker, the test step fails with "Docker is off … an administrator can allow it"; skipped tests never count as passed. The setting is read when a run's container starts, so a change applies to runs that start (or resume) after it.
+
+Nothing has been run against a real Docker Engine yet, so check the first run on your machine.
+
 ### Running in a container
 
 The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS and Linux nothing changes when it is not set. `scf doctor` says "(in a container)" after the setup name when it is set.
 
+- **Claude Code in the image.** The published server image has Git, `gh` and Codex, but not Claude Code (#1460). The Compose file of chapter 16 builds the server image on this computer from it and adds Claude Code at the version pinned for the release (#1461); that image is never pushed. The image holds no sign-in, token or key; the agent sign-ins are passed in as described in the run container section above.
 - **Health check.** `GET /api/live` needs no session and answers `{"ok":true}` once the server listens; it returns nothing else. `scf live [--port 4777]` calls it on this computer and exits 0 when the server answers, 1 when not. It uses no shell, curl or wget, so the image needs none of them. A container's HEALTHCHECK can run `scf live`.
 - **Stop.** On SIGTERM in a container, no new run starts. A run in a step that must not be cut (a push, a merge, a release pull request or a publish step) gets the grace time, `SCF_STOP_GRACE_SECONDS` (default `20`, from 0 to 3600). After that, the other active runs are interrupted and saved, and the server exits. The runs resume when the server starts again. Ctrl-C stops the server as before.
 - **Give Docker time.** Docker's default stop timeout is 10 seconds, shorter than the grace time. Set the timeout above the grace time, for example `docker stop -t 40` with the default grace time.
@@ -6305,7 +6366,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
   - `SCF_TRUST_GATEWAY=<IPv4 address>` trusts that address instead. Use it when the traffic comes from another address, for example on Docker Desktop, where the gateway may not be the source.
   - Any other value is ignored, and the start log says why.
   - The start log names the trusted address, or says that the published port is not trusted.
-- **Only this computer.** The port must be bound to `127.0.0.1` on the host. **Warning:** with the trust set, anyone who can reach the published port is treated as this computer, so binding it to another address (`0.0.0.0`, a LAN address, or a bare `4777:4777`) exposes the Foundry to other computers without HTTPS, and passwords and session cookies cross the network unencrypted. Only do it on a network you trust. To serve other computers, put an HTTPS proxy on the host in front (see "Access from other computers"). The proxy reaches the Foundry through the published port, so its requests come from the gateway too and need `SCF_TRUST_GATEWAY`. This setup has not been tried on a real Docker host yet.
+- **Only this computer.** The port must be bound to `127.0.0.1` on the host. **Warning:** with the trust set, anyone who can reach the published port is treated as this computer, so binding it to another address (`0.0.0.0`, a LAN address, or a bare `4777:4777`) exposes the Foundry to other computers without HTTPS, and passwords and session cookies cross the network unencrypted. Only do it on a network you trust. To serve other computers, put an HTTPS proxy on the host in front (see "Access from other computers"). The proxy reaches the Foundry through the published port, so its requests come from the gateway too and need `SCF_TRUST_GATEWAY`. Also add the host name the proxy serves to the allowed host names (`server.allowed_hosts`, or **Allowed host names** in Settings → Network), or the proxy's `Host` header is refused with `forbidden host`. This setup has not been tried on a real Docker host yet.
 - **First admin.** With `SCF_TRUST_GATEWAY` set, create the admin on the setup page in the browser. Without it, run `docker compose exec <service> scf user create --admin` (replace `<service>` with the Compose service name). Without the variable the browser cannot use the published port at all: every request answers `HTTPS required`, unless `allow_insecure_http` is on.
 - **Compose example.** The default binds the port to this computer only:
 
@@ -6319,17 +6380,19 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
         - SCF_TRUST_GATEWAY=1       # browser access from this computer, without HTTPS
   ```
 
-  Then open `http://localhost:4777`. Remove the `SCF_TRUST_GATEWAY` line to refuse the browser until you set up an HTTPS proxy that the trust rule covers; the admin is then made with `docker compose exec`.
+  Then open `http://localhost:4777`. Remove the `SCF_TRUST_GATEWAY` line to refuse every browser request that comes through the published port (`HTTPS required`); the admin is then made with `docker compose exec`. Without the line, a proxy's forwarded HTTPS is not believed either, so keep the line when an HTTPS proxy on the host must reach the Foundry.
 
 ---
 
 ## 7. Settings and safety
 
+For what each setting does, its default and the values it takes, see [chapter 17](#17-which-setting-does-what).
+
 **Where to find it.** Settings and the pages about people and access are under **Administration**. Admins see it in the sidebar when they use the Admin view (choose the view in the account menu). **Administration** opens on **Overview**, and a row at the top of the page lists its pages in three groups:
 
 | Group | Pages | Address |
 |---|---|---|
-| **Operations** | Overview, Problems, Watchers, Models, Dashboard | `#/operations`, `#/problems`, `#/watchers`, `#/models`, `#/dashboard` |
+| **Operations** | Overview, Problems, Trends, Watchers, Models, Dashboard | `#/operations`, `#/problems`, `#/trends`, `#/watchers`, `#/models`, `#/dashboard` |
 | **People and access** | Users, All repositories, Credentials, AI accounts, Audit, Autonomy | `#/users`, `#/all-repos`, `#/credentials`, `#/ai-accounts`, `#/audit`, `#/autonomy` |
 | **System** | Settings, Maintenance | `#/settings`, `#/maintenance` |
 
@@ -6349,10 +6412,6 @@ To change a setting, open **Administration** in the sidebar, then **Settings** u
 
 **Start-up settings.** The data folder, the port, the repository and the program paths are read only when the server starts, so they are not changed on this page. To change one, stop the server, change it where it is set, and start the server again; the **Set at start-up** card shows the values in use. Two things are set up once, not in settings: the first admin is made on the setup page when the server starts for the first time, and the login service is installed with `scf service install` (see [Upgrading](#11-upgrading-from-claude-factory)).
 
-**SonarQube server.** The **SonarQube** card on the Settings page (admins only) sets the SonarQube server for the whole Foundry, in the optional block `sonar` of `config.yaml`. `sonar.url` is the address, for example `https://sonar.example.org/sq`; it is empty by default, which means not set. Plain `http` is accepted only for this computer (`localhost`, `127.0.0.x` or `[::1]`); any other address must use `https`, and an address with a user name, a password, `?` or `#` is refused. `sonar.scanner` is `docker` (default: the scanner image runs in Docker) or `local` (`sonar-scanner` from PATH). `sonar.scanner_image` is the Docker image, default `sonarsource/sonar-scanner-cli`; a tag such as `:11` or an `@sha256:` digest is accepted. Nothing scans yet: the setting only records the server for later steps. With no address, nothing changes.
-
-**SonarQube token.** An admin stores the SonarQube token once for the whole Foundry, in the same way as the Claude token: in the macOS Keychain, as the item `spaghetti-code-foundry` / `sonar-token`. On the Settings page, in the panel under the **SonarQube** card, the line says "Token: set on …" (the day it was set) or "Token: not set". To store or replace it, type it in the **New token** field and choose **Save token**; the field is cleared after saving and the token is never shown again. To remove it, choose **Remove token** and confirm. If the panel cannot read the status, it says "Token: unknown" (or, after an earlier read, that the status may be out of date) and offers **Retry**; press it to read the status again. A save or removal that times out after 45 seconds, or whose answer says the Keychain could not confirm the change, tells you the token may have been saved or removed: refresh the status (**Retry**) before you try again. The token must be 8 to 4096 characters long and hold no spaces, line breaks or control characters. Only the time it was set is kept, in `sonar-token.json` in the data folder; the token is never written to `config.yaml`, an answer, a log, the audit log, a run, a flow or an agent's environment. Storing and removing are written to the audit log as `sonar-token-set` and `sonar-token-clear`. Only the connection check reads it; no scan does yet. Service accounts cannot use these routes.
-
 **Stored secrets without the macOS Keychain (#1234).** On Linux, Windows and other systems the stored credentials, the Claude and SonarQube tokens and the other saved secrets are kept in `secrets.json` in the data folder, encrypted with AES-256-GCM. The encryption key (the master key) must come from outside the data folder, in one of these ways:
 - a file named by the environment variable `SCF_CREDENTIAL_KEY_FILE`, readable only by its owner (`chmod 600` on Linux). It must not be inside the data folder or be a symbolic link;
 - a systemd credential called `scf-credential-key` (`LoadCredential=` in the service unit; the Foundry reads `$CREDENTIALS_DIRECTORY/scf-credential-key`);
@@ -6360,30 +6419,6 @@ To change a setting, open **Administration** in the sidebar, then **Settings** u
 
 Make a key with `openssl rand -hex 32`. Without a key the Foundry refuses to store a credential: the page answers "there is no credential key" and says how to give one. It never stores plain text. A saved credential can still be used once the key is given, and the key is never shown, logged or passed to a step. Check the store with `scf credential check`: it prints where the key comes from and how many items and credentials it can read, and it exits 1 when the store is still under an old key. To change the key, put the new key in place, keep the old one in the file named by `SCF_CREDENTIAL_OLD_KEY_FILE`, and run `scf credential rotate-key`; the secret file is rewrapped first and then the data key is rotated. Run it again if it stops with a message. A copy of the data folder does not work without its key. The limits are in `docs/THREAT_MODEL.md` ("Encrypted secret file without the Keychain").
 
-**SonarQube connection check.** An admin can check the SonarQube server and the stored token without a scan: on the Settings page, choose **Check connection** under the **SonarQube** card. The check uses the saved address and the stored token, so save both first. It asks the server for its status and for the user of the token, and changes nothing on the server. It never follows a redirect, waits at most 10 seconds and reads at most 1 MB. The line under the button starts with one of four answers:
-
-- **Reachable.** The server is up, the token logs in, and its user has Execute Analysis and Create Projects. A scan can work.
-- **Wrong token.** "the server does not accept the token", "the token does not log in", or "no token is stored". Store a user token of the scanner user in the **New token** field and choose **Save token**, then check again.
-- **Missing rights.** "the token's user lacks: …" names the missing right (Execute Analysis or Create Projects). Give the user the right in SonarQube, then check again. "use a user token … not an analysis token" means the token is an analysis token: create a user token of the scanner user instead.
-- **Not reachable.** The server could not be reached, did not answer within 10 seconds, sent a redirect (not followed), answered with an HTTP error, did not answer as SonarQube does, or reports a status other than `UP` (the word is in the line). Check the address and that the server runs. A server on another computer needs `https://`.
-
-The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
-
-**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it. A recorded project is checked on the server before the Foundry relies on it, and is made again if SonarQube says it is gone (for example after the project was deleted, or the server was restored without it). If the Foundry cannot save its record of a project (a full disk, or a busy lock), the answer of that call is still shown, and the next call tries to save it again. The switch is kept in `sonar-off.json` in the data folder, so switched-off repositories stay off after an upgrade. Going back to the version of #1223 reads only `repos.json`, where the switch is not stored, so those repositories are on again.
-
-**SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. After a finished scan, the run folder also gets `sonar-findings.json`: the full list of open Blocker, High, Medium and Low findings (no Info), highest severity first, for a later fix step. It is written only when every page was read, and it is removed when the next scan starts; if it cannot be written in full, the run log says why and the report is unchanged. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
-
-**Fix SonarQube findings (`sonar_fix`).** Off by default (`no`). When a flow variable `sonar_fix` is `yes`, the daily release check tries to fix the findings of its `develop` scan before the release pull request is opened or updated. Nobody is asked, and no step waits for a person. The loop works on a local branch `sonar-fix/<date>`, made from the tested `develop` commit, in at most three rounds:
-
-- Claude gets the next batch of findings, highest severity first. `sonar_fix_size` sets the batch size (10 by default, 1 to 50). The prompt says that Blocker and High are always fixed, even when a finding looks wrong, Medium is fixed, and Low is fixed only when the fix is small and safe. What is left stays for the next day.
-- `tools/sonar-fix-guard` checks the change. It refuses a change that hides a finding (an ignore comment, a changed scanner setting or exclusion) or weakens a test. A refused change goes back to Claude once; a second refusal drops the batch.
-- The tests run. A failing fix is not kept: the batch is dropped and the branch goes back to the last good commit.
-- The checkout is scanned again under the repository's SonarQube project. A failed rescan ends the loop and keeps the last good fixes.
-- Codex reviews the diff for "behaviour stays the same" and "no fake fixes". A rejected fix goes back to Claude within the same three rounds.
-
-**When SonarQube is wrong.** Claude may say that SonarQube is wrong about a Medium finding. The finding stays open only when Codex agrees: its answer must end with a `REASON:` line and an `OPINION: AGREE` line, and nothing after them. Any other answer means the finding is fixed. Agreed findings are listed in `docs/SONAR_EXCEPTIONS.md`. Blocker and High findings are always fixed.
-
-Nothing is pushed. When the loop ends, the checkout is back on `develop` at the tested commit, so the release pull request is opened from the same commit as before, and the kept fixes stay on the local branch. The rescan replaces the server's analysis of the project until the next daily scan of `develop`. The token is given only to the scan steps; Claude and Codex never see it. The run folder gets `sonar-fix.json`: the branch, the commits, the rounds, the counts of fixed, dropped and open findings per severity, and the reason for each dropped finding. With `sonar_fix` at `no`, the release runs as it did before.
 
 **Shared AI accounts (#1376).** Several people can share one AI account, so their work does not have to run on the owner's own login. An admin adds an account with a name, a kind and the secret: `anthropic-api-key` (a Claude API key), `claude-oauth-token` (a Claude Team or Enterprise token) or `openai-api-key` (an OpenAI API key). The secret is stored encrypted in the credential store (the macOS Keychain, or the secret file on other systems), is kept across restarts, and is never shown again. The list of accounts (**Administration**, or `scf admin ai-accounts`) shows the name, the kind, the day it was created, a fingerprint, and who it is assigned to; it never shows a secret. Each person can have one account for their Claude steps (a Claude kind) and one for their Codex steps (`openai-api-key`). Choose them with `PUT /api/users/:id/ai-account` (`{ claude, codex }`; `null` or an empty text means the owner's setup, and a field left out stays as it is), or with `scf users ai-account <id> --claude <account id> --codex <account id>`. A person with no choice keeps the owner's setup, as before. Removing an account is refused (409, "still used by …") while anyone is assigned to it: first give those people another account or the owner's setup, then remove it. Removing deletes the account and its secret; the secret is never written to a log, an answer, the audit log or a run. Adding, removing and choosing are written to the audit log as `ai-account-add`, `ai-account-remove` and `ai-account-assign`. Deleting a person removes their choice.
 
@@ -6883,7 +6918,7 @@ show as "n runs ahead of you", without ids.
   - **After the upgrade,** a flow that relied on an inherited variable such as `JAVA_HOME` or `NVM_DIR` in a user's run needs that name added.
   - **Hidden in output.** The values of the provider key variables named in the config (`api_key_env`) are hidden in logs, live output and API answers. A value shorter than 8 characters is not hidden; the server logs a line when it finds one.
   - **The limit.** The agent's own key is still visible to the agent's shell tool unless the agent program hides it.
-- **OS sandbox for steps of a user's run.** On macOS, every shell step of a user's run starts inside a `sandbox-exec` profile. The step cannot read the Mac account's home, the data folder or other runs, cannot write outside its run folder (and not `run.json`, `live.log`, `logs/` or the evidence files), and cannot use the Keychain, unix sockets or open apps. The network stays open. Its `HOME` is `<run folder>/home` and `TMPDIR`, `TMP` and `TEMP` are `<run folder>/tmp`, so caches in `~` start empty. A shell step marked **Run in Docker** is held by the container instead. Claude and Codex steps are held by the same profile. Their own sandbox is off, each run has its own empty agent folders, and they sign in by a token variable set for the server only (see "Trust"); without one the step is refused. Admin runs are unchanged.
+- **OS sandbox for steps of a user's run.** On macOS, every shell step of a user's run starts inside a `sandbox-exec` profile. The step cannot read the Mac account's home, the data folder or other runs, cannot write outside its run folder (and not `run.json`, `live.log`, `logs/` or the evidence files), and cannot use the Keychain, unix sockets or open apps. The network stays open. The one exception is the SonarQube scan step (`sonar_scan`), which may reach the Foundry's local scan service (a loopback port) so the Docker scanner can run; the Docker socket stays out of reach. Its `HOME` is `<run folder>/home` and `TMPDIR`, `TMP` and `TEMP` are `<run folder>/tmp`, so caches in `~` start empty. A shell step marked **Run in Docker** is held by the container instead. Claude and Codex steps are held by the same profile. Their own sandbox is off, each run has its own empty agent folders, and they sign in by a token variable set for the server only (see "Trust"); without one the step is refused. Admin runs are unchanged.
   - **Settings.** Tick **Allow user runs without the OS sandbox** (`sandbox.user_runs: off`) to run user runs without it. If no sandbox works (not macOS, or `sandbox-exec` fails) and the box is not ticked, a user's run does not start: "This computer cannot hold a user's run in a sandbox, so the run was not started. An admin can allow user runs without it in Settings." The server variable `SCF_USER_SANDBOX=off` (or `FACTORY_USER_SANDBOX=off`) does the same.
   - **Extra read paths.** `sandbox.user_read` (Settings → User runs, **Extra readable paths**, or `config.yaml`) lists up to 50 absolute paths a user's shell step may also read (for example a tool installed in the home). Saving Settings keeps it.
 - **The limit.** Agent steps are **not in an operating-system sandbox** yet, and neither are runs with the sandbox switched off. For them, this is done through the environment of the steps. It is **not an operating-system sandbox**. A step runs as the server's macOS account, so it can still read that account's files and Keychain (`~/.ssh`, `~/.netrc`, a `gh` login kept in the Keychain), call `ssh` itself, or set the variables again. With `isolate_agents` on, Codex agents skip the account's `~/.codex/config.toml` too (see "Codex and your personal setup"); with it off, or in a step the OS sandbox holds, keep GitHub tokens and GitHub MCP servers out of that file. Claude Code agents skip the personal setup in these runs. A step marked **Run in Docker** gets nothing of the machine but the commit name; as before, the push hook does not run inside the container. A separate account or container per run is not included.
@@ -7208,6 +7243,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/busy` | yes | no | admin | switch busy mode off; busy mode that comes from a running program of `governor.busy_apps` stays until the program ends |
 | `GET /api/monitor` | yes | no | admin | whether the monitor makes bug stories (on, off, quiet after a restart, or stopped by the circuit breaker), when it last checked, how many stories it made today, its findings with their states, its detectors and its mutes, and the monitor's settings with their ranges, defaults, values and whether config.yaml states them |
 | `GET /api/monitor/findings/:id` | yes | no | admin | the evidence, bug stories and runs of one finding of the monitor |
+| `GET /api/monitor/trends` | yes | no | admin | the trends of the monitor over the last `days` (1 to 30, default 7): per flow and step the failed share and median time against the days before, the outcome of each setting change of the last 30 days, and how many findings are open and wait for you; read-only |
 | `POST /api/monitor/story` | yes | no | admin | make the bug story of one finding of the monitor now (the waiting rules do not apply; the off switch, mutes and the two tries do) |
 | `POST /api/monitor/off` | yes | no | admin | stop the monitor from making bug stories |
 | `POST /api/monitor/on` | yes | no | admin | let the monitor make bug stories again |
@@ -7298,6 +7334,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/me/view` | yes | yes | admin | choose your view (`view`: `simple`, `advanced` or `admin`); it is kept for your account and used at the next sign-in on any device; a view your role may not use is refused with 403. The view changes only what the display shows, never what the server allows |
 | `GET /api/account/metrics-sharing` | yes | yes | secret | your own answer to "may the metrics of your runs be shared?": `allowed` (whether an admin allows sharing), `answer` (`unasked`, `yes` or `no`) and `changed` (when it last changed, or null); only your own account, also for an admin; a call with `as=` (a preview of another account) is refused with 403 |
 | `PUT /api/account/metrics-sharing` | yes | yes | secret | set your own sharing answer (`answer`: `yes` or `no`) and write an audit line; the same answer again changes nothing; refused with 409 while an admin does not allow sharing, and with 403 for a call with `as=`; there is no way to set the answer of another account |
+| `GET /api/account/mail-notifications` | yes | yes | secret | your own e-mail switches (#1375): `available` (e-mail is set up and your account has a real address), `needs` (mail when a run of yours needs you) and `done` (mail when a run of yours finishes); only your own account, also for an admin; a call with `as=` is refused with 403 |
+| `PUT /api/account/mail-notifications` | yes | yes | secret | set your own e-mail switches (`needs` and/or `done`, true or false); refused with 409 while e-mail is not set up or your account has no real address, and with 403 for a call with `as=`; there is no way to set the switches of another account |
 | `GET /api/account/metrics-sharing/preview` | yes | yes | secret | what the shared metrics would send and what was sent last: `next` (the day and the report of the next push) and `last` (time, day and the receiver's answer, or null before any send); a user gets a report of their own runs only and no body of the last report, an admin the install's report and the last report; the install id is always zeros; a call with `as=` is refused with 403 |
 | `GET /api/credentials` | yes | yes | secret | your stored credentials |
 | `POST /api/credentials` | yes | yes | secret | store a credential |
@@ -7340,6 +7378,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
 | `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry |
+| `GET /api/repos/:id/run-image` | yes | yes | summary | the own run image of your repository (an admin: any repository): the image by its digest, whether an administrator allowed it in containers.allowed_images, and the base run image version its last run found (verdict older, same or newer than this Foundry) |
+| `PUT /api/repos/:id/run-image` | yes | yes | admin | name the own run image of your repository (an admin: any repository): { image: "name@sha256:…" } or null for the Foundry's image; only a digest is accepted; runs use it only with containers.runs on and after an administrator adds it to containers.allowed_images; writes an audit line |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
@@ -7348,6 +7388,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/repos/:owner/:name` | yes | yes | admin | remove a GitHub repository by name (old form) |
 | `GET /api/admin/repos` | yes | no | admin | the repositories of all accounts, with their settings and autonomy level |
 | `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
+| `PUT /api/admin/repos/:id/run-docker` | yes | no | admin | allow or forbid Docker for tests in the run containers of one repository (`{ on: boolean }`); on, its run containers get a rootless Docker of their own with a loosened sandbox; the host's Docker is never shared; writes an audit line |
+| `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
@@ -7461,6 +7503,67 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
 
+
+### SonarQube
+
+The Foundry scans your repositories with a SonarQube Community server that you run yourself; the setup is in [SonarQube setup](SONARQUBE_SETUP.md). With an address set (see [Settings: sonar](#settings-sonar)) and a token stored, each repository gets its own project `scf-repo-<id>`. The daily release scans `develop` after its tests and build, lists the findings in the release pull request and, with `sonar_fix` at `yes`, fixes them on a local branch and delivers the kept fixes to `develop`. A scan that fails never holds the release; the pull request says "Not scanned" and why. A step-by-step guide, from starting a server to reading the pull request, is on the website: [How to scan and fix your code with SonarQube](https://spaghetti-code-foundry.com/how-to/sonarqube/).
+
+**What happens to each severity.**
+
+| Severity | Fixed? | Can it be an exception? |
+|---|---|---|
+| Blocker | Always, even when it looks wrong | No: an entry is ignored |
+| High | Always, even when it looks wrong | No: an entry is ignored |
+| Medium | Yes | Yes, only when Claude and Codex both say SonarQube is wrong |
+| Low | Only when the fix is small and safe | No |
+| Info | Never | Counted in the report; left out of `sonar-findings.json` and of the automatic fixes |
+
+The release pull request lists the open Blockers and Highs first, up to 20.
+
+**Settings and switches.**
+- `sonar.url`, `sonar.scanner` and `sonar.scanner_image`: Settings, **SonarQube** card (block `sonar` of `config.yaml`).
+- The token: stored once for the whole Foundry, in the Keychain or the secret file.
+- **Scan with SonarQube**: a switch in the **Run settings** of each repository, on by default once a server is set.
+- Flow variables of `release-daily`: `sonar_fix` (`yes` by default) and `sonar_fix_size` (10 by default, 1 to 50).
+
+**The exceptions file.** `docs/SONAR_EXCEPTIONS.md` in the scanned repository lists the Medium findings that Claude and Codex both said were wrong. The Foundry writes it, and nobody edits it by hand: the entries are checked, and an entry counts only while the flagged code keeps its fingerprint. The entry format is described under "When SonarQube is wrong" below.
+
+**SonarQube server.** The **SonarQube** card on the Settings page (admins only) sets the SonarQube server for the whole Foundry, in the optional block `sonar` of `config.yaml`. `sonar.url` is the address, for example `https://sonar.example.org/sq`; it is empty by default, which means not set. Plain `http` is accepted only for this computer (`localhost`, `127.0.0.x` or `[::1]`); any other address must use `https`, and an address with a user name, a password, `?` or `#` is refused. `sonar.scanner` is `docker` (default: the scanner image runs in Docker) or `local` (`sonar-scanner` from PATH). `sonar.scanner_image` is the Docker image, default `sonarsource/sonar-scanner-cli`; a tag such as `:11` or an `@sha256:` digest is accepted. With an address, the daily release scans `develop` (see below). With no address, nothing changes.
+
+**SonarQube token.** An admin stores the SonarQube token once for the whole Foundry, in the same way as the Claude token: in the macOS Keychain, as the item `spaghetti-code-foundry` / `sonar-token`. On the Settings page, in the panel under the **SonarQube** card, the line says "Token: set on …" (the day it was set) or "Token: not set". To store or replace it, type it in the **New token** field and choose **Save token**; the field is cleared after saving and the token is never shown again. To remove it, choose **Remove token** and confirm. If the panel cannot read the status, it says "Token: unknown" (or, after an earlier read, that the status may be out of date) and offers **Retry**; press it to read the status again. A save or removal that times out after 45 seconds, whose connection to the server is lost before the server answers, or whose answer says the Keychain could not confirm the change, tells you the token may have been saved or removed: refresh the status (**Retry**) before you try again. The token must be 8 to 4096 characters long and hold no spaces, line breaks or control characters. Only the time it was set is kept, in `sonar-token.json` in the data folder; the token is never written to `config.yaml`, an answer, a log, the audit log, a run, a flow or an agent's environment. Storing and removing are written to the audit log as `sonar-token-set` and `sonar-token-clear`. The connection check and the scan steps read it; Claude and Codex never see it. Service accounts cannot use these routes.
+
+**SonarQube connection check.** An admin can check the SonarQube server and the stored token without a scan: on the Settings page, choose **Check connection** under the **SonarQube** card. The check uses the saved address and the stored token, so save both first. It asks the server for its status and for the user of the token, and changes nothing on the server. It never follows a redirect, waits at most 10 seconds and reads at most 1 MB. The line under the button starts with one of four answers:
+
+- **Reachable.** The server is up, the token logs in, and its user has Execute Analysis and Create Projects. A scan can work.
+- **Wrong token.** "the server does not accept the token", "the token does not log in", or "no token is stored". Store a user token of the scanner user in the **New token** field and choose **Save token**, then check again.
+- **Missing rights.** "the token's user lacks: …" names the missing right (Execute Analysis or Create Projects). Give the user the right in SonarQube, then check again. "use a user token … not an analysis token" means the token is an analysis token: create a user token of the scanner user instead.
+- **Not reachable.** The server could not be reached, did not answer within 10 seconds, sent a redirect (not followed), answered with an HTTP error, did not answer as SonarQube does, or reports a status other than `UP` (the word is in the line). Check the address and that the server runs. A server on another computer needs `https://`.
+
+The check answers only with these fixed texts and the server's version; nothing else the server sends is shown, and never the token.
+
+**SonarQube projects.** Once a SonarQube server is set and a token is stored, every repository gets its own private project on that server. The project key is `scf-repo-<id>`, built from the Foundry's record of the repository, so two repositories never share a project. The project is made in the background when a repository is added, when a starter connects it, after **Move to GitHub** succeeds, and when the repository's switch is turned on. A repository that existed before, or was set up while the server was down, gets its project at its first scan. Making a project a second time is harmless. Each repository has a **Scan with SonarQube** switch in the **Run settings** section of its page (**Edit**), on by default once a server is set. Off means no project is made and nothing is scanned. The line **SonarQube** in Run settings shows the state: "Project made (key)", "Not made yet: made at the next scan", "Off" or "No server set in Settings". If the project could not be made, the line says "Not made: …" with the reason in plain words, and the repository is still set up. Removing a repository does not delete its project on the server; delete it in SonarQube by hand if you no longer need it. A recorded project is checked on the server before the Foundry relies on it, and is made again if SonarQube says it is gone (for example after the project was deleted, or the server was restored without it). If the check cannot be answered (a timeout, a refused token, or a server that is down), the project is not counted as made for that call: the scan fails with "the SonarQube project could not be checked", and the next scan checks again. If the Foundry cannot save its record of a project (a full disk, or a busy lock), the answer of that call is still shown, and the next call tries to save it again. The switch is kept in `sonar-off.json` in the data folder and, during this transition, also as `settings.sonar: "off"` in `repos.json`. So switched-off repositories stay off after an upgrade, and also after going back to the version of #1223, which reads only `repos.json`. At start-up the Foundry adds that field to a switched-off repository that only `sonar-off.json` lists (an install of the #1350 version). A later release removes the field from `repos.json`.
+
+**SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. After a finished scan, the run folder also gets `sonar-findings.json`: the full list of open Blocker, High, Medium and Low findings (no Info), highest severity first, for a later fix step. It is written only when every page was read, and it is removed when the next scan starts; if it cannot be written in full, the run log says why and the report is unchanged. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A cancelled run says "Not scanned — the scan was cancelled": the scanner container is stopped, and nothing is published as scanned. A user's run in the OS sandbox can use the Docker scanner: the Foundry starts it for the step through a local service, and the step itself still has no access to the Docker socket. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
+
+**Fix SonarQube findings (`sonar_fix`).** On by default (`yes`). The daily release check tries to fix the findings of its `develop` scan before the release pull request is opened or updated. Set the flow variable `sonar_fix` to `no` to switch it off. It does nothing when there was no complete scan, there is no finding to fix, or the checkout is not clean at the tested `develop` commit. Nobody is asked, and no step waits for a person. The loop works on a local branch `sonar-fix/<date>`, made from the tested `develop` commit, in at most three rounds:
+
+- Claude gets the next batch of findings, highest severity first. `sonar_fix_size` sets the batch size (10 by default, 1 to 50). The prompt says that Blocker and High are always fixed, even when a finding looks wrong, Medium is fixed, and Low is fixed only when the fix is small and safe. What is left stays for the next day.
+- `tools/sonar-fix-guard` checks the change. It refuses a change that hides a finding (an ignore comment, a changed scanner setting or exclusion) or weakens a test. A refused change goes back to Claude once; a second refusal drops the batch.
+- The tests run. A failing fix is not kept: the batch is dropped and the branch goes back to the last good commit.
+- The checkout is scanned again under the repository's SonarQube project. A failed rescan ends the loop and keeps the last good fixes.
+- Codex reviews the diff for "behaviour stays the same" and "no fake fixes". A rejected fix goes back to Claude within the same three rounds.
+
+**When SonarQube is wrong.** Claude may say that SonarQube is wrong about a Medium finding. The finding stays open only when Codex agrees: Codex judges it on its own, and its answer must end with a `REASON:` line and an `OPINION: AGREE` line, and nothing after them. Any other answer means the finding is fixed, and so does a Codex that cannot run. Agreed findings are written to `docs/SONAR_EXCEPTIONS.md`, one entry each, with the rule, the file, a fingerprint of the flagged code (a SHA-256 of the flagged line and the two lines before and after it), `Severity: Medium`, the date and the reasons. A finding with an entry is not fixed or argued about again. An entry counts only while its flagged code keeps the same fingerprint: when that code changes, the entry no longer counts and the finding is open again for the next batch. For a security finding the entry names only the rule and the place, and the reasons are kept in the run's report, because the repository may be public. Blocker and High findings are always fixed, and an entry for one of them is ignored. The daily pull request names the entries that the run added to the file.
+
+**Bringing the fixes to `develop`.** After the fixes, the daily release merges the fix branch into `develop` the normal way: checks and tests run again, then the push. If the push does not arrive or its answer is lost, the Foundry asks the remote whether the fixes are there before it reports the result. The daily pull request lists what SonarQube still reports as open, and the entries the run added to `docs/SONAR_EXCEPTIONS.md`.
+
+**Learned rules (#1482).** After the loop has kept at least one fix, each SonarQube rule that it fixed gets one short line in a section the Foundry keeps in the repository's agent rules: `CLAUDE.md`, or `AGENTS.md` when the repository has `AGENTS.md` and no `CLAUDE.md` (`CLAUDE.md` is created when neither exists). The section sits between the markers `<!-- spaghetti-code-foundry:sonar-rules:begin -->` and `<!-- spaghetti-code-foundry:sonar-rules:end -->`; text outside it is never changed. Claude writes each line from the rule's description (read from the SonarQube server when the scan runs, four rules at a time, all within 5 minutes; a rule whose description is not read in that time gets no line and the output says "the rule has no description") and the fix diff. Codex then checks the lines. Every new rule of the run is tried, in batches of 20 (up to 8 batches, so up to 8 Claude and 8 Codex calls in one run); a line that Codex refuses leaves its place to a later rule, and the section is written once, in one commit, after the last batch. Progress between batches is kept in the run folder (`sonar-fix/learn.json`), so a repeated step does not redo a batch. A line is added only when Codex approves it: when Codex is signed out or its check fails, no line is added, and the rule is learned on a later run. Code checks drop a line that is not 10 to 200 characters long, has more than one line, holds a marker, an HTML comment, an HTML tag or a link, starts like a heading, quote or code fence, or copies 6 words in a row from a finding message or a diff; the output says why. A rule that is already in the section is not added again; its count (`fixed N times`) goes up. The section holds `sonar_learn_size` lines (30 by default; a flow variable). When it is full, the rules with the highest counts stay. If a marker is broken, the section is left alone and the output says so. The change is committed on the fix branch after the last kept fix, and it is delivered to `develop` with the fixes. The Codex review steps check each change against this section, and every coding step (code, tests, CI and review fixes, PR comments, conflict resolution) reads the section from whichever of `CLAUDE.md` or `AGENTS.md` the repository has, so Claude and Codex both get the rules. With `sonar_fix` at `no`, or when no fix is kept, nothing here runs.
+
+**Findings found again (#1483).** The SonarQube part of the daily pull request also says when an open finding comes back for a rule that already has a line in the learned-rules section; that shows the line did not stop it. The section is read from the scanned `develop` commit, as it is committed there: an uncommitted change in the working tree does not count. The part has the heading "Found again despite a learned rule" and a note naming the file (`CLAUDE.md` or `AGENTS.md`). Each entry shows the severity, the rule and the place, in code spans, for Blocker, High, Medium and Low findings (Info is never listed). It lists at most 20 entries, then "… and N more". With no learned-rules section, a section that is broken, or no returning finding, the pull request's SonarQube section is the same as before. The run log says `sonar: found again` with the count. Reading the section never stops the release: any problem leaves the report unchanged.
+
+The fix loop itself pushes nothing: it works on the local branch, and only the delivery above merges kept fixes into `develop` and pushes them. When a fix is rejected or a check fails, `develop` stays as it was and the pull request says why. If the process stops in the middle of the loop, the next start picks up where it was: a change the guard refused is refused again (it is not treated as done), and an approved fix is kept with its finding state, which the Foundry settles from the record in `sonar-fix/approval.json`. If that record or the state cannot be saved, the loop stops with a message instead of going on. If the checkout cannot be put back on `develop` at the tested commit, or the remote cannot say whether a push arrived, the run stops. Otherwise the release pull request is opened from `develop` after the delivery. The rescan replaces the server's analysis of the project until the next daily scan of `develop`. The token is given only to the scan steps; Claude and Codex never see it. The run folder gets `sonar-fix.json`: the branch, the commits, the rounds, the counts of fixed, dropped and open findings per severity, and the reason for each dropped finding. With `sonar_fix` at `no`, the release runs as it did before.
+
+**Learned skill rules (#1484).** On the Foundry's own repository only, a learned rule that also fits other projects can go into the shipped `typescript` or `nodejs` skill. After the learn commit, Claude decides for each new rule whether it fits and which skill it belongs to (or none); Codex checks that decision. An approved rule becomes one line under `## Learned from SonarQube` in that skill's `SKILL.md`, and the skill's minor version in `skill.yaml` goes up once. A rule already in the skill is not added again, and a rule that would take the skill over its token budget is left out; the output names it. With no fitting rule, no branch and no pull request are made. The change goes on the branch `sonar-skill/<run id>`, built on the newest `develop` on the remote, and is opened as a pull request to `develop`; nothing is pushed to `develop` itself. If the pull request fails for a short GitHub failure, the step tries again after the waits of `release_pr_waits` (2 and 3 minutes by default), within a time limit of 10 minutes, and each GitHub call has its own limit of 1 minute. A pull request is opened only after GitHub says the branch has none, so a failed lookup never opens a second one. If the branch is still without a pull request after that, the release goes on and the next daily run looks at it again: a step at the start of `release-daily`, before the release check, opens the pull request for each `sonar-skill/` branch of an earlier run that still has none. It checks the content of the branch (the learned-rule lines, the version bump, the token budget, and that the branch starts on `develop`), not the run record. At most 5 pull requests are opened per run, oldest branch first. A branch that already has a pull request in any state, closed ones included, never gets a second one. A branch that GitHub refuses is left for the next run's check, and a closed or refused branch costs one check per run. Other repositories never get a skill change, and a failing skill step does not stop the release.
 
 ### Risky paths and chain tests
 
@@ -10655,8 +10758,10 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf evidence verify <run-id> [--json] [--runs-dir dir]` | Check the evidence of a run: manifest, chain of events and named files ([Evidence of a run](#evidence-of-a-run)). Exit code 0 verified, 1 not verified, 2 nothing to verify |
 | `scf delivery validate --contract f --signature f --public-key k [--repo dir] [--checks f] [--comment f] [--events f] [--json]` | Check a delivery contract against the checked-out commit, for a CI job. Exit code 0 no stop, 1 a stop, 2 a usage or read error ([Check a delivery contract in CI](#check-a-delivery-contract-in-ci)) |
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
-| `scf monitor steps [days]` | Print the measures of each flow and step over the last days (default 7, at most 90): runs, failed runs with their kind, median and longest time, waits for a test slot, time paused, time lost to the network, retries and peak memory. Reads `step-stats*.jsonl` in the data folder only; works when the server is not running |
+| `scf monitor steps [days]` | Print the measures of each flow and step over the last days (default 7, at most 90): runs, failed runs with their kind, median and longest time, waits for a test slot, time paused, time lost to the network, retries and peak memory. Steps that ran in a container show "memory not measured" for their memory, because the container's memory belongs to Docker. If a `step-stats*.jsonl` file cannot be read, the command still prints what it could read, says how many files were not read, and exits with 1; if nothing could be read, it exits with 1 too. A missing file is not an error. Lines cut by a crash are counted and reported, and the exit code stays 0. Reads `step-stats*.jsonl` in the data folder only; works when the server is not running |
 | `scf monitor changes [days]` | Print whether each recent change of a repository watcher's settings made the steps better or worse (default 30 days, at most 90): the failed share, the median time and the slot wait before and after, over a period that fits the setting. The answer is "unclear" when there are too few steps, the steps are not the same, step lines of the period are lost or damaged, or a run has no queue time in its id. Reads local files only; works when the server is not running |
+| `scf images build` | Build the local run image `scf-run:<version>` on this computer: the published base run image of this version plus Claude Code at the version pinned for this release. It is never pushed. A failed step is named in the message, and the image used before stays in use. Not available inside the Compose container or on Windows |
+| `scf containers` | Start the container service in the foreground (Ctrl-C stops it; containers keep running). It is the only part that talks to Docker, listens on a Unix socket `containers/service.sock` in the data folder (only your account can use it) and has no network port. Not available inside the Compose container, on Windows or as root. With `containers.runs: on`, every step of a run runs in a container that this service starts; with `off` (the default), runs do not use it. At start-up and every 5 minutes it removes this install's containers whose run is no longer active |
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
 | `scf policy break-glass --end` | End the active break-glass now and write its audit line. Exit 1 when none is active. The steps it let go on are denied again ([Break-glass](#break-glass)) |
@@ -11573,9 +11678,9 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `test-leftovers` | asks you first | the tests of a repository left processes running in 3 runs in a row; fix the tests so they end what they start (minor) |
 | `policy-service-failure` | fixes alone | policy decisions said the policy was unavailable or invalid (major) |
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
-| `step-latency-p95` | fixes alone | the p95 of a step's durations is above the limit (minor) |
+| `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot and overload pauses, per full test run) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
-| `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step (minor) |
+| `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step, in at least 2 visits in one repository (minor). A single large visit is not reported |
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
@@ -12795,7 +12900,7 @@ Before you start, you need Docker with Compose (`docker compose version` must pr
 
 ### Start
 
-1. Make an empty folder and save the `compose.yaml` of the repository in it.
+1. Get the files of the release (`git clone --branch v<version> https://github.com/MeloMar-IT/spaghetti-code-foundry.git`) and work in that folder. `compose.yaml` builds the image from `images/local/server.Dockerfile`, so keep the folder as it is: `compose.yaml` alone is not enough.
 2. Make the credential key and keep a copy of it somewhere safe:
 
    ```sh
@@ -12813,6 +12918,8 @@ Before you start, you need Docker with Compose (`docker compose version` must pr
    ```sh
    docker compose up -d
    ```
+
+   The first start builds the server image on this computer: the published image of the tag, plus Claude Code at the version pinned for this release. The built image is never pushed.
 
 5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
    `http://localhost:4777`.
@@ -12862,10 +12969,10 @@ Keep the bundle outside the volume. Without `--encrypt` the bundle leaves out th
 
 1. Back up first (above).
 2. Change the tag in `.env` to the new version: `SCF_IMAGE_TAG=<new version>`.
-3. Pull the image and start it again:
+3. Build the new server image from the published one and start it again:
 
    ```sh
-   docker compose pull
+   docker compose build --pull
    docker compose up -d
    ```
 
@@ -12908,3 +13015,462 @@ image. How the agents sign in is in [Claude and Codex in plain words](#claude-an
   [Only one active install](#only-one-active-install)).
 - **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
   your own host before you rely on it.
+
+## 17. Which setting does what
+
+This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts` and the texts in `src/settings/describe.ts`). Do not edit it by hand: run `npm run docs:settings`. Most settings are keys of `config.yaml` in the data folder; the start-up settings are not. Change a setting as an admin on the page named under **Where**; **Takes effect** says when a change applies.
+
+### Settings: server
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `server.listen` | **Listen on:** The address the server answers on: 127.0.0.1 or ::1 for this computer only, 0.0.0.0 or :: for all networks. | `127.0.0.1` | `127.0.0.1`, `::1`, `0.0.0.0` or `::` | after a restart | Settings |
+| `server.allowed_hosts` | **Allowed host names:** Host names, besides localhost, that people may type to reach this page. | none | list | at once | Settings |
+| `server.allow_insecure_http` | **Allow plain HTTP:** Accept other computers over plain HTTP, which sends passwords and cookies unencrypted. | `false` | `true` or `false` | at once | Settings |
+| `server.public_url` | **Public address:** The https address of this server for links in notifications and in the Foundry's issue comments; empty uses this Mac's local address. | not set | text | at once | Settings |
+| `server.memory_limit_mb` | **Memory limit (MB):** When the server's memory stays above this, it restarts at the next safe moment and the monitor files one bug story with the samples; 0 turns this off. | `2048` | whole number from 0 to 1048576 | at once | Settings |
+
+### Settings: general
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `runs_archive_days` | **Move old runs to the archive after (days):** Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list. | `30` | whole number from 1 to 3650 | at once | Settings |
+| `default_model` | **Default model:** The model of agent steps that name none in the step, the flow or a routing rule. | not set | text | when a run starts or resumes | Models |
+| `cost_limits` | **Enforce cost limits:** Stop runs at the run, step and daily budgets; off still records costs but never stops a run because of money. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `daily_budget_usd` | **Daily budget ($):** When today's spending reaches this, runs pause and resume the next day. | not set | number, more than 0 | when a run starts or resumes | Settings |
+| `simple_project_daily_budget_usd` | **Daily cap per Simple project ($):** A project whose owner uses the Simple view pauses for the day when its runs of today reach this; empty means no default cap. | `5` | number, at least 0 | at once | Settings |
+| `concurrency` | **Runs at the same time:** The most runs that work at the same time, over all repositories. | `2` | whole number, more than 0 | at once | Settings |
+| `bug_slots_percent` | **Slots for bug fixes:** The most of the runs at the same time, in percent, that bug stories take while other stories wait (at least one bug story; 100 is no limit). | `33` | whole number from 1 to 100 | at once | Settings |
+| `protected_branches` | **Protected branches:** Pushes to these branches are refused during runs; glob patterns are allowed. | `main`, `master`, `develop`, `release/*` | list | when a run starts or resumes | Settings |
+| `hotfix_to_main` | **Hotfixes:** Build bug stories of the built-in issue-gitflow on a hotfix branch and merge them into main without a person. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `isolate_agents` | **Isolate agents:** Run agent steps without your personal setup: no MCP servers, plugins, skills, hooks or user settings. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `secret_scan` | **Secret scan:** Refuse pushes whose new commits add secrets such as API keys, private keys or .env files. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+
+### Settings: audit
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `audit.retention_days` | **Keep the audit log (days):** Audit lines older than this are removed when the server starts and once a day. | `180` | whole number from 1 to 3650 | at once | Settings |
+
+### Settings: router
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `router.fallback` | **Fallback models:** Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets. | none | list | when a run starts or resumes | Models |
+| `router.fallback_on` | **Fall back on:** Whether a rate limit, a used-up budget or both make an agent step try the fallback models. | `rate_limit`, `budget` | list | when a run starts or resumes | Models |
+
+### Settings: limits
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `limits.issue_cost_usd` | **Spending limit per issue ($):** The most one issue may cost, with its split parts and retries, after which the run stops and waits for a person; empty means no limit. | not set | number, more than 0 | when a run starts or resumes | Settings |
+| `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
+| `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
+| `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
+
+### Settings: ui
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `ui.redesign` | **Redesigned pages:** Show the redesigned pages, which are still being built. | `false` | `true` or `false` | at once | Settings |
+
+### Settings: simple
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `simple.help_contact` | **Help contact:** Who people in the Simple view can ask, shown as plain text on their Help page, for example a name and an e-mail address; empty hides the line. | not set | text | at once | Settings |
+| `simple.hidden_starters` | **Hidden starters:** Ids of built-in starters that are not offered for a new project, where an own starter of yours is always offered and an empty list offers all. | none | list, at most 50 | at once | Settings |
+| `simple.projects_folder` | **Projects folder:** An absolute path outside the Foundry data folder where new projects from a starter are made; not set means scf-projects in the home folder of the person who runs the Foundry. | not set | text | at once | Settings |
+
+### Settings: governor
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `governor.priority` | **Priority of runs:** How much processor time the agents, builds and tests of a run leave to your other programs; background can slow runs a lot on macOS. | `low` | `normal`, `low` or `background` | when a run starts or resumes | Settings |
+| `governor.floor` | **Lowest runs at the same time:** The lowest number of runs at once the governor may go down to; 0 stops new runs while the machine is overloaded, not set means half of Runs at the same time (at least 2), and a higher number than that setting counts as that setting. | not set | whole number, at least 0 | at once | Settings |
+| `governor.usage_percent` | **Slow down at this share of a weekly limit (%):** When about this share (1 to 100) of the Claude or Codex weekly limit is used, the limits helper keeps the runs at once at 1, or at Lowest runs at the same time when that is higher, until the reset; needs scf limits auto on and a reading (scf limits set), and not set means it only slows down when a limit would be reached before its reset. | not set | whole number from 1 to 100 | at once | Settings |
+| `governor.reserve_cores` | **Cores kept free:** How many cores the governor leaves free for your other programs when it works out how many runs fit; a higher number means fewer runs next to them. | `2` | number, at least 0 | at once | Settings |
+| `governor.busy_runs` | **Runs while you use the machine:** The most runs at once while busy mode is on (the switch in the top bar, or a listed program runs), and new run processes then start at background priority; 0 stops new runs. | `2` | whole number, at least 0 | at once | Settings |
+| `governor.busy_apps` | **Programs that mean you use the machine:** Names of programs that turn busy mode on while they run, as Activity Monitor shows them; needs the load governor (scf governor install). | none | list, at most 50 | at once | Settings |
+
+### Settings: watchdog
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `watchdog.pump_minutes` | **Queue stands still (minutes):** When a job could start but the queue has not moved for this long, the watchdog (scf watchdog install) restarts the server, at most once in 24 hours, and a second time it asks you. | `30` | whole number from 5 to 1440 | at once | Settings |
+| `watchdog.watcher_minutes` | **Watchers stand still (minutes):** When a job could start and no watcher has finished a check for this long (at least three of its intervals), the watchdog restarts the server, at most once in 24 hours. | `30` | whole number from 5 to 1440 | at once | Settings |
+
+### Settings: reliability
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `reliability.stories_unaided` | **Target: stories done without help:** The share of stories (0 to 1) that should reach done with no failed run, resume or approval by a person; what it leaves is the error budget. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.release_installed` | **Target: release installed in time:** The share of commits of main (0 to 1) the self-update should install within the hours below. | `0.95` | number from 0 to 1 | at once | Settings |
+| `reliability.branches_green` | **Target: develop and main not red:** The share of minutes (0 to 1) in which no watched develop or main branch should be red for more than 1 hour. | `0.99` | number from 0 to 1 | at once | Settings |
+| `reliability.fault_found` | **Target: fault found in time:** The share of faults (0 to 1) the monitor should find within the minutes below of their first evidence. | `0.9` | number from 0 to 1 | at once | Settings |
+| `reliability.health_up` | **Target: server answers:** The share of minutes (0 to 1) in which the server should answer its health route. | `0.995` | number from 0 to 1 | at once | Settings |
+| `reliability.release_hours` | **Release install limit (hours):** How long after the self-update first sees a commit of main its install may take before it counts as late. | `24` | number from 1 to 720 | at once | Settings |
+| `reliability.found_minutes` | **Fault found limit (minutes):** How long after its first evidence a fault may take to be found before it counts as late. | `60` | whole number from 1 to 1440 | at once | Settings |
+
+### Settings: backup
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `backup.folder` | **Backup folder:** The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups. | not set | text | at once | Settings |
+| `backup.every_hours` | **Back up every (hours):** How often a backup is made (24 is daily); a failed backup is tried again after an hour. | `24` | whole number from 1 to 720 | at once | Settings |
+| `backup.keep` | **Backups to keep:** How many of the newest backups stay; older ones that this Foundry made are deleted, and other files in the folder are never touched. | `14` | whole number from 1 to 365 | at once | Settings |
+| `backup.passphrase_file` | **Backup passphrase file:** The full path of a file only you can read with a passphrase on its first line, to encrypt the backups and take the secrets along; empty leaves the secrets out. | not set | text | at once | Settings |
+
+### Settings: sonar
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `sonar.url` | **SonarQube server:** The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or \[::1\]); empty means not set; with an address, the daily release scans develop. | not set | text | at once | Settings |
+| `sonar.scanner` | **How the scanner starts:** docker runs the scanner image; local runs sonar-scanner from PATH. | `docker` | `docker` or `local` | at once | Settings |
+| `sonar.scanner_image` | **Scanner image:** The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference. | `sonarsource/sonar-scanner-cli` | text | at once | Settings |
+
+### Settings: containers
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `containers.image` | **Run container image:** The Docker image of a run container; the default (node:22-slim) means the local run image of this version (build it with scf images build), and any other value is used as it is. | `node:22-slim` | text | at once | Settings |
+| `containers.memory_mb` | **Memory limit (MB):** The most memory one run container may use, a limit and never a reservation; with Run every step in a container on, it also lowers the runs at once to what this computer holds. | `2048` | whole number from 256 to 65536 | at once | Settings |
+| `containers.cpus` | **Processor limit:** The most processors one run container may use, a limit and never a reservation; with Run every step in a container on, it also lowers the runs at once to what this computer holds. | `2` | number from 0.5 to 64 | at once | Settings |
+| `containers.max_minutes` | **Time limit (minutes):** After this time the container service removes a run container, a limit and never a reservation. | `120` | whole number from 5 to 1440 | at once | Settings |
+| `containers.runs` | **Run every step in a container:** on: every step of a run runs in a container of its own that the container service (scf containers) starts for the run and removes when it ends or waits; off: steps run as before. | `off` | `on` or `off` | at once | Settings |
+| `containers.allowed_images` | **Allowed repository run images:** The run images repositories may name as their own, each by its digest (name@sha256:…); a repository's image is used only when it is in this list and Run every step in a container is on. | none | list, at most 100 | at once | Settings |
+
+### Settings: governance
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `governance.auto_demote` | **Automatic demotion:** Whether the monitor lowers a repository or flow by one autonomy level when a new critical finding (or a new major one of policy-service-failure or evidence-finalization) names it; off, only people lower a level. | `true` | `true` or `false` | at once | Settings |
+| `governance.promotion.min_runs` | **Fewest runs:** How many runs a repository or flow needs in the window before it can earn the next autonomy level; fewer runs fail the evidence and policy checks. | `10` | whole number from 1 to 10000 | at once | Settings |
+| `governance.promotion.evidence_completeness` | **Evidence completeness:** The lowest share of runs (0 to 1) in the window that must have complete evidence for the next autonomy level. | `0.95` | number from 0 to 1 | at once | Settings |
+| `governance.promotion.eval_pass_rate` | **Eval pass rate:** The lowest share of eval results (0 to 1) of the newest eval report of a flow that must have passed for the next autonomy level. | `0.9` | number from 0 to 1 | at once | Settings |
+| `governance.promotion.within_days` | **Window in days:** How many days back (1 to 90) the runs and policy decisions count for the next autonomy level. | `30` | whole number from 1 to 90 | at once | Settings |
+
+### Settings: notify
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `notify.macos` | **macOS notifications:** Show a macOS notification when something waits for you. | `true` | `true` or `false` | at once | Settings |
+| `notify.slack_webhook` | **Slack webhook:** The Slack address that gets the same notifications; it is never shown. | not set | text | at once | Settings |
+| `notify.command` | **Command:** A shell command run when a run ends, with $FACTORY\_STATUS, $FACTORY\_RUN\_ID and $FACTORY\_MESSAGE set. | not set | text | when a run starts or resumes | Settings |
+| `notify.on` | **Run the command when a run is:** The run outcomes that run the command. | `succeeded`, `failed`, `stopped`, `waiting` | list | when a run starts or resumes | Settings |
+| `notify.successes` | **Notify on success:** Also notify when a run succeeds. | `false` | `true` or `false` | at once | Settings |
+| `notify.throttle_minutes` | **Minutes between notifications:** At most one notification in this many minutes. | `5` | whole number, at least 1 | at once | Settings |
+| `notify.quiet_hours.from` | **Quiet hours from:** No notifications from this time, on this computer's clock. | not set | text | at once | Settings |
+| `notify.quiet_hours.to` | **Quiet hours to:** No notifications until this time. | not set | text | at once | Settings |
+| `notify.daily_summary_at` | **Daily summary at:** The time, as HH:MM, a short summary is sent once a day. | not set | text | at once | Settings |
+
+### Settings: mail
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `mail.host` | **Mail server:** The host name of the SMTP server that sends e-mail, for example smtp.example.org; empty means e-mail is off. | not set | text | at once | Settings |
+| `mail.port` | **Port:** The port of the mail server; not set means 587 for starttls, 465 for tls and 25 for none. | not set | whole number from 1 to 65535 | at once | Settings |
+| `mail.security` | **Security:** starttls upgrades a plain connection, tls is encrypted from the start, and none is not encrypted, so a password is then sent only to this computer (localhost, 127.0.0.1 or \[::1\]). | `starttls` | `starttls`, `tls` or `none` | at once | Settings |
+| `mail.user` | **User:** The sign-in name at the mail server; leave empty when the server needs no sign-in. | not set | text | at once | Settings |
+| `mail.from` | **Sender address:** The address the e-mails come from, for example foundry@example.org. | not set | text | at once | Settings |
+
+### Settings: failure_summary
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `failure_summary.enabled` | **Failure summary:** Ask a small model for one sentence on why a run failed; off uses the rules text only. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `failure_summary.model` | **Failure summary model:** The model that writes the sentence, such as haiku, or ollama:\<model\> for a local one. | `haiku` | text | when a run starts or resumes | Settings |
+
+### Settings: help
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `help.enabled` | **Ask Foundry:** Switch on the help assistant; off, nobody can ask. | `false` | `true` or `false` | at once | Settings |
+| `help.actions` | **Ask Foundry may propose actions:** Lets Ask Foundry propose to resume or cancel a person's own run, and later carry it out after they confirm; off, it only explains. | `false` | `true` or `false` | at once | Settings |
+| `help.act_alone` | **Ask Foundry may act alone:** With actions on, Ask Foundry resumes a failed run, restarts a failed story or watches a run without asking first, when the person asks for it in the question, and says so; off, every action needs a press. | `false` | `true` or `false` | at once | Settings |
+| `help.paused` | **Pause Ask Foundry:** Emergency stop: nobody can ask, try again or check a page; an answer that is looking things up is stopped, other running answers finish and history stays readable. | `false` | `true` or `false` | at once | Settings |
+| `help.audience` | **Who may ask:** Every account, administrators only, or administrators and the pilot accounts; not set means every account. | not set | `everyone`, `admins` or `pilot` | at once | Settings |
+| `help.keep_days` | **Keep conversations (days):** A conversation nobody changed for this many days is deleted; not set means 90. | not set | whole number from 1 to 3650 | at once | Settings |
+| `help.model` | **Ask Foundry model:** The model that answers, a Claude Code target; not set means the default model. | not set | text | at once | Settings |
+| `help.timeout_seconds` | **Time for one answer (seconds):** One model call of an answer that takes longer is stopped. | `60` | whole number from 5 to 600 | at once | Settings |
+| `help.max_parallel` | **Answers at the same time:** Turns answered at the same time, over all accounts. | `1` | whole number from 1 to 8 | at once | Settings |
+| `help.max_queued` | **Questions that may wait:** Turns that may wait for a free place; one more is refused. | `10` | whole number from 0 to 100 | at once | Settings |
+| `help.turns_per_user_per_day` | **Questions per account per day:** Turns one account may start per day, counted in UTC. | `30` | whole number from 1 to 10000 | at once | Settings |
+| `help.max_cost_usd_per_turn` | **Most cost of one answer ($):** The most one model call of an answer may cost; not applied without cost limits or for a model without a price. | `0.1` | number, more than 0, at most 100 | at once | Settings |
+| `help.daily_budget_usd` | **Daily budget of Ask Foundry ($):** The most all turns of a day may cost together; not set means no daily limit. | not set | number, more than 0 | at once | Settings |
+| `help.investigate.enabled` | **Ask Foundry may look things up:** While it answers, Ask Foundry can read the runs the person may see; it changes nothing, and off means one model call per answer. | `true` | `true` or `false` | at once | Settings |
+| `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
+| `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
+| `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
+
+### Settings: bot
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `bot.name` | **Commit author name:** The name on commits of runs; without it your git name is used. | not set | text | when a run starts or resumes | Settings |
+| `bot.email` | **Commit author email:** The e-mail on commits of runs; without it your git e-mail is used. | not set | text | when a run starts or resumes | Settings |
+| `bot.gh_token_env` | **Bot token variable:** The name of a server variable that holds the bot's GitHub token, used as GH\_TOKEN. | not set | text | when a run starts or resumes | Settings |
+
+### Settings: github_app
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `github_app.app_id` | **App ID:** The ID of the GitHub App. | not set | text | at once | Settings |
+| `github_app.installation_id` | **Installation ID:** Only for the bot identity: runs then commit and comment as the app. | not set | text | when a run starts or resumes | Settings |
+| `github_app.private_key_path` | **Private key file:** The .pem file of the app, readable only by the server's account. | not set | text | at once | Settings |
+| `github_app.slug` | **App name (slug):** The last part of https://github.com/apps/\<name\>. | not set | text | at once | Settings |
+
+### Settings: step_env
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `step_env.pass` | **Variables for all steps:** Variables of the server that every step of a user's run may also see; a name, or a prefix ending in \_\*. | none | list, at most 100 | when a run starts or resumes | Settings |
+| `step_env.agent_pass` | **Variables for agent steps:** Variables of the server that only agent steps of a user's run may also see; a name, or a prefix ending in \_\*. | none | list, at most 100 | when a run starts or resumes | Settings |
+
+### Settings: sandbox
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `sandbox.claude` | **Sandbox Claude Code:** The default for flows that do not set their own: run Claude Code inside the sandbox. | not set | `true` or `false` | when a run starts or resumes | Settings |
+| `sandbox.docker_image` | **Docker image:** The default Docker image for flows that do not set their own sandbox. | not set | text | when a run starts or resumes | Settings |
+| `sandbox.user_runs` | **OS sandbox for user runs:** required: a shell step of a user's run runs in the OS sandbox or the run is refused; off: it may run without it. | `required` | `required` or `off` | when a run starts or resumes | Settings |
+| `sandbox.user_read` | **Extra readable paths:** Absolute paths a sandboxed shell step of a user's run may read, besides its own folder. | none | list, at most 50 | when a run starts or resumes | Settings |
+
+### Settings: monitor
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `monitor.enabled` | **Monitor on:** Whether the monitor checks the Foundry; off is risky: self-repair, SLO checks and CI watching stop, Your turn tells you at once and Health turns red after 2 hours. | `true` | `true` or `false` | at once | Problems |
+| `monitor.report_to_own` | **Bug stories to the own repository:** Without a repository for bug stories, write them to the Foundry's own connected repository; set when the built-in monitor is edited. | `false` | `true` or `false` | at once | Problems |
+| `monitor.wait_hours` | **Long wait (hours):** A story that waited longer than this without starting is reported, with what it waits for. | `6` | number from 1 to 720 | at once | Problems |
+| `monitor.restart_loop.resumes` | **Resumes before a restart loop:** The same run resumed more than this many times within the time below is reported. | `5` | whole number from 1 to 49 | at once | Problems |
+| `monitor.restart_loop.within_minutes` | **Restart loop window (minutes):** The time in which the resumes of one run are counted. | `10` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.watcher_error.checks` | **Failed checks of a watcher:** A watcher whose check failed more than this many checks in a row is reported. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.github_limit.percent` | **GitHub limit used (percent):** More than this share of GitHub's hourly request limit used is reported. | `80` | number from 1 to 100 | at once | Problems |
+| `monitor.watcher_silent.intervals` | **Silent watcher (intervals):** An enabled watcher that finished no check for this many times its interval is reported. | `5` | number from 1 to 1000 | at once | Problems |
+| `monitor.unexplained_failure.runs` | **Unexplained failures:** This many failed runs with an error the Foundry cannot explain are reported. | `1` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.unexplained_failure.within_hours` | **Unexplained failures window (hours):** The time in which unexplained failures are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.stuck_run.extra_minutes` | **Stuck run: extra minutes:** A run that wrote nothing to its log for longer than its step's timeout plus this many minutes is reported. | `10` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.stuck_run.no_timeout_minutes` | **Stuck run: minutes without a timeout:** The time a step without a timeout may stay silent before its run is reported. | `120` | whole number from 1 to 10080 | at once | Problems |
+| `monitor.same_step_failing.issues` | **Same step failing: issues:** The same step of the same flow ending a run as failed for this many different issues is reported. | `3` | whole number from 2 to 1000 | at once | Problems |
+| `monitor.same_step_failing.within_hours` | **Same step failing window (hours):** The time in which the failures of the same step are counted. | `24` | whole number from 1 to 168 | at once | Problems |
+| `monitor.label_mismatch.checks` | **Label mismatch (checks):** An issue label that did not match its newest run for more than this many checks is reported. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.orphan_lock.minutes` | **Orphan lock (minutes):** A lock held by a run that is not running for longer than this is reported. | `10` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.disk_low.percent` | **Disk nearly full (percent free):** A problem is reported when less than this share of the disk of the data folder is free; 0 turns it off. | `10` | number from 0 to 100 | at once | Problems |
+| `monitor.queue_stalled.minutes` | **Queue stalled (minutes):** Queued jobs with free slots and nothing started for this long are reported. | `15` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.restart_overdue.hours` | **Restart overdue (hours):** A new version is installed and the server waited longer than this to restart. | `2` | number from 0.1 to 168 | at once | Problems |
+| `monitor.monitor_blind.minutes` | **Blind monitor (minutes):** A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported. | `60` | whole number from 5 to 1440 | at once | Problems |
+| `monitor.develop_red.failures` | **Develop red: failures:** The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named). | `2` | whole number from 1 to 100 | at once | Problems |
+| `monitor.develop_red.within_hours` | **Develop red window (hours):** How far back the failed tests after merges are looked at. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.slow_step.factor` | **Slow step: factor:** A step that took more than this many times its usual time counts as slow. | `3` | number from 1.5 to 100 | at once | Problems |
+| `monitor.slow_step.times` | **Slow step: times:** A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.slow_step.within_hours` | **Slow step window (hours):** The time in which slow steps are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.policy_service_failure.decisions` | **Policy service failure: decisions:** A report is made when this many policy decisions say the policy was unavailable or invalid. | `1` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.policy_service_failure.within_hours` | **Policy service failure window (hours):** The time in which policy decisions that failed are counted. | `1` | whole number from 1 to 720 | at once | Problems |
+| `monitor.evidence_finalization.runs` | **Evidence not finalized: runs:** A report is made when this many ended runs have no evidence manifest or an incomplete evidence stream. | `1` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.evidence_finalization.within_hours` | **Evidence not finalized window (hours):** How far back ended runs are checked for a missing evidence manifest. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count). | `60` | number from 1 to 10080 | at once | Problems |
+| `monitor.step_latency_p95.min_visits` | **Step latency: least visits:** The fewest visits of a step needed before its p95 is judged. | `5` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.step_latency_p95.within_hours` | **Step latency window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, in a read-only step (such as a reviewer) with no Bash rule a command that only reads or searches does not count either, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.repeated_tool_denial.within_hours` | **Repeated tool denial window (hours):** The time in which refused tool calls are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.abnormal_output.factor` | **Abnormal output: factor:** A step whose output is more than this many times the median of its flow and step counts as abnormal; a report is made when at least 2 visits in one repository are abnormal. | `5` | number from 1.5 to 100 | at once | Problems |
+| `monitor.abnormal_output.min_tokens` | **Abnormal output: least tokens:** Output below this many tokens is never reported as abnormal. | `20000` | whole number from 1 to 10000000 | at once | Problems |
+| `monitor.abnormal_output.min_samples` | **Abnormal output: least visits:** The fewest visits of a step needed to make a median. | `5` | whole number from 2 to 1000 | at once | Problems |
+| `monitor.abnormal_output.within_hours` | **Abnormal output window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
+| `monitor.report_to` | **Repository for bug stories:** The repository where the monitor writes bug stories; without it findings are only shown. | not set | text | at once | Problems |
+| `monitor.gap_epic` | **Epic for gap stories:** The issue number of the epic that stories for the gaps of a postmortem are part of; without it they have no epic line. | not set | whole number, at least 1 | at once | Problems |
+| `monitor.report_limits.per_day` | **Bug stories per day:** The most new bug stories the monitor writes in one day. | `3` | whole number from 1 to 50 | at once | Problems |
+| `monitor.report_limits.per_check` | **Bug stories per check:** The most new bug stories the monitor writes in one check. | `1` | whole number from 1 to 3 | at once | Problems |
+| `monitor.cooldown_minutes` | **Quiet time after start (minutes):** For this long after the server started no bug story is made; 0 means no quiet time. | `10` | whole number from 0 to 1440 | at once | Problems |
+| `monitor.investigate.enabled` | **Investigate before a bug story:** Before a bug story is filed, an agent that can only read looks at the finding: it files no story for a one-off, and asks you when only a person can fix it. | `true` | `true` or `false` | at once | Problems |
+| `monitor.investigate.per_finding_usd` | **Investigation: limit per finding (USD):** The most one investigation may cost; it is also under the daily limit for investigations and the daily budget. | `0.5` | number from 0.05 to 10 | at once | Problems |
+| `monitor.investigate.per_day_usd` | **Investigation: limit per day (USD):** The most all investigations of one day may cost, under the daily budget; when it is used up, the story is made from the fixed template. | `3` | number from 0 to 100 | at once | Problems |
+| `monitor.investigate.timeout_seconds` | **Investigation: time limit (seconds):** An investigation that takes longer is stopped, and the story is made from the fixed template. | `120` | whole number from 30 to 600 | at once | Problems |
+| `monitor.fix_wait_days` | **Days to wait for a fix:** A closed bug story whose fix is not running yet is watched anyway after this many days. | `7` | whole number from 1 to 365 | at once | Problems |
+| `monitor.breaker.new_findings` | **Breaker: new findings:** Bug stories stop when more than this many different findings first appear within the window below. | `5` | whole number from 1 to 499 | at once | Problems |
+| `monitor.breaker.within_minutes` | **Breaker window (minutes):** The time in which new findings are counted. | `60` | whole number from 1 to 1440 | at once | Problems |
+| `monitor.breaker.failed_fixes` | **Breaker: failed fixes:** Bug stories stop when the newest runs of bug stories, this many, all failed. | `3` | whole number from 1 to 100 | at once | Problems |
+
+### Settings: controller
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `controller.enabled` | **Controller on:** Off means the controller changes, offers and rolls back nothing in any repository; a repository can also turn it off on its own page. | `true` | `true` or `false` | at once | Settings |
+| `controller.per_day` | **Changes per repository a day:** The most changes the controller makes by itself in one repository in 24 hours; a change an admin approves is not counted. | `3` | whole number from 1 to 50 | at once | Settings |
+| `controller.same_setting_hours` | **Hours before the same setting again:** How long the controller waits before it changes the same watcher setting again, also after it rolled that setting back. | `24` | whole number from 1 to 168 | at once | Settings |
+| `controller.max_factor` | **Largest step:** How far the controller moves a whole-number setting at once: 2 means at most double or half. | `2` | number from 1.1 to 10 | at once | Settings |
+
+### Settings: skills
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `skills.builtin` | **Built-in skills:** Scan the skills shipped with the Foundry. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.roots` | **Skill folders:** Extra folders, managed by an administrator, where skill packages are read from. | none | list, at most 20 | when a run starts or resumes | Settings |
+| `skills.repository` | **Repository skills:** Also read the skills in the repository's own skills folder; off means repository skills are never loaded. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.releases.allow_unreleased` | **Allow unreleased skills:** For development only: folders that are not an approved release are loaded too. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.releases.approved` | **Approved releases:** The catalogue releases this installation accepts, each with its catalogue id, version and digest, and optionally the local folder (artifact) that 'scf skills release adopt' copies it from. | none | list of `catalogue`, `version`, `digest`, `key`, `signature`, `artifact`, at most 50 | when a run starts or resumes | Settings |
+| `skills.releases.keys` | **Trusted release keys:** Ed25519 public keys of the publishers you trust; once set, every approved release must be signed by one of them. | none | list of `id`, `ed25519`, at most 10 | when a run starts or resumes | Settings |
+| `skills.releases.deployment.repository` | **Deployment repository:** The GitHub repository (owner/name or host/owner/name) that holds your deployed config, where 'scf skills release propose' opens its pull request. | not set | text | when a run starts or resumes | Settings |
+| `skills.releases.deployment.file` | **Deployment config file:** The YAML config file in the deployment repository, relative to its top, whose skills.releases.approved list the pull request extends. | not set | text | when a run starts or resumes | Settings |
+| `skills.catalogue.max_candidates` | **Catalogue: most skills:** The most skills a planner's catalogue lists. | `20` | whole number from 1 to 50 | when a run starts or resumes | Settings |
+| `skills.catalogue.max_tokens` | **Catalogue: size limit:** The size limit of the catalogue a planner gets, in tokens. | `2000` | whole number from 100 to 20000 | when a run starts or resumes | Settings |
+| `skills.catalogue.include` | **Catalogue: always include:** Skill ids that are always in the catalogue. | none | list, at most 50 | when a run starts or resumes | Settings |
+| `skills.catalogue.exclude` | **Catalogue: never include:** Skill ids that are never in the catalogue; this wins over the list of ids to include. | none | list, at most 500 | when a run starts or resumes | Settings |
+| `skills.selection.max_skills` | **Selection: most skills:** The most skills the resolver may select for one plan. | `6` | whole number from 1 to 20 | when a run starts or resumes | Settings |
+| `skills.selection.max_skill_tokens` | **Selection: size of one skill:** The size limit of one selected skill, in tokens. | `5000` | whole number from 100 to 20000 | when a run starts or resumes | Settings |
+| `skills.selection.max_tokens` | **Selection: size limit:** The size limit of all selected skills together, in tokens. | `15000` | whole number from 100 to 100000 | when a run starts or resumes | Settings |
+| `skills.selection.include` | **Selection: always select:** Skill ids that are always selected; this is not an approval, they still need a pin. | none | list, at most 20 | when a run starts or resumes | Settings |
+| `skills.selection.exclude` | **Selection: never select:** Skill ids that are never selected. | none | list, at most 500 | when a run starts or resumes | Settings |
+| `skills.selection.exclusive` | **Selection: one skill per capability:** Capabilities only one skill may provide in a run; a run offers, locks and loads only the canonical provider, and stops on a tie it cannot settle. | none | list, at most 200 | when a run starts or resumes | Settings |
+| `skills.review.max_tokens` | **Review checks: size limit:** The size limit of the review checks a reviewer session gets, in tokens. | `3000` | whole number from 100 to 20000 | when a run starts or resumes | Settings |
+| `skills.review.max_skill_tokens` | **Review checks: size of one skill:** The size limit of the review checks of one skill, in tokens. | `1000` | whole number from 50 to 5000 | when a run starts or resumes | Settings |
+| `skills.unresolved.unknown` | **Unknown skill:** What to do with a requested skill that does not exist. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.missing` | **Missing skill:** What to do with a requested skill that is not installed. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.untrusted` | **Untrusted skill:** What to do with a requested skill that is not from an approved release. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.conflict` | **Conflicting skill:** What to do with a requested skill that conflicts with another one. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.oversized` | **Oversized skill:** What to do with a requested skill that does not fit the size limits. | `stop` | `stop` or `warn` | when a run starts or resumes | Settings |
+| `skills.unresolved.high_risk` | **High-risk terms:** Ids, categories and capabilities that count as high risk; a high-risk skill always stops the run. | `migration`, `migrations`, `security`, `messaging`, `kafka`, `rabbitmq`, `amqp`, `queue`, `outbox` | list, at most 50 | when a run starts or resumes | Settings |
+| `skills.tools.shell` | **Skills may ask for a shell:** Whether a skill may ask for the shell tool. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.tools.network` | **Skills may ask for the network:** Whether a skill may ask for network access. | `false` | `true` or `false` | when a run starts or resumes | Settings |
+| `skills.tools.filesystem` | **Skills file access:** The most file access a skill may ask for. | `write` | `read` or `write` | when a run starts or resumes | Settings |
+| `skills.tools.missing` | **Skill tool not available:** What to do when a tool a skill asks for is not available. | `stop` | `stop` or `degrade` | when a run starts or resumes | Settings |
+| `skills.update_check.folder` | **Catalogue clone for source checks:** Absolute path of a clone of the catalogue repository; the server checks its due skill sources there and opens pull requests with its own git and gh sign-in; not set means off. | not set | text | at once | Settings |
+| `skills.update_check.every` | **Look for due source checks every:** How often the server looks for due sources, like 30m or 6h, from 5m to 24h; each source keeps its own update cadence. | `1h` | text | at once | Settings |
+| `skills.authoring.repository` | **Skill gaps: repository:** The skill-library repository (owner/name) where the Foundry opens an issue by itself when a skill is missing; it must be marked as a skill library, and not set means off. | empty | text | at once | Settings |
+| `skills.authoring.label` | **Skill gaps: label:** The label of a new skill-gap issue; it starts the skill-write watcher of that repository. | `Factory_go` | text | at once | Settings |
+| `skills.authoring.max_open` | **Skill gaps: most open issues:** The Foundry opens no new skill-gap issue while this many are open. | `5` | whole number from 1 to 50 | at once | Settings |
+| `skills.authoring.max_per_day` | **Skill gaps: most new issues a day:** The most new skill-gap issues in 24 hours; 0 opens none. | `3` | whole number from 0 to 20 | at once | Settings |
+
+### Settings: self_update
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `self_update.enabled` | **Self-update:** Build, test and restart on new commits of main of the Foundry's own repository without a person. | `false` | `true` or `false` | at once | Settings |
+| `self_update.repo` | **Self-update repository:** The repository, as owner/name, that updates may come from. | not set | text | at once | Settings |
+| `self_update.channel` | **Update channel:** early follows main, stable takes only commits that ran well on an early install, and automatic is early only when the GitHub login can push to the repository. | not set | `early` or `stable` | at once | Settings |
+
+### Settings: policy
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `policy.enforce` | **Enforced built-in rules:** Rule ids of the built-in policy (foundry.baseline), such as path-forbidden, that decide in block mode and are asked first; a deny stops the step or the run (at a push it is only recorded), and if the built-in policy cannot be used, the steps of those rules are denied. | none | list | when a run starts or resumes | Settings |
+
+### Settings: promotion
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `promotion.enforce` | **Use only promoted versions:** Whether a new run checks that its flow, sub-flows, policy packs, model routes and tool profile are promoted (scf promote): off does not check, warn logs what is not promoted, on refuses the run, and scf run --local-test is always allowed. | `warn` | `off`, `warn` or `on` | when a run starts or resumes | Settings |
+
+### Settings: auto_retry
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `auto_retry.timeouts` | **Retries after a time limit:** How often a story of a watcher is tried again by itself when a step ran out of time, counted per story over all its runs, where 0 turns it off and a time limit then goes to Needs you as before, and a run you start yourself is never retried. | `2` | whole number, at least 0 | when a run starts or resumes | Settings |
+
+### Settings: contracts
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `contracts.enabled` | **Contract suites:** Lets tools/contracts run the contract suites that a repository declares in its .claude-factory/config.yaml; when off it prints one line and runs nothing, and a repository can also turn its own off. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `contracts.nightly_tools` | **Tools checked every night:** The tools whose contract suites the flow contracts-nightly runs against the real tool, as far as the repository lists them under contracts.tools; claude and codex are paid and are never run against the real tool here. | `git`, `npm`, `security`, `gh` | list, at most 50 | when a run starts or resumes | Settings |
+| `contracts.release` | **Contract check at release:** Lets release-daily run the contract suites against the real tools, once for each release run, when the repository lists a tool as release under contracts.tools; a real claude or codex call can cost model tokens, and a difference never holds the release. | `true` | `true` or `false` | when a run starts or resumes | Settings |
+| `contracts.release_tools` | **Tools checked at release:** The tools whose contract suites release-daily runs against the real tool, as far as the repository lists them under contracts.tools; claude and codex also need a sign-in of their own for this check, else they are skipped. | `claude`, `codex`, `git`, `npm`, `security`, `gh` | list, at most 50 | when a run starts or resumes | Settings |
+
+### Settings: restarts
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `restarts.drain_limit_minutes` | **Longest wait for a restart (minutes):** When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop and resume after the restart; 0 waits for the runs as before. | `60` | whole number from 0 to 10080 | at once | Settings |
+
+### Settings: delivery
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `delivery.signing_key_path` | **Signing key:** An absolute path to an unencrypted Ed25519 key, which must be in delivery-keys in the data folder (sandboxed steps cannot read it); without it, contracts are unsigned; applies from the next step. | not set | text | at once | Settings |
+| `delivery.required_checks` | **Required checks:** The CI checks a delivery contract requires; applies from the next step. | none | list, at most 500 | at once | Settings |
+| `delivery.artifacts` | **Required artifacts:** The artifacts a delivery contract requires; applies from the next step. | none | list, at most 500 | at once | Settings |
+| `delivery.provenance` | **Provenance required:** Whether a delivery contract requires provenance; applies from the next step. | `false` | `true` or `false` | at once | Settings |
+
+### Settings: metrics_sharing
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `metrics_sharing.allowed` | **Ask to share metrics:** Whether each account is asked once to share the numbers-only metrics of its runs and can change it in Account settings; off, nobody is asked, nothing is sent, and the answers given are kept. | `true` | `true` or `false` | at once | Settings |
+
+### Lists of records
+
+| Setting | What it does | Fields | Takes effect |
+| --- | --- | --- | --- |
+| `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
+| `providers` | **Providers:** Where a model runs: its kind, address, key variable and default model. | `kind`, `base_url`, `api_key_env`, `default_model` | when a run starts or resumes |
+| `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `model` | when a run starts or resumes |
+
+### Set at start-up
+
+| Setting | What it is | How to change |
+| --- | --- | --- |
+| `FACTORY_HOME` | Data folder | Set FACTORY\_HOME before the start. |
+| `port` | Port | Start with --port. |
+| `repo` | Repository | Start with --repo, or in the folder. |
+| `FACTORY_CLAUDE_BIN` | Claude Code program | Set FACTORY\_CLAUDE\_BIN before the start. |
+| `FACTORY_CODEX_BIN` | Codex program | Set FACTORY\_CODEX\_BIN before the start. |
+| `FACTORY_GH_BIN` | GitHub program | Set FACTORY\_GH\_BIN before the start. |
+
+### Other settings
+
+| Setting | Where it is managed |
+| --- | --- |
+| `roles.coder` | Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control. |
+| `roles.reviewer` | Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control. |
+| `roles.repositories.*.coder` | Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control. |
+| `roles.repositories.*.reviewer` | Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control. |
+| `help.disabled_accounts` | A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up. |
+| `help.pilot_accounts` | A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up. |
+| `governance.owner` | An account id cannot be typed sensibly; the owner who approves a promotion is set in config.yaml, and a control on the account page is a follow-up. |
+| `skills.releases.auto_key.id` | Names the private key file for automatic approval on the server; it has no control in the interface. |
+| `skills.releases.auto_key.file` | Names the private key file for automatic approval on the server; it has no control in the interface. |
+| `help.sensitive_patterns` | The one-per-line list control trims lines and cannot hold a newline, which would change privacy patterns; a lossless pattern editor is a follow-up. |
+| `delivery.repositories.*.required_checks` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `delivery.repositories.*.artifacts` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `delivery.repositories.*.provenance` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `policy.mandatory` | Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
+| `policy.repositories` | Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
+| `policy.packs` | Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
+| `providers.*.price.input_per_mtok` | Only a provider that reports tokens but no cost needs a price; a field on the Models page is a follow-up. |
+| `providers.*.price.output_per_mtok` | Only a provider that reports tokens but no cost needs a price; a field on the Models page is a follow-up. |
+| `context.max_sources` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.max_source_bytes` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.max_total_bytes` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.classification` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.max_classification` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.consumers` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `context.task_max_age_seconds` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
+| `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
+| `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.command` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.args` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.env` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.public_key` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.scope` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
+| `services.*.acts_for` | Services start programs with the Foundry's rights: whose work one sees is set in config.yaml only, and the Health page shows its problem read-only (#876). |
+| `workspaces.*.id` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.name` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.members` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.hosts` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
+| `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
+| `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
+| `usage.prices.*.output_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
+| `retired.keep_days` | Used once, when an install is retired; it is set in config.yaml, and a Settings control is a follow-up. |
+| `telemetry.keep_days` | Telemetry is a new local file for operators; a Settings control is a follow-up. |
+| `telemetry.local` | Telemetry is a new local file for operators; a Settings control is a follow-up. |
+| `telemetry.otlp.enabled` | The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication. |
+| `telemetry.otlp.endpoint` | The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication. |
+| `metrics_sharing.endpoint` | Where the shared metrics go is set in config.yaml only, like the OTLP address: a change sends the reports elsewhere (#889). |
+| `metrics_sharing.timeout_ms` | Where the shared metrics go is set in config.yaml only, like the OTLP address: a change sends the reports elsewhere (#889). |
+| `telemetry.otlp.timeout_ms` | The OTLP exporter is for operators with a collector and is set in config.yaml; a Settings control is a follow-up with endpoint authentication. |

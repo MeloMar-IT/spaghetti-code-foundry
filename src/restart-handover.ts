@@ -158,6 +158,7 @@ export function createRestartHandover(o: RestartHandoverOptions): RestartHandove
 export async function pinLazyModules(log: (m: string) => void): Promise<void> {
   const modules = [
     () => import("./stories/local-binding.js"),
+    () => import("./containers/images.js"),
     () => import("./skill-eval/score.js"),
     () => import("./promotion/gate.js"),
     () => import("./server/health.js"),

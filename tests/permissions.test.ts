@@ -1,12 +1,15 @@
 // test-budget: an end-to-end file: one real server is started once for all 89 cases (its sign-ins, runs and flows), so the file takes about 45 s alone; splitting it would start the server again per file.
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { parse, stringify } from "yaml";
 import { userCommand } from "../src/auth/cli.js";
+import { auditPath } from "../src/auth/audit.js";
+import { reposPath } from "../src/auth/repos.js";
+import { readRunDockerAllowed } from "../src/containers/run-docker.js";
 import { parseFlow } from "../src/flow/load.js";
 import { emptyRedactor } from "../src/credentials/redact.js";
 import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
@@ -153,6 +156,7 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE monitor/mutes/:id": no("monitor/mutes/0000000000000000", 404),
   "POST monitor/retry": no("monitor/retry", 400, {}),
   "GET monitor/findings/:id": no("monitor/findings/0000000000000000", 404),
+  "GET monitor/trends": no("monitor/trends", 200),
   "POST monitor/story": no("monitor/story", 400, {}),
   "POST clean": no("clean", 200, {}),
   "GET providers": no("providers", 200),
@@ -260,6 +264,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT me/view": { path: "me/view", body: {}, user: 400, admin: 400 },
   "GET account/metrics-sharing": { path: "account/metrics-sharing", user: 200, admin: 200 },
   "PUT account/metrics-sharing": { path: "account/metrics-sharing", body: {}, user: 400, admin: 400 },
+  "GET account/mail-notifications": { path: "account/mail-notifications", user: 200, admin: 200 },
+  "PUT account/mail-notifications": { path: "account/mail-notifications", body: {}, user: 400, admin: 400 },
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
   "GET service-accounts": no("service-accounts", 200),
@@ -287,6 +293,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
+  "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
+  "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
   "POST repos/:id/safe-points/restore": { path: `repos/${UNKNOWN}/safe-points/restore`, body: { commit: "a".repeat(40), dryRun: true }, user: 404, admin: 404 },
   "POST repos/:id/preview": { path: `repos/${UNKNOWN}/preview`, body: { version: "develop" }, user: 404, admin: 404 },
@@ -393,6 +401,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404, {}),
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
+  "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
+  "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
   "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
@@ -1219,11 +1229,116 @@ describe("repositories over HTTP", () => {
   });
 });
 
+const ctl = () => ctx.config().controller;
+
+describe("the controller switch of a repository over HTTP (#1317)", () => {
+  it("is set by an admin, shows in the repository rows, and stops an approval until it is turned on again", async () => {
+    const repoId = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    addRepoWatcher(repoId, { id: "sw" });
+    const path = `/api/admin/repos/${repoId}/controller`;
+    const row = async () => ((await call(admin, "GET", "/api/admin/repos")).json() as { id: string; controller?: { on: boolean; foundryOn: boolean } }[]).find((r) => r.id === repoId)!;
+    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor, settings: () => ctl() };
+    try {
+      expect((await call(ann, "PUT", path, { on: false })).status).toBe(403);
+      expect((await call(admin, "PUT", path, { on: "no" })).status).toBe(400);
+      expect((await call(admin, "PUT", path, [])).status).toBe(400);
+      expect((await row()).controller).toEqual({ on: true, foundryOn: true });
+      expect((await offerControllerSuggestion({ repoId, watcherId: "sw", path: "every", value: "30m", reason: "runs are late", effect: "checks more often" }, fake)).status).toBe("pending");
+      const sid = ((await call(admin, "GET", `/api/admin/controller-suggestions?repo=${repoId}`)).json() as { id: string }[])[0]!.id;
+      const shown = ((await call(admin, "POST", `/api/admin/controller-suggestions/${sid}/preview`, {})).json() as { shown: string }).shown;
+
+      const off = await call(admin, "PUT", path, { on: false });
+      expect([off.status, off.json()]).toEqual([200, { on: false, foundryOn: true }]);
+      expect((await row()).controller).toEqual({ on: false, foundryOn: true });
+      const refused = await call(admin, "POST", `/api/admin/controller-suggestions/${sid}/approve`, { shown });
+      expect([refused.status, refused.text]).toEqual([409, expect.stringContaining("off for this repository")]);
+      expect(listRepoWatchers().find((w) => w.id === "sw")!.every).not.toBe("30m");
+
+      expect((await call(admin, "PUT", path, { on: true })).status).toBe(200);
+      expect((await call(admin, "POST", `/api/admin/controller-suggestions/${sid}/approve`, { shown })).status).toBe(200);
+      expect(listRepoWatchers().find((w) => w.id === "sw")!.every).toBe("30m");
+    } finally {
+      removeRepoWatcher(repoId, "sw", { by: "test" });
+    }
+  });
+});
+
+describe("the Docker-for-tests switch of a repository over HTTP (#1240)", () => {
+  it("is set by an admin with an audit line, shows the effective state in the rows, and covers every record of the repository", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = (id: string) => `/api/admin/repos/${id}/run-docker`;
+    const rows = async () => (await call(admin, "GET", "/api/admin/repos")).json() as { id: string; url: string; runDocker?: { on: boolean } }[];
+    const on = async (id: string) => (await rows()).find((r) => r.id === id)?.runDocker?.on;
+    const audits = () => readFileSync(auditPath(), "utf8").split("\n").filter((l) => l.includes("Docker for tests"));
+    // an old install can hold a second record of the same repository: write it next to the first
+    const file = reposPath();
+    const original = readFileSync(file, "utf8");
+    const parsed = JSON.parse(original) as { repos: { id: string; owner: string; url: string }[] };
+    const twin = { ...parsed.repos.find((r) => r.id === mine)!, id: randomUUID(), owner: randomUUID() };
+    writeFileSync(file, JSON.stringify({ ...parsed, repos: [...parsed.repos, twin] }));
+    try {
+      expect((await call(ann, "PUT", path(mine), { on: true })).status).toBe(403);
+      for (const bad of [{ on: "yes" }, {}, []]) expect((await call(admin, "PUT", path(mine), bad)).status).toBe(400);
+      expect(await on(mine)).toBe(false);
+      const before = audits().length;
+      const turned = await call(admin, "PUT", path(mine), { on: true });
+      expect([turned.status, turned.json()]).toEqual([200, { on: true }]);
+      expect(audits()).toHaveLength(before + 1);
+      expect((await call(admin, "PUT", path(mine), { on: true })).status).toBe(200);
+      expect(audits()).toHaveLength(before + 1); // unchanged: no new line
+      // one record of the repository is allowed: both rows say on
+      expect([await on(mine), await on(twin.id)]).toEqual([true, true]);
+      // turning off through the other record removes the first one too
+      expect((await call(admin, "PUT", path(twin.id), { on: false })).json()).toEqual({ on: false });
+      expect([await on(mine), await on(twin.id)]).toEqual([false, false]);
+      expect(readRunDockerAllowed().size).toBe(0);
+    } finally {
+      writeFileSync(file, original);
+    }
+  });
+});
+
+describe("the own run image of a repository over HTTP (#1464)", () => {
+  const REF = `example.invalid/me/java-run:1@sha256:${"a".repeat(64)}`;
+  it("is named by its owner, only as a digest, and allowed only by an administrator's config", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = `/api/repos/${mine}/run-image`;
+    const view = async (who: TestSession) => (await call(who, "GET", path)).json() as { image: string | null; allowed: boolean; containers: string };
+    const config = (await call(admin, "GET", "/api/config")).json() as { containers: { allowed_images: string[] } };
+    try {
+      expect(await view(ann)).toMatchObject({ image: null, allowed: false });
+      for (const bad of [{ image: "example.invalid/me/java-run:1" }, { image: 5 }, {}, { image: REF, other: 1 }]) expect((await call(ann, "PUT", path, bad)).status).toBe(400);
+      const put = await call(ann, "PUT", path, { image: REF });
+      expect([put.status, put.json()]).toMatchObject([200, { image: REF, allowed: false, base: null }]);
+      expect((await call(bob, "GET", path)).status).toBe(404);
+      expect((await call(bob, "PUT", path, { image: null })).status).toBe(404);
+      expect((await view(admin)).image).toBe(REF);
+      // a user cannot allow it; the list is unchanged
+      const denied = await call(ann, "PUT", "/api/config", { ...config, containers: { ...config.containers, allowed_images: [REF] } });
+      expect(denied.status).toBe(403);
+      expect((await view(ann)).allowed).toBe(false);
+      // only digests are accepted in the list
+      const loose = await call(admin, "PUT", "/api/config", { ...config, containers: { ...config.containers, allowed_images: ["example.invalid/me/java-run:1"] } });
+      expect(loose.status).toBe(400);
+      // an administrator allows it
+      const allowed = await call(admin, "PUT", "/api/config", { ...config, containers: { ...config.containers, allowed_images: [REF] } });
+      expect(allowed.status).toBe(200);
+      expect((await view(ann)).allowed).toBe(true);
+      // an administrator may clear it for any repository
+      expect((await call(admin, "PUT", path, { image: null })).json()).toMatchObject({ image: null, allowed: false });
+      expect(readFileSync(auditPath(), "utf8")).toContain("run image: ");
+    } finally {
+      await call(admin, "PUT", "/api/config", config);
+      await call(admin, "PUT", path, { image: null });
+    }
+  });
+});
+
 describe("suggestions of the controller over HTTP (#1316)", () => {
   it("approves a persisted suggestion through the real checks, refuses a stale shown and keeps a dismissal on disk", async () => {
     const repoId = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
     addRepoWatcher(repoId, { id: "sugg" });
-    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor };
+    const fake = { checksFor: async () => ({ describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined }), redactor: emptyRedactor, settings: () => ctl() };
     const offer = (value: string) => offerControllerSuggestion({ repoId, watcherId: "sugg", path: "every", value, reason: "runs are late", effect: "checks more often" }, fake);
     const sugg = (path = "") => `/api/admin/controller-suggestions${path}`;
     try {

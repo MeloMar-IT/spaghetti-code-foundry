@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ControllerSettings } from "../src/config.js";
+import { LEDGER_MAX, controllerChangesPath, controllerOffPath, setRepoController } from "../src/repos/controller-limits.js";
 import { auditPath } from "../src/auth/audit.js";
 import { emptyRedactor, makeRedactor } from "../src/credentials/redact.js";
 import { REASON_MAX, listSettingBackups } from "../src/repos/setting-backups.js";
@@ -19,13 +21,14 @@ let saved: string | undefined;
 const checks: ControllerChecks = { describe: () => ({}), rules: { read: undefined, flowVars: () => ({}) }, flowError: () => undefined, local: false, references: () => undefined };
 const backups = () => listSettingBackups({}, storedEntryOf());
 const m = (counted: number, failures: number, waitMs: number): OutcomeMeasure => ({ counted, failures, waitMs });
+let settings: ControllerSettings;
 const audit = vi.fn<(by: string, repoId: string, lines: string[]) => void>();
 const onSaved = vi.fn<() => void>();
 
 async function applyChange(): Promise<{ id: string; at: number }> {
   const out = await applyControllerChange(
     { repoId: repo, watcherId: "w1", path: "vars.test_slots", value: "3", reason: "tests were slow" },
-    { checksFor: async () => checks, audit: () => undefined, redactor: emptyRedactor },
+    { checksFor: async () => checks, audit: () => undefined, redactor: emptyRedactor, settings: () => settings },
   );
   if (out.status !== "applied" || !out.backupId) throw new Error(`not applied: ${JSON.stringify(out)}`);
   return { id: out.backupId, at: Date.parse(backups()[0]!.at) };
@@ -35,12 +38,13 @@ async function applyChange(): Promise<{ id: string; at: number }> {
 const fake = (at: number, before: OutcomeMeasure, after: OutcomeMeasure) =>
   vi.fn(async (q: MeasureQuery) => (q.to.getTime() <= at ? before : after));
 const run = (id: string, at: number, measure: RollbackDeps["measure"], o: Partial<RollbackDeps> = {}, days = 2) =>
-  reviewControllerChange(id, { measure, now: () => new Date(at + days * DAY), audit, onSaved, redactor: emptyRedactor, ...o });
+  reviewControllerChange(id, { measure, now: () => new Date(at + days * DAY), audit, onSaved, redactor: emptyRedactor, settings: () => settings, ...o });
 
 beforeEach(() => {
   saved = process.env.FACTORY_HOME;
   home = mkdtempSync(join(tmpdir(), "controller-rollback-"));
   process.env.FACTORY_HOME = home;
+  settings = { enabled: true, per_day: 1000, same_setting_hours: 1, max_factor: 1000 };
   audit.mockReset();
   onSaved.mockReset();
   addRepoWatcher(repo, { id: "w1", vars: { keep: "1" } });
@@ -160,7 +164,7 @@ describe("reviewControllerChange", () => {
   it("refuses a time in the future", async () => {
     const { id, at } = await applyChange();
     const measure = vi.fn(async () => m(10, 9, 0));
-    const out = await reviewControllerChange(id, { measure, now: () => new Date(at - DAY), audit, redactor: emptyRedactor });
+    const out = await reviewControllerChange(id, { measure, now: () => new Date(at - DAY), audit, redactor: emptyRedactor, settings: () => settings });
     expect(out.status).toBe("refused");
     expect(measure).not.toHaveBeenCalled();
   });
@@ -217,7 +221,7 @@ describe("reviewControllerChange", () => {
   it("the default writer writes to the audit file, and warns when it cannot", async () => {
     const { id, at } = await applyChange();
     const measure = fake(at, m(10, 0, 0), m(10, 5, 0));
-    const ok = await reviewControllerChange(id, { measure, now: () => new Date(at + 2 * DAY), redactor: emptyRedactor });
+    const ok = await reviewControllerChange(id, { measure, now: () => new Date(at + 2 * DAY), redactor: emptyRedactor, settings: () => settings });
     expect(ok.status).toBe("rolled-back");
     expect(readFileSync(auditPath(), "utf8")).toContain("rolled back");
   });
@@ -225,7 +229,7 @@ describe("reviewControllerChange", () => {
   it("warns when the audit file is a folder", async () => {
     const { id, at } = await applyChange();
     mkdirSync(auditPath(), { recursive: true });
-    const out = await reviewControllerChange(id, { measure: fake(at, m(10, 0, 0), m(10, 5, 0)), now: () => new Date(at + 2 * DAY), redactor: emptyRedactor });
+    const out = await reviewControllerChange(id, { measure: fake(at, m(10, 0, 0), m(10, 5, 0)), now: () => new Date(at + 2 * DAY), redactor: emptyRedactor, settings: () => settings });
     rmSync(auditPath(), { recursive: true, force: true });
     expect(out).toMatchObject({ status: "rolled-back", warning: expect.stringContaining("audit") });
     expect(listRepoWatchers()[0]!.vars).toEqual({ keep: "1" });
@@ -237,10 +241,58 @@ describe("reviewControllerChange", () => {
     updateRepoWatcher(repo, "w1", { vars: { keep: "1", test_slots: secret } }, checks);
     const { id, at } = await applyChange();
     const redactor = makeRedactor([secret]);
-    const out = await reviewControllerChange(id, { measure: fake(at, m(10, 0, 0), m(10, 5, 0)), now: () => new Date(at + 2 * DAY), redactor });
+    const out = await reviewControllerChange(id, { measure: fake(at, m(10, 0, 0), m(10, 5, 0)), now: () => new Date(at + 2 * DAY), redactor, settings: () => settings });
     expect(out.status, JSON.stringify(out)).toBe("rolled-back");
     expect(JSON.stringify(out)).not.toContain(secret);
     expect(readFileSync(auditPath(), "utf8")).not.toContain(secret);
+  });
+
+  const ledger = () => (JSON.parse(readFileSync(controllerChangesPath(), "utf8")) as { changes: { kind: string; path: string; watcherId: string }[] }).changes;
+
+  it("writes a cooldown entry for each rolled-back setting before it undoes the change", async () => {
+    const { id, at } = await applyChange();
+    const out = await run(id, at, fake(at, m(10, 0, 0), m(10, 5, 0)));
+    expect(out.status).toBe("rolled-back");
+    expect(ledger().filter((e) => e.kind === "rollback")).toEqual([expect.objectContaining({ path: "vars.test_slots", watcherId: "w1" })]);
+  });
+
+  it("refuses and changes nothing when the cooldown cannot be written (fails closed)", async () => {
+    const { id, at } = await applyChange();
+    writeFileSync(controllerChangesPath(), "not json");
+    const out = await run(id, at, fake(at, m(10, 0, 0), m(10, 5, 0)));
+    expect(out).toMatchObject({ status: "refused", why: expect.stringContaining("nothing is changed") });
+    expect(listRepoWatchers()[0]!.vars).toEqual({ keep: "1", test_slots: "3" });
+  });
+
+  it("rolls back while the limits ledger is full", async () => {
+    const { id, at } = await applyChange();
+    const full = Array.from({ length: LEDGER_MAX }, (_, i) => ({ id: `e${i}`, at: new Date(at).toISOString(), repoId: "other", watcherId: `w${i}`, path: "every", kind: "change" }));
+    writeFileSync(controllerChangesPath(), JSON.stringify({ version: 1, changes: full }));
+    const out = await run(id, at, fake(at, m(10, 0, 0), m(10, 5, 0)));
+    expect(out.status).toBe("rolled-back");
+    expect(listRepoWatchers()[0]!.vars).toEqual({ keep: "1" });
+  });
+
+  it("is refused with the repository off: nothing is measured or rolled back", async () => {
+    const { id, at } = await applyChange();
+    setRepoController(repo, false);
+    const measure = fake(at, m(10, 0, 0), m(10, 5, 0));
+    const out = await run(id, at, measure);
+    expect(out).toMatchObject({ status: "refused", why: "the controller is off for this repository" });
+    expect(measure).not.toHaveBeenCalled();
+    expect(listRepoWatchers()[0]!.vars).toEqual({ keep: "1", test_slots: "3" });
+    expect(existsSync(controllerOffPath())).toBe(true);
+  });
+
+  it("is refused when the Foundry switch goes off while the measure runs", async () => {
+    const { id, at } = await applyChange();
+    const measure = vi.fn(async (q: MeasureQuery) => {
+      settings = { ...settings, enabled: false };
+      return q.to.getTime() <= at ? m(10, 0, 0) : m(10, 5, 0);
+    });
+    const out = await run(id, at, measure);
+    expect(out).toMatchObject({ status: "refused", why: expect.stringContaining("whole Foundry") });
+    expect(listRepoWatchers()[0]!.vars).toEqual({ keep: "1", test_slots: "3" });
   });
 
   it("cleans the reason to one short line", async () => {

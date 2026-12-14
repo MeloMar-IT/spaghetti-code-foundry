@@ -80,6 +80,15 @@ describe("Dockerfile", () => {
     expect(names.filter((n) => SECRETISH.test(n))).toEqual([]);
   });
 
+  it("holds no Claude Code and carries the licence labels and notices", () => {
+    expect(all.flat().filter((l) => /claude|anthropic/i.test(l))).toEqual([]);
+    expect(lastText).toContain('org.opencontainers.image.licenses="FSL-1.1-MIT"');
+    expect(lastText).toContain('com.spaghetti-code-foundry.licenses="/usr/share/licenses/scf"');
+    const notices = last.findIndex((l) => l.startsWith("RUN ") && l.includes("--mount=type=bind,source=images/run/notices.sh") && l.endsWith("notices.sh server"));
+    expect(notices).toBeGreaterThan(-1);
+    expect(notices).toBeLessThan(last.findIndex((l) => l.startsWith("USER ")));
+  });
+
   it("starts through tini", () => {
     expect(lastText).toMatch(/ENTRYPOINT \["\/usr\/bin\/tini", "--", "scf"\]/);
   });
@@ -141,13 +150,15 @@ describe("compose.yaml", () => {
   });
 
   it("names the image by tag, never latest", () => {
-    expect(svc?.image).toMatch(/^ghcr\.io\/melomar-it\/spaghetti-code-foundry:/);
+    // built locally (#1461) from the published image of the same tag, plus Claude Code
+    expect(svc?.image).toMatch(/^scf-server:\$\{SCF_IMAGE_TAG/);
     expect(svc?.image).not.toMatch(/:latest$/);
+    expect(read("images/local/server.Dockerfile")).toMatch(/^FROM ghcr\.io\/melomar-it\/spaghetti-code-foundry:\$\{SCF_IMAGE_TAG\}$/m);
   });
 });
 
 describe("image workflow", () => {
-  interface Step { name?: string; run?: string; if?: string; with?: Record<string, unknown>; uses?: string }
+  interface Step { name?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, unknown>; uses?: string }
   const wf = parse(read(".github/workflows/image.yml")) as {
     on: { push: { tags: string[] } };
     permissions: Record<string, string>;
@@ -183,12 +194,92 @@ describe("image workflow", () => {
     expect(smoke).toMatch(/-p 127\.0\.0\.1:4777:4777/);
   });
 
+  describe("smoke test chain (#1416)", () => {
+    const stepOf = () => job.steps.find((s) => s.name === "Smoke test") as Step & { "timeout-minutes"?: number };
+    const smoke = () => stepOf().run ?? "";
+
+    it("checks setup through the published port, in order", () => {
+      const s = smoke();
+      const at = ['"setupNeeded":true', "/api/setup", '= 201', '"setupNeeded":false'].map((p) => s.indexOf(p));
+      expect(at.every((i) => i >= 0)).toBe(true);
+      expect([...at].sort((a, b) => a - b)).toEqual(at);
+      expect(s).toContain("container: requests from");
+    });
+
+    it("runs the peer check in a named second container with the script mounted read-only", () => {
+      const line = smoke().split("\n").find((l) => l.includes("--name scf-smoke-peer")) ?? "";
+      expect(line).toMatch(/^\s*timeout -k \d+ \d+ docker run /);
+      expect(line).toContain("scripts/image-peer-check.mjs:/tmp/peer-check.mjs:ro");
+      expect(smoke()).toContain("--entrypoint node scf:smoke /tmp/peer-check.mjs");
+    });
+
+    it("bounds startup and cleanup", () => {
+      const s = smoke();
+      expect(stepOf()["timeout-minutes"]).toBeGreaterThan(0);
+      const cleanup = /cleanup\(\) \{([\s\S]*?)\n\s*\}/.exec(s)?.[1] ?? "";
+      expect(cleanup).toContain("scf-smoke-peer");
+      expect(cleanup).toContain("scf-smoke ");
+      expect(cleanup).toContain("volume rm -f scf-smoke-data");
+      expect(s.indexOf("trap cleanup EXIT")).toBeGreaterThan(0);
+      expect(s.indexOf("trap cleanup EXIT")).toBeLessThan(s.indexOf("docker run -d"));
+      const lines = s.split("\n").map((l) => l.trim());
+      const curls = lines.filter((l) => /(^|[ (])curl /.test(l));
+      expect(curls.length).toBeGreaterThanOrEqual(4);
+      expect(curls.filter((l) => !l.includes("--max-time"))).toEqual([]);
+      const docker = lines.filter((l) => /(^|[ (])docker (run|inspect|logs|exec|stop|rm)\b/.test(l) && !l.startsWith("#"));
+      expect(docker.filter((l) => !/timeout -k \d+ \d+ docker /.test(l))).toEqual([]);
+    });
+
+    it("uses a random password that is never printed", () => {
+      const s = smoke();
+      expect(s).toContain("pw=$(openssl rand -hex 16)");
+      expect(s).not.toMatch(/echo[^\n]*\$pw/);
+      expect(s.split("\n").filter((l) => l.includes("$pw")).length).toBe(1);
+    });
+  });
+
   it("guards against replacing a published tag before pushing", () => {
     expect(job.steps.some((s) => /imagetools inspect/.test(s.run ?? ""))).toBe(true);
-    const push = job.steps.find((s) => s.with?.push === true);
+    const push = job.steps.find((s) => s.name === "Push");
     expect(push?.if).toMatch(/guard\.outputs\.exists != 'true'/);
-    expect(String(push?.with?.platforms)).toContain("linux/arm64");
-    expect(push?.with?.tags).toBe("${{ env.IMAGE }}:${{ steps.v.outputs.version }}");
+    expect(push?.uses).toBeUndefined();
+    expect(push?.run).toContain("skopeo copy --all --preserve-digests");
+    expect(push?.run).toContain('"docker://$IMAGE:$VERSION"');
+  });
+
+  it("builds both platforms into a local registry, then checks and scans both before the push", () => {
+    const names = job.steps.map((s) => s.name ?? "");
+    const build = job.steps.find((s) => s.name?.startsWith("Build"));
+    expect(String(build?.with?.platforms)).toBe("linux/amd64,linux/arm64");
+    expect(build?.with?.tags).toBe("localhost:5000/scf-server:candidate");
+    const push = names.indexOf("Push");
+    for (const n of ["Check what the image holds", "Scan"]) {
+      const s = job.steps.find((x) => x.name === n);
+      expect(names.indexOf(n), n).toBeGreaterThan(names.indexOf(build?.name ?? ""));
+      expect(names.indexOf(n), n).toBeLessThan(push);
+      expect(s?.if, n).toMatch(/guard\.outputs\.exists != 'true'/);
+      expect(s?.run, n).toContain("$PLATFORMS");
+      expect(s?.run, n).toContain("exit $failed");
+    }
+    const check = job.steps.find((s) => s.name === "Check what the image holds");
+    expect(check?.run).toContain('IMAGE_NAME="server $p" node scripts/image-contents.mjs');
+    expect(job.env.PLATFORMS).toBe("linux/amd64 linux/arm64");
+    const scan = job.steps.find((s) => s.name === "Scan");
+    expect(scan?.run).toContain("node scripts/image-publish.mjs scan");
+    expect(job.env.TRIVY_IMAGE).toMatch(/:\d+\.\d+\.\d+$/);
+  });
+
+  it("does not smoke-test Claude Code", () => {
+    const smoke = job.steps.find((s) => s.name === "Smoke test")?.run ?? "";
+    expect(smoke).toContain('"git --version" "gh --version" "codex --version"');
+    expect(smoke).not.toContain("claude");
+  });
+
+  it("uses the token only in the env of the login step", () => {
+    const withSecret = job.steps.filter((s) => JSON.stringify(s).includes("secrets."));
+    expect(withSecret.map((s) => s.name)).toEqual(["Log in to GHCR"]);
+    expect(withSecret[0]?.env?.REGISTRY_TOKEN).toBe("${{ secrets.GITHUB_TOKEN }}");
+    expect(Object.keys(job.env).filter((k) => /TOKEN/.test(k))).toEqual([]);
   });
 
   it("publishes to the project image name", () => {

@@ -12,7 +12,7 @@ export interface WordFacts {
   releaseAt?: string;
   /** Issue numbers a dependency waits for; "owner/name#12" for an issue of another repository. */
   blockers?: (number | string)[];
-  /** `dependency`: issues of other repositories it waits for that were closed as not planned ("owner/name#12"). */
+  /** `dependency`: issues it waits for that were closed as not planned ("owner/name#12"). */
   dropped?: string[];
   /** `dependency`: issues of other repositories it waits for whose repository has no sign-in of its own. */
   unread?: string[];
@@ -79,7 +79,7 @@ const GLOSSARY: Record<NextKind, Words> = {
     help: (f) => (f.unread?.length
       ? `It needs ${f.unread.join(", ")}, and the Foundry may not read it because that repository has no sign-in of its own. Give the repository a sign-in under My repositories, or take it out of Depends on once it is done, and the story goes on.`
       : f.dropped?.length
-      ? `It needs ${f.dropped.join(", ")}, and that was closed as not planned, so it never gets done. Reopen it, or take it out of Depends on, and the story goes on.`
+      ? `It needs ${f.dropped.join(", ")}, and that was closed as not planned, so it never counts as done. Reopen it, close it as completed, or change the dependency, and the story goes on.`
       : `It needs ${list(f)} to be done first. Nothing to do — it starts by itself after that.`),
   },
   red_base: {
@@ -161,7 +161,7 @@ const GLOSSARY: Record<NextKind, Words> = {
   starting: { status: "starting soon", help: "Nothing is in the way, it only waits for the watcher's next check. Nothing to do — it starts by itself." },
   budget_first: { status: "waiting — reliability work goes first", help: "A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override." },
   bug_first: { status: "waiting — a bug story goes first", help: "A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that." },
-  capped: { status: "waiting — fewer runs at once for now", help: "A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near. Nothing to do — it starts by itself when the cap is lifted." },
+  capped: { status: "waiting — fewer runs at once for now", help: "A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near, or this computer has room for fewer run containers. Nothing to do — it starts by itself when there is room." },
   decision: { status: "waits for your decision", help: "Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself." },
   held_unknown: { status: "held, reason unknown", help: "The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page." },
   queued: { status: "queued", help: "It waits in the queue until a run finishes. Nothing to do — it starts by itself." },

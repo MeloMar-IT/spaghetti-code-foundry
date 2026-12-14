@@ -1,16 +1,18 @@
+// test-budget: the file runs about 20 s alone, mostly the cases that write run folders and evidence files (SloInputCache); the detector cases are unit tests.
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
+import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
 import type { LowTarget } from "../src/reliability/budget.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
-import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
+import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { emitRunMeasured } from "../src/monitor/measures.js";
@@ -91,14 +93,39 @@ describe("evidence-finalization", () => {
 });
 
 describe("step-latency-p95", () => {
-  const five = (last: number, over: Partial<StepVisit> = {}) => measured({ visits: [50, 50, 50, 50, last].map((m) => visit({ durationMs: m * MIN, ...over })) });
+  const five = (last: number, over: Partial<StepVisit> = {}) => measured({ visits: [50, 50, 50, last, last].map((m) => visit({ durationMs: m * MIN, ...over })) });
+  const many = (mins: number[]) => measured({ visits: mins.map((m) => visit({ durationMs: m * MIN })) });
   it("finds a p95 above the limit, not at it", () => {
     const f = find("step-latency-p95", { measures: [five(61)] });
     expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ fingerprint: "step-latency-p95|acme/app|issue-gitflow|build", severity: "minor", about: "foundry", repo: "acme/app", evidence: { counts: { visits: 5, p95_minutes: 61 } } });
+    expect(f[0]).toMatchObject({ fingerprint: "step-latency-p95|acme/app|issue-gitflow|build", severity: "minor", about: "foundry", repo: "acme/app", evidence: { counts: { visits: 5, slow_visits: 2, p95_minutes: 61 } } });
     expect(find("step-latency-p95", { measures: [five(60)] })).toEqual([]);
   });
+  it("does not report one slow visit among 19 (#1443)", () => {
+    expect(find("step-latency-p95", { measures: [many([...Array<number>(18).fill(20), 60.5])] })).toEqual([]);
+  });
+  it("reports two slow visits, with the count in the evidence", () => {
+    const f = find("step-latency-p95", { measures: [many([...Array<number>(17).fill(20), 61, 61])] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "step-latency-p95|acme/app|issue-gitflow|build", evidence: { counts: { visits: 19, slow_visits: 2, p95_minutes: 61, slowest_minutes: 61 } } });
+  });
+  it("reports one slow visit when min_visits is 1", () => {
+    const config = withConfig({ step_latency_p95: { min_visits: 1 } });
+    const f = find("step-latency-p95", { measures: [many([90])], config });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ visits: 1, slow_visits: 1 });
+  });
+  it("does not report a p95 at the limit, even with two slow visits", () => {
+    expect(find("step-latency-p95", { measures: [many([...Array<number>(38).fill(20), 90, 90])] })).toEqual([]);
+  });
+  it("does not count a visit exactly at the limit as slow", () => {
+    expect(find("step-latency-p95", { measures: [many([...Array<number>(17).fill(20), 60, 61])] })).toEqual([]);
+  });
+  it("says in its threshold that two visits must be above the limit", () => {
+    expect(detectorInfo(config).find((d) => d.name === "step-latency-p95")!.slo!.threshold).toContain("with at least 2 above it");
+  });
   it("needs the least visits, and only counts visits in the window", () => {
+    expect(find("step-latency-p95", { measures: [five(90)] })).toHaveLength(1);
     expect(find("step-latency-p95", { measures: [measured({ visits: five(90).visits.slice(1) })] })).toEqual([]);
     const old = five(90);
     old.visits[0]!.at = at(25 * HOUR);
@@ -181,6 +208,17 @@ describe("repeated-tool-denial", () => {
   it("makes nothing from missing data", () => {
     expect(find("repeated-tool-denial")).toEqual([]);
   });
+  it("names the steps and flows, unique, sorted and at most 5", () => {
+    const run = (flow: string, ids: string[]) => measured({ flow, toolDenials: ids.map((step) => denial({ step })) });
+    const [f] = find("repeated-tool-denial", { measures: [run("z", ["f", "e", "d", "c"]), run("a", ["b", "a", "a"])] });
+    expect(f!.fingerprint).toBe("repeated-tool-denial|acme/app|Bash");
+    expect(f!.evidence.steps).toEqual(["a", "b", "c", "d", "e"]);
+    expect(f!.evidence.flows).toEqual(["a", "z"]);
+  });
+  it("has no steps key when no denial names a step", () => {
+    const [f] = find("repeated-tool-denial", { measures: [1, 2, 3].map(() => measured({ toolDenials: [denial()] })) });
+    expect(f!.evidence).not.toHaveProperty("steps");
+  });
   it("names the tool before the colon", () => {
     expect(deniedTool("Bash: mkdir out")).toBe("Bash");
     expect(deniedTool("Read")).toBe("Read");
@@ -191,27 +229,45 @@ describe("repeated-tool-denial", () => {
 describe("abnormal-output", () => {
   const samples = (tokens: number[], over: Partial<StepVisit> = {}) => measured({ visits: tokens.map((t) => visit({ tokensOut: t, ...over })) });
   const base = [4000, 4000, 4000, 4000, 4000];
-  it("finds a visit above factor × median and above the least tokens", () => {
-    const f = find("abnormal-output", { measures: [samples([...base, 25000])] });
+  it("finds a step with 2 visits above factor × median and above the least tokens", () => {
+    const f = find("abnormal-output", { measures: [samples([...base, 25000, 25000])] });
     expect(f).toHaveLength(1);
-    expect(f[0]).toMatchObject({ fingerprint: "abnormal-output|acme/app|issue-gitflow|build", severity: "minor", about: "project", repo: "acme/app", evidence: { counts: { visits: 1, largest_tokens: 25000, median_tokens: 4000 } } });
-    expect(find("abnormal-output", { measures: [samples([...base, 20000])] })).toEqual([]);
+    expect(f[0]).toMatchObject({ fingerprint: "abnormal-output|acme/app|issue-gitflow|build", severity: "minor", about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 25000, median_tokens: 4000 } } });
+    expect(find("abnormal-output", { measures: [samples([...base, 20000, 20000])] })).toEqual([]);
+    expect(find("abnormal-output", { measures: [samples([...base, 25000, 20000])] })).toEqual([]);
+  });
+  it("does not report one large visit, as for address_review_1 in #1477", () => {
+    const one = [10107, 10107, 10107, 10107, 10107, 50827];
+    expect(find("abnormal-output", { measures: [samples(one, { step: "address_review_1" })] })).toEqual([]);
+    const f = find("abnormal-output", { measures: [samples([...one, 50827], { step: "address_review_1" })] });
+    expect(f).toHaveLength(1);
+    expect(f[0]).toMatchObject({ fingerprint: "abnormal-output|acme/app|issue-gitflow|address_review_1", severity: "minor", about: "project", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107 } } });
   });
   it("needs more than the least tokens, enough samples and the window", () => {
-    expect(find("abnormal-output", { measures: [samples([1000, 1000, 1000, 1000, 1000, 15000])] })).toEqual([]);
-    expect(find("abnormal-output", { measures: [samples([4000, 4000, 4000, 25000])] })).toEqual([]);
-    const old = samples([...base, 25000]);
+    expect(find("abnormal-output", { measures: [samples([1000, 1000, 1000, 1000, 1000, 15000, 15000])] })).toEqual([]);
+    const few = withConfig({ abnormal_output: { min_samples: 8 } });
+    expect(find("abnormal-output", { config: few, measures: [samples([...base, 25000, 25000])] })).toEqual([]);
+    expect(find("abnormal-output", { config: few, measures: [samples([...base, 4000, 25000, 25000])] })).toHaveLength(1);
+    const old = samples([...base, 25000, 25000]);
     old.visits[5]!.at = at(25 * HOUR);
     expect(find("abnormal-output", { measures: [old] })).toEqual([]);
   });
   it("ignores visits without tokens, takes the median across repositories and reports per repository", () => {
-    const m = samples([...base, 25000]);
+    const m = samples([...base, 25000, 25000]);
     m.visits.push(visit({ tokensOut: undefined }));
     expect(find("abnormal-output", { measures: [m] })).toHaveLength(1);
-    const a = samples([4000, 4000, 4000]);
-    const b = measured({ repo: "acme/other", visits: [4000, 4000, 25000].map((t) => visit({ tokensOut: t, repo: "acme/other" })) });
-    const f = find("abnormal-output", { measures: [a, b] });
+    const other = (tokens: number[]) => measured({ repo: "acme/other", visits: tokens.map((t) => visit({ tokensOut: t, repo: "acme/other" })) });
+    expect(find("abnormal-output", { measures: [samples([4000, 4000, 4000, 25000]), other([4000, 4000, 25000])] })).toEqual([]);
+    const f = find("abnormal-output", { measures: [samples([4000, 4000, 4000]), other([4000, 25000, 25000])] });
     expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/other|issue-gitflow|build"]);
+  });
+  it("says in its threshold and description that it needs 2 visits in one repository", () => {
+    const info = detectorInfo(config).find((d) => d.name === "abnormal-output");
+    expect(info?.slo?.threshold).toContain("in at least 2 visits in one repository");
+    const d = SLO_DETECTORS.find((x) => x.name === "abnormal-output")?.description ?? "";
+    expect(d).toContain("At least 2 visits");
+    expect(d.length).toBeLessThanOrEqual(240);
+    expect(d.split(/\. /)).toHaveLength(2);
   });
   it("makes nothing from missing data", () => {
     expect(find("abnormal-output")).toEqual([]);
@@ -376,6 +432,82 @@ describe("files", () => {
       expect(find("evidence-finalization", { evidence: out.evidence })[0]!.evidence.counts).toMatchObject({ runs: 3, no_manifest: 3 });
     });
 
+    const measure = async (over: object) => {
+      const r = makeRun({ history: [rec(over)] as never }, []);
+      return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures[0]!.visits[0]!;
+    };
+
+    it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {
+      const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, pausedMs: 10 * MIN });
+      expect(v.durationMs).toBe(60 * MIN);
+      expect(v.at).toBe(at(10 * MIN));
+    });
+
+    it("ignores unusable waits and never goes below 0", async () => {
+      expect((await measure({ durationMs: 5 * MIN, slotWaitMs: -5 })).durationMs).toBe(5 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, slotWaitMs: "x" })).durationMs).toBe(5 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, slotWaitMs: 9 * MIN })).durationMs).toBe(0);
+      expect((await measure({ durationMs: 5 * MIN })).durationMs).toBe(5 * MIN);
+    });
+
+    it("does not report run_tests visits that are long only because they waited (#1440)", async () => {
+      const build = async (waits: object) => {
+        const history = [1, 2, 3, 4, 5].map((n) => rec({ id: "run_tests", visit: n, startedAt: iso(at(150 * MIN)), durationMs: 120 * MIN, ...waits }));
+        const r = makeRun({ history: history as never }, []);
+        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+      };
+      expect(find("step-latency-p95", { measures: await build({ slotWaitMs: 70 * MIN }) })).toEqual([]);
+      expect(find("step-latency-p95", { measures: await build({ pausedMs: 70 * MIN }) })).toEqual([]);
+      const f = find("step-latency-p95", { measures: await build({}) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+    });
+
+    const buildVisits = async (specs: object[]) => {
+      const history = specs.map((s, i) => rec({ id: "run_tests_1", visit: i + 1, startedAt: iso(at(150 * MIN)), durationMs: 120 * MIN, ...s }));
+      const r = makeRun({ history: history as never }, []);
+      return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+    };
+    const minutesOf = (measures: Awaited<ReturnType<typeof buildVisits>>) => measures.flatMap((m) => m.visits.map((v) => Math.round((v.durationMs ?? -1) / MIN)));
+
+    it("judges run_tests_1 visits per full test run (#1474)", async () => {
+      const specs = (runs: object | undefined) => [50, 50, 50, 120, 120].map((m, i) => ({ durationMs: m * MIN, ...(i >= 3 && runs ? { testRuns: runs } : {}) }));
+      expect(find("step-latency-p95", { measures: await buildVisits(specs({ full: 3 })) })).toEqual([]);
+      for (const none of [{ full: 1 }, undefined]) {
+        const f = find("step-latency-p95", { measures: await buildVisits(specs(none)) });
+        expect(f).toHaveLength(1);
+        expect(f[0]!.fingerprint).toBe("step-latency-p95|acme/app|issue-gitflow|run_tests_1");
+        expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 2, p95_minutes: 120, slowest_minutes: 120 });
+      }
+      const missing = specs({ full: 3 }).map((s) => ({ ...s, testRunsMissing: true }));
+      expect(find("step-latency-p95", { measures: await buildVisits(missing) })).toEqual([]);
+    });
+
+    it("measures a visit with an unknown or bad test count on its whole working time (#1474)", async () => {
+      const bad = [{}, { testRuns: {} }, { testRuns: { below: 3 } }, { testRuns: { full: "3" } }, { testRuns: { full: 2.5 } }, { testRuns: { full: -1 } }];
+      expect(minutesOf(await buildVisits(bad))).toEqual(bad.map(() => 120));
+      expect(minutesOf(await buildVisits([{ testRuns: { full: 2 } }]))).toEqual([60]);
+      // an unrecorded count gives no time sample at all; a failed visit keeps its whole time
+      const unrecorded = await buildVisits([{ testRuns: { full: 3 }, testRunsMissing: true }]);
+      expect(unrecorded[0]!.visits.map((v) => v.durationMs)).toEqual([undefined]);
+      expect(minutesOf(await buildVisits([{ ok: false, testRunsMissing: true }]))).toEqual([120]);
+    });
+
+    it("leaves out slot waits before it divides, and keeps the real end (#1474)", async () => {
+      const m = await buildVisits([{ slotWaitMs: 30 * MIN, testRuns: { full: 2 } }]);
+      expect(minutesOf(m)).toEqual([45]);
+    });
+
+    it("keeps the whole working time of a failed visit, such as a hung rerun cut short by its limit (#1474)", async () => {
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([120]);
+      // a visit that passed after two full runs is still divided
+      expect(minutesOf(await buildVisits([{ ok: true, testRuns: { full: 2 } }]))).toEqual([60]);
+      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      const f = find("step-latency-p95", { measures: await buildVisits(hung) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+    });
+
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {
       expect(interruptedBeforeEnd({ status: "failed", reason: 123 as never })).toBe(false);
       expect(interruptedBeforeEnd({ status: "failed", reason: "interruptedX" })).toBe(false);
@@ -440,6 +572,96 @@ describe("files", () => {
       const out = await new SloInputCache().build(runs, stamps(runs), NOW, config);
       expect(out.measures.every((m) => m.toolDenials.every((d) => d.expected === undefined))).toBe(true);
       expect(find("repeated-tool-denial", { measures: out.measures })).toHaveLength(1);
+    });
+
+    const readers = { permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"] };
+    const flowOf = (step: object, defaults: object = {}) => ({ name: "f", defaults, steps: [{ id: "review_1", type: "claude", ...step }] });
+    /** Three runs, each with a failed visit of `review_1` and its refusals. */
+    const reviews = async (flowDef: unknown, denied: string[]) => {
+      const runs = [1, 2, 3].map(() => makeRun({ flowDef: flowDef as never, history: [rec({ id: "review_1", type: "claude", ok: false, denied })] as never }, []));
+      return (await new SloInputCache().build(runs, stamps(runs), NOW, config)).measures;
+    };
+    const three = ["Bash: ls", "Bash: grep -rn x src | head", "Bash: cat a"];
+
+    it("does not count lookups refused in a read-only step, also when it failed", async () => {
+      const measures = await reviews(flowOf(readers), three);
+      expect(measures[0]!.toolDenials).toMatchObject([{ tool: "Bash", count: 3, expected: 3, step: "review_1" }]);
+      expect(find("repeated-tool-denial", { measures })).toEqual([]);
+    });
+
+    it("counts a refused command of a failed read-only step that the read tools cannot replace", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf(readers), ["Bash: npm test", "Bash: ls"]) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence).toMatchObject({ counts: { denials: 3, runs: 3 }, steps: ["review_1"] });
+    });
+
+    it("counts a failed review's command that only looks like a lookup", async () => {
+      for (const command of ["find . \"-exec\" npm test \";\"", "rg \"--pre=./generate\" x", "./scripts/ls"]) {
+        const f = find("repeated-tool-denial", { measures: await reviews(flowOf(readers), [`Bash: ${command}`]) });
+        expect(f.map((x) => x.evidence.counts), command).toEqual([{ denials: 3, runs: 3 }]);
+      }
+    });
+
+    it("counts a lookup whose recorded command may be cut", async () => {
+      const cut = `Bash: grep ${"x".repeat(75)}`;
+      expect((await reviews(flowOf(readers), [cut]))[0]!.toolDenials[0]!.expected).toBeUndefined();
+    });
+
+    it("counts them when the step has a shell rule, and names the step and flow", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf({ ...readers, allowed_tools: [...readers.allowed_tools, "Bash(git log*)"] }), three) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence).toMatchObject({ steps: ["review_1"], flows: ["issue-gitflow"] });
+    });
+
+    it("counts shell refusals of a plan-mode step that is granted a Bash rule", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf({ permission_mode: "plan", allowed_tools: ["Bash(git diff*)"] }), three) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence).toMatchObject({ steps: ["review_1"] });
+    });
+
+    it("still counts other tools in a read-only step", async () => {
+      const f = find("repeated-tool-denial", { measures: await reviews(flowOf(readers), ["Edit: a.ts"]) });
+      expect(f.map((x) => x.fingerprint)).toEqual(["repeated-tool-denial|acme/app|Edit"]);
+    });
+
+    it("counts as before for a run without a usable saved flow", async () => {
+      for (const flowDef of [undefined, { steps: "x" }, flowOf({ ...readers, allowed_tools: "Read" })]) {
+        expect(find("repeated-tool-denial", { measures: await reviews(flowDef, three) })).toHaveLength(1);
+      }
+    });
+
+    it("counts a visit of a read-only step that only the evidence knows: its outcome and command are unknown", async () => {
+      const id = "20261001-140000-abcd";
+      const r = makeRun({ runId: id, flowDef: flowOf(readers) as never }, [started(0, 20, id, "review_1"), toolDenied(1, 19, id, "Bash", "review_1")]);
+      const out = await new SloInputCache().build([r], stamps([r]), NOW, config);
+      expect(out.measures[0]!.toolDenials).toMatchObject([{ tool: "Bash", count: 1, step: "review_1" }]);
+      expect(out.measures[0]!.toolDenials[0]!.expected).toBeUndefined();
+    });
+
+    it("takes a step as shell free only when its saved flow says it is read-only", () => {
+      const step = { id: "review_1" };
+      expect(shellFreeStep(flowOf(readers), step)).toBe(true);
+      expect(shellFreeStep(flowOf({ permission_mode: "plan" }), step)).toBe(true);
+      expect(shellFreeStep(flowOf({}, readers), step)).toBe(true);
+      expect(shellFreeStep(flowOf({ ...readers, allowed_tools: ["Bash"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ permission_mode: "plan", allowed_tools: ["Bash(git diff*)"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ permission_mode: "plan" }, { allowed_tools: ["Bash(git log*)"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ ...readers, allowed_tools: ["Edit"] }), step)).toBe(false);
+      expect(shellFreeStep(flowOf({ ...readers, type: "shell" }), step)).toBe(false);
+      expect(shellFreeStep(flowOf(readers), { id: "other" })).toBe(false);
+      expect(shellFreeStep(flowOf(readers), { id: "review_1", parent: "build" })).toBe(false);
+      expect(shellFreeStep(flowOf(readers), { id: "build/review_1" })).toBe(false);
+    });
+
+    it("takes odd saved flow data as not shell free", () => {
+      const odd = [undefined, null, "x", { steps: "x" }, { steps: [null] }, flowOf({ ...readers, allowed_tools: "Read" }), flowOf({ ...readers, allowed_tools: [1] }), flowOf({ permission_mode: 1 }), { ...flowOf(readers), defaults: "x" }];
+      expect(odd.map((f) => shellFreeStep(f, { id: "review_1" }))).toEqual(odd.map(() => false));
+    });
+
+    it("knows the read-only steps of the built-in issue flow", () => {
+      const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
+      const free = ["plan", "review_1", "implement", "force_split"].map((id) => shellFreeStep(flow, { id }));
+      expect(free).toEqual([true, true, false, false]);
     });
 
     it("reports refused commands of failed steps and not of steps that ended ok", async () => {

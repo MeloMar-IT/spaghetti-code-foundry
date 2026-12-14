@@ -141,6 +141,14 @@ export interface ReferenceRecord {
   reason?: string;
 }
 
+/** A step of a run container that goes on through a restart of the server (#1467). The byte counts end at a line boundary of the step log. */
+export interface KeptContainerStep {
+  requestId: string;
+  stepId: string;
+  stdoutBytes: number;
+  stderrBytes: number;
+}
+
 export interface RunSummary {
   runId: string;
   /** Set on runs whose test runs are recorded from their start; without it the test counts are not known (older runs). */
@@ -197,6 +205,12 @@ export interface RunSummary {
   retryStep?: string;
   /** The last 50 resumes (when, and the step each restarted at); the monitor reads it to find restart loops. */
   resumeLog?: { at: string; from: string }[];
+  /** When each run container was started and how long it took in ms, the last 50 (#1451). */
+  containerStarts?: { at: string; ms: number }[];
+  /** #1462: the image of the first run container (name and Docker's image id). Later containers of the run use it while Docker has it. Absent on older runs. */
+  containerImage?: { ref: string; id: string };
+  /** Set only while a run that a restart interrupted waits for its resume (#1467): the step that goes on in the run container, and the bytes of its output already in the step log. */
+  containerStep?: KeptContainerStep;
   /** Process that last started or resumed the run. */
   pid?: number;
   /** When the top-level step in `state.next` started; only while that step runs. */
@@ -1230,7 +1244,7 @@ export const RUN_IN_ARCHIVE = "RUN_IN_ARCHIVE: this run was moved to runs-archiv
 export const runsArchiveDir = (runsDir: string): string => join(dirname(runsDir), RUNS_ARCHIVE_DIR);
 
 /** The archive folder when it is a real folder (a link is never followed), else undefined. */
-function runsArchiveIn(runsDir: string): string | undefined {
+export function runsArchiveIn(runsDir: string): string | undefined {
   const a = runsArchiveDir(runsDir);
   return isRealDir(a) ? a : undefined;
 }

@@ -225,6 +225,42 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Look at the failed test runs of the affected stories in the watched repository named on the Problems page, and compare the failing tests.", "Make each affected merge with develop again, without pushing it, and run its tests the way the `test_develop` step does.", "To compare, run the same tests on develop without the story. This shows whether the fault is already there."],
     where: ["`src/monitor/work-detectors.ts` (the `develop-red` detector)", "`scripts/build-flows.mjs` (the `test_develop` and `red_develop` steps)"],
   },
+  "test-leftovers": {
+    title: "The tests of a watched repository leave processes running",
+    happened: "The tests of a watched repository left processes running after they ended, in several checked runs in a row. The Foundry stopped those processes each time.",
+    effect: "Until they are stopped, the processes use the machine, so the runs on it are slower. A process that is missed can hold a port or a file that the next test run needs.",
+    expected: "The tests of the repository end every process they start, so a checked run stops none.",
+    reproduce: [
+      "Open the Problems page and read which repository the finding names.",
+      "Open a newest run of that repository and read the log of its test step: a line says how many processes the tests left behind and names their programs.",
+      "Run the tests of that repository and list the processes that still run after they end.",
+    ],
+    where: [
+      "the tests of the repository named on the Problems page, and what they start: servers, watchers, browsers and child processes",
+      "`tools/test-slot` (how processes left behind are found and stopped)",
+      "`src/monitor/work-detectors.ts` (the `test-leftovers` detector)",
+    ],
+    criteria: [
+      "The tests of the repository named on the Problems page end every process they start, so its next checked runs stop none.",
+      "When the Foundry counted a process that the tests did not start, `tools/test-slot` or the detector is fixed and a test covers it.",
+    ],
+  },
+  "step-latency-p95": {
+    title: "A step's working-time p95 is above the monitor's limit",
+    happened: "The slowest usual visits of a step took longer than the monitor's limit (p95 of working time per full test run, not counting waits for a test slot or overload pauses).",
+    effect: "Stories that pass this step take longer, and the step may reach its own time limit.",
+    expected: "The p95 of the step's working time per full test run stays below the monitor's limit.",
+    reproduce: [
+      "Open the Problems page and read the step, the flow and the p95.",
+      "Open the newest runs of that flow and read the log of the step for its own time and its waits.",
+      "Run the step again and compare its working time with the p95.",
+    ],
+    where: [
+      "the step in the definition of its flow (for a built-in flow: `scripts/build-flows.mjs`) and the tool it runs",
+      "`src/monitor/slo-detectors.ts` (the `step-latency-p95` detector)",
+      "`src/monitor/slo-input.ts` (how the time of a visit is measured)",
+    ],
+  },
   "slow-test-file": {
     title: "A test file takes more than 10% of the test suite's time",
     happened: "One test file took more than 10% of the total time of the test suite on each of the last 3 days.",
@@ -299,6 +335,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the Problems page and read which tool was refused, and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
     where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
   },
+  "abnormal-output": {
+    title: "A step writes far more output than usual, visit after visit",
+    happened: "At least 2 visits of a step in one repository wrote more output tokens than the monitor's limit: more than the factor times the usual (median) output of that flow and step, and more than the least tokens.",
+    effect: "The step uses more tokens and time than it should; it may loop or have a task that is too wide.",
+    expected: "The output of the step's visits stays below the monitor's limit.",
+    reproduce: ["Open the Problems page and read the step, the flow, the largest and the median tokens.", "Open the newest runs of that flow and read the transcript of the step's largest visits.", "Look for a loop, or a task or prompt that is too wide."],
+    where: ["the step's prompt in the definition of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "`src/monitor/slo-detectors.ts` (the `abnormal-output` detector)", "`src/monitor/slo-input.ts` (how the output tokens of a visit are read)"],
+  },
 };
 
 const GENERIC: Template = {
@@ -324,7 +368,7 @@ const countText = (counts: unknown): string[] => {
   if (!counts || typeof counts !== "object") return [];
   const out: string[] = [];
   for (const [k, v] of Object.entries(counts).slice(0, 12)) {
-    if (/^[a-z][a-z_]{0,39}$/.test(k) && typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9) out.push(`${k.replace(/_/g, " ")}: ${v}`);
+    if (k.length <= 40 && /^[a-z][a-z_]*(?:\d{1,3}[a-z_]*)?$/.test(k) && typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1e9) out.push(`${k.replace(/_/g, " ")}: ${v}`);
   }
   return out;
 };
@@ -372,8 +416,8 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const flows = (Array.isArray(ev.flows) ? ev.flows : []).map((x) => safeId(x)).filter((x): x is string => !!x && x in o.builtinSteps);
   const customFlow = Array.isArray(ev.flows) && ev.flows.length > flows.length;
   const flowName = flows.length ? flows.join(", ") : customFlow ? "a custom flow" : undefined;
-  const flowKey = flows[0] ?? ""; // a step is only named when it is a step of the built-in flow
-  const stepNames = (Array.isArray(ev.steps) ? ev.steps : []).slice(0, 5).map((s) => (typeof s === "string" && /^[\w-]{1,40}$/.test(s) && (o.builtinSteps[flowKey] ?? []).includes(s) ? `\`${s}\`` : "a step"));
+  // a step is only named when it is a step of one of the finding's built-in flows
+  const stepNames = (Array.isArray(ev.steps) ? ev.steps : []).slice(0, 5).map((s) => (typeof s === "string" && /^[\w-]{1,40}$/.test(s) && flows.some((id) => (o.builtinSteps[id] ?? []).includes(s)) ? `\`${s}\`` : "a step"));
   const stepText = stepNames.length ? [...new Set(stepNames)].join(", ") : undefined;
   const times = (Array.isArray(ev.times) ? ev.times : []).slice(0, 5).map(timeText).filter((x): x is string => !!x);
   const counts = countText(ev.counts);

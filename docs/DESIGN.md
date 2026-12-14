@@ -37,7 +37,7 @@ codes, tests, reviews and merges the story, asking a person only when it has to.
 ![Today in the Admin view: what waits for you, what is running and what finished](images/home.png)
 
 Node.js and TypeScript (ESM), no web framework, no database. About 15,000 lines of source and
-2,100 tests.
+about 27,800 tests (counted on 2026-12-13).
 
 ---
 
@@ -360,9 +360,10 @@ built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
   fetches the GitHub CLI keyring, so `curl` stays out of the final image. The final image runs as `node` (uid 1000),
   with `SCF_CONTAINER=1`, `SCF_HOME=/data` and `CODEX_HOME=/data/.codex`. `tini` is the entry point, so signals reach
   the server.
-- **What the image holds for running flows.** Git, `gh`, Claude Code and Codex, because flows run them as steps, and
-  Node.js from the base image. The CLI versions are build arguments (`CLAUDE_CODE_VERSION`, `CODEX_VERSION`, default
-  `latest`). Not included: the Docker CLI, Java, Python, Xcode and simulators. A flow that needs one of them does not
+- **What the image holds for running flows.** Git, `gh` and Codex, because flows run them as steps, and Node.js from
+  the base image. Codex's CLI version is a build argument (`CODEX_VERSION`, default `latest`). Claude Code is not in the
+  image (#1460); the local build in #1461 adds it back. The image carries the licence notices of what it holds (see
+  "Publishing the run images" below). Not included: the Docker CLI, Java, Python, Xcode and simulators. A flow that needs one of them does not
   run in this image. Steps marked **Run in Docker** need a Docker daemon the image does not reach.
 - **Base image.** The choice is provisional: `node:22-bookworm-slim` (Debian slim). Three candidates were compared on
   size and on whether the whole server, its agent steps and the tools above work:
@@ -384,6 +385,57 @@ built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
   text and checks the rules above (non-root user, no secret in `environment`, `127.0.0.1` binding, health check,
   `SCF_STOP_GRACE_SECONDS` below `stop_grace_period`). Building and running the image happen in GitHub Actions or by
   a person.
+
+### Run containers (#1450)
+
+Each run may later get its own container. This part adds only the service that will start, stop and watch them; nothing
+calls it yet, so runs behave as before. Epic #1238 splits the rest into later parts.
+
+- **Why a separate service.** Only the service talks to Docker. The server and a run never get the Docker socket, and
+  neither can ask for a mount or an option that leaves a run container. The service is started by `scf containers`
+  (`src/containers/service.ts`) and is refused inside the Compose container (the server there cannot reach Docker), on
+  Windows, as root, and when the install record cannot be read.
+- **Socket.** `<data>/containers/service.sock`, in a folder with mode 0700; the socket has mode 0600. There is no TCP
+  port. A second service for the same data folder does not start (a lock file `service.lock` with the process id;
+  a socket that answers means a service is running). The path must fit the 103 bytes of a Unix socket path on macOS.
+- **Requests.** One JSON line of at most 64 KiB per connection (`start` carries credentials, #1452), answered with one JSON line. Four operations:
+  `start`, `stop`, `status` and `logs`. The zod schemas are strict (no extra fields). The only input is a run id that
+  matches `RUN_ID_RE`, plus `lines` (1 to 1000, default 100) for `logs`. A line that does not parse, has an unknown
+  field or names another thing is refused, and the log says what was wrong (not the request). A client that sends
+  nothing for 5 seconds is dropped. Requests of one run run in order; more than 8 waiting for one run are refused as
+  busy. At most 64 connections are open.
+- **What a container gets.** `src/containers/args.ts` builds every `docker` argument; `execFile` runs `docker` with an
+  argument array and no shell. The container:
+  - mounts one folder, the run's `workspace/`, at `/work` (read-write). The run folder must be a real folder inside the
+    data folder, not archived, not a link and not in a link path leading elsewhere; the data folder, the runs folder,
+    other runs and the Docker socket are never mounted. A missing workspace is refused, so Docker never creates an
+    empty folder on the host;
+  - runs as the user of the service (`--user uid:gid`; root is refused), with `--cap-drop ALL`,
+    `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`);
+  - has the labels `scf.install=<install id>`, `scf.run=<run id>` and `scf.deadline=<unix ms>`, and the name
+    `scf-<first 12 characters of the install id>-<run id>`;
+  - has limits only: `--memory` and `--memory-swap` (the same value, so no swap), `--cpus`, and `--pids-limit 512`.
+    `--memory-reservation`, `--cpu-shares` and the CPU pinning options are never passed.
+  - never has `--privileged`, `--network host` (or `--net`), `--pid host`, `--ipc host`, `--cap-add`, `--device`,
+    a volume flag or `--userns`. A final check of the finished argument list refuses any of them.
+  The network is the run's own internal network (#1468, see "Run container network"); the image is `containers.image`,
+  checked against the Docker image name rule.
+- **Config.** `containers.image` (`node:22-slim`), `containers.memory_mb` (2048, 256 to 65536), `containers.cpus`
+  (2, 0.5 to 64) and `containers.max_minutes` (120, 5 to 1440). Each is shown in Settings (the Run containers card).
+- **Time limit.** The container runs `sleep <max_minutes × 60>`, and the service keeps a timer from the `scf.deadline`
+  label. When the deadline passes, the service checks that the container is still the same one and removes it with
+  `docker rm -f`. A failed removal is tried again, up to 3 times 30 seconds apart, then logged. At start-up the service
+  lists this install's containers: a stopped one is removed, and a running one gets its timer back from its label, so a
+  restart does not lose the limit. A container keeps running when the service stops.
+- **Stop and status.** `stop` removes the container and cancels the timer only after Docker confirms the removal.
+  `status` answers `running`, `exited` or `absent`. `logs` returns the last lines (at most 256 KiB of text).
+- **Limits of the design.** Every Docker call has a timeout (30 seconds; 15 minutes for `start`, which may pull an
+  image). A `start` that gets no clear answer removes what may exist, so a retry does not leave two containers.
+- **Tests.** `tests/fixtures/fake-docker.mjs` records its arguments. `tests/containers-args.test.ts` checks the builder,
+  `tests/containers-service.test.ts`, `tests/containers-lifecycle.test.ts` and `tests/containers-boundary.test.ts` check
+  the requests, the refusals, the timers and the socket. Nothing has run against a real Docker Engine yet: a person
+  must check the `--tmpfs` options with `uid=` and `gid=`, `--read-only` with the image, `--mount` on Docker Desktop for
+  macOS, and a service restart with a running container.
 
 ---
 
@@ -421,6 +473,419 @@ is how untrusted text travels: as environment variables, never pasted into a com
 **Shipped flows are generated.** `scripts/build-flows.mjs` builds `flows/*.yaml` from shared
 pieces (plan phase, test-and-fix loop, review loop, merge). The YAML files are never edited by
 hand.
+
+### Run containers (#1451)
+
+With `containers.runs: on` every step of a run runs in one container made for that run. The steps of the run do not
+touch the server's files: the engine, `run.json`, logs and evidence stay on the server.
+
+- **Lifecycle.** `drive()` in `src/engine/runner.ts` starts the container (`startRunContainer` in
+  `src/containers/run-steps.ts`) before the first step, and stops it in the `finally` before the run is unmarked as
+  running, so a done, failed, interrupted or waiting run stops its container. A resumed run goes through `drive()`
+  again and gets a new container with the same workspace. A run another process took over keeps its container.
+  A failure while starting or saving leaves nothing behind, because the start sits inside the `try` with the stop.
+- **Refusals before the first step.** A team's run (held by the OS sandbox), a flow whose workspace is not `empty`,
+  a run whose folder is not inside its workspace, and `containers.image` still at its default (`node:22-slim`, no
+  Claude, Codex, git or gh) fail the run at once. A shell step with its own `sandbox.docker_image` fails at once
+  (`containerStepRefusal`): the container cannot start another one. The OS sandbox is not used for a run in a container.
+- **Mounts.** `checkRunMounts` in `src/containers/args.ts` checks and builds five mounts, each named and given once:
+  `workspace` at `/work` (read-write), `requests` at `/scf/requests` (read-only), `results` at `/scf/results`
+  (read-write), `tools` at `/scf/tools` (read-only, the Foundry's `tools/` with the step runner) and `hooks` at
+  `/scf/hooks` (read-only). The two exchange folders are `container/requests` and `container/results` in the run folder;
+  they must be real folders, not links. The container runs `node /scf/tools/containers/step-runner.mjs serve <seconds>`
+  with `--init`, so the steps' processes are reaped. The rest of the start options are those of #1450.
+- **Step requests.** The server writes one request per step as `<id>.json` (a 32-hex id) in `container/requests`:
+  protocol version, command, arguments, folder, environment and input, at most 16 MiB. A cancel is `<id>.cancel`.
+  The runner checks every field (`validateRequest`) and rejects a request that is not valid.
+- **Results.** The runner writes `ready` and `heartbeat` in `container/results`, and for each step `<id>/started`,
+  `<id>/stdout`, `<id>/stderr` and `<id>/exit.json`, each written to a temporary file and renamed. The relay
+  (`step-runner.mjs relay`, started on the server by `src/steps/process.ts` for each step) copies the output to the
+  step's own stdout and stderr and exits with its own result; the step's exit code comes from Docker (#1466, below). Anything the container wrote is untrusted: the relay
+  reads plain files only (no links, checked with `O_NOFOLLOW`, at most a fixed size), and any doubt fails the step with
+  exit code 125 (`RELAY_FAILED`).
+- **Shared path.** `claude.ts`, `codex.ts` and `shell.ts` all reach the container through `src/steps/process.ts`
+  (the `container` option), so one path serves every step type.
+- **Start time.** The start is timed and kept on the run as `containerStarts` (the last 50 starts, `{ at, ms }`). The
+  run page shows "run container started in N ms", or "started K times, last in N ms" (`containerStartText` in
+  `ui/run-header.js`).
+- **Waiting for the runner.** After the start, the server waits up to 20 seconds for `ready` (polling every 100 ms)
+  and refuses to run steps when it does not come.
+- **Tests.** `tests/run-containers.test.ts` drives a run with a fake service and checks one container per run, the order
+  start, steps, stop, a stop on waiting, and a new container on resume. `tests/containers-step-request.test.ts` and
+  `tests/containers-step-runner.test.ts` check the request, the runner and the relay with the real folders and a
+  real child process (a step runs as a process on this machine, with paths mapped). `tests/containers-args.test.ts`
+  checks the mounts. Nothing has run in a real container: a person must check the mounts and the runner with Docker
+  Desktop on macOS and the Foundry server image.
+
+### Run container steps (#1466)
+
+The exit code of a step in a run container is the one Docker reports, never one the container wrote.
+
+- **Requests to the service.** `exec`, `step` and `cancel` in `src/containers/requests.ts` each take a run id and a step
+  id (`^[0-9a-f]{32}$`), and are strict zod schemas. `exec` starts `docker exec … step-runner.mjs step <id>` through
+  `src/containers/args.ts` (`stepExecArgs`, `stepCancelArgs`: no shell, `execFile`, refused for root and bad ids; the
+  exec-only options are checked by `NEVER_EXACT` and `FORBIDDEN`). It runs outside the run's queue
+  (`src/containers/service.ts`), so `status`, `stop`, `step` and `cancel` still answer while a step runs.
+- **Where the code is kept.** The service writes Docker's exit code to `<data>/containers/steps/<run>/<step>.json`
+  (folder 0700, file 0600). That folder is not a mount of the run, so the container cannot write it. The record is
+  deleted on a confirmed `stop`, on expiry, and when a run that is not active is removed; a late `exec` answer cannot
+  bring a deleted record back.
+- **Container state.** `status` also reports the container's state from `docker inspect`: `running`, exited with its
+  exit code, `OOMKilled`, or gone. A plain running container still answers exactly `{ok:true,state:"running"}`.
+- **Server side.** `followContainerStep` in `src/containers/run-steps.ts` sends `exec`, polls `step` and `status`, makes
+  one final `status` look, and then writes the step's `<id>.end` marker atomically. The relay
+  (`step-runner.mjs relay`) ends on `<id>.end` and never decides the exit code. `src/steps/process.ts` uses Docker's
+  code when the relay returns 0, and keeps the relay's own result otherwise (for example 125 `RELAY_FAILED`). If the
+  `.end` marker cannot be written, the relay is killed and the step ends with 125.
+- **Messages.** A container that ran out of memory fails the step with "the run container ran out of memory"; one that
+  is gone fails it with "the run container stopped". The `OOMKilled` flag stays set for the life of the container, so
+  a later failing step may also be reported as out of memory.
+- **Time limit, cancel and abort.** These still end the step. The service asks the runner to cancel it
+  (`step-runner.mjs cancel <id>`), which stops the step's process group. The step log still grows while the step runs,
+  so the no-output checks still see it.
+- **Protocol.** `REQUEST_VERSION` and `RUNNER_PROTOCOL` are 3. An older service refuses `exec`, so a container step
+  fails with 125 and a hint to restart `scf containers`.
+- **Tests.** `tests/fixtures/fake-docker.mjs` (extended for `exec`, `inspect` and a hold file the test releases) and the
+  in-memory docker in `tests/containers-helpers.ts` stand in for Docker. `tests/containers-boundary.test.ts`,
+  `tests/containers-step-runner.test.ts`, `tests/containers-step-request.test.ts` and `tests/run-containers.test.ts`
+  cover Docker's code 3 against `exit.json` 0, out of memory, a container gone between polls, a refused `exec`, an
+  `.end` write failure, a silent service, and cancel and time limit. Nothing has run against a real Docker Engine: a
+  person must check `docker exec` exit codes and `OOMKilled` on Docker Desktop for macOS.
+
+### Run container restarts (#1467)
+
+A step in a run container goes on through a restart of the server or of the container service. The step's record and its
+exit code live outside the server process, so a resumed run reads the step instead of starting it again.
+
+- **What is kept.** Only a top-level `claude` or `shell` step of the run (`engine.keptStepId`, set in `loop()` in
+  `src/engine/runner.ts`). When `drive()` is stopped by `RESTART_INTERRUPT`, `src/steps/process.ts` flushes the step log
+  up to the last complete line, drops the text the redaction filter still holds (an unfinished line, or the tail of a
+  long one), and saves the run's `containerStep` (`{ requestId, stepId, stdoutBytes, stderrBytes }`, see `KeptContainerStep`
+  in `src/engine/state.ts`). The byte counts count only what is in the log (`RawLedger` in `src/steps/raw-ledger.ts`, which
+  keeps every UTF-16 unit with its raw bytes, so a cut inside a character still gives an exact count). The relay is then
+  detached (`follow.detach()`, no `cancel`) and killed with SIGKILL, so the step goes on in the container. If the save fails,
+  the step is stopped as before. Other ends of a run (done, failed, cancelled, waiting) stop the container as before; `drive()`
+  deletes `containerStep` in that case.
+- **Resume.** `startRunContainer` in `src/containers/run-steps.ts` calls `keptStepGone` (`src/containers/kept-steps.ts`)
+  before it removes an earlier container. It asks `status`, then `step`, and retries only questions that got no answer,
+  for up to 30 s. Only a confirmed answer ends the wait: the container is not running, or the service does not know the
+  step, or the run resumes at another step. Then the step runs again and the run log says why. A question that is never
+  answered throws `KeptStepUnknownError`: the container and the record stay, and the run is interrupted again, so the next
+  resume asks again. When the step is still there, no `exec` is sent: `followContainerStep` runs with `attached` and the
+  relay starts at the recorded offsets (`relayTarget` in `run-steps.ts`, the `relay` mode of `step-runner.mjs`). The
+  output already in the log is replayed through the step's parsers (`replayKeptOutput`), so the result of the step is the
+  one it would have had without the restart; it is not logged again. The exit code comes from `step`, which is Docker's.
+- **Keeper.** The service's `docker exec` runs in a detached process, `tools/containers/exec-keeper.mjs`, started by
+  `keptDockerExec` in `src/containers/kept-exec.ts`. The keeper writes `{v:1, state:"running"}` to the step record, then
+  `{state:"finished", code}` when Docker ends the exec (temp file, then rename). Its pid goes to `<step>.keeper.json`
+  (`{v:1, pid}`) next to the record, so the record keeps the strict #1466 format and a rolled-back service can still read it
+  (#1471). A keeper that cannot write its record or its pid file exits before the command starts. A keeper that ends without
+  a finished record leaves the step "lost" (`STEP_LOST_ERROR`), and the step runs again; a code is never made up. A running
+  record with no pid (no keeper file, or an unreadable one) reads "lost" after 30 s (`KEEPER_GRACE_MS`), and a record whose
+  pid is gone reads "lost" at once (`recordLost`). Cancel
+  still works for a step an earlier service started, because its record says running.
+- **Client wait.** `LOST_MS` in `followContainerStep` is 120 s, so a restart of the service does not fail a step that goes on.
+  The relay's heartbeat check still sees a frozen container.
+- **Sweep.** `sweepContainers` treats a run as active while `runAwaitsResume` (`src/engine/running.ts`) finds a valid
+  `containerStep` in its `run.json` (status `running`, or interrupted by a restart). Such a container is kept and its
+  deadline timer is armed, so `containers.max_minutes` still ends it. A file that cannot be read counts as waiting.
+- **Tests.** `tests/kept-steps.test.ts` covers the record and the checks on resume. `tests/raw-ledger.test.ts` covers the
+  byte counts, including a character cut at a chunk boundary. `tests/follow-step-restart.test.ts` covers the follower
+  with `attached` and `detach`. `tests/containers-keeper.test.ts` runs the real keeper process. `tests/run-containers-restart.test.ts`
+  and `tests/run-process-restart.test.ts` run a restart in the middle of a step, a step that finished during the restart, a
+  container gone on resume, and a restart of the service, with real run folders and the fake helper. `tests/containers-sweep.test.ts`
+  covers the sweep. Nothing has run with a real Docker Engine: a person must check a restart of `scf containers` during a
+  step on Docker Desktop for macOS.
+
+### Git in the run container (#1469)
+
+With `containers.runs: on`, the git calls the engine makes on a run's workspace run in the run container, not on the
+server. The server then starts no git on the workspace for these facts while the run goes on. Runs with `containers.runs: off`
+use the same code as before (the server's git).
+
+- **One helper.** `src/containers/run-git.ts` runs git through `runProcess(..., { container })` (`containerGit`), with the
+  safe settings of `SAFE_OPTIONS` (hooks, fsmonitor and filters off), `protocol.allow=never`, and a fixed environment
+  (no global or system config, no lazy fetch, no replace objects). It returns stdout, stderr and the exit code as a
+  `GitOutcome` and never rejects: a git problem is a missing fact, never a failed run. Every call has a timeout
+  (30 s by default) and a byte limit (32 MiB by default); a call past the limit is aborted while it runs.
+- **Result bytes.** The container writes stdout into its result folder. `readResultFile` reads those bytes without following
+  links, refuses a folder outside the results folder or a file that is not a plain file, and checks the folder is the same
+  before and after the read. Output that contains the redaction mark `***` while the run holds credentials is refused
+  ("output was masked"), so a masked fact is never stored.
+- **Container copy.** The helper uses a copy of the container without the restart keeper (#1467), so a git call never
+  takes over the kept step of the run.
+- **Paths fact.** `changedPaths`, `checkoutRoot` and `ensurePathsBase` in `src/engine/diff.ts` take a `PathsGit`
+  strategy (`via`). The server's strategy (`hostPathsGit`) is today's code. `containerPathsGit` runs the same calls in the
+  container; its private git folder is `/tmp/scf-git-<32 hex>` inside the container (the server's temporary folder is not
+  visible there), and it is removed with `containerRemoveScratch`. `step-facts.ts` passes the container strategy when
+  `engine.container` is set.
+- **Plan carry, skill head and pins.** `carryDepsInContainer` (`src/engine/plan-carry.ts`) and `skillDepsInContainer`
+  (`src/engine/skill-lock.ts`) give the async readers of the container. `readProjectPinsAsync`
+  (`src/skills/project-pins.ts`) shares its parser with the sync reader.
+- **Delivery facts.** `readCommitFactsAsync` (`src/delivery/git-facts.ts`) shares its parser with the sync reader.
+  `deliveryAfterStepInContainer` (`src/delivery/write.ts`) reads them through the container; `deliveryAfterStep` does
+  nothing for a container run, so the host does not read the commits.
+- **Context snapshot.** `headCommitAsync` and `openRepositoryAtAsync` (`src/context/repository.ts`) read a commit through
+  the container and load the files in one batch. `contextBeforeStepInContainer` (`src/engine/run-context.ts`) selects
+  files in passes until none is missing.
+- **Runner.** `drive()` (`src/engine/runner.ts`) calls the container versions of context, delivery and plan carry for a
+  container run. It checks `engine.lost?.()` after each wait, so a run that lost its owner stops there. The
+  empty-workspace `rev-parse` on the host is skipped when containers are on.
+- **Not moved yet.** For a container run these still run git on the server, and move in a later change: the risky check (`riskyGit` in `src/engine/risky-paths.ts`), the run diff and Ask Foundry look-ups (`runDiff`,
+  `runDiffAsync`, `workspace-read.ts`, `workspace-fix.ts`), and the evidence values (`src/evidence/record.ts`,
+  `src/evidence/finalize.ts`). Until then a container run's workspace is still read on the host for these.
+- **Tests.** `tests/run-containers-git.test.ts` covers the helper (timeout, byte limit, masking, links in the result folder,
+  the safe settings) and the paths fact in the container against the host. `tests/run-containers-git-flow.test.ts` runs a
+  real step runner with real git and a fake `git` on `PATH` that records host calls, and shows that no git starts on the
+  host for the paths fact. `tests/delivery-write.test.ts`, `tests/run-context.test.ts` and `tests/skill-project-pins.test.ts`
+  cover the async readers. Nothing has run with a real Docker Engine: a person must check the container git on Docker
+  Desktop for macOS.
+
+### Repository broker in the run container (#1472)
+
+With `containers.runs: on`, the repository broker (`src/engine/repo-broker.ts`) carries out `branch`, `status` and `commit`
+in the run container, through `containerGit` (`src/containers/run-git.ts`), and a `push` from a bundle. On this path the
+server never opens the workspace's `.git`, and `unsafeGitSettings` is not used. Runs with `containers.runs: off` use the
+broker as before. The code is in `src/engine/repo-broker-container.ts`.
+
+- **Clone and fetch.** A container run refuses `clone` and `fetch` at once with `no-credential` and a plain message
+  (`CONTAINER_NO_CLONE_FETCH`); no git or `gh` runs. The container clones and fetches itself, with its read-only token.
+- **Local operations.** `containerLocalOp` runs `checkout -B` (from `origin/<from>` when given), `status --porcelain=v1
+  --branch`, and `add -A`, `diff --cached --quiet`, `commit` in the container. A commit with nothing staged is "nothing to
+  commit" and is `done`. The commit identity is the run's, and `user.useConfigOnly=true` is set.
+- **Push, step by step.**
+  1. The container runs `git bundle create -q /scf/results/scf-push-<32 hex>.bundle HEAD` (the name is random and the
+     server's results folder is the same folder on the host).
+  2. `copyBundle` copies the file. It refuses a name that is not that pattern, a results folder that is not the run's
+     `container/results`, a link, a non-file, a file with more than one link, a file over 2 GiB (`MAX_BUNDLE_BYTES`), and a
+     file that changes between the check and the open. It opens the file with `O_NOFOLLOW` and `O_NONBLOCK`, copies in
+     1 MiB chunks, and checks the deadline (the run's timeout) and the abort signal before each chunk. A refused, cancelled
+     or failed copy leaves no destination file. It never throws.
+  3. In a fresh scratch folder `<runDir>/repo-broker/<32 hex>/` the server runs `git init --bare --template=` (the bare
+     repository is `repo.git`), `bundle verify`, and `fetch` of the bundle's `HEAD` into `refs/heads/<branch>`. These run
+     with the safe options of `SAFE_OPTIONS`, `scratchGitEnv` (no global or system config, no prompt, `GIT_ALLOW_PROTOCOL=file`,
+     no replace objects, no lazy fetch) and the bare repository as `cwd`.
+  4. The real remote's branches are fetched with the run's token into `refs/remotes/origin/*`. The pre-push secret scan needs
+     them, and nothing from the container is in that fetch. The pushed commit's `.claude-factory/secret-allow` is read from
+     the bundle with `cat-file` and written into the bare repository, because the hook reads it from there.
+  5. The push runs from the bare repository with the engine's hooks (the pre-push hook and the secret scan), the run's token
+     and `--recurse-submodules=no`. The container's bundle is removed in `finally`, and the scratch folder afterwards.
+  - The server's calls run in this order: `init`, `bundle verify`, `fetch`, `fetch`, `cat-file`, `push`.
+- **Pull request.** `pullRequestInScratch` runs `init --bare` in a fresh scratch folder and then `gh pr create` from it, through
+  the store's `openChangeWith`. The workspace is not the working folder of `gh`. `pullRequestOf` (moved here from
+  `repo-broker.ts`) reads the page of the pull request from the last line.
+- **Cleanup.** A scratch folder that cannot be removed is logged, not a failure, so a finished push or pull request stays
+  `done`. `withScratch` makes the folder under `<runDir>/repo-broker/` (the parent is owned by this user).
+- **Test seam.** `BrokerContext.containerTest` (`ContainerTest`) lets a test replace the container git, the bundle folder,
+  the push URL and the protocol. It is not set in the Foundry.
+- **Tests.** `tests/repo-broker-container.test.ts` (new) runs real local git and the real pre-push hook. It covers
+  `copyBundle` and `toExec`, a hostile workspace `.git/config` (`core.fsmonitor`, `core.hooksPath` pointing at a script that
+  writes a marker) with a control that shows plain git runs those markers, the hook cases (a secret refused, a forged
+  `refs/remotes` ref in the bundle, a `secret-allow` rule, a protected branch), links to `/etc/passwd` and to another run's
+  folder, a corrupt bundle, a failed `bundle create`, a cancelled run, a cleanup failure, `clone` and `fetch` refusal, and
+  the pull request. Nothing has run with a real Docker Engine: a person must check the bundle path on Docker Desktop for
+  macOS, where the owner of a file the container writes may differ.
+
+### Crash leftovers (#1454)
+
+A crash can leave a run container or a workspace behind. The container service finds them and removes them.
+
+- **Sweep.** `sweepContainers` in `src/containers/service.ts` lists the containers with this install's label and checks
+  each one on its run's request queue. It runs at start-up (a failure there stops the service, as before) and then every
+  5 minutes (`SWEEP_MS`). The timer is unref'd, `close()` clears it, and the next sweep is set only after the last one
+  ends, so sweeps never overlap. Containers without the install label are never listed.
+- **Deciding a run is alive.** `runIsDriven` in `src/engine/run-driver.ts` looks for a live `driver.lock` in the run
+  folder, in each candidate place of a run (the runs folder, each workspace's `runs` folder, and the archive). It does not
+  need `run.json`. An unreadable lock, a folder that cannot be inspected or a lock held on another host counts as active,
+  so nothing is removed on doubt.
+- **Removing an orphan.** A container whose run is not active is removed in this order: its `container/` folder (only
+  real directories, never through a link), then the container. The folder goes first, so a crash between the two leaves
+  the container for the next sweep. A failed `docker rm` leaves the container for the next sweep. A running container of
+  an active run is kept and its deadline timer is armed; a stopped one of an active run is removed, its `container/` files
+  stay. The event is `orphan-removed`.
+- **Workspaces.** `cleanRuns` in `src/clean.ts` keeps the workspace of a restart-interrupted run ("interrupted (can be
+  resumed)") unless `includePaused` is set. `cleanLeftWorkspaces` removes the `workspace/` of a run folder that has no
+  `run.json`, when it is older than the limit and no driver holds it. It skips links and live drivers, respects `dryRun`,
+  and lists a workspace as removed only after the removal succeeds.
+- **Tests.** `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` run the sweep against the in-memory
+  fake `docker`, with real folders and real driver locks. `tests/clean-left-behind.test.ts` runs the workspace pass on
+  real folders. Nothing starts a separate driver process.
+
+### Run container network (#1468)
+
+A run container must not reach the Foundry server or other services on this computer (the agent could call the server's
+API). Its network is therefore not Docker's default.
+
+- **Two networks per install and run.**
+  - The run network `scf-<install12>-<run id>` (`networkCreateArgs`, `runNetworkName`) is created with `--internal` and
+    `com.docker.network.bridge.inhibit_ipv4=true`, so it has no route out and no gateway address on the host. The
+    labels are `scf.install`, `scf.run` and `scf.role=run`. The run container joins only this network.
+  - The egress network `scf-<install12>.egress` (`egressNetworkCreateArgs`, one per install) is a normal bridge with
+    `enable_icc=false`, so the proxies of different runs cannot talk to each other. Its label is `scf.role=egress`.
+- **The proxy.** A container `scf-<install12>-<run id>.egress` (`egressArgs`) runs `tools/containers/egress-proxy.mjs`
+  from the read-only tools mount, with the same hardening as the run container (non-root, `--cap-drop ALL`,
+  `no-new-privileges`, `--read-only`, a 16 MiB `/tmp`, 256 MiB, 0.5 CPU, 64 processes). It is created on the run network
+  with the alias `scf-egress` (`EGRESS_ALIAS`, port 3128) and then connected to the egress network. It starts with the
+  listed hosts as arguments; the list is `runEgressHosts` in `src/containers/hosts.ts`, sent with the start request.
+  The proxy only answers `CONNECT` for listed `host[:port]` entries (a missing port means 443). It resolves the name
+  itself and refuses every address that is not public (the Docker host, the gateway, the LAN, loopback, link-local),
+  then connects to the address it checked. Anything that is not `CONNECT` gets 403. It prints `listening 3128` once it
+  listens, and `refused <host:port>` for each refused target (at most 50). `startEgress` in `src/engine/egress.ts`
+  is the same logic for the server; a table test keeps the two equal.
+- **Allowed hosts.** GitHub (`GITHUB_HOSTS`), the package registries (`PACKAGE_HOSTS`), the model hosts of every agent
+  target the flow can use (`modelHosts`, worked out from the environment the agent step gets, so an AI account's
+  cleared endpoint overrides count), and the workspace's own `hosts`. The list is capped at 64 entries; when it is cut,
+  the model hosts are kept and the workspace's hosts are dropped first.
+- **Start order** (`start` in `src/containers/service.ts`): ensure the egress network; ensure the run network and
+  check it with `checkNetworkInspect` (`internal`, `bridge`, this install, this run, `inhibit_ipv4`); create the proxy,
+  connect it to the egress network and start it; wait up to `PROXY_READY_MS` (10 s, polled every `PROXY_POLL_MS`)
+  for `listening`; then create and start the run container on the run network. Each failed step removes what this
+  attempt created, and nothing else: a network that was already there and is not this install's, or a proxy with another
+  install's or run's labels, is never removed. A network create is re-inspected once, because a race may have made it.
+- **Stop, expiry and failure.** Stop, the deadline timer, a failed run start and a failed credential write remove the
+  proxy, then the run network. A running run container whose proxy is gone is rebuilt, so its steps get a proxy again.
+- **Crash leftovers.** The sweep (#1454) lists the proxies (`scf.role=egress`) and the run networks (`scf.role=run`) with
+  this install's label, and removes those of runs that are not active, as for containers. The sweep does not treat a
+  proxy's name `<run name>.egress` as a run container. A failed `network ls` is logged; runs that still have a proxy are cleaned,
+  and a network with no proxy is left for the next sweep.
+- **Steps.** A step in a run container gets the proxy variables for `scf-egress:3128` (`proxyEnv` in
+  `src/engine/egress.ts`), with an empty `NO_PROXY`, so no step reaches a host outside the list directly. The
+  run log has a `· run container: network: …` line with the host names.
+- **Args check.** `checkDockerArgs` in `src/containers/args.ts` is the last check of every run and proxy argument list.
+  It lets exactly one `--network` through (the run network, or the egress network for the proxy's own create) and
+  `--network-alias` only for the proxy. It refuses every other network, port publishing, DNS, IP, link and host-network
+  option in every spelling (`--net`, `--network=`, `--dns`, `--add-host`, `--publish`, `--link`, `--ip` and the rest).
+- **Limits of this design.** The proxy is the only way out, so a model or GitHub host that is not on the list fails
+  for the step. A local model on this computer is not reachable from a run container. The proxy does not inspect the
+  traffic inside a tunnel. The Docker behaviour (`inhibit_ipv4` on an internal network, the alias on the run network,
+  `scf-egress` resolving) was not run on a real Docker Engine: a person must check it on Docker Desktop for macOS.
+- **Tests.** `tests/containers-network-args.test.ts` and `tests/containers-args.test.ts` check the arguments and the
+  final check. `tests/containers-network.test.ts` checks the make, check, wait and cleanup paths with the in-memory
+  fake `docker`. `tests/containers-egress-proxy.test.ts` starts the real proxy process and checks the tunnel and the
+  refusals. `tests/containers-hosts.test.ts` checks the list. `tests/containers-service.test.ts`,
+  `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` check the start order and the leftovers.
+
+### Run container credentials (#1452)
+
+- **Choice.** `runCredentials` (`src/containers/credentials.ts`) walks every agent step of the flow, including sub-flows
+  (up to five levels, each file once), every `min_visit` variant and the router's fallbacks (`flowAgentTargets`). It gives
+  one sign-in per agent and provider, from the same sources and in the same order a step uses today (`aiAccountSignIn`,
+  the stored token, the server's environment). A run with no agent step gets none. A run with a `github_repo` asks
+  `containerRepoToken` for a GitHub App token with `contents: read` for that repository (checks autonomy, the tool
+  profile and `repository.access` first; no App request on a refusal). A personal token, a deploy key, a team's run or an
+  unlisted repository gets none. The lines for the run log name the kinds only.
+- **Delivery.** `start` in `src/containers/requests.ts` carries an optional `credentials` list (at most `MAX_CREDENTIALS`
+  entries, each value at most `CREDENTIAL_VALUE`). `credentialsArgs` (`src/containers/args.ts`) adds the tmpfs
+  `/scf/secrets` (`noexec`, 1 MiB, mode 0700, owned by the run's user). `service.ts` arms the expiry timer first, then
+  runs `docker exec -i ... step-runner.mjs credentials /scf/secrets` and writes the list to its stdin. A failed or timed
+  out write removes the container; the timer is disarmed only after Docker confirms the removal. Refusals and answers use
+  fixed texts.
+- **Runner.** `credentials` mode of `tools/containers/step-runner.mjs` checks the list and writes `credentials.json`
+  (0600). A step names a credential by id, and the runner fills the value in at step start. `run-steps.ts` replaces any
+  environment value equal to a credential with its reference, so no credential reaches a request file on the host.
+  Output is redacted before it is written, including values split across chunks.
+- **Admin runs.** `containerSignInEnv` (`src/engine/short-env.ts`), used by `src/agents/run.ts`, gives an admin's agent
+  step only the sign-in variables its agent and provider kind allow; a local provider gets none.
+- **Tests.** `tests/containers-credentials.test.ts` (sources injected) checks the choice for each kind of flow.
+  `tests/containers-service.test.ts`, `containers-args.test.ts`, `containers-step-request.test.ts`,
+  `containers-step-runner.test.ts`, `repo-broker.test.ts` and `run-containers.test.ts` check that no value appears in
+  the `docker` arguments, the service logs, answers, request files or exchange files.
+- **Not checked.** A real Docker Engine: `docker exec -i` stdin on Docker Desktop for macOS, and the tmpfs options under
+  `--read-only`. The threat model is in `docs/THREAT_MODEL.md` ("Run containers (#1238)").
+
+### Package cache (#1455)
+
+With `containers.runs: on`, npm packages are shared between run containers. Nothing a run writes reaches another run
+without the service's checks.
+
+- **Mounts.** `checkCacheMounts` in `src/containers/args.ts` adds two mounts to a run container: `sharedCache` at
+  `/scf/cache/shared` (read-only) and `runCache` at `/scf/cache/run` (read-write). Both must be real folders under
+  `<data>/containers/package-cache` (`shared` and `runs/<run id>`). The run's package tools get their cache paths from
+  `packageCacheEnv` in `src/engine/os-sandbox.ts`, which `workspaceCacheEnv()` also uses for runs outside a container.
+- **Seeding.** `PackageCache.prepare()` (`src/containers/package-cache.ts`) fills the run's npm cache from the shared
+  one before the container starts (`seedNpmCache` in `src/containers/cacache.ts`): index files are copied, and each
+  content file is a link into the read-only mount. It never waits for a merge.
+- **Release and merge.** On stop, `release()` moves the run's folder to `pending` at once, so a new run can start and
+  a merge is queued. `package-cache-merge.ts` runs outside the request, one merge at a time. It reads only plain
+  files with a size limit (no links), keeps an npm entry only when `parseTarballKey` (`src/containers/npm-registry.ts`)
+  accepts its key (registry.npmjs.org tarballs), streams the content through sha512 against the name in the key, and
+  compares the checksum with the one the registry publishes (`npmRegistryLookup`: https only, no redirects, a timeout, a
+  size cap; it never throws). The index line is written by the service with fixed metadata. Existing entries are never
+  overwritten; content goes to a temporary file, then is renamed into place. A merge has a 5-minute budget.
+- **Restarts.** `releaseLeftovers()` at start-up merges the `pending` folders a stopped service left behind; `close()`
+  waits for running merges before it releases the service lock.
+- **Not shared.** Gradle, Maven, pip, Yarn and Go caches stay in the run's own folder for now.
+- **Tests.** `tests/containers-package-cache.test.ts` checks the merge with real files and a fake registry, including
+  a run that changes a seeded file (the next run still reads the original) and a checksum the registry does not confirm;
+  `tests/containers-service-cache.test.ts` checks the wiring in the service. Nothing has run against a real npm install
+  or Docker Engine yet.
+
+### Run images (#1459)
+
+The images a run will later use are built from `images/run/`. Nothing pulls or starts them yet (later parts of #1239
+do that), so the Foundry's behaviour is unchanged. The aim is that a run gets only the tools it needs.
+
+- **Base image.** `images/run/base.Dockerfile` is `node:<NODE_VERSION>-bookworm-slim` with Git, `gh` (GitHub's apt
+  repository) and Codex (`@openai/codex`, from npm). Nothing else: no Claude Code, no Java, Python, Go or browser. The
+  image runs as `node` (uid 1000).
+- **Versions.** Every pinned version is one line of `images/run/versions.env`: Node.js, Git, `gh`, Codex, Temurin (Java),
+  Python, Go and Playwright. The Image budget workflow passes each line as a `--build-arg`. A build with a missing
+  version fails: the base and the Python and browser layers check that their `ARG` is set. Change a version there,
+  nowhere else.
+- **Layers.** Each layer is a small Dockerfile on the base, built with `--build-arg BASE_IMAGE=scf-run:base`:
+  - `java.Dockerfile`: the Temurin JDK only. No Maven or Gradle; projects use their own wrappers.
+  - `python.Dockerfile`: Debian's Python 3 with venv and pip. `PIP_NO_CACHE_DIR=1`.
+  - `go.Dockerfile`: the Go toolchain from the official Go image. `GOTOOLCHAIN=local` and `CGO_ENABLED=0`, because the
+    image has no C compiler.
+  - `browser.Dockerfile`: Playwright at the pinned version with headless Chromium (`--only-shell`), in
+    `/opt/ms-playwright`.
+- **Rules every image follows.** A non-root user (`USER node`) after the last `RUN`. No build leftovers: apt lists and
+  `.deb` caches are removed, and the npm and pip caches and `/tmp` are cleared. A new tool in the base needs a reason
+  in the pull request, because every run carries it. A tool that only one kind of run needs belongs in a layer.
+- **Size budget.** The `run-images` job in `.github/workflows/image-budget.yml` builds the base and each layer on every
+  pull request and prints the sizes. `scripts/image-budget.mjs` compares each image with `budget.images[name].image_bytes`
+  in `.github/image-budget.json`. A growth of more than 10% fails the job. An image with no entry passes with "no
+  budget yet", and the printed size is what to commit. The older `image_bytes` and `idle_memory_bytes` keys of the
+  server image still work.
+- **Contents check.** `scripts/image-contents.mjs` reads the listing of every layer of each image (a layer that deletes a
+  file counts, so a file removed later is still found) and fails when it finds Claude Code (a `claude` program, the
+  `@anthropic-ai/claude-code` package, a `~/.local/share/claude` install) or a sign-in, token or key file (`.claude`,
+  `.codex/auth.json`, `gh` hosts, `.netrc`, `.npmrc`, `.git-credentials`, cloud and SSH keys, and similar).
+- **Tests.** `tests/run-images.test.ts` reads the image files and the workflow as text: pinned versions, the non-root
+  user, cache cleanup, no Claude Code, and layers built on the base. `tests/image-budget.test.ts` checks the budget
+  parsing and comparison. The forbidden list and the layer check are covered by the same test file. Nothing has been built on a Docker host yet:
+  a person must run the `run images` job once, because a wrong pin makes it fail.
+
+### Publishing the run images (#1460)
+
+`.github/workflows/run-images.yml` publishes the five run images to GHCR as `ghcr.io/<owner>/spaghetti-code-foundry-run-<name>`
+(`base`, `java`, `python`, `go`, `browser`). The server image is published by `image.yml` (see "The server image").
+
+- **Tags.** The base image and each layer are built once for the same version and pushed with these tags:
+  - On a `v*.*.*` tag, `X.Y.Z` (the release version). The job builds the pinned versions of that release.
+  - On the weekly schedule (Monday 05:23 UTC) and by hand, the newest release is rebuilt with the latest base packages
+    and pushed as `X.Y.Z-YYYYMMDD` (UTC date). A weekly run never pushes `X.Y.Z`.
+  - `X.Y.Z-latest` is the moving tag. The job moves it to the tag it has just published, and it is never built on its own.
+  - An immutable tag is never replaced: the guard skips an image whose tag is already published, and the job fails when it
+    cannot tell whether the tag exists. Each run's image is pinned
+    by digest (#1462), so a moving tag does not change a run that is in progress. Installs pull the moving tag, which is
+    the only way a security rebuild reaches them.
+- **Scan.** Every image is scanned with Trivy (pinned version) for both platforms before anything is pushed. The push
+  stops when a finding is HIGH or CRITICAL and has a fix. Findings without a fix are printed in the log but do not stop
+  the push, because a rebuild cannot cure them (`scripts/image-publish.mjs scan`). A report that cannot be read fails.
+- **Contents.** Each image is checked by `scripts/image-contents.mjs` (no Claude Code, no sign-in or key file) before the push.
+- **Licence notices.** `images/run/notices.sh` copies the Debian copyright files of the installed packages and the
+  licence-like files under `/usr/local`, `/opt` and `/app` into `/usr/share/licenses/scf`, and each image has the OCI label `com.spaghetti-code-foundry.licenses` with that
+  path. The script never overwrites a file and fails when it finds no Debian notice.
+- **Push.** The images are built into a local registry, and what is pushed is copied by digest (`skopeo copy --all
+  --preserve-digests`), so the published image is the one that was scanned. Each run's tags are pushed before the moving
+  tag moves, and a rerun finishes an interrupted move.
+- **Packages.** A package first pushed by the workflow is private until its owner makes it public in the package settings.
+  Installs pull without a sign-in, so the owner makes each run image package public after its first push.
+- **Secrets.** The registry token is used only by `docker login`. No image holds a sign-in, token or key.
+- **Tests.** `tests/image-publish.test.ts` covers the tag rules and the scan decision; `tests/run-images.test.ts` and
+  `tests/docker-image.test.ts` read the workflows as text (the scan step, the guard, the weekly schedule, the Claude Code
+  check). Nothing has been built or pushed on GitHub Actions yet.
 
 ### The skill path
 
@@ -1862,10 +2327,22 @@ means no fetch of the step's own; a 10 also skips the develop sync and the devel
 Crash and stall handling (#1341): before a clone the tool writes `clone-<SHA-256 of the destination>` in the mirror
 folder (the mirror path and the address); it is removed once `origin` is set. `repo-mirror recover <dest>` (run first by
 `issue-plan`, under the lock) empties a destination only when its record exists and `origin` is not the address the
-clone was made for. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
+clone was made for. Without a record (#1394) it also empties a checkout whose `origin` is a mirror folder of this
+repository (`mirrorCheckout()`), unless the checkout holds local work (`hasLocalWork()`: changes, ignored files, or a
+commit no origin ref has; then it exits 1). The cleanup writes `.git/scf-cut-off` first and removes `.git` last, so an
+interrupted cleanup is finished by the next try. `feature_branch` calls `recover .` before its own checkout also when
+no mirror id is set. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
 the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
-treated as "GitHub cannot be reached" (exit 10 when the mirror is filled). Names, folders and records live in
-`tools/repo-mirror-names.mjs`.
+treated as "GitHub cannot be reached" (exit 10 when the mirror is filled), and HEAD is repaired from `head-pending` before
+that verdict, so a fetch that pruned the old default branch does not leave HEAD dangling (#1408). Names, folders and
+records live in `tools/repo-mirror-names.mjs`. The lock's holder file and the ending of a dead run's git process groups
+live in `tools/repo-mirror-lock.mjs`, so the tests can call them directly (#1448). The holder file stores each group
+leader's start time (`starts`, from `ps -o lstart=`). A dead holder's group is signalled only while its leader still has
+that start time (#1408): a reused group number is left alone, and a group whose start time cannot be read keeps the
+lock. Start times have one-second precision, so a reused number whose new leader started in the same second is not
+told apart. A holder file without `starts` (written before this change) is checked against the second it was written.
+Clone records are looked up under the current mirror id only; a record under an older id does not hide a cut-off clone
+from `recover`, which then empties it as an unrecorded clone.
 
 ---
 
@@ -2381,7 +2858,7 @@ Plain JavaScript modules, no build step, no framework.
 
 - **Top bar:** the brand, the page title, then **Search** (the command palette, `ui/palette.js`, Ctrl+K or Cmd+K), **Ask Foundry** (the Ask Foundry drawer, only when Ask Foundry is on), **+ New change** (`#/start`, `NEW_CHANGE` in `ui/ia.js`) and, in the admin display, the **Health** chip. The account menu holds the name, **Appearance** (theme, density and look, `ui/prefs.js`), **View** (Simple, Advanced, Admin; `mountViewSwitch` in `ui/view-mode.js`) and **Accessibility**.
 - **Sidebar:** the repository switcher at the top (`#context`, `ui/context.js`; "All repositories" or one repository), then the five places every view shows (`SIDEBAR_MAIN`): **Today** (`#/home`), **Changes** (`#/runs`), **Ideas** (`#/refinement`), **Releases** (`#/epics`) and **Help** (`#/help`). Below a divider come the extra pages of the view (`SIDEBAR_EXTRA`): none in Simple; **My repositories** in Advanced; **Board**, **Repositories**, **Flows** and **Administration** (`#/operations`) in Admin. The links are static in the two HTML files; `showViewNav` hides the divider and the extra pages (`data-extra`) in Simple, and `ui/shell.js` marks the current link with `aria-current`. On a narrow screen the sidebar is a drawer opened with the menu button.
-- **Secondary row and breadcrumb:** `subnavFor` and `resolve` of `ui/ia.js` still work on the destinations below. Administration has three labelled sections (`SECTIONS`): Operations (Overview, Problems, Watchers, Models, Dashboard), People and access (Users, All repositories, Credentials, AI accounts, Audit, Autonomy) and System (Settings, Maintenance).
+- **Secondary row and breadcrumb:** `subnavFor` and `resolve` of `ui/ia.js` still work on the destinations below. Administration has three labelled sections (`SECTIONS`): Operations (Overview, Problems, Trends, Watchers, Models, Dashboard), People and access (Users, All repositories, Credentials, AI accounts, Audit, Autonomy) and System (Settings, Maintenance).
 
 **Destinations.** `DESTINATIONS` in `ui/ia.js` group the pages for the secondary row, the breadcrumb, and the active sidebar link. Their labels are the breadcrumb names, not the sidebar names. Those of the admin display:
 
@@ -2394,7 +2871,7 @@ Plain JavaScript modules, no build step, no framework.
 | **Runs** | — | Every run, live log, steps and transcripts, changes |
 | **Repositories** | — | Repositories and how the Foundry signs in |
 | **Flows** | Flows, Library | Edit and create flows; reusable blocks |
-| **Administration** | Overview, Problems, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
+| **Administration** | Overview, Problems, Trends, Watchers, Models, Dashboard, Users, All repositories, Credentials, AI accounts, Audit, Autonomy, Settings, Maintenance | Findings of the monitor, automation from GitHub, routing, cost, accounts, all repositories and credentials, audit log, autonomy levels with their gate and history, settings, workspace clean-up |
 
 **User display:** destinations **Home**, **Epics**, **My runs**, **My repositories**, **Refinement**; **Start work** is the action page (`#/start`). The source is `ui/ia.js`. In the sidebar they appear as Today, Releases, Changes, My repositories and Ideas, and the action as + New change.
 
@@ -2512,7 +2989,7 @@ The rule: every setting of `ConfigSchema` has a control in the interface or a re
 
 ## 16. Tests
 
-- About 2,100 tests in 78 files (vitest), run before every change is accepted.
+- About 27,800 tests in 1,336 files (vitest, counted on 2026-12-13), run before every change is accepted.
 - **No real services.** Fake `claude`, `codex` and `gh` programs and a local git remote let
   whole flows run in seconds.
 - Each test run has its own temporary data folder.

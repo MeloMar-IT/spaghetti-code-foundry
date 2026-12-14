@@ -78,6 +78,7 @@ export const CATALOGUE_REDO: Readonly<Record<string, RedoId | null>> = {
   "self-update-channel.json": null,
   "self-update.json.claim-*": null,
   "self-update-stage": null,
+  containers: null,
   "test-slot-waits": null,
   "memory-growth.json": null,
   "service.log": "agent-server",

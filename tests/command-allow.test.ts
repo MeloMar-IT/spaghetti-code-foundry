@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
-import { allowedCommand, deliberateRefusal } from "../src/agents/command-allow.js";
+import { allowedCommand, deliberateRefusal, lookupCommand } from "../src/agents/command-allow.js";
 import { readOnlyGitRules } from "../src/agents/read-only-set.js";
 import { mergeRules, writable } from "../src/agents/run.js";
 import { PERSON_MARK, lineForCommand } from "../src/stories/refused-lines.js";
@@ -26,6 +26,25 @@ const tool = (name: string, mode = 0o755) => {
   writeFileSync(join(bin, name), "#!/bin/sh\n");
   chmodSync(join(bin, name), mode);
 };
+
+describe("lookupCommand", () => {
+  it("takes commands that only read or search", () => {
+    const lookups = ["ls", "cat a b", "cd src && grep -rn \"=> x\" . | head -20", "rg -n foo 2>/dev/null", "find . -name '*.ts' | wc -l", "sed -n '1,40p' src/a.ts", "tail -5 log 2>&1"];
+    for (const c of lookups) expect(lookupCommand(c), c).toBe(true);
+  });
+  it("takes nothing that may run, write or need a shell", () => {
+    const others = ["", "npm test", "git diff HEAD | head", "ls; npm test", "cat a > b", "grep x $(npm test)", "echo `id`", "find . -delete", "find . -exec rm {} +", "rg --pre sh x", "sed -i 1p f", "sed -n 'w out' f", "sed -n 1p -i f"];
+    for (const c of others) expect(lookupCommand(c), c).toBe(false);
+  });
+  it("judges the words the shell sees, and only a bare program name", () => {
+    const others = [
+      "find . \"-exec\" npm test \";\"", "find . -ex'ec' npm test +", "find . \\-delete", "find . $ACTION", "find . $'-delete'", "find . {-delete,-print}",
+      "rg \"--pre=./generate\" x", "rg '--pre' sh x", "rg --hostname-bin=./generate x", "sed -n 1p \"-i\" f",
+      "./scripts/ls", "/tmp/cat a", "\"./grep\" x", "PATH=. ls", "RIPGREP_CONFIG_PATH=rc rg x", "ls 'open",
+    ];
+    for (const c of others) expect(lookupCommand(c), c).toBe(false);
+  });
+});
 
 describe("deliberateRefusal", () => {
   // strings only, built from the deny rules; nothing is run

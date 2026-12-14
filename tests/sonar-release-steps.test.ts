@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { formatRule, RULES_BEGIN, RULES_END, RULES_HEADING } from "../src/sonar-learn.js";
 import { runSonarScan, type ScanInput } from "../src/sonar-run.js";
 import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 
@@ -25,6 +26,14 @@ const GIT_FAKE = [
   'dir="$2"',
   'if [ "$4" = "--show-toplevel" ]; then printf \'%s\\n\' "$dir"; exit 0; fi',
   'if [ "$3" = "status" ]; then [ -f "$dir/.dirty" ] && printf " M a.txt\\n"; exit 0; fi',
+  // the committed CLAUDE.md (#1483) is the file .committed of the folder, and only at the spec <head>:CLAUDE.md; the file in the folder itself is never asked
+  'if [ "$3" = "cat-file" ] || [ "$3" = "ls-tree" ]; then',
+  '  [ -f "$dir/.committed" ] || exit 1',
+  '  if [ "$3" = "ls-tree" ]; then printf "100644 blob x\\tCLAUDE.md\\n"; exit 0; fi',
+  '  [ "$5" = "$(cat "$dir/.head"):CLAUDE.md" ] || exit 1',
+  '  case "$4" in -e) exit 0;; -s) wc -c < "$dir/.committed" | tr -d " ";; blob) cat "$dir/.committed";; *) exit 1;; esac',
+  '  exit 0',
+  'fi',
   '[ -f "$dir/.head" ] || exit 1',
   'cat "$dir/.head"',
 ].join("\n");
@@ -127,6 +136,24 @@ describe("sonar_scan through the tool", () => {
     expect(r.output).not.toContain(MESSAGE);
     expect(existsSync(join(work, ".scannerwork"))).toBe(false);
     expect(Object.keys(fake.hits).some((k) => k.startsWith("/api/ce/task"))).toBe(true);
+  });
+
+  it("learned rules found again come from the committed CLAUDE.md, not from the file in the folder (#1483)", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    withFindings();
+    const line = formatRule({ rule: "ts:S1", text: "Advice that is long enough", count: 2 });
+    writeFileSync(join(work, ".committed"), [RULES_BEGIN, RULES_HEADING, "", line, RULES_END].join("\n"));
+    writeFileSync(join(work, "CLAUDE.md"), "# nothing learned here\n");
+    const r = await scan(on());
+    expect(r.output).toContain("sonar: found again — 3 open findings of rules with a learned rule");
+    expect(read("sonar.md")).toContain("**Found again despite a learned rule**");
+    // the other way round: no section at the commit, a section in the folder
+    rmSync(join(work, ".committed"));
+    writeFileSync(join(work, "CLAUDE.md"), [RULES_BEGIN, RULES_HEADING, "", line, RULES_END].join("\n"));
+    const again = await scan(on());
+    expect(again.output).not.toContain("found again");
+    expect(read("sonar.md")).not.toContain("Found again");
+    expect(read("sonar.md")).toContain("Blocker **1** · High **2**");
   });
 
   it("when the checks failed: not scanned, and the scanner is not started", async () => {
@@ -260,6 +287,35 @@ describe("runSonarScan: what goes wrong", () => {
     notScanned("the analysis did not finish in time");
   });
 
+  it("a cancel while the analysis is pending ends at once, reads no findings and says so", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    fake.set("/api/ce/task", { body: '{"task":{"status":"IN_PROGRESS"}}' });
+    const cancel = new AbortController();
+    fake.beforeRequest((path) => {
+      if (path.startsWith("/api/ce/task")) cancel.abort();
+    });
+    const started = Date.now();
+    const lines = await runSonarScan(input({ signal: cancel.signal, pollMs: 60_000, waitMs: 600_000 }));
+    expect(Date.now() - started).toBeLessThan(30_000);
+    notScanned("the scan was cancelled");
+    expect(lines.at(-1)).toContain("NOT SCANNED");
+    expect(fake.requests.some((q) => q.path.startsWith("/api/issues/search"))).toBe(false);
+  });
+
+  it("a cancel after the findings were read gives no scanned report and no list", async () => {
+    script("sonar-scanner", GOOD_SCANNER);
+    withFindings();
+    const cancel = new AbortController();
+    let settledChecks = 0;
+    fake.beforeRequest((path) => {
+      if (path.startsWith("/api/ce/component") && ++settledChecks === 2) cancel.abort();
+    });
+    const lines = await runSonarScan(input({ signal: cancel.signal }));
+    notScanned("the scan was cancelled");
+    expect(read("sonar-findings.json")).toBeUndefined();
+    expect(lines.at(-1)).toContain("NOT SCANNED");
+  });
+
   it("a count that cannot be read, or a finding without a severity: never partial counts", async () => {
     script("sonar-scanner", GOOD_SCANNER);
     fake.set("/api/issues/search", { status: 500, body: "{}" });
@@ -292,7 +348,8 @@ describe("runSonarScan: what goes wrong", () => {
   it("a hanging scanner and its children are stopped at the limit, before the folder goes", async () => {
     script("sonar-scanner", 'mkdir -p .scannerwork; sleep 60 & echo $! > "$PIDS"; echo $$ >> "$PIDS"; wait');
     const pids = join(tmp, "pids");
-    const lines = await runSonarScan(input({ scanMs: 300, env: { PATH: `${bin}:${process.env.PATH ?? ""}`, PIDS: pids } }));
+    // long enough for a Mac to start a new script (it takes more than 300 ms there); the scanner sleeps far longer
+    const lines = await runSonarScan(input({ scanMs: 5000, env: { PATH: `${bin}:${process.env.PATH ?? ""}`, PIDS: pids } }));
     notScanned("the scanner ran too long and was stopped");
     expect(lines.at(-1)).toContain("NOT SCANNED");
     expect(existsSync(join(work, ".scannerwork"))).toBe(false);
@@ -370,6 +427,72 @@ describe("runSonarScan: the findings list", () => {
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("the scan tool could not be loaded");
     expect(read("sonar-findings.json")).toBeUndefined();
+  });
+});
+
+describe("the rule descriptions (#1482)", () => {
+  const rulesUrl = "/api/rules/show";
+  const asked = () => fake.requests.filter((q) => q.path.startsWith(rulesUrl));
+  beforeEach(() => script("sonar-scanner", GOOD_SCANNER));
+
+  it("with rules: writes sonar-rules.json, one plain text per rule, in the order of the fix candidates, with no token", async () => {
+    fake.findings.LOW = { issues: [{ ...issue("LOW"), rule: "ts:S9" }] };
+    fake.findings.HIGH = { issues: [issue("HIGH")] };
+    writeFileSync(join(runDir, "sonar-rules.json"), "stale\n");
+    const lines = await runSonarScan(input({ rules: true, scanMs: 30_000 }));
+    expect(lines).toContain("sonar: rule descriptions — 2 rules");
+    const file = JSON.parse(read("sonar-rules.json") ?? "") as { version: number; rules: Record<string, string> };
+    expect(Object.keys(file.rules)).toEqual(["ts:S1", "ts:S9"]);
+    expect(file.rules["ts:S1"]).toBe("Rule ts:S1: Why ts:S1 matters & how to fix it.");
+    expect(read("sonar-rules.json")).not.toContain(TOKEN);
+    expect(statSync(join(runDir, "sonar-rules.json")).mode & 0o777).toBe(0o600);
+    expect(asked().every((q) => q.method === "GET")).toBe(true);
+  });
+
+  it("without rules: no request to /api/rules/show, and a file of an earlier attempt is removed", async () => {
+    withFindings();
+    writeFileSync(join(runDir, "sonar-rules.json"), "stale\n");
+    await runSonarScan(input({ rules: false, scanMs: 30_000 }));
+    await runSonarScan(input({ scanMs: 30_000 }));
+    expect(asked()).toHaveLength(0);
+    expect(read("sonar-rules.json")).toBeUndefined();
+  });
+
+  it("a rule that fails is left out, and the report and the list stay", async () => {
+    withFindings();
+    fake.set("/api/rules/show?key=ts%3AS1", { status: 500, body: "{}" });
+    const lines = await runSonarScan(input({ rules: true, scanMs: 30_000 }));
+    expect(lines.join("\n")).toContain("sonar: rule descriptions — 0 rules");
+    expect(read("sonar-findings.json")).toBeDefined();
+    expect(read("sonar.md")).toContain("Blocker **1**");
+  });
+
+  describe("through the steps", () => {
+    const run = async (id: string, env: Record<string, string>, vars: Record<string, string> = {}, outputs: [string, string][] = [["verify", `CHECKS: yes\nTESTED: ${SHA}`]]) => {
+      vi.unstubAllEnvs();
+      for (const [k, v] of Object.entries({ FOUNDRY_SONAR: "on", FOUNDRY_SONAR_URL: fake.base, FOUNDRY_SONAR_PROJECT: "scf-repo-1", FOUNDRY_SONAR_SCANNER: "local", FOUNDRY_SONAR_TOKEN: TOKEN, FOUNDRY_SONAR_POLL_MS: "10", ARGS_FILE: join(tmp, "args"), ...env })) vi.stubEnv(k, v);
+      return runShellStepAlone({ flow, stepId: id, workspace: work, runDir, runId: "r-1", fakeTools: bin, outputs, vars: { github_repo: "acme/app", ...vars }, timeoutMs: 30_000 });
+    };
+
+    it("sonar_scan reads them only when sonar_fix is yes", async () => {
+      withFindings();
+      await run("sonar_scan", {}, { sonar_fix: "yes" });
+      expect(asked().length).toBeGreaterThan(0);
+      expect(JSON.parse(read("sonar-rules.json") ?? "{}")).toMatchObject({ version: 1 });
+      fake.reset();
+      await run("sonar_scan", {}, { sonar_fix: "no" });
+      expect(asked()).toHaveLength(0);
+      expect(read("sonar-rules.json")).toBeUndefined();
+    });
+
+    it("the real sonar_fix_rescan step scans again and makes no /api/rules/show request", async () => {
+      withFindings();
+      await run("sonar_fix_rescan", {}, { sonar_fix: "yes" }, [["sonar_fix_tests", `CHECKS: yes\nTESTED: ${SHA}`]]);
+      expect(fake.requests.some((q) => q.path.startsWith("/api/issues/search"))).toBe(true);
+      expect(asked()).toHaveLength(0);
+      expect(existsSync(join(runDir, "sonar-rescan", "sonar-findings.json"))).toBe(true);
+      expect(existsSync(join(runDir, "sonar-rescan", "sonar-rules.json"))).toBe(false);
+    });
   });
 });
 
@@ -466,6 +589,16 @@ describe("release_pr with the SonarQube section", () => {
     // the comment is the last text the fake gh logged: the checks come first, then the section
     expect(r.gh.lastIndexOf("\nchecks\n")).toBeGreaterThan(-1);
     expect(r.gh.lastIndexOf("\nchecks\n")).toBeLessThan(r.gh.lastIndexOf("### SonarQube on"));
+  });
+
+  it("puts the fix part of sonar.md above the issues, and in the comment", async () => {
+    writeFileSync(join(runDir, "sonar.on"), "");
+    writeFileSync(join(runDir, "sonar.md"), "### SonarQube on `develop`\n\n**1** open finding\n\n<!-- sonar-fix -->\n\n**SonarQube fixes** — not delivered: the fixes conflict with the newest develop.\n");
+    const r = await release();
+    expect(r.status).toBe(0);
+    expect(r.pr.indexOf("**SonarQube fixes** — not delivered: the fixes conflict with the newest develop")).toBeGreaterThan(-1);
+    expect(r.pr.indexOf("**SonarQube fixes**")).toBeLessThan(r.pr.indexOf("### Issues"));
+    expect(r.gh).toContain("**SonarQube fixes** — not delivered");
   });
 
   it("says not scanned when the scan was on and left no report", async () => {

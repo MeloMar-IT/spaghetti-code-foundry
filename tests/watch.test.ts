@@ -1,6 +1,6 @@
 // test-budget: several minutes alone, from before #1358: end-to-end watcher cases with real runs, a real git remote and the fake gh. #1358 only adds a config default here.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { StatusComments } from "../src/queue/status-comment.js";
 import { parseFlow } from "../src/flow/load.js";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import { firstLine } from "../src/next-step.js";
 import { failureSummary } from "../src/failure.js";
 import { LABEL_WORDS } from "../src/words.js";
 import { claudeBin, fakeGithub, first, oldFlowFor } from "./helpers/fake-github.js";
+import { waitForFile, waitUntil } from "./helpers/gate-wait.js";
 
 describe("parseInterval", () => {
   it("parses units and defaults to minutes", () => {
@@ -116,9 +117,26 @@ describe("watcher", () => {
     lines = [];
     scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => config, claudeBin });
   });
-  afterEach(() => gh.restore());
+  const gates = new Set<string>();
+  const live: Watcher[] = [];
+  afterEach(async () => {
+    for (const w of live) w.stop();
+    for (const name of gates) writeFileSync(join(gh.tmp, `go-${name}`), "");
+    // A gated run must end before the fake gh is removed, so it cannot write into the log of the next try.
+    if (gates.size) await scheduler.idle();
+    gh.restore();
+    gates.clear();
+    live.length = 0;
+  });
+  /** A shell step that tells the test it started, then waits until the test opens its gate. */
+  const gateStep = (name = "go", before = "") => {
+    gates.add(name);
+    return `${before}touch "${gh.tmp}/started-${name}"; ${waitForFile(gh.tmp, `go-${name}`)}`;
+  };
+  const started = (name = "go") => waitUntil(() => existsSync(join(gh.tmp, `started-${name}`)), `the run behind gate ${name} to start`);
+  const open = (name = "go") => writeFileSync(join(gh.tmp, `go-${name}`), "");
 
-  const watcher = (over: Record<string, unknown> = {}) =>
+  const watcher =(over: Record<string, unknown> = {}) =>
     new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", vars: { test_cmd: "test -f feature.txt" }, ...over, flow: oldFlowFor(over) }), {
       scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l),
     });
@@ -351,6 +369,14 @@ describe("watcher", () => {
       return { w, run };
     };
     afterEach(clearFakes);
+
+    it("does not touch a closed issue again once its label is right", async () => {
+      const { w } = await failedRun();
+      const before = gh.ghLog().length;
+      await closeIssue(w, 8, "factory:failed");
+      await closeIssue(w, 8, "factory:failed");
+      expect(gh.ghLog().slice(before)).not.toMatch(/issue edit 8 /);
+    });
 
     it("puts the failed label back and starts nothing", async () => {
       const { w } = await failedRun();
@@ -1289,7 +1315,8 @@ describe("watcher", () => {
       const w = watcher({ wait_for_dependencies: true });
       await w.tick();
       expect(w.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
-      expect(w.status.holds![0]!.reason).toContain("waits for #4");
+      expect(w.status.holds![0]!.reason).toContain("waits for #4 — it was closed as not planned, so it never counts as done");
+      expect(w.status.holds![0]!.next.who).toBe("You");
       expect(scheduler.list()).toHaveLength(0);
       expect(readIssueList("acme/app")?.issues.find((i) => i.number === 4)?.stateReason).toBe("not_planned");
     } finally {
@@ -1339,6 +1366,7 @@ describe("watcher", () => {
       const held = await run([a, b, story("### Depends on\n#4\n")], { wait_for_dependencies: true });
       expect(held.status.holds).toMatchObject([{ issue: 5, next: { kind: "dependency" } }]);
       expect(held.status.holds![0]!.reason).toContain("waits for #4");
+      expect(held.status.holds![0]!.next.who).toBe("Another story"); // a split original is never marked as dropped
       expect(scheduler.list()).toHaveLength(0);
     });
 
@@ -1359,37 +1387,42 @@ describe("watcher", () => {
   it("shows a hold for a run that waits for a code area", async () => {
     const dir = join(gh.tmp, ".claude-factory", "flows");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "slow.yaml"), "name: slow\nworkspace: inplace\nsteps:\n  - {id: first, type: shell, run: 'true'}\n  - {id: claim_areas, type: shell, run: 'sleep 1'}\n");
+    writeFileSync(join(dir, "slow.yaml"), `name: slow\nworkspace: inplace\nsteps:\n  - {id: first, type: shell, run: 'true'}\n  - {id: claim_areas, type: shell, run: '${gateStep()}'}\n`);
     issues([8]);
     const w = new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "slow" }), {
       scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {},
       areaWait: () => ({ runId: "r0", areas: "src" }),
     });
+    live.push(w);
     await w.tick();
-    await new Promise((r) => setTimeout(r, 300));
+    await started();
     issues([8, "factory:working"]);
     await w.tick();
     expect(w.status.holds).toMatchObject([{ issue: 8, url: "#/runs/r0", next: { kind: "area_lock", who: "Another story" } }]);
     expectHoldsFromRecords(w);
+    open();
     await settle();
   });
 
-  const slowFlow = () => {
+  const slowFlow = (file = "slow", gate = "go") => {
     const dir = join(gh.tmp, ".claude-factory", "flows");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "slow.yaml"), "name: slow\nworkspace: inplace\nsteps:\n  - {id: work, type: shell, run: 'sleep 1'}\n");
+    writeFileSync(join(dir, `${file}.yaml`), `name: ${file}\nworkspace: inplace\nsteps:\n  - {id: work, type: shell, run: '${gateStep(gate)}'}\n`);
   };
-  const slowWatcher = (over: Record<string, unknown> = {}) =>
-    new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "slow", ...over }), {
+  const slowWatcher = (over: Record<string, unknown> = {}) => {
+    const w = new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "slow", ...over }), {
       scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l),
     });
+    live.push(w);
+    return w;
+  };
 
   it("sets the working label on a run that works while the issue says failed, once", async () => {
     slowFlow();
     issues([8]);
     const w = slowWatcher();
     await w.tick();
-    await new Promise((r) => setTimeout(r, 300));
+    await started();
     issues([8, "factory:failed"]);
     const before = gh.ghLog().length;
     await w.tick();
@@ -1399,6 +1432,7 @@ describe("watcher", () => {
     expect(log.match(/issue edit 8 .*--add-label factory:working/g)).toHaveLength(1);
     expect(w.status.lastActions.some((a) => a.includes("#8 label → factory:working"))).toBe(true);
     expect(w.status.lastError).toBeUndefined();
+    open();
     await settle();
     expect(gh.ghLog().match(/--add-label factory:done/g)).toHaveLength(1);
   });
@@ -1429,28 +1463,30 @@ describe("watcher", () => {
     issues([8]);
     const w = slowWatcher();
     await w.tick();
-    await new Promise((r) => setTimeout(r, 300));
+    await started();
     issues();
     process.env.FAKE_GH_CLOSED_ISSUES = JSON.stringify([{ number: 8, title: "issue 8", state: "CLOSED", labels: [{ name: "factory:working" }] }]);
     const before = gh.ghLog().length;
     await w.tick();
     expect(w.status.holds).toMatchObject([{ issue: 8, next: { kind: "closed_elsewhere", who: "You", where: { url: `#/runs/${runFor("8").runId}` } } }]);
     expect(gh.ghLog().slice(before)).not.toMatch(/issue edit 8 /);
+    open();
     await settle();
   });
 
   it("does not report a closed issue whose run closed it itself", async () => {
     const dir = join(gh.tmp, ".claude-factory", "flows");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "slow.yaml"), "name: slow\nworkspace: inplace\nsteps:\n  - {id: first, type: shell, run: 'true'}\n  - {id: report, type: shell, run: 'gh issue close 8 && sleep 1'}\n");
+    writeFileSync(join(dir, "slow.yaml"), `name: slow\nworkspace: inplace\nsteps:\n  - {id: first, type: shell, run: 'true'}\n  - {id: report, type: shell, run: '${gateStep("go", "gh issue close 8 && ")}'}\n`);
     issues([8]);
     const w = slowWatcher();
     await w.tick();
-    await new Promise((r) => setTimeout(r, 300));
+    await started();
     issues();
     process.env.FAKE_GH_CLOSED_ISSUES = JSON.stringify([{ number: 8, title: "issue 8", state: "CLOSED", labels: [{ name: "factory:working" }] }]);
     await w.tick();
     expect(w.status.holds).toEqual([]);
+    open();
     await settle();
   });
 
@@ -1486,14 +1522,17 @@ describe("watcher", () => {
 
   it("reports a closed issue whose fresh run is queued next to an older run", async () => {
     slowFlow();
+    slowFlow("hold", "hold");
     issues([8]);
     const w = slowWatcher();
     await w.tick();
+    await started();
+    open();
     await settle();
     const old = runFor("8");
     saveRun({ ...old, status: "failed", reason: "boom" });
-    // Restart: remove the failed label; concurrency 2 is taken by two other slow runs, so the new run stays queued.
-    const { flow } = (await import("../src/flow/load.js")).loadFlow("slow", gh.tmp);
+    // Restart: remove the failed label; concurrency 2 is taken by two other held runs, so the new run stays queued.
+    const { flow } = (await import("../src/flow/load.js")).loadFlow("hold", gh.tmp);
     for (const x of ["a", "b"]) scheduler.submit({ kind: "run", flow, task: "", repo: gh.tmp, vars: { github_repo: "acme/other", issue: x } }, { lockKey: `other#${x}` });
     issues([8]);
     await w.tick();
@@ -1506,6 +1545,7 @@ describe("watcher", () => {
     await w.tick();
     expect(w.status.holds).toMatchObject([{ issue: 8, next: { kind: "closed_elsewhere", runId: queued } }]);
     expect(gh.ghLog().slice(before)).not.toMatch(/issue edit 8 /);
+    open("hold");
     await settle();
   });
 
@@ -1532,11 +1572,14 @@ describe("watcher", () => {
   });
 
   it("tracks every issue with its run", async () => {
+    slowFlow();
     issues([3, "factory:done"], [5]);
-    const w = watcher();
+    const w = slowWatcher();
     await w.tick();
-    await settle();
+    await started();
     expect(w.tracked).toMatchObject([{ issue: 3, done: true }, { issue: 5, runId: runFor("5").runId }]);
+    open();
+    await settle();
   });
 
   it("the manager keeps what it tracked after stopAll, until sync", async () => {
@@ -1896,26 +1939,26 @@ describe("watcher", () => {
     });
 
     describe("an issue closed while its run works", () => {
-      const slow = () => {
-        const dir = join(gh.tmp, ".claude-factory", "flows");
-        mkdirSync(dir, { recursive: true });
-        writeFileSync(join(dir, "slow.yaml"), "name: slow\nworkspace: inplace\nsteps:\n  - {id: work, type: shell, run: 'sleep 1'}\n");
-      };
-      const slowDeps = (over: Record<string, unknown> = {}) =>
-        new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "slow" }), {
+      const slow = () => slowFlow();
+      const slowDeps = (over: Record<string, unknown> = {}) => {
+        const w = new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "slow" }), {
           scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: (l) => lines.push(l), ...over,
         });
+        live.push(w);
+        return w;
+      };
 
       it("asks to cancel the run, and says it is done when the run ends", async () => {
         slow();
         issues([8]);
         const w = slowDeps();
         await w.tick();
-        await new Promise((r) => setTimeout(r, 300));
+        await started();
         issues();
         process.env.FAKE_GH_CLOSED_ISSUES = JSON.stringify([closedIssue(8, "factory:working")]);
         await w.tick();
         expect(gh.statusEdits().at(-1)!.body).toContain("Cancel the run if the work is no longer wanted");
+        open();
         await settle();
         process.env.FAKE_GH_CLOSED_ISSUES = "[]";
         await w.tick();
@@ -1927,12 +1970,13 @@ describe("watcher", () => {
         const file = sharedFile();
         issues([8]);
         await slowDeps({ statusComments: new StatusComments("acme/app", (m) => lines.push(m), { file }) }).tick();
-        await new Promise((r) => setTimeout(r, 300));
+        await started();
         issues();
         process.env.FAKE_GH_CLOSED_ISSUES = JSON.stringify([closedIssue(8, "factory:working")]);
         setComments(statusC(`old\n\n${MARK}`, { url: "https://github.com/acme/app/issues/8#issuecomment-31" }));
         await slowDeps({ statusComments: new StatusComments("acme/app", (m) => lines.push(m), { file }) }).tick();
         expect(gh.statusEdits()).toEqual([{ id: "31", body: expect.stringContaining("Cancel the run if the work is no longer wanted") }]);
+        open();
         await settle();
       });
     });

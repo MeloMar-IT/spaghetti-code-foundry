@@ -76,7 +76,7 @@ describe("glossary", () => {
     expect(statusName("dependency", { blockers: ["acme/lib#3"], dropped: ["acme/lib#3"] })).toBe("waiting for you — acme/lib#3 closed as not planned");
     expect(statusName("dependency", { blockers: ["acme/lib#3"], unread: ["acme/lib#3"] })).toBe("waiting for you — acme/lib#3 could not be read");
     expect(statusHelp("dependency", { unread: ["acme/lib#3"] })).toMatch(/^It needs acme\/lib#3, .*no sign-in of its own\. Give the repository a sign-in under My repositories, .*Depends on/);
-    expect(statusHelp("dependency", { dropped: ["acme/lib#3"] })).toMatch(/^It needs acme\/lib#3, .*not planned.*\. Reopen it/);
+    expect(statusHelp("dependency", { dropped: ["acme/lib#3"] })).toMatch(/^It needs acme\/lib#3, .*not planned.*\. Reopen it, close it as completed, or change the dependency/);
   });
 
   it("says that a run the Foundry stopped for an update or a restart was stopped for it", () => {

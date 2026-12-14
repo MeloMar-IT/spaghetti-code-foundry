@@ -35,6 +35,8 @@ export interface SonarFindings {
 }
 export interface SonarListedFinding extends SonarFinding {
   key: string;
+  /** A security finding (type or impact). Missing: not known (a findings file of an older version); handled as security. */
+  security?: boolean;
 }
 export type AllFindingsResult = { ok: true; findings: SonarListedFinding[] } | { ok: false; why: "partial" | "too-many" };
 
@@ -116,7 +118,7 @@ async function get(base: string, token: string, path: string, o: CallOptions): P
   }
 }
 
-export type AnalysisState = "success" | "failed" | "timeout" | "unreadable";
+export type AnalysisState = "success" | "failed" | "timeout" | "unreadable" | "cancelled";
 export interface WaitOptions extends CallOptions {
   limitMs: number;
   pollMs: number;
@@ -124,15 +126,34 @@ export interface WaitOptions extends CallOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-/** Asks the server about the analysis task until it is done, failed, or the limit has passed. */
+/** A sleep that ends at once when `signal` aborts (it never rejects); its timer and listener are removed on every path. */
+export function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((done) => {
+    if (signal?.aborted) {
+      done();
+      return;
+    }
+    const end = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", end);
+      done();
+    };
+    const timer = setTimeout(end, ms);
+    signal?.addEventListener("abort", end, { once: true });
+  });
+}
+
+/** Asks the server about the analysis task until it is done, failed, the limit has passed, or `signal` aborts ("cancelled"). */
 export async function waitForAnalysis(url: string, token: string, taskId: string, o: WaitOptions): Promise<AnalysisState> {
   const base = appBase(url);
   if (!base || !isSonarUrl(base) || !TASK_ID_RE.test(taskId)) return "unreadable";
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((ok) => setTimeout(ok, ms)));
+  const sleep = o.sleep ?? ((ms: number) => abortableSleep(ms, o.signal));
   const end = Date.now() + o.limitMs;
   let bad = 0;
   for (;;) {
+    if (o.signal?.aborted) return "cancelled";
     const got = await get(base, token, `/api/ce/task?id=${encodeURIComponent(taskId)}`, o);
+    if (o.signal?.aborted) return "cancelled";
     if (got.ok && isSonarObject(got.data) && isSonarObject(got.data.task) && typeof got.data.task.status === "string") {
       bad = 0;
       const status = got.data.task.status;
@@ -143,6 +164,7 @@ export async function waitForAnalysis(url: string, token: string, taskId: string
     }
     if (Date.now() >= end) return "timeout";
     await sleep(o.pollMs);
+    if (o.signal?.aborted) return "cancelled";
   }
 }
 
@@ -168,7 +190,12 @@ const nonNegative = (v: unknown): number | undefined => (typeof v === "number" &
 const text = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");
 
 /** One listed finding with its key (the key is for de-duplication only; it is never shown). */
-function toFinding(issue: unknown): { key: string; finding: SonarFinding } | undefined {
+function isSecurityIssue(issue: Record<string, unknown>): boolean {
+  if (issue.type === "VULNERABILITY" || issue.type === "SECURITY_HOTSPOT") return true;
+  return Array.isArray(issue.impacts) && (issue.impacts as unknown[]).some((i) => isSonarObject(i) && i.softwareQuality === "SECURITY");
+}
+
+function toFinding(issue: unknown): { key: string; security: boolean; finding: SonarFinding } | undefined {
   if (!isSonarObject(issue)) return undefined;
   const severity = findingSeverity(issue);
   const key = typeof issue.key === "string" && issue.key.length > 0 && issue.key.length <= 300 ? issue.key : undefined;
@@ -176,6 +203,7 @@ function toFinding(issue: unknown): { key: string; finding: SonarFinding } | und
   const line = nonNegative(issue.line);
   return {
     key,
+    security: isSecurityIssue(issue),
     finding: { severity, rule: text(issue.rule, 200), path: text(issue.component, 500), ...(line ? { line } : {}), message: text(issue.message, 1000) },
   };
 }
@@ -278,7 +306,7 @@ export async function readAllSonarFindings(url: string, token: string, projectKe
       // every key the server lists counts, Info too, so a repeated key cannot fill the total
       if (seen.has(found.key)) continue;
       seen.add(found.key);
-      if (found.finding.severity !== "Info") findings.push({ key: found.key, ...found.finding });
+      if (found.finding.severity !== "Info") findings.push({ key: found.key, ...found.finding, security: found.security });
     }
     if (seen.size >= total) break;
     if (issues.length < ALL_PAGE_SIZE) return partial;
@@ -286,6 +314,97 @@ export async function readAllSonarFindings(url: string, token: string, projectKe
   if (o.signal?.aborted || seen.size !== total) return partial;
   findings.sort((a, b) => RANK[b.severity] - RANK[a.severity]);
   return { ok: true, findings };
+}
+
+/** The most rule descriptions one scan reads, and the most characters of one. */
+export const RULES_MAX = 150;
+export const RULE_TEXT_MAX = 1500;
+const RULE_KEY_RE = /^[\w.-]{1,60}:[\w.-]{1,80}$/;
+
+const ENTITIES: Record<string, string> = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&apos;": "'", "&nbsp;": " " };
+
+/** Plain text of a piece of HTML: tags removed, a few entities decoded, white space collapsed. Linear in the length of the input. */
+export function htmlToText(html: string): string {
+  let out = "";
+  let inTag = false;
+  for (let i = 0; i < html.length; i++) {
+    const c = html.charAt(i);
+    if (inTag) {
+      if (c === ">") {
+        inTag = false;
+        out += " ";
+      }
+    } else if (c === "<" && /[A-Za-z/!]/.test(html.charAt(i + 1))) {
+      inTag = true;
+    } else {
+      out += c;
+    }
+  }
+  // &amp; last, so that "&amp;lt;" stays "&lt;"
+  const decoded = out.replace(/&(?:lt|gt|quot|#39|apos|nbsp);/g, (e) => ENTITIES[e] ?? e).replaceAll("&amp;", "&");
+  return decoded.split(/\s+/).filter((w) => w !== "").join(" ");
+}
+
+/** The description of one rule from `/api/rules/show`: its name and text as one plain line, length-limited. Empty when there is none. */
+export function ruleText(data: unknown): string {
+  if (!isSonarObject(data) || !isSonarObject(data.rule)) return "";
+  const { name, htmlDesc, descriptionSections } = data.rule;
+  const parts: string[] = [];
+  if (typeof htmlDesc === "string") parts.push(htmlDesc);
+  if (Array.isArray(descriptionSections)) {
+    for (const s of descriptionSections as unknown[]) if (isSonarObject(s) && typeof s.content === "string") parts.push(s.content);
+  }
+  const body = htmlToText(parts.join(" ").slice(0, 20_000));
+  const title = typeof name === "string" ? htmlToText(name.slice(0, 300)) : "";
+  const all = [title, body].filter((p) => p !== "").join(": ");
+  return escapeUnsafe(all).slice(0, RULE_TEXT_MAX);
+}
+
+/** How many rule descriptions are read at the same time, and how long reading all of them may take (#1488). */
+export const RULES_CONCURRENCY = 4;
+export const RULES_BUDGET_MS = 5 * 60_000;
+
+export interface RuleReadOptions extends CallOptions {
+  /** The limit for all descriptions together; `timeoutMs` stays the limit of one call. */
+  budgetMs?: number;
+}
+
+/**
+ * The descriptions of the rules, one request each (`/api/rules/show`), in the order given; at most `RULES_MAX` valid distinct keys,
+ * `RULES_CONCURRENCY` requests at a time. After `budgetMs`, or when `signal` aborts, the running requests are ended, no new one starts
+ * and what was read is returned. A rule whose call fails, or that has no text, is left out. It never throws.
+ */
+export async function readRuleDescriptions(url: string, token: string, ruleKeys: readonly string[], o: RuleReadOptions = {}): Promise<Map<string, string>> {
+  const base = appBase(url);
+  if (!base || !isSonarUrl(base)) return new Map();
+  const keys = [...new Set(ruleKeys.filter((k) => RULE_KEY_RE.test(k)))].slice(0, RULES_MAX);
+  const texts = keys.map(() => "");
+  const stop = new AbortController();
+  const end = () => stop.abort();
+  const timer = setTimeout(end, o.budgetMs ?? RULES_BUDGET_MS);
+  o.signal?.addEventListener("abort", end, { once: true });
+  if (o.signal?.aborted) end();
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < keys.length && !stop.signal.aborted) {
+      const at = next++;
+      const got = await get(base, token, `/api/rules/show?key=${encodeURIComponent(keys[at] ?? "")}`, { ...o, signal: stop.signal });
+      if (got.ok) texts[at] = ruleText(got.data);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(RULES_CONCURRENCY, keys.length) }, () => worker()));
+  } finally {
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", end);
+  }
+  return new Map(keys.flatMap((key, i): [string, string][] => (texts[i] ? [[key, texts[i]]] : [])));
+}
+
+/** The content of `sonar-rules.json` in the run folder, with the secrets hidden in every text. */
+export function rulesFileContent(rules: ReadonlyMap<string, string>, secrets: SonarSecrets): string {
+  const redactor = sonarRedactor(secrets);
+  return `${JSON.stringify({ version: 1, rules: Object.fromEntries([...rules].map(([k, v]) => [k, redactor.redact(v)])) }, null, 2)}\n`;
 }
 
 /** Escapes what a person cannot see: control characters, and the characters that turn the text direction around. */
@@ -326,6 +445,18 @@ export function renderSonarReport(f: SonarFindings, projectKey: string, branch =
     }
   }
   if (f.more > 0) out.push(`- … and ${f.more} more on the server`);
+  return `${out.join("\n")}\n`;
+}
+
+/** The open findings whose rule already has a learned line (#1483), under their own heading; empty text when there are none. */
+export function renderReturning(findings: readonly SonarFinding[], file: string, redactor: Redactor = emptyRedactor): string {
+  if (findings.length === 0) return "";
+  const out = ["**Found again despite a learned rule**", "", `_The rules of these findings have a learned line in \`${safeText(file, redactor, 20)}\`; the line did not stop them._`, ""];
+  for (const f of findings.slice(0, LIST_MAX)) {
+    const where = f.path ? ` — \`${safeText(f.path, redactor, 200)}${f.line ? `:${f.line}` : ""}\`` : "";
+    out.push(`- \`${safeText(f.severity, redactor, 20)}\` \`${safeText(f.rule, redactor, 100)}\`${where}`);
+  }
+  if (findings.length > LIST_MAX) out.push(`- … and ${findings.length - LIST_MAX} more`);
   return `${out.join("\n")}\n`;
 }
 

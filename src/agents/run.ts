@@ -12,7 +12,9 @@ import { TRACK_FILE_NAME, uncheckedLeftoversLine, type SlotWaitWatch } from "../
 import { DEFAULT_PERMISSION_MODE, autonomyStop, pushLogFor, refuseByPolicy, slotWaitsFor, stepEnv, type Engine, type Scope, type StepResult } from "../engine/execute.js";
 import { type CommitIdentity, ISOLATED_AGENT_ENV, agentNoSignInEnv, heldWorkspace, isolationEnv, stepIsolation, tokenVarNames, userAccount } from "../engine/isolation.js";
 import { evaluationLimits } from "../engine/eval-limits.js";
-import { skillSession } from "../engine/skill-lock.js";
+import { skillDepsInContainer, skillSession } from "../engine/skill-lock.js";
+import { boundContainerGit } from "../containers/run-git.js";
+import { readProjectPinsAsync } from "../skills/project-pins.js";
 import { catalogueTaskText, CATALOGUE_ISSUE_STEP, runSkillCatalogue, type RunCatalogue } from "../skills/run-catalogue.js";
 import { liveCanonicalDeps } from "../skills/run-canonical.js";
 import { discoverSkills } from "../skills/registry.js";
@@ -25,7 +27,7 @@ import { lockRoot } from "../engine/running.js";
 import { noSonarEnv } from "../engine/sonar-step.js";
 import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
-import { shortEnv, shortEnvRun } from "../engine/short-env.js";
+import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
 import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, aiAccountSignIn, claudeSettingsConflict } from "./ai-account-env.js";
 import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
@@ -127,6 +129,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     // A user's run gets only the short environment plus what this agent and provider need (see short-env.ts).
     const short = shortEnvRun(engine.summary.owner, engine.summary.workspace);
     if (short) env = shortEnv(env, engine.config, { agent: t.agent, kind: t.provider.kind });
+    // an admin's step in a run container has none of the server's variables: it gets the sign-in its agent and provider permit (#1452)
+    else if (engine.container) env = containerSignInEnv(env, { agent: t.agent, kind: t.provider.kind });
     if (t.agent === "claude") env = { ...env, ...claudeProviderEnv(t, tokenVarNames(engine.config)) };
     // the owner's shared AI account (#1378) replaces every other sign-in; a broken one stops the step, with no fallback
     const account = aiAccountSignIn(engine.summary.aiAccounts, t);
@@ -454,11 +458,12 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     meter: o.meter,
     slotWaits: o.slotWaits,
     priority: engine.config.governor.priority,
+    container: engine.container,
     signal: engine.signal,
     resumeSessionId: resumeId,
     onProgress: (m: string) => engine.log(`    · ${m}`),
   };
-  engine.log(`    · agent ${t.label}`);
+  engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -531,6 +536,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
+    systemPrompt: [o.bounded.system, readOnlyNote(step, d, allowRules)].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
@@ -586,7 +592,8 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     return { ok: false, output: iso.refused, error: iso.refused };
   }
   // A user's run is held by an OS sandbox profile (the same refusal and setting as a shell step).
-  const sb = runSandbox(engine.summary, config);
+  // in a run container the container holds the step: no OS sandbox and none of its refusals (#1451)
+  const sb = engine.container ? "off" : runSandbox(engine.summary, config);
   if (typeof sb === "object") {
     engine.accessFailed = true;
     return { ok: false, output: sb.refused, error: sb.refused };
@@ -646,9 +653,14 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     ...(earlier ? { earlierCostUsd: earlier, earlierCostByAccount: Object.fromEntries(earlierByAccount) } : {}),
   });
   // Built once: one log line and the same bytes for every try, retries and fallbacks included.
+  // A run in a container reads the project pins through the container (#1469), once, before the catalogue is built.
+  const containerPins =
+    step.skills === "catalog" && engine.container && engine.summary.workdir && config.skills.selection.exclusive.length > 0
+      ? await readProjectPinsAsync(boundContainerGit(engine.container, engine.summary.workdir, engine.signal))
+      : undefined;
   const canon =
     step.skills === "catalog"
-      ? liveCanonicalDeps({ config, workdir: engine.summary.workdir, home: dataHome(), repository: engine.summary.vars?.github_repo || undefined })
+      ? liveCanonicalDeps({ config, workdir: engine.summary.workdir, home: dataHome(), repository: engine.summary.vars?.github_repo || undefined }, containerPins ? { readPins: () => containerPins } : {})
       : undefined;
   const catalogue =
     step.skills === "catalog"
@@ -719,7 +731,7 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       meter.slotWaitMs = undefined;
     }
     // Before every session of the agent, retries and fallbacks included: the skills this run locked must still be what they were.
-    const session = skillSession(engine, {}, step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" ? tools : undefined);
+    const session = skillSession(engine, await skillDepsInContainer(engine), step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" ? tools : undefined);
     if ("refused" in session) {
       engine.log(`    ! skill context: rejected (${session.refused})`);
       engine.accessFailed = true;
@@ -834,6 +846,13 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
     fallbackFrom = target.label;
     target = next;
   }
+}
+
+const NO_SHELL_NOTE = "This step is read-only: you have no shell of your own. Read and search files with Read, Glob and Grep, not with shell commands. Where the prompt asks for a git command, run that command alone, without pipes, redirects or further commands.";
+
+/** The note for a session that is read-only and was granted no shell rule; undefined otherwise. */
+export function readOnlyNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined): string | undefined {
+  return readOnlyStep(step, defaults) && !rules?.some((r) => /^Bash\b/.test(r)) ? NO_SHELL_NOTE : undefined;
 }
 
 /** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */

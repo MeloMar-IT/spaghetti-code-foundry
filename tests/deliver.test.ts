@@ -323,14 +323,14 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
   });
 
   const ONE_ISSUE = JSON.stringify([{ number: 5, title: "Add a feature", body: "" }]); // split-family reads the issue it checks
-  const runSplit = (extra: Record<string, string> = {}) =>
-    spawnSync(process.execPath, [resolve("tools/create-split")], { input: SPLIT(20), encoding: "utf8",
+  const runSplit = (extra: Record<string, string> = {}, input = SPLIT(20)) =>
+    spawnSync(process.execPath, [resolve("tools/create-split")], { input, encoding: "utf8",
       env: { ...process.env, FACTORY_VAR_GITHUB_REPO: REPO, FACTORY_VAR_ISSUE: "5", FACTORY_RUN_ID: "r1", FAKE_GH_ISSUES: ONE_ISSUE, ...extra } });
 
   // A closed original never counts as done, so its number must be gone from every "Depends on" text.
   it.each([
-    ["a line before the text", "Part of the epic.\n\nDepends on #5.\n\nAs an owner, I want it.", "Depends on #101, #102.", [101, 102]],
-    ["a section with other issues", "### Depends on\n#3, #5\n\n### Notes\nx", "#3, #101, #102", [3, 101, 102]],
+    ["a line before the text", "Part of the epic.\n\nDepends on #5.\n\nAs an owner, I want it.", "Depends on #101, #102 (parts of #5).", [101, 102]],
+    ["a section with other issues", "### Depends on\n#3, #5\n\n### Notes\nx", "#3, #101, #102 (parts of #5)", [3, 101, 102]],
     ["the Foundry's own part", "Do it.\n\n### Depends on\n<!-- claude-factory depends-on -->\n- #5\n_Added by the Spaghetti Code Foundry._\n<!-- claude-factory depends-on end -->", "- #101\n- #102", [101, 102]],
   ])("moves a dependant onto the parts and drops the original: %s", async (_name, body, written, waitsFor) => {
     const dependant = { number: 7, title: "issue 7", labels: [], state: "OPEN", body };
@@ -339,6 +339,32 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
     const edited = gh.ghLog().split("--- issue body edit: issue edit 7 --repo acme/app --body-file -\n")[1]!.split("\n--- ")[0]!;
     expect(edited).toContain(written);
     expect(dependencies(edited, 7, [])).toEqual(waitsFor);
+  });
+
+  // A dependant that cannot be updated keeps the original open; a run again goes on with the same parts and closes it (#1458).
+  it("keeps the original open when a dependant cannot be updated, and a run again finishes with the same parts", () => {
+    const dependant = { number: 7, title: "issue 7", labels: [], state: "OPEN", body: "Do it.\n\n### Depends on\n#5\n" };
+    const issues = JSON.stringify([{ number: 5, title: "Add a feature", body: "" }, dependant]);
+    const failed = runSplit({ FAKE_GH_ISSUES: issues, FAKE_GH_FAIL: "issue edit" });
+    expect(failed.status).toBe(1);
+    expect(gh.ghLog()).not.toContain("issue close");
+    const partial = gh.comments().find((c) => c.body.includes("split-partial parts=101,102"));
+    expect(partial).toBeDefined();
+    onTestFinished(() => { delete process.env.FAKE_GH_PARENT; });
+    process.env.FAKE_GH_PARENT = JSON.stringify({ title: "Add a feature", body: "", labels: [], comments: [{ author: { login: "bot" }, body: partial!.body }] });
+    const before = gh.ghLog().length; // the log holds the failed run too: only what the second run wrote counts
+    // A revised plan with the same number of parts does not reuse the parts of the first one.
+    const revised = runSplit({ FAKE_GH_ISSUES: issues }, SPLIT(20).replace("Part A", "Part Z"));
+    expect(revised.status).toBe(1);
+    expect(revised.stderr).toContain("from a different plan");
+    expect(gh.ghLog().slice(before)).not.toMatch(/created issue|issue close|issue edit/);
+    const again = runSplit({ FAKE_GH_ISSUES: issues });
+    expect(again.status).toBe(0);
+    expect(again.stdout).toContain("resumed: the parts #101 #102");
+    const log = gh.ghLog().slice(before);
+    expect(log).not.toContain("created issue");
+    expect(log).toContain("issue edit 7");
+    expect(log).toContain("issue close");
   });
 
   it("keeps a stray request line out of the created issues when the tool is called directly", () => {
@@ -383,7 +409,7 @@ describe("deliver pipeline", { timeout: 180_000 }, () => {
     await settle();
     const log = gh.ghLog();
     expect(log).toContain("created issue: issue create --repo acme/app --title Part A");
-    expect(log).toContain("--- issue body edit: issue edit 7 --repo acme/app --body-file -\nDo it.\n\n### Depends on\n#101, #102\n\n### Notes");
+    expect(log).toContain("--- issue body edit: issue edit 7 --repo acme/app --body-file -\nDo it.\n\n### Depends on\n#101, #102 (parts of #5)\n\n### Notes");
   });
 
   it("asks before a risky split, and creates the issues after /approve", async () => {

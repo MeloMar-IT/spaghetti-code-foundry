@@ -16,6 +16,9 @@ import { assessSkills } from "../src/skills/unresolved.js";
 import { detectorInfo } from "../src/monitor/work-detectors.js";
 import { flowGuide } from "../src/server/generate.js";
 import { statusName } from "../src/words.js";
+import { SETTING_TIERS, settingTier } from "../src/repos/setting-tiers.js";
+import { settingsRuleProblems, type ReadTestCommand } from "../src/repos/settings-rules.js";
+import { validateWatcherSettings } from "../src/repos/watcher-settings.js";
 
 // docs/FLOW_AUTHORING.md is what AI assistants (and "Draft flow with Claude") write flows from,
 // so every example in it must be valid.
@@ -287,5 +290,73 @@ describe("user guide: automatic skills", () => {
     expect(design).toContain("### The skill path");
     expect(design).toContain("ensureSkillLock");
     expect(design).toContain("carryRunSkills");
+  });
+});
+
+describe("flow authoring guide: your flow in a watcher", () => {
+  const watcher = section(guide, "## Your flow in a watcher");
+  const varsOfTier = (tier: number): string[] =>
+    Object.keys(SETTING_TIERS).filter((k) => k.startsWith("vars.") && settingTier(k) === tier).map((k) => k.slice("vars.".length));
+
+  it("comes right after the section on variables", () => {
+    const headings = guide.split("\n").filter((l) => l.startsWith("## "));
+    expect(headings[headings.indexOf("## Describing variables") + 1]).toBe("## Your flow in a watcher");
+  });
+
+  it("names every tier-1 variable", () => {
+    const names = varsOfTier(1);
+    expect(names.length).toBeGreaterThan(0);
+    for (const n of names) expect(watcher, n).toContain(`\`${n}\``);
+  });
+
+  it("keeps tier-2 names out of tier 1 and says that unknown names are tier 3", () => {
+    const tier1Text = watcher.slice(watcher.indexOf("- Tier 1:"), watcher.indexOf("- Tier 2:"));
+    const tier2Text = watcher.slice(watcher.indexOf("- Tier 2:"), watcher.indexOf("- Tier 3:"));
+    for (const n of ["test_lanes", "test_sizes", "reuse_test_results"]) {
+      expect(settingTier(`vars.${n}`), n).toBe(2);
+      expect(tier2Text, n).toContain(`\`${n}\``);
+      expect(tier1Text, n).not.toContain(`\`${n}\``);
+    }
+    expect(settingTier("vars.a_name_nobody_listed")).toBe(3);
+    expect(watcher).toContain("every name that has no entry");
+  });
+
+  it("names the variables of the test-command rule and the commands it mentions", () => {
+    for (const n of ["test_cmd", "quick_test_cmd", "test_lanes", "test_sizes", 'test_lanes: "no"', "scf watch --preview", "issue-gitflow", "scf monitor steps", "vars.<name>", "set_by_run"]) {
+      expect(watcher, n).toContain(n);
+    }
+  });
+
+  it("gives advice on test lanes that the rule follows", () => {
+    const read: ReadTestCommand = () => ({ reading: "unreadable", runner: "vitest" });
+    const input = { flow: "f", source: "issues", vars: { test_cmd: "vitest run --odd" } };
+    expect(settingsRuleProblems(input, { read }).map((p) => p.path)).toEqual(["vars.test_cmd"]);
+    expect(settingsRuleProblems(input, { read, flowVars: () => ({ test_lanes: "no", quick_test_cmd: "off" }) })).toEqual([]);
+  });
+
+  it("describes the save check as the code does it", () => {
+    const describeVars = () => ({
+      n: { kind: "number" as const, max: 5 },
+      m: { kind: "number" as const, set_by_run: true },
+      c: { kind: "choice" as const, choices: ["a", "b"] },
+      y: { kind: "yes_no" as const },
+    });
+    const r = validateWatcherSettings({ id: "w", vars: { n: "9", m: "x", c: "z", y: "maybe", other: "anything" } }, "repo", { describe: describeVars });
+    const paths = r.ok ? [] : r.problems.map((p) => p.path);
+    expect(paths).toEqual(["vars.n", "vars.c", "vars.y"]);
+  });
+
+  it("no longer says that existing watchers are accepted unchecked", () => {
+    expect(guide).not.toContain("from existing watchers are accepted as before");
+    expect(guide).toMatch(/var_info: .*a watcher save is checked against it/);
+  });
+
+  it("has the website pages for it", () => {
+    const tune = readFileSync("website/content/how-to/tune-a-watcher.md", "utf8");
+    for (const t of ['group: "Configure and extend"', "**Check my setup**", "**Undo**", "**Trends**", "scf monitor changes", "scf admin settings-undo"]) expect(tune, t).toContain(t);
+    const issues = readFileSync("website/content/how-to/github-issues.md", "utf8");
+    for (const t of ["**Quick setup**", "**Careful**", "**Normal**", "**Fast**", "**Advanced settings**", "**Confirm and save**", "/how-to/tune-a-watcher/"]) expect(issues, t).toContain(t);
+    expect(readFileSync("website/content/how-to/write-a-flow.md", "utf8")).toContain("/flow-format/#your-flow-in-a-watcher");
+    expect(readFileSync("website/content/features.md", "utf8")).toContain("/how-to/tune-a-watcher/");
   });
 });

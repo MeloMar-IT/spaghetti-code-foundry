@@ -1,12 +1,16 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
 import { TOOLS_DIR } from "../src/engine/guards.js";
-import { resetSandboxCache, sandboxAvailable } from "../src/engine/os-sandbox.js";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import { resetSandboxCache, sandboxAvailable, sandboxHomeEnv, sandboxProfile, stepSandboxPaths } from "../src/engine/os-sandbox.js";
+import { startScannerLaunch } from "../src/engine/sonar-launch.js";
+import { startFakeSonar } from "./helpers/fake-sonar.js";
 import { runFlow } from "../src/engine/runner.js";
 import { hasCommit } from "../src/release/build-claims.js";
 import { testedDir } from "../src/self-update-tests.js";
@@ -159,6 +163,77 @@ describe.skipIf(!basic)("a user's shell step in the OS sandbox", () => {
     expect(t.timedOut).toBe(true);
     const r = await runProcess("/bin/sh", ["-c", "echo SECRET-VALUE-12345; echo SECRET-VALUE-12345 >&2"], { cwd: gh.tmp, logFile: log, pinnedSecrets: ["SECRET-VALUE-12345"], sandboxProfile: "(version 1)(allow default)" });
     expect(r.stdout + r.stderr + readFileSync(log, "utf8")).not.toContain("SECRET-VALUE-12345");
+  });
+
+  it("the scanner launch (#1352): the step reaches the engine's port and no Unix socket, and the port is closed after it", async () => {
+    const dockerLog = join(gh.tmp, "docker.log");
+    const bin = join(gh.tmp, "engine-bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "docker"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${dockerLog}"\nexit 0\n`, { mode: 0o755 });
+    const work = join(gh.tmp, "work");
+    mkdirSync(work);
+    const launch = await startScannerLaunch({ projectDir: work, url: "https://example.invalid", projectKey: "k", image: "example.invalid/img", token: "placeholder-token-value", runId: "r-1", env: { PATH: `${bin}:${process.env.PATH ?? ""}` } });
+    const sockPath = join(gh.tmp, "s.sock");
+    let sockHits = 0;
+    const unix = createServer(() => void sockHits++);
+    await new Promise<void>((ok) => unix.listen(sockPath, ok));
+    try {
+      const runDir = join(runs(), "launch-run");
+      mkdirSync(runDir, { recursive: true });
+      const profile = sandboxProfile(stepSandboxPaths({ runDir, learnings: join(runDir, "learnings.md"), enginePorts: [launch.port], userRead: [dirname(realpathSync(process.execPath))] }));
+      const code =
+        `const net=require("net"),http=require("http");` +
+        `const u=net.connect(${JSON.stringify(sockPath)});u.on("connect",()=>{console.log("unix=connected");u.destroy()});` +
+        `u.on("error",()=>{console.log("unix=refused");` +
+        `const r=http.request({host:"127.0.0.1",port:${launch.port},method:"POST",path:"/scan",agent:false},(res)=>{console.log("launch="+res.statusCode);res.resume()});` +
+        `r.on("error",()=>console.log("launch=error"));r.end()});`;
+      const r = await runProcess(process.execPath, ["-e", code], { cwd: runDir, logFile: join(runDir, "p.log"), timeoutMs: 20_000, ownGroup: true, sandboxProfile: profile, cleanEnv: true, env: { PATH: process.env.PATH ?? "", HOME: runDir } });
+      expect(r.stdout, `exit ${r.exitCode}: ${r.stderr}`).toContain("unix=refused");
+      // no key: the launch answers 401 and starts nothing
+      expect(r.stdout).toContain("launch=401");
+      expect(sockHits).toBe(0);
+      expect(existsSync(dockerLog)).toBe(false);
+    } finally {
+      unix.close();
+      await launch.close();
+    }
+    await expect(new Promise((ok, fail) => connect(launch.port, "127.0.0.1").on("connect", ok).on("error", fail))).rejects.toThrow();
+  });
+
+  it("a sandboxed sonar scan (#1352): the engine starts the scanner, the tool scans and writes its report, and no Unix socket is reached", async () => {
+    const sonar = await startFakeSonar();
+    const bin = join(gh.tmp, "scan-bin");
+    mkdirSync(bin);
+    const dockerLog = join(gh.tmp, "scan-docker.log");
+    writeFileSync(join(bin, "docker"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "${dockerLog}"\nif [ "$1" = run ]; then mkdir -p .scannerwork; printf "ceTaskId=T1\\n" > .scannerwork/report-task.txt; fi\nexit 0\n`, { mode: 0o755 });
+    const runDir = join(runs(), "sandbox-scan");
+    const work = join(runDir, "work");
+    mkdirSync(work, { recursive: true });
+    const git = (...a: string[]) =>
+      execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", ...a], { cwd: work, encoding: "utf8" }).trim();
+    git("init", "-q");
+    writeFileSync(join(work, "a.txt"), "a\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "init");
+    const sha = git("rev-parse", "HEAD");
+    const launch = await startScannerLaunch({ projectDir: work, url: sonar.base, projectKey: "scf-repo-1", image: "example.invalid/scanner", token: "placeholder-token-value", runId: "sandbox-1", env: { PATH: `${bin}:${process.env.PATH ?? ""}` } });
+    try {
+      const profile = sandboxProfile(stepSandboxPaths({ runDir, learnings: join(runDir, "learnings.md"), enginePorts: [launch.port], userRead: [dirname(realpathSync(process.execPath))] }));
+      const r = await runProcess(process.execPath, [resolve("tools/sonar-scan"), runDir], {
+        cwd: work, logFile: join(runDir, "step.log"), timeoutMs: 60_000, ownGroup: true, sandboxProfile: profile, cleanEnv: true,
+        env: {
+          ...sandboxHomeEnv(runDir), PATH: process.env.PATH ?? "", FOUNDRY_SONAR: "on", FOUNDRY_SONAR_URL: sonar.base, FOUNDRY_SONAR_PROJECT: "scf-repo-1",
+          FOUNDRY_SONAR_SCANNER: "docker", FOUNDRY_SONAR_IMAGE: "example.invalid/scanner", FOUNDRY_SONAR_TOKEN: "placeholder-token-value", FOUNDRY_SONAR_POLL_MS: "10",
+          FACTORY_OUT_VERIFY: `CHECKS: yes\nTESTED: ${sha}`, FACTORY_VAR_DEVELOP_BRANCH: "develop", FACTORY_RUN_ID: "sandbox-1", ...launch.env,
+        },
+      });
+      expect(r.stdout, r.stderr).toContain("sonar: scanned");
+      expect(readFileSync(join(runDir, "sonar.md"), "utf8")).toContain("No open findings");
+      expect(readFileSync(dockerLog, "utf8")).toMatch(/^run --rm --name scf-scan-sandbox-1 /m);
+    } finally {
+      await launch.close();
+      await sonar.close();
+    }
   });
 
   it("an automatic release-build run of a user takes its commit on the server, outside the sandbox", async () => {

@@ -17,6 +17,7 @@ const wrongKind: Record<string, string[]> = {
   "keychain-doctor": ["credentials.json"],
   "metrics-sharing-api": ["audit.jsonl"],
   monitor: ["monitor-repair-state.json"],
+  "monitor-cli": ["step-stats.1.jsonl"],
   "notices-api": ["notices.json"],
   "run-gate": ["issue-states"],
   "service-accounts-api": ["audit.jsonl"],

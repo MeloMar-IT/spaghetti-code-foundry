@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, uti
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { addRepo, allowRemotePush, getRepo, listAllRepos, removeRepo, removeReposLocked, reposPath, setRepoBudget, setRepoSettings } from "../src/auth/repos.js";
+import { addRepo, allowRemotePush, backfillSonarSwitch, getRepo, listAllRepos, removeRepo, removeReposLocked, reposPath, setRepoBudget, setRepoSettings } from "../src/auth/repos.js";
 import { sonarOffPath } from "../src/auth/sonar-switch.js";
 import { StoreError, withAuthLock } from "../src/auth/store.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -42,22 +42,78 @@ const writeLegacy = (id: string, settings: Record<string, unknown>) => {
 };
 
 describe("the SonarQube switch", () => {
-  it("is stored in sonar-off.json, not in repos.json", () => {
+  it("is stored in both files during the transition", () => {
     const id = add();
     setRepoSettings(id, { sonar: "off" });
-    expect(raw()).not.toContain('"sonar"');
-    expect(rawRecord(id)?.settings).toBeUndefined();
+    expect(rawRecord(id)?.settings).toEqual({ sonar: "off" });
     expect(offIds()).toEqual([id]);
     expect(getRepo(id)?.settings).toEqual({ sonar: "off" });
   });
 
-  it("keeps the other settings in repos.json, and turning it on removes the id", () => {
+  it("keeps the other settings, and turning it on removes it from both files", () => {
     const id = add();
     setRepoSettings(id, { sonar: "off", mainBranch: "main" });
-    expect(rawRecord(id)?.settings).toEqual({ mainBranch: "main" });
+    expect(rawRecord(id)?.settings).toEqual({ sonar: "off", mainBranch: "main" });
     expect(setRepoSettings(id, {}).changed).toContain("sonar");
+    expect(rawRecord(id)?.settings).toBeUndefined();
     expect(offIds()).toEqual([]);
     expect(getRepo(id)?.settings).toBeUndefined();
+  });
+
+  it("stays off for the #1223 build, which reads only repos.json (rollback)", () => {
+    const id = add();
+    setRepoSettings(id, { sonar: "off" });
+    rmSync(sonarOffPath());
+    expect(rawRecord(id)?.settings?.sonar).toBe("off");
+    expect(getRepo(id)?.settings?.sonar).toBe("off");
+  });
+
+  it("gives a #1350 file (switch only in sonar-off.json) its inline field at the next write", () => {
+    const id = add();
+    writeFileSync(sonarOffPath(), JSON.stringify({ version: 1, off: [id] }));
+    expect(rawRecord(id)?.settings).toBeUndefined();
+    setRepoBudget(id, 5);
+    expect(rawRecord(id)?.settings?.sonar).toBe("off");
+    expect(offIds()).toEqual([id]);
+  });
+
+  it("backfills the inline field of an #1350 install at start-up, so a rollback keeps it off", () => {
+    const id = add();
+    writeFileSync(sonarOffPath(), JSON.stringify({ version: 1, off: [id] }));
+    expect(backfillSonarSwitch()).toBe(true);
+    expect(rawRecord(id)?.settings?.sonar).toBe("off");
+    rmSync(sonarOffPath());
+    expect(rawRecord(id)?.settings?.sonar).toBe("off");
+    expect(getRepo(id)?.settings?.sonar).toBe("off");
+  });
+
+  it("the start-up backfill writes nothing when the field is there already, and does not turn on a switch that is off", () => {
+    const id = add();
+    setRepoSettings(id, { sonar: "off" });
+    const before = raw();
+    expect(backfillSonarSwitch()).toBe(false);
+    expect(raw()).toBe(before);
+    expect(getRepo(id)?.settings?.sonar).toBe("off");
+  });
+
+  it("the start-up backfill keeps the record unchanged when its write fails, and the next start retries", () => {
+    const id = add();
+    writeFileSync(sonarOffPath(), JSON.stringify({ version: 1, off: [id] }));
+    const before = raw();
+    blockWrite(reposPath());
+    expect(() => backfillSonarSwitch()).toThrow(StoreError);
+    expect(raw()).toBe(before);
+    expect(getRepo(id)?.settings?.sonar).toBe("off");
+    unblockWrite(reposPath());
+    expect(backfillSonarSwitch()).toBe(true);
+    expect(rawRecord(id)?.settings?.sonar).toBe("off");
+  });
+
+  it("stays off when the #1223 build switched it on and the sidecar still lists it", () => {
+    const id = add();
+    setRepoSettings(id, { sonar: "off" });
+    writeLegacy(id, { mainBranch: "main" });
+    expect(getRepo(id)?.settings?.sonar).toBe("off");
   });
 
   it("stays off when turning it on cannot be saved", () => {
@@ -68,12 +124,12 @@ describe("the SonarQube switch", () => {
     expect(getRepo(id)?.settings).toEqual({ sonar: "off" });
   });
 
-  it("is read from a #1223 repos.json and moves at the next write", () => {
+  it("is read from a #1223 repos.json and also put in sonar-off.json at the next write", () => {
     const id = add();
     writeLegacy(id, { sonar: "off", mainBranch: "main" });
     expect(getRepo(id)?.settings).toEqual({ sonar: "off", mainBranch: "main" });
     setRepoBudget(id, 5);
-    expect(raw()).not.toContain('"sonar"');
+    expect(rawRecord(id)?.settings?.sonar).toBe("off");
     expect(offIds()).toEqual([id]);
     expect(getRepo(id)?.settings?.sonar).toBe("off");
   });
@@ -126,7 +182,7 @@ describe("the SonarQube switch", () => {
     writeFileSync(reposPath(), JSON.stringify({ ...file, repos: file.repos.map((r) => ({ ...r, method: "local", url: "/tmp/not-there/proj" })) }));
     allowRemotePush(id, ANN, { sonar: "off" });
     expect(offIds()).toEqual([id]);
-    expect(rawRecord(id)?.settings).toEqual({ pushRemote: true });
+    expect(rawRecord(id)?.settings).toEqual({ pushRemote: true, sonar: "off" });
   });
 
   it("stops reads when the file is broken, and leaves repos.json alone", () => {

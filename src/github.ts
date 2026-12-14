@@ -99,15 +99,31 @@ async function ghOnce(args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: numbe
   }
 }
 
-/** Runs gh with this process's stdout and stderr. Resolves with what a shell shows: gh's exit code, or 128 + the signal number. Rejects when gh cannot start. */
-export function ghInherit(args: string[], input?: string): Promise<number> {
+/**
+ * Runs gh with this process's stdout and stderr. Resolves with what a shell shows: gh's exit code, or 128 + the signal number. Rejects when gh cannot start.
+ * `timeoutMs` kills the process; stderr then says it was a timeout.
+ */
+export function ghInherit(args: string[], input?: string, timeoutMs?: number): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.env.FACTORY_GH_BIN ?? "gh", args, {
       stdio: [input === undefined ? "ignore" : "pipe", "inherit", "inherit"],
       env: childEnv(undefined, sessions.getStore()),
     });
-    child.on("error", reject);
-    child.on("close", (code, signal) => resolve(code ?? 128 + (constants.signals[signal as NodeJS.Signals] ?? 0)));
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            process.stderr.write(`gh: timeout — the call was stopped after ${Math.round(timeoutMs / 1000)} s\n`);
+            child.kill("SIGKILL");
+          }, timeoutMs);
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve(code ?? 128 + (constants.signals[signal as NodeJS.Signals] ?? 0));
+    });
     if (input !== undefined) {
       child.stdin?.on("error", () => {}); // gh may exit before it reads everything; its exit code tells
       child.stdin?.end(input);

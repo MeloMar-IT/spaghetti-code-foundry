@@ -27,7 +27,7 @@ const COMPARABLE_SHARE = 0.8;
 
 export type ChangeVerdict = "better" | "worse" | "unclear";
 export type OutcomeMeasure = "failedPct" | "medianMs" | "slotWaitMs";
-type Direction = "better" | "worse" | "same";
+export type Direction = "better" | "worse" | "same";
 
 export interface SettingChange {
   id: string;
@@ -201,7 +201,7 @@ function periodNumbers(groups: Groups, keys: readonly string[], weights: Readonl
 }
 
 /** Lower is better. Unrounded numbers. */
-function directionOf(name: OutcomeMeasure, before: number, after: number): Direction {
+export function directionOf(name: OutcomeMeasure, before: number, after: number): Direction {
   if (name === "failedPct") {
     if (after - before >= FAILED_POINTS && after >= before * (1 + FAILED_FACTOR)) return "worse";
     if (before - after >= FAILED_POINTS && after <= before * (1 - FAILED_FACTOR)) return "better";

@@ -9,7 +9,7 @@
 import { mkdirSync, lstatSync, opendirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { readRegular } from "./package.js";
+import { readInside } from "../engine/no-follow-read.js";
 import { commandsIn, cleanToken, dependenciesIn, importsIn, type RawFinding } from "./repo-profile-detect.js";
 import {
   deploymentOf, FINDING_KINDS, languageOf, manifestOf, REPO_PROFILE_FILE, REPO_PROFILE_LIMITS, REPO_PROFILE_VERSION,
@@ -237,11 +237,12 @@ export function buildRepoProfile(root: string, opts: RepoProfileOptions = {}): R
       trunc.bytes = true;
       return undefined;
     }
-    const r = readRegular(join(root, f.rel), L.fileBytes);
-    if (typeof r === "string") {
-      skipped[r === "link" ? "symlink" : r === "large" ? "large" : "other"]++;
+    const read = readInside(root, f.rel, L.fileBytes);
+    if (!read.ok) {
+      skipped[read.why === "outside" ? "symlink" : read.why === "too-large" ? "large" : "other"]++;
       return undefined;
     }
+    const r = read.bytes;
     bytesRead += r.length;
     if (r.includes(0)) {
       skipped.binary++;

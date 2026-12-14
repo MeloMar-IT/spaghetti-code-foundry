@@ -264,6 +264,58 @@ describe("the SonarQube token panel", () => {
     expect(root.textContent).not.toContain("was not saved");
   });
 
+  it("says that a save may have worked when the connection is lost", async () => {
+    const root = sonarPanel();
+    await shown(root, "Token: not set");
+    override((key) => (key === "PUT /api/admin/sonar/token" ? Promise.reject(new TypeError("fetch failed")) : undefined));
+    save(root);
+    await shown(root, "The connection to the server was lost before it answered. The token may have been saved.");
+    expect(sent.map((s) => s.key).slice(-2)).toEqual(["PUT /api/admin/sonar/token", "GET /api/admin/sonar"]);
+    expect(root.textContent).not.toContain("was not saved");
+    expect(root.all("input")[0]!.value).toBe("typed-value");
+  });
+
+  it("says that a removal may have worked when the connection is lost", async () => {
+    answer = { tokenSet: true, tokenSetAt: "2026-12-10T10:00:00.000Z" };
+    const root = sonarPanel();
+    await shown(root, "Token: set on 2026-12-10");
+    override((key) => (key === "DELETE /api/admin/sonar/token" ? Promise.reject(new TypeError("fetch failed")) : undefined));
+    await removeToken(root);
+    await shown(root, "The connection to the server was lost before it answered. The token may have been removed.");
+    expect(root.textContent).not.toContain("was not removed");
+  });
+
+  it("keeps the plain wording for a complete 500 answer", async () => {
+    const root = sonarPanel();
+    await shown(root, "Token: not set");
+    const failed = { ok: false, status: 500, statusText: "x", json: async () => ({ error: "x" }) };
+    override((key) => (key === "PUT /api/admin/sonar/token" ? Promise.resolve(failed) : undefined));
+    save(root);
+    await shown(root, "The token was not saved.");
+    expect(root.textContent).not.toContain("connection to the server was lost");
+  });
+
+  it("says the connection was lost when the body of a 500 answer is cut off", async () => {
+    answer = { tokenSet: true, tokenSetAt: "2026-12-10T10:00:00.000Z" };
+    const root = sonarPanel();
+    await shown(root, "Token: set on 2026-12-10");
+    const cut = { ok: false, status: 500, statusText: "x", json: () => Promise.reject(new TypeError("terminated")) };
+    override((key) => (key === "PUT /api/admin/sonar/token" || key === "DELETE /api/admin/sonar/token" ? Promise.resolve(cut) : undefined));
+    save(root);
+    await shown(root, "The connection to the server was lost before it answered. The token may have been saved.");
+    await removeToken(root);
+    await shown(root, "The connection to the server was lost before it answered. The token may have been removed.");
+  });
+
+  it("lets a body that is cut off fail the call, and counts a body that is not JSON as empty", async () => {
+    const { api } = (await import("../ui/api.js" as string)) as any;
+    const response = (json: () => Promise<unknown>) => ({ ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json });
+    (globalThis as any).fetch = async () => response(() => Promise.reject(new TypeError("terminated")));
+    await expect(api.sonar()).rejects.toBeInstanceOf(TypeError);
+    (globalThis as any).fetch = async () => response(() => Promise.reject(new SyntaxError("Unexpected token")));
+    await expect(api.sonar()).resolves.toEqual({});
+  });
+
   it("gives the three token calls a time limit", async () => {
     const signals: unknown[] = [];
     (globalThis as any).fetch = async (_url: string, init: { signal?: unknown }) => {

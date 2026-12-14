@@ -680,6 +680,34 @@ In a container, the server listens on all addresses inside it, so a port the hos
 - **Unchecked network.** The Foundry cannot check how the host bound the port or which network the container joined. The operator confirms it; the tests cannot run Docker, so the networking was checked by reading the code, not on a real host.
 - **Local setup page.** The first admin can be made in the browser with the trust set. Anyone who reaches the setup page first, through a path the trust covers, sets the admin's password; before the admin exists, bind the port only to this computer and create the admin at once.
 
+## Run containers (#1238)
+
+With `containers.runs: on` (#1451, #1452) every step of a run runs in one container made for that run. The container gets only the credentials its steps need (`runCredentials` in `src/containers/credentials.ts`): the agent sign-in of each agent and provider the flow uses, and a GitHub App token for the run's own repository. The credentials are written to the tmpfs `/scf/secrets` (`noexec`, mode 0600) with `docker exec -i`, on stdin only, so they are not in `docker` arguments, the container's environment or any log. They are gone when the container is removed.
+
+**What an agent in a run container can still do.**
+- **Use the network, within the list.** The container reaches the outside only through its run's egress proxy (#1468), which tunnels to the hosts on the run's list: GitHub, the package registries, the model hosts of the flow's agents and the workspace's `hosts`. So an agent can still send what it can read to any of those hosts, and a list host that accepts uploads (for example a public paste or storage host added to the workspace) is an open path. The proxy does not inspect traffic inside a tunnel.
+- **Use the GitHub token while the run lasts.** The token is limited to the run's repository and to `contents: read` (clone and fetch). It cannot push, open pull requests or touch other repositories. It is a GitHub App token, so it expires after about an hour; a long run's fetch then fails. A run gets no token when it has no repository, or when its repository uses a personal token or a deploy key, since neither can be limited to reading.
+- **Use the agent sign-in while the run lasts.** The sign-in is a copy of the owner's stored Claude token (`scf auth set-token`) or of the AI account's key. These are long-lived: the copy stays valid after the run ends, because the container's removal does not revoke it. The owner may rotate the token. A sign-in for a provider the flow does not use is not given.
+- **Use the processors and memory up to the limits.** `containers.cpus`, `containers.memory_mb`, `containers.max_minutes` and the process limit (512) apply to the container.
+- **Read the shared cache.** The container can read what the run's own mounts give it: the workspace (read-write), the step requests and results, the Foundry's `tools/` and the git hooks (read-only). A step's output is hidden in the run's log where it contains a credential value, but the agent itself sees the value it was given.
+- **Read the workspace.** Everything the run's workspace holds is readable and writable by the agent, as in any step.
+
+**What an agent in a run container cannot do.**
+- **Push.** Pushes, the autonomy rules, protected branches and the pre-push hook stay on the server. The token cannot push, and the push hook does not run inside a container.
+- **Reach the server's files.** The engine, `run.json`, the logs and the evidence are not mounted. The request folder is read-only, so the agent cannot write a step request.
+- **Get the server's login or other runs' credentials.** A run gets only its own container's credentials. A run has no GitHub token for another repository, and no machine credential.
+- **Reach this computer.** The run container is on its own internal Docker network, which has no route out and no gateway address on the host, so it cannot reach the Foundry server's port, `host.docker.internal`, `gateway.docker.internal` or other local services (#1468). Its only way out is the egress proxy, which refuses private, loopback, link-local and host addresses. A local model (Ollama, LM Studio) is therefore not reachable from a run container. Not checked on a real Docker host yet: a person must confirm it on Docker Desktop for macOS.
+- **Keep a privilege.** The container runs with `--read-only`, no privileged mode, no host network, no host PID or IPC namespace and no added capability; the tmpfs `/scf/secrets` is `noexec`.
+- **Keep the credentials after the run.** The tmpfs is gone with the container, and a failed write removes the container at once.
+- **Fake a step's exit code or hide a crash (#1466).** The exit code comes from `docker exec` and `docker inspect` through the container service, and is kept under `<data>/containers/steps/`, which is not a mount of the run. A container's own `exit.json` cannot change it: a `{"code":0}` written by the container with Docker's 3 fails the step with 3. An out-of-memory or stopped container fails the step with a log line saying so.
+
+**Not protected against.**
+- **A credential that is still valid.** The copy of a long-lived Claude token or an AI account key outlives the run. Only the owner can revoke it.
+- **A value the agent has already read.** The redaction in the run's log hides a credential value in output the server records; it does not stop the agent from using a value it was given.
+- **Unchecked Docker behaviour.** The tests use fake services and no Docker Engine. `docker exec -i` stdin on Docker Desktop for macOS, and a tmpfs with `uid=`/`gid=` under `--read-only`, are checked by reading the code only.
+
+**What the server does with the workspace (#1472).** With `containers.runs: on`, the repository broker does not open the workspace's `.git` for `branch`, `status`, `commit` or `push`: the container runs those git calls. A push comes as a `git bundle` of `HEAD` that the container writes to its results folder. The server copies it without following links (a link, a non-file, a file with more than one link, or one over 2 GiB is refused), verifies it and fetches it into a fresh bare repository the server makes in the run's own folder, then pushes from there with the run's token. So a `.git/config` the agent wrote (`core.fsmonitor`, `core.hooksPath`, a filter, a global or system setting) is never run by the server on this path, and the `unsafeGitSettings` check is not used. The pre-push secret scan and the protected-branch rule still run. A container run cannot clone or fetch through the broker, so it has no server-side checkout to read. Not checked with a real Docker Engine: a person must confirm on Docker Desktop for macOS that the server can read and remove the bundle the container writes, since the file's owner may differ.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

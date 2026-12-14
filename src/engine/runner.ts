@@ -14,7 +14,10 @@ import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
 import { factoryHome } from "../flow/load.js";
 import { claimRunStart, workspaceHome } from "../home.js";
-import { providerKeyVars, roleSpecs } from "../agents/targets.js";
+import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
+import { releaseRunCredentials, runCredentials, runTools } from "../containers/credentials.js";
+import { runEgressHosts } from "../containers/hosts.js";
+import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
 import { aiAccountIdsOf, hideAiAccounts } from "../auth/ai-accounts.js";
 import { hideAiToken } from "../auth/ai-token.js";
@@ -42,20 +45,29 @@ import { explainFailure } from "../failure-explain.js";
 import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
+import { containersSocket } from "../containers/requests.js";
+import { runDockerAllowed } from "../containers/run-docker.js";
+import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
+import { KeptStepUnknownError } from "../containers/kept-steps.js";
+import { releaseVersion } from "../containers/run-image.js";
+import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
-import { lockRoot, markRunning, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
+import { runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
+import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
 import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
-import { carryRunSkills, markPlanCheckFailed } from "./plan-carry.js";
+import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
+import { deliveryAfterStepInContainer } from "../delivery/write.js";
+import { FINAL_CAPTURE, recordWorkspace } from "../containers/workspace-record.js";
 import { endCheckRound, recordPlanChecks } from "./plan-checks.js";
 import { flowSkillSource, planRunSkills, recheckRunSkills, startRunSkills } from "../skills/run-plan.js";
 import { cloneStepBefore, copyInputFiles, prepareWorkspace, restoreWorkspace, type RunInputFile } from "./workspace.js";
-import { contextBeforeStep } from "./run-context.js";
+import { contextBeforeStep, contextBeforeStepInContainer } from "./run-context.js";
 import { checkedReferences, prepareReferences, referenceHold, removeReferences } from "./reference-repos.js";
 import type { Actor } from "../evidence/identity.js";
 import { logAutonomyProblems, recordRunAutonomy, runAutonomyAtStart, runAutonomyOnResume } from "../governance/run-autonomy.js";
@@ -87,6 +99,9 @@ interface CommonOptions {
   runsDir: string;
   claudeBin?: string;
   codexBin?: string;
+  /** Tests only: the container service client and how the run container is started (default: the service's socket). */
+  containerClient?: ContainerClient;
+  containerStart?: Partial<Pick<StartDeps, "readyMs" | "pollMs" | "commands" | "toolsDir" | "hooksDir" | "keptWait">>;
   /** Evals only: folders put first on the PATH of every step (a suite's fake `gh`). */
   pathPrefix?: string[];
   signal?: AbortSignal;
@@ -325,10 +340,13 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
     const ws = prepareWorkspace(flow.workspace, opts.repo, runDir, runId);
     summary.workdir = ws.workdir;
     summary.branch = ws.branch;
-    try {
-      summary.baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
-    } catch {
-      // not a git checkout yet (e.g. empty workspace)
+    // a run in a container with an empty workspace has no repository yet, and the host never runs git in its folder (#1469)
+    if (!(runContainersOn(config) && flow.workspace === "empty")) {
+      try {
+        summary.baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ws.workdir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } catch {
+        // not a git checkout yet (e.g. empty workspace)
+      }
     }
     if (opts.files?.length) copyInputFiles(ws.workdir, opts.files);
   } catch (e) {
@@ -451,6 +469,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
   if (!retryOver) markRetryStart(summary, from, new Date().toISOString());
+  // a step kept in the run container is picked up only by the resume of a run that a restart interrupted, or that its server stopped
+  // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
+  if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
   Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
@@ -521,7 +542,14 @@ async function drive(
   const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
-  const sandbox = runSandbox(summary, config);
+  // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
+  // have a container fails here, before its first step; it never runs on the host while the setting is on (#1451).
+  const inContainer = runContainersOn(config);
+  const noContainer = inContainer ? containerRunRefusal(summary) : undefined;
+  if (noContainer) return finish(summary, opts, config, { outcome: "failed", reason: noContainer, next: summary.state.next, lastOutput: "" });
+  const noImage = inContainer ? containerImageRefusal(config.containers, { version: releaseVersion() }) : undefined;
+  if (noImage) return finish(summary, opts, config, { outcome: "failed", reason: noImage, next: summary.state.next, lastOutput: "" });
+  const sandbox = inContainer ? "off" : runSandbox(summary, config);
   if (typeof sandbox === "object") return finish(summary, opts, config, { outcome: "failed", reason: sandbox.refused, next: summary.state.next, lastOutput: "" });
   // a key folder that an interrupted run left behind is removed before anything runs; one that stays blocks the run
   if (!removeSignInDir(summary.runDir)) return finish(summary, opts, config, { outcome: "failed", reason: SIGN_IN_NOT_REMOVED, next: summary.state.next, lastOutput: "" });
@@ -696,11 +724,73 @@ async function drive(
   if (!marker) log("! the running marker could not be written; area locks of this run follow its run.json");
   let result: LoopResult;
   if (!resume) engine.evidence?.started(summary);
+  const client = opts.containerClient ?? socketClient(containersSocket(process.env.FACTORY_HOME ?? factoryHome()));
+  let box: StepContainer | undefined;
   try {
+    // the container starts inside the try whose finally removes it: a failure while starting or saving cannot leave one behind
+    if (inContainer) {
+      try {
+        // #1464: the repository's own run image; an unreadable setting fails the run before its first step (fail closed)
+        const own = repoRunImageFor(scope.ctx.vars);
+        if (own && "error" in own) throw new Error(own.error);
+        if (own) log(`· run container: the run image of this repository: ${own.image}`);
+        // the credentials this run's steps need, chosen here and given to the container with its start (#1452); the log names kinds only
+        const chosen = summary.flowDef
+          ? await runCredentials({
+              runId: summary.runId,
+              config,
+              flow: summary.flowDef,
+              repo: summary.repo,
+              vars: scope.ctx.vars,
+              accounts: summary.aiAccounts,
+              roles: runRoles(summary),
+              repoToken: () => containerRepoToken({ engine, vars: scope.ctx.vars }),
+            })
+          : undefined;
+        for (const line of chosen?.lines ?? []) log(`· run container: ${line}`);
+        const docker = runDockerAllowed(scope.ctx.vars);
+        if (docker) log("· run container: Docker for tests is on for this repository (a rootless Docker of its own, removed with the run)");
+        // the hosts the run's proxy lets through: GitHub, the package registries, the workspace's hosts and the model hosts (#1468)
+        const egress = summary.flowDef
+          ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts })
+          : undefined;
+        for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
+        // the tools the run needs: the service checks the run image for them before the first step (#1465)
+        const tools = summary.flowDef ? runTools({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary) }) : undefined;
+        const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
+        box = await startRunContainer({ client, summary, signal: opts.signal, log, save, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(own ? { repoImage: own.image, onImageBase: (ref: string, version: string): void => { recordRepoImageBase(own.id, ref, version); } } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...(tools ? { tools } : {}), ...opts.containerStart });
+        if (tools) log(`· run container: the run image has ${tools.join(", ")}`);
+      } catch (e) {
+        // a kept step that could not be looked up, or a restart during the lookup: the container and the record stay, and the run is
+        // interrupted as by a restart, so the next resume (and the sweep) find the step still there (#1467)
+        if (e instanceof KeptStepUnknownError || (opts.signal?.aborted && opts.signal.reason === RESTART_INTERRUPT && summary.containerStep)) {
+          log(`! ${(e as Error).message}`);
+          return finish(summary, opts, config, { outcome: "failed", reason: RESTART_INTERRUPTED, next: summary.state.next, lastOutput: "" });
+        }
+        if (opts.signal?.aborted) return finish(summary, opts, config, { outcome: "cancelled", reason: "cancelled by user", next: summary.state.next, lastOutput: "" });
+        log(`! ${(e as Error).message}`);
+        return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
+      }
+      engine.container = box;
+      save();
+    }
     result = await loop(engine, scope, resume?.startAt ?? null, opts.runsDir, userLeft, projectLeft);
   } catch (e) {
     result = { outcome: "failed", reason: `internal error: ${(e as Error).message}`, next: summary.state.next, lastOutput: "" };
   } finally {
+    // the container goes before the run is marked as no longer running; a run another process took over keeps its container
+    // a restart of the server leaves the step that was kept running in the container; every other end removes it (#1467)
+    const keptStep = opts.signal?.reason === RESTART_INTERRUPT ? summary.containerStep : undefined;
+    if (box && !lost()) {
+      if (keptStep) log(`· the run container keeps running: step "${keptStep.stepId}" goes on in it and is picked up when the run resumes`);
+      else {
+        delete summary.containerStep;
+        // the last look at the workspace, while the container is still there (#1473)
+        await recordWorkspace(engine, FINAL_CAPTURE);
+        await stopRunContainer({ client, summary, log });
+      }
+    }
+    releaseRunCredentials(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
   result = completeRun(policy, evidence, result, summary.totalCostUsd, log);
@@ -963,7 +1053,14 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const visit = (visits[step.id] = (visits[step.id] ?? 0) + 1);
     const maxVisits = step.max_visits ?? flow.defaults.max_visits ?? DEFAULT_MAX_VISITS;
     if (visit > maxVisits) return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" exceeded max_visits (${maxVisits})`, ...here() };
-    if (top && step.type !== "shell" && step.type !== "approval") contextBeforeStep(engine);
+    if (top && step.type !== "shell" && step.type !== "approval") {
+      if (engine.container) {
+        await contextBeforeStepInContainer(engine);
+        if (engine.lost?.()) return lostResult(); // the context wait may have cost the run its owner
+      } else {
+        contextBeforeStep(engine);
+      }
+    }
 
     engine.log(`▶ ${scope.prefix}${step.id} (${step.type}${visit > 1 ? `, visit ${visit}` : ""})`);
     const startedAt = new Date();
@@ -1005,10 +1102,14 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       const began = beginStep(engine, scope, step, identity);
       if (began?.denied) res = refuseByPolicy(engine, identity, began.denied);
       else {
+        // only a top-level claude or shell step can go on in the run container through a restart (one record in run.json, #1467)
+        if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
         try {
           res = await executeStep(step, scope, engine, logFile, meter);
         } catch (e) {
           res = { ok: false, output: "", error: (e as Error).message };
+        } finally {
+          engine.keptStepId = undefined;
         }
         ranAndFailed = !res.ok; // before the checks: a command that ran fine is never run again for a failed check
         // a step with repo_ops was checked before its requests ran (repo-requests.ts)
@@ -1029,6 +1130,16 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
+    // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
+    if (!scope.prefix && engine.container) {
+      await deliveryAfterStepInContainer(engine);
+      if (engine.lost?.()) return lostResult();
+    }
+    // the workspace of a run in a container is recorded after every step, also a nested one (#1473)
+    if (engine.container && step.type !== "approval") {
+      await recordWorkspace(engine, scope.prefix + step.id);
+      if (engine.lost?.()) return lostResult();
+    }
     res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
     lastOutput = res.output;
     if (res.held && top) {
@@ -1092,7 +1203,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "failed", reason: `step "force_split" failed: ${res.ok ? "the planner gave no split and no question" : (res.error ?? "the planner failed")} (${tooBig})`, ...here(), failedStep: identity };
     }
     if (top && !res.ok) markPlanCheckFailed(summary, step.id);
-    const carryStop = top && res.ok ? carryRunSkills(summary, config, step.id, engine.log) : undefined;
+    // a run in a container gets the git facts of plan carry from the container first; the owner is checked again after the wait
+    const carryDeps = top && res.ok && engine.container && (step.id === "post_plan" || step.id === PLAN_CHECK_STEP) ? await carryDepsInContainer(summary, step.id, engine.container, engine.signal) : {};
+    if (engine.container && engine.lost?.()) return lostResult();
+    const carryStop = top && res.ok ? carryRunSkills(summary, config, step.id, engine.log, carryDeps) : undefined;
     const skillStop = carryStop ?? (top && res.ok ? planRunSkills(summary, config, step.id, engine.log) : undefined);
     if (top && res.ok) recordPlanChecks(summary, step.id, engine.log);
     // after a retry: once the areas are claimed again, go on at the step that ran out of time (a WAIT_AREA route keeps it)

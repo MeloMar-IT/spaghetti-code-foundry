@@ -26,7 +26,7 @@ import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
 import { RELEASE_BUILD_FLOW, RELEASE_BUILD_SUBMISSION_VAR, RELEASE_BUILD_VAR } from "../release/auto-build.js";
 import { effectiveVars } from "../engine/runner.js";
-import { closedDependencies, DEPS_MARK, dependencies, foundryDependsOn, openDependencies, splitDeps, type DoneRule } from "./deps.js";
+import { closedDependencies, DEPS_MARK, dependencies, droppedBlockers, foundryDependsOn, openDependencies, splitDeps, type DoneRule } from "./deps.js";
 import { buildLabelFor } from "../monitor/build-label.js";
 import { parseInterval } from "./interval.js";
 import { dependencyCountedDone, labelCorrected, recordRepair, unreadDependencyCountedDone } from "../monitor/repair-log.js";
@@ -1765,12 +1765,22 @@ export class Watcher {
       const own = await (this.cfg.wait_for_dependencies ? openDepsOf(issue) : openFoundryDepsOf(issue));
       const body = issue.body ?? "";
       const others = body.includes("#") ? await cross.blockers(issue, !this.cfg.wait_for_dependencies, crossAlive) : [];
-      return [...own.map((n) => ({ issue: n })), ...others];
+      // Only read the issue list (and build the split index from it) when there is a blocker: the index is built once, from the first list it sees.
+      let dropped = new Set<number>();
+      if (own.length) {
+        const every = await allIssues();
+        dropped = droppedBlockers(own, splitsOf(every), every);
+      }
+      return [...own.map((n) => (dropped.has(n) ? { issue: n, notPlanned: true as const } : { issue: n })), ...others];
     };
     const refText = (b: BlockerRef) => (b.repo ? `${b.repo}#${b.issue}` : `#${b.issue}`);
     /** A blocker's record; an issue of another repository has none (it is not followed further). */
     const describeRef = (b: BlockerRef, seen: Set<number>): Promise<BlockerInfo> =>
-      b.repo ? Promise.resolve({ issue: b.issue, repo: b.repo, ...(b.notPlanned ? { notPlanned: true as const } : {}), ...(b.noSignIn ? { noSignIn: true as const } : {}) }) : describeBlocker(b.issue, seen);
+      b.repo
+        ? Promise.resolve({ issue: b.issue, repo: b.repo, ...(b.notPlanned ? { notPlanned: true as const } : {}), ...(b.noSignIn ? { noSignIn: true as const } : {}) })
+        : b.notPlanned
+          ? Promise.resolve({ issue: b.issue, notPlanned: true as const })
+          : describeBlocker(b.issue, seen);
     /** What a blocker is doing: its hold, its newest run (any flow), or what it waits for itself. */
     const describeBlocker = async (b: number, seen: Set<number>): Promise<BlockerInfo> => {
       const own = holds.find((h) => h.issue === b)?.next;
@@ -2857,7 +2867,10 @@ export class Watcher {
       const split = run?.status === "succeeded" && run.history.at(-1)?.id === "create_split";
       const outcome = run && !split && (run.status === "succeeded" || run.status === "failed") ? labelFor(run, this.L) : undefined;
       const target = outcome === this.L.working || outcome === this.L.waiting || outcome === this.L.queued ? undefined : outcome;
-      await this.store.setLabels(issue.number, target, [...this.allStatus, ...this.cfg.remove_on_done].filter((l) => names.includes(l) && l !== target));
+      const drop = [...this.allStatus, ...this.cfg.remove_on_done].filter((l) => names.includes(l) && l !== target);
+      // The issue already carries the right label: nothing to change, nothing to log (it was set again every check).
+      if (target && names.includes(target) && !drop.length) continue;
+      await this.store.setLabels(issue.number, target, drop);
       this.act(`#${issue.number} (closed) label → ${target ?? "none"}`);
     }
     return closed.length < limit;

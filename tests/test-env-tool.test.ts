@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createServer, type Server } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -217,5 +218,76 @@ describe("test-env check", () => {
     const r = check();
     expect(r.status).toBe(1);
     expect(stopped()).toBe("the tests hung: no output for 20 minutes, twice\n");
+  });
+});
+
+describe("in a run container (#1240)", () => {
+  const MISSING = { FACTORY_DOCKER_BIN: "/nonexistent/docker" };
+  const open: Server[] = [];
+  afterEach(async () => {
+    for (const s of open.splice(0)) await new Promise<void>((r) => s.close(() => r()));
+  });
+  const asyncRun = (args: string[], env: Record<string, string>) =>
+    new Promise<{ code: number; stdout: string }>((done) =>
+      execFile(process.execPath, [TOOL, ...args], { cwd: work, encoding: "utf8", env: { PATH: process.env.PATH ?? "", FACTORY_DOCKER_WAIT_SEC: "5", FACTORY_DOCKER_POLL_MS: "50", ...env } }, (err, stdout) =>
+        done({ code: err ? ((err as { code?: number }).code ?? 1) : 0, stdout }),
+      ),
+    );
+  /** A fake Engine on a Unix socket in the test's folder: answers GET /version. */
+  const engine = async (): Promise<string> => {
+    const socket = join(tmp, "d.sock");
+    const server = createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      res.end(req.url === "/version" ? '{"Version":"27.0.0"}' : "{}");
+    });
+    open.push(server);
+    await new Promise<void>((r) => server.listen(socket, () => r()));
+    return socket;
+  };
+
+  it("stops with the switch hint when Docker is off and the tests need it, and asks no Docker", () => {
+    file("pom.xml", POM);
+    const r = docker("mvn test", { FACTORY_RUN_DOCKER: "off", ...MISSING });
+    expect(r.status).toBe(1);
+    expect(stopped()).toContain("the tests need Docker (Testcontainers in pom.xml)");
+    expect(stopped()).toContain("Docker is off for runs of this repository");
+    expect(stopped()).toContain("an administrator can allow it on the repository page");
+    expect(calls()).toBe("");
+  });
+
+  it("passes when Docker is off but the tests do not need it", () => {
+    file("pom.xml", "<project/>");
+    expect(docker("mvn test", { FACTORY_RUN_DOCKER: "off", ...MISSING }).status).toBe(0);
+    expect(stopped()).toBe("");
+  });
+
+  it("adds the switch hint to a skipped Docker test, which keeps failing the step", () => {
+    log("BUILD SUCCESSFUL");
+    report('<testcase name="a"><skipped message="disabledWithoutDocker is true and Docker is not available"/></testcase>');
+    const r = run(["check", marker, runDir], { FACTORY_RUN_DOCKER: "off" });
+    expect(r.status).toBe(1);
+    expect(stopped()).toContain("the container tests did not run (tests were skipped because Docker is not available)");
+    expect(stopped()).toContain("Docker is off for runs of this repository");
+    // with the switch on or unset, the reason has no such hint
+    rmSync(join(runDir, "env-stop.txt"), { force: true });
+    expect(run(["check", marker, runDir], { FACTORY_RUN_DOCKER: "on" }).status).toBe(1);
+    expect(stopped()).not.toContain("is off for runs");
+  });
+
+  it("waits for the run's own Docker on its socket and passes when it answers", async () => {
+    file("pom.xml", POM);
+    const socket = await engine();
+    const r = await asyncRun(["docker", runDir, "mvn test"], { FACTORY_RUN_DOCKER: "on", DOCKER_HOST: `unix://${socket}`, ...MISSING });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain("the run's own Docker answers");
+    expect(calls()).toBe("");
+  });
+
+  // the wait itself (no listener, polling, the deadline) is tested in tests/engine-wait.test.ts with a fake clock.
+  it("stops at once when DOCKER_HOST is not a Unix socket, without waiting", async () => {
+    file("pom.xml", POM);
+    const tcp = await asyncRun(["docker", runDir, "mvn test"], { FACTORY_RUN_DOCKER: "on", FACTORY_DOCKER_WAIT_SEC: "60", DOCKER_HOST: "tcp://127.0.0.1:2375", ...MISSING });
+    expect(tcp.code).toBe(1);
+    expect(stopped()).toContain("the run's own Docker did not answer");
   });
 });

@@ -1,0 +1,274 @@
+name: Run images
+
+# Publishes the five run images (images/run/) to GHCR (#1460).
+# - A v*.*.* tag builds them with the pinned versions of that release and publishes X.Y.Z (never replaced).
+# - Every week (and by hand) the run images of the highest release are rebuilt to pick up fixes and published
+#   as X.Y.Z-YYYYMMDD (never replaced). The weekly run never publishes X.Y.Z.
+# - X.Y.Z-latest is the moving tag. It is always copied from the published tag, never rebuilt.
+# Every image is built once for both platforms into a local registry, scanned (Trivy) and checked
+# (scripts/image-contents.mjs) on both, and then copied by digest, so what is published is what was scanned.
+# The server image is published by image.yml.
+on:
+  push:
+    tags: ["v*.*.*"]
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: run-images
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: run images
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    services:
+      registry:
+        image: registry:2.8.3
+        ports: ["5000:5000"]
+    env:
+      RUN_IMAGES: "base java python go browser"
+      PLATFORMS: "linux/amd64 linux/arm64"
+      LOCAL: localhost:5000/scf-run
+      TRIVY_IMAGE: ghcr.io/aquasecurity/trivy:0.65.0
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tags
+        id: tags
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          git tag --list 'v*.*.*' | node scripts/image-publish.mjs tags >> "$GITHUB_OUTPUT"
+      - name: Nothing to publish
+        if: steps.tags.outputs.skip == 'true'
+        env:
+          REASON: ${{ steps.tags.outputs.reason }}
+        run: echo "Skipped, $REASON"
+      - name: Prefix and tags
+        if: steps.tags.outputs.skip != 'true'
+        env:
+          MODE_OUT: ${{ steps.tags.outputs.mode }}
+          VERSION_OUT: ${{ steps.tags.outputs.version }}
+          PUBLISH_OUT: ${{ steps.tags.outputs.publish_tag }}
+          MOVING_OUT: ${{ steps.tags.outputs.moving_tag }}
+          SOURCE_OUT: ${{ steps.tags.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          {
+            echo "IMAGE_PREFIX=ghcr.io/${OWNER,,}/spaghetti-code-foundry-run"
+            echo "MODE=$MODE_OUT"
+            echo "VERSION=$VERSION_OUT"
+            echo "PUBLISH_TAG=$PUBLISH_OUT"
+            echo "MOVING_TAG=$MOVING_OUT"
+            echo "SOURCE_TAG=$SOURCE_OUT"
+          } >> "$GITHUB_ENV"
+      - name: Release source
+        if: steps.tags.outputs.skip != 'true'
+        # The images are built from the files of the release tag, with the scripts of the checked-out ref.
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/release"
+          git worktree add --detach "$source_dir" "refs/tags/$SOURCE_TAG"
+          if [ "$MODE" = release ]; then
+            version=$(SRC="$source_dir/package.json" node -p 'require(process.env.SRC).version')
+            test "v$version" = "$SOURCE_TAG"
+          fi
+      - name: Log in to GHCR
+        if: steps.tags.outputs.skip != 'true'
+        env:
+          REGISTRY_USER: ${{ github.actor }}
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+      - name: Guard, never replace a published tag
+        id: guard
+        if: steps.tags.outputs.skip != 'true'
+        # Only a confirmed missing manifest means "not published". Any other error is retried,
+        # and if it keeps failing the job stops, so a published tag is never replaced.
+        run: |
+          set -u
+          state() {
+            ref="$1"
+            for attempt in 1 2 3; do
+              rc=0
+              out=$(docker buildx imagetools inspect "$ref" 2>&1) || rc=$?
+              verdict=$(printf '%s\n' "$out" | CODE="$rc" node scripts/image-publish.mjs classify)
+              case "$verdict" in
+                yes|no) echo "$verdict"; return 0 ;;
+              esac
+              printf '%s\n' "$out" >&2
+              echo "Attempt $attempt to check $ref failed; retrying." >&2
+              sleep $((attempt * 10))
+            done
+            echo "Could not check $ref; failing closed." >&2
+            return 1
+          }
+          if [ "$MODE" = weekly ]; then
+            has_base=$(state "$IMAGE_PREFIX-base:$VERSION") || exit 1
+            if [ "$has_base" = no ]; then
+              echo "$IMAGE_PREFIX-base:$VERSION is not published; nothing to rebuild."
+              { echo "skip_all=true"; echo "skip_build=true"; echo "todo="; echo "published="; echo "base_ref="; } >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          todo=""
+          published=""
+          for name in $RUN_IMAGES; do
+            s=$(state "$IMAGE_PREFIX-$name:$PUBLISH_TAG") || exit 1
+            if [ "$s" = yes ]; then
+              echo "$IMAGE_PREFIX-$name:$PUBLISH_TAG is already published."
+              published="$published $name"
+            else
+              todo="$todo $name"
+            fi
+          done
+          todo="${todo# }"
+          published="${published# }"
+          base_ref="$IMAGE_PREFIX-base:$PUBLISH_TAG"
+          case " $todo " in *" base "*) base_ref="$LOCAL-base:candidate" ;; esac
+          skip_build=false
+          [ -n "$todo" ] || skip_build=true
+          {
+            echo "skip_all=false"
+            echo "skip_build=$skip_build"
+            echo "todo=$todo"
+            echo "published=$published"
+            echo "base_ref=$base_ref"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v3
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true' && steps.guard.outputs.skip_build != 'true'
+      - uses: docker/setup-buildx-action@v3
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true' && steps.guard.outputs.skip_build != 'true'
+        with:
+          driver-opts: network=host
+      - name: Build the run images into the local registry
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true' && steps.guard.outputs.skip_build != 'true'
+        env:
+          TODO: ${{ steps.guard.outputs.todo }}
+          BASE_REF: ${{ steps.guard.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          source_dir="$RUNNER_TEMP/release"
+          args=()
+          while IFS= read -r line; do
+            case "$line" in ''|'#'*) continue ;; esac
+            args+=(--build-arg "$line")
+          done < "$source_dir/images/run/versions.env"
+          for name in $TODO; do
+            layer_args=()
+            if [ "$name" != base ]; then
+              layer_args=(--build-arg "BASE_IMAGE=$BASE_REF")
+            else
+              # #1464: a repository's own run image is built FROM the base and inherits this label; the service reads it
+              layer_args=(--label "com.spaghetti-code-foundry.base-version=$VERSION")
+            fi
+            docker buildx build --platform linux/amd64,linux/arm64 "${args[@]}" "${layer_args[@]}" \
+              --push -t "$LOCAL-$name:candidate" -f "$source_dir/images/run/$name.Dockerfile" "$source_dir/images/run"
+          done
+      - name: Scan
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true' && steps.guard.outputs.skip_build != 'true'
+        env:
+          TODO: ${{ steps.guard.outputs.todo }}
+        # Stops for a HIGH or CRITICAL finding that has a fix. A report that cannot be read also fails the step.
+        run: |
+          set -uo pipefail
+          failed=0
+          for name in $TODO; do
+            for p in $PLATFORMS; do
+              report="$RUNNER_TEMP/scan-$name.json"
+              if ! docker run --rm --network host -v scf-trivy-cache:/root/.cache "$TRIVY_IMAGE" image --quiet --insecure --format json --scanners vuln --timeout 20m --platform "$p" "$LOCAL-$name:candidate" > "$report"; then
+                echo "$name $p: the scan did not run" >&2
+                failed=1
+                continue
+              fi
+              IMAGE_NAME="$name $p" node scripts/image-publish.mjs scan < "$report" || failed=1
+              rm -f "$report"
+            done
+          done
+          exit $failed
+      - name: Check what the images hold
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true' && steps.guard.outputs.skip_build != 'true'
+        env:
+          TODO: ${{ steps.guard.outputs.todo }}
+        run: |
+          set -uo pipefail
+          failed=0
+          for name in $TODO; do
+            for p in $PLATFORMS; do
+              tar_file="$RUNNER_TEMP/$name.tar"
+              dir="$RUNNER_TEMP/$name"
+              list="$RUNNER_TEMP/$name.list"
+              rm -rf "$dir" "$list"
+              mkdir -p "$dir"
+              : > "$list"
+              if ! docker pull --quiet --platform "$p" "$LOCAL-$name:candidate" > /dev/null || ! docker save "$LOCAL-$name:candidate" -o "$tar_file" || ! tar -xf "$tar_file" -C "$dir"; then
+                echo "$name $p: cannot pull, save or unpack the image" >&2
+                failed=1
+              elif ! layers=$(cd "$dir" && node -e 'for (const m of JSON.parse(require("fs").readFileSync("manifest.json", "utf8"))) for (const l of m.Layers) console.log(l)'); then
+                echo "$name $p: cannot read manifest.json" >&2
+                failed=1
+              else
+                # npm's own .npmrc may stay only while it is empty in every layer
+                npm_empty=1
+                for layer in $layers; do
+                  tar -tf "$dir/$layer" >> "$list" || failed=1
+                  if tar -tvf "$dir/$layer" | awk '$6 == "usr/local/lib/node_modules/npm/.npmrc" && $3 != "0"' | grep -q .; then npm_empty=0; fi
+                done
+                NPM_BUILTIN_EMPTY="$npm_empty" IMAGE_NAME="$name $p" node scripts/image-contents.mjs < "$list" || failed=1
+              fi
+              rm -rf "$tar_file" "$dir" "$list"
+            done
+          done
+          exit $failed
+      - name: Push
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true' && steps.guard.outputs.skip_build != 'true'
+        env:
+          TODO: ${{ steps.guard.outputs.todo }}
+        run: |
+          set -euo pipefail
+          for name in $TODO; do
+            skopeo copy --all --preserve-digests --src-tls-verify=false --authfile "$HOME/.docker/config.json" \
+              "docker://$LOCAL-$name:candidate" "docker://$IMAGE_PREFIX-$name:$PUBLISH_TAG"
+          done
+      - name: Move the moving tag
+        if: steps.tags.outputs.skip != 'true' && steps.guard.outputs.skip_all != 'true'
+        # Also runs when nothing had to be built: a rerun finishes a move that was interrupted.
+        # The tag is copied from the published tag. A release rerun never moves it back over a newer weekly
+        # rebuild (scripts/image-publish.mjs move); a weekly run always moves it forward.
+        run: |
+          set -euo pipefail
+          digest_of() {
+            rc=0
+            digest=$(skopeo inspect --format '{{.Digest}}' "docker://$1" 2>"$RUNNER_TEMP/inspect.err") || rc=$?
+            verdict=$(CODE="$rc" node scripts/image-publish.mjs classify < "$RUNNER_TEMP/inspect.err")
+            case "$verdict" in
+              yes) echo "$digest" ;;
+              no) echo "" ;;
+              *) echo "Could not read $1; failing closed." >&2; return 1 ;;
+            esac
+          }
+          for name in $RUN_IMAGES; do
+            publish_digest=$(digest_of "$IMAGE_PREFIX-$name:$PUBLISH_TAG")
+            moving_digest=$(digest_of "$IMAGE_PREFIX-$name:$MOVING_TAG")
+            action=$(MODE="$MODE" PUBLISH_DIGEST="$publish_digest" MOVING_DIGEST="$moving_digest" node scripts/image-publish.mjs move)
+            case "$action" in
+              move)
+                skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+                  "docker://$IMAGE_PREFIX-$name:$PUBLISH_TAG" "docker://$IMAGE_PREFIX-$name:$MOVING_TAG"
+                ;;
+              keep) echo "$name: $MOVING_TAG already points at a newer build; kept." ;;
+              *) echo "$name: cannot decide the moving tag; failing closed." >&2; exit 1 ;;
+            esac
+          done

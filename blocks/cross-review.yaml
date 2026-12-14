@@ -16,6 +16,8 @@ steps:
       {{steps.pull_ticket.output}}
       {{task}}
 
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", also check
+      the change against those rules, and report each one it breaks.
       Check correctness, edge cases, security, readability and test coverage. Report only real
       problems, each with file, line, problem and fix. End your answer with exactly one line:
       VERDICT: APPROVE   or   VERDICT: CHANGES
@@ -31,6 +33,8 @@ steps:
     prompt: |
       A reviewer (a different AI) requested changes. Address every point you agree with; for
       points you disagree with, say why in one line each.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.cross_review.output}}
     on_success: cross_review

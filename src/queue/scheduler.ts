@@ -1,4 +1,4 @@
-import { runLimit } from "../ops/caps.js";
+import { hostRunCap, readHostSize, runLimit, type HostSize } from "../ops/caps.js";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { flowFileId } from "../promotion/flow-id.js";
@@ -136,6 +136,8 @@ const DISK_RECHECK_MS = 60_000;
 
 export interface SchedulerOptions {
   runsDir: string;
+  /** Test hook: the size of this computer for the host cap of run containers (#1453). Default: read once from node:os. */
+  hostSize?: () => HostSize;
   config: () => Config;
   claudeBin?: string;
   /** Test hook: the Codex binary agent steps call. */
@@ -874,10 +876,12 @@ export class Scheduler {
     const concurrency = this.o.config().concurrency;
     // A helper's cap (machine load, usage limits) holds back new runs only; see pump(). A cap of 0 holds the
     // architect runs and schedule chores too.
-    const cap = runLimit(concurrency);
+    const { cap, host, budget } = this.capNow(concurrency);
     const busy = this.slotsInUse();
     const capFull = busy >= cap && busy < concurrency;
     const zero = cap < 1 && concurrency >= 1;
+    // #1453: the computer's budget counts every active job, so a pending job of any kind waits while it is full
+    const hostFull = budget !== undefined && this.active.size >= budget;
     const bugsFull = this.bugShareFull(Math.min(concurrency, cap));
     return {
       pending: this.pending.map(({ runId, lockKey, repoLock, source, enqueuedAt, job, priority, asNewRun }, i) => {
@@ -892,7 +896,7 @@ export class Scheduler {
           ...(priority ? { priority: true as const } : {}),
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
-          ...(capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) && !blocker && !limit ? { capped: true as const } : {}),
+          ...((capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) || hostFull) && !blocker && !limit ? { capped: true as const } : {}),
           ...(!priority && !limit && this.priorityAhead(i, bugsFull) ? { behindPriority: true as const } : {}),
           // the queue's watchdog saw that it does not start, and no reason is known (#913)
           ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
@@ -917,7 +921,29 @@ export class Scheduler {
       // the configured number; `cap` is there only while a helper's cap lowers it for new runs
       concurrency,
       ...(cap < concurrency ? { cap } : {}),
+      // #1453: the computer's own limit is what holds (admin view only; ownQueue builds its own object)
+      ...(host ? { host } : {}),
     };
+  }
+
+  private hostSize?: HostSize;
+
+  /**
+   * The number of new runs at once now: a helper's cap, and with `containers.runs` also what this computer holds (#1453).
+   * `host` is set only when the computer's part is the one that holds. `budget` is the computer's limit on all active jobs
+   * (every kind, resumes, architect runs and chores too; helper caps do not reach it); unset only with the switch off.
+   */
+  private capNow(concurrency: number): { cap: number; host?: { runs: number; why: string }; budget?: number } {
+    const helper = runLimit(concurrency);
+    const c = this.o.config().containers;
+    if (c.runs !== "on") return { cap: helper };
+    this.hostSize ??= (this.o.hostSize ?? readHostSize)();
+    const h = hostRunCap({ ...this.hostSize, configured: concurrency, memoryMb: c.memory_mb, cpus: c.cpus });
+    // With the switch on, the budget always holds, also when `concurrency` is the lowest part (a tie or a small number):
+    // architect runs, chores and resumes count against it, so they cannot go past what the computer holds.
+    if (h.by === "configured") return { cap: helper, budget: h.runs };
+    if (h.runs > helper) return { cap: helper, budget: h.runs };
+    return { cap: h.runs, host: { runs: h.runs, why: h.why }, budget: h.runs };
   }
 
   private stuck = new Set<string>();
@@ -1306,7 +1332,9 @@ export class Scheduler {
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0
     // holds every new run, also architect runs and schedule chores; resumes go on.
     const limit = this.o.config().concurrency;
-    const capped = runLimit(limit);
+    const { cap: capped, budget } = this.capNow(limit);
+    // #1453: the computer's budget holds every start, architect runs, chores and resumes too; the loops below stop when it is full
+    const hostFull = () => budget !== undefined && this.active.size >= budget;
     // A queued resume of a run that ended in another process is dropped; one whose run another process drives now waits.
     const resumeHold = new Set<string>();
     if (this.pending.some((q) => q.job.kind === "resume" && !q.job.from && !q.job.decision)) {
@@ -1576,7 +1604,7 @@ export class Scheduler {
     // Architect runs first: they take no slot (see slotsInUse), only their lock, the account's state and its limits hold them
     // (and a cap of 0, for a new one).
     for (const q of this.pending.filter((p) => isRefinementRun(p.source))) {
-      if (!safely(q, () => !(locked(q) || held(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run")) continue;
+      if (!safely(q, () => !(locked(q) || held(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run") || hostFull()) continue;
       const account = accountOf(q);
       const group = account ?? "";
       this.pending.splice(this.pending.indexOf(q), 1);
@@ -1587,7 +1615,7 @@ export class Scheduler {
     // Then one schedule chore at a time on the whole machine, in queue order (the order of their scheduled times). A chore
     // takes no story slot and does not wait for stories or a helper's cap; only its lock, the account's state and the
     // account's daily budget hold it. A concurrency of 0 (nothing starts) holds it too, and so does a cap of 0 for a new one.
-    if (limit >= 1 && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
+    if (limit >= 1 && !hostFull() && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
       const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !diskHold(p) && !wsHold(p) && !installOver() && !projectOver(p)));
       if (q) {
         const account = accountOf(q);
@@ -1597,7 +1625,7 @@ export class Scheduler {
       }
     }
 
-    while (this.slotsInUse() < limit) {
+    while (this.slotsInUse() < limit && !hostFull()) {
       const full = this.slotsInUse() >= capped;
       const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !limitOf(q)));
       if (!ready.length) break;
