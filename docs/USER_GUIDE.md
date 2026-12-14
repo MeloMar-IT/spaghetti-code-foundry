@@ -4278,6 +4278,7 @@ Notes:
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
   A visit whose pauses and waits together are longer than the visit counts as 0 work time.
+  A short visit that only reused an earlier test pass (no test run of its own, at most 2 minutes of work) is left out of both sides, so it is never a usual time and never reported as slow.
 - The monitor keeps running while a new version waits for the server to restart.
 - The five service-level detectors (policy service failed, evidence not finalized, step latency
   p95, repeated tool denial, abnormal output) read only local files: `run.json` and the evidence

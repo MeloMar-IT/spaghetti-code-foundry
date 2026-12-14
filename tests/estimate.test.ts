@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildHistory, runProgress, runTiming, slowVisits, stepVisits, withWaitLeft } from "../src/estimate.js";
+import { buildHistory, runProgress, runTiming, skippedAsReused, slowVisits, stepVisits, withWaitLeft } from "../src/estimate.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { nextStep } from "../src/next-step.js";
 
@@ -385,6 +385,50 @@ describe("stepVisits", () => {
   it("leaves out a visit without a readable start", () => {
     const r = run({ history: [rec("a", 5), rec("b", 50, { startedAt: "nonsense" }), rec("c", 10)] });
     expect(stepVisits(r, h).map((v) => v.id)).toEqual(["a", "c"]);
+  });
+});
+
+describe("reused test passes", () => {
+  const visit = (b: number, testRuns: object) => run({ history: [rec("a", 5), rec("b", b, { testRuns }), rec("c", 10)] });
+  const many = (n: number, b: number, testRuns: object) => Array.from({ length: n }, () => visit(b, testRuns));
+
+  it("a short reused visit is not a usual time, but still counts for the run estimate", () => {
+    const h = [...buildHistory(many(3, 0.1, { reused: 1 })).values()][0]!;
+    expect(h.work["b#1"]).toBeUndefined();
+    expect(h.ms["b#1"]).toHaveLength(3);
+    const mixed = [...buildHistory([...many(10, 15, { full: 1 }), ...many(10, 0.1, { reused: 1 })]).values()][0]!;
+    expect(mixed.work["b#1"]).toEqual(Array<number>(10).fill(15 * MIN));
+  });
+
+  it("a long visit after a reuse is still a sample and judged", () => {
+    const h = buildHistory(many(3, 15, { reused: 1 }));
+    expect([...h.values()][0]!.work["b#1"]).toHaveLength(3);
+    expect(stepVisits(visit(15, { reused: 1 }), h).map((v) => v.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("a short reused visit is not judged, and later visits keep their number", () => {
+    const h = buildHistory(many(3, 10, { full: 1 }));
+    expect(stepVisits(visit(0.1, { reused: 1 }), h).map((v) => v.id)).toEqual(["a", "c"]);
+    const loop = (first: object) => run({ flowDef: flowDef(["b"]), history: [rec("b", 0.1, { testRuns: first }), rec("b", 10, { testRuns: { full: 1 } })] });
+    const looped = buildHistory([1, 2, 3].map(() => loop({ full: 1 })));
+    expect(stepVisits(loop({ reused: 1 }), looped).map((v) => v.visit)).toEqual([2]);
+  });
+
+  it.each([{ reused: 1, full: 1 }, { reused: 1, below: 2 }, { reused: 0 }, { reused: "x" }, {}])("keeps a visit with %j", (testRuns) => {
+    const h = buildHistory(many(3, 0.1, testRuns));
+    expect([...h.values()][0]!.work["b#1"]).toHaveLength(3);
+    expect(stepVisits(visit(0.1, testRuns), h).map((v) => v.id)).toContain("b");
+  });
+
+  it("looks at the working time, up to 2 minutes", () => {
+    const testRuns = { reused: 2 };
+    expect(skippedAsReused({ durationMs: 2 * MIN, testRuns })).toBe(true);
+    expect(skippedAsReused({ durationMs: 2 * MIN + 1, testRuns })).toBe(false);
+    expect(skippedAsReused({ durationMs: 30 * MIN, slotWaitMs: 29 * MIN, testRuns })).toBe(true);
+    expect(skippedAsReused({ durationMs: 30 * MIN, pausedMs: 29 * MIN, testRuns })).toBe(true);
+    expect(skippedAsReused({ durationMs: MIN })).toBe(false);
+    expect(skippedAsReused({ durationMs: MIN, testRuns: { reused: -1 } })).toBe(false);
+    expect(skippedAsReused({ durationMs: MIN, testRuns: { reused: 1.5 } })).toBe(false);
   });
 });
 

@@ -1,3 +1,4 @@
+// test-budget: one file for all work detectors; most of its time is compiling and loading the imported modules, not the tests.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { parseFlow } from "../src/flow/load.js";
 import { tmpdir } from "node:os";
@@ -820,6 +821,33 @@ describe("slow step", () => {
     const f = judge(varied(9, 1), 15, 5);
     expect(f).toHaveLength(1);
     expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 5, visits: 20, usual_slow_percent: 10 });
+  });
+
+  /** `count` visits of b that took `minutes` and recorded `testRuns`. */
+  const times = (count: number, minutes: number, testRuns: object) =>
+    Array.from({ length: count }, () =>
+      done(minutes, { testRecording: 1, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: minutes * MIN, testRuns, startedAt: ago((10 + minutes) * MIN) })] }));
+  const reused = (count: number) => times(count, 0.1, { reused: 1 });
+  const real = (count: number, minutes = 15) => times(count, minutes, { full: 1 });
+
+  // The numbers are synthetic and match the report: 8 of 23 visits slow against a usual share of 16%.
+  it("a step that usually reuses an earlier pass is not reported (baseline_tests, #1500)", () => {
+    const usual = buildHistory([...reused(16), ...real(3)]);
+    expect(find("slow-step", { runs: [...reused(15), ...real(8)], history: usual })).toEqual([]);
+  });
+
+  it("still reports real runs that got slower when the step often reuses", () => {
+    const usual = buildHistory([...reused(16), ...real(10)]);
+    const f = find("slow-step", { runs: real(3, 60), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 15, slowest_minutes: 60 });
+    expect(find("slow-step", { runs: real(8), history: usual })).toEqual([]);
+  });
+
+  it("still reports long work after a reused pass", () => {
+    const f = find("slow-step", { runs: times(3, 60, { reused: 1 }), history: buildHistory(real(10)) });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 3, usual_minutes: 15, slowest_minutes: 60 });
   });
 
   it("does not count visits outside the window", () => {
