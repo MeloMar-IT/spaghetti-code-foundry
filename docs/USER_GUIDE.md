@@ -593,6 +593,11 @@ An agent step (Claude Code or Codex) may run only the commands its tools allow. 
 one of three named sets of extra commands in its flow file, with `allow_commands` (see
 [Flow authoring](FLOW_AUTHORING.md)). Only steps that can write may ask for them; a reviewer or read-only step may not.
 
+A read-only Claude step (a reviewer, or a step with `dontAsk` or `plan`) that has no `Bash` rule has no shell. The
+Foundry tells it so in its system prompt: read and search files with Read, Glob and Grep, and where the prompt asks for
+a git command, run that command alone. A refused shell command in such a step does not count toward the "repeated tool
+denial" problem when it only reads or searches, also when the step failed.
+
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
   are installed on the computer are allowed. Each call goes through a checked gate (`tools/image-gate.mjs`). The gate
   allows a fixed list of options and paths that stay inside the run's workspace (links are followed). It refuses
@@ -13266,7 +13271,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `monitor.step_latency_p95.minutes` | **Step latency p95 (minutes):** A report is made when the p95 of a step's working time, counted per full test run, is above this many minutes and at least 2 visits (1 when least visits is 1) are above it (waits for a test slot and overload pauses do not count). | `60` | number from 1 to 10080 | at once | Problems |
 | `monitor.step_latency_p95.min_visits` | **Step latency: least visits:** The fewest visits of a step needed before its p95 is judged. | `5` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.step_latency_p95.within_hours` | **Step latency window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
-| `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
+| `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, in a read-only step (such as a reviewer) with no Bash rule a command that only reads or searches does not count either, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.repeated_tool_denial.within_hours` | **Repeated tool denial window (hours):** The time in which refused tool calls are counted. | `24` | whole number from 1 to 720 | at once | Problems |
 | `monitor.abnormal_output.factor` | **Abnormal output: factor:** A step whose output is more than this many times the median of its flow and step counts as abnormal; a report is made when at least 2 visits in one repository are abnormal. | `5` | number from 1.5 to 100 | at once | Problems |
 | `monitor.abnormal_output.min_tokens` | **Abnormal output: least tokens:** Output below this many tokens is never reported as abnormal. | `20000` | whole number from 1 to 10000000 | at once | Problems |

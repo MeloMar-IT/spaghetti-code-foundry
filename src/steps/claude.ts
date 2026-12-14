@@ -306,9 +306,12 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   return args;
 }
 
+/** The most of a refused command a `denied` entry keeps: an entry this long may be cut. */
+export const DENIED_HINT_CHARS = 80;
+
 function describeToolUse(name: string, input: Record<string, unknown> = {}): string {
   const hint = input.file_path ?? input.command ?? input.pattern ?? input.description;
-  const s = typeof hint === "string" ? hint.replace(/\s+/g, " ").slice(0, 80) : "";
+  const s = typeof hint === "string" ? hint.replace(/\s+/g, " ").slice(0, DENIED_HINT_CHARS) : "";
   return s ? `${name}: ${s}` : name;
 }
 
