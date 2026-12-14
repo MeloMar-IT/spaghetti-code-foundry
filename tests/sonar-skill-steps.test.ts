@@ -307,18 +307,90 @@ describe("sonar_skill_pr: the pull request", () => {
     expect(git(remote, "rev-parse", BRANCH)).toBe(tip);
   });
 
+  const DOWN = { FAKE_GH_FAIL: "pr create", FAKE_GH_FAIL_TEXT: "HTTP 502: Bad Gateway" };
+  /** sonar_skill_pr alone: the answers of Claude and Codex are given, and the step makes the commit, the push and the pull request. */
+  const skillPr = async (env: Record<string, string> = {}, vars: Record<string, string> = {}) => {
+    said("sonar_skill_decide", "RULE 1: typescript");
+    said("sonar_skill_check", "LINE 1: OK");
+    return step("sonar_skill_pr", { ...CLAUDE, ...CODEX, ...env }, vars);
+  };
+
+  it("tries again after a short GitHub failure, in the same step", async () => {
+    prepare();
+    const pr = await skillPr({ ...DOWN, FAKE_GH_FAIL_TIMES: "1" }, { release_pr_waits: "0" });
+    expect(pr.output).toContain("GitHub failed for a moment — trying again in 0 s");
+    expect(pr.output).toMatch(/SONAR SKILL: pull request — https:/);
+    expect(creates()).toHaveLength(2);
+  });
+
   it("retries the pull request on the commit that is on the remote, with no second push", async () => {
     prepare();
-    const env = { FAKE_GH_FAIL: "pr create", FAKE_GH_FAIL_TIMES: "1", FAKE_GH_FAIL_TEXT: "HTTP 502: Bad Gateway" };
-    const first = (await round({ env })).pr;
-    expect(first.output).toMatch(/SONAR SKILL: nothing — the pull request was not opened; run this step again to retry/);
+    const env = { ...DOWN, FAKE_GH_FAIL_TIMES: "2" };
+    const vars = { release_pr_waits: "0" };
+    const first = await skillPr(env, vars);
+    expect(first.output).toMatch(/SONAR SKILL: nothing — the pull request was not opened; the next daily run tries again/);
     const tip = git(remote, "rev-parse", BRANCH);
     expect(git(work, "for-each-ref", "refs/sonar-skill")).toBe("");
-    const second = await step("sonar_skill_pr", { ...CLAUDE, ...CODEX, ...env });
+    const second = await step("sonar_skill_pr", { ...CLAUDE, ...CODEX, ...env }, vars);
     expect(second.output).toMatch(/SONAR SKILL: pull request — /);
     expect(git(remote, "rev-parse", BRANCH)).toBe(tip);
     expect(git(work, "for-each-ref", "refs/sonar-skill")).toBe("");
-    expect(ghLog().split("\n").filter((l) => l.startsWith("gh pr create"))).toHaveLength(2);
+    expect(creates()).toHaveLength(3);
+  });
+
+  it("does not try a refusal again", async () => {
+    prepare();
+    const env = { FAKE_GH_FAIL: "pr create", FAKE_GH_FAIL_TEXT: "HTTP 422: Validation Failed" };
+    const pr = await skillPr(env, { release_pr_waits: "0 0" });
+    expect(pr.ok).toBe(true);
+    expect(pr.output).toMatch(/the next daily run tries again/);
+    expect(creates()).toHaveLength(1);
+  });
+
+  it("makes no second pull request when the failed call made it", async () => {
+    prepare();
+    const env = { FAKE_GH_CREATE_THEN_FAIL: "1", FAKE_GH_FAIL_TEXT: "HTTP 502: Bad Gateway" };
+    const pr = await skillPr(env, { release_pr_waits: "0" });
+    expect(pr.output).toMatch(/SONAR SKILL: the pull request is there already — https:/);
+    expect(creates()).toHaveLength(1);
+  });
+
+  it("creates nothing when the lookup of the pull request fails", async () => {
+    prepare();
+    const env = { FAKE_GH_FAIL: "pr view", FAKE_GH_FAIL_TEXT: "HTTP 502: Bad Gateway", FACTORY_GH_RETRY_MS: "0,0" };
+    const pr = await skillPr(env, { release_pr_waits: "0" });
+    expect(pr.ok).toBe(true);
+    expect(pr.output).toMatch(/the next daily run tries again/);
+    expect(creates()).toHaveLength(0);
+  });
+
+  it("leaves a lasting failure to a later run, which opens the pull request of this very branch", async () => {
+    prepare();
+    const { pr } = await round({ env: DOWN, vars: { release_pr_waits: "0 0" } });
+    expect(pr.ok).toBe(true);
+    expect(pr.output).toMatch(/the next daily run tries again/);
+    expect(creates()).toHaveLength(3);
+    expect(remoteBranches()).toContain(BRANCH);
+    // a later run: a fresh checkout and run folder, nothing of the earlier one
+    const later = join(tmp, "later");
+    const laterRun = join(tmp, "later-run");
+    git(tmp, "clone", "-q", remote, later);
+    mkdirSync(laterRun);
+    const r = await runShellStepAlone({
+      flow,
+      stepId: "sonar_skill_pending",
+      workspace: later,
+      runDir: laterRun,
+      runId: "r2",
+      vars: { github_repo: "acme/app", sonar_fix: "yes" },
+      fakeTools: join(root, "bin"),
+      env: { FAKE_GH_LOG: log, FACTORY_SELF_REPO: "acme/app" },
+      timeoutMs: 60_000,
+    });
+    expect(r.output).toMatch(/SONAR SKILL: pull request — https:/);
+    expect(creates()).toHaveLength(4);
+    expect(creates().at(-1)).toContain(`--base develop --head ${BRANCH} `);
+    expect(ghLog()).toContain(`- ${ADVICE} (SonarQube ts:S1)`);
   });
 
   it("refuses a remote branch whose tip is a commit this run did not make, even with the same skill files", async () => {

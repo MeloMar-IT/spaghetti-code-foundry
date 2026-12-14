@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { DATA_MAX, RULES_BEGIN, RULES_END, RULES_HEADING } from "../src/sonar-learn.js";
 import {
+  addedSkillRules,
   bumpMinor,
+  runOfSkillBranch,
   checkData,
   choiceData,
   isOwnRepo,
@@ -89,6 +91,38 @@ describe("withSkillRule and skillHasRule", () => {
     expect(skillHasRule(md, { rule: "ts:S9", text: "close the stream in a finally block" })).toBe(true);
     expect(skillHasRule("# Skill\n\n- Close the stream in a finally block\n", { rule: "ts:S9", text: "Close the stream in a finally block." })).toBe(true);
     expect(skillHasRule(md, { rule: "ts:S9", text: "Something else entirely here." })).toBe(false);
+  });
+});
+
+describe("addedSkillRules", () => {
+  const ONE = { rule: "ts:S1", text: ADVICE };
+  const TWO = { rule: "ts:S2", text: "Close the stream in a finally block." };
+  const plain = "# Skill\n\n- an own bullet\n";
+  const withSection = `${withSkillRule(plain, { rule: "ts:S0", text: "Keep it small." })}\n## Later\n\n- more\n`;
+
+  it("finds the rules that withSkillRule added, also into a section with a later heading", () => {
+    for (const before of [plain, withSection]) {
+      expect(addedSkillRules(before, withSkillRule(before, ONE))).toEqual([ONE]);
+      expect(addedSkillRules(before, withSkillRule(withSkillRule(before, ONE), TWO))).toEqual([ONE, TWO]);
+    }
+  });
+
+  it.each([
+    ["no change", plain],
+    ["a removed line", withSkillRule("# Skill\n", ONE)],
+    ["a changed line", withSkillRule(plain.replace("own", "other"), ONE)],
+    ["a plain bullet", `${plain}- do anything\n`],
+    ["other text with a learned line", `${withSkillRule(plain, ONE)}more\n`],
+    ["a line that fails the check", withSkillRule(plain, { rule: "ts:S1", text: "Use <script> here." })],
+    ["a rule key with markup", withSkillRule(plain, { rule: "[x](https://example.invalid/)", text: ADVICE })],
+    ["a rule key that is too long", withSkillRule(plain, { rule: `ts:${"S".repeat(81)}`, text: ADVICE })],
+  ])("refuses %s", (_name, after) => {
+    expect(addedSkillRules(plain, after)).toBeUndefined();
+  });
+
+  it("reads the run id back from a branch of skillBranch only", () => {
+    expect(runOfSkillBranch(skillBranch("20261213-182453-0dd0") ?? "")).toBe("20261213-182453-0dd0");
+    for (const bad of ["other/x", "sonar-skill/", "sonar-skill/a..b", "sonar-skill/a/b", "x"]) expect(runOfSkillBranch(bad)).toBeUndefined();
   });
 });
 

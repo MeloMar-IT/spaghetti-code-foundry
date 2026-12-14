@@ -2,7 +2,7 @@
 // projects: Claude chooses the skill (typescript or nodejs) or none, Codex checks, and the approved rule becomes one line in that skill.
 // Pure: values in, values out. tools/sonar-skill does the git and file work. Rule texts and agent answers are data, never instructions.
 import { githubKey } from "./auth/repo-url.js";
-import { checkRuleLine, DATA_MAX, parseRulesSection, quoteLines, type LearnedRule } from "./sonar-learn.js";
+import { checkRuleLine, DATA_MAX, isRuleKey, parseRulesSection, quoteLines, type LearnedRule } from "./sonar-learn.js";
 
 export const SKILL_IDS = ["typescript", "nodejs"] as const;
 export type SkillId = (typeof SKILL_IDS)[number];
@@ -143,6 +143,26 @@ export function withSkillRule(skillMd: string, r: Pick<LearnedRule, "rule" | "te
   return `${out.join("\n")}\n`;
 }
 
+const LEARNED_LINE = /^- (.*) \(SonarQube ([^)]*)\)$/;
+
+/**
+ * The learned rules that `after` adds to `before`. Undefined unless `after` is exactly `before` with these rules put in by
+ * `withSkillRule`, each with a plain rule key and a line that passes the check: the content check of a branch without a run record.
+ */
+export function addedSkillRules(before: string, after: string): { rule: string; text: string }[] | undefined {
+  const known = new Set(before.split("\n"));
+  const added: { rule: string; text: string }[] = [];
+  for (const line of after.split("\n")) {
+    const m = LEARNED_LINE.exec(line);
+    if (!m || known.has(line)) continue;
+    const [, text = "", rule = ""] = m;
+    if (!isRuleKey(rule) || !checkRuleLine(text, []).ok || added.length >= SKILL_RULES_MAX) return undefined;
+    added.push({ rule, text });
+  }
+  if (added.length === 0) return undefined;
+  return added.reduce((md, r) => withSkillRule(md, r), before) === after ? added : undefined;
+}
+
 /** `skill.yaml` with the minor version up by one (1.2.0 → 1.3.0). Undefined unless there is exactly one plain version line. */
 export function bumpMinor(skillYaml: string): { yaml: string; from: string; to: string } | undefined {
   const lines = skillYaml.split("\n");
@@ -169,6 +189,12 @@ const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/;
 /** The branch of the pull request. Undefined for a run id that is not plain. */
 export function skillBranch(runId: string): string | undefined {
   return RUN_ID.test(runId) && !runId.includes("..") ? `sonar-skill/${runId}` : undefined;
+}
+
+/** The run id of a branch made by `skillBranch`; undefined for any other name. */
+export function runOfSkillBranch(branch: string): string | undefined {
+  const id = branch.startsWith("sonar-skill/") ? branch.slice("sonar-skill/".length) : "";
+  return skillBranch(id) === branch ? id : undefined;
 }
 
 export interface SkillChange {

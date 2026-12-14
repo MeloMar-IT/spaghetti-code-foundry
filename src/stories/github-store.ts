@@ -303,10 +303,10 @@ export class GitHubStore implements StoryStore {
   private openChangeArgs(o: { head: string; base?: string; title: string; draft?: boolean }): string[] {
     return ["pr", "create", "--repo", this.repo, ...(o.base ? ["--base", o.base] : []), "--head", o.head, "--title", o.title, "--body-file", "-", ...(o.draft ? ["--draft"] : [])];
   }
-  async stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }): Promise<number> {
+  async stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number> {
     branchRef(o.head);
     if (o.base) branchRef(o.base);
-    return ghInherit(this.openChangeArgs(o), o.body);
+    return ghInherit(this.openChangeArgs(o), o.body, timeoutMs);
   }
   async stepLastCi(branch: string, timeoutMs = 30_000): Promise<string> {
     const out = await gh(["api", `repos/${this.repo}/actions/runs?branch=${encodeURIComponent(branch)}&status=completed&per_page=100`], undefined, timeoutMs);

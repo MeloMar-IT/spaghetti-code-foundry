@@ -3793,6 +3793,10 @@ const OPEN_RELEASE_PR = [
 // timeout) is tried again after each wait of $FACTORY_VAR_RELEASE_PR_WAITS (seconds, default 2 min then 3 min: three tries in
 // about 5 min). Before every new try it looks for the pull request, because the failed call may have made it. Any other
 // failure stops at once. A failure that lasts says GitHub is the cause. Sets $pr and $created; leaves the step with exit 1 otherwise.
+// What gh prints when GitHub refuses (never tried again) and when it fails for a moment (tried again); the skill pull request uses them too.
+const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
+const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
+
 const RELEASE_PR_CREATE = [
   '  set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"',
   '  while :; do',
@@ -3801,7 +3805,7 @@ const RELEASE_PR_CREATE = [
   '    case "$pr" in \'\'|*[!0-9]*) pr="" ;; esac',
   '    if [ "$code" -eq 0 ] && [ -n "$pr" ]; then break; fi',
   '    pr=""; created=""; cat "$err" >&2',
-  '    if grep -Eiq "HTTP (40[134]|422)|rate limit" "$err" || ! grep -Eiq "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF" "$err"; then',
+  `    if grep -Eiq "${GH_REFUSED}" "$err" || ! grep -Eiq "${GH_SHORT_FAILURE}" "$err"; then`,
   '      echo "pull request create failed (not a short GitHub failure, so not tried again)"; exit 1',
   '    fi',
   '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again."; exit 1; fi',
@@ -3810,6 +3814,32 @@ const RELEASE_PR_CREATE = [
   OPEN_RELEASE_PR,
   '    if [ -n "$pr" ]; then created=yes; echo "the pull request #$pr was created in spite of the failure"; break; fi',
   '  done',
+].join("\n");
+
+// The pull request of a skill branch (#1484, #1498), in sonar_skill_pr and sonar_skill_pending. `skill_pr <branch> <body-file>` returns
+// 0 opened, 3 there already (in any state; both set $sp_url), 1 refused or an unknown error, 2 GitHub still fails or the time is up.
+// A pull request is made only after gh said that the branch has none: a failed lookup never counts as "none". Short failures are tried
+// again after each wait of $FACTORY_VAR_RELEASE_PR_WAITS. Every gh call has a time limit, and no try or wait starts after the deadline.
+const SKILL_PR_OPEN = [
+  "waits=$(printf '%s' \"${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}\" | tr -c '0-9' ' ')",
+  'deadline=$(( $(date +%s) + ${FACTORY_SKILL_PR_BUDGET_SEC:-600} )); call=${FACTORY_SKILL_PR_CALL_SEC:-60}',
+  'skill_pr() {',
+  '  sp_branch=$1; sp_body=$2; sp_url=""; sp_err="$d/pr-open.err"; set -- $waits',
+  '  while :; do',
+  '    [ "$(date +%s)" -lt "$deadline" ] || return 2',
+  '    if sp_url=$(node "$FACTORY_TOOLS/story" pr-find "$sp_branch" --timeout-sec "$call" 2>"$sp_err"); then',
+  '      [ -z "$sp_url" ] || return 3',
+  '    elif grep -qi "no pull requests found for branch" "$sp_err"; then',
+  '      if sp_out=$(node "$FACTORY_TOOLS/story" pr-open --head "$sp_branch" --base "$dev" --title "SonarQube: learned rules for the shipped skills" --timeout-sec "$call" <"$sp_body" 2>"$sp_err"); then',
+  "        sp_url=$(printf '%s\\n' \"$sp_out\" | tail -1); return 0",
+  '      fi',
+  '    fi',
+  '    tail -n 3 "$sp_err"',
+  `    if grep -Eiq "${GH_REFUSED}" "$sp_err" || ! grep -Eiq "${GH_SHORT_FAILURE}" "$sp_err"; then return 1; fi`,
+  '    [ "$#" -gt 0 ] && [ "$1" -lt "$(( deadline - $(date +%s) ))" ] || return 2',
+  '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
+  '  done',
+  '}',
 ].join("\n");
 
 // The SonarQube section of the release pull request and of the daily comment (#1224). Nothing at all unless the scan step said it was on
@@ -4149,7 +4179,7 @@ const SONAR_FIX_STEPS = [
     description: "Put the approved lines into the skills on the branch sonar-skill/<run>, push it and open a pull request to develop (own repository only)",
     repo_access: true,
     max_visits: 2,
-    timeout_sec: 600,
+    timeout_sec: 900,
     on_success: "sonar_fix_end",
     // The step works everything out again from git and the answers. Every problem is a "SONAR SKILL: nothing" line and exit 0: the release goes on.
     // A branch that is on the remote already (an earlier try of this run) is checked and reused: no second push, only the pull request is retried.
@@ -4159,6 +4189,7 @@ const SONAR_FIX_STEPS = [
       'cleanup() { git update-ref -d refs/sonar-skill/base >/dev/null 2>&1; git update-ref -d refs/sonar-skill/remote >/dev/null 2>&1; rm -rf "$d/pkg"; return 0; }',
       "trap cleanup EXIT",
       'no() { echo "SONAR SKILL: nothing — $1"; exit 0; }',
+      SKILL_PR_OPEN,
       'out=$(node "$tool" ready "{{run.dir}}") || no "the check of the answers failed"',
       'case "$out" in "SKILL READY: "*) ;; *) printf \'%s\\n\' "$out" | head -20; exit 0 ;; esac',
       "branch=$(printf '%s\\n' \"$out\" | sed -n 's#^SKILL READY: \\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | head -1)",
@@ -4180,11 +4211,13 @@ const SONAR_FIX_STEPS = [
       '  pushed=$(git push -q origin "$sha:refs/heads/$branch" 2>&1) || { printf \'%s\\n\' "$pushed" | tail -3; no "the push of $branch failed"; }',
       '  [ -n "$had" ] || git update-ref -d "refs/remotes/origin/$branch" >/dev/null 2>&1',
       "fi",
-      'url=$(node "$FACTORY_TOOLS/story" pr-find "$branch" 2>/dev/null || true)',
-      'if [ -n "$url" ]; then echo "SONAR SKILL: the pull request is there already — $url"; exit 0; fi',
-      '[ -f "$d/pr.md" ] || { mkdir -p "$d"; echo "Learned SonarQube rules for the shipped skills." > "$d/pr.md"; }',
-      'opened=$(node "$FACTORY_TOOLS/story" pr-open --head "$branch" --base "$dev" --title "SonarQube: learned rules for the shipped skills" < "$d/pr.md" 2>&1) || { printf \'%s\\n\' "$opened" | tail -3; no "the pull request was not opened; run this step again to retry"; }',
-      'echo "SONAR SKILL: pull request — $(printf \'%s\\n\' "$opened" | tail -1)"',
+      'mkdir -p "$d"; [ -f "$d/pr.md" ] || echo "Learned SonarQube rules for the shipped skills." > "$d/pr.md"',
+      'skill_pr "$branch" "$d/pr.md"',
+      'case "$?" in',
+      '  0) echo "SONAR SKILL: pull request — $sp_url" ;;',
+      '  3) echo "SONAR SKILL: the pull request is there already — $sp_url" ;;',
+      '  *) no "the pull request was not opened; the next daily run tries again" ;;',
+      'esac',
     ].join("\n"),
   }),
   {
@@ -4292,6 +4325,53 @@ const SONAR_DELIVER_STEPS = (() => {
   ];
 })();
 
+// A skill branch that was pushed without a pull request (#1498) gets one in a later run. It runs first, before the run can end because
+// develop has nothing new, and never stops the release. The branch is the only record: its content is checked (tools/sonar-skill
+// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. Every branch is checked in each
+// run, oldest first, so an old delivery is reached before newer closed or refused ones; at most 5 pull requests are opened.
+// A closed or refused branch costs one check, so a run that runs out of time leaves only the newest branches unchecked.
+const SONAR_SKILL_PENDING = {
+  id: "sonar_skill_pending",
+  type: "shell",
+  description: "Open the skill pull request that an earlier run pushed a branch for but could not open (own repository only)",
+  repo_access: true,
+  timeout_sec: 900,
+  on_success: "changes",
+  on_failure: "changes",
+  run: [
+    'd="{{run.dir}}/sonar-skill"; dev="${FACTORY_VAR_DEVELOP_BRANCH:-develop}"; tool="$FACTORY_TOOLS/sonar-skill"',
+    'cleanup() { git update-ref -d refs/sonar-skill/pending >/dev/null 2>&1; git update-ref -d refs/sonar-skill/pbase >/dev/null 2>&1; rm -rf "$d/pkg"; return 0; }',
+    "trap cleanup EXIT; trap 'exit 1' HUP INT TERM",
+    'no() { echo "SONAR SKILL: pending — $1"; exit 0; }',
+    'gate=$(node "$tool" pending "{{run.dir}}") || no "the check failed"',
+    'case "$gate" in "SKILL PENDING: go") ;; *) printf \'%s\\n\' "$gate" | head -3; exit 0 ;; esac',
+    'mkdir -p "$d"',
+    SKILL_PR_OPEN,
+    // a transfer that stalls for a minute is given up
+    "export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60",
+    'list=$(git ls-remote origin \'refs/heads/sonar-skill/*\' 2>/dev/null) || no "the remote could not be asked"',
+    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
+    '[ -n "$list" ] || no "no branch waits for a pull request"',
+    'git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"',
+    "set -- $list; opened=0",
+    'while [ "$#" -gt 0 ]; do',
+    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi',
+    "  b=$1; shift",
+    '  git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }',
+    '  v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }',
+    '  case "$v" in "SKILL BRANCH: ok "*) ;; *) echo "SONAR SKILL: pending — $b: $(printf \'%s\\n\' "$v" | head -1)"; continue ;; esac',
+    '  skill_pr "$b" "$d/pending.md"',
+    '  case "$?" in',
+    '    0) echo "SONAR SKILL: pull request — $sp_url"; opened=$((opened + 1)) ;;',
+    '    3) echo "SONAR SKILL: pending — $b has a pull request — $sp_url" ;;',
+    '    1) echo "SONAR SKILL: pending — $b: the pull request was not opened; the next daily run tries again" ;;',
+    // no more waits after a failure that lasts: the other branches still get one try each, so one branch cannot hold them back
+    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits="" ;;',
+    "  esac",
+    "done",
+  ].join("\n"),
+};
+
 // ── release-daily: develop → main once a day (gitflow) ──
 write("release-daily", {
   title: "Daily release pull request develop → main (gitflow)",
@@ -4299,7 +4379,8 @@ write("release-daily", {
     "factory run release-daily --var github_repo=owner/repo --var test_cmd=\"./gradlew test\"",
     "(a schedule watcher runs this once a day, e.g. 17:00 Europe/Berlin)",
     "",
-    "clone → develop ahead of main? ─┬─ no → end",
+    "clone → (own repository) open a skill pull request that an earlier run could not open",
+    "      → develop ahead of main? ─┬─ no → end",
     "                                └─ release gate: develop's tests (the red-base record) or the last GitHub CI run on develop red → release held:",
     "                                   no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end",
     "                                   full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
@@ -4326,6 +4407,7 @@ write("release-daily", {
   vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes" },
   steps: [
     clone,
+    SONAR_SKILL_PENDING,
     {
       id: "changes",
       type: "shell",
