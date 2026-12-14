@@ -10,6 +10,8 @@ steps:
       Write or extend automated tests that cover the current changes (see `git diff`)
       and the task below. Use the project's existing test framework and conventions.
       Cover edge cases. Do not change production code.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
       Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
       `https://example.invalid/...` or clearly fake placeholders.
 

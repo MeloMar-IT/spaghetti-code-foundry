@@ -403,6 +403,7 @@ steps:
       Never write that line for a Blocker, High or Low finding. Do not edit docs/SONAR_EXCEPTIONS.md: the Foundry writes it.
 
       Rules:
+      - If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       - Fix the cause. The behaviour of the program stays the same.
       - Do not silence SonarQube: no NOSONAR or other suppression comment, no change to the scanner's settings or exclusions.
       - Do not delete, skip or weaken a test.
@@ -547,7 +548,7 @@ steps:
   - id: sonar_learn
     type: shell
     jump_only: true
-    max_visits: 2
+    max_visits: 16
     on_failure: sonar_fix_end
     description: Which fixed rules are new for the section of learned rules; run the code checks on Claude's lines
     routes:
@@ -562,7 +563,7 @@ steps:
   - id: sonar_learn_write
     type: claude
     jump_only: true
-    max_visits: 1
+    max_visits: 8
     model: claude-sonnet-5-5
     permission_mode: dontAsk
     allowed_tools:
@@ -591,7 +592,7 @@ steps:
   - id: sonar_learn_check
     type: claude
     jump_only: true
-    max_visits: 1
+    max_visits: 8
     skill_role: reviewer
     agent: codex
     skip_if_signed_out: true
@@ -620,10 +621,12 @@ steps:
   - id: sonar_learn_commit
     type: shell
     jump_only: true
-    max_visits: 2
+    max_visits: 8
     on_failure: sonar_fix_end
     description: Commit the checked lines to CLAUDE.md or AGENTS.md on the fix branch, on top of the last kept fix
     routes:
+      - if: "^SONAR LEARN: next"
+        goto: sonar_learn
       - if: "^SONAR LEARN: committed"
         goto: sonar_skill
     on_success: sonar_fix_end

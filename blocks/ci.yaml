@@ -31,6 +31,8 @@ steps:
     prompt: |
       CI failed on this branch. Find the cause in the output below and fix the code.
       Do not disable or skip checks.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.wait_ci.output}}
     on_success: push_ci_fix

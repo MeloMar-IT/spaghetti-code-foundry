@@ -33,6 +33,8 @@ steps:
     prompt: |
       A reviewer (a different AI) requested changes. Address every point you agree with; for
       points you disagree with, say why in one line each.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.cross_review.output}}
     on_success: cross_review

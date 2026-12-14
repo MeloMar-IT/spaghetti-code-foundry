@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeRedactor, redactStream } from "../src/credentials/redact.js";
 import { testedCheckout } from "../src/sonar-run.js";
 import {
@@ -19,6 +19,7 @@ import {
   LIST_MAX,
   type SonarFinding,
   RULE_TEXT_MAX,
+  RULES_CONCURRENCY,
   RULES_MAX,
   ruleText,
   rulesFileContent,
@@ -370,7 +371,8 @@ describe("the rule descriptions (#1482)", () => {
     const got = await readRuleDescriptions(fake.base, TOKEN, ["ts:S3", "ts:S2", "ts:S3", "not a key", "ts:S1"]);
     expect([...got.keys()]).toEqual(["ts:S3", "ts:S1"]);
     expect(got.get("ts:S1")).toBe("Rule ts:S1: Why ts:S1 matters & how to fix it.");
-    expect(fake.requests.map((r) => r.path)).toEqual([rulePath("ts:S3"), rulePath("ts:S2"), rulePath("ts:S1")]);
+    // several run at the same time, so they reach the server in any order
+    expect(fake.requests.map((r) => r.path).sort((a, b) => a.localeCompare(b))).toEqual([rulePath("ts:S1"), rulePath("ts:S2"), rulePath("ts:S3")]);
     expect(fake.headers[rulePath("ts:S1")]?.authorization).toBe(`Basic ${Buffer.from(`${TOKEN}:`).toString("base64")}`);
   });
 
@@ -387,6 +389,72 @@ describe("the rule descriptions (#1482)", () => {
     const stop = new AbortController();
     stop.abort();
     expect((await readRuleDescriptions(fake.base, TOKEN, ["ts:S1"], { signal: stop.signal })).size).toBe(0);
+  });
+
+  describe("reading many descriptions (#1488)", () => {
+    const keys = Array.from({ length: 10 }, (_, i) => `ts:S${i}`);
+    const keyOf = (url: string) => new URL(url).searchParams.get("key") ?? "";
+    const answer = (key: string) => new Response(JSON.stringify({ rule: { name: `Rule ${key}` } }), { status: 200 });
+    afterEach(() => vi.useRealTimers());
+    /** Lets the pending promises run until `ok` holds; no timer is involved, so a fake clock is not advanced. */
+    const settleUntil = async (ok: () => boolean) => {
+      for (let i = 0; i < 1000 && !ok(); i++) await Promise.resolve();
+    };
+
+    /** A fake server that holds every request until the test answers it, or it is aborted. */
+    const holding = () => {
+      const asked: string[] = [];
+      const open = new Map<string, () => void>();
+      const fetch = (url: string, init?: RequestInit) =>
+        new Promise<Response>((done, fail) => {
+          const key = keyOf(url);
+          asked.push(key);
+          open.set(key, () => {
+            open.delete(key);
+            done(answer(key));
+          });
+          init?.signal?.addEventListener("abort", () => fail(new Error("aborted")), { once: true });
+        });
+      return { asked, open, fetch };
+    };
+
+    it("reads a few at a time and keeps the order given, when the answers come back the other way round", async () => {
+      const server = holding();
+      const reading = readRuleDescriptions("http://localhost:9000", TOKEN, keys, { fetch: server.fetch });
+      let most = 0;
+      for (let answered = 0; answered < keys.length; answered++) {
+        await vi.waitFor(() => expect(server.open.size).toBeGreaterThan(0));
+        most = Math.max(most, server.open.size);
+        [...server.open.values()].at(-1)?.();
+      }
+      expect([...(await reading).keys()]).toEqual(keys);
+      expect(most).toBe(RULES_CONCURRENCY);
+    });
+
+    it("ends the running requests and starts no other one when the time for all of them is over", async () => {
+      // a fake clock: the budget does not depend on how fast this machine is
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const server = holding();
+      const reading = readRuleDescriptions("http://localhost:9000", TOKEN, keys, { fetch: server.fetch, budgetMs: 500 });
+      await settleUntil(() => server.asked.length === RULES_CONCURRENCY);
+      server.open.get("ts:S1")?.();
+      // the rule answered first is read, and its worker starts the next one: then the time is over
+      await settleUntil(() => server.asked.length === RULES_CONCURRENCY + 1);
+      vi.advanceTimersByTime(500);
+      // the rule read in time stays; the call returns without an answer to the others
+      expect([...(await reading).keys()]).toEqual(["ts:S1"]);
+      expect(server.asked).toEqual(keys.slice(0, RULES_CONCURRENCY + 1));
+    });
+
+    it("ends the running requests when it is cancelled", async () => {
+      const server = holding();
+      const stop = new AbortController();
+      const reading = readRuleDescriptions("http://localhost:9000", TOKEN, keys, { fetch: server.fetch, signal: stop.signal });
+      await vi.waitFor(() => expect(server.asked).toHaveLength(RULES_CONCURRENCY));
+      stop.abort();
+      expect((await reading).size).toBe(0);
+      expect(server.asked).toHaveLength(RULES_CONCURRENCY);
+    });
   });
 
   it("writes valid JSON with the token and the address hidden", () => {

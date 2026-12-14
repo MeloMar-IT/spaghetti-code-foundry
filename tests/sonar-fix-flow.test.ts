@@ -12,7 +12,7 @@ import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 
 // The SonarQube fix loop of release-daily (#1404) as a whole: the shipped loop steps through the engine with the fake claude,
 // codex, scanner and server. The single gates are in tests/sonar-fix-steps.test.ts.
-// test-budget: two whole runs of the loop on a real git checkout, each with about a dozen steps.
+// test-budget: whole runs of the loop on a real git checkout, each with a dozen steps or more.
 const TOKEN = "placeholder-token-value";
 vi.mock("../src/engine/guards.js", async (original) => ({ ...(await original<typeof import("../src/engine/guards.js")>()), isShippedFlow: () => true }));
 vi.mock("../src/sonar.js", async (original) => ({ ...(await original<typeof import("../src/sonar.js")>()), sonarTokenForScan: () => "placeholder-token-value" }));
@@ -68,17 +68,17 @@ afterEach(() => {
 });
 
 /** The shipped loop steps, with stand-ins for verify, sonar_scan and contracts. */
-const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>, source = template): Flow => {
+const loop = (severity = "Blocker", key = "B1", rules?: Record<string, string>, source = template, listed?: unknown[], vars: Record<string, string> = {}): Flow => {
   const shipped = loadFlow("release-daily", root).flow;
   const shell = (id: string, run: string) => ({ id, type: "shell", run });
-  const findings = JSON.stringify({ version: 1, findings: [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad", security: false }] });
+  const findings = JSON.stringify({ version: 1, findings: listed ?? [{ key, severity, rule: "ts:S1", path: "a.ts", line: 1, message: "bad", security: false }] });
   // the rule descriptions of the first scan (#1482), when the case has them
   const rulesFile = rules ? [`printf '%s' '${JSON.stringify({ version: 1, rules })}' > "{{run.dir}}/sonar-rules.json"`] : [];
   return parseFlow(
     JSON.stringify({
       name: "release-daily",
       workspace: "empty",
-      vars: shipped.vars,
+      vars: { ...shipped.vars, ...vars },
       steps: [
         shell("verify", `git clone -q '${source}' . && echo "TESTED: $(git rev-parse HEAD)"`),
         shell("sonar_scan", [`printf '%s' '${findings}' > "{{run.dir}}/sonar-findings.json"`, ...rulesFile].join("\n")),
@@ -221,6 +221,25 @@ describe("the fix loop through the engine", () => {
     expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual(["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_fix_end", "contracts"]);
     expect(idsOf(s, "sonar_learn")[0]?.output.length).toBeLessThan(20_000);
     expect(git(s.workdir!, "show", `${fixBranchOf(s.workdir!)}:CLAUDE.md`)).toContain("(SonarQube ts:S1, fixed 1 times)");
+  });
+
+  it("learns more rules than one batch holds through the routes of the engine, with one commit (#1488)", async () => {
+    // 21 findings, one rule each, all fixed by the one change (the new scan lists nothing)
+    const rules = Array.from({ length: 21 }, (_, i) => `ts:S${2000 + i}`);
+    const listed = rules.map((rule, i) => ({ key: `B${i}`, severity: "Blocker", rule, path: "a.ts", line: 1, message: "bad", security: false }));
+    // the same answers for both batches: the second batch has one rule, so only its RULE 1 and LINE 1 count
+    vi.stubEnv("FAKE_SONAR_LEARN", rules.slice(0, 20).map((_, i) => `RULE ${i + 1}: Prefer constants for values of kind ${i} that never change.`).join("\\n"));
+    vi.stubEnv("FAKE_CODEX_LEARN", rules.slice(0, 20).map((_, i) => `LINE ${i + 1}: OK`).join("\\n"));
+    const s = await start(undefined, loop("Blocker", "B0", Object.fromEntries(rules.map((r) => [r, `${r}: a rule.`])), template, listed, { sonar_fix_size: "50" }));
+    expect(s.status).toBe("succeeded");
+    const ids = s.history.map((h) => h.id).filter((id) => !id.startsWith("sonar_deliver_"));
+    const batch = ["sonar_learn", "sonar_learn_write", "sonar_learn", "sonar_learn_check", "sonar_learn_commit"];
+    expect(ids.slice(ids.indexOf("sonar_learn"))).toEqual([...batch, ...batch, "sonar_skill", "sonar_fix_end", "contracts"]);
+    expect(idsOf(s, "sonar_learn_commit")[0]?.output.trim()).toBe("SONAR LEARN: next — batch 2 of 2");
+    expect(idsOf(s, "sonar_learn_commit")[1]?.output).toContain("committed — 21 new rules");
+    const fixBranch = fixBranchOf(s.workdir!);
+    expect(git(s.workdir!, "rev-list", "--count", `develop..${fixBranch}`)).toBe("2");
+    expect(git(s.workdir!, "show", `${fixBranch}:CLAUDE.md`).match(/\(SonarQube ts:S20\d\d, fixed 1 times\)/g)).toHaveLength(21);
   });
 
   it("delivers the fix and adds no line when the check by Codex fails", async () => {

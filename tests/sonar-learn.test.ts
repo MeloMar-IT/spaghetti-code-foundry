@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
-  acceptedWithinSize,
   approvedLines,
+  learnBatch,
+  LEARN_BATCHES_MAX,
+  parseProgress,
+  progressContent,
+  sectionWithRules,
+  type LearnProgress,
   freshAnswer,
   candidateRules,
   checkData,
@@ -119,23 +124,70 @@ describe("rulesToLearn", () => {
     expect(plan.skipped.map((s) => s.rule)).toEqual(["(unknown)", "ts:S9"]);
   });
 
-  it("sends at most the candidate limit", () => {
-    const keys = Array.from({ length: CANDIDATES_MAX + 3 }, (_, i) => `ts:S${100 + i}`);
-    const plan = rulesToLearn(keys.map((k) => finding(k, k)), [], new Map(keys.map((k) => [k, "text"])));
-    expect(plan.candidates).toHaveLength(CANDIDATES_MAX);
+  const many = (n: number) => {
+    const keys = Array.from({ length: n }, (_, i) => `ts:S${100 + i}`);
+    return rulesToLearn(keys.map((k) => finding(k, k)), [], new Map(keys.map((k) => [k, "text"])));
+  };
+
+  it("keeps every new rule the fix loop can fix, more than one batch and more than the section holds", () => {
+    const plan = many(150);
+    expect(plan.candidates).toHaveLength(150);
+    expect(plan.skipped).toEqual([]);
+  });
+
+  it("skips only what no batch of the run can take", () => {
+    const plan = many(CANDIDATES_MAX * LEARN_BATCHES_MAX + 3);
+    expect(plan.candidates).toHaveLength(CANDIDATES_MAX * LEARN_BATCHES_MAX);
     expect(plan.skipped).toHaveLength(3);
+  });
+
+  it("hands the candidates out in batches, each rule once", () => {
+    const { candidates } = many(CANDIDATES_MAX + 1);
+    const first = learnBatch(candidates, new Set());
+    expect([first.batch.length, first.index, first.total, first.left]).toEqual([CANDIDATES_MAX, 1, 2, 1]);
+    const second = learnBatch(candidates, new Set(first.batch.map((c) => c.rule)));
+    expect([second.batch.map((c) => c.rule), second.index, second.total, second.left]).toEqual([[candidates[CANDIDATES_MAX]?.rule], 2, 2, 0]);
   });
 });
 
-describe("acceptedWithinSize", () => {
+describe("sectionWithRules", () => {
   it("lets the next accepted candidate take the slot when the top one was refused (it is not passed in)", () => {
-    const fits = acceptedWithinSize([rule("ts:S1", 9)], [rule("ts:S3", 2)], 2);
-    expect(fits.kept.map((r) => r.rule)).toEqual(["ts:S3"]);
+    const r = sectionWithRules(section(rule("ts:S1", 9)), [{ rule: "ts:S3", add: 2, text: "Advice that is long enough" }], 2);
+    expect([r.added, r.dropped]).toEqual([["ts:S3"], []]);
   });
 
-  it("drops an accepted rule that does not fit", () => {
-    const fits = acceptedWithinSize([rule("ts:S1", 9)], [rule("ts:S3", 2)], 1);
-    expect(fits).toEqual({ kept: [], dropped: ["ts:S3"] });
+  it("reports what the written section holds, ranked after the counts of known rules went up", () => {
+    const changes = [{ rule: "ts:S1", add: 2 }, { rule: "ts:S2", add: 2, text: "Advice that is long enough" }];
+    const r = sectionWithRules(section(rule("ts:S1", 1)), changes, 1);
+    expect([r.added, r.dropped]).toEqual([[], ["ts:S2"]]);
+    expect(parseRulesSection(r.doc ?? "")).toMatchObject({ state: "ok", rules: [{ rule: "ts:S1", count: 3 }] });
+  });
+});
+
+describe("parseProgress", () => {
+  const good = "a".repeat(40);
+  const progress: LearnProgress = { good, learnRan: 12, tried: ["ts:S1", "ts:S2"], accepted: [rule("ts:S1", 2)], notes: ["dropped ts:S2: the line has a link"] };
+  const over = (change: Record<string, unknown>) => JSON.stringify({ version: 1, ...progress, ...change });
+
+  it("reads back what was written", () => {
+    expect(parseProgress(progressContent(progress), good)).toEqual(progress);
+  });
+
+  it("is none without a file, and for another good commit", () => {
+    expect(parseProgress("", good)).toBe("none");
+    expect(parseProgress(progressContent(progress), "b".repeat(40))).toBe("none");
+  });
+
+  it.each([
+    ["no JSON", "{"],
+    ["another version", over({ version: 2 })],
+    ["no run position", over({ learnRan: -1 })],
+    ["a bad rule key", over({ tried: ["bad key"] })],
+    ["a line with a link", over({ accepted: [rule("ts:S1", 2, "See https://example.invalid/x for more")] })],
+    ["a count of 0", over({ accepted: [rule("ts:S1", 0)] })],
+    ["a note that is too long", over({ notes: ["n".repeat(301)] })],
+  ])("is broken with %s", (_name, text) => {
+    expect(parseProgress(text, good)).toBe("broken");
   });
 });
 

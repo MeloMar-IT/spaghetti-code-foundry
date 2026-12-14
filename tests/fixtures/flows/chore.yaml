@@ -66,6 +66,7 @@ steps:
 
       {{task}}
 
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       Keep the change focused and safe to merge. If nothing needs to be done, change nothing
       and answer with exactly: NOTHING_TO_DO
       Otherwise finish with a short summary of what you changed and why.
@@ -136,6 +137,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       The tests failed. Fix the code so they pass (change tests only if they are wrong).
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
       Test data never uses values shaped like secrets (webhooks, tokens, keys): use only
       `https://example.invalid/...` or clearly fake placeholders.
 
@@ -183,6 +186,8 @@ steps:
       - Bash(git diff*)
     prompt: |
       A reviewer requested changes. Address every point:
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.review.output}}
     on_success: run_tests
@@ -253,6 +258,8 @@ steps:
     prompt: |
       CI failed on this branch. Find the cause in the output below and fix the code.
       Do not disable or skip checks.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.wait_ci.output}}
     on_success: push_ci_fix

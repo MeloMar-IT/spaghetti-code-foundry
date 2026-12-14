@@ -1497,6 +1497,7 @@ steps:
       Notes from the person who approved the plan, if any: {{steps.approve_plan.output}}
 
       Follow the repository's CLAUDE.md conventions.
+      - If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       - Add or update tests for everything you change.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
@@ -3169,6 +3170,7 @@ steps:
       {{steps.pull_ticket.output}}
 
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
       A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.
@@ -3891,6 +3893,7 @@ steps:
       {{steps.pull_ticket.output}}
 
       Resolve every conflict so that BOTH changes keep working: keep the other work and fit this change in.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       Remove all conflict markers, then `git add` the resolved files. Do not commit and do not run
       git merge, rebase or reset. You may run the repository's own build and test scripts (for example `npm run build` to make a generated file again).
       A generated file is made again, not merged by hand: after a conflict in flows/ or blocks/ or scripts/build-flows.mjs run `npm run flows`.

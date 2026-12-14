@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
 import { loadFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { anchors } from "../src/sonar-fix.js";
-import { INSTRUCTIONS_MAX, parseRulesSection, RULES_BEGIN, RULES_END, RULES_HEADING } from "../src/sonar-learn.js";
+import { INSTRUCTIONS_MAX, LEARN_BATCHES_MAX, parseRulesSection,RULES_BEGIN, RULES_END, RULES_HEADING } from "../src/sonar-learn.js";
 
 // The steps of the learned SonarQube rules (#1482): sonar_learn and sonar_learn_commit run alone on a real git checkout, with the answers
 // of Claude and Codex made up. The decisions are unit tests (tests/sonar-learn.test.ts); the whole loop is in tests/sonar-fix-flow.test.ts.
@@ -24,7 +25,8 @@ const ADVICE = "Prefer constants for values that never change.";
 
 let root: string, template: string, flow: Flow;
 let tmp: string, work: string, runDir: string, tested: string;
-let outputs: Map<string, string>;
+/** The run history: every visit stays, as in the engine, so the place of a visit never changes. */
+let outputs: [string, string][];
 /** Flow variables of the case. */
 let flowVars: Record<string, string>;
 
@@ -47,12 +49,12 @@ beforeEach(() => {
   mkdirSync(runDir, { recursive: true });
   cpSync(template, work, { recursive: true });
   tested = git(work, "rev-parse", "HEAD");
-  outputs = new Map([["verify", `CHECKS: yes\nTESTED: ${tested}`]]);
+  outputs = [["verify", `CHECKS: yes\nTESTED: ${tested}`]];
   flowVars = {};
 });
 afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-/** One step alone. Its output goes to the end of the history, so that the order of the runs is right. */
+/** One step alone. Its output goes to the end of the history. */
 async function step(id: string, vars: Record<string, string> = {}, env: Record<string, string> = {}) {
   const r = await runShellStepAlone({
     flow,
@@ -65,14 +67,13 @@ async function step(id: string, vars: Record<string, string> = {}, env: Record<s
     env,
     timeoutMs: 30_000,
   });
-  outputs.delete(id);
-  outputs.set(id, r.output);
+  said(id, r.output);
   return r;
 }
 const said = (id: string, text: string) => {
-  outputs.delete(id);
-  outputs.set(id, text);
+  outputs.push([id, text]);
 };
+const lastOutput = (id: string) => outputs.findLast(([of]) => of === id)?.[1] ?? "";
 const FILE = (name = "CLAUDE.md") => join(work, name);
 const commits = () => Number.parseInt(git(work, "rev-list", "--count", `${tested}..HEAD`), 10);
 const branch = () => git(work, "symbolic-ref", "--short", "HEAD");
@@ -87,7 +88,7 @@ function repo(files: Record<string, string | null>) {
   git(work, "add", "-A");
   git(work, ...IDENTITY, "commit", "-q", "-m", "setup");
   tested = git(work, "rev-parse", "HEAD");
-  outputs.set("verify", `CHECKS: yes\nTESTED: ${tested}`);
+  said("verify", `CHECKS: yes\nTESTED: ${tested}`);
 }
 
 /**
@@ -245,14 +246,14 @@ describe("a round that learns a rule", () => {
     expect(section()).toEqual([{ rule: "ts:S1", text: ADVICE, count: 1 }]);
     expect(again.output).toContain(`AFTER: ${good}`);
     // after: the recorded commit is returned as it is
-    outputs.set("sonar_learn_commit", first.output);
+    said("sonar_learn_commit", first.output);
     git(work, "reset", "-q", "--hard", sha);
     const recorded = await step("sonar_learn_commit", {}, CLAUDE);
     expect(recorded.output).toContain(`GOOD: ${sha} `);
     expect(recorded.output).toContain(`AFTER: ${good}`);
     expect(git(work, "rev-parse", "HEAD")).toBe(sha);
     expect(commits()).toBe(2);
-    const at = anchors(outputs.get("sonar_fix_start") ?? "", outputs.get("sonar_fix_verdict") ?? "", recorded.output);
+    const at = anchors(lastOutput("sonar_fix_start"), lastOutput("sonar_fix_verdict"), recorded.output);
     expect(at?.good).toBe(sha);
   });
 
@@ -320,7 +321,7 @@ describe("what keeps a line out", () => {
     git(work, "add", "-A");
     git(work, ...IDENTITY, "commit", "-q", "-m", "a link");
     tested = git(work, "rev-parse", "HEAD");
-    outputs.set("verify", `CHECKS: yes\nTESTED: ${tested}`);
+    said("verify", `CHECKS: yes\nTESTED: ${tested}`);
     const { good } = await keptFix();
     await learned();
     expect(section()).toEqual([{ rule: "ts:S1", text: ADVICE, count: 1 }]);
@@ -391,6 +392,91 @@ describe("the size of the section", () => {
   });
 });
 
+describe("more new rules than one batch holds (#1488)", () => {
+  const rules = Array.from({ length: 21 }, (_, i) => `ts:S${2000 + i}`);
+  const answers = (from: number, n: number) => Array.from({ length: n }, (_, i) => `RULE ${i + 1}: Prefer constants for values of kind ${from + i} that never change.`).join("\n");
+  const oks = (n: number) => Array.from({ length: n }, (_, i) => `LINE ${i + 1}: OK`).join("\n");
+  const progressFile = () => join(runDir, "sonar-fix", "learn.json");
+  const count = () => {
+    const kept = section();
+    return Array.isArray(kept) ? kept.length : kept;
+  };
+
+  /** The first batch up to and with its commit step. */
+  async function firstBatch(checkAnswer = oks(20)) {
+    const fix = await keptFix(rules.map((r, i) => finding(`M${i}`, r)), Object.fromEntries(rules.map((r) => [r, `${r}: a rule.`])));
+    const check = await written(answers(0, 20));
+    expect(check.output).toMatch(/^SONAR LEARN: check — 20 lines/);
+    return { ...fix, commit: await checked(checkAnswer) };
+  }
+
+  it("learns them in two batches, with one commit that holds every line", async () => {
+    const { good, commit } = await firstBatch();
+    expect(commit.output.trim()).toBe("SONAR LEARN: next — batch 2 of 2");
+    expect(commits()).toBe(1);
+    const write = await step("sonar_learn");
+    expect(write.output).toMatch(/^SONAR LEARN: write — 1 new rules \(batch 2 of 2\)/);
+    said("sonar_learn_write", answers(20, 1));
+    expect((await step("sonar_learn", {}, CLAUDE)).output).toMatch(/^SONAR LEARN: check — 1 lines/);
+    const c = await checked("LINE 1: OK");
+    expect(c.output).toContain("SONAR LEARN: committed — 21 new rules, 0 counts up");
+    expect(commits()).toBe(2);
+    expect(git(work, "rev-parse", "HEAD~1")).toBe(good);
+    expect(count()).toBe(21);
+  });
+
+  it("gives the place of a refused line in the section to a rule of a later batch", async () => {
+    flowVars = { sonar_learn_size: "20" };
+    await firstBatch(oks(20).replace("LINE 1: OK", "LINE 1: REFUSE no"));
+    await written(answers(20, 1));
+    const c = await checked("LINE 1: OK");
+    expect(c.output).toContain("committed — 20 new rules");
+    expect(c.output).toContain("not added ts:S2000: Codex did not approve the line");
+    expect(readFileSync(FILE(), "utf8")).toContain("(SonarQube ts:S2020, fixed 1 times)");
+  });
+
+  it("gives the same answer on a repeat of the commit step, recorded or not, and does not move on twice", async () => {
+    await firstBatch();
+    const saved = readFileSync(progressFile(), "utf8");
+    const recorded = await step("sonar_learn_commit", {}, { ...CLAUDE, ...CODEX });
+    // as after a restart between saving the progress and recording the output
+    outputs = outputs.filter(([id]) => id !== "sonar_learn_commit");
+    const unrecorded = await step("sonar_learn_commit", {}, { ...CLAUDE, ...CODEX });
+    for (const r of [recorded, unrecorded]) expect(r.output.trim()).toBe("SONAR LEARN: next — batch 2 of 2");
+    expect(readFileSync(progressFile(), "utf8")).toBe(saved);
+    expect(commits()).toBe(1);
+  });
+
+  it("never applies the answer of the batch before to the next batch", async () => {
+    await firstBatch();
+    await step("sonar_learn");
+    // the write step of batch 2 did not run: only the answer of batch 1 is there
+    const c = await step("sonar_learn_commit", {}, { ...CLAUDE, ...CODEX });
+    expect(c.output).toContain("dropped ts:S2020: there is no answer of Claude");
+    expect(c.output).toContain("committed — 20 new rules");
+    expect(count()).toBe(20);
+  });
+
+  it("learns nothing when the saved progress cannot be read", async () => {
+    await firstBatch();
+    writeFileSync(progressFile(), "{");
+    expect((await step("sonar_learn")).output).toMatch(/^SONAR LEARN: nothing — the progress of the learning could not be read/);
+  });
+});
+
+describe("the output of the commit (#1488)", () => {
+  it("counts as new only what the written section holds, after the counts of known rules went up", async () => {
+    flowVars = { sonar_learn_size: "1" };
+    repo({ "CLAUDE.md": `${SECTION(line("ts:S1", "Old advice that stays as it is.", 1))}\n` });
+    await keptFix([finding("M1", "ts:S1"), finding("M2", "ts:S1"), finding("M3", "ts:S2"), finding("M4", "ts:S2")], { "ts:S2": "Two. Text." });
+    await written("RULE 1: Close every handle in a finally block.");
+    const c = await checked("LINE 1: OK");
+    expect(c.output).toContain("committed — 0 new rules, 1 counts up");
+    expect(c.output).toContain("not added ts:S2: the section holds 1 lines");
+    expect(section()).toEqual([{ rule: "ts:S1", text: "Old advice that stays as it is.", count: 3 }]);
+  });
+});
+
 describe("the wiring in release-daily", () => {
   const find = (id: string) => flow.steps.find((s) => s.id === id);
 
@@ -406,6 +492,9 @@ describe("the wiring in release-daily", () => {
         { if: "^SONAR LEARN: check", goto: "sonar_learn_check" },
       ],
     });
+    expect((find("sonar_learn_commit") as { routes?: unknown[] } | undefined)?.routes?.[0]).toEqual({ if: "^SONAR LEARN: next", goto: "sonar_learn" });
+    const visits = ["sonar_learn", "sonar_learn_write", "sonar_learn_check", "sonar_learn_commit"].map((id) => find(id)?.max_visits);
+    expect(visits).toEqual([2, 1, 1, 1].map((n) => n * LEARN_BATCHES_MAX));
     expect(find("sonar_learn_write")).toMatchObject({ type: "claude", on_success: "sonar_learn", on_failure: "sonar_learn", on_no_result: "sonar_learn" });
     expect(find("sonar_learn_commit")).toMatchObject({ type: "shell", on_success: "sonar_fix_end", on_failure: "sonar_fix_end" });
   });
@@ -425,6 +514,33 @@ describe("the wiring in release-daily", () => {
   it("gives the learn variable a default, and keeps the token away from the agent steps", () => {
     expect(flow.vars?.sonar_learn_size).toBe("30");
     for (const id of ["sonar_learn", "sonar_learn_write", "sonar_learn_check", "sonar_learn_commit"]) expect(JSON.stringify(find(id))).not.toContain("FOUNDRY_SONAR");
+  });
+
+  it("tells every coding step that starts its own session to follow the section (#1488)", () => {
+    const sentence = "read it (in whichever of the two files has it) and follow its rules in your change";
+    type Step = { id: string; type?: string; resume?: string; permission_mode?: string; prompt?: string };
+    // they write documents and skills, not code
+    const noCode = new Set(["docs", "skill-write/write"]);
+    const missing: string[] = [];
+    let found = 0;
+    for (const dir of ["flows", "tests/fixtures/flows", "blocks"]) {
+      for (const name of readdirSync(resolve(dir))) {
+        const text = readFileSync(resolve(dir, name), "utf8");
+        // the hand-written flows of the engine tests are not shipped
+        if (dir.startsWith("tests/") && !text.includes("Generated by scripts/build-flows.mjs")) continue;
+        const doc = parseYaml(text) as { defaults?: { permission_mode?: string }; steps: Step[] };
+        const flowName = name.replace(/\.yaml$/, "");
+        for (const s of doc.steps) {
+          const edits = (s.permission_mode ?? doc.defaults?.permission_mode) === "acceptEdits";
+          if (s.type !== "claude" || s.resume !== undefined || !edits || noCode.has(s.id) || noCode.has(`${flowName}/${s.id}`)) continue;
+          found++;
+          // a block wraps its lines
+          if (!(s.prompt ?? "").replace(/\s+/g, " ").includes(sentence)) missing.push(`${dir}/${flowName}: ${s.id}`);
+        }
+      }
+    }
+    expect(missing).toEqual([]);
+    expect(found).toBeGreaterThan(20);
   });
 
   it("tells the reviewers to check against the section", () => {

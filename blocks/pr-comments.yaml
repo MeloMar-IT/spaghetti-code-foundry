@@ -34,6 +34,8 @@ steps:
       Address the review feedback on this pull request. Handle every actionable comment;
       if you disagree with one, explain why instead of changing the code.
       Ignore comments that were already addressed by later commits (see `git log`).
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       {{steps.pr_comments.output}}
 
