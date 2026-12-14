@@ -104,6 +104,14 @@ describe("start, stop, status and logs", () => {
     expect(failed).not.toHaveProperty("state");
   });
 
+  it.each(["error: no such object", "Error: No such object"])("takes '%s' for a container that is not there", async (wording) => {
+    const h = harness(root);
+    h.mem.noSuchObject = wording; // Docker 29 writes it in lower case
+    expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
+    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: true });
+    await h.req({ op: "stop", runId: "r1" });
+  });
+
   it("reads the logs with --tail, 100 lines by default", async () => {
     const h = harness(root);
     await h.req({ op: "start", runId: "r1" });
