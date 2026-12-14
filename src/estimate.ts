@@ -21,7 +21,7 @@ export interface FlowHistory {
   built: number[];
   /** Time of one visit of a step ("id#visit"). */
   ms: Record<string, number[]>;
-  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses, per full test run (see perRunWorkMs). */
+  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses, per full test run (see perRunWorkMs). Without short visits that only reused a test pass (see skippedAsReused). */
   work: Record<string, number[]>;
   /** How many samples of `work` ("id#visit") were divided by more than one full test run. Those samples are per run, not whole-visit times. */
   scaled: Record<string, number>;
@@ -52,6 +52,18 @@ function fullRuns(r: Pick<StepRecord, "testRuns" | "testRunsMissing">): number {
 
 /** False when the test counts of a visit are incomplete: its time cannot be put on a per-run scale, so it is neither a sample nor judged. */
 const hasKnownRuns = (r: Pick<StepRecord, "testRunsMissing">): boolean => !r.testRunsMissing;
+
+const count = (n: unknown): number => (typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0);
+
+/**
+ * A visit that only took an earlier test pass (`reused` in test-runs, see MARK_REUSED in scripts/build-flows.mjs) and did
+ * nothing long after it: neither a work sample nor judged as slow. Some steps build or run slow tests after a reuse without
+ * any count, so a visit over SLOW_FLOOR_MS stays.
+ */
+export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "testRuns">): boolean {
+  const t = r.testRuns;
+  return count(t?.reused) > 0 && !count(t?.full) && !count(t?.below) && workMs(r) <= SLOW_FLOOR_MS;
+}
 
 /**
  * A step's working time per full test-suite run: a visit that ran the full suite N times on purpose
@@ -113,7 +125,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     for (const r of recs) {
       const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
       push(h.ms, `${r.id}#${visit}`, r.durationMs);
-      if (hasKnownRuns(r)) {
+      if (hasKnownRuns(r) && !skippedAsReused(r)) {
         push(h.work, `${r.id}#${visit}`, perRunWorkMs(r));
         if (fullRuns(r) > 1) h.scaled[`${r.id}#${visit}`] = (h.scaled[`${r.id}#${visit}`] ?? 0) + 1;
       }
@@ -230,7 +242,7 @@ export interface StepVisit extends SlowVisit {
 
 /**
  * Every visit of a run with at least `minSamples` usual times of the same visit, and a valid start and duration.
- * Visits cut short by a limit and children of other steps are ignored.
+ * Visits cut short by a limit, children of other steps and short visits that only reused a test pass are ignored.
  */
 export function stepVisits(run: RunSummary, history: DurationHistory, factor = SLOW_FACTOR, minSamples = MIN_SAMPLES): StepVisit[] {
   const key = keyOf(run);
@@ -241,7 +253,7 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
   for (const r of counted(run)) {
     const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
     const ms = h.work[`${r.id}#${visit}`];
-    if (!ms || ms.length < minSamples || !validMs(r.durationMs) || !hasKnownRuns(r)) continue;
+    if (!ms || ms.length < minSamples || !validMs(r.durationMs) || !hasKnownRuns(r) || skippedAsReused(r)) continue;
     // A run from before the test counts were recorded (or whose counts are unknown) has whole-visit times only.
     // Against a per-run baseline they would look several times slower, so such a visit is not judged.
     if (h.scaled[`${r.id}#${visit}`] && (run.testRecording !== 1 || run.testCountsUnknown)) continue;
