@@ -4,7 +4,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createUser } from "../src/auth/users.js";
+import { TEST_PASSWORD } from "./helpers/session.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import type { ContainerRequest } from "../src/containers/requests.js";
 import type { ContainerClient } from "../src/containers/run-steps.js";
@@ -194,6 +196,26 @@ async function restartDuringStep(yaml: string, client: ContainerClient, over: Re
   controller.abort(RESTART_INTERRUPT);
   return first;
 }
+
+describe("a restart and a private repository without a GitHub token (#1508)", () => {
+  let owner: string;
+  beforeAll(async () => {
+    owner = (await createUser({ name: "Admin", email: "admin-1508r@example.invalid", password: TEST_PASSWORD, role: "admin" })).id;
+  });
+
+  it("still picks up the kept step when the repository is now known to be private", async () => {
+    const gh = vi.fn<() => Promise<string>>().mockResolvedValueOnce("false\n").mockResolvedValue("true\n");
+    const containerVisibility = { gh, env: {} };
+    const client = startService();
+    await restartDuringStep(WAIT, client, { owner, vars: { github_repo: "acme/app" }, containerVisibility });
+    expect(runJson().containerStep).toMatchObject({ stepId: "wait" });
+    release();
+    const done = await resume(client, { containerVisibility });
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    expect(stepExecs).toHaveLength(1);
+    expect(gh).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("a restart of the server (#1467)", () => {
   it("leaves the step running, records where its output stopped, and picks it up on resume without repeating anything", async () => {

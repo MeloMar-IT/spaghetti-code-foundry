@@ -1,6 +1,6 @@
 // The credentials a run container gets (#1452): which ones, from where, and that no value reaches a line. Unit tests: every source is injected.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type CredentialDeps, flowAgentTargets, releaseRunCredentials, runCredentials, runTools } from "../src/containers/credentials.js";
+import { containerRepoVisibility, type CredentialDeps,flowAgentTargets, releaseRunCredentials, runCredentials, runTools } from "../src/containers/credentials.js";
 import { redactText } from "../src/credentials/redact.js";
 import { containerSignInEnv } from "../src/engine/short-env.js";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -198,5 +198,46 @@ describe("the tools the run image must have (#1465)", () => {
       throw new Error("cannot load");
     };
     expect(tools({ flow: flow("  - {id: a, type: flow, flow: codex}"), load: broken })).toEqual(["git", "gh"]);
+  });
+});
+
+describe("a private repository without a GitHub token (#1508)", () => {
+  const REASON = "the repository signs in with a personal token, which cannot be limited to reading";
+  const noToken = async () => ({ none: REASON, signIn: true as const });
+  const run = (over: Partial<CredentialDeps>) => runCredentials(deps({ flow: SHELL, repoToken: noToken, ...over }).d);
+
+  it("says why the run must stop, and what to do, when the repository is private", async () => {
+    const c = await run({ visibility: async () => "private" });
+    expect(c.stop).toContain(REASON);
+    expect(c.stop).toContain("GitHub App");
+    expect(c.stop).toContain("switch run containers off");
+    expect(c.lines).toContain(`no GitHub token: ${REASON}`);
+  });
+
+  it("goes on when the visibility is not known or the lookup fails", async () => {
+    expect((await run({ visibility: async () => "unknown" })).stop).toBeUndefined();
+    const failing = async (): Promise<"private"> => {
+      throw new Error("offline");
+    };
+    expect((await run({ visibility: failing })).stop).toBeUndefined();
+  });
+
+  it("asks nothing with a token, without a repository, for another reason, or without a lookup", async () => {
+    const visibility = vi.fn(async () => "private" as const);
+    expect((await run({ visibility, repoToken: async () => ({ token: GH }) })).stop).toBeUndefined();
+    expect((await run({ visibility, vars: {} })).stop).toBeUndefined();
+    expect((await run({ visibility, repoToken: async () => ({ none: "a policy refused reading this repository" }) })).stop).toBeUndefined();
+    expect(visibility).not.toHaveBeenCalled();
+    expect((await run({})).stop).toBeUndefined();
+  });
+
+  it("does not look up a local, empty or malformed name", async () => {
+    const fetchFake = vi.fn<typeof fetch>();
+    const ghFake = vi.fn(async () => "true");
+    for (const github_repo of ["local:app-0123abcd", "", "not a repo", "a/b/c", "--hostname=x"]) {
+      expect(await containerRepoVisibility({ vars: { github_repo } }, cfg(), { fetch: fetchFake, gh: ghFake, env: {} }), github_repo).toBe("unknown");
+    }
+    expect(fetchFake).not.toHaveBeenCalled();
+    expect(ghFake).not.toHaveBeenCalled();
   });
 });
