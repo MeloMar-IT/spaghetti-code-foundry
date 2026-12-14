@@ -58,6 +58,8 @@ export interface MemoryDocker {
   fail: Set<string>;
   /** `run` makes the container and then fails (an unknown outcome). */
   failAfterRun: boolean;
+  /** How `inspect` says that a name does not exist. The default is Docker 29's wording. */
+  noSuchObject: string;
   /** A command waits for the function's promise before it answers. */
   gate: Map<string, () => Promise<void>>;
   /** The networks (#1468), by name. */
@@ -90,6 +92,7 @@ export function memoryDocker(): MemoryDocker {
     boxes: new Map(),
     fail: new Set(),
     failAfterRun: false,
+    noSuchObject: "error: no such object",
     gate: new Map(),
     networks: new Map(),
     images: new Set(),
@@ -135,7 +138,7 @@ export function memoryDocker(): MemoryDocker {
           return mem.boxes.delete(last) ? ok() : fails(`Error: No such container: ${last}`);
         case "inspect": {
           const box = mem.boxes.get(last);
-          if (!box) return fails(`Error: No such object: ${last}`);
+          if (!box) return fails(`${mem.noSuchObject}: ${last}`);
           const format = after("--format");
           if (format === "{{.Image}}") return ok(`${imageId(box.image ?? "")}\n`);
           if (format.includes(".Id")) return ok(`${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);

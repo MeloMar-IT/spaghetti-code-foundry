@@ -151,9 +151,12 @@ function dockerError(r: DockerResult): ContainerResponse {
 
 type Found = { kind: "found"; id: string; status: string; deadline: number | undefined; exitCode: number | undefined; oomKilled: boolean } | { kind: "absent" } | { kind: "error"; response: ContainerResponse };
 
+/** `docker inspect` of a name that does not exist. The capital differs between Docker versions (29 says "no such object"). */
+const NO_SUCH_OBJECT = /no such object/i;
+
 async function inspect(o: ServiceOptions, st: ServiceState, name: string): Promise<Found> {
   const r = await run(st, o, detailArgs(name), OP_TIMEOUT_MS);
-  if (r.code !== 0 || r.timedOut) return !r.timedOut && r.stderr.includes("No such object") ? { kind: "absent" } : { kind: "error", response: dockerError(r) };
+  if (r.code !== 0 || r.timedOut) return !r.timedOut && NO_SUCH_OBJECT.test(r.stderr) ? { kind: "absent" } : { kind: "error", response: dockerError(r) };
   const [id, status, label, code, oom] = r.stdout.trim().split(" ");
   if (!id || !status) return { kind: "error", response: refuse("docker gave an answer that is not understood") };
   const deadline = Number.parseInt(label ?? "", 10);
