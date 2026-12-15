@@ -183,7 +183,7 @@ export function checkFixes(findings: Finding[], o: FixOptions): { findings: Find
         r = { ...rest, seenAfter: stamp };
         events.push({ event: "came-back", finding: f, issue: r.issue });
       }
-    } else if (!r.seenAfter && !r.fixedAt && !((f.detector === REPAIR_FAILED || f.detector === "error-budget-low") && !f.gone) && !o.unknown?.has(f.fingerprint)) {
+    } else if (!r.seenAfter && !r.fixedAt && !((f.detector === REPAIR_FAILED || f.detector === "error-budget-low" || f.detector === "error-budget-burn") && !f.gone) && !o.unknown?.has(f.fingerprint)) {
       // (An open repair-failed or error-budget finding that was not found may lack its records: that is no work without the problem.)
       const worked = Math.min((r.workedMs ?? 0) + o.worked, Math.max(0, t - clock));
       r = { ...r, workedMs: worked };

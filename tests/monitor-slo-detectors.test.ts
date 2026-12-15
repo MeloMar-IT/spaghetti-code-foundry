@@ -8,7 +8,7 @@ import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
-import type { LowTarget } from "../src/reliability/budget.js";
+import type { BurningTarget, LowTarget } from "../src/reliability/budget.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
@@ -334,10 +334,46 @@ describe("error-budget-low", () => {
   });
 });
 
+describe("error-budget-burn", () => {
+  const burn = (over: Partial<BurningTarget> = {}): BurningTarget => ({ id: "branches_green", label: "develop and main not red", counts: "minutes", usedDay: 60, used: 60, allowed: 100.8, left: 40.8, ...over });
+  const reading = (over: Partial<ErrorBudgetReading> = {}): ErrorBudgetReading => ({ repo: "Acme/App", at: iso(at(MIN)), low: [], burning: [burn()], ...over });
+
+  it("gives one minor finding for a target that used 60% of its budget in a day", () => {
+    const r = reading();
+    const found = find("error-budget-burn", { errorBudgets: [r] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ detector: "error-budget-burn", fingerprint: "error-budget-burn|acme/app|branches_green", severity: "minor", about: "foundry", repo: "Acme/App" });
+    expect(found[0]!.summary).toContain("60%");
+    expect(found[0]!.summary).toContain("last 24 hours");
+    expect(found[0]!.evidence).toMatchObject({ counts: { bad_last_day: 60, bad_7_days: 60, allowed: 100.8, day_percent: 60, days_left: 0.7 }, repos: ["Acme/App"], times: [r.at] });
+    expect(found[0]!.evidence.lines).toHaveLength(1);
+  });
+
+  it("gives one finding for each burning target", () => {
+    const found = find("error-budget-burn", { errorBudgets: [reading({ burning: [burn(), burn({ id: "stories_unaided", label: "Stories done without help", counts: "stories" })] })] });
+    expect(found.map((f) => f.fingerprint)).toEqual(["error-budget-burn|acme/app|branches_green", "error-budget-burn|acme/app|stories_unaided"]);
+  });
+
+  it("reports nothing for a healthy case", () => {
+    expect(find("error-budget-burn")).toEqual([]);
+    expect(find("error-budget-burn", { errorBudgets: [] })).toEqual([]);
+    expect(find("error-budget-burn", { errorBudgets: [reading({ burning: [] })] })).toEqual([]);
+    const { burning: _none, ...noBurning } = reading();
+    expect(find("error-budget-burn", { errorBudgets: [noBurning] })).toEqual([]);
+    expect(find("error-budget-burn", { errorBudgets: [reading({ at: iso(at(BUDGET_READING_MS + MIN)) })] })).toEqual([]);
+    expect(find("error-budget-burn", { errorBudgets: [reading({ at: "not a time" })] })).toEqual([]);
+  });
+
+  it("leaves a target that is also low to error-budget-low", () => {
+    const lowOne: LowTarget = { id: "branches_green", label: "develop and main not red", counts: "minutes", used: 80, allowed: 100.8, left: 20.8, spent: false };
+    expect(find("error-budget-burn", { errorBudgets: [reading({ low: [lowOne] })] })).toEqual([]);
+  });
+});
+
 describe("detector info", () => {
   it("names the seven detectors with owner, threshold, window and next action", () => {
     const info = detectorInfo(config);
-    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin" };
+    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin" };
     for (const [name, owner] of Object.entries(owners)) {
       const d = info.find((x) => x.name === name)!;
       expect(d.slo, name).toMatchObject({ owner });
@@ -346,7 +382,9 @@ describe("detector info", () => {
       expect(d.slo!.action.length, name).toBeGreaterThan(0);
       expect(ALL_DETECTORS.map((x) => x.name)).toContain(name);
     }
-    expect(info.filter((d) => d.slo)).toHaveLength(7);
+    expect(info.filter((d) => d.slo)).toHaveLength(8);
+    expect(info.find((d) => d.name === "error-budget-burn")!.slo!.threshold).toContain("25%");
+    expect(info.find((d) => d.name === "error-budget-burn")!.slo!.window).toBe("last 24 hours");
     expect(info.find((d) => d.name === "error-budget-low")!.slo!.threshold).toContain("75%");
     expect(info.find((d) => d.name === "error-budget-low")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "waiting-unlisted")!.slo!.window).toContain("2 checks");

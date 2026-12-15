@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
-import { backText, budgetOf, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
 import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
@@ -26,6 +26,43 @@ const withRed = (...incidents: ReturnType<typeof red>[]): ReliabilityInput => ({
 const dirs: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "budget-")); dirs.push(d); return d; };
 afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+
+describe("when a target burns its budget fast", () => {
+  const MIN = 60_000;
+  const burns = (input: ReliabilityInput, share?: number) => burningTargets(computeReliability(input, DEFAULT_SETTINGS, [7, 30, 1]), share);
+
+  it("reports a red branch that is bad for 60 minutes in the last day", () => {
+    const found = burns(withRed(red("o/a", 2 * HOUR)));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: "branches_green", usedDay: 60, used: 60, allowed: 100.8 });
+    expect(burnPercent(found[0]!)).toBe(60);
+    expect(daysLeft(found[0]!)).toBe(0.7);
+    expect(burnText(found[0]!)).toBe("develop and main not red: 60 bad minutes in the last 24 hours, 60 in 7 days, 100.8 allowed in 7 days, 60% of the budget used in one day");
+  });
+
+  it("reports nothing when healthy, small, old, low or spent", () => {
+    expect(burns(empty())).toEqual([]);
+    expect(burns(withRed(red("o/a", 80 * MIN)))).toEqual([]);
+    expect(burns(withRed(red("o/a", 4 * DAY + 2 * HOUR, 4 * DAY)))).toEqual([]);
+    expect(burns(withRed(red("o/a", 140 * MIN)))).toEqual([]);
+    expect(burns(withRed(red("o/a", 5 * HOUR)))).toEqual([]);
+  });
+
+  it("needs the one-day window, and the default windows stay 7 and 30 days", () => {
+    const results = computeReliability(withRed(red("o/a", 2 * HOUR)));
+    expect(burningTargets(results)).toEqual([]);
+    expect(results[0]!.windows.map((w) => w.days)).toEqual([7, 30]);
+  });
+
+  it("takes another share", () => {
+    expect(burns(withRed(red("o/a", 2 * HOUR)), 0.7)).toEqual([]);
+  });
+
+  it("does not judge releases", () => {
+    const releases = [{ sha: "a", seenAt: ago(25 * HOUR) }, { sha: "b", seenAt: ago(25 * HOUR) }] as never;
+    expect(burns({ ...empty(), releases }).filter((t) => t.id === "release_installed")).toEqual([]);
+  });
+});
 
 describe("when a target has used its budget", () => {
   const spent = (input: ReliabilityInput) => spentTargets(computeReliability(input, DEFAULT_SETTINGS));

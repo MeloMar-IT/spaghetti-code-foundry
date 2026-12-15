@@ -219,7 +219,7 @@ const eventsWindow = (c: Counted, from: number, to: number, days: number, object
 const hoursText = (ms: number) => `${Math.round((ms / HOUR) * 10) / 10} hours`;
 
 /** The five targets over 7 and 30 days. Never throws: a target that cannot be worked out has no value. */
-export function computeReliability(input: ReliabilityInput, settings: ReliabilitySettings = DEFAULT_SETTINGS): TargetResult[] {
+export function computeReliability(input: ReliabilityInput, settings: ReliabilitySettings = DEFAULT_SETTINGS, windowDays: readonly number[] = WINDOW_DAYS): TargetResult[] {
   const to = input.now.getTime();
   const limits = { release: settings.release_hours * HOUR, found: settings.found_minutes * MIN };
   const sources: Record<TargetId, () => Counted | undefined> = {
@@ -233,7 +233,7 @@ export function computeReliability(input: ReliabilityInput, settings: Reliabilit
   return TARGET_DEFINITIONS.map((def): TargetResult => {
     const objective = settings[def.id];
     const counted = sources[def.id]();
-    const windows = WINDOW_DAYS.map((days): TargetWindow => {
+    const windows = windowDays.map((days): TargetWindow => {
       const from = to - days * DAY;
       try {
         if (def.id === "branches_green") {

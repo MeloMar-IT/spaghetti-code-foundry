@@ -6,11 +6,11 @@ import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { recordDamaged, releasesFile, upFile } from "../reliability/record.js";
 import { packageRepo } from "../monitor/builtin.js";
 import { refOf } from "../notices.js";
-import { BUDGET_DAYS, budgetOf, inputForRepo, lowTargets, spentTargets, untilAborted, type RepoBudget } from "../reliability/budget.js";
+import { BUDGET_DAYS, BURN_DAYS, budgetOf, burningTargets, inputForRepo, lowTargets, spentTargets, untilAborted, type RepoBudget } from "../reliability/budget.js";
 import { budgetAlert } from "../reliability/alerts.js";
 import { budgetFile, readBudgetFile, settleBudget } from "../reliability/budget-record.js";
 import { sendAlerts } from "./alert-service.js";
-import { computeReliability, type TargetId } from "../reliability/targets.js";
+import { computeReliability, WINDOW_DAYS, type TargetId } from "../reliability/targets.js";
 import { reliabilityInputFor, type ReadInput } from "./api-reliability.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { ApiContext } from "./server.js";
@@ -95,7 +95,7 @@ export function budgetService(ctx: ApiContext, now: () => Date = () => new Date(
       // A request that was given up saves nothing and tells nobody: a newer one is the answer.
       signal?.throwIfAborted();
       const self = ownRepoName(ctx);
-      const results = computeReliability(inputForRepo(input, repo, self), ctx.config().reliability);
+      const results = computeReliability(inputForRepo(input, repo, self), ctx.config().reliability, [...WINDOW_DAYS, BURN_DAYS]);
       const spent = spentTargets(results);
       const file = budgetFile(process.env.FACTORY_HOME ?? factoryHome());
       // Without the incidents nothing is saved: "back within the budget" would be told for a file that cannot be read.
@@ -111,13 +111,14 @@ export function budgetService(ctx: ApiContext, now: () => Date = () => new Date(
       const alert = since ? budgetAlert(repo, since, budget.targets) : undefined;
       if (alert) void sendAlerts(ctx, [alert], at);
       const low = lowTargets(results);
+      const burning = burningTargets(results);
       const unknown = new Set(damaged);
       if (storiesUncertain(ctx, input, repo, at)) unknown.add("stories_unaided");
       // Which repository is the Foundry's own is not known: its two own targets cannot be judged.
       if (self === undefined) { unknown.add("release_installed"); unknown.add("health_up"); }
       // No minute counted: the record of the minutes only just began.
       else if (self.toLowerCase() === repo.toLowerCase() && !results.find((r) => r.id === "health_up")?.windows.find((w) => w.days === BUDGET_DAYS)?.counted) unknown.add("health_up");
-      return { ...budget, ...(low.length ? { low } : {}), ...(unknown.size ? { unknown: [...unknown] } : {}), readAt: new Date(read.at).toISOString() };
+      return { ...budget, ...(low.length ? { low } : {}), ...(burning.length ? { burning } : {}), ...(unknown.size ? { unknown: [...unknown] } : {}), readAt: new Date(read.at).toISOString() };
     } catch {
       return undefined;
     }
