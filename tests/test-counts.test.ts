@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { adminRun, testCountsOf, userRun } from "../src/server/user-view.js";
-import { clearForNewTry, readTestRuns, removeTestRuns, unrecordedTestRuns } from "../src/steps/slot-waits.js";
+import { clearForNewTry, lockWaitLine, readLockWaits, readTestRuns, removeLockWaits, removeTestRuns, unrecordedTestRuns } from "../src/steps/slot-waits.js";
 
 const tool = resolve("tools/test-slot");
 let tmp: string;
@@ -177,5 +177,54 @@ describe("the test numbers of a run", () => {
     expect(testCountsOf(s)).toBeUndefined();
     expect("tests" in userRun(s)).toBe(false);
     expect("tests" in adminRun(s)).toBe(false);
+  });
+});
+
+describe("the lock waits of a step (#1499)", () => {
+  const put = (d: string, name: string, text: string) => writeFileSync(join(d, name), text);
+
+  it("gives undefined for a missing or empty folder", () => {
+    expect(readLockWaits(join(tmp, "nope"))).toBeUndefined();
+    expect(readLockWaits(folder())).toBeUndefined();
+  });
+
+  it("sums the records and ignores half-written ones", () => {
+    const d = folder();
+    put(d, "1-1.lockwait", "1500\n");
+    put(d, "2-2.lockwait", "200\n");
+    expect(readLockWaits(d)).toBe(1700);
+    put(d, "3-3.lockwait.tmp", "10");
+    expect(readLockWaits(d)).toBe(1700);
+  });
+
+  it.each(["15", "abc\n", "-5\n", "1.5\n", "0\n", "12345678901\n"])("skips the content %j", (text) => {
+    const d = folder();
+    put(d, "1-1.lockwait", text);
+    expect(readLockWaits(d)).toBeUndefined();
+    put(d, "2-2.lockwait", "200\n");
+    expect(readLockWaits(d)).toBe(200);
+  });
+
+  it("skips a link and a big file", () => {
+    const d = folder();
+    put(d, "real", "900\n");
+    symlinkSync(join(d, "real"), join(d, "4-4.lockwait"));
+    put(d, "5-5.lockwait", "1".repeat(39) + "\n");
+    expect(readLockWaits(d)).toBeUndefined();
+  });
+
+  it("keeps the records for a new try and removes them with removeLockWaits", () => {
+    const d = folder();
+    put(d, "1-1.lockwait", "300\n");
+    put(d, "2-2.lockwait.tmp", "5");
+    put(d, "test-runs", "full\n");
+    put(d, "other.txt", "x");
+    clearForNewTry(d);
+    expect(readdirSync(d).sort()).toEqual(["1-1.lockwait", "test-runs"]);
+    removeLockWaits(d);
+    expect(readdirSync(d)).toEqual(["test-runs"]);
+    expect(readLockWaits(d)).toBeUndefined();
+    removeLockWaits(join(tmp, "nope")); // never throws
+    expect(lockWaitLine(90_000)).toBe("waited 2 min for a lock");
   });
 });

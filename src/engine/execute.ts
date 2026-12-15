@@ -32,7 +32,7 @@ import { lockRoot } from "./running.js";
 import { sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
-import { clearForNewTry, readLeftovers, readTestRuns, removeLeftovers, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
+import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
 import { clearEnvStop, envStopFile, readEnvStop } from "./env-stop.js";
@@ -253,6 +253,8 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   // What test-slot reported about processes the tests left behind, over every try of this visit.
   const reports = slotWaitDirOf(engine.summary.runDir, logFile);
   const leftovers = readLeftovers(reports);
+  const durationMs = Date.now() - startedAt.getTime();
+  const lockWait = lockWaitForRecord(reports, durationMs, startedAt.getTime());
   // Only shell and agent steps run commands. A folder that is there and cannot be read is missing evidence, not zero.
   const runsCommands = step.type === "shell" || step.type === "claude";
   const unrecorded = engine.unrecordedTests?.delete(logFile) === true;
@@ -264,9 +266,10 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     type: step.type,
     visit,
     startedAt: startedAt.toISOString(),
-    durationMs: Date.now() - startedAt.getTime(),
+    durationMs,
     logFile,
     ...stored,
+    ...(lockWait ? { lockWaitMs: lockWait } : {}),
     ...(leftovers ? { leftovers } : {}),
     ...(risky ? { reliability: risky.reliability } : {}),
     ...(testRuns ? { testRuns } : {}),
@@ -325,6 +328,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   else delete engine.summary.planPoints;
   engine.save();
   if (leftovers) removeLeftovers(reports); // saved in the record now
+  if (lockWait !== undefined) removeLockWaits(reports);
   if (risky) removeRiskyReport(engine.summary.runDir); // after the save: the record holds what the report said
   if (testRuns || testRunsMissing) removeTestRuns(reports);
   const identity = stepIdentity(step, scope.prefix, visit);
@@ -392,6 +396,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     });
   }
   if (res.slotWaitMs) engine.log(`    · ${waitedLine(res.slotWaitMs)}`);
+  if (rec.lockWaitMs) engine.log(`    · ${lockWaitLine(rec.lockWaitMs)}`);
   const left = leftovers ? leftovers.stopped - (leftovers.atLimit ?? 0) : 0;
   if (left > 0) engine.log(`    · the tests left ${left} process(es) behind — stopped (${leftovers!.programs.join(", ")})`);
   // the usage event of the step (once per history record; it never throws into the run)
@@ -506,8 +511,14 @@ export function stepLogFile(logsDir: string, historyLength: number, id: string):
   return join(logsDir, `${String(historyLength + 1).padStart(3, "0")}-${id.replace(/\//g, "__")}.log`);
 }
 
+/**
+ * The log file of a new visit of a step, main loop or parallel child alike. The visit starts clean: a resume after a crash
+ * reuses the folder, so a lock wait a crashed attempt left there is removed before it can count.
+ */
 export function newLogFile(engine: Engine, id: string): string {
-  return stepLogFile(engine.logsDir, engine.summary.history.length, id);
+  const file = stepLogFile(engine.logsDir, engine.summary.history.length, id);
+  removeLockWaits(slotWaitDirOf(engine.summary.runDir, file));
+  return file;
 }
 
 /** Execute a claude, shell, parallel or flow step (approvals are handled by the loop). */
