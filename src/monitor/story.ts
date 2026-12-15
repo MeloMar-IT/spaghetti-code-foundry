@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
+import { budgetTargetOf } from "./budget-story.js";
 import { namedWordIn, type Names } from "./clean.js";
 import { buildableSections, triedBeforeSection, type BuildableParts } from "./story-shape.js";
 import { triedBeforeLines, type Attempt } from "./attempts.js";
@@ -425,7 +426,8 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const last = timeText(f.lastSeen);
   const checks = Number.isFinite(f.count) && f.count >= 0 ? f.count : undefined;
 
-  const evidence: string[] = [];
+  const budget = budgetTargetOf(f);
+  const evidence: string[] = budget ? [budget.evidence] : [];
   if (flowName) evidence.push(`Flow: ${flowName}`);
   if (stepText) evidence.push(`Step: ${stepText}`);
   evidence.push(...counts);
@@ -466,7 +468,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   ].filter(Boolean).join(" ");
 
   const watches = flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [];
-  const lookAt = t.where.map((w) => `Look at ${w}.`);
+  const lookAt = [...(budget ? [budget.where] : []), ...t.where].map((w) => `Look at ${w}.`);
   const tried = triedBeforeLines(o.attempts ?? [], o.names);
   if (o.buildable) {
     const observed = [...(o.previous !== undefined ? [`An earlier story, #${o.previous}, was closed, and the problem occurs again.`] : []), t.happened, ...(since ? [since] : [])];
