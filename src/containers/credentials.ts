@@ -47,7 +47,13 @@ export interface CredentialDeps {
    * started work; asked only when the token is missing because of how the repository signs in (#1508).
    */
   visibility?: () => Promise<"private" | "unknown">;
+  /** #1511: stop a run whose Codex step has no API key (a ChatGPT login is not given to a container). Given only for a fresh run. */
+  codexCheck?: boolean;
 }
+
+/** Why a run with a Codex step and no API key must not start in a run container. */
+export const CODEX_CONTAINER_SIGN_IN_STOP =
+  "a Codex step needs an API key in a run container: set OPENAI_API_KEY or CODEX_API_KEY for the server, or assign an AI account to the run's owner (a ChatGPT login with codex login is not given to a run container); or switch run containers off (Settings, Run containers)";
 
 export interface ChosenCredentials {
   credentials: RunCredential[];
@@ -110,6 +116,38 @@ export function flowAgentTargets(flow: Flow, config: Config, repo: string, load:
     }
   }
   if (agentStep) out.push(...fallbackTargets(config));
+  return out;
+}
+
+/**
+ * The targets of the Codex steps that need an API key in a run container (#1511): every router visit (as flowAgentTargets walks them)
+ * of each step of the flow and of its sub-flows. A step with `skip_if_signed_out`, a fallback target and a local provider do not
+ * count. Never throws.
+ */
+export function codexStepTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles?: RoleSpecs, seen: ReadonlySet<string> = new Set(), depth = 0): Target[] {
+  const out: Target[] = [];
+  const visits = [...new Set([1, ...config.router.rules.map((r) => r.min_visit ?? 1)])];
+  for (const step of flow.steps) {
+    try {
+      if (step.type === "claude") {
+        if (step.skip_if_signed_out) continue;
+        for (const visit of visits) {
+          try {
+            const t = resolveTarget(step, flow, config, visit, roles);
+            if (t.agent === "codex" && !LOCAL_KINDS.includes(t.provider.kind)) out.push(t);
+          } catch {
+            // a target that cannot be worked out reports its own error when the step runs
+          }
+        }
+      } else if (step.type === "flow" && depth < SUB_FLOW_DEPTH) {
+        const child = load(step.flow, repo);
+        if (seen.has(child.path)) continue;
+        out.push(...codexStepTargets(child.flow, config, repo, load, roles, new Set([...seen, child.path]), depth + 1));
+      }
+    } catch {
+      // a step or sub-flow that cannot be worked out reports its own error when it runs
+    }
+  }
   return out;
 }
 
@@ -185,6 +223,7 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
   }
   const env = d.env ?? inheritedEnv();
   const done = new Set<string>();
+  const signedIn = new Set<string>();
   let providerNo = 0;
   for (const t of targets) {
     const key = `${t.agent}:${t.providerName}`;
@@ -209,11 +248,21 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
         n++;
       } else rejected = true;
     }
-    if (given > 0) lines.push(`agent sign-in for ${kindText(t)}`);
-    else if (!found.note) lines.push(rejected ? `no agent sign-in for ${kindText(t)}: the value cannot be given to a container` : `no agent sign-in for ${kindText(t)}: none is set`);
+    if (given > 0) {
+      signedIn.add(key);
+      lines.push(`agent sign-in for ${kindText(t)}`);
+    } else if (!found.note) lines.push(rejected ? `no agent sign-in for ${kindText(t)}: the value cannot be given to a container` : `no agent sign-in for ${kindText(t)}: none is set`);
   }
 
   let stop: string | undefined;
+  if (d.codexCheck) {
+    try {
+      const codex = codexStepTargets(d.flow, d.config, d.repo, d.load ?? loadFlow, d.roles);
+      if (codex.some((t) => !signedIn.has(`${t.agent}:${t.providerName}`))) stop = CODEX_CONTAINER_SIGN_IN_STOP;
+    } catch {
+      // the walk failed: the step refuses by itself when it runs
+    }
+  }
   if (!d.vars.github_repo?.trim()) {
     lines.push("no GitHub token: the run has no repository");
   } else {
@@ -225,7 +274,7 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
     }
     if ("none" in token) {
       lines.push(`no GitHub token: ${token.none}`);
-      if (token.signIn && d.visibility) {
+      if (token.signIn && d.visibility && !stop) {
         try {
           if ((await d.visibility()) === "private") stop = privateRepoStop(token.none);
         } catch {

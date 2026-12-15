@@ -749,7 +749,8 @@ async function drive(
               accounts: summary.aiAccounts,
               roles: runRoles(summary),
               repoToken: () => containerRepoToken({ engine, vars: scope.ctx.vars }),
-              ...(fresh ? { visibility: () => containerRepoVisibility({ vars: scope.ctx.vars, owner: summary.owner }, config, opts.containerVisibility) } : {}),
+              ...(fresh ? { codexCheck: true } : {}),
+              ...(fresh ? { visibility:() => containerRepoVisibility({ vars: scope.ctx.vars, owner: summary.owner }, config, opts.containerVisibility) } : {}),
             })
           : undefined;
         for (const line of chosen?.lines ?? []) log(`· run container: ${line}`);

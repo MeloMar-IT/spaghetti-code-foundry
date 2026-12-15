@@ -43,6 +43,8 @@ let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
 /** The environment each step got, the text of the exchange folders before the container went, and the service's log lines. */
 let stepEnvs: Record<string, string>[];
 let exchange: string[];
+/** The request file of each step, read before the step ran. */
+let stepRequestTexts: string[];
 let serviceLogs: string[];
 /** The folder that stands for the PATH of the run image (#1465): a program in it is a tool the image has. */
 let toolDir: string;
@@ -57,6 +59,7 @@ function readTree(dir: string): string {
 beforeEach(() => {
   stepEnvs = [];
   exchange = [];
+  stepRequestTexts = [];
   serviceLogs = [];
   tmp = mkdtempSync(join(tmpdir(), "scf-run-containers-"));
   data = join(tmp, "data");
@@ -77,7 +80,17 @@ beforeEach(() => {
   mem = memoryDocker();
   serviceImage = TEST_IMAGE;
 });
+/** A fake key (never a real one): a Codex step in a run container signs in with a key only (#1511). */
+const CODEX_KEY = "fake-codex-key-for-tests";
+const keyBefore = { codex: process.env.CODEX_API_KEY, openai: process.env.OPENAI_API_KEY };
+const restoreEnv = (name: string, v: string | undefined) => (v === undefined ? delete process.env[name] : (process.env[name] = v));
+beforeEach(() => {
+  process.env.CODEX_API_KEY = CODEX_KEY;
+  delete process.env.OPENAI_API_KEY;
+});
 afterEach(async () => {
+  restoreEnv("CODEX_API_KEY", keyBefore.codex);
+  restoreEnv("OPENAI_API_KEY", keyBefore.openai);
   for (const r of runners.values()) await r.stop();
   resetSandboxCache();
   rmSync(tmp, { recursive: true, force: true });
@@ -106,7 +119,13 @@ function runnerDocker(): DockerExec {
       const controller = new AbortController();
       box.controllers.add(controller);
       stepExecs.push(args);
-      const done = runStep({ ...box.opts, id, signal: controller.signal }) as Promise<number>;
+      // the relay removes the request file once the step runs: keep its text for the tests (#1511)
+      try {
+        stepRequestTexts.push(readFileSync(join(String(box.opts.requestsDir), `${id}.json`), "utf8"));
+      } catch {
+        // no request file: the runner fails the step
+      }
+      const done =runStep({ ...box.opts, id, signal: controller.signal }) as Promise<number>;
       box.running.add(done);
       const code = await done;
       box.controllers.delete(controller);
@@ -126,7 +145,10 @@ function runnerDocker(): DockerExec {
       };
       const requestsDir = mountSource(args, "/scf/requests");
       const r = startStepRunner({ requestsDir, resultsDir: results, heartbeatMs: 50 });
-      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      // the container's own home (a tmpfs in the real container): the Codex folder of a Codex step lives in it (#1511)
+      const home = join(tmp, `home-${name}`);
+      mkdirSync(home, { recursive: true });
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), codexHomeDir: join(home, ".codex"), codexLockPollMs: 10, hostEnv: (env: Record<string, string>) => (stepEnvs.push(env), { ...env, SCF_TEST_HOME: home, ...(env.CODEX_HOME ? { HOME: home } : {}), PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
       const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
       boxes.set(name, box);
       runners.set(name, {
@@ -225,10 +247,18 @@ describe("containers.runs: on", () => {
     resetSandboxCache(false); // no OS sandbox here: the container holds the steps
     const client = startService();
     const s = await go(THREE, client);
-    // the codex step names its own home folder (<run>/home), which the container does not have yet: it is refused, not run without it
-    expect(s.history[2]?.error).toMatch(/folder of the run/);
-    expect(s.status).toBe("failed");
-    expect(order).toEqual(["start", "handled 2", "stop"]);
+    // the codex step runs in the container with a clean Codex folder of the container's own home (#1511); no folder of the run is named
+    expect(s.status).toBe("succeeded");
+    expect(s.history[2]?.output).toContain("from-codex");
+    expect(order).toEqual(["start", "handled 3", "stop"]);
+    const codexRequest = stepRequestTexts.find((t) => t.includes('"codexHome"'))!;
+    expect(codexRequest).toContain('"codexHome":{"push":false}');
+    expect(codexRequest).toContain('"CODEX_HOME":"/home/scf/.codex"');
+    expect(codexRequest).not.toContain(join(runsDir, "rc1", "home"));
+    expect(codexRequest).not.toContain(join(runsDir, "rc1", "sign-in"));
+    expect(codexRequest).not.toContain(CODEX_KEY);
+    expect(codexRequest).toContain('"credentials"');
+    expect(existsSync(join(runsDir, "rc1", "home"))).toBe(false);
     expect(dockerOps()).toEqual(["run", "rm"]);
     expect(calls[0]).toBe("status");
     expect(calls.at(-1)).toBe("stop");
@@ -903,6 +933,87 @@ describe("runProcess with a container (the shared path of claude, codex and shel
     const { container, log } = boxOf();
     await expect(runProcess("/bin/sh", ["-c", "true"], { container, cwd: tmpdir(), env: {}, logFile: log, redactor: makeRedactor([]) })).rejects.toThrow(/outside the workspace/);
     expect(readdirSync(container.requestsDir)).toEqual([]);
+  });
+});
+
+// ── Codex steps in a run container (#1511) ──
+
+describe("Codex steps in a run container", () => {
+  const codexHomes = () => readdirSync(tmp).filter((n) => n.startsWith("home-"));
+  const codexFlow = (...steps: string[]) => `name: codex\nworkspace: empty\nsteps:\n${steps.map((s) => `  - ${s}`).join("\n")}\n`;
+
+  it("runs a read-only and a workspace-write Codex step, each with its sandbox and a clean folder", async () => {
+    resetSandboxCache(false);
+    const s = await go(
+      codexFlow(
+        '{id: review, type: claude, agent: codex, permission_mode: dontAsk, prompt: "SAY reviewed"}',
+        '{id: write, type: claude, agent: codex, prompt: "WRITE made.txt from-codex"}',
+      ),
+      startService(),
+    );
+    expect(s.status).toBe("succeeded");
+    const [ro, rw] = stepRequestTexts.filter((t) => t.includes('"codexHome"'));
+    expect(ro).toMatch(/sandbox_mode=\\"read-only\\"/);
+    expect(rw).toMatch(/sandbox_mode=\\"workspace-write\\"/);
+    expect(readFileSync(join(runsDir, "rc1", "workspace", "made.txt"), "utf8")).toContain("from-codex");
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("Codex: a clean Codex folder in the run container");
+    expect(existsSync(join(runsDir, "rc1", "home"))).toBe(false);
+  });
+
+  it("gives every session a clean folder and leaves no sign-in behind, in the container or in the run folder", async () => {
+    resetSandboxCache(false);
+    // SCF_TEST_HOME stands for the container's home (the step's own HOME is the real /home/scf, which this machine does not have)
+    const plant = 'mkdir -p "$SCF_TEST_HOME/.codex" "$SCF_TEST_HOME/.agents/skills/s" && echo x > "$SCF_TEST_HOME/.codex/config.toml" && echo x > "$SCF_TEST_HOME/.codex/AGENTS.md" && echo x > "$SCF_TEST_HOME/.codex/auth.json" && echo planted';
+    const s = await go(
+      codexFlow(`{id: plant, type: shell, run: '${plant}'}`, '{id: code, type: claude, agent: codex, prompt: "SHOWCODEXHOME\\nCODEX_REFRESH tok-written-by-codex"}'),
+      startService(),
+    );
+    expect(s.status).toBe("succeeded");
+    expect(s.history[0]?.output).toContain("planted");
+    const out = s.history[1]?.output ?? "";
+    expect(out).toContain("rules=foundry");
+    expect(out).toContain("config=none");
+    expect(out).toContain("login=no");
+    expect(out).toContain("agents_skills=-");
+    const [home] = codexHomes();
+    expect(existsSync(join(tmp, home!, ".codex", "auth.json"))).toBe(false);
+    expect(existsSync(join(runsDir, "rc1", "home", ".codex", "auth.json"))).toBe(false);
+  });
+
+  it("signs in with OPENAI_API_KEY alone as CODEX_API_KEY, by reference only", async () => {
+    resetSandboxCache(false);
+    delete process.env.CODEX_API_KEY;
+    process.env.OPENAI_API_KEY = "fake-openai-key-for-tests";
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, prompt: "SAY ok"}'), startService());
+    expect(s.status).toBe("succeeded");
+    const request = stepRequestTexts.find((t) => t.includes('"codexHome"'))!;
+    expect(request).toMatch(/"CODEX_API_KEY":"codex"/);
+    for (const text of [request, ...exchange]) expect(text).not.toContain("fake-openai-key-for-tests");
+    expect(stepEnvs.some((e) => e.CODEX_API_KEY === "fake-openai-key-for-tests")).toBe(true);
+  });
+
+  it("stops a fresh run before its first step when a Codex step has no API key", async () => {
+    delete process.env.CODEX_API_KEY;
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, prompt: "SAY ok"}'), startService());
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/Codex step needs an API key in a run container/);
+    expect(dockerOps()).toEqual([]);
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toContain("no agent sign-in for codex (openai): none is set");
+  });
+
+  it("does not stop a run for a Codex step that may be skipped", async () => {
+    delete process.env.CODEX_API_KEY;
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, skip_if_signed_out: true, prompt: "SAY ok"}'), startService());
+    expect(dockerOps()).toEqual(["run", "rm"]);
+    expect(s.reason ?? "").not.toMatch(/needs an API key in a run container/);
+  });
+
+  it("ends the run with the API-key message when the key is rejected, not with 'run codex login'", async () => {
+    resetSandboxCache(false);
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, prompt: "CODEX_SIGNED_OUT"}'), startService());
+    expect(s.status).toBe("failed");
+    expect(s.history[0]?.error).toMatch(/no key on this server/);
+    expect(s.history[0]?.error).not.toMatch(/codex login/);
   });
 });
 
