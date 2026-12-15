@@ -4,6 +4,8 @@ import { DETECTORS } from "../src/monitor/detectors.js";
 import { evidenceLines, type Finding } from "../src/monitor/findings.js";
 import { cleanLines, type Names } from "../src/monitor/clean.js";
 import { makeRedactor } from "../src/credentials/redact.js";
+import { budgetTargetOf } from "../src/monitor/budget-story.js";
+import { TARGET_DEFINITIONS, TARGET_IDS } from "../src/reliability/targets.js";
 import { buildStory, LINES_LEFT_OUT, moreLinesLeftOut, NO_FILE_TIMES, chainLine, explicitlyOwn, FIXED_MARKER, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment } from "../src/monitor/story.js";
 
 const TOKEN = "ghp_" + "a1B2c3D4e5".repeat(4);
@@ -379,6 +381,65 @@ describe("the story of same-step-failing", () => {
     const { body } = sf(["baseline_tests"], lines);
     expect(body).toContain("could not be named");
     expect(body).not.toContain("secret-app");
+  });
+});
+
+describe("buildStory of an error-budget-low finding", () => {
+  const budget = (fingerprint: string, detector = "error-budget-low") => finding({
+    detector, fingerprint, about: "foundry", repo: "acme/app",
+    evidence: { counts: { bad: 1, allowed: 1, used_percent: 100 }, times: ["2026-12-14T23:05:00.000Z"], repos: ["acme/app"], lines: ["x"] },
+  });
+  const body = (fingerprint: string, detector?: string) => buildStory(budget(fingerprint, detector), { lines: undefined, builtinSteps: steps }).body;
+  const section = (text: string, heading: string) => text.split(`## ${heading}\n\n`)[1]!.split("\n\n## ")[0]!;
+  const usualWhere = [
+    "- Look at `src/reliability/targets.ts` (how the targets and their budgets are counted).",
+    "- Look at the code behind the bad events of the target named in the evidence.",
+  ];
+  const names: Record<(typeof TARGET_IDS)[number], string[]> = {
+    stories_unaided: ["`storyEvents` in `src/reliability/targets.ts`"],
+    release_installed: ["`releaseEvents`", "`src/reliability/record.ts`"],
+    branches_green: ["`redIntervals`", "`src/monitor/incidents.ts`"],
+    fault_found: ["`faultEvents`", "`firstEvidence`"],
+    health_up: ["`upMinutes`"],
+  };
+
+  it.each(TARGET_IDS)("names the target %s first in the evidence, and where to look", (id) => {
+    const text = body(`error-budget-low|acme/app|${id}`);
+    const label = TARGET_DEFINITIONS.find((d) => d.id === id)!.label;
+    expect(section(text, "Evidence").split("\n").slice(0, 2)).toEqual([`- Target: ${label} (\`${id}\`)`, "- bad: 1"]);
+    const where = section(text, "Where to look in the code").split("\n");
+    expect(where).toHaveLength(3);
+    for (const name of names[id]) expect(where[0]).toContain(name);
+    expect(where.slice(1)).toEqual(usualWhere);
+    expect(text).toContain(LINES_LEFT_OUT);
+    expect(text).not.toContain("acme/app");
+  });
+
+  it.each(["error-budget-low|acme/app|made_up", "error-budget-low|acme/app|stories_unaided_x", "error-budget-low|acme/app|STORIES_UNAIDED", "error-budget-low|x", "error-budget-low"])(
+    "names no target for %s",
+    (fingerprint) => {
+      const text = body(fingerprint);
+      expect(text).not.toContain("Target:");
+      expect(section(text, "Where to look in the code").split("\n")).toEqual(usualWhere);
+      for (const bad of ["acme/app", "made_up"]) expect(text).not.toContain(bad);
+    },
+  );
+
+  it("names no target for another detector", () => {
+    expect(body("restart-loop|a|fault_found", "restart-loop")).not.toContain("Target:");
+    expect(budgetTargetOf({ detector: "restart-loop", fingerprint: "restart-loop|a|fault_found" })).toBeUndefined();
+    expect(budgetTargetOf({ detector: "error-budget-low", fingerprint: "error-budget-low|r|health_up" })?.id).toBe("health_up");
+  });
+
+  it("names the target in a buildable story too", () => {
+    const buildable = {
+      title: "A fault is found later than the limit", cause: "The first evidence is old.", facts: [], where: ["src/monitor/findings.ts"],
+      outOfScope: [], reproduce: ["Run the monitor."], criteria: ["The fault is found in time."], verify: "npm test -- tests/a.test.ts", unknowns: [],
+    };
+    const text = buildStory(budget("error-budget-low|acme/app|fault_found"), { lines: undefined, builtinSteps: steps, buildable }).body;
+    expect(text).toContain("Target: Fault found in time (`fault_found`)");
+    expect(text).toContain("`firstEvidence`");
+    expect(text).not.toContain("acme/app");
   });
 });
 
