@@ -94,7 +94,7 @@ describe("a repository image that is not allowed", () => {
     const r = await start(h, { repoImage: REF });
     expect(r).toMatchObject({ ok: false, error: expect.stringContaining(IMAGE_NOT_ALLOWED_ERROR) });
     expect(JSON.stringify(r)).toContain(REF);
-    expect(h.mem.calls).toEqual([expect.arrayContaining(["inspect"])]); // only the look for an existing container
+    expect(h.mem.calls).toEqual([expect.arrayContaining(["ps"])]); // only the look for an existing container (by its labels)
     expect(h.mem.networks.size).toBe(0);
   });
 });

@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameS
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { containerRequest } from "../src/containers/client.js";
-import { ContainerRefusal, RUNNER_IN_CONTAINER, containerName, credentialsArgs, detailArgs, stepCancelArgs, stepExecArgs } from "../src/containers/args.js";
+import { ContainerRefusal, RUNNER_IN_CONTAINER, credentialsArgs, detailArgs, stepCancelArgs, stepExecArgs } from "../src/containers/args.js";
+import { containerName } from "../src/containers/names.js";
 import { ContainerRequestSchema, ContainerResponseSchema } from "../src/containers/requests.js";
 import { type DockerExec, dockerExec, startContainerService, sweepContainers } from "../src/containers/service.js";
 import { INSTALL, addRun, drive, harness, imageId } from "./containers-helpers.js";
@@ -45,8 +46,8 @@ describe("the real chain: client, socket, service and a docker script", () => {
 
   it("removes a leftover container of a run with no driver at start-up, and keeps one of a driven run", async () => {
     const far = String(Date.now() + 3_600_000);
-    const box = (id: string) => ({ id, status: "running", labels: { "scf.install": INSTALL, "scf.deadline": far } });
-    const seed = { next: 10, boxes: { [containerName(INSTALL, "r1")]: box("o1"), [containerName(INSTALL, "r2")]: box("o2") } };
+    const box = (id: string, run: string) => ({ id, status: "running", labels: { "scf.install": INSTALL, "scf.run": run, "scf.deadline": far } });
+    const seed = { next: 10, boxes: { [containerName(INSTALL, "r1")]: box("o1", "r1"), [containerName(INSTALL, "r2")]: box("o2", "r2") } };
     const h = harness(root, { docker: fakeDocker({}, seed) });
     const driven = addRun(h, "r2");
     drive(driven);
@@ -100,21 +101,21 @@ describe("the requests and the Docker arguments of a step", () => {
 
   it("builds the exec lists, with no option that the exec list never has", () => {
     const want = (mode: string) => ["exec", "--user", "501:20", NAME, "node", RUNNER_IN_CONTAINER, mode, STEP];
-    expect(stepExecArgs(INSTALL, "r1", STEP, 501, 20)).toEqual(want("step"));
-    expect(stepCancelArgs(INSTALL, "r1", STEP, 501, 20)).toEqual(want("cancel"));
-    for (const a of [stepExecArgs(INSTALL, "r1", STEP, 501, 20), stepCancelArgs(INSTALL, "r1", STEP, 501, 20)]) {
+    expect(stepExecArgs(NAME, STEP, 501, 20)).toEqual(want("step"));
+    expect(stepCancelArgs(NAME, STEP, 501, 20)).toEqual(want("cancel"));
+    for (const a of [stepExecArgs(NAME, STEP, 501, 20), stepCancelArgs(NAME, STEP, 501, 20)]) {
       for (const bad of ["-d", "--detach", "-e", "--env", "--env-file", "-w", "--workdir", "-t", "--privileged", "-v", "--volume", "--network", "--cap-add"]) expect(a).not.toContain(bad);
     }
   });
 
-  it("refuses root, a bad run id, a bad install id and a bad step id", () => {
+  it("refuses root, a bad container reference and a bad step id", () => {
     for (const make of [stepExecArgs, stepCancelArgs]) {
-      expect(() => make(INSTALL, "r1", STEP, 0, 20)).toThrow(ContainerRefusal);
-      expect(() => make(INSTALL, "../x", STEP, 501, 20)).toThrow(ContainerRefusal);
-      expect(() => make("bad id", "r1", STEP, 501, 20)).toThrow(ContainerRefusal);
-      for (const id of ["../x", "A".repeat(32), "a".repeat(31), `${STEP} -e X=1`]) expect(() => make(INSTALL, "r1", id, 501, 20)).toThrow(ContainerRefusal);
+      expect(() => make(NAME, STEP, 0, 20)).toThrow(ContainerRefusal);
+      for (const ref of ["../x", "--privileged", "-x", "a b", ""]) expect(() => make(ref, STEP, 501, 20), ref).toThrow(ContainerRefusal);
+      expect(make("a".repeat(64), STEP, 501, 20)).toContain("a".repeat(64)); // a full id is a valid reference
+      for (const id of ["../x", "A".repeat(32), "a".repeat(31), `${STEP} -e X=1`]) expect(() => make(NAME, id, 501, 20)).toThrow(ContainerRefusal);
     }
-    expect(credentialsArgs(INSTALL, "r1", 501, 20)).toContain("credentials"); // the other exec list still passes the check
+    expect(credentialsArgs(NAME, 501, 20)).toContain("credentials"); // the other exec list still passes the check
   });
 
   it("asks inspect for the exit code and the out-of-memory flag", () => {

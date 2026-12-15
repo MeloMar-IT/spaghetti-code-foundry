@@ -4,14 +4,26 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContainersConfig } from "../src/config.js";
-import { containerName } from "../src/containers/args.js";
+import { containerName } from "../src/containers/names.js";
 import { type DockerExec, type DockerResult, type ServiceEvent, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
 
 /** The image id of a reference in the fake (#1462): an id is its own id, a name has the id of its hash. */
 export const imageId = (ref: string): string => (ref.startsWith("sha256:") ? ref : `sha256:${createHash("sha256").update(ref).digest("hex")}`);
 
 export const INSTALL = "0123456789abcdef0123456789abcdef";
+/** The name of run r1 whose run.json has no story or flow (the harness writes `{}`): `scf-run-<ending>`. */
 export const NAME = containerName(INSTALL, "r1");
+/** A name of the old kind (before #1512): `scf-<install12>-<run id>`; its proxy added `.egress`. */
+export const oldName = (runId: string, install = INSTALL): string => `scf-${install.slice(0, 12)}-${runId}`;
+/** The full id of an object that a test seeded with a short id: a 64-character hex id stays, any other text is hashed. */
+export const fullId = (id: string): string => (/^[a-f0-9]{64}$/.test(id) ? id : createHash("sha256").update(`box:${id}`).digest("hex"));
+/** The name of the box that an id or a name stands for now (call it before the command: `rm` takes the box away). */
+export const nameOfRef = (mem: { boxes: Map<string, { id: string }> }, ref: string): string =>
+  mem.boxes.has(ref) ? ref : ([...mem.boxes].find(([, b]) => fullId(b.id) === ref)?.[0] ?? ref);
+/** The full id that the fake gives the box with this name now (the service acts on ids): "" when there is none. */
+export const idOf = (mem: { boxes: Map<string, { id: string }> }, name: string): string => fullId(mem.boxes.get(name)?.id ?? "");
+/** The id of a network in the fake: the hash of its name. */
+export const netId = (name: string): string => createHash("sha256").update(`net:${name}`).digest("hex");
 
 export interface Box {
   id: string;
@@ -45,6 +57,16 @@ export function labelsOf(args: string[]): Record<string, string> {
     labels[v.slice(0, eq)] = v.slice(eq + 1);
   }
   return labels;
+}
+
+/** The `--filter label=k=v` pairs of a list call. */
+export function filtersOf(args: string[]): [string, string][] {
+  return args.flatMap((a, i): [string, string][] => {
+    if (args[i - 1] !== "--filter" || !a.startsWith("label=")) return [];
+    const kv = a.slice("label=".length);
+    const eq = kv.indexOf("=");
+    return [[kv.slice(0, eq), kv.slice(eq + 1)]];
+  });
 }
 
 export interface MemoryDocker {
@@ -114,7 +136,7 @@ export function memoryDocker(): MemoryDocker {
         case "run":
         case "create": {
           const name = after("--name");
-          if (mem.boxes.has(name)) return fails(`Conflict: the name "/${name}" is already in use`, 125);
+          if (mem.boxes.has(name)) return fails(`Conflict. The container name "/${name}" is already in use by container "x"`, 125);
           const labels = labelsOf(args);
           const net = after("--network");
           if (net && !mem.networks.has(net)) return fails(`docker: Error response from daemon: network ${net} not found.`, 125);
@@ -123,32 +145,35 @@ export function memoryDocker(): MemoryDocker {
           if (image && !image.startsWith("sha256:")) mem.images.add(image); // Docker pulls what is not there
           const id = `id${String(nextId++).padStart(4, "0")}`;
           mem.boxes.set(name, { id, status: cmd === "run" ? "running" : "created", labels, networks: net ? [net] : [], image });
-          return mem.failAfterRun && cmd === "run" ? fails("context deadline exceeded") : ok(`${id}\n`);
+          return mem.failAfterRun && cmd === "run" ? fails("context deadline exceeded") : ok(`${fullId(id)}\n`);
         }
         case "start": {
-          const box = mem.boxes.get(last);
+          const box = boxOf(last)?.[1];
           if (!box) return fails(`Error: No such container: ${last}`);
           box.status = mem.proxy.exitOnStart ? "exited" : "running";
           return ok(`${last}\n`);
         }
         case "exec":
-          // `docker exec -i … credentials`: fails when the container is not there
-          return mem.boxes.has(args[args.indexOf("--user") + 2] ?? "") ? ok() : fails("Error: No such container");
-        case "rm":
-          return mem.boxes.delete(last) ? ok() : fails(`Error: No such container: ${last}`);
+          // `docker exec -i … credentials`: fails when the container is not there (an id or a name)
+          return boxOf(args[args.indexOf("--user") + 2] ?? "") ? ok() : fails("Error: No such container");
+        case "rm": {
+          const hit = boxOf(last);
+          if (!hit) return fails(`Error: No such container: ${last}`);
+          mem.boxes.delete(hit[0]);
+          return ok();
+        }
         case "inspect": {
-          const box = mem.boxes.get(last);
+          const box = boxOf(last)?.[1];
           if (!box) return fails(`${mem.noSuchObject}: ${last}`);
           const format = after("--format");
           if (format === "{{.Image}}") return ok(`${imageId(box.image ?? "")}\n`);
-          if (format.includes(".Id")) return ok(`${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);
-          if (format.includes("scf.install")) return ok(`${box.labels["scf.install"] ?? ""} ${box.labels["scf.run"] ?? ""} ${box.status}\n`);
+          if (format.includes(".Id")) return ok(`${fullId(box.id)} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);
           return ok(`${box.status}\n`);
         }
         case "logs": {
-          const box = mem.boxes.get(last);
+          const box = boxOf(last)?.[1];
           if (!box) return fails(`Error: No such container: ${last}`);
-          if (last.endsWith(".egress")) {
+          if (box.labels["scf.role"] === "egress") {
             box.looks = (box.looks ?? 0) + 1;
             return ok(box.status === "running" && box.looks > mem.proxy.readyAfter ? "listening 3128\n" : "");
           }
@@ -156,8 +181,10 @@ export function memoryDocker(): MemoryDocker {
           return ok(Array.from({ length: n }, (_, i) => `line ${i + 1}\n`).join(""));
         }
         case "ps": {
-          const want = after("--filter").replace(/^label=/, "");
-          return ok([...mem.boxes].filter(([, b]) => `scf.install=${b.labels["scf.install"]}` === want).map(([name]) => `${name}\n`).join(""));
+          // `ps -a --no-trunc --filter label=k=v … --format "{{.ID}} {{.Names}} {{.Label "scf.run"}} {{.Label "scf.role"}}"`: every filter must match
+          const wanted = filtersOf(args);
+          const rows = [...mem.boxes].filter(([, b]) => wanted.every(([k, v]) => b.labels[k] === v));
+          return ok(rows.map(([name, b]) => `${fullId(b.id)} ${name} ${b.labels["scf.run"] ?? ""} ${b.labels["scf.role"] ?? ""}\n`).join(""));
         }
         case "pull":
           // `docker pull <ref>` (#1464): only what `mem.pullable` names can be fetched
@@ -206,6 +233,16 @@ export function memoryDocker(): MemoryDocker {
       }
     },
   };
+  /** A container by its id or its name: `[name, box]`. */
+  function boxOf(ref: string): [string, Box] | undefined {
+    const byName = mem.boxes.get(ref);
+    if (byName) return [ref, byName];
+    return [...mem.boxes].find(([, b]) => fullId(b.id) === ref);
+  }
+  /** A network's name by its id or its name. */
+  function netOf(ref: string): string | undefined {
+    return mem.networks.has(ref) ? ref : [...mem.networks.keys()].find((n) => netId(n) === ref);
+  }
   /** `docker network …`: create (fails when the name exists), inspect, connect, rm (fails while a container is on it) and ls. */
   function network(args: string[]): DockerResult {
     const sub = args[1] ?? "";
@@ -224,12 +261,12 @@ export function memoryDocker(): MemoryDocker {
         return ok(`${last}\n`);
       }
       case "inspect": {
-        const n = mem.networks.get(last);
+        const n = mem.networks.get(netOf(last) ?? "");
         if (!n) return fails(`Error: No such network: ${last}`);
         return ok(`${n.internal} ${n.driver} ${n.labels["scf.install"] ?? ""} ${n.labels["scf.run"] ?? ""} ${n.options["com.docker.network.bridge.inhibit_ipv4"] ?? ""} ${n.options["com.docker.network.bridge.enable_icc"] ?? ""}\n`);
       }
       case "connect": {
-        const box = mem.boxes.get(last);
+        const box = boxOf(last)?.[1];
         const name = args[2] ?? "";
         if (!mem.networks.has(name)) return fails(`Error response from daemon: network ${name} not found`);
         if (!box) return fails(`Error: No such container: ${last}`);
@@ -237,15 +274,17 @@ export function memoryDocker(): MemoryDocker {
         return ok();
       }
       case "rm": {
-        if (!mem.networks.has(last)) return fails(`Error: No such network: ${last}`);
-        if ([...mem.boxes.values()].some((b) => b.networks?.includes(last))) return fails(`Error response from daemon: network ${last} has active endpoints`);
-        mem.networks.delete(last);
+        const name = netOf(last);
+        if (name === undefined) return fails(`Error: No such network: ${last}`);
+        if ([...mem.boxes.values()].some((b) => b.networks?.includes(name))) return fails(`Error response from daemon: network ${last} has active endpoints`);
+        mem.networks.delete(name);
         return ok(`${last}\n`);
       }
       case "ls": {
-        const wanted = args.flatMap((a, i) => (args[i - 1] === "--filter" ? [a.replace(/^label=/, "")] : []));
-        const has = (n: Net): boolean => wanted.every((w) => `${w.split("=")[0]}` in n.labels && n.labels[w.split("=")[0] ?? ""] === w.slice(w.indexOf("=") + 1));
-        return ok([...mem.networks].filter(([, n]) => has(n)).map(([name]) => `${name}\n`).join(""));
+        // `network ls --no-trunc --filter label=k=v … --format "{{.ID}} {{.Name}} {{.Label "scf.run"}}"`: every filter must match
+        const wanted = filtersOf(args);
+        const has = (n: Net): boolean => wanted.every(([k, v]) => n.labels[k] === v);
+        return ok([...mem.networks].filter(([, n]) => has(n)).map(([name, n]) => `${netId(name)} ${name} ${n.labels["scf.run"] ?? ""}\n`).join(""));
       }
       default:
         return fails(`unknown command network ${sub}`);

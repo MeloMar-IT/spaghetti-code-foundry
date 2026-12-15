@@ -94,7 +94,16 @@ export interface StepContainer {
   readonly proxy?: { readonly host: string; readonly port: number };
   /** The step that may go on through a restart of the server (#1467); set by the engine for a run that has the container. */
   readonly restart?: StepKeeper;
+  /**
+   * Set for one Codex step (#1511): the runner in the container makes a clean Codex folder in the container's own home before the
+   * session and removes the sign-in after it. `push` is whether the session may push (no command rule then). No folder of the run
+   * on the server is involved.
+   */
+  readonly codexHome?: { readonly push: boolean };
 }
+
+/** The clean Codex folder of a Codex step in a run container (the runner has the same path). */
+export const CODEX_HOME_IN_CONTAINER = posix.join(HOME_IN_CONTAINER, ".codex");
 
 /** Where the run's own Docker listens inside the container (tools/containers/run-docker.mjs has the same path). */
 export const RUN_DOCKER_SOCKET = "/tmp/scf-docker/docker.sock";
@@ -110,7 +119,7 @@ export function containerRunRefusal(s: Pick<RunSummary, "workspace" | "flowDef" 
 }
 
 export { containerImageRefusal, DEFAULT_CONTAINER_IMAGE } from "./run-image.js";
-/** The folders of a run that the container does not have yet (later #1238 parts): a step that names one is refused, not run without it. */
+/** The folders of a run that the container does not have: a step that names one is refused, not run without it. A Codex step gets its folder from the runner (#1511), not from here. */
 const UNMAPPED_RUN_FOLDERS = ["home", "sign-in"] as const;
 
 /** Why a step cannot run in a run container, or undefined: a shell step with its own Docker image (the host's Docker is not there). */
@@ -465,11 +474,12 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
   // the container has no route out but its proxy: these replace any proxy variable the step brought (#1468)
   if (c.proxy) Object.assign(env, proxyEnv(c.proxy.port, env, [], c.proxy.host), { CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" });
   env.HOME = HOME_IN_CONTAINER;
+  if (c.codexHome) env.CODEX_HOME = CODEX_HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";
   let cmd = mapText(c, o.cmd);
   if (c.commands === "name" && cmd.startsWith("/") && !cmd.startsWith("/work/") && !cmd.startsWith("/scf/") && !SYSTEM_PATH.test(cmd)) cmd = basename(cmd);
-  return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}) };
+  return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}), ...(c.codexHome ? { codexHome: { push: c.codexHome.push } } : {}) };
 }
 
 /** Writes the request (mode 0600, temp file then rename) and returns its id. The relay removes it when the step has started. */

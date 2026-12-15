@@ -2,8 +2,8 @@
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { checkToolsArgs, credentialsArgs, runNetworkName } from "../src/containers/args.js";
-import { INSTALL, NAME, harness, hold, imageId, makeRoot } from "./containers-helpers.js";
+import { checkToolsArgs, credentialsArgs } from "../src/containers/args.js";
+import { NAME, harness, hold, idOf, imageId, makeRoot } from "./containers-helpers.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -77,9 +77,10 @@ describe("start, stop, status and logs", () => {
     const box = h.mem.boxes.get(NAME);
     if (!box) throw new Error("the container was not made");
     box.status = "exited";
+    const oldId = idOf(h.mem, NAME);
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.filter((c) => c[0] === "run")).toHaveLength(2);
-    expect(h.mem.calls).toContainEqual(["rm", "-f", "-v", NAME]);
+    expect(h.mem.calls).toContainEqual(["rm", "-f", "-v", oldId]); // removed by its id
     await h.req({ op: "stop", runId: "r1" });
   });
 
@@ -95,13 +96,18 @@ describe("start, stop, status and logs", () => {
     const h = harness(root);
     await h.req({ op: "start", runId: "r1" });
     expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    const id = idOf(h.mem, NAME);
     expect(await h.req({ op: "stop", runId: "r1" })).toEqual({ ok: true, state: "stopped" });
-    expect(h.mem.calls.find((c) => c[0] === "rm")).toEqual(["rm", "-f", "-v", NAME]);
+    expect(h.mem.calls.find((c) => c[0] === "rm")).toEqual(["rm", "-f", "-v", id]);
     expect(await h.req({ op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
+    await h.req({ op: "start", runId: "r1" });
     h.mem.fail.add("inspect");
     const failed = await h.req({ op: "status", runId: "r1" });
     expect(failed).toMatchObject({ ok: false });
     expect(failed).not.toHaveProperty("state");
+    h.mem.fail.delete("inspect");
+    h.mem.fail.add("ps");
+    expect(await h.req({ op: "status", runId: "r1" })).toMatchObject({ ok: false, error: expect.stringMatching(/docker failed/) });
   });
 
   it.each(["error: no such object", "Error: No such object"])("takes '%s' for a container that is not there", async (wording) => {
@@ -117,10 +123,10 @@ describe("start, stop, status and logs", () => {
     await h.req({ op: "start", runId: "r1" });
     const five = await h.req({ op: "logs", runId: "r1", lines: 5 });
     expect(five).toMatchObject({ ok: true });
-    expect(h.mem.calls.at(-1)).toEqual(["logs", "--tail", "5", NAME]);
+    expect(h.mem.calls.at(-1)).toEqual(["logs", "--tail", "5", idOf(h.mem, NAME)]);
     expect(((five as { logs: string }).logs.match(/\n/g) ?? []).length).toBe(5);
     await h.req({ op: "logs", runId: "r1" });
-    expect(h.mem.calls.at(-1)).toEqual(["logs", "--tail", "100", NAME]);
+    expect(h.mem.calls.at(-1)).toEqual(["logs", "--tail", "100", idOf(h.mem, NAME)]);
     await h.req({ op: "stop", runId: "r1" });
   });
 
@@ -139,7 +145,7 @@ describe("start, stop, status and logs", () => {
     expect([...h.mem.boxes.keys()]).toEqual([]);
     h.mem.failAfterRun = false;
     expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: true });
-    expect([...h.mem.boxes.keys()]).toEqual([`${NAME}.egress`, NAME]);
+    expect([...h.mem.boxes.keys()]).toEqual([`${NAME}-proxy`, NAME]);
     await h.req({ op: "stop", runId: "r1" });
   });
 
@@ -165,9 +171,10 @@ describe("the time limit", () => {
   it("removes the container by itself when its time is up", async () => {
     const h = harness(root, short, cfg);
     await h.req({ op: "start", runId: "r1" });
+    const id = idOf(h.mem, NAME);
     await vi.advanceTimersByTimeAsync(100);
     await h.waitFor("expired");
-    expect(h.mem.calls).toContainEqual(["rm", "-f", "-v", NAME]);
+    expect(h.mem.calls).toContainEqual(["rm", "-f", "-v", id]);
     expect(h.mem.boxes.size).toBe(0);
   });
 
@@ -234,7 +241,7 @@ describe("the credentials of a start (#1452)", () => {
     const answer = await h.req({ op: "start", runId: "r1", credentials: creds });
     expect(answer).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "exec")).toEqual(["run", "exec"]);
-    expect(h.mem.calls.at(-1)).toEqual(credentialsArgs(INSTALL, "r1", 501, 20));
+    expect(h.mem.calls.at(-1)).toEqual(credentialsArgs(idOf(h.mem, NAME), 501, 20));
     expect(JSON.parse(h.mem.inputs[0] ?? "null")).toEqual(creds);
     expect(h.logs.join("\n")).toContain("with the credentials claude, github");
     nothingSecret(h, answer);
@@ -420,7 +427,7 @@ describe("the image of a run (#1462)", () => {
     const r = await h.req({ op: "start", runId: "r1", serverVersion: "9.8.7" });
     expect(r.ok === false && r.error).toMatch(/image of the run container/);
     expect(h.mem.boxes.size).toBe(0);
-    expect(h.mem.networks.has(runNetworkName(INSTALL, "r1"))).toBe(false);
+    expect(h.mem.networks.has(NAME)).toBe(false);
   });
 
   it("answers no image for a container that already runs", async () => {
@@ -447,7 +454,7 @@ describe("the tools check of a start (#1465)", () => {
     const answer = await h.req({ op: "start", runId: "r1", tools, credentials: [{ id: "claude", value: "fake-credential-value-aaaa" }] });
     expect(answer).toEqual({ ok: true, state: "running" });
     expect(h.mem.calls.map((c) => c[0]).filter((c) => c === "run" || c === "exec")).toEqual(["run", "exec", "exec"]);
-    expect(h.mem.calls.at(-1)).toEqual(checkToolsArgs(INSTALL, "r1", tools, 501, 20));
+    expect(h.mem.calls.at(-1)).toEqual(checkToolsArgs(idOf(h.mem, NAME), tools, 501, 20));
     expect(h.mem.calls.at(-1)).not.toContain("-i");
     expect(h.logs.join("\n")).toContain("checked claude, git, gh");
     await h.req({ op: "stop", runId: "r1" });
@@ -515,9 +522,10 @@ describe("the tools check of a start (#1465)", () => {
   });
 
   it("builds the arguments for the fixed list only, and never for root", () => {
-    expect(() => checkToolsArgs(INSTALL, "r1", ["git"], 0, 0)).toThrow(/root/);
-    expect(() => checkToolsArgs(INSTALL, "r1", ["curl"], 501, 20)).toThrow(/tool list/);
-    expect(() => checkToolsArgs(INSTALL, "r1", ["git", "git"], 501, 20)).toThrow(/tool list/);
-    expect(() => checkToolsArgs(INSTALL, "r1", [], 501, 20)).toThrow(/tool list/);
+    expect(() => checkToolsArgs(NAME, ["git"], 0, 0)).toThrow(/root/);
+    expect(() => checkToolsArgs(NAME, ["curl"], 501, 20)).toThrow(/tool list/);
+    expect(() => checkToolsArgs(NAME, ["git", "git"], 501, 20)).toThrow(/tool list/);
+    expect(() => checkToolsArgs(NAME, [], 501, 20)).toThrow(/tool list/);
+    expect(() => checkToolsArgs("--privileged", ["git"], 501, 20)).toThrow(/reference/);
   });
 });

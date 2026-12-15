@@ -38,7 +38,7 @@ import { referencePrompt } from "../engine/reference-repos.js";
 import { checkReferences } from "../engine/reference-check.js";
 import { boundAgentPrompt, boundEnv, classifyBound, stepTypesOf, UntrustedRefusal, type BoundPrompt, type OutputLabel } from "../engine/untrusted.js";
 import { GuardError } from "../help/guard.js";
-import { CODEX_PUSH_BLOCKED_LINE, codexHomeId, codexIsolationLine, codexIsolationMode, codexLoginReturnLine, codexResumeRefusal, personalCodexDir, prepareCleanCodex, type CleanCodex, type CodexIsolation } from "./codex-home.js";
+import { CODEX_CONTAINER_LINE, CODEX_CONTAINER_NO_KEY, CODEX_PUSH_BLOCKED_LINE, codexHomeId, codexIsolationLine, codexIsolationMode, codexLoginReturnLine, codexResumeRefusal, containerCodexHomeId, personalCodexDir, prepareCleanCodex, prepareContainerCodex, type CleanCodex, type CodexIsolation } from "./codex-home.js";
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
 import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
@@ -399,13 +399,25 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
   let home: string | undefined;
   let mode: CodexIsolation | undefined;
   let clean: CleanCodex | undefined;
+  let containerHome: { push: boolean } | undefined;
   if (t.agent === "codex") {
     const seen = (n: string) => (n in env ? env[n] : short ? undefined : process.env[n]);
     const personal = personalCodexDir({ codexHome: seen("CODEX_HOME"), home: seen("HOME") });
     // 1. mode: a boxed step already has the run's folder. Runs the server starts are always isolated; a block from the run's lock isolates the session even with isolate_agents off; a draft review block does not.
     if (!boxed) mode = codexIsolationMode({ isolate: Boolean(o.aiAccount) || codexIsolated({ source: engine.summary.source, isolateAgents: engine.config.isolate_agents, isolated, skills: locked }), local, hasKey: Boolean(seen("CODEX_API_KEY")) });
-    // 2. the clean Codex folder: never the personal one when it cannot be made
-    if (boxed || mode === "private" || mode === "login") {
+    if (engine.container) {
+      // 2. in a run container the runner makes the clean Codex folder in the container's own home (#1511): nothing of the run folder is used, and only a key signs in
+      mode = "private";
+      const made = prepareContainerCodex({ runDir: engine.summary.runDir, env: { ...env, ...codexKeyEnv(t, env) }, local, isolated, sandbox: o.mapping.codexSandbox, profile: o.toolProfile, repo: ctx.vars.github_repo });
+      if ("refused" in made) {
+        if (made.access && !(step.skip_if_signed_out && made.refused === CODEX_CONTAINER_NO_KEY)) engine.accessFailed = true;
+        return { ok: false, output: made.refused, error: made.refused, final: true };
+      }
+      clean = made;
+      containerHome = made.containerHome;
+      env = made.env;
+    } else if (boxed || mode === "private" || mode === "login") {
+      // 2. the clean Codex folder: never the personal one when it cannot be made
       const made = prepareCleanCodex({
         runDir: engine.summary.runDir,
         env,
@@ -429,14 +441,14 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
       env = made.env;
     }
     // 3. the folder this session lives in
-    home = codexHomeId({ run: Boolean(clean), codexHome: seen("CODEX_HOME"), home: seen("HOME") });
+    home = containerHome ? containerCodexHomeId(engine.summary.containerStarts?.at(-1)?.at) : codexHomeId({ run: Boolean(clean), codexHome: seen("CODEX_HOME"), home: seen("HOME") });
     // 4. resume only in the same folder
     const reason = resumeId ? codexResumeRefusal(prev!.codex_home, home) : undefined;
     if (reason) {
       resumeId = undefined;
       engine.log(`    · not resuming ${step.resume}: ${reason}`);
     }
-    const line = mode ? codexIsolationLine(mode) : undefined;
+    const line = containerHome ? CODEX_CONTAINER_LINE : mode ? codexIsolationLine(mode) : undefined;
     if (line) engine.log(`    · ${line}`);
     if (clean && !clean.push) engine.log(`    · ${CODEX_PUSH_BLOCKED_LINE}`);
   }
@@ -477,6 +489,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     try {
       r = await runCodex({
         ...common,
+        container: containerHome && engine.container ? { ...engine.container, codexHome: containerHome } : common.container,
         env,
         cleanEnv: clean?.cleanEnv ?? short,
         codexBin: bin ?? engine.codexBin,
@@ -819,7 +832,8 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       }
       // A boxed step has no login of the Mac to renew: the server's key is missing or wrong, and the run ends here.
       // A Claude token that expired or cannot be renewed is different: a new sign-in fixes it, so that run waits.
-      if (boxed && !LOCAL_KINDS.includes(target.provider.kind) && !(ai && isSignInError(r.error, r.output))) {
+      // A Codex step in a run container is the same: its key is missing or wrong, "codex login" cannot fix it (#1511)
+      if ((boxed || (engine.container && target.agent === "codex")) && !LOCAL_KINDS.includes(target.provider.kind) && !(ai && isSignInError(r.error, r.output))) {
         engine.accessFailed = true;
         return { ...r, ...tries(), error: noAgentKey(agentKeyNames(target)) };
       }

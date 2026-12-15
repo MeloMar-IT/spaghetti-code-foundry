@@ -2,16 +2,17 @@
 import { existsSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { containerName } from "../src/containers/args.js";
+import { containerName } from "../src/containers/names.js";
 import { SWEEP_PARALLEL, sweepContainers } from "../src/containers/service.js";
 import { runDirCandidates, runIsDriven } from "../src/engine/run-driver.js";
 import { RESTART_INTERRUPTED, runAwaitsResume } from "../src/engine/running.js";
-import { INSTALL, NAME, addRun, drive, harness, hold, makeRoot } from "./containers-helpers.js";
+import { INSTALL, NAME, addRun, drive, fullId, harness, hold, makeRoot, oldName } from "./containers-helpers.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const FAR = () => String(Date.now() + 3_600_000);
-const label = (extra: Record<string, string> = {}) => ({ "scf.install": INSTALL, "scf.deadline": FAR(), ...extra });
+/** The labels of a run container (#1512): this install, the run (r1 unless told) and a deadline. */
+const label = (run = "r1", extra: Record<string, string> = {}) => ({ "scf.install": INSTALL, "scf.run": run, "scf.deadline": FAR(), ...extra });
 const live: ReturnType<typeof harness>[] = [];
 afterEach(() => {
   for (const h of live.splice(0)) for (const r of h.st.runs.values()) if (r.timer) clearTimeout(r.timer);
@@ -42,7 +43,7 @@ describe("sweepContainers", () => {
     h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label() });
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(false);
-    expect(rmCalls(h)).toEqual([["rm", "-f", "-v", NAME]]);
+    expect(rmCalls(h)).toEqual([["rm", "-f", "-v", fullId("r")]]); // by the id the label lookup gave
     expect(h.events.map((e) => e.kind)).toContain("orphan-removed");
     expect(existsSync(join(h.runDir, "container"))).toBe(false);
     expect(existsSync(join(h.runDir, "workspace"))).toBe(true);
@@ -56,7 +57,7 @@ describe("sweepContainers", () => {
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(true);
     expect(rmCalls(h)).toEqual([]);
-    expect(h.st.runs.get("r1")?.armedId).toBe("r");
+    expect(h.st.runs.get("r1")?.armedId).toBe(fullId("r"));
     expect(existsSync(join(h.runDir, "container"))).toBe(true);
   });
 
@@ -84,7 +85,7 @@ describe("sweepContainers", () => {
     const h = make();
     const dir = addRun(h, "w1", { status: "waiting" });
     writeFileSync(join(dir, "workspace", "keep.txt"), "x");
-    h.mem.boxes.set(containerName(INSTALL, "w1"), { id: "w", status: "running", labels: label() });
+    h.mem.boxes.set(containerName(INSTALL, "w1"), { id: "w", status: "running", labels: label("w1") });
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.size).toBe(0);
     expect(existsSync(join(dir, "container"))).toBe(false);
@@ -100,8 +101,8 @@ describe("sweepContainers", () => {
     const dir = addRun(h, "l2");
     rmSync(join(dir, "container"), { recursive: true });
     symlinkSync(outside, join(dir, "container"));
-    h.mem.boxes.set(containerName(INSTALL, "linked"), { id: "a", status: "running", labels: label() });
-    h.mem.boxes.set(containerName(INSTALL, "l2"), { id: "b", status: "running", labels: label() });
+    h.mem.boxes.set(containerName(INSTALL, "linked"), { id: "a", status: "running", labels: label("linked") });
+    h.mem.boxes.set(containerName(INSTALL, "l2"), { id: "b", status: "running", labels: label("l2") });
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.size).toBe(0);
     expect(existsSync(join(outside, "secret.txt"))).toBe(true);
@@ -109,7 +110,7 @@ describe("sweepContainers", () => {
 
   it("removes the container of a run that is gone", async () => {
     const h = make();
-    h.mem.boxes.set(containerName(INSTALL, "nope"), { id: "n", status: "running", labels: label() });
+    h.mem.boxes.set(containerName(INSTALL, "nope"), { id: "n", status: "running", labels: label("nope") });
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.size).toBe(0);
   });
@@ -131,7 +132,7 @@ describe("sweepContainers", () => {
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(true);
     expect(h.logs.join("\n")).toMatch(/could not remove the container of run r1/);
-    expect(h.st.runs.get("r1")?.armedId).toBe("r");
+    expect(h.st.runs.get("r1")?.armedId).toBe(fullId("r"));
     mkdirSync(join(h.runDir, "container", "requests"), { recursive: true });
     h.mem.fail.delete("rm");
     await sweepContainers(h.o, h.st);
@@ -171,7 +172,7 @@ describe("sweepContainers", () => {
       }
     };
     const many = Array.from({ length: SWEEP_PARALLEL * 3 }, (_, i) => `n${i}`);
-    for (const id of many) h.mem.boxes.set(containerName(INSTALL, id), { id, status: "running", labels: label() });
+    for (const id of many) h.mem.boxes.set(containerName(INSTALL, id), { id, status: "running", labels: label(id) });
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.size).toBe(0);
     expect(most).toBeGreaterThan(1);
@@ -195,7 +196,7 @@ describe("sweepContainers", () => {
 });
 
 describe("the proxies and run networks of the sweep (#1468)", () => {
-  const PROXY = `${NAME}.egress`;
+  const PROXY = `${NAME}-proxy`;
   const EGRESS_NET = `scf-${INSTALL.slice(0, 12)}.egress`;
   const net = (labels: Record<string, string> = {}) => ({
     internal: true,
@@ -274,10 +275,61 @@ describe("the proxies and run networks of the sweep (#1468)", () => {
   it("keeps everything when the container cannot be read", async () => {
     const h = make();
     leftover(h);
-    h.mem.fail.add("inspect");
+    const inner = h.o.docker;
+    // the look at this run's containers (the filter has its run label) fails; the listing of the whole install works
+    h.o.docker = async (args, t, s, i) =>
+      args[0] === "ps" && args.includes("label=scf.run=r1") ? { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon", timedOut: false } : inner(args, t, s, i);
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(PROXY)).toBe(true);
     expect(h.mem.networks.has(NAME)).toBe(true);
+  });
+
+  it("removes the container, the proxy and the network of an old name (#1512) of a run that is not driven", async () => {
+    const h = make();
+    const old = oldName("r1");
+    h.mem.boxes.set(`${old}.egress`, { id: "p", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.role": "egress" }, networks: [old] });
+    h.mem.boxes.set(old, { id: "r", status: "running", labels: label(), networks: [old] });
+    h.mem.networks.set(old, net());
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.mem.networks.has(old)).toBe(false);
+    expect(h.mem.calls.filter((c) => c[0] === "rm").map((c) => c.at(-1)).sort((a, b) => (a ?? "").localeCompare(b ?? ""))).toEqual([fullId("p"), fullId("r")].sort((a, b) => a.localeCompare(b)));
+  });
+
+  it("keeps the old-named container of a driven run, and arms its timer", async () => {
+    const h = make();
+    const old = oldName("r1");
+    h.mem.boxes.set(old, { id: "r", status: "running", labels: label() });
+    drive(h.runDir);
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.has(old)).toBe(true);
+    expect(rmCalls(h)).toEqual([]);
+    expect(h.st.runs.get("r1")?.armedId).toBe(fullId("r"));
+  });
+
+  it("removes the old-named objects of a run with a 128-character id", async () => {
+    const h = make();
+    const runId = "x".repeat(128);
+    const old = oldName(runId);
+    expect(old.length).toBe(145);
+    h.mem.boxes.set(`${old}.egress`, { id: "p", status: "running", labels: { "scf.install": INSTALL, "scf.run": runId, "scf.role": "egress" }, networks: [old] });
+    h.mem.boxes.set(old, { id: "r", status: "running", labels: label(runId), networks: [old] });
+    h.mem.networks.set(old, net({ "scf.run": runId }));
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.size).toBe(0);
+    expect(h.mem.networks.has(old)).toBe(false);
+  });
+
+  it("never touches another install's proxy or network of the same run id", async () => {
+    const h = make();
+    const other = "f".repeat(32);
+    h.mem.boxes.set("theirs-proxy", { id: "tp", status: "running", labels: { "scf.install": other, "scf.run": "r1", "scf.role": "egress" } });
+    h.mem.boxes.set("theirs", { id: "tr", status: "running", labels: { "scf.install": other, "scf.run": "r1" } });
+    h.mem.networks.set("theirs", net({ "scf.install": other }));
+    await sweepContainers(h.o, h.st);
+    expect(h.mem.boxes.size).toBe(2);
+    expect(h.mem.networks.has("theirs")).toBe(true);
+    expect(h.mem.calls.filter((c) => c[0] === "rm" || (c[0] === "network" && c[1] === "rm"))).toEqual([]);
   });
 
   it("logs when the networks cannot be listed, and still cleans a run that has a proxy; a network alone stays for the next sweep", async () => {
@@ -287,9 +339,10 @@ describe("the proxies and run networks of the sweep (#1468)", () => {
     h.mem.fail.add("network ls");
     await sweepContainers(h.o, h.st);
     expect(h.logs.join("\n")).toMatch(/could not list the run networks/);
-    expect(h.mem.boxes.size).toBe(0);
-    expect(h.mem.networks.has(NAME)).toBe(false);
+    expect(h.mem.boxes.size).toBe(0); // the proxy is found by its label with `ps`
+    expect(h.mem.networks.has(NAME)).toBe(true); // networks are found with `network ls`, which fails: the next sweep removes it
     expect(h.mem.networks.has(`scf-${INSTALL.slice(0, 12)}-r2`)).toBe(true);
+    expect(h.logs.join("\n")).toMatch(/could not read the network of run r1/);
   });
 });
 
@@ -310,7 +363,7 @@ describe("a run that a restart interrupted, with a step that goes on in its cont
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(true);
     expect(rmCalls(h)).toEqual([]);
-    expect(h.st.runs.get("r1")?.armedId).toBe("r");
+    expect(h.st.runs.get("r1")?.armedId).toBe(fullId("r"));
     expect(existsSync(join(h.runDir, "container"))).toBe(true);
   });
 
@@ -334,7 +387,7 @@ describe("a run that a restart interrupted, with a step that goes on in its cont
     expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(true);
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(true);
-    expect(h.st.runs.get("r1")?.armedId).toBe("r");
+    expect(h.st.runs.get("r1")?.armedId).toBe(fullId("r"));
   });
 
   it("removes the container of an archived run", async () => {
@@ -353,7 +406,7 @@ describe("a run that a restart interrupted, with a step that goes on in its cont
     expect(runAwaitsResume(h.o.runsDir, "r1")).toBe(true);
     await sweepContainers(h.o, h.st);
     expect(h.mem.boxes.has(NAME)).toBe(true);
-    expect(h.st.runs.get("r1")?.armedId).toBe("r"); // armed: the deadline of its label removes it
+    expect(h.st.runs.get("r1")?.armedId).toBe(fullId("r")); // armed: the deadline of its label removes it
   });
 
   it("removes a stopped container of such a run, as for a driven run, and keeps its exchange files", async () => {

@@ -5,7 +5,8 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { containerRequest, fetchRunImageInService } from "../src/containers/client.js";
-import { containerName } from "../src/containers/args.js";
+import { listArgs, networkListArgs } from "../src/containers/args.js";
+import { containerName } from "../src/containers/names.js";
 import { containersCommand } from "../src/containers/command.js";
 import { baseRunImage } from "../src/containers/run-image.js";
 import { startContainerService } from "../src/containers/service.js";
@@ -24,10 +25,10 @@ describe("start-up", () => {
 
   it("removes stopped and overdue containers, and keeps the others until their label deadline", async () => {
     const h = harness(root, { minuteMs: 20, now: () => 10_000 }, { max_minutes: 5 });
-    const label = (deadline: number) => ({ "scf.install": INSTALL, "scf.deadline": String(deadline) });
-    h.mem.boxes.set(containerName(INSTALL, "gone"), { id: "g", status: "exited", labels: label(99_999_999) });
-    h.mem.boxes.set(containerName(INSTALL, "late"), { id: "l", status: "running", labels: label(5_000) });
-    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label(10_050) });
+    const label = (run: string, deadline: number) => ({ "scf.install": INSTALL, "scf.run": run, "scf.deadline": String(deadline) });
+    h.mem.boxes.set(containerName(INSTALL, "gone"), { id: "g", status: "exited", labels: label("gone", 99_999_999) });
+    h.mem.boxes.set(containerName(INSTALL, "late"), { id: "l", status: "running", labels: label("late", 5_000) });
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: label("r1", 10_050) });
     drive(h.runDir);
     drive(addRun(h, "late"));
     const svc = await startContainerService(h.o);
@@ -45,7 +46,7 @@ describe("start-up", () => {
 
   it("answers no request before the containers are reconciled", async () => {
     const h = harness(root);
-    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": String(Date.now() + 60_000) } });
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.deadline": String(Date.now() + 60_000) } });
     drive(h.runDir);
     const list = hold(h.mem, "ps");
     const starting = startContainerService(h.o);
@@ -62,7 +63,7 @@ describe("start-up", () => {
 
   it("fails and leaves no socket or lock when a container cannot be read", async () => {
     const h = harness(root);
-    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": "1" } });
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.deadline": "1" } });
     h.mem.fail.add("inspect");
     await expect(startContainerService(h.o)).rejects.toThrow(/Cannot read a container/);
     expect(existsSync(h.o.socketPath)).toBe(false);
@@ -86,7 +87,7 @@ describe("the periodic sweep", () => {
     const h = harness(root, { sweepMs: 1000 });
     const svc = await startContainerService(h.o);
     closers.push(() => svc.close());
-    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": String(Date.now() + 60_000) } });
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.deadline": String(Date.now() + 60_000) } });
     await vi.advanceTimersByTimeAsync(1000);
     await h.waitFor("orphan-removed");
     expect(h.mem.boxes.has(NAME)).toBe(false);
@@ -104,7 +105,7 @@ describe("the periodic sweep", () => {
     await closing;
     h.mem.gate.delete("ps");
     const before = h.mem.calls.filter((c) => c[0] === "ps").length;
-    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": "1" } });
+    h.mem.boxes.set(NAME, { id: "r", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.deadline": "1" } });
     await vi.advanceTimersByTimeAsync(10_000); // well past the next sweep: none may run
     expect(h.mem.calls.filter((c) => c[0] === "ps").length).toBe(before);
     expect(h.mem.boxes.has(NAME)).toBe(true);
@@ -170,8 +171,8 @@ describe("the socket", () => {
     expect(JSON.parse(answer)).toMatchObject({ ok: false });
     expect(h.logs.some((l) => l.startsWith("refused a request"))).toBe(true);
     expect(h.mem.calls).toEqual([
-      ["ps", "-a", "--filter", `label=scf.install=${INSTALL}`, "--format", "{{.Names}}"],
-      ["network", "ls", "--filter", `label=scf.install=${INSTALL}`, "--filter", "label=scf.role=run", "--format", "{{.Name}}"],
+      listArgs(INSTALL),
+      networkListArgs(INSTALL),
       // the sweep of old run images (#1463)
       ["image", "ls", "--no-trunc", "--filter", "reference=scf-run", "--filter", "reference=scf-run-claim", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"],
     ]);

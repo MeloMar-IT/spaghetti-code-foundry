@@ -413,7 +413,10 @@ calls it yet, so runs behave as before. Epic #1238 splits the rest into later pa
   - runs as the user of the service (`--user uid:gid`; root is refused), with `--cap-drop ALL`,
     `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`);
   - has the labels `scf.install=<install id>`, `scf.run=<run id>` and `scf.deadline=<unix ms>`, and the name
-    `scf-<first 12 characters of the install id>-<run id>`;
+    a readable name (`src/containers/names.ts`): `scf-<repository>-<story>-<ending>`, or `scf-<flow>-<ending>` without a
+    story (`scf-run-<ending>` when the flow has no usable name). The ending is the first 6 hex characters of SHA-256 over
+    `<install id>\n<run id>\n<attempt>`; names keep only `a-z0-9` and `-`, at most 24 characters per part. A start tries up
+    to 3 attempts when Docker says the name is taken;
   - has limits only: `--memory` and `--memory-swap` (the same value, so no swap), `--cpus`, and `--pids-limit 512`.
     `--memory-reservation`, `--cpu-shares` and the CPU pinning options are never passed.
   - never has `--privileged`, `--network host` (or `--net`), `--pid host`, `--ipc host`, `--cap-add`, `--device`,
@@ -717,12 +720,12 @@ A run container must not reach the Foundry server or other services on this comp
 API). Its network is therefore not Docker's default.
 
 - **Two networks per install and run.**
-  - The run network `scf-<install12>-<run id>` (`networkCreateArgs`, `runNetworkName`) is created with `--internal` and
+  - The run network has the same name as the run container (`networkCreateArgs`, `runNetworkName`) and is created with `--internal` and
     `com.docker.network.bridge.inhibit_ipv4=true`, so it has no route out and no gateway address on the host. The
     labels are `scf.install`, `scf.run` and `scf.role=run`. The run container joins only this network.
   - The egress network `scf-<install12>.egress` (`egressNetworkCreateArgs`, one per install) is a normal bridge with
     `enable_icc=false`, so the proxies of different runs cannot talk to each other. Its label is `scf.role=egress`.
-- **The proxy.** A container `scf-<install12>-<run id>.egress` (`egressArgs`) runs `tools/containers/egress-proxy.mjs`
+- **The proxy.** A container named as the run container plus `-proxy` (`egressArgs`) runs `tools/containers/egress-proxy.mjs`
   from the read-only tools mount, with the same hardening as the run container (non-root, `--cap-drop ALL`,
   `no-new-privileges`, `--read-only`, a 16 MiB `/tmp`, 256 MiB, 0.5 CPU, 64 processes). It is created on the run network
   with the alias `scf-egress` (`EGRESS_ALIAS`, port 3128) and then connected to the egress network. It starts with the
@@ -743,10 +746,11 @@ API). Its network is therefore not Docker's default.
   attempt created, and nothing else: a network that was already there and is not this install's, or a proxy with another
   install's or run's labels, is never removed. A network create is re-inspected once, because a race may have made it.
 - **Stop, expiry and failure.** Stop, the deadline timer, a failed run start and a failed credential write remove the
-  proxy, then the run network. A running run container whose proxy is gone is rebuilt, so its steps get a proxy again.
+  proxy, then the run network. Objects are found by the labels `scf.install` and `scf.run` and removed by ID; a stop with
+  no container still removes the proxy and the network. A running run container whose proxy is gone is rebuilt, so its steps get a proxy again.
 - **Crash leftovers.** The sweep (#1454) lists the proxies (`scf.role=egress`) and the run networks (`scf.role=run`) with
-  this install's label, and removes those of runs that are not active, as for containers. The sweep does not treat a
-  proxy's name `<run name>.egress` as a run container. A failed `network ls` is logged; runs that still have a proxy are cleaned,
+  this install's label, and removes those of runs that are not active, as for containers. Old-named objects
+  (`scf-<install12>-<run id>`, and `.egress` for a proxy) are found by name and cleaned the same way. A failed `network ls` is logged; runs that still have a proxy are cleaned,
   and a network with no proxy is left for the next sweep.
 - **Steps.** A step in a run container gets the proxy variables for `scf-egress:3128` (`proxyEnv` in
   `src/engine/egress.ts`), with an empty `NO_PROXY`, so no step reaches a host outside the list directly. The
