@@ -2,13 +2,16 @@
 // The docker calls are in memory (tests/containers-helpers.ts); no process, no network.
 import { rmSync } from "node:fs";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { INSTALL, NAME, harness, makeRoot, type Harness, type Net } from "./containers-helpers.js";
+import { INSTALL, NAME, fullId, harness, makeRoot, type Harness, type Net } from "./containers-helpers.js";
+import { containerName } from "../src/containers/names.js";
 import { waitForProxy } from "../src/containers/network.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
-const PROXY = `${NAME}.egress`;
+const PROXY = `${NAME}-proxy`;
+/** The full id of the box with this name now (the service acts on ids). */
+const idOf = (h: Harness, name: string): string => fullId(h.mem.boxes.get(name)?.id ?? "");
 const EGRESS_NET = `scf-${INSTALL.slice(0, 12)}.egress`;
 const make = (over = {}): Harness => harness(root, { proxyReadyMs: 20, proxyPollMs: 1, ...over });
 const runNet = (over: Partial<Net> = {}): Net => ({
@@ -120,37 +123,45 @@ describe("a failure leaves nothing that this attempt made", () => {
     nothingLeft(h);
   });
 
-  it("keeps a network that is not the helper's own, and starts nothing", async () => {
-    const cases: [string, Net][] = [
-      ["not internal", runNet({ internal: false })],
-      ["another install", runNet({ labels: { "scf.install": "f".repeat(32), "scf.run": "r1" } })],
-      ["no inhibit_ipv4", runNet({ options: {} })],
-      ["another run label", runNet({ labels: { "scf.install": INSTALL, "scf.run": "r2" } })],
-    ];
-    for (const [, net] of cases) {
-      const h = make();
-      h.mem.networks.set(NAME, net);
-      const answer = await h.req({ op: "start", runId: "r1" });
-      expect(answer).toMatchObject({ ok: false, error: expect.stringMatching(/not the helper's own/) });
-      expect(h.mem.calls.some((c) => c[0] === "run")).toBe(false);
-      expect(h.mem.calls.some((c) => c[0] === "network" && c[1] === "rm")).toBe(false);
-      expect(h.mem.networks.get(NAME)).toBe(net);
-      expect(h.mem.boxes.size).toBe(0);
-    }
+  const foreign: [string, Net][] = [
+    ["not internal", runNet({ internal: false })],
+    ["another install", runNet({ labels: { "scf.install": "f".repeat(32), "scf.run": "r1" } })],
+    ["no inhibit_ipv4", runNet({ options: {} })],
+    ["another run label", runNet({ labels: { "scf.install": INSTALL, "scf.run": "r2" } })],
+  ];
+  it.each(foreign)("keeps a network that is not the helper's own (%s) and starts under the next name", async (_what, net) => {
+    const h = make();
+    h.mem.networks.set(NAME, net);
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.calls.some((c) => c[0] === "network" && c[1] === "rm")).toBe(false);
+    expect(h.mem.networks.get(NAME)).toBe(net); // never changed or removed
+    const made = [...h.mem.boxes.keys()].filter((n) => !n.endsWith("-proxy"));
+    expect(made).toHaveLength(1);
+    expect(made[0]).not.toBe(NAME);
+    expect(h.mem.networks.has(made[0] ?? "")).toBe(true);
   });
 
-  it("does not remove a proxy that carries another install's labels", async () => {
+  it("refuses the start after three names that are taken by networks that are not the helper's own", async () => {
     const h = make();
-    h.mem.boxes.set(PROXY, { id: "x", status: "running", labels: { "scf.install": "f".repeat(32), "scf.run": "r1" } });
-    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: false });
-    expect(h.mem.boxes.has(PROXY)).toBe(true);
-    expect(h.mem.calls.filter((c) => c[0] === "rm")).toEqual([]);
-    expect(h.mem.networks.has(NAME)).toBe(false); // the network this attempt made went
+    for (const attempt of [0, 1, 2]) h.mem.networks.set(containerName(INSTALL, "r1", {}, attempt), runNet({ internal: false }));
+    expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: false, error: expect.stringMatching(/not the helper's own/) });
+    expect(h.mem.calls.some((c) => c[0] === "run" || (c[0] === "network" && c[1] === "rm"))).toBe(false);
+    expect(h.mem.networks.size).toBe(4); // the three of others and the egress network
+    expect(h.mem.boxes.size).toBe(0);
+  });
+
+  it("does not remove a proxy that carries another install's labels; the start goes on under the next name", async () => {
+    const h = make();
+    h.mem.boxes.set(PROXY, { id: "x", status: "running", labels: { "scf.install": "f".repeat(32), "scf.run": "r1", "scf.role": "egress" } });
+    expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
+    expect(h.mem.boxes.get(PROXY)?.id).toBe("x");
+    expect(h.mem.calls.filter((c) => c[0] === "rm" && (c.at(-1) === PROXY || c.at(-1) === fullId("x")))).toEqual([]);
+    expect(h.mem.networks.has(NAME)).toBe(false); // the network of the first attempt went
   });
 
   it("removes a stale proxy of this install and run, and starts again", async () => {
     const h = make();
-    h.mem.boxes.set(PROXY, { id: "old", status: "exited", labels: { "scf.install": INSTALL, "scf.run": "r1" } });
+    h.mem.boxes.set(PROXY, { id: "old", status: "exited", labels: { "scf.install": INSTALL, "scf.run": "r1", "scf.role": "egress" } });
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     expect(h.mem.boxes.get(PROXY)?.id).not.toBe("old");
   });
@@ -175,7 +186,7 @@ describe("the readiness wait is bounded by elapsed time (#1468)", () => {
       if (slowCalls) clock += timeoutMs;
       return { code: 0, stdout: args[0] === "logs" ? answers.logs : answers.status, stderr: "", timedOut: false };
     };
-    const opts = { installId: INSTALL, runId: "r1", readyMs, pollMs, now: () => clock, wait: async (ms: number) => void (clock += ms) };
+    const opts = { proxy: PROXY, readyMs, pollMs, now: () => clock, wait: async (ms: number) => void (clock += ms) };
     return { run: () => waitForProxy(call, opts), elapsed: () => clock, timeouts };
   };
 
@@ -212,13 +223,13 @@ describe("a transient docker error on the proxy's state (#1468)", () => {
     expect(await h.req({ op: "start", runId: "r1" })).toEqual({ ok: true, state: "running" });
     const inner = h.o.docker;
     h.o.docker = async (args, t, s, i) =>
-      args[0] === "inspect" && args.at(-1) === PROXY && args.includes("{{.State.Status}}")
+      args[0] === "inspect" && args.at(-1) === idOf(h, PROXY) && args.includes("{{.State.Status}}")
         ? { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon", timedOut: false }
         : inner(args, t, s, i);
     const answer = await h.req({ op: "start", runId: "r1" });
     expect(answer).toMatchObject({ ok: false });
     expect(h.mem.boxes.has(NAME)).toBe(true);
-    expect(h.mem.calls.some((c) => c[0] === "rm" && c.at(-1) === NAME)).toBe(false);
+    expect(h.mem.calls.some((c) => c[0] === "rm")).toBe(false);
     expect(h.mem.boxes.has(PROXY)).toBe(true);
   });
 
@@ -227,7 +238,7 @@ describe("a transient docker error on the proxy's state (#1468)", () => {
     await h.req({ op: "start", runId: "r1" });
     const inner = h.o.docker;
     h.o.docker = async (args, t, s, i) =>
-      args[0] === "inspect" && args.at(-1) === PROXY ? { code: 1, stdout: "", stderr: "", timedOut: true } : inner(args, t, s, i);
+      args[0] === "inspect" && args.at(-1) === idOf(h, PROXY) ? { code: 1, stdout: "", stderr: "", timedOut: true } : inner(args, t, s, i);
     expect(await h.req({ op: "start", runId: "r1" })).toMatchObject({ ok: false });
     expect(h.mem.boxes.has(NAME)).toBe(true);
   });

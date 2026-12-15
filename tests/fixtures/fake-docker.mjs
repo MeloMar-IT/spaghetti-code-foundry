@@ -48,6 +48,19 @@ const labelsOf = (args) => {
   return labels;
 };
 const after = (flag) => argv[argv.indexOf(flag) + 1] ?? "";
+// ids and names (#1512): a container's full id is a 64-character hex id (a short seeded id is hashed); a network's id is the hash of its name.
+// Every command that takes a container or a network accepts the id or the name.
+const fullId = (id) => (/^[a-f0-9]{64}$/.test(id) ? id : createHash("sha256").update(`box:${id}`).digest("hex"));
+const netIdOf = (name) => createHash("sha256").update(`net:${name}`).digest("hex");
+const boxName = (st, ref) => (st.boxes[ref] ? ref : Object.keys(st.boxes).find((n) => fullId(st.boxes[n].id) === ref));
+const netName = (st, ref) => (st.networks[ref] ? ref : Object.keys(st.networks).find((n) => netIdOf(n) === ref));
+const filtersOf = (args) =>
+  args.flatMap((a, i) => {
+    if (args[i - 1] !== "--filter" || !a.startsWith("label=")) return [];
+    const kv = a.slice("label=".length);
+    const eq = kv.indexOf("=");
+    return [[kv.slice(0, eq), kv.slice(eq + 1)]];
+  });
 
 const cmd = argv[0];
 if (env.FAKE_DOCKER_FAIL === cmd) fail("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?");
@@ -67,29 +80,31 @@ if (cmd === "run" || cmd === "create") {
   state.boxes[name] = { id, status: cmd === "run" ? "running" : "created", labels: labelsOf(argv), networks: net ? [net] : [], image: argv[argv.indexOf("--entrypoint") + 2] };
   save(state);
   if (cmd === "run" && env.FAKE_DOCKER_FAIL_AFTER === "run") fail("context deadline exceeded");
-  process.stdout.write(`${id}\n`);
+  process.stdout.write(`${fullId(id)}\n`);
 } else if (cmd === "start") {
-  if (!state.boxes[last]) fail(`Error: No such container: ${last}`);
-  state.boxes[last].status = "running";
+  const target = boxName(state, last);
+  if (!target) fail(`Error: No such container: ${last}`);
+  state.boxes[target].status = "running";
   save(state);
   process.stdout.write(`${last}\n`);
 } else if (cmd === "rm") {
-  delete state.boxes[last];
+  const target = boxName(state, last);
+  if (!target) fail(`Error: No such container: ${last}`);
+  delete state.boxes[target];
   save(state);
 } else if (cmd === "inspect") {
-  const box = state.boxes[last];
+  const box = state.boxes[boxName(state, last) ?? ""];
   if (!box) fail(`error: no such object: ${last}`); // as Docker 29 writes it
   const format = after("--format");
   if (format === "{{.Image}}") process.stdout.write(`${box.image?.startsWith("sha256:") ? box.image : imageIdOf(box.image ?? "")}\n`);
-  else if (format.includes(".Id")) process.stdout.write(`${box.id} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);
-  else if (format.includes("scf.install")) process.stdout.write(`${box.labels["scf.install"] ?? ""} ${box.labels["scf.run"] ?? ""} ${box.status}\n`);
+  else if (format.includes(".Id")) process.stdout.write(`${fullId(box.id)} ${box.status} ${box.labels["scf.deadline"] ?? ""} ${box.exitCode ?? 0} ${box.oomKilled === true}\n`);
   else process.stdout.write(`${box.status}\n`);
 } else if (cmd === "exec") {
   const name = argv[argv.indexOf("--user") + 2];
   const at = argv.findIndex((a) => a === "step" || a === "cancel" || a === "credentials");
   const mode = argv[at];
   const stepId = argv[at + 1];
-  const box = state.boxes[name];
+  const box = state.boxes[boxName(state, name) ?? ""];
   if (!box || box.status !== "running") fail(`Error response from daemon: No such container: ${name}`);
   if (mode === "cancel") {
     writeFileSync(`${stateFile}.cancel.${stepId}`, "");
@@ -99,24 +114,26 @@ if (cmd === "run" || cmd === "create") {
     // a bounded wait, so a test that forgets its release does not hang
     for (let i = 0; hold && i < 1000 && !existsSync(hold); i++) {
       if (existsSync(`${stateFile}.cancel.${stepId}`)) process.exit(143);
-      const now = load().boxes[name];
+      const reloaded = load();
+      const now = reloaded.boxes[boxName(reloaded, name) ?? ""];
       if (!now || now.status !== "running") process.exit(137);
       await new Promise((r) => setTimeout(r, 20));
     }
     process.exit(Number.parseInt(env.FAKE_DOCKER_EXEC_CODE ?? "0", 10));
   }
 } else if (cmd === "logs") {
-  if (!state.boxes[last]) fail(`Error: No such container: ${last}`);
-  if (last.endsWith(".egress")) process.stdout.write("listening 3128\n");
+  const logged = state.boxes[boxName(state, last) ?? ""];
+  if (!logged) fail(`Error: No such container: ${last}`);
+  if (logged.labels["scf.role"] === "egress") process.stdout.write("listening 3128\n");
   else {
     const n = Number.parseInt(after("--tail"), 10);
     for (let i = 1; i <= n; i++) process.stdout.write(`line ${i}\n`);
   }
 } else if (cmd === "ps") {
-  const filter = after("--filter");
-  const want = filter.replace(/^label=/, "");
+  // `ps -a --no-trunc --filter label=k=v … --format "<id> <names> <run label> <role label>"`: every filter must match
+  const wanted = filtersOf(argv);
   for (const [name, box] of Object.entries(state.boxes)) {
-    if (want === "" || `scf.install=${box.labels["scf.install"]}` === want) process.stdout.write(`${name}\n`);
+    if (wanted.every(([k, v]) => box.labels[k] === v)) process.stdout.write(`${fullId(box.id)} ${name} ${box.labels["scf.run"] ?? ""} ${box.labels["scf.role"] ?? ""}\n`);
   }
 } else if (cmd === "network") {
   const sub = argv[1];
@@ -132,24 +149,25 @@ if (cmd === "run" || cmd === "create") {
     save(state);
     process.stdout.write(`${last}\n`);
   } else if (sub === "inspect") {
-    const n = state.networks[last];
+    const n = state.networks[netName(state, last) ?? ""];
     if (!n) fail(`Error: No such network: ${last}`);
     process.stdout.write(`${n.internal} ${n.driver} ${n.labels["scf.install"] ?? ""} ${n.labels["scf.run"] ?? ""} ${n.options["com.docker.network.bridge.inhibit_ipv4"] ?? ""} ${n.options["com.docker.network.bridge.enable_icc"] ?? ""}\n`);
   } else if (sub === "connect") {
-    const box = state.boxes[last];
+    const box = state.boxes[boxName(state, last) ?? ""];
     if (!state.networks[argv[2]]) fail(`Error response from daemon: network ${argv[2]} not found`);
     if (!box) fail(`Error: No such container: ${last}`);
     box.networks = [...(box.networks ?? []), argv[2]];
     save(state);
   } else if (sub === "rm") {
-    if (!state.networks[last]) fail(`Error: No such network: ${last}`);
-    if (Object.values(state.boxes).some((b) => (b.networks ?? []).includes(last))) fail(`Error response from daemon: network ${last} has active endpoints`);
-    delete state.networks[last];
+    const target = netName(state, last);
+    if (!target) fail(`Error: No such network: ${last}`);
+    if (Object.values(state.boxes).some((b) => (b.networks ?? []).includes(target))) fail(`Error response from daemon: network ${last} has active endpoints`);
+    delete state.networks[target];
     save(state);
   } else if (sub === "ls") {
-    const wanted = argv.flatMap((a, i) => (argv[i - 1] === "--filter" ? [a.replace(/^label=/, "")] : []));
+    const wanted = filtersOf(argv);
     for (const [name, n] of Object.entries(state.networks)) {
-      if (wanted.every((w) => n.labels[w.split("=")[0]] === w.slice(w.indexOf("=") + 1))) process.stdout.write(`${name}\n`);
+      if (wanted.every(([k, v]) => n.labels[k] === v)) process.stdout.write(`${netIdOf(name)} ${name} ${n.labels["scf.run"] ?? ""}\n`);
     }
   } else fail(`unknown command network ${sub}`);
 } else if (cmd === "image" && argv[1] === "inspect") {

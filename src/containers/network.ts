@@ -1,18 +1,19 @@
 import {
   type CheckedMount,
+  type Listed,
+  type RunNames,
   checkNetworkInspect,
   egressArgs,
-  egressName,
   egressNetworkCreateArgs,
   egressNetworkName,
+  listArgs,
   networkConnectArgs,
   networkCreateArgs,
   networkInspectArgs,
   networkListArgs,
   networkRmArgs,
-  proxyLabelsArgs,
+  parseListed,
   proxyLogsArgs,
-  runNetworkName,
   startContainerArgs,
   statusArgs,
   stopArgs,
@@ -24,6 +25,9 @@ import type { DockerResult } from "./service.js";
  * The network of a run container (#1468): an internal network of its own with no gateway address on the host, and a proxy container
  * on it that reaches the outside through the install's egress network. This file holds the life of both: make and check, wait until
  * the proxy listens, remove, and sweep what a crash left behind. Every argument comes from `args.ts`.
+ *
+ * Objects that already exist are found by their labels (`scf.install`, `scf.run`) and used by their Docker id, never by a name (#1512):
+ * a name can change owner, an id cannot. Only an object that was just made by name is looked at by name.
  */
 
 export type DockerCall = (args: string[], timeoutMs: number) => Promise<DockerResult>;
@@ -38,17 +42,36 @@ const cut = (s: string): string => s.trim().slice(0, MAX_ERROR_CHARS);
 export const notFound = (stderr: string): boolean => /No such|not found/i.test(stderr);
 const failed = (r: DockerResult): boolean => r.code !== 0 || r.timedOut;
 const why = (r: DockerResult): string => (r.timedOut ? "docker did not answer in time" : cut(r.stderr));
+/** Docker's answer to a `create` or `run` with a name that is taken. */
+export const nameTaken = (stderr: string): boolean => /already in use|Conflict/i.test(stderr);
+const byId = (a: Listed, b: Listed): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/** The containers and proxies of one run of this install, found by their labels; or the reason that Docker could not tell. */
+export async function findRunObjects(call: DockerCall, installId: string, runId: string): Promise<{ containers: Listed[]; proxies: Listed[] } | { error: string }> {
+  const r = await call(listArgs(installId, runId), OP_MS);
+  if (failed(r)) return { error: why(r) };
+  const all = parseListed(r.stdout).filter((l) => l.runId === runId).sort(byId);
+  return { containers: all.filter((l) => l.role === "run"), proxies: all.filter((l) => l.role === "egress") };
+}
+
+/** The networks of one run of this install, found by their labels. */
+export async function findRunNetworks(call: DockerCall, installId: string, runId: string): Promise<Listed[] | { error: string }> {
+  const r = await call(networkListArgs(installId, runId), OP_MS);
+  if (failed(r)) return { error: why(r) };
+  return parseListed(r.stdout).filter((l) => l.runId === runId).sort(byId);
+}
 
 type Net = { kind: "absent" } | { kind: "found"; stdout: string } | { kind: "error"; why: string };
 
-async function inspectNet(call: DockerCall, name: string): Promise<Net> {
-  const r = await call(networkInspectArgs(name), OP_MS);
+async function inspectNet(call: DockerCall, ref: string): Promise<Net> {
+  const r = await call(networkInspectArgs(ref), OP_MS);
   if (!failed(r)) return { kind: "found", stdout: r.stdout };
   if (!r.timedOut && notFound(r.stderr)) return { kind: "absent" };
   return { kind: "error", why: why(r) };
 }
 
-type Ensured = { error: string } | { created: boolean };
+/** `clash`: a network of the wanted name exists and is not the helper's own, so another name can be tried. */
+type Ensured = { error: string; clash?: true } | { created: boolean };
 
 /** Makes the network when it is missing, then checks what is there (also when someone else made it in between). */
 async function ensureNetwork(call: DockerCall, name: string, create: string[], ok: (stdout: string) => boolean, text: string): Promise<Ensured> {
@@ -61,70 +84,76 @@ async function ensureNetwork(call: DockerCall, name: string, create: string[], o
     if (net.kind === "absent") return { error: `${text} could not be made${failed(c) ? `: ${why(c)}` : ""}` };
   }
   if (net.kind === "error") return { error: `${text} could not be read: ${net.why}` };
-  if (!ok(net.stdout)) return { error: `a network with the name of ${text} exists and is not the helper's own` };
+  if (!ok(net.stdout)) return { error: `a network with the name of ${text} exists and is not the helper's own`, clash: true };
   return { created };
 }
 
 export const ensureEgressNetwork = (call: DockerCall, installId: string): Promise<Ensured> =>
   ensureNetwork(call, egressNetworkName(installId), egressNetworkCreateArgs(installId), (out) => checkNetworkInspect(out, { installId, internal: false }), "the egress network");
 
-export const ensureRunNetwork = (call: DockerCall, installId: string, runId: string): Promise<Ensured> =>
-  ensureNetwork(call, runNetworkName(installId, runId), networkCreateArgs(installId, runId), (out) => checkNetworkInspect(out, { installId, runId, internal: true }), "the run network");
+export const ensureRunNetwork = (call: DockerCall, installId: string, runId: string, network: string): Promise<Ensured> =>
+  ensureNetwork(call, network, networkCreateArgs(installId, runId, network), (out) => checkNetworkInspect(out, { installId, runId, internal: true }), "the run network");
 
-/** The state of a proxy container: absent, ours (this install and this run) or someone else's. */
-async function proxyState(call: DockerCall, installId: string, runId: string): Promise<"absent" | "ours" | "foreign" | "unknown"> {
-  const r = await call(proxyLabelsArgs(egressName(installId, runId)), OP_MS);
-  if (failed(r)) return !r.timedOut && notFound(r.stderr) ? "absent" : "unknown";
-  const [install, run] = r.stdout.trim().split(" ");
-  return install === installId && run === runId ? "ours" : "foreign";
+/** Removes the proxies that were listed (by id). True when they are gone. */
+async function removeListedProxies(call: DockerCall, proxies: readonly Listed[], runId: string, log: (line: string) => void): Promise<boolean> {
+  let all = true;
+  for (const p of proxies) {
+    const rm = await call(stopArgs(p.id), OP_MS);
+    if (!failed(rm) || (!rm.timedOut && notFound(rm.stderr))) continue;
+    log(`could not remove the proxy of run ${runId}`);
+    all = false;
+  }
+  return all;
 }
 
-/** Removes the run's proxy when it carries this install's labels. True when it is gone (or was never there or never ours). */
-async function removeProxy(call: DockerCall, installId: string, runId: string, log: (line: string) => void): Promise<boolean> {
-  const state = await proxyState(call, installId, runId);
-  if (state === "absent" || state === "foreign") return true;
-  if (state === "unknown") {
+/** Removes every proxy of the run that carries this install's labels. True when none is left (or none was there). */
+export async function removeProxies(call: DockerCall, installId: string, runId: string, log: (line: string) => void): Promise<boolean> {
+  const found = await findRunObjects(call, installId, runId);
+  if ("error" in found) {
     log(`could not read the proxy of run ${runId}`);
     return false;
   }
-  const rm = await call(stopArgs(egressName(installId, runId)), OP_MS);
-  if (!failed(rm) || (!rm.timedOut && notFound(rm.stderr))) return true;
-  log(`could not remove the proxy of run ${runId}`);
-  return false;
+  return removeListedProxies(call, found.proxies, runId, log);
 }
 
-/** Removes the run's network when it carries this install's label. */
-async function removeNetwork(call: DockerCall, installId: string, runId: string, log: (line: string) => void): Promise<boolean> {
-  const name = runNetworkName(installId, runId);
-  const net = await inspectNet(call, name);
+/** Removes a network by its id or its fresh name, when it carries this install's label (the inspect is the check). */
+async function removeNetwork(call: DockerCall, installId: string, ref: string, runId: string, log: (line: string) => void): Promise<boolean> {
+  const net = await inspectNet(call, ref);
   if (net.kind === "absent") return true;
   if (net.kind === "error") {
     log(`could not read the network of run ${runId}`);
     return false;
   }
   if (net.stdout.split(" ")[2] !== installId) return true; // not this install's: never touched
-  const rm = await call(networkRmArgs(name), OP_MS);
+  const rm = await call(networkRmArgs(ref), OP_MS);
   if (!failed(rm) || (!rm.timedOut && notFound(rm.stderr))) return true;
   log(`could not remove the network of run ${runId}`);
   return false;
 }
 
-/** Removes the proxy and the network of a run (the proxy first: a network with a member cannot go). True when both are gone. */
+/** Removes the proxies and the networks of a run (the proxies first: a network with a member cannot go). True when all are gone. */
 export async function removeRunNetwork(call: DockerCall, installId: string, runId: string, log: (line: string) => void): Promise<boolean> {
-  const proxy = await removeProxy(call, installId, runId, log);
-  if (!proxy) return false;
-  return removeNetwork(call, installId, runId, log);
+  if (!(await removeProxies(call, installId, runId, log))) return false;
+  const nets = await findRunNetworks(call, installId, runId);
+  if ("error" in nets) {
+    log(`could not read the network of run ${runId}`);
+    return false;
+  }
+  let all = true;
+  for (const n of nets) if (!(await removeNetwork(call, installId, n.id, runId, log))) all = false;
+  return all;
 }
 
-/** The cleanup of a start that did not finish: the proxy this attempt made, and the network only when this attempt made it. */
-export async function undoPrepared(call: DockerCall, installId: string, runId: string, networkCreated: boolean, log: (line: string) => void): Promise<void> {
-  const proxy = await removeProxy(call, installId, runId, log);
-  if (proxy && networkCreated) await removeNetwork(call, installId, runId, log);
+/** The cleanup of a start that did not finish: the proxies of the run, and the network of this attempt only when this attempt made it. */
+export async function undoPrepared(call: DockerCall, installId: string, runId: string, network: string, networkCreated: boolean, log: (line: string) => void): Promise<void> {
+  const proxy = await removeProxies(call, installId, runId, log);
+  if (proxy && networkCreated) await removeNetwork(call, installId, network, runId, log);
 }
 
 export interface PrepareOptions {
   installId: string;
   runId: string;
+  names: RunNames;
   image: string;
   uid: number;
   gid: number;
@@ -142,8 +171,8 @@ export interface PrepareOptions {
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface ReadyOptions {
-  installId: string;
-  runId: string;
+  /** The name of the proxy that was just made. */
+  proxy: string;
   signal?: AbortSignal;
   readyMs?: number;
   pollMs?: number;
@@ -157,7 +186,7 @@ export interface ReadyOptions {
  * the time left, so a slow Docker cannot stretch the wait. Returns an error text, or undefined when the proxy is ready.
  */
 export async function waitForProxy(call: DockerCall, o: ReadyOptions): Promise<string | undefined> {
-  const name = egressName(o.installId, o.runId);
+  const name = o.proxy;
   const pause = o.pollMs ?? PROXY_POLL_MS;
   const now = o.now ?? Date.now;
   const wait = o.wait ?? sleep;
@@ -179,31 +208,32 @@ export async function waitForProxy(call: DockerCall, o: ReadyOptions): Promise<s
 /**
  * Makes the run's network and its proxy, and waits until the proxy listens: the egress network (made or checked), the run network
  * (made or checked), the proxy (`create`, connected to the egress network, `start`). On any failure it removes what this attempt
- * made. A network that already has the run's name and is not the helper's own is refused and never removed; a proxy with labels
- * that are not this install's is never removed.
+ * made. A network that already has the run's name and is not the helper's own is refused and never removed (`clash`: another name can
+ * be tried); proxies are found by their labels, so one of another install is never removed.
  */
-export async function prepareRunNetwork(call: DockerCall, o: PrepareOptions): Promise<{ network: string; networkCreated: boolean } | { error: string }> {
-  const { installId, runId, log } = o;
-  const proxyArgs = egressArgs({ installId, runId, image: o.image, uid: o.uid, gid: o.gid, tools: o.tools, hosts: o.hosts }); // refuses before anything is made
-  const refuse = (text: string): { error: string } => ({ error: `the run network could not be made: ${cut(text)}` });
-  const proxy = egressName(installId, runId);
-  // a proxy of an earlier attempt: removed when it is this install's and this run's, otherwise it stays (and its name blocks the create)
-  const stale = await proxyState(call, installId, runId);
-  if (stale === "ours" && !(await removeProxy(call, installId, runId, log))) return refuse("the proxy of an earlier start could not be removed");
-  if (stale === "unknown") return refuse("the proxy of an earlier start could not be read");
+export async function prepareRunNetwork(call: DockerCall, o: PrepareOptions): Promise<{ network: string; networkCreated: boolean } | { error: string; clash?: true }> {
+  const { installId, runId, log, names } = o;
+  const proxyArgs = egressArgs({ installId, runId, names, image: o.image, uid: o.uid, gid: o.gid, tools: o.tools, hosts: o.hosts }); // refuses before anything is made
+  const refuse = (text: string, clash = false): { error: string; clash?: true } => ({ error: `the run network could not be made: ${cut(text)}`, ...(clash ? { clash: true as const } : {}) });
+  const proxy = names.proxy;
+  // proxies of an earlier attempt: removed by their labels (this install's, this run's)
+  const stale = await findRunObjects(call, installId, runId);
+  if ("error" in stale) return refuse("the proxy of an earlier start could not be read");
+  if (!(await removeListedProxies(call, stale.proxies, runId, log))) return refuse("the proxy of an earlier start could not be removed");
   const egress = await ensureEgressNetwork(call, installId);
   if ("error" in egress) return refuse(egress.error);
-  const net = await ensureRunNetwork(call, installId, runId);
-  if ("error" in net) return refuse(net.error); // nothing of this attempt exists yet; a network that failed the check stays
-  const network = runNetworkName(installId, runId);
+  const net = await ensureRunNetwork(call, installId, runId, names.network);
+  if ("error" in net) return refuse(net.error, net.clash === true); // nothing of this attempt exists yet; a network that failed the check stays
   let problem: string | undefined;
   let proxyMade = false;
+  let clash = false;
   try {
     const create = await call(proxyArgs, OP_MS);
     if (failed(create)) {
-      // the outcome of a timed-out create is not known: the proxy goes when it is ours
+      // the outcome of a timed-out create is not known: the proxies of the run go (by label)
       problem = why(create);
       proxyMade = create.timedOut;
+      clash = !create.timedOut && nameTaken(create.stderr);
     } else {
       proxyMade = true;
       const connect = await call(networkConnectArgs(egressNetworkName(installId), proxy), OP_MS);
@@ -211,18 +241,18 @@ export async function prepareRunNetwork(call: DockerCall, o: PrepareOptions): Pr
       else {
         const start = await call(startContainerArgs(proxy), OP_MS);
         if (failed(start)) problem = why(start);
-        else problem = await waitForProxy(call, o);
+        else problem = await waitForProxy(call, { proxy, ...(o.signal ? { signal: o.signal } : {}), ...(o.readyMs !== undefined ? { readyMs: o.readyMs } : {}), ...(o.pollMs !== undefined ? { pollMs: o.pollMs } : {}), ...(o.now ? { now: o.now } : {}), ...(o.wait ? { wait: o.wait } : {}) });
       }
     }
   } catch (e) {
     problem = e instanceof Error ? e.message : "the proxy could not be started";
   }
   if (problem !== undefined) {
-    if (proxyMade) await removeProxy(call, installId, runId, log);
-    if (net.created) await removeNetwork(call, installId, runId, log);
-    return refuse(problem);
+    if (proxyMade) await removeProxies(call, installId, runId, log);
+    if (net.created) await removeNetwork(call, installId, names.network, runId, log);
+    return refuse(problem, clash);
   }
-  return { network, networkCreated: net.created };
+  return { network: names.network, networkCreated: net.created };
 }
 
 export type RunState = "gone" | "present" | "unknown";
@@ -242,13 +272,7 @@ export async function sweepRunNetworks(
   const ids = new Set(proxyRuns);
   const list = await call(networkListArgs(o.installId), OP_MS);
   if (failed(list)) o.log(`could not list the run networks: ${why(list)}`);
-  else {
-    const prefix = `scf-${o.installId.slice(0, 12)}-`;
-    for (const line of list.stdout.split("\n")) {
-      const name = line.trim();
-      if (name.startsWith(prefix) && name.length > prefix.length) ids.add(name.slice(prefix.length));
-    }
-  }
+  else for (const n of parseListed(list.stdout)) ids.add(n.runId);
   for (const runId of ids) {
     await onQueue(runId, async () => {
       try {

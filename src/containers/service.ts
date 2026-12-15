@@ -11,10 +11,11 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, containerName, checkToolsArgs, credentialsArgs, detailArgs, egressName, listArgs, logsArgs, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, type Listed, OBJECT_ID_RE, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
 import { type KeptDockerExec, keeperFileOf } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
-import { type DockerCall, type RunState as NetworkRunState, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
+import { NAME_ATTEMPTS, runNameParts, runNames } from "./names.js";
+import { type DockerCall, type RunState as NetworkRunState, findRunObjects, nameTaken, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
 import { sweepRunImages } from "./image-sweep.js";
 import { TOOLS_UNCHECKED, containerImageRefusal, imageMissingText, releaseVersion, runImageOf, storedRunImage, toolMissingText, versionMismatchText } from "./run-image.js";
@@ -149,13 +150,33 @@ function dockerError(r: DockerResult): ContainerResponse {
   return refuse(r.timedOut ? "docker did not answer in time" : `docker failed: ${r.stderr}`);
 }
 
+/** The run's objects, found by the labels of this install and this run (#1512): never by a name. */
+type RunObjects = { containers: Listed[]; proxy?: Listed } | { response: ContainerResponse };
+
+async function findRun(o: ServiceOptions, st: ServiceState, runId: string): Promise<RunObjects> {
+  const f = await findRunObjects(callOf(o, st), o.installId, runId);
+  if ("error" in f) return { response: refuse(`docker failed: ${f.error}`) };
+  const proxy = f.proxies[0];
+  return { containers: f.containers, ...(proxy ? { proxy } : {}) };
+}
+
+/** Removes the containers that carry this install's and this run's labels, by their ids. Nothing is removed when the lookup fails (the deadline label and the sweep take over). */
+async function removeLabelled(o: ServiceOptions, st: ServiceState, runId: string): Promise<void> {
+  const found = await findRun(o, st, runId);
+  if ("response" in found) {
+    o.log(`could not look for the containers of run ${runId}`);
+    return;
+  }
+  for (const c of found.containers) await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+}
+
 type Found = { kind: "found"; id: string; status: string; deadline: number | undefined; exitCode: number | undefined; oomKilled: boolean } | { kind: "absent" } | { kind: "error"; response: ContainerResponse };
 
 /** `docker inspect` of a name that does not exist. The capital differs between Docker versions (29 says "no such object"). */
 const NO_SUCH_OBJECT = /no such object/i;
 
-async function inspect(o: ServiceOptions, st: ServiceState, name: string): Promise<Found> {
-  const r = await run(st, o, detailArgs(name), OP_TIMEOUT_MS);
+async function inspect(o: ServiceOptions, st: ServiceState, ref: string): Promise<Found> {
+  const r = await run(st, o, detailArgs(ref), OP_TIMEOUT_MS);
   if (r.code !== 0 || r.timedOut) return !r.timedOut && NO_SUCH_OBJECT.test(r.stderr) ? { kind: "absent" } : { kind: "error", response: dockerError(r) };
   const [id, status, label, code, oom] = r.stdout.trim().split(" ");
   if (!id || !status) return { kind: "error", response: refuse("docker gave an answer that is not understood") };
@@ -215,29 +236,29 @@ function disarm(st: ServiceState, runId: string): void {
 }
 
 /** Arms the timer that removes the container with this id when its deadline passes. */
-function arm(o: ServiceOptions, st: ServiceState, runId: string, name: string, id: string, deadline: number, attempt = 1): void {
+function arm(o: ServiceOptions, st: ServiceState, runId: string, id: string, deadline: number, attempt = 1): void {
   const r = runState(st, runId);
   if (r.timer) clearTimeout(r.timer);
   r.armedId = id;
   const now = o.now ?? Date.now;
   const delay = attempt === 1 ? Math.max(0, Math.min(deadline - now(), MAX_TIMER_MS)) : (o.retryMs ?? 30_000);
   const timer = setTimeout(() => {
-    void enqueue(st, runId, () => expire(o, st, runId, name, id, deadline, attempt), true).catch(() => undefined);
+    void enqueue(st, runId, () => expire(o, st, runId, id, deadline, attempt), true).catch(() => undefined);
   }, delay);
   timer.unref();
   r.timer = timer;
 }
 
-async function expire(o: ServiceOptions, st: ServiceState, runId: string, name: string, id: string, deadline: number, attempt: number): Promise<ContainerResponse> {
+async function expire(o: ServiceOptions, st: ServiceState, runId: string, id: string, deadline: number, attempt: number): Promise<ContainerResponse> {
   if (runState(st, runId).armedId !== id) return ok(); // stopped or replaced meanwhile
-  const found = await inspect(o, st, name);
+  const found = await inspect(o, st, id);
   if (found.kind === "absent" || (found.kind === "found" && found.id !== id)) {
     disarm(st, runId);
     o.onEvent?.({ kind: "expiry-skipped", runId });
     return ok();
   }
   if (found.kind === "found") {
-    const r = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+    const r = await run(st, o, stopArgs(id), OP_TIMEOUT_MS);
     if (r.code === 0 && !r.timedOut) {
       disarm(st, runId);
       forgetSteps(o, st, runId);
@@ -254,7 +275,7 @@ async function expire(o: ServiceOptions, st: ServiceState, runId: string, name: 
     o.onEvent?.({ kind: "expiry-failed", runId });
     return refuse("expiry failed");
   }
-  arm(o, st, runId, name, id, deadline, attempt + 1);
+  arm(o, st, runId, id, deadline, attempt + 1);
   return ok();
 }
 
@@ -274,22 +295,30 @@ const CREDENTIALS_FAILED = "the credentials could not be given to the run contai
  * fails or times out, the container is removed; the timer is disarmed only after Docker confirms the removal (otherwise expiry
  * removes it). The answer is a fixed text: what Docker said is not repeated.
  */
-async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: string, name: string, credentials: RunCredential[] | undefined, networkCreated: boolean): Promise<ContainerResponse | undefined> {
+async function giveCredentials(o: ServiceOptions, st: ServiceState, runId: string, id: string, credentials: RunCredential[] | undefined, undo: Undo): Promise<ContainerResponse | undefined> {
   if (!credentials || credentials.length === 0) return undefined;
-  const args = credentialsArgs(o.installId, runId, o.uid ?? 0, o.gid ?? 0);
+  const args = credentialsArgs(id, o.uid ?? 0, o.gid ?? 0);
   const r = await run(st, o, args, OP_TIMEOUT_MS, JSON.stringify(credentials));
   if (r.code === 0 && !r.timedOut) return undefined;
-  await removeStarted(o, st, runId, name, networkCreated);
+  await removeStarted(o, st, runId, id, undo);
   o.log(`could not give the credentials to the container of run ${runId}`);
   return refuse(CREDENTIALS_FAILED);
 }
 
-/** Removes a container that must not run (a failed credentials write or tools check), with its proxy and, when this start made it, its network. */
-async function removeStarted(o: ServiceOptions, st: ServiceState, runId: string, name: string, networkCreated: boolean): Promise<void> {
-  const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+/**
+ * What a refused start takes back besides the container: the proxy, and the network of this start when this start made it
+ * (`created`). `undefined`: the container was there before this start, so the proxy and every network of the run go.
+ */
+type Undo = { network: string; created: boolean } | undefined;
+
+/** Removes a container that must not run (a failed credentials write or tools check), by its id, with its proxy and its network. */
+async function removeStarted(o: ServiceOptions, st: ServiceState, runId: string, id: string, undo: Undo): Promise<void> {
+  const rm = await run(st, o, stopArgs(id), OP_TIMEOUT_MS);
   if (rm.code === 0 && !rm.timedOut) {
     disarm(st, runId);
-    await undoPrepared(callOf(o, st), o.installId, runId, networkCreated, o.log); // the proxy goes with the container; the network when this start made it
+    const call = callOf(o, st);
+    if (undo) await undoPrepared(call, o.installId, runId, undo.network, undo.created, o.log); // the proxy goes with the container; the network when this start made it
+    else await removeRunNetwork(call, o.installId, runId, o.log);
   }
 }
 
@@ -299,9 +328,9 @@ async function removeStarted(o: ServiceOptions, st: ServiceState, runId: string,
  * server's own list. Any other outcome is a fixed "could not be checked". What the container wrote is never repeated.
  * The container is removed on every refusal.
  */
-async function checkRunTools(o: ServiceOptions, st: ServiceState, runId: string, name: string, required: RunTool[] | undefined, networkCreated: boolean): Promise<ContainerResponse | undefined> {
+async function checkRunTools(o: ServiceOptions, st: ServiceState, runId: string, id: string, required: RunTool[] | undefined, undo: Undo): Promise<ContainerResponse | undefined> {
   if (!required || required.length === 0) return undefined;
-  const r = await run(st, o, checkToolsArgs(o.installId, runId, required, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
+  const r = await run(st, o, checkToolsArgs(id, required, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
   if (r.code === 0 && !r.timedOut) return undefined;
   let text = TOOLS_UNCHECKED;
   if (r.code === 1 && !r.timedOut) {
@@ -309,7 +338,7 @@ async function checkRunTools(o: ServiceOptions, st: ServiceState, runId: string,
     const valid: readonly string[] = required;
     if (lines.length > 0 && lines.every((l) => valid.includes(l))) text = toolMissingText(required.filter((t) => lines.includes(t)));
   }
-  await removeStarted(o, st, runId, name, networkCreated);
+  await removeStarted(o, st, runId, id, undo);
   o.log(`run ${runId}: ${text}`);
   return refuse(text);
 }
@@ -320,8 +349,9 @@ const PROXY_DOWN_STATES = new Set(["created", "exited", "dead", "paused", "resta
  * The state of the run's proxy (#1468). `down` only when Docker says the proxy is absent or stopped; a failed or timed-out
  * answer is `unknown`, and then the run container is left as it is (a transient Docker error must not end a running run).
  */
-async function proxyState(o: ServiceOptions, st: ServiceState, runId: string): Promise<"running" | "down" | "unknown"> {
-  const r = await run(st, o, statusArgs(egressName(o.installId, runId)), OP_TIMEOUT_MS);
+async function proxyState(o: ServiceOptions, st: ServiceState, proxy: Listed | undefined): Promise<"running" | "down" | "unknown"> {
+  if (!proxy) return "down";
+  const r = await run(st, o, statusArgs(proxy.id), OP_TIMEOUT_MS);
   if (r.timedOut) return "unknown";
   if (r.code !== 0) return notFound(r.stderr) ? "down" : "unknown";
   const status = r.stdout.trim();
@@ -330,7 +360,6 @@ async function proxyState(o: ServiceOptions, st: ServiceState, runId: string): P
 }
 
 async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string, requiredTools?: RunTool[], repoImage?: string): Promise<ContainerResponse> {
-  const name = containerName(o.installId, runId);
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
   // the service is a process of its own: after an update it may be older than the server, and must not use another release's image
@@ -339,7 +368,11 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   const hooksDir = o.hooksDir ?? join(o.dataDir, "hooks");
   mkdirSync(hooksDir, { recursive: true });
   const mounts = checkRunMounts({ runDir, dataDir: o.dataDir, runsDir: o.runsDir, runId, toolsDir: o.toolsDir ?? TOOLS_FOLDER, hooksDir });
-  const have = await inspect(o, st, name);
+  // the run's objects, found by the labels of this install and this run (#1512): the names can differ from start to start
+  const existing = await findRun(o, st, runId);
+  if ("response" in existing) return existing.response;
+  const first = existing.containers[0];
+  const have: Found = first ? await inspect(o, st, first.id) : { kind: "absent" };
   if (have.kind === "error") return have.response;
   const now = o.now ?? Date.now;
   const cfg = o.config();
@@ -352,19 +385,21 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     return refuse(notAllowedText(repoPin.ref));
   }
   if (have.kind === "found") {
-    const proxy = have.status === "running" ? await proxyState(o, st, runId) : "down";
+    const proxy = have.status === "running" ? await proxyState(o, st, existing.proxy) : "down";
     if (proxy === "unknown") return refuse("the state of the run's proxy could not be read; the run container is left as it is");
     if (proxy === "running") {
-      if (runState(st, runId).armedId !== have.id) arm(o, st, runId, name, have.id, have.deadline ?? now(), 1);
+      if (runState(st, runId).armedId !== have.id) arm(o, st, runId, have.id, have.deadline ?? now(), 1);
       // a running container is checked again: nothing proves that an earlier check of these tools passed
-      const failed = (await giveCredentials(o, st, runId, name, credentials, true)) ?? (await checkRunTools(o, st, runId, name, requiredTools, true));
+      const failed = (await giveCredentials(o, st, runId, have.id, credentials, undefined)) ?? (await checkRunTools(o, st, runId, have.id, requiredTools, undefined));
       if (failed) return failed;
       const base = repoPin && serverVersion !== undefined ? await readPinBase(o, st, runId, repoPin, own) : undefined;
       return { ok: true, state: "running", ...(base ? { imageBase: base } : {}) };
     }
     disarm(st, runId);
-    const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
-    if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
+    for (const c of existing.containers) {
+      const rm = await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+      if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
+    }
     forgetSteps(o, st, runId);
   }
   const chosen = await imageForStart(o, st, runId, runDir, cfg, own, repoImage, serverVersion !== undefined);
@@ -377,62 +412,79 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   if (!hosts || hosts.length === 0) o.log(`run ${runId}: no hosts were given, so the run's proxy allows nothing`);
   const call = callOf(o, st);
   // the run's own network and its proxy, ready before the run container starts; a failure has removed what it made
-  const prepared = await prepareRunNetwork(call, {
-    installId: o.installId,
-    runId,
-    image: chosen.image,
-    uid: o.uid ?? 0,
-    gid: o.gid ?? 0,
-    tools,
-    hosts: hosts ?? [],
-    log: o.log,
-    signal: st.controller.signal,
-    ...(o.proxyReadyMs !== undefined ? { readyMs: o.proxyReadyMs } : {}),
-    ...(o.proxyPollMs !== undefined ? { pollMs: o.proxyPollMs } : {}),
-  });
-  if ("error" in prepared) return refuse(prepared.error);
-  const args = startArgs({
-    installId: o.installId,
-    runId,
-    network: prepared.network,
-    image: chosen.image,
-    uid: o.uid ?? 0,
-    gid: o.gid ?? 0,
-    limits: { memoryMb: cfg.memory_mb, cpus: cfg.cpus, maxMinutes: cfg.max_minutes },
-    deadline,
-    mounts,
-    docker: docker === true,
-  });
-  const r = await run(st, o, args, START_TIMEOUT_MS);
-  if (r.code !== 0 || r.timedOut) {
-    // the outcome of `run` is not known: remove what may exist, so a retry cannot leave two or one without a deadline
-    const left = await inspect(o, st, name);
-    if (left.kind !== "absent") await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
-    await undoPrepared(call, o.installId, runId, prepared.networkCreated, o.log);
-    return dockerError(r);
+  // the names are made from the run's own record; Docker may say that one is taken (another run or install with the same ending),
+  // and then the next ending is tried. What a failed attempt made is removed; the object that holds the name is never touched
+  const parts = runNameParts(runDir);
+  let made: { id: string; undo: { network: string; created: boolean } } | undefined;
+  let refusal: ContainerResponse | undefined;
+  for (let attempt = 0; attempt < NAME_ATTEMPTS && !made; attempt++) {
+    const names = runNames(o.installId, runId, parts, attempt);
+    const prepared = await prepareRunNetwork(call, {
+      installId: o.installId,
+      runId,
+      names,
+      image: chosen.image,
+      uid: o.uid ?? 0,
+      gid: o.gid ?? 0,
+      tools,
+      hosts: hosts ?? [],
+      log: o.log,
+      signal: st.controller.signal,
+      ...(o.proxyReadyMs !== undefined ? { readyMs: o.proxyReadyMs } : {}),
+      ...(o.proxyPollMs !== undefined ? { pollMs: o.proxyPollMs } : {}),
+    });
+    if ("error" in prepared) {
+      refusal = refuse(prepared.error);
+      if (prepared.clash === true) continue;
+      return refusal;
+    }
+    const undo = { network: prepared.network, created: prepared.networkCreated };
+    const args = startArgs({
+      installId: o.installId,
+      runId,
+      names,
+      image: chosen.image,
+      uid: o.uid ?? 0,
+      gid: o.gid ?? 0,
+      limits: { memoryMb: cfg.memory_mb, cpus: cfg.cpus, maxMinutes: cfg.max_minutes },
+      deadline,
+      mounts,
+      docker: docker === true,
+    });
+    const r = await run(st, o, args, START_TIMEOUT_MS);
+    if (r.code === 0 && !r.timedOut) {
+      made = { id: r.stdout.trim().split("\n").pop() ?? "", undo };
+      continue;
+    }
+    // the outcome of `run` is not known: remove what may exist (found by the labels, so never another install's container with this name)
+    await removeLabelled(o, st, runId);
+    await undoPrepared(call, o.installId, runId, undo.network, undo.created, o.log);
+    refusal = dockerError(r);
+    if (r.timedOut || !nameTaken(r.stderr)) return refusal;
   }
-  let id = r.stdout.trim().split("\n").pop() ?? "";
+  if (!made) return refusal ?? refuse("a free name for the run container was not found");
+  const { undo } = made;
+  let id = OBJECT_ID_RE.test(made.id) ? made.id : "";
   if (!id) {
-    const made = await inspect(o, st, name);
-    id = made.kind === "found" ? made.id : "";
+    const again = await findRun(o, st, runId);
+    id = "response" in again ? "" : (again.containers[0]?.id ?? "");
   }
   if (!id) return refuse("docker did not tell the id of the container");
   // #1462: the id of the image Docker used. Without it the run could not be pinned, so the start fails and what it made is removed
   let usedId: string | undefined;
   if (serverVersion !== undefined) {
-    usedId = await usedImageId(o, st, name);
+    usedId = await usedImageId(o, st, id);
     if (usedId === undefined) {
       o.log(`could not read the image of the container of run ${runId}; the start is undone`);
-      const left = await inspect(o, st, name);
-      if (left.kind !== "absent") await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
-      await undoPrepared(call, o.installId, runId, prepared.networkCreated, o.log);
+      await removeLabelled(o, st, runId);
+      await undoPrepared(call, o.installId, runId, undo.network, undo.created, o.log);
       return refuse("the image of the run container could not be read");
     }
   }
-  arm(o, st, runId, name, id, deadline);
-  const failed = await giveCredentials(o, st, runId, name, credentials, prepared.networkCreated);
+  arm(o, st, runId, id, deadline);
+  const failed = await giveCredentials(o, st, runId, id, credentials, undo);
   if (failed) return failed;
-  const unchecked = await checkRunTools(o, st, runId, name, requiredTools, prepared.networkCreated);
+  const unchecked = await checkRunTools(o, st, runId, id, requiredTools, undo);
   if (unchecked) return unchecked;
   // the ids only (a fixed, checked pattern), never a value
   o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}${requiredTools?.length ? `, checked ${requiredTools.join(", ")}` : ""}`);
@@ -531,15 +583,19 @@ async function repoImageForStart(o: ServiceOptions, st: ServiceState, runId: str
 }
 
 /** The id of the image a container uses, only when Docker answers with a well-formed one. */
-async function usedImageId(o: ServiceOptions, st: ServiceState, name: string): Promise<string | undefined> {
-  const r = await run(st, o, containerImageArgs(name), OP_TIMEOUT_MS);
+async function usedImageId(o: ServiceOptions, st: ServiceState, ref: string): Promise<string | undefined> {
+  const r = await run(st, o, containerImageArgs(ref), OP_TIMEOUT_MS);
   if (r.timedOut || r.code !== 0) return undefined;
   const id = r.stdout.trim();
   return IMAGE_ID_RE.test(id) ? id : undefined;
 }
 
 async function status(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
-  const found = await inspect(o, st, containerName(o.installId, runId));
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  const first = listed.containers[0];
+  if (!first) return { ok: true, state: "absent" };
+  const found = await inspect(o, st, first.id);
   if (found.kind === "absent") return { ok: true, state: "absent" };
   if (found.kind === "error") return found.response;
   const oom = found.oomKilled ? { oomKilled: true as const } : {};
@@ -634,13 +690,16 @@ function forgetSteps(o: ServiceOptions, st: ServiceState, runId: string): void {
  * `step`, `cancel` and `stop` still answer while the step runs. When the exec ends, the code Docker reported is stored.
  */
 async function execStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): Promise<ContainerResponse> {
-  const name = containerName(o.installId, runId);
   const key = stepKey(runId, stepId);
   if (st.steps.has(key) || readStepRecord(o, runId, stepId)) return refuse("this step was already started");
-  const found = await inspect(o, st, name);
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  const first = listed.containers[0];
+  if (!first) return refuse("the run container is not running");
+  const found = await inspect(o, st, first.id);
   if (found.kind === "error") return found.response;
   if (found.kind === "absent" || found.status !== "running") return refuse("the run container is not running");
-  const args = stepExecArgs(o.installId, runId, stepId, o.uid ?? 0, o.gid ?? 0);
+  const args = stepExecArgs(first.id, stepId, o.uid ?? 0, o.gid ?? 0);
   try {
     writeStepRecord(o, runId, stepId, { v: 1, state: "running" });
   } catch {
@@ -717,14 +776,22 @@ async function cancelStep(o: ServiceOptions, st: ServiceState, runId: string, st
   const live = st.steps.get(stepKey(runId, stepId));
   if (live?.finished !== undefined) return ok();
   if (!live && readStepRecord(o, runId, stepId)?.state !== "running") return ok();
-  const r = await run(st, o, stepCancelArgs(o.installId, runId, stepId, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  const first = listed.containers[0];
+  if (!first) return refuse("the run container is not running");
+  const r = await run(st, o, stepCancelArgs(first.id, stepId, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
   return r.code === 0 && !r.timedOut ? ok() : refuse("the step could not be told to stop");
 }
 
 async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
-  const r = await run(st, o, stopArgs(containerName(o.installId, runId)), OP_TIMEOUT_MS);
-  // the timer stays armed until Docker confirms the removal: a failed removal is still enforced by expiry
-  if (r.code !== 0 || r.timedOut) return dockerError(r);
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  for (const c of listed.containers) {
+    const r = await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+    // the timer stays armed until Docker confirms the removal: a failed removal is still enforced by expiry
+    if (r.code !== 0 || r.timedOut) return dockerError(r);
+  }
   disarm(st, runId);
   forgetSteps(o, st, runId);
   cacheOf(o, st).release(runId);
@@ -734,7 +801,11 @@ async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise
 }
 
 async function logs(o: ServiceOptions, st: ServiceState, runId: string, lines: number): Promise<ContainerResponse> {
-  const r = await run(st, o, logsArgs(containerName(o.installId, runId), lines), OP_TIMEOUT_MS);
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  const first = listed.containers[0];
+  if (!first) return refuse("the run container is not running");
+  const r = await run(st, o, logsArgs(first.id, lines), OP_TIMEOUT_MS);
   if (r.code !== 0 || r.timedOut) return dockerError(r);
   const text = r.stdout + r.stderr;
   return { ok: true, logs: text.length > MAX_LOG_BYTES ? text.slice(text.length - MAX_LOG_BYTES) : text };
@@ -806,8 +877,8 @@ function removeExchangeFolder(o: ServiceOptions, runId: string): void {
 }
 
 /** The check of one container, run on its run's queue. Returns an error text for a container that cannot be read. */
-async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name: string, now: number, keep: Set<string>): Promise<string | undefined> {
-  const found = await inspect(o, st, name);
+async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, ref: string, now: number, keep: Set<string>): Promise<string | undefined> {
+  const found = await inspect(o, st, ref);
   if (found.kind === "absent") return undefined;
   if (found.kind === "error") {
     keep.add(runId);
@@ -818,12 +889,12 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name
   if (driven) {
     if (found.status === "running") {
       // the deadline of the label stays; one that is past (or missing) makes the timer fire at once and remove it, with retries
-      if (runState(st, runId).armedId !== found.id) arm(o, st, runId, name, found.id, found.deadline ?? now);
+      if (runState(st, runId).armedId !== found.id) arm(o, st, runId, found.id, found.deadline ?? now);
       keep.add(runId);
       return undefined;
     }
     // the engine may still read the result of a stopped container: its exchange folder stays
-    const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+    const rm = await run(st, o, stopArgs(ref), OP_TIMEOUT_MS);
     if (rm.code !== 0 || rm.timedOut) {
       o.log(`could not remove the stopped container of run ${runId}`);
       keep.add(runId);
@@ -831,7 +902,7 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name
     return undefined;
   }
   removeExchangeFolder(o, runId);
-  const rm = await run(st, o, stopArgs(name), OP_TIMEOUT_MS);
+  const rm = await run(st, o, stopArgs(ref), OP_TIMEOUT_MS);
   if (rm.code === 0 && !rm.timedOut) {
     disarm(st, runId);
     forgetSteps(o, st, runId);
@@ -842,7 +913,7 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name
   o.log(`could not remove the container of run ${runId}`);
   keep.add(runId);
   // still there: its deadline removes it in the end, and the next sweep tries again
-  if (found.status === "running" && runState(st, runId).armedId !== found.id) arm(o, st, runId, name, found.id, found.deadline ?? now);
+  if (found.status === "running" && runState(st, runId).armedId !== found.id) arm(o, st, runId, found.id, found.deadline ?? now);
   return undefined;
 }
 
@@ -853,27 +924,27 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, name
 export async function sweepContainers(o: ServiceOptions, st: ServiceState, atStart = false): Promise<void> {
   const list = await run(st, o, listArgs(o.installId), OP_TIMEOUT_MS);
   if (list.code !== 0 || list.timedOut) throw new Error(`Cannot list the containers: ${cut(list.timedOut ? "docker did not answer in time" : list.stderr)}`);
-  const prefix = `scf-${o.installId.slice(0, 12)}-`;
   const now = (o.now ?? Date.now)();
   const keep = new Set<string>(); // runs whose container may still exist: their cache folder stays
   const errors: { runId: string; error: string }[] = [];
-  const all = list.stdout.split("\n").map((l) => l.trim()).filter((l) => l.startsWith(prefix));
-  // a proxy (`<container>.egress`, #1468) is not a run container: it is dealt with by the network sweep below
-  const proxySuffix = ".egress";
-  const proxyRuns = all.filter((n) => n.endsWith(proxySuffix)).map((n) => n.slice(prefix.length, n.length - proxySuffix.length));
-  const names = all.filter((n) => !n.endsWith(proxySuffix));
+  // found by the labels of this install (#1512); an entry without a valid `scf.run` label is not a run's and is never touched
+  const all = parseListed(list.stdout);
+  // a proxy (role `egress`, #1468) is not a run container: it is dealt with by the network sweep below
+  const proxyRuns = all.filter((l) => l.role === "egress").map((l) => l.runId);
+  const targets = all.filter((l) => l.role === "run");
   // a bounded pool: at most SWEEP_PARALLEL checks (and docker calls) at once; each still waits for its run's queue
   let next = 0;
   const worker = async (): Promise<void> => {
-    while (next < names.length) {
-      const name = names[next++] ?? "";
-      const runId = name.slice(prefix.length);
+    while (next < targets.length) {
+      const target = targets[next++];
+      if (!target) break;
+      const runId = target.runId;
       await enqueue(
         st,
         runId,
         async () => {
           try {
-            const error = await sweepOne(o, st, runId, name, now, keep);
+            const error = await sweepOne(o, st, runId, target.id, now, keep);
             if (error) errors.push({ runId, error });
           } catch {
             keep.add(runId);
@@ -885,13 +956,14 @@ export async function sweepContainers(o: ServiceOptions, st: ServiceState, atSta
       );
     }
   };
-  await Promise.all(Array.from({ length: Math.min(SWEEP_PARALLEL, names.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(SWEEP_PARALLEL, targets.length) }, worker));
   if (atStart && errors[0]) throw new Error(errors[0].error);
   for (const e of errors) o.log(`could not read the container of run ${e.runId}`);
   // the proxies and networks of runs with no container that are not driven: decided on each run's queue, right before the removal
   const recheck = async (runId: string): Promise<NetworkRunState> => {
-    const found = await inspect(o, st, containerName(o.installId, runId));
-    return found.kind === "absent" ? "gone" : found.kind === "found" ? "present" : "unknown";
+    const found = await findRun(o, st, runId);
+    if ("response" in found) return "unknown";
+    return found.containers.length === 0 ? "gone" : "present";
   };
   await sweepRunNetworks(
     callOf(o, st),

@@ -17,7 +17,7 @@ import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
-import { INSTALL, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
+import { INSTALL, memoryDocker, nameOfRef, type MemoryDocker } from "./containers-helpers.js";
 
 let tmp: string;
 let data: string;
@@ -28,6 +28,8 @@ let requests: ContainerRequest[];
 let runners: Map<string, { stop(): Promise<void>; results: string }>;
 let boxes: Map<string, { opts: Record<string, unknown>; results: string; controllers: Set<AbortController>; running: Set<Promise<number>> }>;
 let stepExecs: string[][];
+/** The `rm` calls (by id) that removed a proxy (#1512): a proxy's name ends with `-proxy`. */
+let proxyRms: Set<string[]>;
 let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
 
 beforeEach(() => {
@@ -41,6 +43,7 @@ beforeEach(() => {
   runners = new Map();
   boxes = new Map();
   stepExecs = [];
+  proxyRms = new Set();
   mem = memoryDocker();
   resetSandboxCache(false); // no OS sandbox here: the container holds the steps
 });
@@ -58,8 +61,10 @@ const mountSource = (args: string[], target: string): string => {
 /** The in-memory docker, but a `run` also starts the step runner on the folders it mounts, and `rm` ends it (as in run-containers.test.ts). */
 function runnerDocker(): DockerExec {
   return async (args, timeoutMs, signal, input) => {
+    // the service acts on ids (#1512): the name of the box is looked up before the command (`rm` takes it away)
+    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? nameOfRef(mem, args[args.length - 1]!) : args[0] === "exec" ? nameOfRef(mem, args[args.indexOf("--user") + 2]!) : "";
+    if (args[0] === "rm" && name.endsWith("-proxy")) proxyRms.add(args);
     const res = await mem.exec(args, timeoutMs, signal, input);
-    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
     const mode = args[0] === "exec" ? args.find((a) => a === "step" || a === "cancel") : undefined;
     if (mode && res.code === 0) {
       const box = boxes.get(name);
@@ -143,8 +148,8 @@ const resume = (client: ContainerClient, over: Record<string, unknown> = {}) => 
 const runJson = () => JSON.parse(readFileSync(join(runsDir, "rc1", "run.json"), "utf8"));
 const liveLog = () => readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
 // the egress container of the run (#1468) is a second `run` and `rm`; only the run container counts here
-const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !c.at(-1)?.endsWith(".egress"))).map((c) => c[0]);
-const runBoxes = () => [...mem.boxes.keys()].filter((n) => !n.endsWith(".egress"));
+const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !proxyRms.has(c))).map((c) => c[0]);
+const runBoxes = () => [...mem.boxes.keys()].filter((n) => !n.endsWith("-proxy"));
 const workspace = () => join(runsDir, "rc1", "workspace");
 const release = () => writeFileSync(join(workspace(), "go"), "");
 

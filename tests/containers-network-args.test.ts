@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  EGRESS_IN_CONTAINER, checkDockerArgs, checkNetworkInspect, checkRunMounts, egressArgs, egressName, egressNetworkCreateArgs, egressNetworkName, networkCreateArgs, networkInspectArgs,
-  networkListArgs, runNetworkName, startArgs, type CheckedMount,
+  EGRESS_IN_CONTAINER, checkDockerArgs, checkNetworkInspect, checkRunMounts, egressArgs, egressNetworkCreateArgs, egressNetworkName, listArgs, networkCreateArgs, networkInspectArgs,
+  networkListArgs, parseListed, startArgs, type CheckedMount,
 } from "../src/containers/args.js";
+import { runNames } from "../src/containers/names.js";
 import { ContainerRequestSchema, MAX_EGRESS_HOSTS, isEgressHost } from "../src/containers/requests.js";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "containers-net-args-")));
@@ -14,7 +15,8 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const INSTALL = "0123456789abcdef0123456789abcdef";
 const I12 = INSTALL.slice(0, 12);
-const NET = `scf-${I12}-r1`;
+const NAMES = runNames(INSTALL, "r1", { repo: "o/claude-factory", issue: "1510" });
+const NET = NAMES.container;
 
 function mounts(): CheckedMount[] {
   const data = join(root, "data");
@@ -26,21 +28,58 @@ function mounts(): CheckedMount[] {
   return checkRunMounts({ runDir, dataDir: data, runsDir: join(data, "runs"), runId: "r1", toolsDir: join(root, "tools"), hooksDir: join(data, "hooks") });
 }
 const tools = (): CheckedMount => mounts().find((m) => m.name === "tools")!;
-const proxy = (over: Record<string, unknown> = {}): string[] => egressArgs({ installId: INSTALL, runId: "r1", image: "node:22-slim", uid: 501, gid: 20, tools: tools(), hosts: ["github.com", "api.anthropic.com:443"], ...over });
+const proxy = (over: Record<string, unknown> = {}): string[] => egressArgs({ installId: INSTALL, runId: "r1", names: NAMES, image: "node:22-slim", uid: 501, gid: 20, tools: tools(), hosts: ["github.com", "api.anthropic.com:443"], ...over });
 
 describe("names", () => {
-  it("names the run network like the container, the proxy with a dot, and the shared network of the install", () => {
-    expect(runNetworkName(INSTALL, "r1")).toBe(NET);
-    expect(egressName(INSTALL, "r1")).toBe(`${NET}.egress`);
+  it("names the run network like the container, the proxy with -proxy, and the shared network of the install", () => {
+    expect(NAMES.network).toBe(NET);
+    expect(NAMES.proxy).toBe(`${NET}-proxy`);
     expect(egressNetworkName(INSTALL)).toBe(`scf-${I12}.egress`);
     expect(() => egressNetworkName("bad install!")).toThrow(/install/);
-    expect(() => runNetworkName(INSTALL, "a/b")).toThrow(/run id/);
+    expect(() => runNames(INSTALL, "a/b")).toThrow(/run id/);
+  });
+});
+
+describe("the label lookups (#1512)", () => {
+  it("lists the containers of a run by the labels of the install and the run, with full ids", () => {
+    expect(listArgs(INSTALL, "r1")).toEqual(["ps", "-a", "--no-trunc", "--filter", `label=scf.install=${INSTALL}`, "--filter", "label=scf.run=r1", "--format", '{{.ID}} {{.Names}} {{.Label "scf.run"}} {{.Label "scf.role"}}']);
+    expect(listArgs(INSTALL)).not.toContain("label=scf.run=r1");
+    expect(() => listArgs(INSTALL, "a b")).toThrow(/run id/);
+    expect(() => listArgs("bad install!")).toThrow(/install/);
+  });
+
+  it("lists the run networks of an install, or of one run, by label", () => {
+    expect(networkListArgs(INSTALL, "r1")).toEqual(["network", "ls", "--no-trunc", "--filter", `label=scf.install=${INSTALL}`, "--filter", "label=scf.run=r1", "--filter", "label=scf.role=run", "--format", '{{.ID}} {{.Name}} {{.Label "scf.run"}}']);
+    expect(networkListArgs(INSTALL).filter((a) => a === "--filter")).toHaveLength(2);
+  });
+
+  const id = (c: string): string => c.repeat(64);
+  it("reads the lines of a list: an empty role is a run container, an old name of 145 characters is kept", () => {
+    const old = `scf-${I12}-${"x".repeat(128)}`;
+    expect(old.length).toBe(145);
+    const out = parseListed([`${id("a")} ${NET} r1 run`, `${id("b")} ${old} ${"x".repeat(128)} `, `${id("c")} ${NET}.egress r1 egress`, `${id("d")} scf-${I12}-r1 r1`, ""].join("\n"));
+    expect(out.map((l) => [l.id[0], l.name.length, l.role])).toEqual([["a", NET.length, "run"], ["b", 145, "run"], ["c", NET.length + 7, "egress"], ["d", 19, "run"]]);
+  });
+
+  it("drops a line with an invalid id, name, run id or role", () => {
+    const bad = [
+      `abc ${NET} r1 run`, // a short id
+      `${id("a")} -rf r1 run`, // a name that starts with a dash
+      `${id("a")} a/b r1 run`, // a slash
+      `${id("a")} ${"n".repeat(201)} r1 run`, // too long
+      `${id("a")} ${NET} a/b run`, // a run id with a slash
+      `${id("a")} ${NET}  run`, // no run label
+      `${id("a")} ${NET} r1 other`, // an unknown role
+      `${id("A")} ${NET} r1 run`, // an id in capitals
+    ];
+    expect(parseListed(bad.join("\n"))).toEqual([]);
   });
 });
 
 describe("the network calls", () => {
   it("makes the run network internal, on the bridge driver, without a host gateway address, and labelled", () => {
-    expect(networkCreateArgs(INSTALL, "r1")).toEqual([
+    expect(() => networkCreateArgs(INSTALL, "r1", "-x")).toThrow(/container name/);
+    expect(networkCreateArgs(INSTALL, "r1", NET)).toEqual([
       "network", "create", "--internal", "--driver", "bridge", "--opt", "com.docker.network.bridge.inhibit_ipv4=true",
       "--label", `scf.install=${INSTALL}`, "--label", "scf.run=r1", "--label", "scf.role=run", NET,
     ]);
@@ -52,8 +91,7 @@ describe("the network calls", () => {
     expect(a).not.toContain("--internal");
   });
 
-  it("lists the run networks of this install by label, and inspects with a fixed format", () => {
-    expect(networkListArgs(INSTALL)).toEqual(["network", "ls", "--filter", `label=scf.install=${INSTALL}`, "--filter", "label=scf.role=run", "--format", "{{.Name}}"]);
+  it("inspects with a fixed format", () => {
     expect(networkInspectArgs(NET).slice(0, 3)).toEqual(["network", "inspect", "--format"]);
     expect(networkInspectArgs(NET).at(-1)).toBe(NET);
   });
@@ -85,7 +123,7 @@ describe("egressArgs", () => {
     const a = proxy();
     const real = realpathSync(join(root, "tools"));
     expect(a).toEqual([
-      "create", "--init", "--name", `${NET}.egress`,
+      "create", "--init", "--name", `${NET}-proxy`,
       "--label", `scf.install=${INSTALL}`, "--label", "scf.run=r1", "--label", "scf.role=egress",
       "--user", "501:20", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
       "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m,mode=1777",
@@ -112,9 +150,9 @@ describe("egressArgs", () => {
 
   it("collapses a duplicate host, and puts a run id like --privileged into names and labels only", () => {
     expect(proxy({ hosts: ["a.com", "a.com"] }).filter((x) => x === "a.com")).toHaveLength(1);
-    const a = proxy({ runId: "--privileged" });
+    const a = proxy({ runId: "--privileged", names: runNames(INSTALL, "--privileged") });
     expect(a).not.toContain("--privileged");
-    expect(a).toContain("scf-0123456789ab---privileged.egress");
+    expect(a).toContain("scf.run=--privileged");
   });
 });
 
@@ -146,9 +184,9 @@ describe("checkDockerArgs", () => {
 
   it("refuses a run container list that carries another network, and a network that is not the run's", () => {
     const m = mounts();
-    const args = (network: string) => startArgs({ installId: INSTALL, runId: "r1", network, image: "node:22-slim", uid: 501, gid: 20, limits: { memoryMb: 512, cpus: 1, maxMinutes: 5 }, deadline: 1_800_000_000_000, mounts: m });
-    expect(() => args("scf-ffffffffffff-r1")).toThrow(/network/);
-    expect(() => args("host")).toThrow(/network/);
+    const args = (network: string) => startArgs({ installId: INSTALL, runId: "r1", names: { container: NET, network, proxy: `${NET}-proxy` }, image: "node:22-slim", uid: 501, gid: 20, limits: { memoryMb: 512, cpus: 1, maxMinutes: 5 }, deadline: 1_800_000_000_000, mounts: m });
+    expect(() => args("scf-ffffffffffff-r1")).toThrow(/belong together/);
+    expect(() => args("host")).toThrow(/belong together/);
   });
 });
 

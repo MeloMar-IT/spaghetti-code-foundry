@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { DOCKER_BLOCK, DOCKER_DATA_IN_CONTAINER, DOCKER_PIDS_LIMIT, FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkCacheMounts, checkRunMounts, checkWorkspaceMount, containerName, credentialsArgs, startArgs, stopArgs, type CheckedMount } from "../src/containers/args.js";
+import { DOCKER_BLOCK, DOCKER_DATA_IN_CONTAINER, DOCKER_PIDS_LIMIT, FORBIDDEN, MOUNTS, PIDS_LIMIT, RUNNER_IN_CONTAINER, checkCacheMounts, checkRunMounts, checkWorkspaceMount, credentialsArgs, startArgs, stopArgs, type CheckedMount } from "../src/containers/args.js";
+import { runNames } from "../src/containers/names.js";
 import { ConfigSchema } from "../src/config.js";
 import { matchItem } from "../src/data/catalogue.js";
 import { SETTING_TEXTS, describeSettings, isCovered } from "../src/settings/describe.js";
@@ -12,7 +13,8 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), "containers-args-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const INSTALL = "0123456789abcdef0123456789abcdef";
-const NET = `scf-${INSTALL.slice(0, 12)}-r1`;
+const NAMES = runNames(INSTALL, "r1", { repo: "MeloMar-IT/claude-factory", issue: "1510", flow: "story" });
+const NET = NAMES.container;
 let n = 0;
 /** A data folder with `runs/<id>/run.json` and, unless told otherwise, a workspace. */
 function makeData(runId = "r1", workspace = true) {
@@ -37,7 +39,7 @@ const mountsOf = (d: ReturnType<typeof makeData>) => [...checkRun(d), ...checkCa
 const check = (d:ReturnType<typeof makeData>, runDir = d.runDir, runId = d.runId) => checkWorkspaceMount({ runDir, dataDir: d.data, runsDir: d.runsDir, runId });
 const limits = { memoryMb: 2048, cpus: 2, maxMinutes: 120 };
 const build = (mounts: CheckedMount[], over: Record<string, unknown> = {}) =>
-  startArgs({ installId: INSTALL, runId: "r1", network: NET, image: "node:22-slim", uid: 501, gid: 20, limits, deadline: 1_800_000_000_000, mounts, ...over });
+  startArgs({ installId: INSTALL, runId: "r1", names: NAMES, image: "node:22-slim", uid: 501, gid: 20, limits, deadline: 1_800_000_000_000, mounts, ...over });
 const pairs = (a: string[], flag: string) => a.flatMap((x, i) => (x === flag ? [a[i + 1]] : []));
 
 describe("startArgs", () => {
@@ -48,8 +50,8 @@ describe("startArgs", () => {
 
   it("builds the whole list from fixed rules", () => {
     expect(args).toEqual([
-      "run", "-d", "--init", "--name", `scf-${INSTALL.slice(0, 12)}-r1`,
-      "--label", `scf.install=${INSTALL}`, "--label", "scf.run=r1", "--label", "scf.deadline=1800000000000",
+      "run", "-d", "--init", "--name", NET,
+      "--label", `scf.install=${INSTALL}`, "--label", "scf.run=r1", "--label", "scf.role=run", "--label", "scf.deadline=1800000000000",
       "--user", "501:20", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
       "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
       "--tmpfs", "/home/scf:rw,nosuid,nodev,size=256m,mode=0700,uid=501,gid=20",
@@ -79,12 +81,23 @@ describe("startArgs", () => {
   });
 
   it("builds the call that writes the credentials from fixed parts, for a user that is not root", () => {
-    const a = credentialsArgs(INSTALL, "r1", 501, 20);
-    expect(a).toEqual(["exec", "-i", "--user", "501:20", `scf-${INSTALL.slice(0, 12)}-r1`, "node", RUNNER_IN_CONTAINER, "credentials", "/scf/secrets"]);
+    const a = credentialsArgs(NET, 501, 20);
+    expect(a).toEqual(["exec", "-i", "--user", "501:20", NET, "node", RUNNER_IN_CONTAINER, "credentials", "/scf/secrets"]);
     expect(a.filter((x) => x === "-e" || x === "--env")).toEqual([]);
-    expect(() => credentialsArgs(INSTALL, "r1", 0, 0)).toThrow(/root/);
-    expect(() => credentialsArgs(INSTALL, "../x", 501, 20)).toThrow(/run id/);
-    expect(() => credentialsArgs("bad install!", "r1", 501, 20)).toThrow(/install/);
+    expect(() => credentialsArgs(NET, 0, 0)).toThrow(/root/);
+    for (const ref of ["--privileged", "-x", "a b", "../x", ""]) expect(() => credentialsArgs(ref, 501, 20), ref).toThrow(/reference/);
+    expect(credentialsArgs("a".repeat(64), 501, 20)[4]).toBe("a".repeat(64)); // a full id is a valid reference
+  });
+
+  it("labels the container as a run container, and takes its name and network from the names of the run", () => {
+    expect(args).toContain("scf.role=run");
+    expect(pairs(args, "--name")).toEqual([NET]);
+    expect(NAMES.network).toBe(NAMES.container);
+    expect(NAMES.proxy).toBe(`${NET}-proxy`);
+    const other = { container: "scf-a-0a0a0a", network: "scf-b-0a0a0a", proxy: "scf-a-0a0a0a-proxy" };
+    expect(() => build(mountsOf(d), { names: other })).toThrow(/belong together/);
+    expect(() => build(mountsOf(d), { names: { container: "-x", network: "-x", proxy: "-x-proxy" } })).toThrow(/container name/);
+    expect(() => build(mountsOf(d), { names: { container: "a".repeat(60), network: "a".repeat(60), proxy: `${"a".repeat(60)}-proxy` } })).toThrow(/container name/);
   });
 
   it("has exactly the seven mounts (four of them read-only), and no forbidden or reserving option", () => {
@@ -100,10 +113,9 @@ describe("startArgs", () => {
 
   it("puts a run id like --privileged into a name and a label, never alone", () => {
     const e = makeData("--privileged");
-    const a = build(mountsOf(e), { runId: "--privileged", network: containerName(INSTALL, "--privileged") });
+    const a = build(mountsOf(e), { runId: "--privileged", names: runNames(INSTALL, "--privileged") });
     expect(a).not.toContain("--privileged");
-    expect(a).toContain("scf-0123456789ab---privileged");
-    expect(containerName(INSTALL, "--privileged")).toBe("scf-0123456789ab---privileged");
+    expect(a).toContain("scf.run=--privileged");
   });
 
   it("refuses bad input", () => {

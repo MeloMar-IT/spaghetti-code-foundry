@@ -19,7 +19,7 @@ import { runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cancelStep, runStep, startStepRunner } from "../tools/containers/step-runner.mjs";
 import { REAL_GIT_DIR } from "./containers-git-box.js";
-import { INSTALL, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
+import { INSTALL, memoryDocker, nameOfRef, type MemoryDocker } from "./containers-helpers.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
 const codexBin = resolve("tests/fixtures/fake-codex.mjs");
@@ -73,8 +73,9 @@ const mountSource = (args: string[], target: string): string => {
 /** The in-memory docker, but a `run` also starts the step runner on the folders it mounts. */
 function runnerDocker(): DockerExec {
   return async (args, timeoutMs, signal, input) => {
+    // the service acts on ids (#1512): the name of the box is looked up before the command (`rm` takes it away)
+    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? nameOfRef(mem, args[args.length - 1]!) : args[0] === "exec" ? nameOfRef(mem, args[args.indexOf("--user") + 2]!) : "";
     const res = await mem.exec(args, timeoutMs, signal, input);
-    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
     const mode = args[0] === "exec" ? args.find((a) => a === "step" || a === "cancel") : undefined;
     if (mode && res.code === 0) {
       const box = boxes.get(name);
