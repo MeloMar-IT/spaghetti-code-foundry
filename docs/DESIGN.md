@@ -797,6 +797,42 @@ API). Its network is therefore not Docker's default.
 - **Not checked.** A real Docker Engine: `docker exec -i` stdin on Docker Desktop for macOS, and the tmpfs options under
   `--read-only`. The threat model is in `docs/THREAT_MODEL.md` ("Run containers (#1238)").
 
+### Run container Codex login (#1514)
+
+- **Decision: closed, API key only.** A Codex step in a run container signs in with `OPENAI_API_KEY` or `CODEX_API_KEY`
+  (or an AI account's key). The owner's ChatGPT login (`auth.json`, from `codex login`) is not given to a container.
+  This is the answer the issue allows when no design is safe enough. No runtime code changed.
+- **Why not lend the login and take it back (option A).** Outside a container the Foundry lends a copy of `auth.json`
+  and writes back a refreshed copy (`src/agents/codex-login.ts`). A container would need a new service operation that
+  returns the file from the container's memory over the socket, because the results folder is a folder of the run on
+  the server. If Codex refreshes the token during the step, and the container then dies, is killed, runs out of
+  memory, times out or the server restarts before the take-back, the refreshed token is lost. Whether ChatGPT refresh
+  tokens rotate (so that the old one stops working) was not confirmed. Either way the owner may have to run
+  `codex login` again, which breaks "never left invalid". The long-lived refresh token is also in the container for
+  the whole step.
+- **Why not lend the login without its refresh token (option B).** Codex could not refresh inside the container, so
+  nothing would have to come back. The agent would hold only a short-lived access token, and the server would refuse
+  to lend when that token expires before the step's timeout. Two things are unchecked and need the real `codex` CLI:
+  whether `codex exec` accepts an `auth.json` with no usable refresh token, and how long access tokens last. The tests
+  use a fake Codex, so they cannot settle either.
+- **Answers to the questions in the issue.**
+  - *Refresh that cannot be taken back.* Cannot happen under this decision: no copy leaves the personal file, so a
+    container that dies, is cancelled, times out or outlives a server restart cannot lose or invalidate the login.
+  - *Two runs of one owner at once.* No login file is shared or written, so there is no lost refresh to guard.
+  - *What an agent can do with a copy, and for how long.* Not applicable: no copy is made.
+  - *Whose login.* Not applicable here. (Outside a container any run gets the server user's login, which
+    is the open question for a future story.)
+- **What the user sees.** A fresh run whose flow has a Codex step and no usable key stops before its first step, and no
+  container starts. The stop text is `CODEX_CONTAINER_SIGN_IN_STOP` (`src/containers/credentials.ts`): it names
+  `OPENAI_API_KEY`, `CODEX_API_KEY`, an AI account and switching run containers off. It holds no value.
+- **Reopening the question.** Check with a real `codex exec` first: (1) whether it accepts an `auth.json` without a
+  usable refresh token, (2) how long access tokens last, (3) whether refresh tokens rotate. If the answers allow it, a
+  design needs: a container-service operation that returns the file, a lock per owner so only one run holds the login
+  at a time, and a take-back that is checked before the file is removed. A failed take-back fails the step with a text
+  that holds no secret.
+- **Tests.** `tests/containers-codex-home.test.ts` checks the stop text: it names each fix and holds no fake key value,
+  and a run with no key stops with exactly that text.
+
 ### Package cache (#1455)
 
 With `containers.runs: on`, npm packages are shared between run containers. Nothing a run writes reaches another run

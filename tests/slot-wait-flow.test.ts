@@ -1,9 +1,12 @@
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
+import { liveLogFile } from "../src/engine/state.js";
+import { workMs } from "../src/estimate.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
 import { parseFlow } from "../src/flow/load.js";
 
@@ -115,6 +118,33 @@ describe("the time limit and the wait for a test slot", () => {
     expect(existsSync(dir!)).toBe(true);
     expect(s.history[0]!.slotWaitMs).toBeUndefined();
   });
+});
+
+describe("the wait for a lock of another run (#1499)", () => {
+  const areaLock = resolve("tools/area-lock");
+  const shellFlow = (...runs: string[]) =>
+    parseFlow("name: t\nworkspace: empty\nsteps:\n" + runs.map((r, i) => "  - { id: s" + i + ", type: shell, run: " + JSON.stringify(r) + " }\n").join(""));
+  const lockFiles = () => waitFiles().filter((f) => f.name.endsWith(".lockwait"));
+
+  it("a step that waits for a held @develop lock records the wait apart from its work", { timeout: 30_000 }, async () => {
+    const locks = join(tmp, "locks");
+    const holderDir = join(tmp, "holder");
+    mkdirSync(holderDir, { recursive: true });
+    writeFileSync(join(holderDir, "run.json"), JSON.stringify({ status: "running" }));
+    const env = { ...process.env, FACTORY_LOCK_DIR: locks, FACTORY_VAR_GITHUB_REPO: "acme/app" };
+    execFileSync("node", [areaLock, "acquire", "holder", holderDir, "@develop", "--wait-sec", "0"], { env });
+    const run = `FACTORY_LOCK_DIR=${locks} FACTORY_VAR_GITHUB_REPO=acme/app AREA_LOCK_POLL_MS=50 node ${areaLock} acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0.5 || echo waited`;
+    const s = await runFlow(shellFlow(run), { task: "t", repo, runsDir, config: config() });
+    const rec = s.history[0]!;
+    expect(rec.ok).toBe(true);
+    expect(rec.lockWaitMs).toBeGreaterThanOrEqual(400);
+    expect(rec.lockWaitMs).toBeLessThanOrEqual(rec.durationMs);
+    expect(rec.slotWaitMs).toBeUndefined();
+    expect(workMs(rec)).toBe(rec.durationMs - rec.lockWaitMs!);
+    expect(readFileSync(liveLogFile(s.runDir), "utf8")).toMatch(/waited \d+ s for a lock/);
+    expect(lockFiles()).toEqual([]);
+  });
+
 });
 
 // macOS only for now: on Linux these race the process table and sometimes miss a process (#1242).

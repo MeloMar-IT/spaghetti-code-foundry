@@ -17,7 +17,7 @@ import {
   containerCodexHomeId,
   prepareContainerCodex,
 } from "../src/agents/codex-home.js";
-import { CODEX_CONTAINER_SIGN_IN_STOP, codexStepTargets, runCredentials, type CredentialDeps } from "../src/containers/credentials.js";
+import { CODEX_CONTAINER_SIGN_IN_STOP, codexModelTargets, codexStepTargets, runCredentials, type CredentialDeps } from "../src/containers/credentials.js";
 import { CODEX_HOME_IN_CONTAINER, stepRequest, type StepContainer } from "../src/containers/run-steps.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -413,6 +413,15 @@ describe("the sign-in check of a run with a Codex step", () => {
     expect((await stopOf({}, { CODEX_API_KEY: "fake-codex-key-for-tests" })).stop).toBeUndefined();
   });
 
+  it("the stop message names every way to fix it and holds no secret", async () => {
+    for (const part of ["OPENAI_API_KEY", "CODEX_API_KEY", "AI account", "run containers off"]) {
+      expect(CODEX_CONTAINER_SIGN_IN_STOP).toContain(part);
+    }
+    expect(CODEX_CONTAINER_SIGN_IN_STOP).not.toContain("fake-openai-key-for-tests");
+    expect(CODEX_CONTAINER_SIGN_IN_STOP).not.toContain("fake-codex-key-for-tests");
+    expect((await stopOf()).stop).toBe(CODEX_CONTAINER_SIGN_IN_STOP);
+  });
+
   it("does not stop without codexCheck (a run with work behind it)", async () => {
     expect((await stopOf({ codexCheck: false })).stop).toBeUndefined();
   });
@@ -447,5 +456,73 @@ describe("the sign-in check of a run with a Codex step", () => {
     const config = ConfigSchema.parse({ protected_branches: [], providers: { ollama: { kind: "ollama" } } });
     const local = flow("  - {id: a, type: claude, agent: codex, model: 'ollama:qwen3-coder', prompt: x}");
     expect(codexStepTargets(local, config, "/repo", load)).toEqual([]);
+  });
+});
+
+describe("the model check of a run with a Codex step (#1516)", () => {
+  const KEY = { OPENAI_API_KEY: "fake-openai-key-for-tests" };
+  const cfg = (extra: Record<string, unknown> = {}): Config => ConfigSchema.parse({ protected_branches: [], ...extra });
+  const flow = (steps: string, name = "t") => parseFlow(`name: ${name}\nsteps:\n${steps}`);
+  const WRONG = flow("  - {id: a, type: claude, agent: codex, model: gpt-5-codex, prompt: x}", "wrong");
+  const flows: Record<string, ReturnType<typeof flow>> = { wrong: WRONG, outer: flow("  - {id: a, type: flow, flow: wrong}", "outer") };
+  const load = (name: string) => {
+    const f = flows[name];
+    if (!f) throw new Error("no such flow");
+    return { flow: f, path: `/flows/${name}.yaml` };
+  };
+  const stopOf = async (f: ReturnType<typeof flow>, over: Partial<CredentialDeps> = {}, env: NodeJS.ProcessEnv = KEY) =>
+    (await runCredentials({ runId: "r-model", config: cfg(), flow: f, repo: "/repo", vars: { github_repo: "acme/app" }, env, readToken: () => undefined, repoToken: async () => ({ token: "fake-github-token-for-tests" }), load, codexCheck: true, ...over })).stop;
+
+  it("stops a step with a model OpenAI refuses, and names it", async () => {
+    const stop = await stopOf(WRONG);
+    expect(stop).toContain("gpt-5-codex");
+    expect(stop).toContain("roles.reviewer");
+    expect(stop).not.toMatch(/containers off/i);
+  });
+
+  it("stops also a step that may be skipped, and a step of a sub-flow", async () => {
+    const skip = flow("  - {id: a, type: claude, agent: codex, model: gpt-5, skip_if_signed_out: true, prompt: x}");
+    expect(await stopOf(skip)).toContain("gpt-5");
+    expect(await stopOf(flows.outer!)).toContain("gpt-5-codex");
+  });
+
+  it("stops for a role setting with a refused model on a reviewer step", async () => {
+    const review = flow("  - {id: a, type: claude, agent_role: reviewer, permission_mode: dontAsk, prompt: x}");
+    expect(await stopOf(review, { roles: { reviewer: "codex:gpt-5-codex" } })).toContain("gpt-5-codex");
+  });
+
+  it("stops for a configured Codex fallback with a refused model", async () => {
+    const claudeOnly = flow("  - {id: a, type: claude, prompt: x}");
+    expect(await stopOf(claudeOnly, { config: cfg({ router: { fallback: ["codex:gpt-5-codex"] } }) })).toContain("gpt-5-codex");
+  });
+
+  it("does not stop for the default model, no model or a current model", async () => {
+    expect(await stopOf(flow("  - {id: a, type: claude, agent: codex, model: gpt-6.3-astra, prompt: x}"))).toBeUndefined();
+    expect(await stopOf(flow("  - {id: a, type: claude, agent: codex, prompt: x}"))).toBeUndefined();
+  });
+
+  it("does not stop for a stale Codex fallback when the flow has no agent step", async () => {
+    const shell = flow("  - {id: s, type: shell, run: 'echo ok'}");
+    expect(await stopOf(shell, { config: cfg({ router: { fallback: ["codex:gpt-5-codex"] } }) })).toBeUndefined();
+  });
+
+  it("does not stop for a stale Codex fallback when rate-limit fallbacks are off", async () => {
+    const claudeOnly = flow("  - {id: a, type: claude, prompt: x}");
+    const off = cfg({ router: { fallback: ["codex:gpt-5-codex"], fallback_on: ["budget"] } });
+    expect(await stopOf(claudeOnly, { config: off })).toBeUndefined();
+  });
+
+  it("does not stop without codexCheck (a run with work behind it)", async () => {
+    expect(await stopOf(WRONG, { codexCheck: false })).toBeUndefined();
+  });
+
+  it("with no key, the sign-in stop comes first", async () => {
+    expect(await stopOf(WRONG, {}, {})).toBe(CODEX_CONTAINER_SIGN_IN_STOP);
+  });
+
+  it("codexModelTargets counts a step that may be skipped, codexStepTargets does not", () => {
+    const skip = flow("  - {id: a, type: claude, agent: codex, model: gpt-5, skip_if_signed_out: true, prompt: x}");
+    expect(codexStepTargets(skip, cfg(), "/repo", load)).toEqual([]);
+    expect(codexModelTargets(skip, cfg(), "/repo", load)).toHaveLength(1);
   });
 });

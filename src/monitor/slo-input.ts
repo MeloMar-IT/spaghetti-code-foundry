@@ -235,7 +235,7 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     const dur = typeof rec.durationMs === "number" && Number.isFinite(rec.durationMs) && rec.durationMs >= 0 ? Math.round(rec.durationMs) : undefined;
     // A visit whose test runs were not recorded has an unknown divisor: it gives no time sample (like `slow-step`). A failed visit is never divided, so it stays.
     const unknownRuns = rec.ok !== false && rec.testRunsMissing === true;
-    const work = dur !== undefined && !unknownRuns ? Math.round(rec.ok === false ? workMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs }) : perRunWorkMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs, testRuns: rec.testRuns, testRunsMissing: rec.testRunsMissing })) : undefined;
+    const work = dur !== undefined && !unknownRuns ? Math.round(rec.ok === false ? workMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs, lockWaitMs: rec.lockWaitMs }) : perRunWorkMs({ durationMs: dur, slotWaitMs: rec.slotWaitMs, pausedMs: rec.pausedMs, lockWaitMs: rec.lockWaitMs, testRuns: rec.testRuns, testRunsMissing: rec.testRunsMissing })) : undefined;
     const started = stamp(rec.startedAt);
     const end = Number.isFinite(started) ? started + (dur ?? 0) : Number.NaN;
     const tokensOut = typeof rec.tokens?.output === "number" && Number.isFinite(rec.tokens.output) && rec.tokens.output >= 0 ? Math.round(rec.tokens.output) : undefined;

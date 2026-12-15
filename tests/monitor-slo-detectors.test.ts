@@ -443,6 +443,15 @@ describe("files", () => {
       expect(v.at).toBe(at(10 * MIN));
     });
 
+    it("measures a visit without its wait for a lock (#1499)", async () => {
+      expect((await measure({ durationMs: 120 * MIN, lockWaitMs: 100 * MIN })).durationMs).toBe(20 * MIN);
+      expect((await measure({ durationMs: 5 * MIN, lockWaitMs: -5 })).durationMs).toBe(5 * MIN);
+      const history = [1, 2, 3, 4, 5].map((n) => rec({ id: "run_tests", visit: n, startedAt: iso(at(150 * MIN)), durationMs: 120 * MIN, lockWaitMs: 70 * MIN }));
+      const r = makeRun({ history: history as never }, []);
+      const measures = (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+      expect(find("step-latency-p95", { measures })).toEqual([]);
+    });
+
     it("ignores unusable waits and never goes below 0", async () => {
       expect((await measure({ durationMs: 5 * MIN, slotWaitMs: -5 })).durationMs).toBe(5 * MIN);
       expect((await measure({ durationMs: 5 * MIN, slotWaitMs: "x" })).durationMs).toBe(5 * MIN);

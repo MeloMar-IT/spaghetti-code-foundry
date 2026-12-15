@@ -320,3 +320,18 @@ describe("explainError for a user", () => {
     }
   });
 });
+
+describe("a Codex model OpenAI does not offer (#1516)", () => {
+  const forms = [
+    "step \"review\" failed: the Codex model gpt-6.3-astra is not available to this OpenAI account (it is the Foundry's default for a run container): set a model",
+    "step \"review\" failed: the Codex model Codex's own default is not available to this OpenAI account: set a model",
+  ];
+
+  it("has one reason for both message forms, for the administrator and for a user", () => {
+    for (const raw of forms) {
+      expect(explainError(raw).why).toBe("the Codex model is not available to the OpenAI account");
+      expect(explainError(raw).todo).toMatch(/on the step, in the role setting or in a routing rule/);
+      expect(explainError(raw, "run", true)).toMatchObject({ why: "the Codex model is not available to the OpenAI account", todo: "Ask the administrator" });
+    }
+  });
+});
