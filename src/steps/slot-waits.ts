@@ -6,6 +6,7 @@ import { compareCodeUnits } from "../code-unit-order.js";
 // The time a step spends waiting for a test slot (tools/test-slot) does not count against its time limit.
 // test-slot writes one file per wait into a folder of the step (FACTORY_TEST_SLOT_WAIT_DIR): `<startMs>-<pid>.wait`
 // while it waits (touched at least every 5 s), renamed to `.done` when the wait ends. The engine reads only names and mtimes.
+// tools/area-lock writes `<startMs>-<pid>.lockwait` (ms waited for a lock of another run) there too: working time leaves it out.
 // This module imports nothing from engine/ (short-env.ts reaches it).
 
 /** The folder of a run that holds one folder of waits per step visit. */
@@ -93,6 +94,75 @@ export function removeLeftovers(dir: string): void {
   }
 }
 
+/** What tools/area-lock writes while it waits for a lock of another run: `<startMs>-<pid>.lockwait`, the ms waited so far. */
+const LOCK_WAIT_NAME = /^(\d+)-\d+\.lockwait$/;
+const LOCK_WAIT_TMP = /^\d+-\d+\.lockwait\.tmp$/;
+const LOCK_WAIT_CONTENT = /^\d{1,10}\n$/;
+const MAX_LOCK_WAIT_FILES = 100;
+const MAX_LOCK_WAIT_BYTES = 32;
+
+/**
+ * The time (ms) a step waited for locks of other runs, summed over its records; undefined when there is no valid one. Never throws.
+ * A record says the wait began at the start in its name and has lasted `ms` since. With a `window` (the visit: start and end,
+ * epoch ms) only the part of each wait inside it counts, so a wait that began before the visit does not count for it.
+ * That holds also when a process that outlived a restart wrote the record again.
+ */
+export function readLockWaits(dir: string, window?: { from: number; to: number }): number | undefined {
+  let names: string[];
+  try {
+    if (!lstatSync(dir).isDirectory()) return undefined;
+    names = readdirSync(dir).filter((n) => LOCK_WAIT_NAME.test(n)).sort(compareCodeUnits).slice(0, MAX_LOCK_WAIT_FILES);
+  } catch {
+    return undefined;
+  }
+  let total = 0;
+  for (const name of names) {
+    try {
+      const file = join(dir, name);
+      const st = lstatSync(file);
+      if (!st.isFile() || st.size > MAX_LOCK_WAIT_BYTES) continue;
+      const text = readFileSync(file, "utf8");
+      if (!LOCK_WAIT_CONTENT.test(text)) continue;
+      const ms = Number.parseInt(text, 10);
+      if (!Number.isSafeInteger(ms) || ms <= 0) continue;
+      if (!window) {
+        total += ms;
+        continue;
+      }
+      const began = Number(LOCK_WAIT_NAME.exec(name)?.[1]);
+      if (!Number.isSafeInteger(began)) continue;
+      total += Math.max(0, Math.min(began + ms, window.to) - Math.max(began, window.from));
+    } catch {
+      // not a record
+    }
+  }
+  return total > 0 ? total : undefined;
+}
+
+/**
+ * The lock wait a step record keeps: the records of `dir`, at most the step's duration; undefined when there is none.
+ * With `startedAtMs` only the part of a wait after the visit began counts. Never throws.
+ */
+export function lockWaitForRecord(dir: string, durationMs: number, startedAtMs?: number): number | undefined {
+  const ms = readLockWaits(dir, startedAtMs === undefined ? undefined : { from: startedAtMs, to: startedAtMs + durationMs });
+  return ms === undefined ? undefined : Math.min(ms, durationMs);
+}
+
+/** Removes the lock wait records (and half-written ones) of a visit. Never throws. */
+export function removeLockWaits(dir: string): void {
+  try {
+    if (!lstatSync(dir).isDirectory()) return;
+    for (const n of readdirSync(dir)) if (LOCK_WAIT_NAME.test(n) || LOCK_WAIT_TMP.test(n)) rmSync(join(dir, n), { recursive: true, force: true });
+  } catch {
+    // nothing to remove
+  }
+}
+
+/** The log line of a step that waited for a lock of another run. */
+export function lockWaitLine(ms: number): string {
+  return "waited " + slotWaitText(ms) + " for a lock";
+}
+
 /**
  * The test runs of one step visit, one word per line: `full`, `below` (quick or failed-first tests) or `reused` (an earlier pass).
  * test-slot and the test steps of the flows append to it.
@@ -168,7 +238,7 @@ export function clearForNewTry(dir: string): void {
   if (!st.isDirectory()) return rmSync(dir, { force: true });
   for (const n of readdirSync(dir)) {
     const path = join(dir, n);
-    const keep = n === TRACK_FILE_NAME || n === TEST_RUNS_FILE || TEST_RUN_MARKERS.includes(n) || LEFTOVERS_NAME.test(n);
+    const keep = n === TRACK_FILE_NAME || n === TEST_RUNS_FILE || TEST_RUN_MARKERS.includes(n) || LEFTOVERS_NAME.test(n) || LOCK_WAIT_NAME.test(n);
     if (keep && lstatSync(path).isFile()) continue;
     rmSync(path, { recursive: true, force: true });
   }

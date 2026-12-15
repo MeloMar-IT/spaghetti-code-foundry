@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildHistory, runProgress, runTiming, skippedAsReused, slowVisits, stepVisits, withWaitLeft } from "../src/estimate.js";
+import { buildHistory, runProgress, runTiming, skippedAsReused, slowVisits, stepVisits, withWaitLeft, workMs } from "../src/estimate.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { nextStep } from "../src/next-step.js";
 
@@ -218,6 +218,13 @@ describe("slow visits leave out the wait for a test slot", () => {
     expect(judged(60, { slotWaitMs: 50 * MIN })).toEqual([]);
     expect(judged(60).map((v) => v.id)).toEqual(["b"]);
     for (const bad of [-MIN, NaN, null, "x"]) expect(judged(60, { slotWaitMs: bad })[0]!.durationMs).toBe(60 * MIN);
+  });
+
+  it("takes the wait for a lock of another run off the judged visit (#1499)", () => {
+    expect(workMs({ durationMs: 60 * MIN, lockWaitMs: 50 * MIN })).toBe(10 * MIN);
+    expect(workMs({ durationMs: 60 * MIN, slotWaitMs: 30 * MIN, pausedMs: 20 * MIN, lockWaitMs: 30 * MIN })).toBe(0);
+    expect(judged(60, { lockWaitMs: 50 * MIN })).toEqual([]);
+    for (const bad of [-MIN, NaN, null, "x"]) expect(judged(60, { lockWaitMs: bad })[0]!.durationMs).toBe(60 * MIN);
   });
 
   it("applies the 2-minute floor to the working time", () => {

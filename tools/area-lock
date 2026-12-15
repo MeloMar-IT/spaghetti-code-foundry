@@ -5,6 +5,8 @@
 //   area-lock acquire <run-id> <run-dir> <area>... [--wait-sec 7200]
 //       waits until no other running run holds an overlapping area, then holds them.
 //       Prints "LOCKED: …" (exit 0) or "TIMEOUT: …" (exit 1).
+//       While it waits behind another run, acquire keeps `<start>-<pid>.lockwait` in FACTORY_TEST_SLOT_WAIT_DIR: the ms
+//       waited so far (the engine leaves it out of the step's working time, not its limit).
 //   area-lock release <run-id> [area...]
 //       drops everything the run holds; with areas, only those (e.g. "@develop" gives up the merge turn
 //       and keeps the code areas)
@@ -157,6 +159,20 @@ if (cmd === "acquire") {
     }
   };
   process.on("exit", clearWait);
+  const began = Date.now();
+  let blocked = false;
+  const lockWaitDir = process.env.FACTORY_TEST_SLOT_WAIT_DIR || "";
+  // The ms waited so far, whole file at once (tmp + rename); a failed write is ignored.
+  const noteWait = () => {
+    if (!blocked || !lockWaitDir) return;
+    const ms = Date.now() - began;
+    if (!(ms > 0)) return;
+    try {
+      const file = join(lockWaitDir, `${began}-${process.pid}.lockwait`);
+      writeFileSync(`${file}.tmp`, `${Math.trunc(ms)}\n`);
+      renameSync(`${file}.tmp`, file);
+    } catch {}
+  };
   for (;;) {
     const blocker = await withMutex(() => {
       const others = locks().filter((l) => l.runId !== runId);
@@ -169,10 +185,12 @@ if (cmd === "acquire") {
       return undefined;
     });
     if (!blocker) {
+      noteWait();
       clearWait();
       console.log(`LOCKED: ${areas.join(", ")}`);
       process.exit(0);
     }
+    blocked = true;
     const msg = `waiting for run ${blocker.runId} (${blocker.areas.join(", ")})`;
     if (msg !== told) console.log(msg);
     told = msg;
@@ -181,6 +199,7 @@ if (cmd === "acquire") {
       writeFileSync(tmp, JSON.stringify({ runId, waitingFor: blocker.runId, areas: blocker.areas, ...(blocker.issue ? { issue: blocker.issue } : {}), since: blocker.at, at: new Date().toISOString() }));
       renameSync(tmp, waitFile);
     } catch {}
+    noteWait();
     // Other runs may not read this run's folder, so the lock folder says who waits (see `busy`).
     try {
       mkdirSync(waitDir, { recursive: true });
@@ -189,6 +208,7 @@ if (cmd === "acquire") {
       renameSync(tmp, waiterFile);
     } catch {}
     if (Date.now() > deadline) {
+      noteWait();
       clearWait();
       console.log(`TIMEOUT: ${msg}`);
       process.exit(1);
