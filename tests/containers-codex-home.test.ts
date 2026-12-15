@@ -413,6 +413,15 @@ describe("the sign-in check of a run with a Codex step", () => {
     expect((await stopOf({}, { CODEX_API_KEY: "fake-codex-key-for-tests" })).stop).toBeUndefined();
   });
 
+  it("the stop message names every way to fix it and holds no secret", async () => {
+    for (const part of ["OPENAI_API_KEY", "CODEX_API_KEY", "AI account", "run containers off"]) {
+      expect(CODEX_CONTAINER_SIGN_IN_STOP).toContain(part);
+    }
+    expect(CODEX_CONTAINER_SIGN_IN_STOP).not.toContain("fake-openai-key-for-tests");
+    expect(CODEX_CONTAINER_SIGN_IN_STOP).not.toContain("fake-codex-key-for-tests");
+    expect((await stopOf()).stop).toBe(CODEX_CONTAINER_SIGN_IN_STOP);
+  });
+
   it("does not stop without codexCheck (a run with work behind it)", async () => {
     expect((await stopOf({ codexCheck: false })).stop).toBeUndefined();
   });
