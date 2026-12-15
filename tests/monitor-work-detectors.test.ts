@@ -736,6 +736,17 @@ describe("slow step", () => {
     expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 5 });
   });
 
+  it("does not report time spent waiting for a lock (merge_develop, #1499)", () => {
+    const usual = buildHistory(Array.from({ length: 10 }, () => done(5)));
+    const long = (waited: number) =>
+      [10, 20, 30].map((end) =>
+        done(103, { history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", durationMs: 103 * MIN, lockWaitMs: waited * MIN, startedAt: ago((end + 103) * MIN) })] }));
+    expect(find("slow-step", { runs: long(90), history: usual })).toEqual([]);
+    const f = find("slow-step", { runs: long(43), history: usual });
+    expect(f).toHaveLength(1);
+    expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, slowest_minutes: 60, usual_minutes: 5 });
+  });
+
   it("does not report time a test run was paused while the machine was overloaded", () => {
     // Made-up figures built from the report (91 min against a usual 14 min): how much was paused is assumed.
     const usual = buildHistory(Array.from({ length: 10 }, () => done(14))); // the check needs 10 usual times

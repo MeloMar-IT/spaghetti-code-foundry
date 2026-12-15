@@ -35,9 +35,9 @@ export type DurationHistory = Map<string, FlowHistory>;
 
 const validMs = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 
-/** A step's time without the wait for a test slot and overload pauses, never below 0. It can still hold retries. */
-export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs">): number {
-  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0) - (validMs(r.pausedMs) ? r.pausedMs : 0));
+/** A step's time without the wait for a test slot, for a lock of another run and overload pauses, never below 0. It can still hold retries. */
+export function workMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs">): number {
+  return Math.max(0, r.durationMs - (validMs(r.slotWaitMs) ? r.slotWaitMs : 0) - (validMs(r.pausedMs) ? r.pausedMs : 0) - (validMs(r.lockWaitMs) ? r.lockWaitMs : 0));
 }
 
 /**
@@ -60,7 +60,7 @@ const count = (n: unknown): number => (typeof n === "number" && Number.isSafeInt
  * nothing long after it: neither a work sample nor judged as slow. Some steps build or run slow tests after a reuse without
  * any count, so a visit over SLOW_FLOOR_MS stays.
  */
-export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "testRuns">): boolean {
+export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns">): boolean {
   const t = r.testRuns;
   return count(t?.reused) > 0 && !count(t?.full) && !count(t?.below) && workMs(r) <= SLOW_FLOOR_MS;
 }
@@ -69,7 +69,7 @@ export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" 
  * A step's working time per full test-suite run: a visit that ran the full suite N times on purpose
  * (a batch search, a retry) is judged per run.
  */
-export function perRunWorkMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "testRuns" | "testRunsMissing">): number {
+export function perRunWorkMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): number {
   return workMs(r) / fullRuns(r);
 }
 

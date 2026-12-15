@@ -10,6 +10,7 @@ import { runFlow, resumeRun } from "../src/engine/runner.js";
 import { markRunInterrupted, markRunning, restartInterrupted, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, sweepStaleRunning, unmarkRunning, withRunStateLock } from "../src/engine/running.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
+import { lockWaitForRecord } from "../src/steps/slot-waits.js";
 import { claudeBin } from "./helpers/fake-github.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 
@@ -336,6 +337,86 @@ describe("area-lock wait file", () => {
     const t = spawn("node", [tool, "acquire", "r3", join(runs, "r3"), "@develop", "--wait-sec", "0.3"], { env, stdio: "ignore" });
     expect(await exit(t)).toBe(1);
     expect(existsSync(join(runs, "r3", "area-wait.json"))).toBe(false);
+  });
+
+  describe("the record of the time waited (#1499)", () => {
+    // every child a case starts is killed afterwards, also when the case fails
+    const kids: ChildProcess[] = [];
+    afterEach(() => {
+      for (const c of kids.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
+    });
+    const setup = () => {
+      const own = mkdtempSync(join(tmpdir(), "lockwait-locks-")); // its own lock folder: other cases hold @develop in the shared one
+      const runs = join(own, "runs");
+      for (const r of ["r1", "r2"]) mkdirSync(join(runs, r), { recursive: true });
+      writeFileSync(join(runs, "r1", "run.json"), JSON.stringify({ status: "running" }));
+      const records = mkdtempSync(join(tmpdir(), "lockwait-"));
+      const e = { ...env, FACTORY_LOCK_DIR: own, FACTORY_TEST_SLOT_WAIT_DIR: records };
+      const acquire = (id: string, sec: string) => {
+        const c = spawn("node", [tool, "acquire", id, join(runs, id), "@develop", "--wait-sec", sec], { env: e, stdio: "ignore" });
+        kids.push(c);
+        return c;
+      };
+      const files = () => readdirSync(records).filter((f) => f.endsWith(".lockwait"));
+      const value = (f: string) => Number(readFileSync(join(records, f), "utf8"));
+      return { runs, records, e, acquire, files, value };
+    };
+
+    it("leaves no record when the lock is free at once", () => {
+      const { runs, records, e } = setup();
+      execFileSync("node", [tool, "acquire", "r2", join(runs, "r2"), "@develop", "--wait-sec", "0"], { env: e });
+      expect(readdirSync(records)).toEqual([]);
+    });
+
+    it("leaves one positive record when it waits and then gets the lock", async () => {
+      const { runs, records, e, acquire, files, value } = setup();
+      execFileSync("node", [tool, "acquire", "r1", join(runs, "r1"), "@develop", "--wait-sec", "0"], { env: { ...e, FACTORY_TEST_SLOT_WAIT_DIR: "" } });
+      const c = acquire("r2", "5");
+      const done = exit(c);
+      await until(() => existsSync(join(runs, "r2", "area-wait.json")) && files().length > 0);
+      writeFileSync(join(runs, "r1", "run.json"), JSON.stringify({ status: "failed" }));
+      expect(await done).toBe(0);
+      expect(files()).toHaveLength(1);
+      expect(value(files()[0]!)).toBeGreaterThan(0);
+      expect(readdirSync(records).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    });
+
+    it("leaves one record of about the wait when it times out", async () => {
+      const { runs, e, acquire, files, value } = setup();
+      execFileSync("node", [tool, "acquire", "r1", join(runs, "r1"), "@develop", "--wait-sec", "0"], { env: { ...e, FACTORY_TEST_SLOT_WAIT_DIR: "" } });
+      expect(await exit(acquire("r2", "0.3"))).toBe(1);
+      expect(files()).toHaveLength(1);
+      expect(value(files()[0]!)).toBeGreaterThanOrEqual(250);
+    });
+
+    it("a writer that outlives a restart: only the part of its wait inside the resumed visit counts", async () => {
+      const { runs, records, e, acquire, files, value } = setup();
+      execFileSync("node", [tool, "acquire", "r1", join(runs, "r1"), "@develop", "--wait-sec", "0"], { env: { ...e, FACTORY_TEST_SLOT_WAIT_DIR: "" } });
+      acquire("r2", "5");
+      await until(() => files().length > 0 && value(files()[0]!) > 0);
+      const name = files()[0]!;
+      const began = Number.parseInt(name, 10);
+      // the server restarts and the visit starts again in the same folder, while area-lock goes on writing its total
+      const startedAt = Date.now();
+      await until(() => began + value(name) > startedAt + 100);
+      const counted = lockWaitForRecord(records, 600_000, startedAt);
+      const total = value(name);
+      expect(counted).toBeGreaterThanOrEqual(100);
+      expect(counted!).toBeLessThanOrEqual(total - (startedAt - began));
+      expect(counted!).toBeLessThan(total);
+    });
+
+    it("keeps the wait up to the last poll when it is killed", async () => {
+      const { runs, e, acquire, files, value } = setup();
+      execFileSync("node", [tool, "acquire", "r1", join(runs, "r1"), "@develop", "--wait-sec", "0"], { env: { ...e, FACTORY_TEST_SLOT_WAIT_DIR: "" } });
+      const c = acquire("r2", "5");
+      const done = exit(c);
+      await until(() => files().length > 0 && value(files()[0]!) > 0);
+      c.kill("SIGKILL");
+      await done;
+      expect(files()).toHaveLength(1);
+      expect(value(files()[0]!)).toBeGreaterThan(0);
+    });
   });
 });
 
