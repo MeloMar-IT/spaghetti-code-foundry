@@ -20,7 +20,8 @@ import { engineHooksDir } from "../src/engine/guards.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cancelStep, checkTools, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
-import { INSTALL, imageId, memoryDocker, type MemoryDocker } from "./containers-helpers.js";
+import { runNames } from "../src/containers/names.js";
+import { INSTALL, imageId, memoryDocker, nameOfRef, type MemoryDocker } from "./containers-helpers.js";
 
 const claudeBin = resolve("tests/fixtures/fake-claude.mjs");
 const codexBin = resolve("tests/fixtures/fake-codex.mjs");
@@ -38,6 +39,8 @@ let runners: Map<string, { stop(): Promise<void>; results: string }>;
 let boxes: Map<string, { opts: Record<string, unknown>; results: string; controllers: Set<AbortController>; running: Set<Promise<number>> }>;
 /** The `docker exec … step` calls, and a code that replaces what the step gave (Docker's word, not the container's). */
 let stepExecs: string[][];
+/** The `rm` calls (by id) that removed a proxy (#1512): a proxy's name ends with `-proxy`. */
+let proxyRms: Set<string[]>;
 let forcedCode: number | undefined;
 let service: { o: ServiceOptions; st: ReturnType<typeof newServiceState> };
 /** The environment each step got, the text of the exchange folders before the container went, and the service's log lines. */
@@ -73,6 +76,7 @@ beforeEach(() => {
   runners = new Map();
   boxes = new Map();
   stepExecs = [];
+  proxyRms = new Set();
   forcedCode = undefined;
   mem = memoryDocker();
   serviceImage = TEST_IMAGE;
@@ -91,8 +95,10 @@ const mountSource = (args: string[], target: string): string => {
 /** The in-memory docker, but a `run` also starts the step runner on the folders it mounts, and `rm` ends it. */
 function runnerDocker(): DockerExec {
   return async (args, timeoutMs, signal, input) => {
+    // the service acts on ids (#1512): the name of the box is looked up before the command (`rm` takes it away)
+    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? nameOfRef(mem, args[args.length - 1]!) : args[0] === "exec" ? nameOfRef(mem, args[args.indexOf("--user") + 2]!) : "";
+    if (args[0] === "rm" && name.endsWith("-proxy")) proxyRms.add(args);
     const res = await mem.exec(args, timeoutMs, signal, input);
-    const name = args[0] === "run" ? args[args.indexOf("--name") + 1]! : args[0] === "rm" ? args[args.length - 1]! : args[0] === "exec" ? args[args.indexOf("--user") + 2]! : "";
     // `docker exec … step <id>` and `… cancel <id>` (#1466): the runner's own modes, on the folders that stand for the container's mounts
     const mode = args[0] === "exec" ? args.find((a) => a === "step" || a === "cancel") : undefined;
     if (mode && res.code === 0) {
@@ -189,7 +195,7 @@ const go = (yaml: string, client: ContainerClient, over: Record<string, unknown>
   runFlow(parseFlow(yaml), { task: "t", repo, runsDir, claudeBin, codexBin, runId: "rc1", config: conf(), containerClient: client, containerStart: start, ...over });
 const runJson = (id = "rc1") => JSON.parse(readFileSync(join(runsDir, id, "run.json"), "utf8"));
 /** The calls that make or remove the run container (not its proxy, #1468). */
-const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !c.at(-1)?.endsWith(".egress"))).map((c) => c[0]);
+const dockerOps = () => mem.calls.filter((c) => c[0] === "run" || (c[0] === "rm" && !proxyRms.has(c))).map((c) => c[0]);
 
 const THREE = `
 name: three
@@ -433,8 +439,13 @@ describe("the credentials of a run container (#1452)", () => {
     expect(start?.hosts).toEqual(expect.arrayContaining(["github.com", "registry.npmjs.org", "api.anthropic.com:443"]));
     expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).toMatch(/· run container: network: \d+ hosts through the run's proxy: .*api\.anthropic\.com:443/);
     const run = mem.calls.find((c) => c[0] === "run");
-    expect(run?.[run.indexOf("--network") + 1]).toBe(`scf-${INSTALL.slice(0, 12)}-rc1`);
-    expect(mem.networks.has(`scf-${INSTALL.slice(0, 12)}-rc1`)).toBe(false); // gone with the container
+    // the name is made from the flow ("s", no story) and an ending of the install and the run id (#1512)
+    const network = run?.[run.indexOf("--network") + 1] ?? "";
+    expect(network).toBe(runNames(INSTALL, "rc1", { flow: "s" }).network);
+    expect(network).toMatch(/^scf-s-[0-9a-f]{6}$/);
+    expect(run?.[run.indexOf("--name") + 1]).toBe(network);
+    expect(run).toContain("scf.role=run");
+    expect(mem.networks.has(network)).toBe(false); // gone with the container
     expect(mem.boxes.size).toBe(0);
   });
 

@@ -106,7 +106,7 @@ Set **Run every step in a container** to off. Runs that start or resume afterwar
 ## What a run can reach
 
 - **Credentials.** The container gets the agent sign-ins of the flow's agents, and a read-only GitHub token for the run's repository (none with a personal token or a deploy key). They live in a memory file and are gone with the container. The Claude token is long-lived: rotate it if you think it leaked.
-- **Network.** A run cannot reach the Foundry server, anything else on this computer, or a local model. It reaches only GitHub, the package registries, the hosts of the flow's models and the workspace's `hosts` list. `docker logs scf-<install>-<run id>.egress` lists each refused host.
+- **Network.** A run cannot reach the Foundry server, anything else on this computer, or a local model. It reaches only GitHub, the package registries, the hosts of the flow's models and the workspace's `hosts` list. `docker logs <run container name>-proxy` lists each refused host. A run's objects are named `scf-<repository>-<story>-<ending>` (or `scf-<flow>-<ending>` without a story), and the proxy adds `-proxy`.
 - **Package cache.** npm packages are shared after a check. Gradle, Maven and pip use a cache per run, so they download again.
 - **Docker for tests.** Off by default. An admin can allow it per repository, on the repository's page. It also needs an image that has rootless Docker (the default local image does not) and it loosens the sandbox of the run container: no seccomp or AppArmor profile, and the rights to map users. See [Run every step in a run container](/guide/#run-every-step-in-a-run-container).
 

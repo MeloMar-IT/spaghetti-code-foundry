@@ -4,12 +4,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
-import { containerName } from "../src/containers/args.js";
+import { containerName } from "../src/containers/names.js";
 import { bucketPath, cacacheOf, contentPath, indexLine, readBucket } from "../src/containers/cacache.js";
 import { containerRequest } from "../src/containers/client.js";
 import type { RegistryLookup } from "../src/containers/npm-registry.js";
 import { startContainerService } from "../src/containers/service.js";
-import { INSTALL, NAME, drive, harness, makeRoot, type Harness } from "./containers-helpers.js";
+import { INSTALL, drive, harness, makeRoot, type Harness } from "./containers-helpers.js";
 
 const root = makeRoot();
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -110,7 +110,7 @@ describe("start-up and shutdown with a package cache", () => {
   it("keeps the folder of a container that could not be removed, and merges it once the container is gone", async () => {
     const h = harness(root, { registry: good });
     const dir = leftover(h, "r2");
-    h.mem.boxes.set(containerName(INSTALL, "r2"), { id: "x", status: "exited", labels: { "scf.install": INSTALL } });
+    h.mem.boxes.set(containerName(INSTALL, "r2"), { id: "x", status: "exited", labels: { "scf.install": INSTALL, "scf.run": "r2" } });
     h.mem.fail.add("rm");
     const first = await startContainerService(h.o);
     await first.close();
@@ -129,7 +129,7 @@ describe("start-up and shutdown with a package cache", () => {
     const h = harness(root, { registry: good });
     const dir = leftover(h, "r2");
     drive(join(h.o.runsDir, "r2")); // its run is still driven
-    h.mem.boxes.set(containerName(INSTALL, "r2"), { id: "x", status: "running", labels: { "scf.install": INSTALL, "scf.deadline": String(Date.now() + 600_000) } });
+    h.mem.boxes.set(containerName(INSTALL, "r2"), { id: "x", status: "running", labels: { "scf.install": INSTALL, "scf.run": "r2", "scf.deadline": String(Date.now() + 600_000) } });
     const svc = await startContainerService(h.o);
     closers.push(() => svc.close());
     expect(existsSync(dir)).toBe(true);
@@ -165,6 +165,5 @@ describe("start-up and shutdown with a package cache", () => {
     await next.waitFor("cache-merged");
     expect(sharedHas(h)).toBe(true);
     expect(readdirSync(join(cacheBase(h), "pending"))).toEqual([]);
-    expect(NAME).toContain("r1");
   });
 });

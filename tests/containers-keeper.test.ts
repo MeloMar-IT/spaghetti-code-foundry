@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { containerRequest } from "../src/containers/client.js";
-import { containerName } from "../src/containers/args.js";
+import { containerName } from "../src/containers/names.js";
 import { z } from "zod";
 import { keeperFileOf, keptDockerExec } from "../src/containers/kept-exec.js";
 import { ContainerResponseSchema } from "../src/containers/requests.js";

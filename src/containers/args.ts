@@ -231,16 +231,40 @@ export function checkCacheMounts(o: { dataDir: string; runId: string }): Checked
   return [make("sharedCache", join(lex, "shared"), join(base, "shared")), make("runCache", join(lex, "runs", o.runId), join(base, "runs", o.runId))];
 }
 
-export function containerName(installId: string, runId: string): string {
-  if (!/^[\w.-]+$/.test(installId)) throw new ContainerRefusal("not a valid install id");
-  if (!RUN_ID_RE.test(runId) || runId.length > 128) throw new ContainerRefusal("not a valid run id");
-  return `scf-${installId.slice(0, 12)}-${runId}`;
+/** The names of one run's Docker objects (#1512): the run container, its network (the same text) and its proxy. */
+export interface RunNames {
+  readonly container: string;
+  readonly network: string;
+  readonly proxy: string;
 }
 
-/** The run's own network (#1468): the same text as the run container's name. */
-export const runNetworkName = (installId: string, runId: string): string => containerName(installId, runId);
-/** The run's egress proxy container: its name has a dot, which a run id never has. */
-export const egressName = (installId: string, runId: string): string => `${containerName(installId, runId)}.egress`;
+/** The rule for a name this service makes: Docker's own rule, at most 63 characters. */
+export const OBJECT_NAME_RE = /^[a-z0-9][a-z0-9_.-]{1,62}$/i;
+/** A name that Docker lists: also the old names (`scf-<install12>-<run id of up to 128>`, and `.egress` after them). */
+export const LISTED_NAME_RE = /^[a-z0-9][a-z0-9_.-]{0,199}$/i;
+/** The full id of a Docker object. */
+export const OBJECT_ID_RE = /^[a-f0-9]{64}$/;
+
+/** A name that this service made (refused otherwise). */
+export function checkObjectName(name: string): string {
+  if (typeof name !== "string" || !OBJECT_NAME_RE.test(name)) throw new ContainerRefusal("not a valid container name");
+  return name;
+}
+
+/** A reference to an existing container: an id, a new name or an old name. Never text that could be read as an option. */
+export function checkObjectRef(ref: string): string {
+  if (typeof ref !== "string" || !(OBJECT_ID_RE.test(ref) || LISTED_NAME_RE.test(ref))) throw new ContainerRefusal("not a valid container reference");
+  return ref;
+}
+
+/** The three names must belong together: the network is the container's name, the proxy adds `-proxy`. */
+export function checkRunNames(n: RunNames): RunNames {
+  checkObjectName(n.container);
+  checkObjectName(n.network);
+  checkObjectName(n.proxy);
+  if (n.network !== n.container || n.proxy !== `${n.container}-proxy`) throw new ContainerRefusal("the names of the run do not belong together");
+  return n;
+}
 /** The one non-internal network of the install; the proxies sit on it. */
 export function egressNetworkName(installId: string): string {
   if (!/^[\w.-]+$/.test(installId)) throw new ContainerRefusal("not a valid install id");
@@ -253,12 +277,12 @@ export const EGRESS_PORT = 3128;
 export const EGRESS_IN_CONTAINER = "/scf/tools/containers/egress-proxy.mjs";
 export const EGRESS_PIDS_LIMIT = 64;
 
-export function networkCreateArgs(installId: string, runId: string): string[] {
+export function networkCreateArgs(installId: string, runId: string, network: string): string[] {
   return [
     "network", "create", "--internal", "--driver", "bridge",
     "--opt", "com.docker.network.bridge.inhibit_ipv4=true",
     "--label", `scf.install=${installId}`, "--label", `scf.run=${runId}`, "--label", "scf.role=run",
-    runNetworkName(installId, runId),
+    checkObjectName(network),
   ];
 }
 
@@ -277,9 +301,45 @@ export const networkConnectArgs = (network: string, container: string): string[]
 export const networkRmArgs = (name: string): string[] => ["network", "rm", name];
 export const startContainerArgs = (name: string): string[] => ["start", name];
 export const proxyLogsArgs = (name: string): string[] => ["logs", "--tail", "50", name];
-export const networkListArgs = (installId: string): string[] => ["network", "ls", "--filter", `label=scf.install=${installId}`, "--filter", "label=scf.role=run", "--format", "{{.Name}}"];
-/** The labels and state of a container, for the check before a stale proxy is removed. */
-export const proxyLabelsArgs = (name: string): string[] => ["inspect", "--format", '{{index .Config.Labels "scf.install"}} {{index .Config.Labels "scf.run"}} {{.State.Status}}', name];
+
+function labelFilters(installId: string, runId?: string): string[] {
+  if (typeof installId !== "string" || !/^[\w.-]+$/.test(installId)) throw new ContainerRefusal("not a valid install id");
+  const filters = ["--filter", `label=scf.install=${installId}`];
+  if (runId !== undefined) {
+    if (!RUN_ID_RE.test(runId) || runId.length > 128) throw new ContainerRefusal("not a valid run id");
+    filters.push("--filter", `label=scf.run=${runId}`);
+  }
+  return filters;
+}
+
+/** The run networks of this install (of one run when `runId` is given), found by their labels: `<id> <name> <run id>`. */
+export const networkListArgs = (installId: string, runId?: string): string[] => [
+  "network", "ls", "--no-trunc", ...labelFilters(installId, runId), "--filter", "label=scf.role=run",
+  "--format", '{{.ID}} {{.Name}} {{.Label "scf.run"}}',
+];
+
+/** One listed Docker object: its full id, its name, the run it belongs to and its role. */
+export interface Listed {
+  id: string;
+  name: string;
+  runId: string;
+  role: "run" | "egress";
+}
+
+/**
+ * The lines of `listArgs` or `networkListArgs`: `<id> <name> <run id> [<role>]`. A line that is not understood is dropped, so a name
+ * or an id that Docker sent back never reaches an argument unchecked. An empty role is a run container (older ones have none).
+ */
+export function parseListed(stdout: string): Listed[] {
+  const out: Listed[] = [];
+  for (const line of stdout.split("\n")) {
+    const [id = "", name = "", runId = "", role = ""] = line.replace(/\r$/, "").split(" ");
+    if (!OBJECT_ID_RE.test(id) || !LISTED_NAME_RE.test(name) || !RUN_ID_RE.test(runId) || runId.length > 128) continue;
+    if (role !== "" && role !== "run" && role !== "egress") continue;
+    out.push({ id, name, runId, role: role === "egress" ? "egress" : "run" });
+  }
+  return out;
+}
 
 /** Does the output of `networkInspectArgs` describe the network the helper makes? Run network: internal, no host gateway address. Egress network: not internal, no traffic between proxies. */
 export function checkNetworkInspect(stdout: string, want: { installId: string; runId?: string; internal: boolean }): boolean {
@@ -291,9 +351,10 @@ export function checkNetworkInspect(stdout: string, want: { installId: string; r
 }
 
 /** The arguments that make the run's proxy container (#1468): created, then connected to the egress network and started. */
-export function egressArgs(o: { installId: string; runId: string; image: string; uid: number; gid: number; tools: CheckedMount; hosts: readonly string[] }): string[] {
-  const name = egressName(o.installId, o.runId);
-  const network = runNetworkName(o.installId, o.runId);
+export function egressArgs(o: { installId: string; runId: string; names: RunNames; image: string; uid: number; gid: number; tools: CheckedMount; hosts: readonly string[] }): string[] {
+  const { proxy: name, network } = checkRunNames(o.names);
+  if (!/^[\w.-]+$/.test(o.installId)) throw new ContainerRefusal("not a valid install id");
+  if (!RUN_ID_RE.test(o.runId) || o.runId.length > 128) throw new ContainerRefusal("not a valid run id");
   if (!SCANNER_IMAGE_RE.test(o.image) || o.image.length > 400) throw new ContainerRefusal("not a Docker image name");
   if (!Number.isInteger(o.uid) || !Number.isInteger(o.gid) || o.uid <= 0 || o.gid < 0) throw new ContainerRefusal("the container must not run as root");
   if (typeof o.tools !== "object" || o.tools === null || !CHECKED.has(o.tools) || o.tools.name !== "tools") throw new ContainerRefusal("the tools mount was not checked");
@@ -322,8 +383,8 @@ export function egressArgs(o: { installId: string; runId: string; image: string;
 export function startArgs(o: {
   installId: string;
   runId: string;
-  /** The run's own network; it must be the one of this run. */
-  network: string;
+  /** The names of this run's container and network. */
+  names: RunNames;
   image: string;
   uid: number;
   gid: number;
@@ -333,8 +394,9 @@ export function startArgs(o: {
   /** A Docker of the run's own (#1240): the fixed `DOCKER_BLOCK` replaces `no-new-privileges`. */
   docker?: boolean;
 }): string[] {
-  const name = containerName(o.installId, o.runId);
-  if (o.network !== runNetworkName(o.installId, o.runId)) throw new ContainerRefusal("not the network of this run");
+  const { container: name, network } = checkRunNames(o.names);
+  if (!/^[\w.-]+$/.test(o.installId)) throw new ContainerRefusal("not a valid install id");
+  if (!RUN_ID_RE.test(o.runId) || o.runId.length > 128) throw new ContainerRefusal("not a valid run id");
   if (!SCANNER_IMAGE_RE.test(o.image) || o.image.length > 400) throw new ContainerRefusal("not a Docker image name");
   if (!Number.isInteger(o.uid) || !Number.isInteger(o.gid) || o.uid <= 0 || o.gid < 0) throw new ContainerRefusal("the container must not run as root");
   const { memoryMb, cpus, maxMinutes } = o.limits;
@@ -352,6 +414,7 @@ export function startArgs(o: {
     "run", "-d", "--init", "--name", name,
     "--label", `scf.install=${o.installId}`,
     "--label", `scf.run=${o.runId}`,
+    "--label", "scf.role=run",
     "--label", `scf.deadline=${o.deadline}`,
     "--user", `${o.uid}:${o.gid}`,
     "--cap-drop", "ALL",
@@ -365,7 +428,7 @@ export function startArgs(o: {
     "--memory-swap", `${memoryMb}m`,
     "--cpus", String(cpus),
     "--pids-limit", String(o.docker === true ? DOCKER_PIDS_LIMIT : PIDS_LIMIT),
-    "--network", o.network,
+    "--network", network,
     "--workdir", MOUNTS.workspace.target,
     ...mounts,
     "--entrypoint", "node",
@@ -373,7 +436,7 @@ export function startArgs(o: {
     RUNNER_IN_CONTAINER, "serve", String(maxMinutes * 60),
   ];
   // a last check of the finished list, before it can reach Docker
-  checkDockerArgs(args, { network: o.network });
+  checkDockerArgs(args, { network });
   if (o.docker !== true) return args;
   const at = args.indexOf("no-new-privileges") - 1;
   return [...args.slice(0, at), ...DOCKER_BLOCK, ...args.slice(at + 2)];
@@ -383,15 +446,15 @@ export function startArgs(o: {
  * The call that writes the run's credentials into the container (#1452): the runner's `credentials` mode reads them from stdin.
  * Nothing secret is in these arguments.
  */
-export function credentialsArgs(installId: string, runId: string, uid: number, gid: number): string[] {
-  const name = containerName(installId, runId);
+export function credentialsArgs(ref: string, uid: number, gid: number): string[] {
+  const name = checkObjectRef(ref);
   if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
   return checkExec(["exec", "-i", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, "credentials", SECRETS_IN_CONTAINER]);
 }
 
 /** The call that checks the run image for its tools (#1465): the runner's `check` mode, with names from the fixed list only. */
-export function checkToolsArgs(installId: string, runId: string, tools: readonly string[], uid: number, gid: number): string[] {
-  const name = containerName(installId, runId);
+export function checkToolsArgs(ref: string, tools: readonly string[], uid: number, gid: number): string[] {
+  const name = checkObjectRef(ref);
   if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
   const known: readonly string[] = RUN_TOOLS;
   if (tools.length === 0 || new Set(tools).size !== tools.length || tools.some((t) => !known.includes(t))) throw new ContainerRefusal("not a valid tool list");
@@ -404,23 +467,27 @@ function checkExec(args: string[]): string[] {
   return args;
 }
 
-function stepRunnerArgs(mode: "step" | "cancel", installId: string, runId: string, stepId: string, uid: number, gid: number): string[] {
-  const name = containerName(installId, runId);
+function stepRunnerArgs(mode: "step" | "cancel", ref: string, stepId: string, uid: number, gid: number): string[] {
+  const name = checkObjectRef(ref);
   if (!STEP_ID_RE.test(stepId)) throw new ContainerRefusal("not a valid step id");
   if (!Number.isInteger(uid) || !Number.isInteger(gid) || uid <= 0 || gid < 0) throw new ContainerRefusal("the container must not run as root");
   return checkExec(["exec", "--user", `${uid}:${gid}`, name, "node", RUNNER_IN_CONTAINER, mode, stepId]);
 }
 
 /** The call that runs one step in the run container (#1466): the runner's `step` mode reads the request file of this id. */
-export const stepExecArgs = (installId: string, runId: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("step", installId, runId, stepId, uid, gid);
+export const stepExecArgs = (ref: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("step", ref, stepId, uid, gid);
 /** The call that stops one step: the runner's `cancel` mode ends the step's process group. */
-export const stepCancelArgs = (installId: string, runId: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("cancel", installId, runId, stepId, uid, gid);
+export const stepCancelArgs = (ref: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("cancel", ref, stepId, uid, gid);
 
 /** `-v` removes the anonymous volume of a run's own Docker (#1240) with the container. */
 export const stopArgs = (name: string): string[] => ["rm", "-f", "-v", name];
 export const statusArgs = (name: string): string[] => ["inspect", "--format", "{{.State.Status}}", name];
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
-export const listArgs = (installId: string): string[] => ["ps", "-a", "--filter", `label=scf.install=${installId}`, "--format", "{{.Names}}"];
+/** The run containers and proxies of this install (of one run when `runId` is given), found by their labels: `<id> <name> <run id> <role>`. */
+export const listArgs = (installId: string, runId?: string): string[] => [
+  "ps", "-a", "--no-trunc", ...labelFilters(installId, runId),
+  "--format", '{{.ID}} {{.Names}} {{.Label "scf.run"}} {{.Label "scf.role"}}',
+];
 export const detailArgs = (name: string): string[] => ["inspect", "--format", '{{.Id}} {{.State.Status}} {{index .Config.Labels "scf.deadline"}} {{.State.ExitCode}} {{.State.OOMKilled}}', name];
 /** The id of the image a container uses (#1462). */
 export const containerImageArgs = (name: string): string[] => ["inspect", "--format", "{{.Image}}", name];
