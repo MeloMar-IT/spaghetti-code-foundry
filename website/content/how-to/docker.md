@@ -64,6 +64,8 @@ scf images build
 
 It pulls the published base run image and adds Claude Code at the version pinned for this release. It is tagged `scf-run:<version>` and stays on this computer. At the end it says "Built … It stays on this computer and is never pushed." Build it again after each update of the Foundry.
 
+The Codex CLI in the image comes from the base image, which is published only on a release tag. A base image you built on this computer keeps its old Codex until you rebuild it; then run `scf images build` again.
+
 ### 4. Switch on run containers
 
 Open **Administration** → **Settings** → **Run containers**, and set **Run every step in a container** to on. Or set it in `config.yaml`:
@@ -106,6 +108,7 @@ Set **Run every step in a container** to off. Runs that start or resume afterwar
 ## What a run can reach
 
 - **Credentials.** The container gets the agent sign-ins of the flow's agents, and a read-only GitHub token for the run's repository (none with a personal token or a deploy key). They live in a memory file and are gone with the container. The Claude token is long-lived: rotate it if you think it leaked. A Codex step signs in with an API key only (`OPENAI_API_KEY` or `CODEX_API_KEY` for the server, or an AI account); a ChatGPT login (`codex login`) is never given to a container. A flow with a Codex step and no usable key stops before its first step. Its Codex folder is made clean inside the container.
+- **Codex model.** A Codex step in a container with no model set gets `gpt-6.3-astra`, unless the default model of the OpenAI provider names another model. A model the Foundry knows OpenAI refuses (`gpt-5-codex`, `gpt-5`, or a Claude name) stops the run before its first step, and the message names the setting to change. See [Run every step in a run container](/guide/#run-every-step-in-a-run-container) in the guide.
 - **Network.** A run cannot reach the Foundry server, anything else on this computer, or a local model. It reaches only GitHub, the package registries, the hosts of the flow's models and the workspace's `hosts` list. `docker logs <run container name>-proxy` lists each refused host. A run's objects are named `scf-<repository>-<story>-<ending>` (or `scf-<flow>-<ending>` without a story), and the proxy adds `-proxy`.
 - **Package cache.** npm packages are shared after a check. Gradle, Maven and pip use a cache per run, so they download again.
 - **Docker for tests.** Off by default. An admin can allow it per repository, on the repository's page. It also needs an image that has rootless Docker (the default local image does not) and it loosens the sandbox of the run container: no seccomp or AppArmor profile, and the rights to map users. See [Run every step in a run container](/guide/#run-every-step-in-a-run-container).
@@ -126,6 +129,8 @@ Set **Run every step in a container** to off. Runs that start or resume afterwar
 | `this step has its own Docker image, which a run container cannot use; remove sandbox.docker_image for the step or turn containers.runs off` | Remove `sandbox.docker_image` from the step. |
 | `the run image of this repository is not allowed by an administrator: …; an administrator can add it to containers.allowed_images (Settings, Run containers)` | An admin adds the reference to **Allowed repository run images**. |
 | `` the run image of this repository is not built on the base run image: … has no valid com.spaghetti-code-foundry.base-version label; build it FROM ghcr.io/melomar-it/spaghetti-code-foundry-run-base:<version> `` | Build the repository's image `FROM` the base run image. |
+| `a Codex step would use the model gpt-5-codex, which OpenAI does not offer to a Codex step: set a current model …` | Set a current model (the default is `gpt-6.3-astra`) with `model:` on the step, `roles.reviewer` or `roles.coder`, a routing rule, or the default model of the OpenAI provider. The run stops before its first step. |
+| `the Codex model … is not available to this OpenAI account …: set a model the account can use …` | The OpenAI account has no access to the model. Set another model, as above. |
 | A step fails on a host | Add the host to the workspace's `hosts` list. |
 | `The container service must not run as root.` | Start `scf containers` as your own user. |
 

@@ -1003,6 +1003,47 @@ describe("Codex steps in a run container", () => {
     expect(stepEnvs.some((e) => e.CODEX_API_KEY === "fake-openai-key-for-tests")).toBe(true);
   });
 
+  it("sends the Foundry's default model for a Codex step with no model, and says so in the run log", async () => {
+    resetSandboxCache(false);
+    process.env.OPENAI_API_KEY = "fake-openai-key-for-tests";
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, prompt: "SAY ok"}'), startService());
+    expect(s.status).toBe("succeeded");
+    expect(stepRequestTexts.find((t) => t.includes('"codexHome"'))).toContain('"-m","gpt-6.3-astra"');
+    expect(s.history[0]?.agent).toBe("codex:openai:gpt-6.3-astra");
+    const log = readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+    expect(log).toContain("agent codex:openai:gpt-6.3-astra (in the run container)");
+    expect(log).toContain("the Foundry's default for a Codex step in a run container");
+  });
+
+  it("sends the model of the step, not the default", async () => {
+    resetSandboxCache(false);
+    process.env.OPENAI_API_KEY = "fake-openai-key-for-tests";
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, model: "codex:gpt-5.1", prompt: "SAY ok"}'), startService());
+    expect(s.status).toBe("succeeded");
+    const request = stepRequestTexts.find((t) => t.includes('"codexHome"'))!;
+    expect(request).toContain('"-m","gpt-5.1"');
+    expect(request).not.toContain("gpt-6.3-astra");
+  });
+
+  it("turns OpenAI's 'model not found' into a plain message that names the setting", async () => {
+    resetSandboxCache(false);
+    process.env.OPENAI_API_KEY = "fake-openai-key-for-tests";
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, prompt: "CODEX_MODEL_NOT_FOUND"}'), startService());
+    expect(s.status).toBe("failed");
+    const error = s.history[0]?.error ?? "";
+    expect(error).toMatch(/Codex model gpt-6\.3-astra is not available/);
+    expect(error).toContain("the Foundry's default");
+    expect(error).not.toMatch(/codex login|no key on this server/);
+  });
+
+  it("stops a fresh run before any container starts when a Codex step names a model OpenAI refuses", async () => {
+    process.env.OPENAI_API_KEY = "fake-openai-key-for-tests";
+    const s = await go(codexFlow('{id: code, type: claude, agent: codex, model: "codex:gpt-5-codex", prompt: "SAY ok"}'), startService());
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("gpt-5-codex");
+    expect(dockerOps()).toEqual([]);
+  });
+
   it("stops a fresh run before its first step when a Codex step has no API key", async () => {
     delete process.env.CODEX_API_KEY;
     const s = await go(codexFlow('{id: code, type: claude, agent: codex, prompt: "SAY ok"}'), startService());
