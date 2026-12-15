@@ -17,9 +17,10 @@
 // `<id>.end` (the step is over) and it never decides the exit code: it returns 0, or 125 when the copy is not complete and safe.
 // Everything the container wrote is untrusted: the relay reads plain files only, and any doubt fails the step (125).
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { accessSync, closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { startRunDocker } from "./run-docker.mjs";
 
@@ -83,7 +84,209 @@ export function validateRequest(raw, id) {
     if (bad || Object.entries(r.credentials).some(([k, v]) => !NAME_RE.test(k) || k.length > 256 || typeof v !== "string" || !CREDENTIAL_ID_RE.test(v))) return { ok: false, error: "the credentials are not valid" };
     credentials = r.credentials;
   }
-  return { ok: true, request: { cmd: r.cmd, args: r.args, cwd: r.cwd, env: r.env, stdin: r.stdin, credentials } };
+  // the Codex folder of the step (#1511): exactly { push: boolean }; the runner makes the folder, the request names no path
+  let codexHome;
+  if (r.codexHome !== undefined) {
+    const h = r.codexHome;
+    const ok = typeof h === "object" && h !== null && !Array.isArray(h) && Object.keys(h).length === 1 && typeof h.push === "boolean";
+    if (!ok) return { ok: false, error: "the Codex folder is not valid" };
+    codexHome = { push: h.push };
+  }
+  return { ok: true, request: { cmd: r.cmd, args: r.args, cwd: r.cwd, env: r.env, stdin: r.stdin, credentials, ...(codexHome ? { codexHome } : {}) } };
+}
+
+// ── the Codex folder of a run container (#1511) ──
+
+/** Copies of src/agents/codex-home.ts (a test compares them): the runner runs in the container with only the tools mount. */
+export const CODEX_HOME_DIR = "/home/scf/.codex";
+export const CODEX_CONFIG_ENTRIES = Object.freeze(["config.toml", "managed_config.toml", ".env", "AGENTS.md", "AGENTS.override.md", "skills", "rules", "plugins", "hooks", "hooks.json", "prompts"]);
+export const CODEX_PUSH_RULES = "foundry.rules";
+export const CODEX_PUSH_RULES_TEXT = `# Written by Spaghetti Code Foundry for this run: pushing is done by the flow, never by the agent.
+prefix_rule(
+    pattern = ["git", "push"],
+    decision = "forbidden",
+)
+`;
+const CODEX_LOGIN_FILE = "auth.json";
+
+const isPlainDir = (path) => {
+  try {
+    const st = lstatSync(path);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * Makes the clean Codex folder `dir`: no configuration, no `~/.agents`, no sign-in; the push rule unless `push`. `sessions/` stays.
+ * A link in place of the folder is removed, never followed. The folder's parent (the home) must be a plain folder.
+ * Returns false when it could not be made; never throws.
+ */
+export function prepareCodexHome(dir, push) {
+  try {
+    const home = dirname(dir);
+    if (!isPlainDir(home)) return false;
+    let st;
+    try {
+      st = lstatSync(dir);
+    } catch {
+      st = undefined;
+    }
+    if (st && (st.isSymbolicLink() || !st.isDirectory())) {
+      rmSync(dir, { recursive: true, force: true });
+      st = undefined;
+    }
+    if (!st) mkdirSync(dir, { mode: 0o700 });
+    for (const name of CODEX_CONFIG_ENTRIES) rmSync(join(dir, name), { recursive: true, force: true });
+    rmSync(join(home, ".agents"), { recursive: true, force: true });
+    rmSync(join(dir, `.${CODEX_LOGIN_FILE}.tmp`), { recursive: true, force: true });
+    rmSync(join(dir, CODEX_LOGIN_FILE), { recursive: true, force: true });
+    const rules = join(dir, "rules");
+    mkdirSync(rules, { mode: 0o700 });
+    if (!push) {
+      const tmp = join(rules, `.${CODEX_PUSH_RULES}.tmp`);
+      rmSync(tmp, { force: true });
+      writeFileSync(tmp, CODEX_PUSH_RULES_TEXT, { flag: "wx", mode: 0o600 });
+      renameSync(tmp, join(rules, CODEX_PUSH_RULES));
+    }
+    return isPlainDir(dir);
+  } catch {
+    return false;
+  }
+}
+
+/** Removes the sign-in Codex wrote (and its temp file) and checks the folder is still a plain folder. True when nothing of it is left; never throws. */
+export function clearCodexLogin(dir) {
+  try {
+    const names = [CODEX_LOGIN_FILE, `.${CODEX_LOGIN_FILE}.tmp`];
+    for (const name of names) rmSync(join(dir, name), { recursive: true, force: true });
+    if (!isPlainDir(dir)) return false;
+    for (const name of names) {
+      try {
+        lstatSync(join(dir, name));
+        return false;
+      } catch (e) {
+        if (e?.code !== "ENOENT") return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+class LockError extends Error {}
+
+const pidAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e?.code === "EPERM";
+  }
+};
+
+const LOCK_STALE_MS = 10_000;
+
+/** The owner text of a lock folder ("<pid> <token>"), or undefined when there is none yet. */
+function ownerOf(lockDir) {
+  try {
+    return readFileSync(join(lockDir, "owner"), "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** A lock folder that its owner left: the owner's process is gone, or it never wrote its owner and the folder is old. Read-only. */
+function lockStale(lockDir) {
+  const pid = Number.parseInt((ownerOf(lockDir) ?? "").split(" ")[0], 10);
+  if (Number.isSafeInteger(pid) && pid > 1) return !pidAlive(pid);
+  try {
+    return Date.now() - statSync(lockDir).mtimeMs > LOCK_STALE_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Removes a stale lock folder. Only one process at a time does it: it holds the `<lock>.reap` folder (made with mkdir), and it looks
+ * at the lock again while it holds it, so a lock that another process took over meanwhile is never removed. Returns true when the
+ * caller should look at the lock again at once; false when it must wait (a live lock, or another process is reaping).
+ */
+function takeOverStale(lockDir, beforeRemove) {
+  const reap = `${lockDir}.reap`;
+  try {
+    mkdirSync(reap, { mode: 0o700 });
+  } catch (e) {
+    if (e?.code !== "EEXIST") return false;
+    // a reaper that died holds the folder: it is removed by age, as a stale lock is
+    try {
+      if (Date.now() - statSync(reap).mtimeMs > LOCK_STALE_MS) {
+        rmSync(reap, { recursive: true, force: true });
+        return true;
+      }
+    } catch {
+      // gone already: the caller tries again
+    }
+    return false;
+  }
+  try {
+    if (!lockStale(lockDir)) return false;
+    beforeRemove?.();
+    rmSync(lockDir, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(reap, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Takes the lock `lockDir` (a folder made with mkdir, with the owner's pid and a token in `owner`) and returns its release function.
+ * The wait ends when `signal` aborts, `cancelled()` says so, or `waitMs` is over (LockError). A lock whose owner is gone is taken over
+ * (see takeOverStale). `beforeRemove` is a test hook that runs while a stale lock is being taken over.
+ */
+export async function acquireCodexLock(lockDir, o = {}) {
+  const pollMs = o.pollMs ?? 100;
+  const until = Date.now() + (o.waitMs ?? 20 * 60_000);
+  const owner = `${process.pid} ${randomBytes(16).toString("hex")}`;
+  for (;;) {
+    if (o.signal?.aborted || o.cancelled?.()) throw new LockError("cancelled while it waited for the Codex folder");
+    try {
+      mkdirSync(lockDir, { mode: 0o700 });
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw new LockError("the Codex folder could not be locked");
+      if (takeOverStale(lockDir, o.beforeRemove)) continue;
+      if (Date.now() >= until) throw new LockError("it waited too long for the Codex folder of another step");
+      await sleep(pollMs);
+      continue;
+    }
+    try {
+      writeFileSync(join(lockDir, "owner"), owner, { mode: 0o600 });
+    } catch {
+      rmSync(lockDir, { recursive: true, force: true });
+      throw new LockError("the Codex folder could not be locked");
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      // only the folder this call made: a lock taken over by another process is left alone
+      if (ownerOf(lockDir) === owner) rmSync(lockDir, { recursive: true, force: true });
+    };
+  }
+}
+
+/** Runs `fn` with the lock held; the lock is released on every path. */
+export async function withCodexLock(lockDir, o, fn) {
+  const release = await acquireCodexLock(lockDir, o);
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 // ── the run's credentials ──
@@ -226,7 +429,7 @@ const codeOf = (code, signal) => (code !== null && code !== undefined ? code : 1
  * `hostEnv` may change the environment of a step (tests only: the program of a test must find `node`).
  * `signal` stops the step (SIGTERM, and SIGKILL after `killGraceMs`); so does a file `<id>.cancel` in the request folder.
  */
-export function runStep(o) {
+export async function runStep(o) {
   const { requestsDir, resultsDir, id } = o;
   if (!ID_RE.test(id)) return Promise.resolve(RELAY_FAILED);
   const pollMs = o.pollMs ?? 100;
@@ -274,6 +477,23 @@ export function runStep(o) {
     stepEnv = { ...req.env };
     for (const [varName, credentialId] of wanted) stepEnv[varName] = all[credentialId];
   }
+  // a Codex step (#1511): a clean Codex folder in the container, made before the session and cleared after it, one session at a time
+  let release = () => {};
+  let afterEnd;
+  if (req.codexHome) {
+    const codexDir = o.codexHomeDir ?? CODEX_HOME_DIR;
+    try {
+      release = await acquireCodexLock(o.codexLockDir ?? `${codexDir}.lock`, { signal: o.signal, cancelled: () => existsSync(cancelFile), waitMs: o.codexLockWaitMs, pollMs: o.codexLockPollMs });
+    } catch (e) {
+      return failure(e instanceof LockError ? e.message : "the Codex folder of the run container could not be used");
+    }
+    if (!prepareCodexHome(codexDir, req.codexHome.push)) {
+      release();
+      return failure("the clean Codex folder could not be made in the run container");
+    }
+    stepEnv = { ...stepEnv, CODEX_HOME: codexDir };
+    afterEnd = () => clearCodexLogin(codexDir);
+  }
   const hidden = Object.values(all ?? {});
   const outMask = makeMasker(hidden);
   const errMask = makeMasker(hidden);
@@ -310,7 +530,7 @@ export function runStep(o) {
     killTimer = setTimeout(() => signalGroup("SIGKILL"), graceMs);
   };
 
-  return new Promise((resolve) => {
+  const finished = new Promise((resolve) => {
     let watcher;
     const onAbort = () => cancel();
     const conclude = async (code, signal, error) => {
@@ -322,6 +542,8 @@ export function runStep(o) {
       flushOutput(); // the characters kept back for the masker
       await endStream(out);
       await endStream(err);
+      // nothing of a Codex sign-in stays after the session; a folder that cannot be cleared fails the step (a text with no secret)
+      if (afterEnd && !afterEnd()) error = error ?? "the Codex sign-in could not be removed in the run container";
       let wrote = true;
       try {
         // stdoutMasked: a run credential was hidden in the stdout file (the server then refuses it as a git fact, #1469)
@@ -394,6 +616,11 @@ export function runStep(o) {
       void conclude(exited?.code ?? code, exited?.signal ?? signal, undefined);
     });
   });
+  try {
+    return await finished;
+  } finally {
+    release();
+  }
 }
 
 /**

@@ -28,7 +28,8 @@ export function codexHomeId(o: { run: boolean; codexHome?: string; home?: string
 /** Why a step must not resume a session recorded with `recorded`; undefined when it may. */
 export function codexResumeRefusal(recorded: unknown, now: string): string | undefined {
   if (typeof recorded !== "string" || recorded === "") return CODEX_HOME_UNKNOWN;
-  return recorded === now ? undefined : CODEX_HOME_CHANGED;
+  if (recorded === now) return undefined;
+  return recorded.startsWith("container:") && now.startsWith("container:") ? CODEX_HOME_CONTAINER_GONE : CODEX_HOME_CHANGED;
 }
 
 export type CodexIsolation = "off" | "private" | "login";
@@ -185,3 +186,45 @@ export function codexLoginReturnLine(r: CodexLoginReturn): string | undefined {
 }
 
 export const CODEX_PUSH_BLOCKED_LINE = "Codex: git push is blocked in this session (a Foundry command rule, no sign-in and no network)";
+
+// ── a Codex step in a run container (#1511) ──
+
+/** A Codex step in a run container signs in with an API key only: the ChatGPT login of the server's user is never given to a container. */
+export const CODEX_CONTAINER_NO_KEY =
+  CODEX_HOME_REFUSED +
+  "a Codex step in a run container signs in with an API key only (OPENAI_API_KEY or CODEX_API_KEY for the server, or an AI account); a ChatGPT login (codex login) is not given to a run container";
+export const CODEX_HOME_CONTAINER_GONE = "it ran in an earlier run container, whose Codex folder is gone";
+export const CODEX_CONTAINER_LINE =
+  "Codex: a clean Codex folder in the run container (no personal config, MCP servers, plugins, hooks, skills, AGENTS.md, command rules or machine sign-ins); it signs in with an API key";
+
+/** The id of the Codex folder of a run container: it lives as long as the container, so a session resumes only in the same one. */
+export function containerCodexHomeId(lastStartAt: string | undefined): string {
+  return `container:${lastStartAt ?? "unknown"}`;
+}
+
+export interface PrepareContainerCodex {
+  runDir: string;
+  env: Record<string, string | undefined>;
+  local: boolean;
+  isolated: boolean;
+  sandbox: CodexSandboxMode;
+  /** The tool profile of the session: it decides whether the session may push. */
+  profile: ToolProfile;
+  /** The repository the run works on, as "owner/name". */
+  repo?: string;
+}
+
+/**
+ * The environment of a Codex step in a run container. The runner in the container makes the clean Codex folder, so nothing of the
+ * run folder on the server is used. A refusal is final; `access` is set when no usable key was given.
+ */
+export function prepareContainerCodex(o: PrepareContainerCodex): (CleanCodex & { containerHome: { push: boolean } }) | { refused: string; access?: boolean } {
+  const push = codexPushAllowed(o.profile, o.repo);
+  if (!push && o.sandbox === "danger-full-access") return { refused: CODEX_PUSH_UNHELD };
+  if (!o.local && !o.env.OPENAI_API_KEY && !o.env.CODEX_API_KEY) return { refused: CODEX_CONTAINER_NO_KEY, access: true };
+  // a login that an earlier session outside a container lent is returned first, as on the host
+  const back = returnCodexLogin(o.runDir);
+  if (back === "write-back-failed" || back === "not-removed") return { refused: CODEX_HOME_REFUSED + CODEX_LOGIN_NOT_RETURNED };
+  const env: Record<string, string | undefined> = { ...o.env, CODEX_HOME: undefined, ...(o.isolated ? {} : { GIT_ALLOW_PROTOCOL: "file" }) };
+  return { env, cleanEnv: true, push, done: () => "none", containerHome: { push } };
+}
