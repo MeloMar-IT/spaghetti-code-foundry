@@ -1,5 +1,6 @@
 import { aiAccountSignIn, CLAUDE_LOGIN_VARS, CODEX_LOGIN_VARS } from "../agents/ai-account-env.js";
 import { fallbackTargets, LOCAL_KINDS, resolveTarget, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
+import { codexModelStop, knownWrongCodexModel } from "../agents/codex-model.js";
 import { readAiToken } from "../auth/ai-token.js";
 import type { RunAiAccounts } from "../auth/ai-accounts.js";
 import { validGithubName } from "../auth/repo-url.js";
@@ -47,7 +48,7 @@ export interface CredentialDeps {
    * started work; asked only when the token is missing because of how the repository signs in (#1508).
    */
   visibility?: () => Promise<"private" | "unknown">;
-  /** #1511: stop a run whose Codex step has no API key (a ChatGPT login is not given to a container). Given only for a fresh run. */
+  /** #1511: stop a run whose Codex step has no API key (a ChatGPT login is not given to a container); #1516: stop a run whose Codex step would use a model OpenAI refuses. Given only for a fresh run. */
   codexCheck?: boolean;
 }
 
@@ -125,12 +126,21 @@ export function flowAgentTargets(flow: Flow, config: Config, repo: string, load:
  * count. Never throws.
  */
 export function codexStepTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles?: RoleSpecs, seen: ReadonlySet<string> = new Set(), depth = 0): Target[] {
+  return walkCodexTargets(flow, config, repo, load, roles, false, seen, depth);
+}
+
+/** The same walk as codexStepTargets, but a step with `skip_if_signed_out` counts too: a wrong model is a setting error, not a sign-in (#1516). */
+export function codexModelTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles?: RoleSpecs): Target[] {
+  return walkCodexTargets(flow, config, repo, load, roles, true, new Set(), 0);
+}
+
+function walkCodexTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles: RoleSpecs | undefined, includeSkippable: boolean, seen: ReadonlySet<string>, depth: number): Target[] {
   const out: Target[] = [];
   const visits = [...new Set([1, ...config.router.rules.map((r) => r.min_visit ?? 1)])];
   for (const step of flow.steps) {
     try {
       if (step.type === "claude") {
-        if (step.skip_if_signed_out) continue;
+        if (step.skip_if_signed_out && !includeSkippable) continue;
         for (const visit of visits) {
           try {
             const t = resolveTarget(step, flow, config, visit, roles);
@@ -142,7 +152,7 @@ export function codexStepTargets(flow: Flow, config: Config, repo: string, load:
       } else if (step.type === "flow" && depth < SUB_FLOW_DEPTH) {
         const child = load(step.flow, repo);
         if (seen.has(child.path)) continue;
-        out.push(...codexStepTargets(child.flow, config, repo, load, roles, new Set([...seen, child.path]), depth + 1));
+        out.push(...walkCodexTargets(child.flow, config, repo, load, roles, includeSkippable, new Set([...seen, child.path]), depth + 1));
       }
     } catch {
       // a step or sub-flow that cannot be worked out reports its own error when it runs
@@ -261,6 +271,19 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
       if (codex.some((t) => !signedIn.has(`${t.agent}:${t.providerName}`))) stop = CODEX_CONTAINER_SIGN_IN_STOP;
     } catch {
       // the walk failed: the step refuses by itself when it runs
+    }
+  }
+  // #1516: a model OpenAI refuses stops a fresh run before its first step: the steps' targets and, only when the run can use them, the configured Codex fallbacks.
+  // `targets` holds the fallbacks exactly when the flow has an agent step (flowAgentTargets), so a shell-only flow gets no fallback check.
+  if (d.codexCheck && !stop) {
+    try {
+      const fallbackUsable = d.config.router.fallback_on.includes("rate_limit") && targets.length > 0;
+      const fallbacks = fallbackUsable ? fallbackTargets(d.config, (t) => t.agent === "codex" && t.provider.kind === "openai") : [];
+      const all = [...codexModelTargets(d.flow, d.config, d.repo, d.load ?? loadFlow, d.roles), ...fallbacks];
+      const wrong = all.find((t) => knownWrongCodexModel(t.model));
+      if (wrong?.model) stop = codexModelStop(wrong.model);
+    } catch {
+      // the walk failed: the step reports its own error when it runs
     }
   }
   if (!d.vars.github_repo?.trim()) {

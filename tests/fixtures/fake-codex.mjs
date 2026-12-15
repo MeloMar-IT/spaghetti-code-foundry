@@ -6,6 +6,7 @@
 // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
 // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
 // "CODEX_SIGNED_OUT" fails with a 401 answer.
+// "CODEX_MODEL_NOT_FOUND" fails with OpenAI's 404 "The model `<-m value or gpt-5-codex>` does not exist or you do not have access to it."
 // "RUN <command>" (a whole line) runs it with /bin/sh -c (at most 10 s), emits a command_execution item and adds "ran <exit> <command>" to the end of the answer.
 // With --help in the args it prints the options of `exec` and exits (before reading stdin); it lists --ignore-rules always
 // and --ignore-user-config unless FAKE_CODEX_NO_IGNORE_CONFIG is set.
@@ -127,6 +128,12 @@ if (limitOnce && !existsSync(limitOnce)) {
 }
 if (/CODEX_LIMIT(?!_ONCE)/.test(prompt)) {
   emit({ type: "turn.failed", error: { message: "You've hit your usage limit (429 rate limit)" } });
+  process.exit(1);
+}
+if (prompt.includes("CODEX_MODEL_NOT_FOUND")) {
+  const at = args.indexOf("-m");
+  const model = at >= 0 ? args[at + 1] : "gpt-5-codex";
+  emit({ type: "turn.failed", error: { message: `unexpected status 404 Not Found: The model \`${model}\` does not exist or you do not have access to it.` } });
   process.exit(1);
 }
 if (prompt.includes("CODEX_SIGNED_OUT")) {

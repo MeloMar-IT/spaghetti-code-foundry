@@ -43,6 +43,7 @@ import { discoverJavaHome, javaStandIn } from "./java-gate.js";
 import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
 import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, runRoles, stepRoute, type RoleSpecs, type Target } from "./targets.js";
+import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { stepOverride, type Override } from "../analyst/overrides.js";
 import { modelOf } from "../analyst/reference.js";
@@ -369,8 +370,10 @@ export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: 
   };
 }
 
-async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, timeoutMs: number | undefined, env: Record<string, string | undefined>, o: WithOptions): Promise<Ran> {
+async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, timeoutMs: number | undefined, env: Record<string, string | undefined>, o: WithOptions): Promise<Ran> {
   const { isolated, short, boxed, profile, bin } = o;
+  // a Codex step in a run container with no model gets the Foundry's default (#1516); log, record, price and -m all use this target
+  const { target: t, defaulted } = containerCodexTarget(given, Boolean(engine.container));
   const { ctx, flow } = scope;
   const d = flow.defaults;
   const local = LOCAL_KINDS.includes(t.provider.kind);
@@ -476,6 +479,7 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
     onProgress: (m: string) => engine.log(`    · ${m}`),
   };
   engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
+  if (defaulted) engine.log(`    · ${CODEX_DEFAULT_MODEL_LINE}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -518,6 +522,11 @@ async function runWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine
       const identity = stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1);
       const stopped = (r.refusals ?? []).map((a) => autonomyStop(engine, identity, a === "push" ? "push" : "pull-request")).find(Boolean);
       if (stopped) r = { ...r, ok: false, error: stopped.error };
+    }
+    // OpenAI's "model not found" becomes a plain message that names the settings to change (local providers keep their own text)
+    if (!r.ok && t.provider.kind === "openai" && isCodexModelNotFound(r.error)) {
+      const role = step.agent_role ?? (step.skill_role === "reviewer" ? "reviewer" : undefined);
+      r = { ...r, error: codexModelNotFoundError({ model: t.model, defaulted, role, raw: r.error }) };
     }
     // Local models cost nothing; others are priced by model (config, the provider's price, the built-in table). An unknown model has no cost.
     const cached = r.cachedInputTokens ?? 0;
