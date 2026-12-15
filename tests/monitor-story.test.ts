@@ -425,6 +425,17 @@ describe("buildStory of an error-budget-low finding", () => {
     },
   );
 
+  it("gives an error-budget-burn finding its own title and the Target line", () => {
+    const story = buildStory(budget("error-budget-burn|acme/app|branches_green", "error-budget-burn"), { lines: undefined, builtinSteps: steps });
+    const text = story.body;
+    expect(story.title).toBe("A reliability target uses its error budget fast");
+    expect(section(text, "Evidence").split("\n")[0]).toBe("- Target: develop and main not red (`branches_green`)");
+    expect(section(text, "Where to look in the code")).toContain("`redIntervals`");
+    expect(text).toContain("Each reliability target uses its error budget slowly, with room to spare.");
+    expect(budgetTargetOf({ detector: "error-budget-burn", fingerprint: "error-budget-burn|r|health_up" })?.id).toBe("health_up");
+    expect(budgetTargetOf({ detector: "error-budget-burn", fingerprint: "error-budget-burn|r|made_up" })).toBeUndefined();
+  });
+
   it("names no target for another detector", () => {
     expect(body("restart-loop|a|fault_found", "restart-loop")).not.toContain("Target:");
     expect(budgetTargetOf({ detector: "restart-loop", fingerprint: "restart-loop|a|fault_found" })).toBeUndefined();
