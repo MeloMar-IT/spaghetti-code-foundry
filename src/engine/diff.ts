@@ -142,6 +142,35 @@ export function runDiff(s: RunSummary, opts: DiffOptions = {}): { base?: string;
   }
 }
 
+/**
+ * The uncommitted changes and the new (not ignored) files of a workspace, read like `runDiff`: through a private git folder
+ * that borrows the workspace's objects. Throws when git cannot read the workspace.
+ */
+export function uncommittedWork(cwd: string, opts: DiffOptions = {}): { patch: string; untracked: string[] } {
+  // without its own `.git`, git would answer for a repository further up
+  if (!existsSync(join(cwd, ".git"))) throw new Error("the workspace is not a repository");
+  const git = makeGit(opts.gitBin ?? "git", opts.budgetMs ?? BUDGET_MS);
+  const head = git(cwd, ["rev-parse", "HEAD"]).trim();
+  const objects = resolve(cwd, git(cwd, ["rev-parse", "--git-path", "objects"]).trim());
+  const format = git(cwd, ["rev-parse", "--show-object-format"]).trim();
+  if (format !== "sha1" && format !== "sha256") throw new Error("the repository uses an object format the diff does not know");
+  const tmp = mkdtempSync(join(tmpdir(), "factory-diff-"));
+  try {
+    const priv = join(tmp, "git");
+    git(tmp, ["init", "--quiet", "--bare", "--template=", `--object-format=${format}`, priv]);
+    mkdirSync(join(priv, "objects", "info"), { recursive: true });
+    writeFileSync(join(priv, "objects", "info", "alternates"), `${objects}\n`);
+    const env = { GIT_DIR: priv, GIT_WORK_TREE: cwd };
+    git(cwd, ["read-tree", head], env);
+    // `--ignore-submodules=dirty`: git would else start a status inside a submodule, with that folder's own settings
+    const patch = git(cwd, ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty", "--no-color", head], env);
+    const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "-z"], env).split("\0").filter(Boolean);
+    return { patch, untracked };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
 export interface DiffResult {
   base?: string;
   stat: string;
