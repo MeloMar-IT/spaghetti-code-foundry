@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
-import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
 import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
@@ -26,6 +26,41 @@ const withRed = (...incidents: ReturnType<typeof red>[]): ReliabilityInput => ({
 const dirs: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "budget-")); dirs.push(d); return d; };
 afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+
+describe("when one more bad event would use up a budget (#1527)", () => {
+  /** `n` fault records of the last day, the first `late` of them found too late. */
+  const faults = (n: number, late: number): ReliabilityInput => ({
+    ...empty(),
+    findings: Array.from({ length: n }, (_, i) => ({ firstSeen: ago(HOUR), evidenceAt: ago(i < late ? 5 * HOUR : HOUR) })),
+  });
+  const edges = (input: ReliabilityInput) => edgeTargets(computeReliability(input, DEFAULT_SETTINGS));
+
+  it("reports 1 late fault of 15, in words", () => {
+    const found = edges(faults(15, 1));
+    expect(found).toMatchObject([{ id: "fault_found", used: 1, allowed: 1.5, left: 0.5 }]);
+    expect(edgeText(found[0]!)).toBe("Fault found in time: 1 bad faults in 7 days, 1.5 allowed, 0.5 left; one more bad one uses up the budget");
+  });
+
+  it("reports 1 late fault of 19, where the next one uses up exactly the budget", () => {
+    expect(edges(faults(19, 1))).toMatchObject([{ id: "fault_found", left: 0.9 }]);
+  });
+
+  it.each([[15, 0], [20, 1], [12, 1], [10, 1], [0, 0]])("reports nothing for %i faults with %i late", (n, late) => {
+    expect(edges(faults(n, late))).toEqual([]);
+  });
+
+  it.each([[15, true], [19, true], [20, false]])("is right about the next late fault after %i faults", (n, spends) => {
+    const next = faults(n, 1);
+    const after = { ...next, findings: [...next.findings, { firstSeen: ago(HOUR), evidenceAt: ago(5 * HOUR) }] };
+    expect(spentTargets(computeReliability(after, DEFAULT_SETTINGS)).length > 0).toBe(spends);
+  });
+
+  it("does not judge a target counted in minutes", () => {
+    const results = computeReliability(faults(15, 1), DEFAULT_SETTINGS).filter((t) => t.id === "fault_found");
+    expect(edgeTargets(results)).toHaveLength(1);
+    expect(edgeTargets(results.map((t) => ({ ...t, counts: "minutes" as const })))).toEqual([]);
+  });
+});
 
 describe("when a target burns its budget fast", () => {
   const MIN = 60_000;

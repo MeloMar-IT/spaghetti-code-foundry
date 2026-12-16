@@ -8,7 +8,9 @@ import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
-import type { BurningTarget, LowTarget } from "../src/reliability/budget.js";
+import type { BurningTarget, EdgeTarget, LowTarget } from "../src/reliability/budget.js";
+import { budgetTargetOf } from "../src/monitor/budget-story.js";
+import { buildStory } from "../src/monitor/story.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
@@ -370,10 +372,67 @@ describe("error-budget-burn", () => {
   });
 });
 
+describe("error-budget-edge", () => {
+  const edge = (over: Partial<EdgeTarget> = {}): EdgeTarget => ({ id: "fault_found", label: "Fault found in time", counts: "faults", used: 1, allowed: 1.5, left: 0.5, ...over });
+  const reading = (over: Partial<ErrorBudgetReading> = {}): ErrorBudgetReading => ({ repo: "Acme/App", at: iso(at(MIN)), low: [], edge: [edge()], ...over });
+  const stronger = { id: "fault_found" as const, label: "Fault found in time", counts: "faults" as const, used: 1, allowed: 1.2, left: 0.2 };
+  const lowOne: LowTarget = { ...stronger, spent: false };
+  const burnOne: BurningTarget = { ...stronger, usedDay: 1 };
+  const fp = "error-budget-edge|acme/app|fault_found";
+
+  it("gives one minor finding with the counts and the line", () => {
+    const r = reading();
+    const found = find("error-budget-edge", { errorBudgets: [r] });
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ detector: "error-budget-edge", fingerprint: fp, severity: "minor", about: "foundry", repo: "Acme/App" });
+    expect(found[0]!.summary).toBe("Fault found in time of Acme/App has 0.5 of 1.5 allowed bad events left for the last 7 days; one more bad one uses up its error budget.");
+    expect(found[0]!.evidence).toMatchObject({ counts: { bad: 1, allowed: 1.5, left: 0.5, used_percent: 67 }, repos: ["Acme/App"], times: [r.at] });
+    expect(found[0]!.evidence.lines).toEqual(["Fault found in time: 1 bad faults in 7 days, 1.5 allowed, 0.5 left; one more bad one uses up the budget"]);
+  });
+
+  it("gives one finding for each target", () => {
+    const found = find("error-budget-edge", { errorBudgets: [reading({ edge: [edge(), edge({ id: "stories_unaided", counts: "stories" })] })] });
+    expect(found.map((f) => f.fingerprint)).toEqual([fp, "error-budget-edge|acme/app|stories_unaided"]);
+  });
+
+  it("reports nothing for a healthy or stale case, or a target that is also low or burning", () => {
+    const { edge: _none, ...noEdge } = reading();
+    const cases = [undefined, [], [reading({ edge: [] })], [noEdge], [reading({ at: iso(at(BUDGET_READING_MS + MIN)) })], [reading({ at: "not a time" })],
+      [reading({ low: [lowOne] })], [reading({ burning: [burnOne] })], [reading({ unknown: ["fault_found"] })]];
+    for (const errorBudgets of cases) expect(find("error-budget-edge", errorBudgets ? { errorBudgets } : {})).toEqual([]);
+  });
+
+  it("ends only on a fresh reading without the target, or for a repository that is not watched", () => {
+    const stored = mergeFindings([], find("error-budget-edge", { errorBudgets: [reading()] }), NOW).fresh;
+    const later = new Date(NOW.getTime() + 48 * HOUR);
+    const watched = new Set(["acme/app"]);
+    const fresh = (over: Partial<ErrorBudgetReading> = {}) => reading({ at: iso(later.getTime() - MIN), edge: [], ...over });
+    const resolved = (readings: ErrorBudgetReading[] | undefined, w = watched) => errorBudgetResolved(stored, readings, w, later);
+    expect(resolved(undefined)).toEqual([]);
+    expect(resolved([reading({ edge: [] })])).toEqual([]); // 48 hours old
+    expect(resolved([fresh({ unknown: ["fault_found"] })])).toEqual([]);
+    expect(resolved([fresh({ edge: [edge()] })])).toEqual([]);
+    expect(resolved([fresh({ burning: [burnOne] })])).toEqual([]);
+    expect(resolved([fresh({ low: [lowOne] })])).toEqual([]);
+    expect(resolved([fresh()])).toEqual([fp]);
+    expect(resolved([], new Set())).toEqual([fp]);
+    expect(mergeFindings(stored, [], later, new Set(resolved(undefined))).findings[0]).toMatchObject({ gone: false, streak: 0 });
+  });
+
+  it("has a story with its own title and the Target line", () => {
+    const [f] = mergeFindings([], find("error-budget-edge", { errorBudgets: [reading()] }), NOW).fresh;
+    expect(budgetTargetOf(f!)?.id).toBe("fault_found");
+    expect(budgetTargetOf({ detector: "error-budget-edge", fingerprint: "error-budget-edge|r|made_up" })).toBeUndefined();
+    const story = buildStory(f!, { lines: undefined, builtinSteps: new Set<string>() });
+    expect(story.title).toContain("A reliability target is one bad event from using up its error budget");
+    expect(story.body).toContain("Target: Fault found in time (`fault_found`)");
+  });
+});
+
 describe("detector info", () => {
   it("names the seven detectors with owner, threshold, window and next action", () => {
     const info = detectorInfo(config);
-    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin" };
+    const owners: Record<string, string> = { "policy-service-failure": "admin", "evidence-finalization": "admin", "step-latency-p95": "admin", "repeated-tool-denial": "repository owner", "abnormal-output": "repository owner", "waiting-unlisted": "admin", "error-budget-low": "admin", "error-budget-burn": "admin", "error-budget-edge": "admin" };
     for (const [name, owner] of Object.entries(owners)) {
       const d = info.find((x) => x.name === name)!;
       expect(d.slo, name).toMatchObject({ owner });
@@ -382,7 +441,9 @@ describe("detector info", () => {
       expect(d.slo!.action.length, name).toBeGreaterThan(0);
       expect(ALL_DETECTORS.map((x) => x.name)).toContain(name);
     }
-    expect(info.filter((d) => d.slo)).toHaveLength(8);
+    expect(info.filter((d) => d.slo)).toHaveLength(9);
+    expect(info.find((d) => d.name === "error-budget-edge")!.slo!.threshold).toContain("75%");
+    expect(info.find((d) => d.name === "error-budget-edge")!.slo!.window).toBe("last 7 days");
     expect(info.find((d) => d.name === "error-budget-burn")!.slo!.threshold).toContain("25%");
     expect(info.find((d) => d.name === "error-budget-burn")!.slo!.window).toBe("last 24 hours");
     expect(info.find((d) => d.name === "error-budget-low")!.slo!.threshold).toContain("75%");

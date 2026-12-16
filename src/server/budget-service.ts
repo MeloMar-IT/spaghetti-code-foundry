@@ -6,7 +6,7 @@ import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { recordDamaged, releasesFile, upFile } from "../reliability/record.js";
 import { packageRepo } from "../monitor/builtin.js";
 import { refOf } from "../notices.js";
-import { BUDGET_DAYS, BURN_DAYS, budgetOf, burningTargets, inputForRepo, lowTargets, spentTargets, untilAborted, type RepoBudget } from "../reliability/budget.js";
+import { BUDGET_DAYS, BURN_DAYS, budgetOf, burningTargets, edgeTargets, inputForRepo, lowTargets, spentTargets, untilAborted, type RepoBudget } from "../reliability/budget.js";
 import { budgetAlert } from "../reliability/alerts.js";
 import { budgetFile, readBudgetFile, settleBudget } from "../reliability/budget-record.js";
 import { sendAlerts } from "./alert-service.js";
@@ -112,13 +112,14 @@ export function budgetService(ctx: ApiContext, now: () => Date = () => new Date(
       if (alert) void sendAlerts(ctx, [alert], at);
       const low = lowTargets(results);
       const burning = burningTargets(results);
+      const edge = edgeTargets(results);
       const unknown = new Set(damaged);
       if (storiesUncertain(ctx, input, repo, at)) unknown.add("stories_unaided");
       // Which repository is the Foundry's own is not known: its two own targets cannot be judged.
       if (self === undefined) { unknown.add("release_installed"); unknown.add("health_up"); }
       // No minute counted: the record of the minutes only just began.
       else if (self.toLowerCase() === repo.toLowerCase() && !results.find((r) => r.id === "health_up")?.windows.find((w) => w.days === BUDGET_DAYS)?.counted) unknown.add("health_up");
-      return { ...budget, ...(low.length ? { low } : {}), ...(burning.length ? { burning } : {}), ...(unknown.size ? { unknown: [...unknown] } : {}), readAt: new Date(read.at).toISOString() };
+      return { ...budget, ...(low.length ? { low } : {}), ...(burning.length ? { burning } : {}), ...(edge.length ? { edge } : {}),...(unknown.size ? { unknown: [...unknown] } : {}), readAt: new Date(read.at).toISOString() };
     } catch {
       return undefined;
     }

@@ -114,6 +114,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Start from the 24-hour counts and the line in the evidence.", "Look at the bad events of the target named in the evidence in the last day, in their usual source: red-branch incidents, failed stories or late faults.", "Do not rely on the Reliability card: it shows only 7- and 30-day values."],
     where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
   },
+  "error-budget-edge": {
+    title: "A reliability target is one bad event from using up its error budget",
+    happened: "One more bad event would use up the 7-day error budget of a reliability target.",
+    effect: "When the budget is used up, the repository builds reliability work first and no new feature story starts while it waits.",
+    expected: "Each reliability target keeps room for one more bad event.",
+    reproduce: ["Open the Reliability card (or `GET /api/reliability`) as an admin.", "Look at the 7-day error budget and the bad events of the target named in the evidence."],
+    where: ["`src/reliability/targets.ts` (how the targets and their budgets are counted)", "the code behind the bad events of the target named in the evidence"],
+  },
   "restart-loop": {
     title: "Runs that step aside are restarted in a loop",
     happened: "The same run was resumed again and again within a few minutes. It steps aside (it waits or stops) and is started again at once, and again.",
