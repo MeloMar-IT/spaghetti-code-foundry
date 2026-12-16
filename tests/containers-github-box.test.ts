@@ -154,6 +154,13 @@ describe("the checks of the shared folders", () => {
     expect(JSON.stringify(r)).not.toContain("token-value");
   });
 
+  it("refuses a repo/ folder that is a link", () => {
+    const ws = join(root, "linked-repo");
+    mkdirSync(ws);
+    symlinkSync("/scf/files", join(ws, "repo"));
+    expect(checkoutProblem(ws)).toMatch(/is a link/);
+  });
+
   it("removes links from the run's files and keeps the files", () => {
     const dir = join(root, "files");
     mkdirSync(join(dir, "sub"), { recursive: true });

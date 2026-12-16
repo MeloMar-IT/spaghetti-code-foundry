@@ -133,6 +133,8 @@ function gitFolderProblem(git: string, repoUrl?: string): string | undefined {
 export function checkoutProblem(workspace: string, repoUrl?: string): string | undefined {
   const stray = strayRepository(workspace);
   if (stray) return stray;
+  // a link there would lead git to a checkout that the walk above did not see
+  if (exists(join(workspace, "repo")) && lstatSync(join(workspace, "repo")).isSymbolicLink()) return "its repo/ folder is a link";
   for (const rel of CHECKOUTS) {
     const git = join(workspace, rel);
     if (!exists(git)) continue;
