@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { unsafeGitSettings } from "../engine/repo-request.js";
 import { GITHUB_BOX } from "./args.js";
@@ -23,7 +23,15 @@ const SAFE_GIT: readonly [string, string][] = [
   ["core.fsmonitor", "false"],
   ["submodule.recurse", "false"],
   ["diff.ignoreSubmodules", "all"],
+  // a folder that only looks like a repository (HEAD, objects, refs) is never used as one
+  ["safe.bareRepository", "explicit"],
 ];
+
+/** The places of a workspace where a built-in flow has its checkout. Any other `.git` is refused. */
+const CHECKOUTS: readonly string[] = [".git", "repo/.git"];
+const HEAD_RE = /^(ref: refs\/[^\s]+|[0-9a-f]{40}|[0-9a-f]{64})\n?$/;
+/** A branch name that cannot be read as an option or a refspec. */
+const BRANCH_RE = /^(?![-+])[\w./#-]{1,200}$/;
 
 /** Removes everything below `dir` that is not a plain file or a folder: a link could lead a tool to the sign-in of its process. */
 export function removeLinks(dir: string): void {
@@ -51,14 +59,60 @@ const exists = (path: string): boolean => {
   }
 };
 
-/** Why the checkout cannot be trusted with a sign-in, or undefined. A workspace with no checkout yet is fine. */
-export function checkoutProblem(workspace: string, repoUrl?: string): string | undefined {
-  const git = join(workspace, ".git");
-  if (!exists(git)) return undefined;
-  if (!lstatSync(git).isDirectory()) return "its .git is not a folder";
+const isFolder = (path: string): boolean => {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+const isFile = (path: string): boolean => {
+  try {
+    return lstatSync(path).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * A repository inside the workspace that is not one of the known checkouts. git runs the programs that such a repository's own
+ * settings name (a filter, for one) when it looks at the folder, so it is refused. A folder that cannot be listed is refused too:
+ * git could still open what is in it.
+ */
+function strayRepository(workspace: string, rel = ""): string | undefined {
+  let entries;
+  try {
+    entries = readdirSync(join(workspace, rel), { withFileTypes: true });
+  } catch (e) {
+    if (!rel && (e as NodeJS.ErrnoException).code === "ENOENT") return undefined; // no workspace yet
+    return `the folder "${rel.slice(0, 100)}" cannot be listed`;
+  }
+  for (const e of entries) {
+    const path = rel ? `${rel}/${e.name}` : e.name;
+    // the server's disk may not tell `.GIT` from `.git`
+    if (e.name.toLowerCase() === ".git") {
+      if (!CHECKOUTS.includes(path)) return `it has another repository at "${path.slice(0, 100)}"`;
+    } else if (e.isDirectory()) {
+      const found = strayRepository(workspace, path);
+      if (found) return found;
+    }
+  }
+  return undefined;
+}
+
+function gitFolderProblem(git: string, repoUrl?: string): string | undefined {
+  if (!isFolder(git)) return "its .git is not a folder";
   for (const name of ["commondir", "config.worktree", "modules"]) if (exists(join(git, name))) return `it has .git/${name}`;
+  // other places that can say where "origin" is
+  for (const name of ["remotes", "branches"]) {
+    const dir = join(git, name);
+    if (exists(dir) && (!isFolder(dir) || readdirSync(dir).length > 0)) return `it has .git/${name}`;
+  }
+  // without these git passes over the folder and reads another one
+  const head = join(git, "HEAD");
+  if (!isFile(head) || lstatSync(head).size > 512 || !HEAD_RE.test(readFileSync(head, "utf8")) || !isFolder(join(git, "objects")) || !isFolder(join(git, "refs"))) return "its .git is not a complete repository";
   const config = join(git, "config");
-  if (!exists(config) || !lstatSync(config).isFile()) return "its git settings file is not a plain file";
+  if (!isFile(config)) return "its git settings file is not a plain file";
   let listing: string;
   try {
     // reading a settings file runs nothing; `--file` follows no `include`
@@ -75,6 +129,30 @@ export function checkoutProblem(workspace: string, repoUrl?: string): string | u
   return undefined;
 }
 
+/** Why the workspace cannot be trusted with a sign-in, or undefined. A workspace with no checkout yet is fine. */
+export function checkoutProblem(workspace: string, repoUrl?: string): string | undefined {
+  const stray = strayRepository(workspace);
+  if (stray) return stray;
+  for (const rel of CHECKOUTS) {
+    const git = join(workspace, rel);
+    if (!exists(git)) continue;
+    const problem = gitFolderProblem(git, repoUrl);
+    if (problem) return rel === ".git" ? problem : `in repo/: ${problem}`;
+  }
+  return undefined;
+}
+
+/** A branch name that a step saved, and that the AI could have changed, is not one git could read as anything else. */
+export function branchFileProblem(filesDir: string): string | undefined {
+  if (!exists(filesDir)) return undefined;
+  for (const name of readdirSync(filesDir)) {
+    if (!name.endsWith("-branch")) continue;
+    const file = join(filesDir, name);
+    if (!isFile(file) || lstatSync(file).size > 512 || !BRANCH_RE.test(readFileSync(file, "utf8").trim() || "x")) return `the file "${name}" does not hold a branch name`;
+  }
+  return undefined;
+}
+
 /** The step's environment with the git settings of `SAFE_GIT` after those it already has. */
 export function safeGitEnv(env: Record<string, string | undefined>): void {
   let n = Number.parseInt(env.GIT_CONFIG_COUNT ?? "0", 10);
@@ -82,6 +160,14 @@ export function safeGitEnv(env: Record<string, string | undefined>): void {
   for (const [key, value] of SAFE_GIT) {
     env[`GIT_CONFIG_KEY_${n}`] = key;
     env[`GIT_CONFIG_VALUE_${n}`] = value;
+    n++;
+  }
+  // the Foundry's hooks folder is set when a guard is on; without it the checkout's own hooks must not run
+  let hooks = false;
+  for (let i = 0; i < n; i++) if (env[`GIT_CONFIG_KEY_${i}`]?.toLowerCase() === "core.hookspath") hooks = true;
+  if (!hooks) {
+    env[`GIT_CONFIG_KEY_${n}`] = "core.hooksPath";
+    env[`GIT_CONFIG_VALUE_${n}`] = "/dev/null";
     n++;
   }
   env.GIT_CONFIG_COUNT = String(n);
@@ -115,7 +201,7 @@ export async function inGithubContainer<T>(run: StepContainer, d: GithubBoxDeps,
     if (!r.ok) throw new Error(`the GitHub container could not be started: ${r.error}`);
     // the run container stands still from here on
     removeLinks(join(run.runDir, RUN_FILES));
-    const problem = checkoutProblem(join(run.runDir, "workspace"), d.repoUrl);
+    const problem = checkoutProblem(join(run.runDir, "workspace"), d.repoUrl) ?? branchFileProblem(join(run.runDir, RUN_FILES));
     if (problem) throw new Error(`the sign-in is not given to this checkout: ${problem}`);
     const until = Date.now() + (d.readyMs ?? READY_WAIT_MS);
     while (!exists(join(resultsDir, "ready"))) {

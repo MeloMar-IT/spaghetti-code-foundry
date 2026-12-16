@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkoutProblem, inGithubContainer, removeLinks, safeGitEnv } from "../src/containers/github-box.js";
+import { checkoutProblem, inGithubContainer, removeLinks, safeGitEnv, branchFileProblem } from "../src/containers/github-box.js";
 import { type StepContainer, stepRequest } from "../src/containers/run-steps.js";
 import { sweepContainers } from "../src/containers/service.js";
 import { type Harness, NAME, drive, harness, makeRoot } from "./containers-helpers.js";
@@ -110,6 +110,50 @@ describe("the checks of the shared folders", () => {
     expect(checkoutProblem(ws)).toMatch(/not a folder/);
   });
 
+  it("refuses a repository inside the workspace, at any depth", () => {
+    const ws = checkout("nested");
+    execFileSync("git", ["init", "-q", join(ws, "a", "sub")]);
+    expect(checkoutProblem(ws)).toMatch(/another repository at "a\/sub\/.git"/);
+  });
+
+  it("checks the checkout in repo/ like the one at the top", () => {
+    const ws = join(root, "in-repo");
+    execFileSync("git", ["init", "-q", join(ws, "repo")]);
+    expect(checkoutProblem(ws)).toBeUndefined();
+    execFileSync("git", ["-C", join(ws, "repo"), "config", "filter.a.clean", "touch x"]);
+    expect(checkoutProblem(ws)).toMatch(/in repo\/: .*not allowed/);
+  });
+
+  it("refuses a .git that git would pass over, and another place that names origin", () => {
+    const hollow = checkout("hollow");
+    rmSync(join(hollow, ".git", "HEAD"));
+    expect(checkoutProblem(hollow)).toMatch(/not a complete repository/);
+    const remotes = checkout("remotes");
+    mkdirSync(join(remotes, ".git", "remotes"), { recursive: true });
+    writeFileSync(join(remotes, ".git", "remotes", "origin"), "URL: https://github.com/o/else\n");
+    expect(checkoutProblem(remotes)).toMatch(/\.git\/remotes/);
+  });
+
+  it("switches the checkout's hooks off when no hooks folder is set", () => {
+    const env: Record<string, string | undefined> = {};
+    safeGitEnv(env);
+    expect(Object.values(env)).toContain("core.hooksPath");
+    expect(Object.values(env)).toContain("/dev/null");
+  });
+
+  it.each(["--no-verify", "+x:main", "a b", "x:refs/heads/main"])("refuses the saved branch name %s", (name) => {
+    const dir = join(root, `branch-${name.replace(/\W/g, "")}`);
+    mkdirSync(dir);
+    writeFileSync(join(dir, "feature-branch"), `${name}\n`);
+    expect(branchFileProblem(dir)).toMatch(/does not hold a branch name/);
+  });
+
+  it("leaves the server's GitHub sign-in out of a step in the run container", () => {
+    const { box } = runBox("no-bot");
+    const r = stepRequest(box, "a".repeat(32), { cmd: "sh", args: [], cwd: join(box.runDir, "workspace"), stdin: "", env: { GH_TOKEN: "bot-token-value", GITHUB_TOKEN: "host-token-value" } });
+    expect(JSON.stringify(r)).not.toContain("token-value");
+  });
+
   it("removes links from the run's files and keeps the files", () => {
     const dir = join(root, "files");
     mkdirSync(join(dir, "sub"), { recursive: true });
@@ -123,7 +167,7 @@ describe("the checks of the shared folders", () => {
   it("adds its git settings after those the step has", () => {
     const env: Record<string, string | undefined> = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/h" };
     safeGitEnv(env);
-    expect(env).toMatchObject({ GIT_CONFIG_COUNT: "4", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_KEY_1: "core.fsmonitor", GIT_CONFIG_VALUE_1: "false" });
+    expect(env).toMatchObject({ GIT_CONFIG_COUNT: "5", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_KEY_1: "core.fsmonitor", GIT_CONFIG_VALUE_1: "false" });
   });
 });
 

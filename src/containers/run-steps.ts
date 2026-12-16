@@ -437,6 +437,8 @@ export interface StepRequestInput {
 
 const escapeRegExp = (s: string): string => s.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 
+const SIGN_IN_VARS: readonly string[] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"];
+
 /** Replaces every folder of the server that the container sees by its place in the container (also inside longer text). */
 function mapText(c: StepContainer, text: string): string {
   let out = text;
@@ -474,6 +476,8 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
     // the GitHub container gets no AI sign-in at all (#1522)
     if (c.github && (keyVars.includes(k) || c.credentialRefs?.has(v))) continue;
     const ref = c.credentialRefs?.get(v);
+    // no other GitHub sign-in of the server (the bot's token, its own environment) reaches the container of the AI (#1522)
+    if (!c.github && ref === undefined && SIGN_IN_VARS.includes(k)) continue;
     if (ref !== undefined) credentials[k] = ref;
     // a sign-in that was not given to the container (it changed during the run, e.g. a rotated AI account): it would reach the
     // host's request file and no output mask, so the step is refused instead
