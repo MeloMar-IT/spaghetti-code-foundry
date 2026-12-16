@@ -39,6 +39,11 @@ describe("tools/test-slot: the record of test runs (test-runs)", () => {
     expect(go(extra)).toMatchObject({ status: 0, text });
   });
 
+  it("makes a record folder that is not there yet, as in a run container", () => {
+    const records = join(folder(), "slot-waits", "003-baseline_tests");
+    expect(go({ FACTORY_TEST_SLOT_KIND: "full" }, ["true"], { records })).toMatchObject({ status: 0, text: "full\n" });
+  });
+
   it("counts a command that started and then failed", () => {
     expect(go({ FACTORY_TEST_SLOT_KIND: "full" }, ["sh", "-c", "exit 3"])).toMatchObject({ status: 3, text: "full\n" });
   });

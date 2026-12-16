@@ -203,7 +203,7 @@ export async function cleanAnswer(a: AnswerTexts, names: Names, deps: CleanDeps 
 }
 
 /** A name written as `folder/name` in a text (a repository, or a path). */
-const SLASH_NAME = /[\w.-]+(?:\/[\w.-]+)+/g;
+const SLASH_NAME = /(?<![\w.-])[\w.-]+(?:\/[\w.-]+)+/g;
 
 /** Is `p` a file of the code folder (a path relative to it)? Anything outside it, or missing, is not. */
 export function inCode(codeDir: string, p: string): boolean {
@@ -221,7 +221,7 @@ export function inCode(codeDir: string, p: string): boolean {
 export function namesVerified(text: string, target: string, codeDir: string): boolean {
   for (const m of text.matchAll(SLASH_NAME)) {
     // A full stop after the name is the end of the sentence, not part of the name.
-    const name = m[0].replace(/\.+$/, "");
+    const name = m[0].replace(/(?<!\.)\.+$/, "");
     if (name.toLowerCase() === target.toLowerCase() || inCode(codeDir, name)) continue;
     return false;
   }

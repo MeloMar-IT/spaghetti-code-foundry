@@ -19,12 +19,15 @@ export type AloneAction = "resume-run" | "restart-story" | "watch-run";
 
 /** Stands where quoted text was. No pattern below matches it, so a sentence with a quote in it is no request. */
 const QUOTE = "\u0000";
-const QUOTED = [/```[\s\S]*?(?:```|$)/g, /`[^`]*`?/g, /"[^"]*"?/g, /“[^”]*”?/g, /«[^»]*»?/g, /(?<!\w)['‘][^'’]*['’](?!\w)/g];
+const QUOTED = [/```[\s\S]*?(?:```|$)/g, /`[^`]*`?/g, /"[^"]*"?/g, /“[^”]*”?/g, /«[^»]*»?/g];
+/** Text in single marks. The closing mark is optional here, so that a mark left open is read only once; nothing is taken out then. */
+const SINGLE_QUOTED = /(?<!\w)['‘][^'’]*(['’](?!\w))?/g;
 
 /** The question in the person's own words: lower case, without quoted lines and quoted spans. */
 export function ownWords(question: string): string {
   const lines = question.toLowerCase().split(/\r?\n/).filter((l) => !/^\s*>/.test(l)).join("\n");
-  return QUOTED.reduce((text, quoted) => text.replace(quoted, ` ${QUOTE} `), lines).replace(/’/g, "'").trim();
+  const rest = QUOTED.reduce((text, quoted) => text.replace(quoted, ` ${QUOTE} `), lines);
+  return rest.replace(SINGLE_QUOTED, (found, closed?: string) => (closed ? ` ${QUOTE} ` : found)).replace(/’/g, "'").trim();
 }
 
 /** A run id: the Foundry's own form, or one word with a digit and a hyphen. */
@@ -55,7 +58,7 @@ export function asksFor(action: AloneAction, question: string): boolean {
   const text = ownWords(question);
   if (!text || text.length > QUESTION_MAX || text.includes("?")) return false;
   const parts = text
-    .split(/(?:[.!;]+(?=\s|$)|[,\n]|\s+(?:and|then)\s+)+/)
+    .split(/[.!;]+(?=\s|$)|[,\n]|(?<![^\S\n])\s+(?:and|then)\s+/)
     .map((p) => p.trim().replace(/[ \t]+/g, " "))
     .filter(Boolean);
   const is = (part: string, request: string) => new RegExp(`^${BEFORE}${request}${AFTER}$`).test(part);

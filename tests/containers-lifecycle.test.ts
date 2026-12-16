@@ -207,7 +207,10 @@ describe("the socket", () => {
     closers.push(() => svc.close());
     const idle = connect(h.o.socketPath);
     idle.on("error", () => undefined);
+    let answer = "";
+    idle.on("data", (chunk) => (answer += chunk));
     await new Promise<void>((resolve) => idle.once("close", () => resolve()));
+    expect(answer).toBe(""); // closed by the service, without an answer
   });
 
   /** Stale: the socket file stays where the listener was, but nothing listens on it any more. */

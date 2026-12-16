@@ -62,7 +62,7 @@ function duDepthOne(dir: string, timeoutMs: number): Promise<{ total?: number; e
       const entries: { name: string; bytes: number }[] = [];
       let total: number | undefined;
       for (const line of String(stdout ?? "").split("\n")) {
-        const m = /^(\d+)\s+(.+)$/.exec(line);
+        const m = /^(\d+)\s+(\S.*)$/.exec(line);
         if (!m) continue;
         const bytes = Number(m[1]) * 1024;
         if (m[2] === dir) total = bytes;

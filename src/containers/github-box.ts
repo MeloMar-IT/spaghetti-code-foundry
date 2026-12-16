@@ -48,7 +48,7 @@ export function removeLinks(dir: string): void {
   }
 }
 
-const sameRepo = (url: string): string => url.trim().toLowerCase().replace(/\/+$/, "").replace(/\.git$/, "").replace(/^(https?:\/\/)[^/@]*@/, "$1");
+const sameRepo = (url: string): string => url.trim().toLowerCase().replace(/(?<!\/)\/+$/, "").replace(/\.git$/, "").replace(/^(https?:\/\/)[^/@]*@/, "$1");
 
 const exists = (path: string): boolean => {
   try {
@@ -197,7 +197,8 @@ export async function inGithubContainer<T>(run: StepContainer, d: GithubBoxDeps,
   rmSync(folder, { recursive: true, force: true }); // does not follow links
   mkdirSync(requestsDir, { recursive: true, mode: 0o700 });
   mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
-  let failed = true;
+  let result: T;
+  let why = "";
   try {
     const r = await run.client.request({ op: "github-start", runId: run.runId }, d.signal ? { signal: d.signal } : {});
     if (!r.ok) throw new Error(`the GitHub container could not be started: ${r.error}`);
@@ -212,11 +213,8 @@ export async function inGithubContainer<T>(run: StepContainer, d: GithubBoxDeps,
       await sleep(run.pollMs?.step ?? POLL_MS);
     }
     const { codexHome: _codex, restart: _restart, ...rest } = run; // `credentialRefs` stays: it names the values to leave out
-    const result = await fn({ ...rest, requestsDir, resultsDir, docker: false, github: true });
-    failed = false;
-    return result;
+    result = await fn({ ...rest, requestsDir, resultsDir, docker: false, github: true });
   } finally {
-    let why = "";
     try {
       const r = await run.client.request({ op: "github-stop", runId: run.runId });
       if (!r.ok) why = r.error;
@@ -224,9 +222,9 @@ export async function inGithubContainer<T>(run: StepContainer, d: GithubBoxDeps,
       why = message(e);
     }
     rmSync(folder, { recursive: true, force: true });
-    if (why) {
-      d.log(`! the GitHub container could not be removed (${why})`);
-      if (!failed) throw new Error(`the GitHub container could not be removed: ${why}`);
-    }
+    if (why) d.log(`! the GitHub container could not be removed (${why})`);
   }
+  // reached only when the step itself did not fail: its own error goes first
+  if (why) throw new Error(`the GitHub container could not be removed: ${why}`);
+  return result;
 }

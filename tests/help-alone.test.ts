@@ -9,7 +9,7 @@ import { ConfigSchema } from "../src/config.js";
 import type { LocalStore } from "../src/stories/local-store.js";
 import { storeFor } from "../src/stories/store.js";
 import { parseFlow } from "../src/flow/load.js";
-import { ALONE_PER_TARGET, asksFor, reserveAlone } from "../src/help/alone.js";
+import { ALONE_PER_TARGET, asksFor, ownWords, reserveAlone } from "../src/help/alone.js";
 import { ACTIONS } from "../src/help/contract.js";
 import { ALONE_PREFIX, addQuestion, finishTurn, getConversation } from "../src/help/store.js";
 import { HelpTurns, turnPrompt } from "../src/help/turn.js";
@@ -443,5 +443,21 @@ describe("the rules of acting alone", () => {
     const input = { owner: "o", role: "user" as const, question: "q", history: [] };
     expect(turnPrompt(input, [], [], undefined, { actions: true })).not.toContain("without a press");
     expect(turnPrompt(input, [], [], undefined, { actions: true, alone: true })).toContain("without a press");
+  });
+});
+
+describe("reading the person's words", () => {
+  it("splits on joining words, also across lines", () => {
+    for (const q of ["resume it, and watch it", "resume it\n and watch it", "resume it \n then watch it.", "resume it; then watch it"]) {
+      expect(asksFor("resume-run", q), JSON.stringify(q)).toBe(true);
+    }
+    expect(asksFor("resume-run", "resume it and then delete it")).toBe(false);
+  });
+
+  it("takes out text in single marks, and only when the mark is closed", () => {
+    expect(ownWords("say ‘resume it’ now")).toBe("say  \u0000  now");
+    expect(ownWords("‘a ‘b’ c")).toBe("\u0000  c");
+    expect(ownWords("‘‘ left open")).toBe("‘‘ left open");
+    expect(ownWords("it's the run's turn")).toBe("it's the run's turn");
   });
 });

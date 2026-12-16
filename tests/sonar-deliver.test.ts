@@ -161,9 +161,9 @@ describe("renderFixSection", () => {
   });
 
   it("shows an added entry escaped", () => {
-    const text = renderFixSection(view({ added: [{ rule: "r<1>`", file: "a`b@user.ts‮" }] }), { state: "delivered", commit: SHA });
+    const text = renderFixSection(view({ added: [{ rule: "r<1>`", file: "a`b@user.ts\u202e" }] }), { state: "delivered", commit: SHA });
     const line = text.split("\n").find((l) => l.startsWith("- `")) ?? "";
-    expect(line).not.toMatch(/<1>|@user|‮/);
+    expect(line).not.toMatch(/<1>|@user|\u202e/);
     expect(line.length).toBeGreaterThan(5);
   });
 
@@ -177,18 +177,18 @@ describe("renderFixSection", () => {
   });
 
   it("none: says nothing was fixed, with the ended text escaped; nothing when the loop never ran", () => {
-    const text = renderFixSection(view({ ended: "no `slot`‮" }), { state: "none" });
+    const text = renderFixSection(view({ ended: "no `slot`\u202e" }), { state: "none" });
     expect(text).toContain("nothing was fixed");
-    expect(text).not.toContain("‮");
+    expect(text).not.toContain("\u202e");
     expect(renderFixSection(view({ rounds: 0 }), { state: "none" })).toBe("");
     expect(renderFixSection(undefined, { state: "none" })).toBe("");
   });
 
   it("shows finding text escaped: no backtick, angle bracket, mention or text-direction character", () => {
-    const evil = f("O1", "High", { message: "`x` <b>bold</b> @user ‮", path: "a`b.ts", rule: "r<1>" });
+    const evil = f("O1", "High", { message: "`x` <b>bold</b> @user \u202e", path: "a`b.ts", rule: "r<1>" });
     const text = renderFixSection(view({ open: [evil] }), { state: "delivered", commit: SHA });
     const line = text.split("\n").find((l) => l.startsWith("- **High**")) ?? "";
-    expect(line).not.toMatch(/<b>|@user|‮/);
+    expect(line).not.toMatch(/<b>|@user|\u202e/);
     expect(line.length).toBeGreaterThan(10);
   });
 
