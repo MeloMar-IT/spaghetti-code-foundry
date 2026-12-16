@@ -106,7 +106,7 @@ export function checkData(items: readonly { source: SkillSource; skill: SkillId 
   ];
 }
 
-const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").replace(/[\s.]+$/, "").trim();
+const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").replace(/(?<![\s.])[\s.]+$/, "").trim();
 
 /** Whether the skill has the rule already: its `(SonarQube <rule>)` key, or a bullet with the same text. */
 export function skillHasRule(skillMd: string, r: Pick<LearnedRule, "rule" | "text">): boolean {
@@ -127,7 +127,7 @@ export const skillLine = (r: Pick<LearnedRule, "rule" | "text">): string => `- $
 
 /** The SKILL.md with the rule as one bullet in the learned section; the section is made at the end when it is not there. */
 export function withSkillRule(skillMd: string, r: Pick<LearnedRule, "rule" | "text">): string {
-  const lines = skillMd.replace(/\n+$/, "").split("\n");
+  const lines = skillMd.replace(/(?<!\n)\n+$/, "").split("\n");
   const head = lines.indexOf(SKILL_HEADING);
   if (head < 0) return `${lines.join("\n")}\n\n${SKILL_HEADING}\n\n${skillLine(r)}\n`;
   let end = lines.length;

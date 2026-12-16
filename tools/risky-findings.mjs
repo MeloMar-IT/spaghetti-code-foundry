@@ -38,7 +38,8 @@ function parseFindings(text) {
   return out;
 }
 
-const key = (f) => f.text.toLowerCase().replace(/\[[^\]]*\]/g, " ").replace(/[^a-z0-9]+/g, " ").trim();
+// the closing bracket is optional in the pattern, so that one left open is read only once; such text stays as it is
+const key = (f) => f.text.toLowerCase().replace(/\[[^\]]*(\]?)/g, (found, closed) => (closed ? " " : found)).replace(/[^a-z0-9]+/g, " ").trim();
 
 function load(runDir) {
   try {

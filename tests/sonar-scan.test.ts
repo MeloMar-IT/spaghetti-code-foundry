@@ -311,7 +311,7 @@ describe("readAllSonarFindings", () => {
 describe("findingsDataBlock and findingsFileContent", () => {
   const url = "https://sonar.example.invalid:9000/sq/";
   const secrets = { token: TOKEN, url };
-  const hostile = `bad \`\`\` <!-- x --> @user\n‮ evil \u0007 ${TOKEN} ${url} sonar.example.invalid:9000`;
+  const hostile = `bad \`\`\` <!-- x --> @user\n\u202e evil \u0007 ${TOKEN} ${url} sonar.example.invalid:9000`;
   const finding = { key: "K-h", severity: "High" as const, rule: hostile, path: hostile, line: 7, message: hostile };
 
   it("fences one safe line per finding and introduces it as data", () => {
@@ -491,12 +491,12 @@ describe("renderSonarReport", () => {
   });
 
   it("keeps hostile text on one safe line in a code span", () => {
-    const hostile = `bad \`tick\` <!-- x --> @user\n$(rm -rf /) ‮ evil \u0007 placeholder-token-value`;
+    const hostile = `bad \`tick\` <!-- x --> @user\n$(rm -rf /) \u202e evil \u0007 placeholder-token-value`;
     const md = renderSonarReport(findings([{ severity: "Blocker", rule: hostile, path: hostile, message: hostile }]), "k", "develop", redactor);
     const line = md.split("\n").find((l) => l.startsWith("- **Blocker**")) ?? "";
     expect(line).not.toContain("placeholder-token-value");
     expect(line).not.toContain("<!--");
-    expect(line).not.toContain("‮");
+    expect(line).not.toContain("\u202e");
     expect(line).toContain("\\u202e");
     expect(line).toContain("\\u0007");
     expect(line).not.toMatch(/@user/);
@@ -511,7 +511,7 @@ describe("renderSonarReport", () => {
 
 describe("safeText and escapeUnsafe", () => {
   it("escapes control and direction characters", () => {
-    expect(escapeUnsafe("a‮b⁦c\u0000d")).toBe("a\\u202eb\\u2066c\\u0000d");
+    expect(escapeUnsafe("a\u202eb\u2066c\u0000d")).toBe("a\\u202eb\\u2066c\\u0000d");
   });
   it("holds back a text it cannot check", () => {
     expect(safeText("x".repeat(300_000))).toBe("(held back)");
@@ -602,9 +602,9 @@ describe("renderReturning (#1483)", () => {
   });
 
   it("shows hostile text safe", () => {
-    const md = renderReturning([f({ rule: "a`b<b>@someone‮", path: `x/${TOKEN}<i>.ts` })], "CLAUDE.md", makeRedactor([TOKEN]));
+    const md = renderReturning([f({ rule: "a`b<b>@someone\u202e", path: `x/${TOKEN}<i>.ts` })], "CLAUDE.md", makeRedactor([TOKEN]));
     expect(md).not.toContain(TOKEN);
     expect(md).not.toContain("<");
-    expect(md).not.toContain("‮");
+    expect(md).not.toContain("\u202e");
   });
 });

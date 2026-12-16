@@ -10,7 +10,7 @@ export const SETTINGS_HEADING = "## 17. Which setting does what";
  */
 export function escapeCell(text: string): string {
   return text
-    .replace(/\s*\n\s*/g, " ")
+    .replace(/(?<!\s)\s*\n\s*/g, " ")
     .replace(/`/g, "'")
     .replace(/\\/g, "/")
     .replace(/[|*_<>[\]]/g, (c) => `\\${c}`);
@@ -114,8 +114,8 @@ export function settingsReference(): string {
 export function replaceChapter(guide: string, chapter: string): string {
   const lines = guide.split("\n");
   const start = lines.indexOf(SETTINGS_HEADING);
-  const text = chapter.replace(/\n+$/, "");
-  if (start < 0) return `${guide.replace(/\n+$/, "")}\n\n${text}\n`;
+  const text = chapter.replace(/(?<!\n)\n+$/, "");
+  if (start < 0) return `${guide.replace(/(?<!\n)\n+$/, "")}\n\n${text}\n`;
   let end = lines.length;
   for (let i = start + 1; i < lines.length; i++) {
     if (lines[i]!.startsWith("## ")) {
@@ -125,5 +125,5 @@ export function replaceChapter(guide: string, chapter: string): string {
   }
   const rest = lines.slice(end).join("\n");
   const before = lines.slice(0, start).join("\n");
-  return `${before}\n${text}\n${rest ? `\n${rest.replace(/\n+$/, "")}\n` : ""}`;
+  return `${before}\n${text}\n${rest ? `\n${rest.replace(/(?<!\n)\n+$/, "")}\n` : ""}`;
 }

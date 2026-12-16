@@ -44,7 +44,8 @@ const storyFlow = (run: RunSummary): boolean => !!run.flowDef && ALONE_FLOWS.inc
 const RUN_PAGE = /^#\/runs\/([\w-]{1,128})(?:\/changes)?$/;
 /** A page of one thing: "#/repos/abc". What follows the second slash says which. */
 const ONE_THING_PAGE = /^#\/([\w-]+)\/([^/]+)/;
-const STORY_NAMED = /((?:local:)?[\w./-]*)#(\d+)/g;
+// a name starts where a run of name characters starts, or right after another story's number: each text is read once
+const STORY_NAMED = /((?:local:)?(?:(?<![\w./-])|(?<=#\d{1,20}))[\w./-]*)#(\d+)/g;
 /** "it", "this" or "that" on its own, not "that run" or "this story". */
 const PRONOUN = /\b(?:it|this|that)\b(?! (?:failed )?(?:run|story)\b)/;
 

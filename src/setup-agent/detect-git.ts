@@ -30,6 +30,9 @@ export interface ByteBudget {
   truncated: boolean;
 }
 
+/** A budget with nothing read yet. */
+const newBudget = (): ByteBudget => ({ used: 0, truncated: false });
+
 export const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -87,7 +90,7 @@ function resolveGit(root: string, budget: ByteBudget, L: GitLimits): { gitDir: s
   if (st.isDirectory() && !st.isSymbolicLink()) gitDir = dot;
   else if (st.isFile()) {
     const line = oneLine(guardedRead(dot, SMALL, budget, L.totalBytes));
-    const m = line === undefined ? null : /^gitdir:\s*(.+)$/.exec(line);
+    const m = line === undefined ? null : /^gitdir:\s*(\S.*)$/.exec(line);
     if (m?.[1]) gitDir = isAbsolute(m[1]) ? m[1] : resolve(root, m[1]);
   }
   if (!gitDir || !realDir(gitDir)) return undefined;
@@ -165,7 +168,7 @@ function packedRefs(common: string, local: Set<string>, remote: Set<string>, sta
 }
 
 /** Branches of the repository at `root`. `truncated` is set when a limit cut the lists. */
-export function readBranches(root: string, L: GitLimits, budget: ByteBudget = { used: 0, truncated: false }): Branches & { truncated: boolean } {
+export function readBranches(root: string, L: GitLimits, budget: ByteBudget = newBudget()): Branches & { truncated: boolean } {
   const none = { git: false, current: null, detached: false, default: null, local: [], remote: [], truncated: false };
   const g = resolveGit(root, budget, L);
   if (!g) return none;

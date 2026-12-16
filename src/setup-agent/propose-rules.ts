@@ -48,7 +48,7 @@ export type ProposalCheck = { ok: true; watcher: ProposedWatcher; reasons: Propo
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
 const cut = (s: string) => (s.length > REASON_MAX ? `${s.slice(0, REASON_MAX - 3)}...` : s);
 
-const slug = (name: string | undefined) => (name ?? "").replace(/[^\w-]/g, "-").slice(0, 40).replace(/^-+|-+$/g, "") || "issues";
+const slug = (name: string | undefined) => (name ?? "").replace(/[^\w-]/g, "-").slice(0, 40).replace(/^-+|(?<!-)-+$/g, "") || "issues";
 
 /** The branch names git knows, with the remote's name taken off the remote ones ("origin/main" → "main"). */
 function branchNames(d: RepoDetection): Set<string> {

@@ -34,7 +34,7 @@ export function normalizePath(p) {
   let s = String(p ?? "").trim();
   if (s.startsWith("./")) s = s.slice(2);
   s = s.replace(/^\/+/, "");
-  s = s.replace(/\/+$/, "");
+  s = s.replace(/(?<!\/)\/+$/, "");
   const slash = s.lastIndexOf("/");
   const dir = slash < 0 ? "" : s.slice(0, slash + 1);
   const base = s.slice(slash + 1);
