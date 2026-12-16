@@ -3,7 +3,7 @@ import { accessSync, constants, createWriteStream, statSync } from "node:fs";
 import { getPriority } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import type { KeptContainerStep } from "../engine/state.js";
-import { followContainerStep, relayTarget, RELAY_FAILED, writeStepRequest, type StepContainer, type StepFollower } from "../containers/run-steps.js";
+import { followContainerStep, giveStepFiles, relayTarget, takeStepFiles, RELAY_FAILED, writeStepRequest, type StepContainer, type StepFollower } from "../containers/run-steps.js";
 import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { replayKeptOutput } from "../containers/kept-steps.js";
@@ -335,6 +335,8 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     if (opts.container) {
       try {
         kept = opts.container.restart?.take();
+        // a step that is still running keeps what it has written
+        if (!kept) giveStepFiles(opts.container);
         stepId = kept ? kept.requestId : writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" });
         relay = relayTarget(opts.container, stepId, kept);
         if (!kept) opts.onContainerRequest?.(stepId);
@@ -588,7 +590,15 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       };
       if (!follow) return finish(code);
       // the relay copied everything (0): the exit code is the one Docker reported; any other relay result stands
-      void follow.result(followFailed ? RELAY_FAILED : code).then((o) => finish(o.failed ? RELAY_FAILED : o.code));
+      void follow.result(followFailed ? RELAY_FAILED : code).then((o) => {
+        // the step is over: what it kept in the run folder comes back before anyone reads it (#1522)
+        try {
+          takeStepFiles(opts.container!);
+        } catch (e) {
+          return reject(new Error(`the files of the step could not be read back (${(e as NodeJS.ErrnoException).code ?? "error"})`));
+        }
+        finish(o.failed ? RELAY_FAILED : o.code);
+      });
     });
     // The relay was killed and the run holds the step's record. The filters are not ended: the held part of a line is neither written nor saved.
     const settleDetached = () => {

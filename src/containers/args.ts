@@ -1,7 +1,10 @@
 import { lstatSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE, runsArchiveDir } from "../engine/state.js";
+import { RUN_FILES } from "./run-files.js";
 import { MAX_EGRESS_HOSTS, RUN_TOOLS, STEP_ID_RE, isEgressHost } from "./requests.js";
 
 /**
@@ -21,6 +24,13 @@ export const MOUNTS = Object.freeze({
   hooks: Object.freeze({ target: "/scf/hooks", writable: false }),
   sharedCache: Object.freeze({ target: "/scf/cache/shared", writable: false }),
   runCache: Object.freeze({ target: "/scf/cache/run", writable: true }),
+  /** The files the steps keep (`{{run.dir}}/...`), see run-files.ts (#1522). */
+  files: Object.freeze({ target: "/scf/files", writable: true }),
+  /** The Foundry's built code and the two packages it needs: the tools import them as `../dist/...` (#1522). */
+  app: Object.freeze({ target: "/scf/dist", writable: false }),
+  appPackage: Object.freeze({ target: "/scf/package.json", writable: false }),
+  appYaml: Object.freeze({ target: "/scf/node_modules/yaml", writable: false }),
+  appZod: Object.freeze({ target: "/scf/node_modules/zod", writable: false }),
 });
 /** The step runner inside the container (it sits in the tools mount). */
 export const RUNNER_IN_CONTAINER = "/scf/tools/containers/step-runner.mjs";
@@ -181,7 +191,7 @@ function mountText(m: CheckedMount): string {
  * All mounts of a run container: the workspace, the two exchange folders under `<run>/container/` (real folders, no links),
  * the tools and the hooks. Refused when one is a link, missing, or the data folder or a folder inside the run folders.
  */
-export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: string; runId: string; toolsDir: string; hooksDir: string }): CheckedMount[] {
+export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: string; runId: string; toolsDir: string; hooksDir: string; appDir?: string }): CheckedMount[] {
   const workspace = checkWorkspaceMount(o);
   const realRun = real(resolve(o.runDir));
   const realData = real(resolve(o.dataDir));
@@ -200,7 +210,28 @@ export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: st
   if (!isRealDirectory(resolve(o.hooksDir))) throw new ContainerRefusal("the hooks folder is not a real folder");
   const hooks = real(resolve(o.hooksDir));
   if (hooks === realData || hooks === realRuns || realData.startsWith(hooks + sep) || hooks.startsWith(realRuns + sep)) throw new ContainerRefusal("the hooks folder is not allowed");
-  const made: [MountName, string][] = [["requests", exchange("requests")], ["results", exchange("results")], ["tools", tools], ["hooks", hooks]];
+  const files = join(resolve(o.runDir), RUN_FILES);
+  if (!isRealDirectory(files) || real(files) !== join(realRun, RUN_FILES)) throw new ContainerRefusal("the run has no files folder");
+  // the built code and its packages are the Foundry's own, next to the tools
+  const root = o.appDir ?? fileURLToPath(new URL("../..", import.meta.url));
+  const own = createRequire(import.meta.url);
+  const appPart = (what: string, find: () => string): string => {
+    let path: string;
+    try {
+      path = real(find());
+    } catch {
+      throw new ContainerRefusal(`the Foundry's ${what} is missing (run npm run build)`);
+    }
+    if (path === realData || realData.startsWith(path + sep) || path.startsWith(realData + sep)) throw new ContainerRefusal(`the Foundry's ${what} is the data folder or inside it`);
+    return path;
+  };
+  const made: [MountName, string][] = [
+    ["requests", exchange("requests")], ["results", exchange("results")], ["tools", tools], ["hooks", hooks], ["files", join(realRun, RUN_FILES)],
+    ["app", appPart("built code", () => join(root, "dist"))],
+    ["appPackage", appPart("package.json", () => join(root, "package.json"))],
+    ["appYaml", appPart("yaml package", () => dirname(own.resolve("yaml/package.json")))],
+    ["appZod", appPart("zod package", () => dirname(own.resolve("zod/package.json")))],
+  ];
   return [
     workspace,
     ...made.map(([name, host]) => {
