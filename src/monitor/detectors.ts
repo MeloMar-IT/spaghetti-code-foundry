@@ -1,7 +1,7 @@
 import type { BotPrsAsk } from "../bot-prs.js";
 import type { CiMainRed, CiRed } from "../ci-watch.js";
 import type { LiveRed } from "../red-base.js";
-import type { BurningTarget, LowTarget } from "../reliability/budget.js";
+import type { BurningTarget, EdgeTarget, LowTarget }from "../reliability/budget.js";
 import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
@@ -102,6 +102,8 @@ export interface ErrorBudgetReading {
   low: LowTarget[];
   /** Targets that burn their budget fast (#1520). */
   burning?: BurningTarget[];
+  /** Targets one bad event from a used-up budget (#1527). */
+  edge?: EdgeTarget[];
   /** Targets whose records could not be read in full: that such a target is not in `low` says nothing. */
   unknown?: TargetId[];
 }

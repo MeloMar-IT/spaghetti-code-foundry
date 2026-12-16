@@ -10140,7 +10140,9 @@ features do not pile on top of an unstable base. This applies to each repository
 - **Early warning.** When a target has used 75% of its budget, the monitor's `error-budget-low` detector shows it on the
   Problems page, before reliability work goes first. When a target has used a quarter (25%) of its budget within the last
   day, the minor `error-budget-burn` detector shows it sooner, while the target is not yet low; the finding names the days
-  left at that pace. Records that cannot be read never end such a finding: when a record
+  left at that pace. When one more bad story, release or fault would use up the budget of a target that is not yet low or
+  burning, and less than 75% of it is used, the minor `error-budget-edge` detector shows it too; the finding names the bad
+  events left before the budget is used up. Records that cannot be read never end such a finding: when a record
   of a target is damaged or not readable, lost history in the last 7 days (a damaged file that was replaced; the data
   folder then has an empty `<name>.lost` or a `<name>.broken` file beside it), or a finished run has no readable evidence,
   that target keeps its open finding. The other targets are judged as usual.
@@ -11696,6 +11698,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step, in at least 2 visits in one repository (minor). A single large visit is not reported |
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `error-budget-burn` | fixes alone | a reliability target of a watched repository used at least 25% of its 7-day error budget within the last 24 hours (and at least 2 bad events or minutes), while it is still below 75% (minor). It names the target, the bad events of the last day, the share of the budget used in one day and the days left at that pace. It ends when the target is no longer burning, and stays open while the target is low |
+| `error-budget-edge` | fixes alone | a reliability target of a watched repository has at least one bad event in the last 7 days, and one more bad story, release or fault would use up its 7-day error budget, while less than 75% of the budget is used (minor). Targets counted in minutes are not judged. It names the target, its bad events, what is allowed and what is left. It ends when the target is no longer at the edge, burning or low |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
 | `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the size of `runs/` and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |
