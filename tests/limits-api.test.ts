@@ -98,9 +98,10 @@ describe("limits API", () => {
     }
     expect(file()).toBe(before);
     expect(limitLines()).toHaveLength(lines);
-    for (const id of [UNKNOWN, "nope"]) {
+    // an unknown UUID-shaped id keeps the old message; other text is looked up as an e-mail (#1515)
+    for (const [id, message] of [[UNKNOWN, "no such account"], ["nope", 'no person with the id or e-mail "nope"']] as const) {
       const r = await call(admin, "PUT", `/api/users/${id}/limits`, {});
-      expect([r.status, r.json().error]).toEqual([404, "no such account"]);
+      expect([r.status, r.json().error]).toEqual([404, message]);
     }
     const plain = await fetch(`${base}/api/users/limits`, { method: "PUT", headers: { ...admin.headers("PUT"), "content-type": "text/plain" }, body: "{}" });
     expect(plain.status).toBe(415);
