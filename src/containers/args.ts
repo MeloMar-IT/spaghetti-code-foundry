@@ -36,6 +36,9 @@ export const MOUNTS = Object.freeze({
 export const RUNNER_IN_CONTAINER = "/scf/tools/containers/step-runner.mjs";
 export type MountName = keyof typeof MOUNTS;
 
+/** The folder (in the run folder) with the exchange folders of the GitHub container (#1522). */
+export const GITHUB_BOX = "container-github";
+
 /** A run id, a mount or a limit that the service refuses. The text is plain and holds no path. */
 export class ContainerRefusal extends Error {}
 
@@ -191,17 +194,19 @@ function mountText(m: CheckedMount): string {
  * All mounts of a run container: the workspace, the two exchange folders under `<run>/container/` (real folders, no links),
  * the tools and the hooks. Refused when one is a link, missing, or the data folder or a folder inside the run folders.
  */
-export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: string; runId: string; toolsDir: string; hooksDir: string; appDir?: string }): CheckedMount[] {
+export function checkRunMounts(o: { runDir: string; dataDir: string; runsDir: string; runId: string; toolsDir: string; hooksDir: string; appDir?: string; github?: boolean }): CheckedMount[] {
   const workspace = checkWorkspaceMount(o);
   const realRun = real(resolve(o.runDir));
   const realData = real(resolve(o.dataDir));
   const realRuns = real(resolve(o.runsDir));
-  const box = join(resolve(o.runDir), "container");
-  if (!isRealDirectory(box) || real(box) !== join(realRun, "container")) throw new ContainerRefusal("the run has no container folder");
+  // the GitHub container has exchange folders of its own, which the run container does not see (#1522)
+  const boxName = o.github ? GITHUB_BOX : "container";
+  const box = join(resolve(o.runDir), boxName);
+  if (!isRealDirectory(box) || real(box) !== join(realRun, boxName)) throw new ContainerRefusal("the run has no container folder");
   const exchange = (name: "requests" | "results"): string => {
     const dir = join(box, name);
-    if (!isRealDirectory(dir) || real(dir) !== join(realRun, "container", name)) throw new ContainerRefusal(`the container folder "${name}" is not a real folder`);
-    return join(realRun, "container", name);
+    if (!isRealDirectory(dir) || real(dir) !== join(realRun, boxName, name)) throw new ContainerRefusal(`the container folder "${name}" is not a real folder`);
+    return join(realRun, boxName, name);
   };
   const tools = real(resolve(o.toolsDir));
   if (tools === realData || realData.startsWith(tools + sep) || tools.startsWith(realData + sep)) throw new ContainerRefusal("the tools folder is the data folder or inside it");
@@ -354,7 +359,7 @@ export interface Listed {
   id: string;
   name: string;
   runId: string;
-  role: "run" | "egress";
+  role: "run" | "egress" | "github";
 }
 
 /**
@@ -366,8 +371,8 @@ export function parseListed(stdout: string): Listed[] {
   for (const line of stdout.split("\n")) {
     const [id = "", name = "", runId = "", role = ""] = line.replace(/\r$/, "").split(" ");
     if (!OBJECT_ID_RE.test(id) || !LISTED_NAME_RE.test(name) || !RUN_ID_RE.test(runId) || runId.length > 128) continue;
-    if (role !== "" && role !== "run" && role !== "egress") continue;
-    out.push({ id, name, runId, role: role === "egress" ? "egress" : "run" });
+    if (role !== "" && role !== "run" && role !== "egress" && role !== "github") continue;
+    out.push({ id, name, runId, role: role === "egress" || role === "github" ? role : "run" });
   }
   return out;
 }
@@ -424,6 +429,8 @@ export function startArgs(o: {
   mounts: CheckedMount[];
   /** A Docker of the run's own (#1240): the fixed `DOCKER_BLOCK` replaces `no-new-privileges`. */
   docker?: boolean;
+  /** The GitHub container of a run (#1522): a name and a role of its own, no package cache and no Docker. */
+  github?: boolean;
 }): string[] {
   const { container: name, network } = checkRunNames(o.names);
   if (!/^[\w.-]+$/.test(o.installId)) throw new ContainerRefusal("not a valid install id");
@@ -437,15 +444,16 @@ export function startArgs(o: {
   if (!Number.isSafeInteger(o.deadline) || o.deadline <= 0) throw new ContainerRefusal("not a valid deadline");
   if (o.mounts.some((m) => typeof m !== "object" || m === null || !CHECKED.has(m))) throw new ContainerRefusal("a mount was not checked");
   // every named mount exactly once, and no other
-  for (const name of Object.keys(MOUNTS)) if (o.mounts.filter((m) => m.name === name).length !== 1) throw new ContainerRefusal(`the mount "${name}" must be given once`);
-  if (o.mounts.length !== Object.keys(MOUNTS).length) throw new ContainerRefusal("a mount that is not known");
+  const wanted = Object.keys(MOUNTS).filter((n) => !(o.github && (n === "sharedCache" || n === "runCache")));
+  for (const name of wanted) if (o.mounts.filter((m) => m.name === name).length !== 1) throw new ContainerRefusal(`the mount "${name}" must be given once`);
+  if (o.mounts.length !== wanted.length) throw new ContainerRefusal("a mount that is not known");
   const mounts = o.mounts.flatMap((m) => ["--mount", mountText(m)]);
   const home = HOME_IN_CONTAINER;
   const args = [
-    "run", "-d", "--init", "--name", name,
+    "run", "-d", "--init", "--name", o.github ? checkObjectName(`${name}-github`) : name,
     "--label", `scf.install=${o.installId}`,
     "--label", `scf.run=${o.runId}`,
-    "--label", "scf.role=run",
+    "--label", `scf.role=${o.github ? "github" : "run"}`,
     "--label", `scf.deadline=${o.deadline}`,
     "--user", `${o.uid}:${o.gid}`,
     "--cap-drop", "ALL",
@@ -507,6 +515,9 @@ function stepRunnerArgs(mode: "step" | "cancel", ref: string, stepId: string, ui
 
 /** The call that runs one step in the run container (#1466): the runner's `step` mode reads the request file of this id. */
 export const stepExecArgs = (ref: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("step", ref, stepId, uid, gid);
+/** The run container stands still while the GitHub container works (#1522): nothing in it can change the workspace then. */
+export const pauseArgs = (ref: string): string[] => ["pause", checkObjectRef(ref)];
+export const unpauseArgs = (ref: string): string[] => ["unpause", checkObjectRef(ref)];
 /** The call that stops one step: the runner's `cancel` mode ends the step's process group. */
 export const stepCancelArgs = (ref: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("cancel", ref, stepId, uid, gid);
 

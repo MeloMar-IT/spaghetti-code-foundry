@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -1083,3 +1084,29 @@ function startServiceOptions(): ServiceOptions {
     gid: 20,
   };
 }
+
+describe("a step that signs in to the repository (#1522)", () => {
+  it("runs in the GitHub container, which alone gets the token, and the run goes on in the run container", async () => {
+    resetSandboxCache(false);
+    const owner = (await createUser({ name: "Gh", email: "gh-1522@example.invalid", password: TEST_PASSWORD, role: "admin" })).id;
+    // a clearly fake value, not shaped like a token
+    const TOKEN = "github_pat_fake_for_tests_0001";
+    addRepo(owner, { url: "acme/boxed", method: "github-token", token: TOKEN });
+    const yaml = `name: g\nworkspace: empty\nsteps:\n  - {id: push, type: shell, repo_access: true, run: 'echo "$\{GH_TOKEN:-none}|$(git config core.fsmonitor)"'}\n  - {id: after, type: shell, run: 'echo "$\{GH_TOKEN:-none}"'}\n`;
+    const s = await go(yaml, startService(), {
+      owner,
+      vars: { github_repo: "acme/boxed" },
+      config: conf("on", { bot: { name: "T", email: "t@example.invalid" } }),
+      containerVisibility: { gh: async () => "false\n", env: {} },
+    });
+    expect(s.reason).toBeUndefined();
+    expect(s.history[0]?.output.trim()).toBe("[redacted]|false");
+    expect(s.history[1]?.output.trim()).toBe("none");
+    expect(calls.filter((c) => c.startsWith("github-"))).toEqual(["github-start", "github-stop"]);
+    expect(requests.filter((r) => r.op === "exec").map((r) => "github" in r)).toEqual([true, false]);
+    expect(mem.calls.map((c) => c[0]).filter((c) => c === "pause" || c === "unpause")).toEqual(["pause", "unpause"]);
+    expect(mem.boxes.size).toBe(0);
+    expect(existsSync(join(runsDir, "rc1", "container-github"))).toBe(false);
+    expect(readTree(join(runsDir, "rc1"))).not.toContain(TOKEN);
+  });
+});
