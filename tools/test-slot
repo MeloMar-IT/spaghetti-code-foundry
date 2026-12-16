@@ -115,6 +115,10 @@ const trackMs = num(process.env.FACTORY_TEST_SLOT_TRACK_MS, 2000) || 2000;
 const startedFile = process.env.FACTORY_TEST_SLOT_STARTED_FILE || "";
 const trackFile = process.env.FACTORY_TEST_SLOT_TRACK_FILE || "";
 const waitDir = process.env.FACTORY_TEST_SLOT_WAIT_DIR || "";
+// The engine makes this folder on the host. In a run container the step sees another folder, so it is made here too (#1522).
+if (waitDir) {
+  try { mkdirSync(waitDir, { recursive: true }); } catch { /* what is written there says so itself */ }
+}
 // What goes into <waitDir>/test-runs when the command starts: an agent's full run, or what the test step says it runs.
 // A test-slot inside another one records nothing: that run is counted already.
 const asks = agentMode || process.env.FACTORY_TEST_SLOT_KIND;

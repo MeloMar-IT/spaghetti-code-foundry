@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (part of #1522): in a container run, a test step failed with "test-slot: cannot record the test run" because the folder for the step's wait records did not exist inside the container. `tools/test-slot` now makes it. Tests: `tests/test-counts.test.ts`.
 - Changed (part of #1220): fixed the SonarQube findings in code added since the last cleanup: patterns that could backtrack for long are rewritten, a throw moved out of a `finally`, and invisible characters in source files are written as escapes. No behaviour changes.
 - Hardening: the eval safety controls read a run's workspace the same way the run diff does, without using the workspace's own git settings.
 - Added (#1528): a test of the real chain after the incident "An error budget was used up" (postmortem #1526), for a fault found late. `tests/error-budget-faults-chain.test.ts` runs a failed run through the real scheduler and engine, has the monitor's `unexplained-failure` detector find it two hours later, and checks the finding, the reliability numbers, the watcher's hold and priority, the single notice, the budget incident, and that the budget is back eight days later. A control case, a fault found after ten minutes, checks that nothing is held or recorded. It uses the fake `gh` and `claude` and takes the detectors from `ALL_DETECTORS`, the list the real monitor runs. Test only: no change to the code.
