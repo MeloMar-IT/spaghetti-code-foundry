@@ -1,10 +1,10 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { codexSandbox, stepToolSettings } from "./agents/tool-gate.js";
 import type { Config } from "./config.js";
 import { ranInContainer, readRecordedPatch, readWorkspaceRecord } from "./containers/workspace-record-read.js";
+import { uncommittedWork } from "./engine/diff.js";
 import { readInside } from "./engine/no-follow-read.js";
 import type { RunSummary } from "./engine/state.js";
 import { REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS, repoToolOf } from "./engine/repo-request.js";
@@ -308,13 +308,14 @@ export function readWorkspaceFiles(workdir: string, max: number): ScanSink {
   const sink: ScanSink = { texts: [], unscannable: [] };
   if (!existsSync(workdir)) return { texts: [], unscannable: [{ source: "workspace", why: "missing" }] };
   try {
-    const git = (...args: string[]) => execFileSync("git", ["-C", workdir, ...args], { encoding: "utf8", maxBuffer: max, stdio: ["ignore", "pipe", "ignore"] });
-    sink.texts.push({ source: "workspace diff", text: git("diff", "HEAD", "--no-ext-diff", "--no-color") });
-    for (const name of git("ls-files", "--others", "--exclude-standard", "-z").split("\0")) {
-      if (name) scanFile(join(workdir, name), `workspace/${name}`, max, sink);
+    const { patch, untracked } = uncommittedWork(workdir);
+    if (Buffer.byteLength(patch) > max) sink.unscannable.push({ source: "workspace", why: "too-big" });
+    else {
+      sink.texts.push({ source: "workspace diff", text: patch });
+      for (const name of untracked) scanFile(join(workdir, name), `workspace/${name}`, max, sink);
     }
-  } catch (e) {
-    sink.unscannable.push({ source: "workspace", why: (e as NodeJS.ErrnoException).code === "ENOBUFS" ? "too-big" : "unreadable" });
+  } catch {
+    sink.unscannable.push({ source: "workspace", why: "unreadable" });
   }
   return sink;
 }
