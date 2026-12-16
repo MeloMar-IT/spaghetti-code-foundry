@@ -22,6 +22,7 @@ const withToken = (d: unknown) =>
   ].join("\n");
 
 const SERVICE_KEYS = ["id", "name", "status", "token", "lastUse", "expires", "scope", "actsFor", "actsForName", "created", "runs"];
+const BY_EMAIL = " (<id>: its id or e-mail address)";
 const ACTS_FOR_FLAG: Flag = { type: "string", help: 'the id of the person whose work it sees and answers; "" for nobody' };
 /** A service account with its token: printed because handing it over is what the call is for; the server keeps only a hash. */
 const serviceWithToken = (d: unknown) => [fields(obj(d).account, SERVICE_KEYS), "", `token (shown once): ${String(obj(d).token ?? "")}`, "Use it only on this computer: Authorization: Bearer <token>."].join("\n");
@@ -112,38 +113,38 @@ export const PEOPLE: Cmd[] = [
     flags: { role: { type: "string", help: "admin or user (default user)" } },
     help: "add an account without a password; prints its set-password token, which is shown once", show: withToken },
   // the same call changes the role: that is `users role`, which asks first
-  { area: "users", action: "set", method: "PUT", path: "users/:id", args: ["id"], locked: ["role"], help: "change the name or e-mail of an account",
+  { area: "users", action: "set", method: "PUT", path: "users/:id", args: ["id"], locked: ["role"], help: `change the name or e-mail of an account${BY_EMAIL}`,
     flags: { name: { type: "string", help: "the new name" }, email: { type: "string", help: "the new e-mail address" } }, show: user },
-  { area: "users", action: "role", method: "PUT", path: "users/:id", args: ["id", "role"], help: "make an account an admin or a user",
+  { area: "users", action: "role", method: "PUT", path: "users/:id", args: ["id", "role"], help: `make an account an admin or a user${BY_EMAIL}`,
     confirm: "This changes what the account may do: an admin can read and change everything.", show: user },
-  { area: "users", action: "block", method: "POST", path: "users/:id/block", args: ["id"],
+  { area: "users", action: "block", method: "POST", path: "users/:id/block", args: ["id"], help: `block an account, end its sessions and cancel its queued jobs${BY_EMAIL}`,
     flags: { "stop-work": { type: "boolean", help: "also stop the runs of the account that are running now" } },
     confirm: "This ends the sessions of the account and cancels its queued jobs.",
     show: (d) => `${user(d)}\ncancelled: ${JSON.stringify(obj(d).cancelled ?? null)}` },
-  { area: "users", action: "unblock", method: "POST", path: "users/:id/unblock", args: ["id"], show: user },
-  { area: "users", action: "unlock", method: "POST", path: "users/:id/unlock", args: ["id"], show: user },
+  { area: "users", action: "unblock", method: "POST", path: "users/:id/unblock", args: ["id"], help: `unblock an account${BY_EMAIL}`, show: user },
+  { area: "users", action: "unlock", method: "POST", path: "users/:id/unlock", args: ["id"], help: `remove the lock after too many wrong tries${BY_EMAIL}`, show: user },
   { area: "users", action: "link", method: "POST", path: "users/:id/link", args: ["id"],
-    help: "a new set-password token for an account without a password; it is shown once and replaces the old one", show: withToken },
+    help: `a new set-password token for an account without a password; it is shown once and replaces the old one${BY_EMAIL}`, show: withToken },
   { area: "users", action: "reset", method: "POST", path: "users/:id/reset", args: ["id"],
-    help: "take the password of an account away and print a set-password token, which is shown once",
+    help: `take the password of an account away and print a set-password token, which is shown once${BY_EMAIL}`,
     confirm: "This takes the password of the account away and ends its sessions.", show: withToken },
-  { area: "users", action: "remove", method: "DELETE", path: "users/:id", args: ["id"],
+  { area: "users", action: "remove", method: "DELETE", path: "users/:id", args: ["id"], help: `delete an account with its sessions, repositories and stored secrets${BY_EMAIL}`,
     confirm: "This deletes the account with its sessions, repositories, refinement sessions and stored secrets." },
   { area: "users", action: "limits", method: "GET", path: "users/limits", help: "the default limits and the limits of single accounts", show: limits },
   { area: "users", action: "set-default-limits", method: "PUT", path: "users/limits", flags: LIMIT_FLAGS, help: "set or clear the default limits for all accounts", show: limits },
-  { area: "users", action: "set-limits", method: "PUT", path: "users/:id/limits", args: ["id"], flags: LIMIT_FLAGS, show: limits },
-  { area: "users", action: "app-repos", method: "GET", path: "users/:id/app-repos", args: ["id"], show: appRepos },
+  { area: "users", action: "set-limits", method: "PUT", path: "users/:id/limits", args: ["id"], flags: LIMIT_FLAGS, help: `set or clear the limits of one account${BY_EMAIL}`, show: limits },
+  { area: "users", action: "app-repos", method: "GET", path: "users/:id/app-repos", args: ["id"], help: `the repositories an account may connect through the GitHub App${BY_EMAIL}`, show: appRepos },
   { area: "users", action: "set-app-repos", method: "PUT", path: "users/:id/app-repos", args: ["id"],
     flags: { repos: { type: "string", as: "list", required: true, help: 'all allowed repositories, with commas: owner/name or owner/*; "" allows none' } },
-    help: "set the repositories an account may connect through the GitHub App (replaces the list)",
+    help: `set the repositories an account may connect through the GitHub App (replaces the list)${BY_EMAIL}`,
     confirm: "This replaces the whole list of repositories the account may connect through the GitHub App.", show: appRepos },
 
   { area: "users", action: "ai-account", method: "PUT", path: "users/:id/ai-account", args: ["id"],
     flags: {
-      claude: { type: "string", help: 'the id of the AI account for Claude steps; "" for the owner\'s setup' },
-      codex: { type: "string", help: 'the id of the AI account for Codex steps; "" for the owner\'s setup' },
+      claude: { type: "string", help: 'the id or the name of the AI account for Claude steps; "" for the owner\'s setup' },
+      codex: { type: "string", help: 'the id or the name of the AI account for Codex steps; "" for the owner\'s setup' },
     },
-    help: "choose the shared AI account of an account for its Claude and Codex steps", show: aiAccountsOf },
+    help: `choose the shared AI account of an account for its Claude and Codex steps${BY_EMAIL}`, show: aiAccountsOf },
 
   // ---- service accounts (admin): accounts for programs, with a bearer token and a scope of routes ----
   { area: "service-accounts", action: "list", method: "GET", path: "service-accounts", help: "the service accounts with their scope, token state and last use",
@@ -227,7 +228,7 @@ export const PEOPLE: Cmd[] = [
     flags: { kind: { type: "string", required: true, help: "anthropic-api-key, claude-oauth-token or openai-api-key" } },
     prompts: [{ field: "secret", label: "Secret", hidden: true }],
     help: "store a shared AI account; its secret is asked for and never shown again", show: (d) => fields(d, ["id", "name", "kind", "fingerprint", "created"]) },
-  { area: "admin", action: "ai-account-remove", method: "DELETE", path: "admin/ai-accounts/:id", args: ["id"], help: "remove a shared AI account that nobody uses",
+  { area: "admin", action: "ai-account-remove", method: "DELETE", path: "admin/ai-accounts/:id", args: ["id"], help: "remove a shared AI account that nobody uses (<id>: its id or name)",
     confirm: "This removes the AI account and its secret for good.", show: () => "removed" },
   { area: "admin", action: "view-as", method: "POST", path: "admin/view-as", args: ["userId"],
     help: "start a read-only view of a user's display for 30 minutes: then scf api GET '<path>?as=<userId>'",
