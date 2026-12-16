@@ -42,7 +42,7 @@ const PERSON_ROUTES = new Set(["limits", "block", "unblock", "unlock", "app-repo
  */
 export function refuseSlashInPath(req: { url?: string }): void {
   const raw = new URL(req.url ?? "/", "http://x").pathname;
-  if (/%2f|%5c|\/\/|\/$/i.test(raw)) throw new HttpError(400, "a name or e-mail with a slash or a backslash cannot be given in the path; use the id");
+  if (/%2f|%5c|\/\/|(?:\/$)/i.test(raw)) throw new HttpError(400, "a name or e-mail with a slash or a backslash cannot be given in the path; use the id");
 }
 
 function fail(ctx: ApiContext, e: unknown): never {

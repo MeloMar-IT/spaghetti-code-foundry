@@ -54,7 +54,7 @@ export function urlProblem(url, parts) {
     } else return "the repository address is not https or ssh";
     path = u.pathname.replace(/^\/+/, "");
   }
-  const named = path.replace(/\.git$/, "").replace(/\/+$/, "").toLowerCase();
+  const named = path.replace(/\.git$/, "").replace(/(?<!\/)\/+$/, "").toLowerCase();
   return named === `${parts[0]}/${parts[1]}` ? "" : "the address names another repository";
 }
 

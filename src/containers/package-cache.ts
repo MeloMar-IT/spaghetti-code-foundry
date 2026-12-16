@@ -68,11 +68,10 @@ export class PackageCache {
     }
   }
 
-  private track<T>(p: Promise<T>): Promise<T> {
+  private track(p: Promise<unknown>): void {
     this.tracked.add(p);
     const done = (): void => void this.tracked.delete(p);
     void p.then(done, done);
-    return p;
   }
 
   /** Moves a folder of a run to `pending` and queues its merge. A link or a file in its place is removed. */
@@ -124,7 +123,9 @@ export class PackageCache {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
     }
     mkdirSync(dir, { mode: 0o700 });
-    await this.track(seedNpmCache(this.shared, dir, this.o.signal));
+    const seeding = seedNpmCache(this.shared, dir, this.o.signal);
+    this.track(seeding);
+    await seeding;
   }
 
   /** The container of the run is gone: its folder is merged outside the request. */

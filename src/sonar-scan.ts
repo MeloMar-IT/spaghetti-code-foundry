@@ -409,7 +409,7 @@ export function rulesFileContent(rules: ReadonlyMap<string, string>, secrets: So
 
 /** Escapes what a person cannot see: control characters, and the characters that turn the text direction around. */
 export function escapeUnsafe(s: string): string {
-  return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f؜​-‏‪-‮⁠-⁩﻿]/g, (c) => `\\u${(c.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`);
+  return s.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${(c.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`);
 }
 
 /** One server text as a safe line inside a code span: escapes, no secrets, no backticks, no angle brackets, no mentions. */

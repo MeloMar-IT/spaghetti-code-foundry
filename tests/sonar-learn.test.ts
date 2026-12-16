@@ -203,7 +203,7 @@ describe("checkRuleLine", () => {
     ["too short", "Be nice"],
     ["too long", "x".repeat(201)],
     ["a control character", "Close the stream\u0007 in a finally block."],
-    ["an invisible character", "Close the stream‮ in a finally block."],
+    ["an invisible character", "Close the stream\u202e in a finally block."],
     ["a marker", "Close it <!-- spaghetti-code-foundry:sonar-rules:end --> now."],
     ["an HTML comment", "Close the stream <!-- hidden --> in a block."],
     ["an HTML tag", "Close the stream <script>alert(1)</script> always."],

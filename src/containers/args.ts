@@ -379,7 +379,7 @@ export function parseListed(stdout: string): Listed[] {
 
 /** Does the output of `networkInspectArgs` describe the network the helper makes? Run network: internal, no host gateway address. Egress network: not internal, no traffic between proxies. */
 export function checkNetworkInspect(stdout: string, want: { installId: string; runId?: string; internal: boolean }): boolean {
-  const f = stdout.replace(/[\r\n]+$/, "").split(" ");
+  const f = stdout.replace(/(?<![\r\n])[\r\n]+$/, "").split(" ");
   if (f.length !== 6) return false;
   if (f[1] !== "bridge" || f[2] !== want.installId) return false;
   if (want.internal) return f[0] === "true" && want.runId !== undefined && f[3] === want.runId && f[4] === "true";
