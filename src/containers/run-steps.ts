@@ -9,7 +9,7 @@ import { packageCacheEnv } from "../engine/os-sandbox.js";
 import type { RunSummary } from "../engine/state.js";
 import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { proxyEnv } from "../engine/egress.js";
-import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js";
+import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS, GITHUB_BOX } from "./args.js";
 import { containerRequest } from "./client.js";
 import { giveRunFiles, loadState, prepareRunFiles, takeRunFiles, type RunFilesState } from "./run-files.js";
 import { hideValueSource } from "../credentials/redact.js";
@@ -103,6 +103,8 @@ export interface StepContainer {
   readonly codexHome?: { readonly push: boolean };
   /** What the run folder and `<run>/files` looked like when they were last made the same (#1522). */
   readonly files?: RunFilesState;
+  /** The GitHub container (#1522): the step's request gets no AI sign-in, and the service starts it there. */
+  readonly github?: boolean;
 }
 
 /** The clean Codex folder of a Codex step in a run container (the runner has the same path). */
@@ -179,6 +181,7 @@ const box = (runDir: string): string => join(runDir, "container");
 
 function removeBox(runDir: string): void {
   rmSync(box(runDir), { recursive: true, force: true }); // does not follow links
+  rmSync(join(runDir, GITHUB_BOX), { recursive: true, force: true });
 }
 
 /** Asks the service to remove the container, and whether it is gone: `status` first, then `stop`. Never throws. */
@@ -434,6 +437,8 @@ export interface StepRequestInput {
 
 const escapeRegExp = (s: string): string => s.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
 
+const SIGN_IN_VARS: readonly string[] = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"];
+
 /** Replaces every folder of the server that the container sees by its place in the container (also inside longer text). */
 function mapText(c: StepContainer, text: string): string {
   let out = text;
@@ -468,7 +473,11 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
   const keyVars = c.keyVars ?? KNOWN_KEY_VARS;
   for (const [k, v] of Object.entries(o.env)) {
     if (v === undefined) continue;
+    // the GitHub container gets no AI sign-in at all (#1522)
+    if (c.github && (keyVars.includes(k) || c.credentialRefs?.has(v))) continue;
     const ref = c.credentialRefs?.get(v);
+    // no other GitHub sign-in of the server (the bot's token, its own environment) reaches the container of the AI (#1522)
+    if (!c.github && ref === undefined && SIGN_IN_VARS.includes(k)) continue;
     if (ref !== undefined) credentials[k] = ref;
     // a sign-in that was not given to the container (it changed during the run, e.g. a rotated AI account): it would reach the
     // host's request file and no output mask, so the step is refused instead
@@ -489,6 +498,8 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
   if (c.codexHome) env.CODEX_HOME = CODEX_HOME_IN_CONTAINER;
   env.PATH = CONTAINER_PATH;
   env.TMPDIR = "/tmp";
+  // gh keeps its settings in a folder of the server, which the GitHub container does not have (#1522)
+  if (c.github && env.GH_CONFIG_DIR !== undefined) env.GH_CONFIG_DIR = "/tmp/scf-gh";
   let cmd = mapText(c, o.cmd);
   if (c.commands === "name" && cmd.startsWith("/") && !cmd.startsWith("/work/") && !cmd.startsWith("/scf/") && !SYSTEM_PATH.test(cmd)) cmd = basename(cmd);
   return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}), ...(c.codexHome ? { codexHome: { push: c.codexHome.push } } : {}) };
@@ -593,6 +604,7 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
   let halted = false;
   let detached = false;
   const base = { runId: c.runId, stepId: id } as const;
+  const inBox = c.github ? ({ github: true } as const) : {};
   const ask = async (req: ContainerRequest, signal?: AbortSignal): Promise<ContainerResponse | undefined> => {
     try {
       return await c.client.request(req, { timeoutMs: ASK_TIMEOUT_MS, ...(signal ? { signal } : {}) });
@@ -651,7 +663,7 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
   const follow = async (): Promise<StepOutcome> => {
     // a step that went on through a restart is running already: no `exec`
     if (!o.attached) {
-      const started = await ask({ op: "exec", ...base }, wait.signal);
+      const started = await ask({ op: "exec", ...base, ...inBox }, wait.signal);
       // a restart between the launch and the answer leaves the step with the helper: the next process takes it over
       if (detached) return { code: null };
       if (!started?.ok) return end(RELAY_FAILED, started ? "refused" : "lost");
@@ -683,7 +695,7 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
   const stop = (): void => {
     if (stopAt !== undefined || detached) return;
     stopAt = Date.now();
-    void ask({ op: "cancel", ...base });
+    void ask({ op: "cancel", ...base, ...inBox });
   };
   return {
     stop,

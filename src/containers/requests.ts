@@ -79,15 +79,19 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("status"), runId: RUN_ID }).strict(),
+  /** #1522: pauses the run container and starts the GitHub container next to it, for one step that signs in to the repository. */
+  z.object({ op: z.literal("github-start"), runId: RUN_ID }).strict(),
+  /** #1522: removes the GitHub container and lets the run container go on. */
+  z.object({ op: z.literal("github-stop"), runId: RUN_ID }).strict(),
   /** #1463: fetches the run image of the release staged by self-update. The folder is the service's own; no caller names a path. */
   z.object({ op: z.literal("image") }).strict(),
   z.object({ op: z.literal("logs"), runId: RUN_ID, lines: z.number().int().min(1).max(MAX_LOG_LINES).default(DEFAULT_LOG_LINES) }).strict(),
   /** #1466: runs one step (by its request id) in the run's container; the answer comes at once, the step goes on. */
-  z.object({ op: z.literal("exec"), runId: RUN_ID, stepId: STEP_ID }).strict(),
+  z.object({ op: z.literal("exec"), runId: RUN_ID, stepId: STEP_ID, github: z.literal(true).optional() }).strict(),
   /** The state of a step: running, or finished with the exit code that Docker reported. */
   z.object({ op: z.literal("step"), runId: RUN_ID, stepId: STEP_ID }).strict(),
   /** Asks the container to stop the step (not the container). */
-  z.object({ op: z.literal("cancel"), runId: RUN_ID, stepId: STEP_ID }).strict(),
+  z.object({ op: z.literal("cancel"), runId: RUN_ID, stepId: STEP_ID, github: z.literal(true).optional() }).strict(),
 ]);
 export type ContainerRequest = z.input<typeof ContainerRequestSchema>;
 

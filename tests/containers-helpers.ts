@@ -156,6 +156,14 @@ export function memoryDocker(): MemoryDocker {
         case "exec":
           // `docker exec -i … credentials`: fails when the container is not there (an id or a name)
           return boxOf(args[args.indexOf("--user") + 2] ?? "") ? ok() : fails("Error: No such container");
+        case "pause":
+        case "unpause": {
+          const box = boxOf(last)?.[1];
+          if (!box) return fails(`Error: No such container: ${last}`);
+          if (box.status !== (cmd === "pause" ? "running" : "paused")) return fails(`Error response from daemon: container is ${box.status}`);
+          box.status = cmd === "pause" ? "paused" : "running";
+          return ok(`${last}\n`);
+        }
         case "rm": {
           const hit = boxOf(last);
           if (!hit) return fails(`Error: No such container: ${last}`);

@@ -47,11 +47,11 @@ export const nameTaken = (stderr: string): boolean => /already in use|Conflict/i
 const byId = (a: Listed, b: Listed): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 /** The containers and proxies of one run of this install, found by their labels; or the reason that Docker could not tell. */
-export async function findRunObjects(call: DockerCall, installId: string, runId: string): Promise<{ containers: Listed[]; proxies: Listed[] } | { error: string }> {
+export async function findRunObjects(call: DockerCall, installId: string, runId: string): Promise<{ containers: Listed[]; proxies: Listed[]; github: Listed[] } | { error: string }> {
   const r = await call(listArgs(installId, runId), OP_MS);
   if (failed(r)) return { error: why(r) };
   const all = parseListed(r.stdout).filter((l) => l.runId === runId).sort(byId);
-  return { containers: all.filter((l) => l.role === "run"), proxies: all.filter((l) => l.role === "egress") };
+  return { containers: all.filter((l) => l.role === "run"), proxies: all.filter((l) => l.role === "egress"), github: all.filter((l) => l.role === "github") };
 }
 
 /** The networks of one run of this install, found by their labels. */

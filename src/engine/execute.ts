@@ -1,4 +1,5 @@
 import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { inGithubContainer, safeGitEnv } from "../containers/github-box.js";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
 import { stepFinishedEvent } from "../usage/events.js";
@@ -684,7 +685,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         } else if (step.run.includes("test-slot")) {
           engine.log(`    · ${step.id}: ${uncheckedLeftoversLine(step.sandbox && image ? "the step runs in a Docker container, which ends its processes itself" : "the folder for the report could not be made")}`);
         }
-        r = await runShell({
+        const command: Parameters<typeof runShell>[0] = {
           slotWaits,
           command: renderTrusted(step.run, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS),
           cwd: engine.summary.workdir!,
@@ -705,7 +706,13 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           maxOutput: stepMaxOutput(step, scope.depth, scope.flow.name),
           ownGroup: Boolean(tokenAccess || keyAccess),
           meter,
-        });
+        };
+        // a step that signs in does not run beside the AI: it gets the GitHub container of the run (#1522)
+        if (engine.container && keyAccess) throw new Error("a deploy key cannot be used in a run container; choose a token or the GitHub App for this repository");
+        if (engine.container && tokenAccess) {
+          safeGitEnv(stepEnvVars);
+          r = await inGithubContainer(engine.container, { repoUrl: tokenAccess.url, signal: engine.signal, log: engine.log }, (box) => runShell({ ...command, env: stepEnvVars, container: box }));
+        } else r = await runShell(command);
       } catch (e) {
         thrown = e;
       } finally {
