@@ -3,6 +3,7 @@ import { AppReposError, getAppRepos, setAppRepos } from "../auth/app-repos.js";
 import { auditAction } from "../auth/audit.js";
 import { isView, viewOf } from "../auth/views.js";
 import { checkLimitsPatch, getLimits, setDefaultLimits, setUserLimits, type LimitsChange } from "../auth/limits.js";
+import { LookupError, findPersonId } from "../auth/lookup.js";
 import { StoreError } from "../auth/store.js";
 import {
   UserError, checkEmail, checkName, createUserWithLink, deleteUser, listUsers, getUser, newPasswordLink, resetPassword, setStatus, updateUser, type PublicUser, type UserErrorCode,
@@ -28,7 +29,24 @@ export function failUsers(ctx: ApiContext, e: unknown): never {
   return fail(ctx, e);
 }
 
+/** Not found is a 404; more than one match is a 409 that lists the ids. */
+export function lookupHttpError(e: LookupError): HttpError {
+  return e.code === "ambiguous" ? new HttpError(409, e.message, undefined, { ids: e.ids }) : new HttpError(404, e.message);
+}
+
+const PERSON_ROUTES = new Set(["limits", "block", "unblock", "unlock", "app-repos", "link", "reset"]);
+
+/**
+ * The server splits the decoded path, so `Team%2F` and `Team/` would both read as `Team` and could reach another account.
+ * A name or e-mail with a slash is therefore refused in the path; its id still works.
+ */
+export function refuseSlashInPath(req: { url?: string }): void {
+  const raw = new URL(req.url ?? "/", "http://x").pathname;
+  if (/%2f|%5c|\/\/|\/$/i.test(raw)) throw new HttpError(400, "a name or e-mail with a slash or a backslash cannot be given in the path; use the id");
+}
+
 function fail(ctx: ApiContext, e: unknown): never {
+  if (e instanceof LookupError) throw lookupHttpError(e);
   if (e instanceof UserError) throw new HttpError(STATUS[e.code], e.message);
   if (e instanceof AppReposError) throw new HttpError(e.code === "bad-list" ? 400 : 404, e.message);
   if (e instanceof HttpError) throw e;
@@ -133,8 +151,12 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     return answer("defaults", guardedUsers(ctx, () => setDefaultLimits(checkLimitsPatch(body), { by })));
   }
 
-  const id = seg[1];
-  if (id === undefined) return false;
+  const raw = seg[1];
+  if (raw === undefined || seg.length > 3) return false;
+  if (seg.length === 3 && !PERSON_ROUTES.has(seg[2]!)) return false;
+  refuseSlashInPath(req);
+  // the person may be named by id or e-mail; the stores below only ever get the id
+  const id = guardedUsers(ctx, () => findPersonId(raw, listUsers()));
 
   if (seg.length === 2 && method === "PUT") {
     const body = await readJson(req);

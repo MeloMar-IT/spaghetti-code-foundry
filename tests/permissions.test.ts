@@ -425,6 +425,9 @@ describe("the table", () => {
   it("finds a rule only for the exact method and number of segments", () => {
     expect(findRule("GET", ["info"])?.path).toBe("info");
     expect(findRule("GET", ["info", "extra"])).toBeUndefined();
+    // an e-mail or a name in the path is still the :id of an admin-only rule (#1515)
+    expect(findRule("PUT", ["users", "ann@example.com", "ai-account"])).toMatchObject({ path: "users/:id/ai-account", user: "no" });
+    expect(findRule("DELETE", ["admin", "ai-accounts", "Team Claude"])).toMatchObject({ path: "admin/ai-accounts/:id", user: "no" });
     expect(findRule("DELETE", ["repos", UNKNOWN, "preview"])?.path).toBe("repos/:id/preview");
     expect(findRule("DELETE", ["repos", "nope", "nope"])?.path).toBe("repos/:owner/:name");
     expect(findRule("PUT", ["users", "limits"])?.path).toBe("users/limits");
