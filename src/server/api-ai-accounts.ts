@@ -1,9 +1,12 @@
 import { basename } from "node:path";
-import { AiAccountError, addAiAccount, listAiAccounts, removeAiAccount, setAiAccountOf, type AiAccountErrorCode } from "../auth/ai-accounts.js";
+import { AiAccountError, addAiAccount, aiAccountRefs, listAiAccounts, removeAiAccount, setAiAccountOf, type AiAccountErrorCode } from "../auth/ai-accounts.js";
+import { LookupError, findAiAccountId, findPersonId } from "../auth/lookup.js";
 import { ownerNames } from "../auth/run-owner.js";
+import { listUsers } from "../auth/users.js";
 import { StoreError } from "../auth/store.js";
 import { KeyError } from "../credentials/keychain.js";
 import { NO_KEY_ANSWER, OLD_KEY_LEFT } from "./api-credentials.js";
+import { lookupHttpError, refuseSlashInPath } from "./api-users.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
 
@@ -20,6 +23,7 @@ function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
   try {
     return fn();
   } catch (e) {
+    if (e instanceof LookupError) throw lookupHttpError(e);
     if (e instanceof AiAccountError) throw new HttpError(STATUS[e.code], e.message);
     if (e instanceof StoreError) log?.(`ai accounts: ${basename(e.file)} ${e.kind}`);
     else if (e instanceof KeyError) {
@@ -42,8 +46,17 @@ function list() {
 export const aiAccountRoutes: Route = async (ctx, req, res, seg, method, user) => {
   const log = ctx.diagLog;
   if (seg[0] === "users" && seg.length === 3 && seg[2] === "ai-account" && method === "PUT") {
+    refuseSlashInPath(req);
     const body = await readJson(req);
-    send(res, 200, guarded(log, () => setAiAccountOf(seg[1]!, { claude: body.claude, codex: body.codex }, user.id)));
+    send(res, 200, guarded(log, () => {
+      // person, then claude, then codex; all looked up before anything changes
+      const userId = findPersonId(seg[1]!, listUsers());
+      const refs = aiAccountRefs();
+      const pick = (v: unknown): unknown => (typeof v === "string" && v !== "" ? findAiAccountId(v, refs) : v);
+      const claude = pick(body.claude);
+      const codex = pick(body.codex);
+      return setAiAccountOf(userId, { claude, codex }, user.id);
+    }));
     return true;
   }
   if (seg[0] !== "admin" || seg[1] !== "ai-accounts") return false;
@@ -57,7 +70,8 @@ export const aiAccountRoutes: Route = async (ctx, req, res, seg, method, user) =
     return true;
   }
   if (seg.length === 3 && method === "DELETE") {
-    const { oldKeysLeft } = guarded(log, () => removeAiAccount(seg[2]!, user.id));
+    refuseSlashInPath(req);
+    const { oldKeysLeft } = guarded(log, () => removeAiAccount(findAiAccountId(seg[2]!, aiAccountRefs()), user.id));
     if (oldKeysLeft) {
       log?.(`ai accounts: ${oldKeysLeft} old key(s) still in the Keychain; run scf credential rotate-key`);
       throw new HttpError(500, `the AI account was removed, but ${OLD_KEY_LEFT}`);

@@ -117,6 +117,11 @@ export function listAiAccounts(): PublicAiAccount[] {
   return file.accounts.map((a) => publicAccount(file, a, ready.has(a.id))).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
+/** The ids and names of the AI accounts, for looking one up by name. Reads the file only: no lock, no Keychain. */
+export function aiAccountRefs(): { id: string; name: string }[] {
+  return read().accounts.map((a) => ({ id: a.id, name: a.name }));
+}
+
 /** Throws a StoreError when the file is broken. Writes nothing. */
 export function checkAiAccountsFile(): void {
   read();

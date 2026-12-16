@@ -1,3 +1,4 @@
+// test-budget: one real server is started once for all cases and each case signs in against it; the file takes about 35 s alone, so splitting it would repeat that start-up.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -197,7 +198,12 @@ describe("users API", () => {
     const before = readFileSync(usersPath());
     const missing = await call(s, admin, "PUT", "/api/users/nope", {});
     expect(missing.status).toBe(404);
-    expect(missing.json().error).toBe("no such account");
+    expect(missing.json().error).toBe('no person with the id or e-mail "nope"');
+    expect((await call(s, admin, "POST", `/api/users/${encodeURIComponent("none@example.com")}/unlock`)).json().error).toBe('no person with the e-mail "none@example.com"');
+    const byMail = encodeURIComponent("ANNA@Example.com");
+    expect((await call(s, admin, "POST", `/api/users/${byMail}/block`, {})).status).toBe(200);
+    expect((await call(s, admin, "POST", `/api/users/${byMail}/unblock`)).status).toBe(200);
+    expect(auditLines().at(-1)).toMatchObject({ userId: ann.user.id });
     expect((await call(s, admin, "PUT", `/api/users/${ann.user.id}`, { email: "bob@example.com" })).status).toBe(409);
     expect((await call(s, admin, "PUT", `/api/users/${admin.user.id}`, { role: "user" }))).toMatchObject({ status: 200 }); // Ann is a second admin now
     expect((await call(s, admin, "GET", "/api/users")).status).toBe(403);
