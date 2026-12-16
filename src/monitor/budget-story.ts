@@ -12,11 +12,11 @@ const WHERE: Record<TargetId, string> = {
 };
 
 /**
- * The target of an `error-budget-low` finding, from the last part of its fingerprint.
+ * The target of an `error-budget-low`, `error-budget-burn` or `error-budget-edge` finding,from the last part of its fingerprint.
  * The rest of the fingerprint names a repository, so only the exact id of a defined target is ever printed.
  */
 export function budgetTargetOf(f: Pick<Finding, "detector" | "fingerprint">): { id: TargetId; evidence: string; where: string } | undefined {
-  if (f.detector !== "error-budget-low" || typeof f.fingerprint !== "string") return undefined;
+  if ((f.detector !== "error-budget-low" && f.detector !== "error-budget-burn" && f.detector !== "error-budget-edge") || typeof f.fingerprint !== "string") return undefined;
   const last = f.fingerprint.slice(f.fingerprint.lastIndexOf("|") + 1);
   const target = TARGET_DEFINITIONS.find((d) => d.id === last);
   if (!target) return undefined;

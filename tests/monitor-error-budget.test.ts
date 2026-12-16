@@ -4,15 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
+import { saveRun, type RunSummary } from "../src/engine/state.js";
+import { fixtureChain } from "./fixtures/evidence-runs.js";
 import type { ErrorBudgetReading } from "../src/monitor/detectors.js";
-import { findingsFile, loadFindings } from "../src/monitor/findings.js";
+import { findingsFile, loadFindings, mergeFindings, saveFindings } from "../src/monitor/findings.js";
 import { incidentsFile, loadIncidents, saveIncidents } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { checkFixes } from "../src/monitor/fix.js";
 import { errorBudgetResolved, keptSeverity, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
-import { untilAborted, type LowTarget, type RepoBudget } from "../src/reliability/budget.js";
+import { untilAborted, type BurningTarget, type LowTarget, type RepoBudget } from "../src/reliability/budget.js";
 import { budgetFile, readBudgetFile } from "../src/reliability/budget-record.js";
 import { recordDamaged, recordRelease, releasesFile, upFile, UpRecorder } from "../src/reliability/record.js";
 import { budgetService, damagedTargets } from "../src/server/budget-service.js";
@@ -264,6 +266,54 @@ describe("an uncertain target is neither over nor better", () => {
   });
 });
 
+describe("an error-budget-burn finding is over only on a fresh reading that no longer shows it (#1520)", () => {
+  const fp = "error-budget-burn|acme/app|branches_green";
+  const now = new Date();
+  const stored = [{ detector: "error-budget-burn", fingerprint: fp, repo: "acme/app", severity: "minor", gone: false, lastSeen: now.toISOString() }] as never;
+  const watched = new Set(["acme/app"]);
+  const fresh = (over: Record<string, unknown> = {}) => [{ repo: "acme/app", at: new Date().toISOString(), low: [], burning: [], ...over }] as never;
+  const burning = { id: "branches_green", label: "develop and main not red", counts: "minutes", usedDay: 60, used: 60, allowed: 100.8, left: 40.8 };
+  const lowNow = { id: "branches_green", label: "develop and main not red", counts: "minutes", used: 80, allowed: 100.8, left: 20.8, spent: false };
+
+  it("stays open with no reading, a stale reading, or a reading that cannot judge the target", () => {
+    expect(errorBudgetResolved(stored, undefined, watched, now)).toEqual([]);
+    const stale = [{ repo: "acme/app", at: new Date(now.getTime() - 2 * DAY).toISOString(), low: [], burning: [] }] as never;
+    expect(errorBudgetResolved(stored, stale, watched, now)).toEqual([]);
+    expect(errorBudgetResolved(stored, fresh({ unknown: ["branches_green"] }), watched, now)).toEqual([]);
+    const later = new Date(now.getTime() + 48 * HOUR);
+    const held = mergeFindings(stored, [], later, new Set(errorBudgetResolved(stored, undefined, watched, later)));
+    expect(held.findings[0]).toMatchObject({ gone: false, streak: 0 });
+  });
+
+  it("is over on a fresh reading that shows the target neither burning nor low", () => {
+    expect(errorBudgetResolved(stored, fresh(), watched, now)).toEqual([fp]);
+    expect(errorBudgetResolved(stored, fresh({ burning: [burning] }), watched, now)).toEqual([]);
+    const later = new Date(now.getTime() + 48 * HOUR);
+    const ended = mergeFindings(stored, [], later, new Set(errorBudgetResolved(stored, [{ repo: "acme/app", at: new Date(later.getTime() - 60_000).toISOString(), low: [], burning: [] }] as never, watched, later)));
+    expect(ended.findings[0]).toMatchObject({ gone: true });
+  });
+
+  it("stays open, and its closed story is not fixed, while the target is low for good", () => {
+    const at = new Date("2026-12-20T12:00:00.000Z");
+    const report = { repo: "acme/app", issue: 1, url: "u", at: "2026-12-01T00:00:00.000Z", seen: 1, closedAt: "2026-12-10T00:00:00.000Z", clockAt: "2026-12-11T00:00:00.000Z" };
+    const burnOpen = [{ detector: "error-budget-burn", fingerprint: fp, repo: "acme/app", severity: "minor", gone: false, lastSeen: "2026-12-09T00:00:00.000Z", report }] as never;
+    const reading = [{ repo: "acme/app", at: new Date(at.getTime() - 60_000).toISOString(), low: [lowNow], burning: [] }] as never;
+    expect(errorBudgetResolved(burnOpen, reading, watched, at)).toEqual([]);
+    const merged = mergeFindings(burnOpen, [], at, new Set(errorBudgetResolved(burnOpen, reading, watched, at)));
+    expect(merged.findings[0]).toMatchObject({ gone: false });
+    expect(checkFixes(merged.findings, { target: "acme/app", now: at, waitDays: 7, worked: 30 * DAY } as never).events).toEqual([]);
+  });
+
+  it("is no proof that a fix of its bug story worked while it is not seen", () => {
+    const at = new Date("2026-12-20T12:00:00.000Z");
+    const report = { repo: "acme/app", issue: 1, url: "u", at: "2026-12-01T00:00:00.000Z", seen: 1, closedAt: "2026-12-10T00:00:00.000Z", clockAt: "2026-12-11T00:00:00.000Z" };
+    const open = { detector: "error-budget-burn", fingerprint: fp, lastSeen: "2026-12-09T00:00:00.000Z", gone: false, report };
+    const o = { target: "acme/app", now: at, waitDays: 7, worked: 30 * DAY } as never;
+    expect(checkFixes([open] as never, o).events).toEqual([]);
+    expect(checkFixes([{ ...open, gone: true }] as never, o).events.map((e) => e.event)).toEqual(["fixed"]);
+  });
+});
+
 describe("a damaged record that the monitor put aside", () => {
   it("is no recovery at the next refresh, nor after a restart, until its lost days leave the 7-day window", async () => {
     const now = { t: new Date("2026-12-06T12:00:00.000Z") };
@@ -464,6 +514,213 @@ describe("the whole chain: records, budget service, manager, monitor", () => {
       again.stop();
       await mon.busy();
       await again.busy();
+    }
+  });
+});
+
+describe("a target one bad event from a used-up budget (#1527)", () => {
+  const T0 = new Date("2026-12-06T12:00:00.000Z");
+  /** `n` stored fault findings of the last hour, the first `late` of them found too late. They are over, so only the records count. */
+  const seedFaults = (n: number, late: number) => {
+    const seen = new Date(T0.getTime() - HOUR).toISOString();
+    saveFindings(Array.from({ length: n }, (_, i) => ({
+      detector: "restart-loop", fingerprint: `seed-${i}`, severity: "minor", summary: "seed", about: "foundry", repo: "acme/app", evidence: {},
+      firstSeen: seen, evidenceAt: i < late ? new Date(T0.getTime() - 6 * HOUR).toISOString() : seen, lastSeen: seen, count: 1, gone: true,
+    })));
+  };
+
+  it("is in the budget answer for a late fault of 15, and left out when all were in time", async () => {
+    seedFaults(15, 1);
+    expect((await budgetService(ctxOf(), () => T0)("acme/app"))!.edge).toMatchObject([{ id: "fault_found", used: 1, allowed: 1.5 }]);
+    seedFaults(15, 0);
+    expect((await budgetService(ctxOf(), () => T0)("acme/app"))!.edge).toBeUndefined();
+  });
+
+  it("is kept in the reading the manager gives the monitor, and left out when there is none", async () => {
+    const edge = [{ id: "fault_found" as const, label: "Fault found in time", counts: "faults" as const, used: 1, allowed: 1.5, left: 0.5 }];
+    const answers = new Map<string, RepoBudget | undefined>();
+    const { deps, stop } = await manager(async (repo) => answers.get(repo));
+    try {
+      answers.set("acme/app", answer({ readAt: "2026-12-01T10:00:00.000Z", low: [], edge }));
+      expect(await deps.errorBudgets()).toEqual([{ repo: "acme/app", at: "2026-12-01T10:00:00.000Z", low: [], edge }]);
+      answers.set("acme/app", answer({ readAt: "2026-12-01T11:00:00.000Z", low: [] }));
+      expect((await deps.errorBudgets())[0]).toEqual({ repo: "acme/app", at: "2026-12-01T11:00:00.000Z", low: [] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("is no proof that a fix of its bug story worked while it is not seen", () => {
+    const now = new Date("2026-12-20T12:00:00.000Z");
+    const report = { repo: "acme/app", issue: 1, url: "u", at: "2026-12-01T00:00:00.000Z", seen: 1, closedAt: "2026-12-10T00:00:00.000Z", clockAt: "2026-12-11T00:00:00.000Z" };
+    const open = { detector: "error-budget-edge", fingerprint: "f", lastSeen: "2026-12-09T00:00:00.000Z", gone: false, report };
+    const o = { target: "acme/app", now, waitDays: 7, worked: 30 * DAY } as never;
+    expect(checkFixes([open] as never, o).events).toEqual([]);
+    expect(checkFixes([{ ...open, gone: true }] as never, o).events.map((e) => e.event)).toEqual(["fixed"]);
+  });
+
+  it("judges stored stories only while every run can be read: no finding from the rest, and an open one stays", async () => {
+    const now = { t: T0 };
+    const ended = new Date(T0.getTime() - HOUR).toISOString();
+    // 14 delivered stories (an allowed push in the evidence) and 1 failed one, each a stored run
+    const decision = { policy: { id: "baseline", version: "1" }, boundary: "push", mode: "enforce", outcome: "allow", reasonCode: "policy.no-rule-matched", version: 1, packSha256: "a".repeat(64), inputSha256: "b".repeat(64), evaluatedAt: ended };
+    for (let i = 0; i < 15; i++) {
+      const runDir = join(runsDir, `story-${i}`);
+      mkdirSync(runDir, { recursive: true });
+      saveRun({ runId: `story-${i}`, flow: "f", task: "t", repo: tmp, runDir, workspace: join(runDir, "workspace"), vars: { github_repo: "acme/app", issue: String(i + 1) }, status: i ? "succeeded" : "failed", startedAt: ended, finishedAt: ended, history: [], visits: {} } as unknown as RunSummary);
+      const { lines } = fixtureChain([{ type: "policy.decided", time: ended, decision, step: { id: "push", visit: 1, type: "shell" } }], `story-${i}`);
+      writeFileSync(join(runDir, "evidence.jsonl"), lines.map((l) => `${l}\n`).join(""));
+    }
+    // one more stored run that cannot be read
+    const broken = join(runsDir, "broken");
+    const breakRun = () => { mkdirSync(broken, { recursive: true }); writeFileSync(join(broken, "run.json"), "{"); };
+    const scheduler = new Scheduler({ runsDir, config: () => ownConfig });
+    const real = budgetService(ctxOf(scheduler), () => now.t);
+    const { deps, stop } = await manager(real, ownConfig);
+    const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler, watchers: () => [], budgetRepos: () => new Set(["acme/app"]), thresholds: () => ownConfig.monitor, log: () => {},
+      file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-edge"), now: () => now.t, errorBudgets: () => deps.errorBudgets(),
+    });
+    const open = () => loadFindings(findingsFile()).findings;
+    const tick = async () => { now.t = new Date(now.t.getTime() + 6 * 60_000); await mon.tick(true); };
+    try {
+      breakRun();
+      await tick();
+      const reading = (await deps.errorBudgets())[0]!;
+      expect(reading.unknown).toContain("stories_unaided");
+      expect(reading.edge).toMatchObject([{ id: "stories_unaided" }]);
+      expect(open()).toEqual([]);
+
+      // the run is repaired (it is of another repository): now every run can be read
+      saveRun({ runId: "broken", flow: "f", task: "t", repo: tmp, runDir: broken, workspace: join(broken, "workspace"), vars: {}, status: "failed", startedAt: ended, finishedAt: ended, history: [], visits: {} } as unknown as RunSummary);
+      await tick();
+      expect(open()).toMatchObject([{ fingerprint: "error-budget-edge|acme/app|stories_unaided", gone: false, count: 1 }]);
+
+      breakRun();
+      await tick();
+      expect(open()).toMatchObject([{ gone: false, count: 1 }]);
+    } finally {
+      mon.stop();
+      await mon.busy();
+      await stop();
+      scheduler.close();
+    }
+  });
+
+  it("runs from stored faults to one saved finding, keeps it without a reading, and ends it on a fresh healthy one", async () => {
+    const now = { t: T0 };
+    seedFaults(15, 1);
+    const real = budgetService(ctxOf(), () => now.t);
+    let broken = false;
+    const service = (repo: string) => (broken ? Promise.resolve(undefined) : real(repo));
+    const monitorOf = (deps: Deps) => new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler: new Scheduler({ runsDir, config: () => ownConfig }), watchers: () => [], budgetRepos: () => new Set(["acme/app"]),
+      thresholds: () => ownConfig.monitor, log: () => {}, file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name === "error-budget-edge"),
+      now: () => now.t, errorBudgets: () => deps.errorBudgets(),
+    });
+    const open = () => loadFindings(findingsFile()).findings.filter((f) => f.detector === "error-budget-edge");
+    const first = await manager(service, ownConfig);
+    const second = await manager(service, ownConfig); // a restart: no readings yet
+    const mon = monitorOf(first.deps);
+    const again = monitorOf(second.deps);
+    try {
+      await mon.tick(true);
+      expect(open()).toHaveLength(1);
+      expect(open()[0]).toMatchObject({ fingerprint: "error-budget-edge|acme/app|fault_found", severity: "minor", gone: false, repo: "acme/app" });
+      now.t = new Date(now.t.getTime() + 6 * 60_000);
+      await mon.tick(true);
+      expect(open()).toHaveLength(1);
+
+      broken = true;
+      now.t = new Date(now.t.getTime() + 7 * HOUR);
+      await mon.tick(true);
+      expect(open()[0]).toMatchObject({ gone: false });
+      await again.tick(true);
+      expect(open()[0]).toMatchObject({ gone: false });
+
+      // the faults have left the 7-day window and the budget answers again
+      broken = false;
+      now.t = new Date(T0.getTime() + 9 * DAY);
+      await mon.tick(true);
+      expect(open()).toHaveLength(1);
+      expect(open()[0]).toMatchObject({ gone: true });
+    } finally {
+      mon.stop();
+      again.stop();
+      await mon.busy();
+      await again.busy();
+      await first.stop();
+      await second.stop();
+    }
+  });
+});
+
+describe("a target that burns its budget fast", () => {
+  const burnTarget: BurningTarget = { id: "branches_green", label: "develop and main not red", counts: "minutes", usedDay: 60, used: 60, allowed: 100.8, left: 40.8 };
+
+  it("is in the budget answer for a branch that turned red 2 hours ago, and not for a repository without incidents", async () => {
+    saveIncidents(redSince(new Date(Date.now() - 2 * HOUR).toISOString()));
+    const b = (await budgetService(ctxOf())("acme/app"))!;
+    expect(b.burning?.[0]).toMatchObject({ id: "branches_green" });
+    expect(b.burning?.[0]?.usedDay).toBeGreaterThanOrEqual(59);
+    expect(b.low).toBeUndefined();
+    saveIncidents({ version: 1, incidents: [] });
+    expect((await budgetService(ctxOf())("acme/app"))!.burning).toBeUndefined();
+  });
+
+  it("is kept in the reading the manager gives the monitor, and left out when there is none", async () => {
+    const answers = new Map<string, RepoBudget | undefined>();
+    const { deps, stop } = await manager(async (repo) => answers.get(repo));
+    try {
+      answers.set("acme/app", answer({ readAt: "2026-12-01T10:00:00.000Z", low: [], burning: [burnTarget] }));
+      expect(await deps.errorBudgets()).toEqual([{ repo: "acme/app", at: "2026-12-01T10:00:00.000Z", low: [], burning: [burnTarget] }]);
+      answers.set("acme/app", answer({ readAt: "2026-12-01T11:00:00.000Z", low: [] }));
+      expect((await deps.errorBudgets())[0]).toEqual({ repo: "acme/app", at: "2026-12-01T11:00:00.000Z", low: [] });
+    } finally {
+      await stop();
+    }
+  });
+
+  it("gives a burn finding, then a low finding and no new burn sighting, then nothing for a healthy reading", async () => {
+    const now = { t: new Date("2026-12-06T12:00:00.000Z") };
+    const ctx = { config: () => config, scheduler: { whenIndexReady: async () => {}, briefsAsync: async () => [] } } as unknown as ApiContext;
+    saveIncidents(redSince(new Date(now.t.getTime() - 2 * HOUR).toISOString()));
+    const service = budgetService(ctx, () => now.t);
+    const { deps, stop } = await manager((repo) => service(repo));
+    const mon = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+      scheduler: new Scheduler({ runsDir, config: () => config }), watchers: () => [{ cfg: config.watchers[1]!, status: { id: "w" } }] as never, thresholds: () => config.monitor, log: () => {},
+      file: findingsFile(), detectors: SLO_DETECTORS.filter((d) => d.name.startsWith("error-budget-")), now: () => now.t,
+      errorBudgets: () => deps.errorBudgets(),
+    });
+    const open = (name: string) => loadFindings(findingsFile()).findings.filter((f) => f.detector === name);
+    try {
+      await mon.tick(true);
+      expect(open("error-budget-burn")).toHaveLength(1);
+      expect(open("error-budget-burn")[0]).toMatchObject({ fingerprint: "error-budget-burn|acme/app|branches_green", severity: "minor", gone: false });
+      expect(open("error-budget-low")).toEqual([]);
+      const seen = open("error-budget-burn")[0]!.count;
+
+      // 30 minutes later the branch is still red: 150 bad minutes, more than 75% used
+      now.t = new Date(now.t.getTime() + 30 * 60_000);
+      await mon.tick(true);
+      expect(open("error-budget-low")).toHaveLength(1);
+      expect(open("error-budget-burn")[0]!.count).toBe(seen);
+
+      // the incident ended long ago: a fresh healthy reading reports nothing new
+      const long = new Date(now.t.getTime() - 20 * 24 * HOUR);
+      saveIncidents({ version: 1, incidents: [{ id: "i1", kind: "red-branch", repo: "acme/app", subject: "develop", key: "k", start: long.toISOString(), end: new Date(long.getTime() + 2 * HOUR).toISOString(), seenAt: long.toISOString(), summary: "red", evidence: {} }] } as never);
+      now.t = new Date(now.t.getTime() + 6 * 60_000);
+      const lowCount = open("error-budget-low")[0]!.count;
+      await mon.tick(true);
+      const fresh = (await deps.errorBudgets())[0]!;
+      expect(fresh.low).toEqual([]);
+      expect(fresh.burning).toBeUndefined();
+      expect(open("error-budget-burn")[0]!.count).toBe(seen);
+      expect(open("error-budget-low")[0]!.count).toBe(lowCount);
+    } finally {
+      mon.stop();
+      await mon.busy();
+      await stop();
     }
   });
 });

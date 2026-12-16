@@ -6,7 +6,7 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
 import type { RunSummary } from "../src/engine/state.js";
 import { auditPath } from "../src/auth/audit.js";
-import { backText, budgetOf, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
+import { backText, budgetOf, burnPercent, burningTargets, burnText, daysLeft, edgeTargets, edgeText, holdsFeature, inputForRepo, isReliabilityWork, lowText, lowTargets, noticeText, usedPercent, reliabilityEpics, spentFor, spentTargets } from "../src/reliability/budget.js";
 import { backLines, readBudgetFile, setOverride, settleBudget } from "../src/reliability/budget-record.js";
 import { DEFAULT_SETTINGS, computeReliability, type ReliabilityInput } from "../src/reliability/targets.js";
 import { reliabilityRoutes } from "../src/server/api-reliability.js";
@@ -26,6 +26,78 @@ const withRed = (...incidents: ReturnType<typeof red>[]): ReliabilityInput => ({
 const dirs: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "budget-")); dirs.push(d); return d; };
 afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
+
+describe("when one more bad event would use up a budget (#1527)", () => {
+  /** `n` fault records of the last day, the first `late` of them found too late. */
+  const faults = (n: number, late: number): ReliabilityInput => ({
+    ...empty(),
+    findings: Array.from({ length: n }, (_, i) => ({ firstSeen: ago(HOUR), evidenceAt: ago(i < late ? 5 * HOUR : HOUR) })),
+  });
+  const edges = (input: ReliabilityInput) => edgeTargets(computeReliability(input, DEFAULT_SETTINGS));
+
+  it("reports 1 late fault of 15, in words", () => {
+    const found = edges(faults(15, 1));
+    expect(found).toMatchObject([{ id: "fault_found", used: 1, allowed: 1.5, left: 0.5 }]);
+    expect(edgeText(found[0]!)).toBe("Fault found in time: 1 bad faults in 7 days, 1.5 allowed, 0.5 left; one more bad one uses up the budget");
+  });
+
+  it("reports 1 late fault of 19, where the next one uses up exactly the budget", () => {
+    expect(edges(faults(19, 1))).toMatchObject([{ id: "fault_found", left: 0.9 }]);
+  });
+
+  it.each([[15, 0], [20, 1], [12, 1], [10, 1], [0, 0]])("reports nothing for %i faults with %i late", (n, late) => {
+    expect(edges(faults(n, late))).toEqual([]);
+  });
+
+  it.each([[15, true], [19, true], [20, false]])("is right about the next late fault after %i faults", (n, spends) => {
+    const next = faults(n, 1);
+    const after = { ...next, findings: [...next.findings, { firstSeen: ago(HOUR), evidenceAt: ago(5 * HOUR) }] };
+    expect(spentTargets(computeReliability(after, DEFAULT_SETTINGS)).length > 0).toBe(spends);
+  });
+
+  it("does not judge a target counted in minutes", () => {
+    const results = computeReliability(faults(15, 1), DEFAULT_SETTINGS).filter((t) => t.id === "fault_found");
+    expect(edgeTargets(results)).toHaveLength(1);
+    expect(edgeTargets(results.map((t) => ({ ...t, counts: "minutes" as const })))).toEqual([]);
+  });
+});
+
+describe("when a target burns its budget fast", () => {
+  const MIN = 60_000;
+  const burns = (input: ReliabilityInput, share?: number) => burningTargets(computeReliability(input, DEFAULT_SETTINGS, [7, 30, 1]), share);
+
+  it("reports a red branch that is bad for 60 minutes in the last day", () => {
+    const found = burns(withRed(red("o/a", 2 * HOUR)));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id: "branches_green", usedDay: 60, used: 60, allowed: 100.8 });
+    expect(burnPercent(found[0]!)).toBe(60);
+    expect(daysLeft(found[0]!)).toBe(0.7);
+    expect(burnText(found[0]!)).toBe("develop and main not red: 60 bad minutes in the last 24 hours, 60 in 7 days, 100.8 allowed in 7 days, 60% of the budget used in one day");
+  });
+
+  it("reports nothing when healthy, small, old, low or spent", () => {
+    expect(burns(empty())).toEqual([]);
+    expect(burns(withRed(red("o/a", 80 * MIN)))).toEqual([]);
+    expect(burns(withRed(red("o/a", 4 * DAY + 2 * HOUR, 4 * DAY)))).toEqual([]);
+    expect(burns(withRed(red("o/a", 140 * MIN)))).toEqual([]);
+    expect(burns(withRed(red("o/a", 5 * HOUR)))).toEqual([]);
+  });
+
+  it("needs the one-day window, and the default windows stay 7 and 30 days", () => {
+    const results = computeReliability(withRed(red("o/a", 2 * HOUR)));
+    expect(burningTargets(results)).toEqual([]);
+    expect(results[0]!.windows.map((w) => w.days)).toEqual([7, 30]);
+  });
+
+  it("takes another share", () => {
+    expect(burns(withRed(red("o/a", 2 * HOUR)), 0.7)).toEqual([]);
+  });
+
+  it("does not judge releases", () => {
+    const releases = [{ sha: "a", seenAt: ago(25 * HOUR) }, { sha: "b", seenAt: ago(25 * HOUR) }] as never;
+    expect(burns({ ...empty(), releases }).filter((t) => t.id === "release_installed")).toEqual([]);
+  });
+});
 
 describe("when a target has used its budget", () => {
   const spent = (input: ReliabilityInput) => spentTargets(computeReliability(input, DEFAULT_SETTINGS));

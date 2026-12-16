@@ -95,6 +95,45 @@ describe("the AI account routes", () => {
     expect((await call(admin, "GET", "/api/admin/ai-accounts")).body).toEqual([]);
   });
 
+  it("takes a person's e-mail and an AI account's name instead of ids (#1515)", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Team X", kind: "claude-oauth-token", secret })).body.id as string;
+    const mixed = encodeURIComponent("Ann@Example.COM");
+    expect(await call(admin, "PUT", `/api/users/${mixed}/ai-account`, { claude: "Team X" })).toMatchObject({ status: 200, body: { userId: annId, claude: { id } } });
+    expect(await call(admin, "PUT", `/api/users/${mixed}/ai-account`, { claude: "team x" })).toEqual({ status: 404, body: { error: 'no AI account with the name "team x"' } });
+    expect(await call(admin, "PUT", `/api/users/${mixed}/ai-account`, { claude: "nope" })).toEqual({ status: 404, body: { error: 'no AI account with the name "nope"' } });
+    expect(await call(admin, "PUT", "/api/users/nobody%40example.com/ai-account", { claude: "Team X" })).toEqual({ status: 404, body: { error: 'no person with the e-mail "nobody@example.com"' } });
+    const forbidden = { status: 403, body: { error: "not allowed for your role" } };
+    expect(await call(ann, "PUT", `/api/users/${mixed}/ai-account`, { claude: "Team X" })).toEqual(forbidden);
+    expect(await call(ann, "PUT", "/api/users/nobody%40example.com/ai-account", { claude: "Team X" })).toEqual(forbidden);
+    expect(await call(admin, "DELETE", "/api/admin/ai-accounts/Team%20X")).toMatchObject({ status: 409 }); // still in use
+    await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: null });
+    expect(await call(admin, "DELETE", "/api/admin/ai-accounts/Team%20X")).toEqual({ status: 200, body: { ok: true } });
+    // an unknown UUID is still read as an id, even when an account is named like it
+    const gone = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Gone", kind: "claude-oauth-token", secret })).body.id as string;
+    await call(admin, "DELETE", `/api/admin/ai-accounts/${gone}`);
+    const other = (await call(admin, "POST", "/api/admin/ai-accounts", { name: gone, kind: "claude-oauth-token", secret })).body.id as string;
+    await call(admin, "DELETE", `/api/admin/ai-accounts/${gone}`);
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body.map((a: { id: string }) => a.id)).toEqual([other]);
+    await call(admin, "DELETE", `/api/admin/ai-accounts/${other}`);
+    const audit = readFileSync(auditPath(), "utf8");
+    expect(audit).not.toContain("Ann@Example.COM");
+    expect(audit).toContain(annId);
+  });
+
+  it("refuses a name with a slash in the path, so that Team/ never reads as Team (#1515)", async () => {
+    const team = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Team", kind: "claude-oauth-token", secret })).body.id as string;
+    const slashed = await call(admin, "POST", "/api/admin/ai-accounts", { name: "Team/", kind: "claude-oauth-token", secret });
+    expect(slashed.status).toBe(201);
+    const refusal = { status: 400, body: { error: "a name or e-mail with a slash or a backslash cannot be given in the path; use the id" } };
+    expect(await call(admin, "DELETE", "/api/admin/ai-accounts/Team%2F")).toEqual(refusal);
+    expect(await call(admin, "DELETE", "/api/admin/ai-accounts/Team/")).toEqual(refusal);
+    expect(await call(admin, "PUT", `/api/users/${encodeURIComponent("Ann@Example.com")}%2F/ai-account`, { claude: "Team" })).toEqual(refusal);
+    const names = (await call(admin, "GET", "/api/admin/ai-accounts")).body.map((a: { name: string }) => a.name);
+    expect(names).toEqual(expect.arrayContaining(["Team", "Team/"]));
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${slashed.body.id as string}`)).toEqual({ status: 200, body: { ok: true } });
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${team}`)).toEqual({ status: 200, body: { ok: true } });
+  });
+
   it("removes the assignment of a deleted person", async () => {
     const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Codex", kind: "openai-api-key", secret })).body.id as string;
     await call(admin, "PUT", `/api/users/${annId}/ai-account`, { codex: id });

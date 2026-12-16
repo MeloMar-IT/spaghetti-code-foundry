@@ -140,7 +140,7 @@ export class WatcherManager {
     const at = b.readAt;
     const key = repo.toLowerCase();
     const kept = this.budgetReadings.get(key);
-    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.unknown ? { unknown: b.unknown } : {}) });
+    if (!kept || !(Date.parse(at) < Date.parse(kept.at))) this.budgetReadings.set(key, { repo, at, low: b.low ?? [], ...(b.burning?.length ? { burning: b.burning } : {}), ...(b.edge?.length ? { edge: b.edge } : {}),...(b.unknown ? { unknown: b.unknown } : {}) });
     return b;
   }
   /** The GitHub sign-in of each stored repository that has a running watcher. */

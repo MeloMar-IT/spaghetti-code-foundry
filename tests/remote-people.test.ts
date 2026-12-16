@@ -104,6 +104,8 @@ describe("accounts and administration", () => {
     const blocked = await scf(["users", "block", ann, "--yes"]);
     expect(blocked.out).toMatch(/^status: +blocked$/m);
     expect(blocked.out).toMatch(/^cancelled: /m);
+    expect(cmd("users", "block").help).toContain("e-mail");
+    expect(cmd("users", "ai-account").flags!.claude!.help).toContain("name");
     expect(parseCmd(cmd("users", "block"), ["u1", "--stop-work"]).call).toEqual({ method: "POST", path: "users/u1/block", body: { stopWork: true } });
     expect((await scf(["users", "unblock", ann])).out).toMatch(/^status: +active$/m);
     expect((await scf(["users", "unlock", ann])).out).toMatch(/^email: +ann@example\.com$/m);
@@ -210,6 +212,8 @@ describe("accounts and administration", () => {
     expect(set.out).toBe(`claude: Team Claude (${id})\ncodex: the owner's setup`);
     const listed = await scf(["admin", "ai-accounts"]);
     expect(listed.out).toMatch(/Team Claude .*true +Ann B \(claude\)/);
+    expect((await scf(["users", "ai-account", "ann@example.com", "--claude", "Team Claude"])).out).toBe(set.out);
+    expect((await scf(["users", "ai-account", "ann@example.com", "--codex", "nope"])).err).toBe('error: no AI account with the name "nope"');
     const refused = await scf(["admin", "ai-account-remove", id, "--yes"]);
     expect(refused.err).toBe("error: this AI account is still used by Ann B (claude); give them another AI account or the owner's setup first");
     expect((await scf(["users", "ai-account", ann, "--claude", ""])).out).toBe("claude: the owner's setup\ncodex: the owner's setup");

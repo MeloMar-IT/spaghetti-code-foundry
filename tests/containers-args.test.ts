@@ -25,6 +25,7 @@ function makeData(runId = "r1", workspace = true) {
   writeFileSync(join(runDir, "run.json"), "{}");
   if (workspace) mkdirSync(join(runDir, "workspace"));
   for (const sub of ["requests", "results"]) mkdirSync(join(runDir, "container", sub), { recursive: true });
+  mkdirSync(join(runDir, "files"));
   const tools = join(root, `tools${n}`);
   mkdirSync(tools);
   const hooks = join(data, "hooks");
@@ -34,7 +35,7 @@ function makeData(runId = "r1", workspace = true) {
 }
 const checkRun = (d: ReturnType<typeof makeData>, over: Partial<Parameters<typeof checkRunMounts>[0]> = {}) =>
   checkRunMounts({ runDir: d.runDir, dataDir: d.data, runsDir: d.runsDir, runId: d.runId, toolsDir: d.tools, hooksDir: d.hooks, ...over });
-/** The five mounts of the run and the two of the package cache. */
+/** The mounts of the run and the two of the package cache. */
 const mountsOf = (d: ReturnType<typeof makeData>) => [...checkRun(d), ...checkCacheMounts({ dataDir: d.data, runId: d.runId })];
 const check = (d:ReturnType<typeof makeData>, runDir = d.runDir, runId = d.runId) => checkWorkspaceMount({ runDir, dataDir: d.data, runsDir: d.runsDir, runId });
 const limits = { memoryMb: 2048, cpus: 2, maxMinutes: 120 };
@@ -46,6 +47,7 @@ describe("startArgs", () => {
   const d = makeData();
   const ws = join(realpathSync(d.runDir), "workspace");
   const real = realpathSync(d.runDir);
+  const app = realpathSync(join(import.meta.dirname, ".."));
   const args = build(mountsOf(d));
 
   it("builds the whole list from fixed rules", () => {
@@ -65,6 +67,11 @@ describe("startArgs", () => {
       "--mount", `type=bind,source=${real}/container/results,target=/scf/results`,
       "--mount", `type=bind,source=${realpathSync(d.tools)},target=/scf/tools,readonly`,
       "--mount", `type=bind,source=${realpathSync(d.hooks)},target=/scf/hooks,readonly`,
+      "--mount", `type=bind,source=${real}/files,target=/scf/files`,
+      "--mount", `type=bind,source=${app}/dist,target=/scf/dist,readonly`,
+      "--mount", `type=bind,source=${app}/package.json,target=/scf/package.json,readonly`,
+      "--mount", `type=bind,source=${app}/node_modules/yaml,target=/scf/node_modules/yaml,readonly`,
+      "--mount", `type=bind,source=${app}/node_modules/zod,target=/scf/node_modules/zod,readonly`,
       "--mount", `type=bind,source=${realpathSync(d.data)}/containers/package-cache/shared,target=/scf/cache/shared,readonly`,
       "--mount", `type=bind,source=${realpathSync(d.data)}/containers/package-cache/runs/r1,target=/scf/cache/run`,
       "--entrypoint", "node",
@@ -100,15 +107,15 @@ describe("startArgs", () => {
     expect(() => build(mountsOf(d), { names: { container: "a".repeat(60), network: "a".repeat(60), proxy: `${"a".repeat(60)}-proxy` } })).toThrow(/container name/);
   });
 
-  it("has exactly the seven mounts (four of them read-only), and no forbidden or reserving option", () => {
-    expect(pairs(args, "--mount")).toHaveLength(7);
-    expect(pairs(args, "--mount").filter((m) => m?.endsWith(",readonly")).map((m) => m?.split("target=")[1])).toEqual(["/scf/requests,readonly", "/scf/tools,readonly", "/scf/hooks,readonly", "/scf/cache/shared,readonly"]);
+  it("has exactly the twelve mounts (eight of them read-only), and no forbidden or reserving option", () => {
+    expect(pairs(args, "--mount")).toHaveLength(12);
+    expect(pairs(args, "--mount").filter((m) => m?.endsWith(",readonly")).map((m) => m?.split("target=")[1])).toEqual(["/scf/requests,readonly", "/scf/tools,readonly", "/scf/hooks,readonly", "/scf/dist,readonly", "/scf/package.json,readonly", "/scf/node_modules/yaml,readonly", "/scf/node_modules/zod,readonly", "/scf/cache/shared,readonly"]);
     expect(args.indexOf("--entrypoint")).toBeLessThan(args.indexOf("node:22-slim"));
     expect(RUNNER_IN_CONTAINER).toBe("/scf/tools/containers/step-runner.mjs");
     for (const f of FORBIDDEN) expect(args.some((a) => a.startsWith(f))).toBe(false);
     for (const f of ["--pid", "--ipc", "-v", "--volume", "--network-alias", "--add-host", "-p", "--publish", "--dns", "--ip"]) expect(args).not.toContain(f);
     expect(pairs(args, "--network")).toEqual([NET]);
-    expect(Object.keys(MOUNTS)).toEqual(["workspace", "requests", "results", "tools", "hooks", "sharedCache", "runCache"]);
+    expect(Object.keys(MOUNTS)).toEqual(["workspace", "requests", "results", "tools", "hooks", "sharedCache", "runCache", "files", "app", "appPackage", "appYaml", "appZod"]);
   });
 
   it("puts a run id like --privileged into a name and a label, never alone", () => {
@@ -257,7 +264,7 @@ describe("checkRunMounts", () => {
   it("makes the exchange folders and the tools and hooks mounts from real folders", () => {
     const d = makeData("r5");
     const m = checkRun(d);
-    expect(m.map((x) => x.name)).toEqual(["workspace", "requests", "results", "tools", "hooks"]);
+    expect(m.map((x) => x.name)).toEqual(["workspace", "requests", "results", "tools", "hooks", "files", "app", "appPackage", "appYaml", "appZod"]);
     expect(m[1]?.host).toBe(join(realpathSync(d.runDir), "container", "requests"));
   });
 

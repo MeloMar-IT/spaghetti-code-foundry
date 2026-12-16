@@ -11,7 +11,7 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, type Listed, OBJECT_ID_RE, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs } from "./args.js";
+import { ContainerRefusal, type Listed, OBJECT_ID_RE, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs, pauseArgs, unpauseArgs, GITHUB_BOX } from "./args.js";
 import { type KeptDockerExec, keeperFileOf } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { NAME_ATTEMPTS, runNameParts, runNames } from "./names.js";
@@ -151,13 +151,13 @@ function dockerError(r: DockerResult): ContainerResponse {
 }
 
 /** The run's objects, found by the labels of this install and this run (#1512): never by a name. */
-type RunObjects = { containers: Listed[]; proxy?: Listed } | { response: ContainerResponse };
+type RunObjects = { containers: Listed[]; github: Listed[]; proxy?: Listed } | { response: ContainerResponse };
 
 async function findRun(o: ServiceOptions, st: ServiceState, runId: string): Promise<RunObjects> {
   const f = await findRunObjects(callOf(o, st), o.installId, runId);
   if ("error" in f) return { response: refuse(`docker failed: ${f.error}`) };
   const proxy = f.proxies[0];
-  return { containers: f.containers, ...(proxy ? { proxy } : {}) };
+  return { containers: f.containers, github: f.github, ...(proxy ? { proxy } : {}) };
 }
 
 /** Removes the containers that carry this install's and this run's labels, by their ids. Nothing is removed when the lookup fails (the deadline label and the sweep take over). */
@@ -167,7 +167,7 @@ async function removeLabelled(o: ServiceOptions, st: ServiceState, runId: string
     o.log(`could not look for the containers of run ${runId}`);
     return;
   }
-  for (const c of found.containers) await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+  for (const c of [...found.github, ...found.containers]) await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
 }
 
 type Found = { kind: "found"; id: string; status: string; deadline: number | undefined; exitCode: number | undefined; oomKilled: boolean } | { kind: "absent" } | { kind: "error"; response: ContainerResponse };
@@ -371,6 +371,11 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   // the run's objects, found by the labels of this install and this run (#1512): the names can differ from start to start
   const existing = await findRun(o, st, runId);
   if ("response" in existing) return existing.response;
+  // a GitHub container that an earlier process left behind goes first
+  for (const c of existing.github) {
+    const rm = await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+    if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
+  }
   const first = existing.containers[0];
   const have: Found = first ? await inspect(o, st, first.id) : { kind: "absent" };
   if (have.kind === "error") return have.response;
@@ -689,12 +694,12 @@ function forgetSteps(o: ServiceOptions, st: ServiceState, runId: string): void {
  * Starts `docker exec … step <id>` in the run's container and answers at once. The exec is NOT on the run's queue, so `status`,
  * `step`, `cancel` and `stop` still answer while the step runs. When the exec ends, the code Docker reported is stored.
  */
-async function execStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): Promise<ContainerResponse> {
+async function execStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string, github: boolean): Promise<ContainerResponse> {
   const key = stepKey(runId, stepId);
   if (st.steps.has(key) || readStepRecord(o, runId, stepId)) return refuse("this step was already started");
   const listed = await findRun(o, st, runId);
   if ("response" in listed) return listed.response;
-  const first = listed.containers[0];
+  const first = (github ? listed.github : listed.containers)[0];
   if (!first) return refuse("the run container is not running");
   const found = await inspect(o, st, first.id);
   if (found.kind === "error") return found.response;
@@ -772,13 +777,13 @@ function stepState(o: ServiceOptions, st: ServiceState, runId: string, stepId: s
 }
 
 /** Asks the container to stop one step: the runner's `cancel` mode ends its process group. Also for a step that an earlier service started (its record says running). */
-async function cancelStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string): Promise<ContainerResponse> {
+async function cancelStep(o: ServiceOptions, st: ServiceState, runId: string, stepId: string, github: boolean): Promise<ContainerResponse> {
   const live = st.steps.get(stepKey(runId, stepId));
   if (live?.finished !== undefined) return ok();
   if (!live && readStepRecord(o, runId, stepId)?.state !== "running") return ok();
   const listed = await findRun(o, st, runId);
   if ("response" in listed) return listed.response;
-  const first = listed.containers[0];
+  const first = (github ? listed.github : listed.containers)[0];
   if (!first) return refuse("the run container is not running");
   const r = await run(st, o, stepCancelArgs(first.id, stepId, o.uid ?? 0, o.gid ?? 0), OP_TIMEOUT_MS);
   return r.code === 0 && !r.timedOut ? ok() : refuse("the step could not be told to stop");
@@ -787,7 +792,7 @@ async function cancelStep(o: ServiceOptions, st: ServiceState, runId: string, st
 async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
   const listed = await findRun(o, st, runId);
   if ("response" in listed) return listed.response;
-  for (const c of listed.containers) {
+  for (const c of [...listed.github, ...listed.containers]) {
     const r = await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
     // the timer stays armed until Docker confirms the removal: a failed removal is still enforced by expiry
     if (r.code !== 0 || r.timedOut) return dockerError(r);
@@ -797,6 +802,79 @@ async function stop(o: ServiceOptions, st: ServiceState, runId: string): Promise
   cacheOf(o, st).release(runId);
   await dropNetwork(o, st, runId);
   o.onEvent?.({ kind: "stopped", runId });
+  return { ok: true, state: "stopped" };
+}
+
+/**
+ * The GitHub container of a run (#1522): the run container is paused, and a second one starts on the run's network with the
+ * same workspace, the run's files and exchange folders of its own. It gets no AI sign-in, no package cache and no Docker, and it
+ * uses the image the run container uses. It is for one step, which signs in to the repository; `github-stop` removes it.
+ */
+async function githubStart(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
+  const runDir = runDirOf(o.runsDir, runId);
+  if (!runDir) return refuse("no such run");
+  // a step that still runs in the run container would stand still with it
+  for (const [k, step] of st.steps) if (k.startsWith(`${runId}/`) && step.finished === undefined) return refuse("another step of the run is still running");
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  const first = listed.containers[0];
+  const have: Found = first ? await inspect(o, st, first.id) : { kind: "absent" };
+  if (have.kind === "error") return have.response;
+  if (have.kind !== "found" || (have.status !== "running" && have.status !== "paused")) return refuse("the run container is not running");
+  for (const c of listed.github) {
+    const rm = await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+    if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
+  }
+  const hooksDir = o.hooksDir ?? join(o.dataDir, "hooks");
+  const mounts = checkRunMounts({ runDir, dataDir: o.dataDir, runsDir: o.runsDir, runId, toolsDir: o.toolsDir ?? TOOLS_FOLDER, hooksDir, github: true });
+  const image = await usedImageId(o, st, have.id);
+  if (image === undefined) return refuse("the image of the run container could not be read");
+  const cfg = o.config();
+  if (have.status !== "paused") {
+    const paused = await run(st, o, pauseArgs(have.id), OP_TIMEOUT_MS);
+    if (paused.code !== 0 || paused.timedOut) return dockerError(paused);
+  }
+  const names = runNames(o.installId, runId, runNameParts(runDir), 0);
+  // the run's network carries the name of the run container, which may have a later ending than the first
+  const network = first!.name;
+  const args = startArgs({
+    installId: o.installId,
+    runId,
+    names: { ...names, container: network, network, proxy: `${network}-proxy` },
+    image,
+    uid: o.uid ?? 0,
+    gid: o.gid ?? 0,
+    limits: { memoryMb: cfg.memory_mb, cpus: cfg.cpus, maxMinutes: cfg.max_minutes },
+    deadline: have.deadline ?? (o.now ?? Date.now)() + cfg.max_minutes * (o.minuteMs ?? 60_000),
+    mounts,
+    github: true,
+  });
+  const r = await run(st, o, args, START_TIMEOUT_MS);
+  if (r.code !== 0 || r.timedOut) {
+    await githubStop(o, st, runId);
+    return dockerError(r);
+  }
+  o.log(`started the GitHub container of run ${runId}`);
+  return { ok: true, state: "running" };
+}
+
+/** Removes the GitHub container, and only when it is gone lets the run container go on. */
+async function githubStop(o: ServiceOptions, st: ServiceState, runId: string): Promise<ContainerResponse> {
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  for (const c of listed.github) {
+    const rm = await run(st, o, stopArgs(c.id), OP_TIMEOUT_MS);
+    if (rm.code !== 0 || rm.timedOut) return dockerError(rm);
+  }
+  const first = listed.containers[0];
+  if (first) {
+    const have = await inspect(o, st, first.id);
+    if (have.kind === "error") return have.response;
+    if (have.kind === "found" && have.status === "paused") {
+      const r = await run(st, o, unpauseArgs(have.id), OP_TIMEOUT_MS);
+      if (r.code !== 0 || r.timedOut) return dockerError(r);
+    }
+  }
   return { ok: true, state: "stopped" };
 }
 
@@ -844,16 +922,20 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
       return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools, req.repoImage));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
+    case "github-start":
+      return enqueue(st, req.runId, () => githubStart(o, st, req.runId));
+    case "github-stop":
+      return enqueue(st, req.runId, () => githubStop(o, st, req.runId));
     case "status":
       return enqueue(st, req.runId, () => status(o, st, req.runId));
     case "logs":
       return enqueue(st, req.runId, () => logs(o, st, req.runId, req.lines));
     case "exec":
-      return enqueue(st, req.runId, () => execStep(o, st, req.runId, req.stepId));
+      return enqueue(st, req.runId, () => execStep(o, st, req.runId, req.stepId, req.github === true));
     case "step":
       return stepState(o, st, req.runId, req.stepId);
     case "cancel":
-      return enqueue(st, req.runId, () => cancelStep(o, st, req.runId, req.stepId));
+      return enqueue(st, req.runId, () => cancelStep(o, st, req.runId, req.stepId, req.github === true));
     default: {
       const never: never = req;
       return never;
@@ -864,14 +946,16 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
 /** Removes `<run folder>/container` (it may hold a step request with secrets). Never follows a link; failures are logged. */
 function removeExchangeFolder(o: ServiceOptions, runId: string): void {
   for (const dir of runDirCandidates(o.runsDir, runId)) {
-    const folder = join(dir, "container");
-    try {
-      if (!lstatSync(dir).isDirectory()) continue;
-      if (!lstatSync(folder).isDirectory()) continue; // missing, or a link: never followed
-      rmSync(folder, { recursive: true, force: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
-      o.log(`could not remove the container folder of run ${runId}`);
+    for (const name of ["container", GITHUB_BOX]) {
+      const folder = join(dir, name);
+      try {
+        if (!lstatSync(dir).isDirectory()) continue;
+        if (!lstatSync(folder).isDirectory()) continue; // missing, or a link: never followed
+        rmSync(folder, { recursive: true, force: true });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+        o.log(`could not remove the container folder of run ${runId}`);
+      }
     }
   }
 }
@@ -887,7 +971,8 @@ async function sweepOne(o: ServiceOptions, st: ServiceState, runId: string, ref:
   // a run that a restart interrupted and that has a step going on in its container is waiting for its resume (#1467): it counts as active
   const driven = runIsDriven(o.runsDir, runId) || runAwaitsResume(o.runsDir, runId);
   if (driven) {
-    if (found.status === "running") {
+    // paused: a step is running in its GitHub container (#1522)
+    if (found.status === "running" || found.status === "paused") {
       // the deadline of the label stays; one that is past (or missing) makes the timer fire at once and remove it, with retries
       if (runState(st, runId).armedId !== found.id) arm(o, st, runId, found.id, found.deadline ?? now);
       keep.add(runId);
@@ -931,6 +1016,19 @@ export async function sweepContainers(o: ServiceOptions, st: ServiceState, atSta
   const all = parseListed(list.stdout);
   // a proxy (role `egress`, #1468) is not a run container: it is dealt with by the network sweep below
   const proxyRuns = all.filter((l) => l.role === "egress").map((l) => l.runId);
+  // a GitHub container of a run that nothing drives any more holds a sign-in: it goes first (#1522)
+  for (const g of all.filter((l) => l.role === "github")) {
+    await enqueue(st, g.runId, async () => {
+      if (runIsDriven(o.runsDir, g.runId)) return ok();
+      removeExchangeFolder(o, g.runId); // it may hold a request with the sign-in
+      const rm = await run(st, o, stopArgs(g.id), OP_TIMEOUT_MS);
+      if (rm.code !== 0 || rm.timedOut) {
+        keep.add(g.runId);
+        o.log(`could not remove the GitHub container of run ${g.runId}`);
+      }
+      return ok();
+    }, true);
+  }
   const targets = all.filter((l) => l.role === "run");
   // a bounded pool: at most SWEEP_PARALLEL checks (and docker calls) at once; each still waits for its run's queue
   let next = 0;

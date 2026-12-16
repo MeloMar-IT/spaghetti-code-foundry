@@ -156,6 +156,14 @@ export function memoryDocker(): MemoryDocker {
         case "exec":
           // `docker exec -i … credentials`: fails when the container is not there (an id or a name)
           return boxOf(args[args.indexOf("--user") + 2] ?? "") ? ok() : fails("Error: No such container");
+        case "pause":
+        case "unpause": {
+          const box = boxOf(last)?.[1];
+          if (!box) return fails(`Error: No such container: ${last}`);
+          if (box.status !== (cmd === "pause" ? "running" : "paused")) return fails(`Error response from daemon: container is ${box.status}`);
+          box.status = cmd === "pause" ? "paused" : "running";
+          return ok(`${last}\n`);
+        }
         case "rm": {
           const hit = boxOf(last);
           if (!hit) return fails(`Error: No such container: ${last}`);
@@ -323,6 +331,7 @@ export function addRun(h: { data: string }, runId: string, run: object = {}): st
   const dir = join(h.data, "runs", runId);
   mkdirSync(join(dir, "workspace"), { recursive: true });
   for (const sub of ["requests", "results"]) mkdirSync(join(dir, "container", sub), { recursive: true });
+  mkdirSync(join(dir, "files"), { recursive: true });
   writeFileSync(join(dir, "run.json"), JSON.stringify(run));
   return dir;
 }
@@ -347,6 +356,7 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
   mkdirSync(join(runDir, "workspace"), { recursive: true });
   // the exchange folders the engine makes before it asks for a start, and the tools and hooks folders of the mounts
   for (const sub of ["requests", "results"]) mkdirSync(join(runDir, "container", sub), { recursive: true });
+  mkdirSync(join(runDir, "files"), { recursive: true });
   const toolsDir = join(root, `t${seq - 1}`, "tools");
   mkdirSync(toolsDir, { recursive: true });
   writeFileSync(join(runDir, "run.json"), "{}");

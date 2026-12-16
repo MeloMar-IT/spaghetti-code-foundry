@@ -2,7 +2,7 @@
 // 7 days, the repository builds its reliability work (bug stories, stories of a reliability epic) before feature stories and
 // starts no new feature story while such work waits. Pure rules here; the small record of the state is in budget-record.ts.
 import { epicOf, isTrackingEpic } from "../queue/issue-list.js";
-import { computeReliability, type ReliabilityInput, type ReliabilitySettings, type TargetId, type TargetResult } from "./targets.js";
+import { budgetOf as targetBudget, computeReliability, type ReliabilityInput, type ReliabilitySettings, type TargetId, type TargetResult } from "./targets.js";
 
 /** The window the budget is judged over. */
 export const BUDGET_DAYS = 7;
@@ -61,6 +61,82 @@ export function lowTargets(results: readonly TargetResult[], share: number = LOW
   return out;
 }
 
+/** The short window of the burn check (#1520): the last day. */
+export const BURN_DAYS = 1;
+/** The share of the 7-day budget that, used within `BURN_DAYS`, is a fast burn (#1520). */
+export const BURN_SHARE = 0.25;
+/** The fewest bad events (or minutes) in the last day that count as a burn. */
+export const BURN_MIN_BAD = 2;
+
+/** A target that used at least `BURN_SHARE` of its 7-day budget in the last day and is not yet low (#1520). */
+export interface BurningTarget {
+  id: TargetId;
+  label: string;
+  counts: TargetResult["counts"];
+  /** Bad events (or minutes) in the last day. */
+  usedDay: number;
+  /** Bad events (or minutes) in 7 days. */
+  used: number;
+  allowed: number;
+  left: number;
+}
+
+/**
+ * The targets that burn their 7-day budget fast: at least `share` of it used in the last day, not yet low or spent (those are
+ * left to `lowTargets`). Needs the 1-day window in `results`. Releases are not judged: they date at the time they were seen,
+ * and turn bad only after the release limit, which is past a one-day window.
+ */
+export function burningTargets(results: readonly TargetResult[], share: number = BURN_SHARE): BurningTarget[] {
+  const out: BurningTarget[] = [];
+  for (const t of results) {
+    if (t.id === "release_installed") continue;
+    const week = t.windows.find((x) => x.days === BUDGET_DAYS);
+    const day = t.windows.find((x) => x.days === BURN_DAYS);
+    if (!week || !day || !week.counted || week.budget.allowed <= 0 || week.budget.left <= 0) continue;
+    if (week.budget.used >= LOW_SHARE * week.budget.allowed) continue;
+    if (day.bad < BURN_MIN_BAD || day.bad < share * week.budget.allowed) continue;
+    out.push({ id: t.id, label: t.label, counts: t.counts, usedDay: day.bad, used: week.budget.used, allowed: week.budget.allowed, left: week.budget.left });
+  }
+  return out;
+}
+
+/** The share of the 7-day budget used in the last day, in whole percent. */
+export function burnPercent(t: Pick<BurningTarget, "usedDay" | "allowed">): number {
+  return t.allowed > 0 ? Math.round((t.usedDay / t.allowed) * 100) : 100;
+}
+
+/** How many days the rest of the budget lasts at the pace of the last day (1 decimal; 0 when nothing was used). */
+export function daysLeft(t: Pick<BurningTarget, "usedDay" | "left">): number {
+  return t.usedDay > 0 ? Math.round((t.left / t.usedDay) * 10) / 10 : 0;
+}
+
+/** A target where one more bad event would use up the 7-day budget, while less than `LOW_SHARE` of it is used (#1527). */
+export interface EdgeTarget {
+  id: TargetId;
+  label: string;
+  counts: TargetResult["counts"];
+  used: number;
+  allowed: number;
+  left: number;
+}
+
+/**
+ * The targets one bad event from a used-up budget that are not yet low. A new bad event is also counted, so it raises what is
+ * allowed: the budget is worked out with it. Targets counted in minutes have no single next event and are not judged.
+ */
+export function edgeTargets(results: readonly TargetResult[]): EdgeTarget[] {
+  const out: EdgeTarget[] = [];
+  for (const t of results) {
+    if (t.counts === "minutes") continue;
+    const w = t.windows.find((x) => x.days === BUDGET_DAYS);
+    if (!w || !w.counted || w.bad < 1 || w.budget.left <= 0) continue;
+    if (w.budget.used >= LOW_SHARE * w.budget.allowed) continue;
+    if (targetBudget(t.objective, w.bad + 1, w.counted + 1).left > 0) continue;
+    out.push({ id: t.id, label: t.label, counts: t.counts, used: w.budget.used, allowed: w.budget.allowed, left: w.budget.left });
+  }
+  return out;
+}
+
 /** Waits for `p`, but rejects as soon as `signal` is aborted, so a request that never answers does not hold its caller (#1274). */
 export function untilAborted<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return p;
@@ -115,6 +191,16 @@ export function lowText(t: LowTarget): string {
   return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${usedPercent(t)}% used`;
 }
 
+/** One burning target in words. */
+export function burnText(t: BurningTarget): string {
+  return `${t.label}: ${num(t.usedDay)} bad ${countWord(t)} in the last 24 hours, ${num(t.used)} in 7 days, ${num(t.allowed)} allowed in 7 days, ${burnPercent(t)}% of the budget used in one day`;
+}
+
+/** One target at the edge in words. */
+export function edgeText(t: EdgeTarget): string {
+  return `${t.label}: ${num(t.used)} bad ${countWord(t)} in 7 days, ${num(t.allowed)} allowed, ${num(t.left)} left; one more bad one uses up the budget`;
+}
+
 /** The notice for the owner: which target, by how much, and what is built first now. */
 export function noticeText(repo: string, targets: readonly SpentTarget[]): string {
   return `${repo} has used the error budget of ${targets.map(spentText).join("; ")}. Bug stories and stories of a reliability epic go first now, and no new feature story starts while they wait.`;
@@ -165,6 +251,10 @@ export interface RepoBudget {
   notice?: string;
   /** Targets that used at least LOW_SHARE of their 7-day budget, or all of it (#1274). */
   low?: LowTarget[];
+  /** Targets that used at least BURN_SHARE of their 7-day budget in the last day, not yet low (#1520). */
+  burning?: BurningTarget[];
+  /** Targets one bad event from a used-up budget, not yet low (#1527). */
+  edge?: EdgeTarget[];
   /** Targets whose records could not be read in full: that such a target is not in `low` says nothing (#1274). */
   unknown?: TargetId[];
   /** When the records were read (ISO); a later answer is newer (#1274). */

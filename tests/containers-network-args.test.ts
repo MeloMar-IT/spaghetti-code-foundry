@@ -21,7 +21,7 @@ const NET = NAMES.container;
 function mounts(): CheckedMount[] {
   const data = join(root, "data");
   const runDir = join(data, "runs", "r1");
-  for (const sub of ["workspace", "container/requests", "container/results"]) mkdirSync(join(runDir, sub), { recursive: true });
+  for (const sub of ["workspace", "container/requests", "container/results", "files"]) mkdirSync(join(runDir, sub), { recursive: true });
   writeFileSync(join(runDir, "run.json"), "{}");
   mkdirSync(join(root, "tools"), { recursive: true });
   mkdirSync(join(data, "hooks"), { recursive: true });
