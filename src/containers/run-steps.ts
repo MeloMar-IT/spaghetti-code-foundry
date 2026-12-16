@@ -11,6 +11,7 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { proxyEnv } from "../engine/egress.js";
 import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS } from "./args.js";
 import { containerRequest } from "./client.js";
+import { giveRunFiles, loadState, prepareRunFiles, takeRunFiles, type RunFilesState } from "./run-files.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
 import { IMAGE_MISSING_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED, VERSION_MISMATCH_ERROR, releaseVersion, shortImageId } from "./run-image.js";
@@ -100,6 +101,8 @@ export interface StepContainer {
    * on the server is involved.
    */
   readonly codexHome?: { readonly push: boolean };
+  /** What the run folder and `<run>/files` looked like when they were last made the same (#1522). */
+  readonly files?: RunFilesState;
 }
 
 /** The clean Codex folder of a Codex step in a run container (the runner has the same path). */
@@ -273,6 +276,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   const resultsDir = join(box(runDir), "results");
   mkdirSync(requestsDir, { recursive: true, mode: 0o700 });
   mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
+  prepareRunFiles(runDir);
   const began = Date.now();
   const undo = async (): Promise<void> => {
     delete summary.containerStep;
@@ -368,7 +372,15 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
       ...hosts(workspace).map((host) => ({ host, target: MOUNTS.workspace.target })),
       ...hosts(tools).map((host) => ({ host, target: MOUNTS.tools.target })),
       ...hosts(hooks).map((host) => ({ host, target: MOUNTS.hooks.target })),
+      // the run folder is the files folder in the container (#1522); the workspace above is the longer path and wins
+      ...hosts(runDir).flatMap((host) => [
+        { host, target: MOUNTS.files.target },
+        // flows name two folders of the data folder from the run folder; a container has its own, gone with it
+        { host: `${host}/../../test-slots`, target: "/tmp/scf-test-slots" },
+        { host: `${host}/../../tested-v2`, target: "/tmp/scf-tested" },
+      ]),
     ],
+    files: loadState(runDir),
     relayScript: join(tools, "containers", "step-runner.mjs"),
     client,
     // only tests give a short poll: the steps then follow the service as fast as the start did
@@ -481,6 +493,14 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
   if (c.commands === "name" && cmd.startsWith("/") && !cmd.startsWith("/work/") && !cmd.startsWith("/scf/") && !SYSTEM_PATH.test(cmd)) cmd = basename(cmd);
   return { v: REQUEST_VERSION, id, cmd, args: o.args.map((a) => mapText(c, a)), cwd: mapCwd(c, o.cwd), env, stdin: mapText(c, o.stdin), ...(Object.keys(credentials).length > 0 ? { credentials } : {}), ...(c.codexHome ? { codexHome: { push: c.codexHome.push } } : {}) };
 }
+
+/** The step's files of the run folder go into the container's folder before a step, and come back after it (#1522). */
+export const giveStepFiles = (c: StepContainer): void => {
+  if (c.files) giveRunFiles(c.runDir, c.files);
+};
+export const takeStepFiles = (c: StepContainer): void => {
+  if (c.files) takeRunFiles(c.runDir, c.files);
+};
 
 /** Writes the request (mode 0600, temp file then rename) and returns its id. The relay removes it when the step has started. */
 export function writeStepRequest(c: StepContainer, o: StepRequestInput): string {
