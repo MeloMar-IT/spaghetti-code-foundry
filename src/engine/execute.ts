@@ -14,7 +14,7 @@ import { refusedCommandReason } from "../agents/command-allow.js";
 import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
-import { containerStepRefusal, type StepContainer } from "../containers/run-steps.js";
+import { containerStepRefusal, runsTests, withTestLimits, type StepContainer } from "../containers/run-steps.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
 import { conflictTreeRepair, developLoopRepair, hotfixMergeRepair, recordRepair, releaseHeldRepairs, repairRecorded, testValuesRepair } from "../monitor/repair-log.js";
@@ -742,7 +742,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         if (engine.container && tokenAccess) {
           safeGitEnv(stepEnvVars);
           r = await inGithubContainer(engine.container, { repoUrl: tokenAccess.url, signal: engine.signal, log: engine.log }, (box) => runShell({ ...command, env: stepEnvVars, container: box }));
-        } else r = await runShell(command);
+        } else r = await withTestLimits(engine.container, runsTests(step), engine.log, () => runShell(command));
       } catch (e) {
         thrown = e;
       } finally {
