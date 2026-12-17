@@ -89,6 +89,8 @@ export interface ProcessOptions {
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 export const NICE = "/usr/bin/nice";
 export const TASKPOLICY = "/usr/sbin/taskpolicy";
+/** Linux: the disk priority of a process (util-linux). */
+export const IONICE = "/usr/bin/ionice";
 
 /** How much of the machine a run process may take (setting `governor.priority`). */
 export type RunPriority = "normal" | "low" | "background";
@@ -97,13 +99,15 @@ export type RunPriority = "normal" | "low" | "background";
 export interface PriorityMachine {
   nice: boolean;
   taskpolicy: boolean;
+  /** `ionice` works here (Linux). Absent: no. */
+  ionice?: boolean;
   /** Nice value of this process. */
   current: number;
 }
 
 const PRIORITIES = {
-  low: { nice: 5, qos: "utility" },
-  background: { nice: 15, qos: "background" },
+  low: { nice: 5, qos: "utility", io: ["-c", "2", "-n", "7"] },
+  background: { nice: 15, qos: "background", io: ["-c", "3"] },
 } as const;
 
 const toolTrials = new Map<string, Promise<boolean>>();
@@ -134,8 +138,13 @@ function niceValue(): number {
 
 /** Which wrapper tools work here (trial runs without blocking the event loop, cached) and the nice value of this process. */
 export async function priorityMachine(): Promise<PriorityMachine> {
-  const [nice, taskpolicy] = await Promise.all([toolWorks(NICE, ["-n", "1", "/usr/bin/true"]), toolWorks(TASKPOLICY, ["-c", "utility", "/usr/bin/true"])]);
-  return { nice, taskpolicy, current: niceValue() };
+  const linux = process.platform === "linux";
+  const [nice, taskpolicy, ionice] = await Promise.all([
+    toolWorks(NICE, ["-n", "1", "/usr/bin/true"]),
+    linux ? Promise.resolve(false) : toolWorks(TASKPOLICY, ["-c", "utility", "/usr/bin/true"]),
+    linux ? toolWorks(IONICE, ["-c", "3", "/usr/bin/true"]) : Promise.resolve(false),
+  ]);
+  return { nice, taskpolicy, ...(ionice ? { ionice } : {}), current: niceValue() };
 }
 
 /** The command words in front of the real command for this priority; none for normal or when no tool works. */
@@ -143,6 +152,7 @@ export function priorityPrefix(priority: RunPriority | undefined, machine: Prior
   if (!priority || priority === "normal") return [];
   const want = PRIORITIES[priority];
   const prefix: string[] = [];
+  if (machine.ionice) prefix.push(IONICE, ...want.io);
   // nice adds to the current value; the target is absolute and a priority is never raised
   const delta = want.nice - machine.current;
   if (machine.nice && delta > 0) prefix.push(NICE, "-n", String(delta));
