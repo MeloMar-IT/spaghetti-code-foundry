@@ -45,7 +45,7 @@ For the server in Docker (built from the code, so it needs no published image), 
 sh install.sh --mode docker --run-containers
 ```
 
-`--service` keeps the Foundry running after you log out (a login agent on a Mac, a systemd user service on Linux). `--port` and `--dir` change the port and the folder. `sh install.sh --help` lists every option.
+`--service` keeps the Foundry running after you log out and installs its helper timers (login agents on a Mac, systemd user units on Linux). `--port` and `--dir` change the port and the folder. `sh install.sh --help` lists every option.
 
 ## After the install
 

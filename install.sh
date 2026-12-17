@@ -120,6 +120,9 @@ mac|linux)
   if [ "$SERVICE" = 1 ]; then
     say "keeping the Foundry running"
     if [ "$DRY" = 1 ]; then printf '    $ %s service install\n' "$SCF"; else "$SCF" service install || say "scf service install did not work on this system; start it yourself with: scf serve"; fi
+    for h in governor digest housekeeping watchdog; do
+      if [ "$DRY" = 1 ]; then printf '    $ %s %s install\n' "$SCF" "$h"; else "$SCF" "$h" install >/dev/null 2>&1 || say "scf $h install did not work; run it yourself later"; fi
+    done
   fi
   say "done"
   cat <<N

@@ -91,7 +91,7 @@ sh install.sh --mode docker # the server in Docker, built from the code
 sh install.sh --mode docker --run-containers   # and every run in its own container
 ```
 
-`--service` keeps the Foundry running (login agent on a Mac, systemd user service on Linux). `sh install.sh --help` lists every option. The longer way, by hand:
+`--service` keeps the Foundry running and installs its helper timers (login agents on a Mac, systemd user units on Linux). `sh install.sh --help` lists every option. The longer way, by hand:
 
 ```bash
 git clone https://github.com/MeloMar-IT/spaghetti-code-foundry.git
