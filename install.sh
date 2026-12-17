@@ -69,10 +69,10 @@ esac
 need() { have "$1" || die "$1 is missing. $2"; }
 node_ok() {
   have node && have npm || return 1
-  [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 22 ]
+  [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]
 }
 need_node() {
-  node_ok || die "Node.js 22 or newer and npm are needed. $( [ "$OS" = Darwin ] && echo 'Mac: brew install node@22' || echo 'Linux: https://nodejs.org/en/download (or your distribution'"'"'s NodeSource package)')"
+  node_ok || die "Node.js 20 or newer and npm are needed. $( [ "$OS" = Darwin ] && echo 'Mac: brew install node@22' || echo 'Linux: https://nodejs.org/en/download (or your distribution'"'"'s NodeSource package)')"
 }
 
 say "Spaghetti Code Foundry installer: mode $MODE, ref $REF, folder $DIR"
@@ -120,6 +120,9 @@ mac|linux)
   if [ "$SERVICE" = 1 ]; then
     say "keeping the Foundry running"
     if [ "$DRY" = 1 ]; then printf '    $ %s service install\n' "$SCF"; else "$SCF" service install || say "scf service install did not work on this system; start it yourself with: scf serve"; fi
+    for h in governor digest housekeeping watchdog; do
+      if [ "$DRY" = 1 ]; then printf '    $ %s %s install\n' "$SCF" "$h"; else "$SCF" "$h" install >/dev/null 2>&1 || say "scf $h install did not work; run it yourself later"; fi
+    done
   fi
   say "done"
   cat <<N
