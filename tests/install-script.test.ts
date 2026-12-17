@@ -1,6 +1,6 @@
 // install.sh: the installer for a Mac, a Linux machine and the server in Docker. Only dry runs: nothing is installed in a test.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,19 +9,33 @@ const SCRIPT = new URL("../install.sh", import.meta.url).pathname;
 const dirs: string[] = [];
 afterEach(() => { while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true }); });
 
+/** The system tools the script uses on its way: linked into the fake folder, so that a docker or node of the machine is never found. */
+const BASICS = ["uname", "dirname", "readlink", "mkdir", "ln", "chmod", "cat", "grep", "head", "sed", "id", "sleep", "rm", "tr", "cut", "printf", "date", "sh"];
+const which = (name: string): string | undefined => {
+  for (const d of ["/usr/bin", "/bin", "/usr/local/bin"]) {
+    const r = spawnSync("test", ["-x", `${d}/${name}`]);
+    if (r.status === 0) return `${d}/${name}`;
+  }
+  return undefined;
+};
+
 /** Runs the installer with a clean environment. `bin` holds fake programs (name -> script text). */
 function sh(args: string[], bin: Record<string, string> = {}): { code: number; out: string; err: string } {
   const root = mkdtempSync(join(tmpdir(), "scf-install-"));
   dirs.push(root);
   const fake = join(root, "bin");
   mkdirSync(fake);
+  for (const name of BASICS) {
+    const path = which(name);
+    if (path && !(name in bin)) symlinkSync(path, join(fake, name));
+  }
   for (const [name, text] of Object.entries(bin)) {
     writeFileSync(join(fake, name), `#!/bin/sh\n${text}\n`);
     chmodSync(join(fake, name), 0o755);
   }
   const r = spawnSync("/bin/sh", [SCRIPT, ...args], {
     encoding: "utf8",
-    env: { PATH: `${fake}:/usr/bin:/bin`, HOME: root },
+    env: { PATH: fake, HOME: root },
   });
   return { code: r.status ?? -1, out: r.stdout, err: r.stderr };
 }
