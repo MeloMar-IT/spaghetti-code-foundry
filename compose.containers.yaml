@@ -1,0 +1,20 @@
+# Run containers for the Compose server. The container service runs on this computer (`scf containers --tcp 127.0.0.1:4780`),
+# the server in Compose reaches it over TCP and shares the data folder with it. See docs/USER_GUIDE.md, chapter 16.
+#   docker compose -f compose.yaml -f compose.containers.yaml up -d
+# Needs in .env: SCF_DATA (the data folder of the service, an absolute path) and, on Linux, SCF_UID and SCF_GID (your ids: id -u, id -g).
+services:
+  scf:
+    # The same user as the service on the host, so both can write the run folders.
+    user: "${SCF_UID:-1000}:${SCF_GID:-1000}"
+    environment:
+      SCF_CONTAINERS_URL: tcp://host.docker.internal:${SCF_CONTAINERS_PORT:-4780}
+      SCF_CONTAINERS_TOKEN_FILE: /run/secrets/scf-containers-token
+    # Docker Desktop has this name already; on Linux it is the host gateway.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    secrets:
+      - scf-containers-token
+secrets:
+  scf-containers-token:
+    # Made by the service on its first start (mode 0600) in the data folder.
+    file: ${SCF_DATA:?set SCF_DATA in .env to the data folder of the container service}/containers/token

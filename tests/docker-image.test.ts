@@ -124,7 +124,8 @@ describe("compose.yaml", () => {
   it("has one service with one volume at /data", () => {
     expect(Object.keys(compose.services)).toHaveLength(1);
     expect(svc?.volumes).toHaveLength(1);
-    const [name, target] = (svc?.volumes[0] ?? "").split(":");
+    // `${SCF_DATA:-scf-data}`: the named volume unless SCF_DATA (a folder, for run containers) is set
+    const [name, target] = (svc?.volumes[0] ?? "").replace("${SCF_DATA:-", "").replace("}", "").split(":");
     expect(target).toBe("/data");
     expect(Object.keys(compose.volumes)).toContain(name);
   });
