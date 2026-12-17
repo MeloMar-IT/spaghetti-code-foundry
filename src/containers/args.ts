@@ -449,6 +449,8 @@ export function startArgs(o: {
   if (o.mounts.length !== wanted.length) throw new ContainerRefusal("a mount that is not known");
   const mounts = o.mounts.flatMap((m) => ["--mount", mountText(m)]);
   const home = HOME_IN_CONTAINER;
+  // A quarter of the memory limit (what a tmpfs holds counts as memory), at least 256 MB, at most 2 GB: a test run of a big repository fills 256 MB.
+  const tmpMb = Math.min(2048, Math.max(256, Math.floor(memoryMb / 4)));
   const args = [
     "run", "-d", "--init", "--name", o.github ? checkObjectName(`${name}-github`) : name,
     "--label", `scf.install=${o.installId}`,
@@ -459,8 +461,9 @@ export function startArgs(o: {
     "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges",
     "--read-only",
-    "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m,mode=1777",
-    "--tmpfs", `${home}:rw,nosuid,nodev,size=256m,mode=0700,uid=${o.uid},gid=${o.gid}`,
+    // Docker makes a tmpfs noexec unless told not to. Builds and tests write programs to /tmp and HOME and run them.
+    "--tmpfs", `/tmp:rw,exec,nosuid,nodev,size=${tmpMb}m,mode=1777`,
+    "--tmpfs", `${home}:rw,exec,nosuid,nodev,size=256m,mode=0700,uid=${o.uid},gid=${o.gid}`,
     "--tmpfs", `${SECRETS_IN_CONTAINER}:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=${o.uid},gid=${o.gid}`,
     "-e", `HOME=${home}`,
     "--memory", `${memoryMb}m`,

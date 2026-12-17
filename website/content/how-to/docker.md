@@ -7,7 +7,7 @@ group: "Configure and extend"
 time: "PT30M"
 ---
 
-This page is for admins. Docker can be used in two ways, and they do not combine: **run containers** (each run gets its own container, shared by all its steps, started by a service on the host) and **the server in Docker** (the Foundry itself runs in a container, started with Compose). In Compose, `scf containers` refuses to start: "The container service needs a server that runs on the host. It is not available when the Foundry runs in its own container (Compose)." When you are done, you know which one you need and how to set it up.
+This page is for admins. Docker can be used in two ways: **run containers** (each run gets its own container, shared by all its steps, started by a service on the host) and **the server in Docker** (the Foundry itself runs in a container, started with Compose). In Compose, `scf containers` refuses to start: "The container service needs a server that runs on the host. It is not available when the Foundry runs in its own container (Compose). Run it on the host with `scf containers --tcp host:port` and set SCF_CONTAINERS_URL for the Foundry in the container." To use both together, see "Run containers for a server in a container (TCP)" in the user guide. When you are done, you know which one you need and how to set it up.
 
 ## Two ways to use Docker
 

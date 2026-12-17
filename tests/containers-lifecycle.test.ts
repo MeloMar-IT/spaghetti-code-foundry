@@ -297,6 +297,38 @@ describe("scf containers", () => {
     expect(out.at(-1)).toMatch(/Windows/);
   });
 
+  it("refuses an address for --tcp that is not valid, and a lone --tcp", async () => {
+    for (const args of [["--tcp"], ["--tcp", "0.0.0.0:4780"], ["--tcp", "nonsense"], ["--tcp", "127.0.0.1:4780", "x"]]) expect(await containersCommand(args, io, { env: {}, uid: 501, home: home() }), args.join(" ")).toBe(2);
+  });
+
+  it("with --tcp makes the token file once (mode 0600), listens for it, and stops on SIGINT", async () => {
+    const h = home();
+    const port = await new Promise<number>((resolve) => {
+      const s = createServer();
+      s.listen(0, "127.0.0.1", () => {
+        const p = (s.address() as { port: number }).port;
+        s.close(() => resolve(p));
+      });
+    });
+    const before = out.length;
+    const done = containersCommand(["--tcp", `127.0.0.1:${port}`], io, { env: {}, uid: 501, home: h, docker: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }) });
+    for (let i = 0; i < 200 && !out.slice(before).some((l) => /also listens/.test(l)); i++) await new Promise((r) => setTimeout(r, 25));
+    const file = join(h, "containers", "token");
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    const token = readFileSync(file, "utf8").trim();
+    expect(token).toMatch(/^[0-9a-f]{64}$/);
+    expect(out.slice(before).join("\n")).not.toContain(token);
+    expect(await containerRequest({ host: "127.0.0.1", port, token }, { op: "status", runId: "r1" })).toEqual({ ok: true, state: "absent" });
+    process.emit("SIGINT");
+    expect(await done).toBe(0);
+    // a second start keeps the token
+    const again = containersCommand(["--tcp", `127.0.0.1:${port}`], io, { env: {}, uid: 501, home: h, docker: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }) });
+    for (let i = 0; i < 200 && !out.slice(before).filter((l) => /also listens/.test(l))[1]; i++) await new Promise((r) => setTimeout(r, 25));
+    expect(readFileSync(file, "utf8").trim()).toBe(token);
+    process.emit("SIGINT");
+    expect(await again).toBe(0);
+  });
+
   it("refuses when the install record cannot be read, and makes no folder", async () => {
     const h = home();
     writeFileSync(join(h, "install.json"), "not json");

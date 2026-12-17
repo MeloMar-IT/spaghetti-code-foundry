@@ -411,7 +411,8 @@ calls it yet, so runs behave as before. Epic #1238 splits the rest into later pa
     other runs and the Docker socket are never mounted. A missing workspace is refused, so Docker never creates an
     empty folder on the host;
   - runs as the user of the service (`--user uid:gid`; root is refused), with `--cap-drop ALL`,
-    `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`);
+    `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`), both
+    with `exec`: Docker's default is `noexec`, and builds and tests write programs there and run them; `/tmp` is a quarter of the memory limit (256 MB to 2 GB);
   - has the labels `scf.install=<install id>`, `scf.run=<run id>` and `scf.deadline=<unix ms>`, and the name
     a readable name (`src/containers/names.ts`): `scf-<repository>-<story>-<ending>`, or `scf-<flow>-<ending>` without a
     story (`scf-run-<ending>` when the flow has no usable name). The ending is the first 6 hex characters of SHA-256 over
@@ -866,7 +867,8 @@ The images a run will later use are built from `images/run/`. Nothing pulls or s
 do that), so the Foundry's behaviour is unchanged. The aim is that a run gets only the tools it needs.
 
 - **Base image.** `images/run/base.Dockerfile` is `node:<NODE_VERSION>-bookworm-slim` with Git, `gh` (GitHub's apt
-  repository) and Codex (`@openai/codex`, from npm). Nothing else: no Claude Code, no Java, Python, Go or browser. The
+  repository), Codex (`@openai/codex`, from npm), and `ps`, `ssh` and `jq`, which the flows call in every run
+  (and a user entry for uid 501, which `ssh` needs). Nothing else: no Claude Code, no Java, Python, Go or browser. The
   image runs as `node` (uid 1000).
 - **Versions.** Every pinned version is one line of `images/run/versions.env`: Node.js, Git, `gh`, Codex, Temurin (Java),
   Python, Go and Playwright. The Image budget workflow passes each line as a `--build-arg`. A build with a missing

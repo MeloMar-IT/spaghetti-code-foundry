@@ -328,7 +328,6 @@ export function keepReleaseFiles(i: KeepInput): { dir: string; files: { name: st
   const text = JSON.stringify({ tag: i.tag, files: listing });
   const dest = join(i.releasesDir, i.repo.slice(6), i.tag);
   const part = `${dest}.part-${i.runId}`;
-  rmSync(part, { recursive: true, force: true });
   let exists = true;
   try {
     statSync(dest);
@@ -341,6 +340,7 @@ export function keepReleaseFiles(i: KeepInput): { dir: string; files: { name: st
     throw new UploadError(`${dest} already exists; nothing was overwritten`);
   }
   try {
+    rmSync(part, { recursive: true, force: true }); // left by an earlier try
     mkdirSync(part, { recursive: true });
     for (const f of src) {
       mkdirSync(dirname(join(part, f)), { recursive: true });
@@ -349,7 +349,11 @@ export function keepReleaseFiles(i: KeepInput): { dir: string; files: { name: st
     writeFileSync(join(part, KEEP_MARK), text);
     renameSync(part, dest);
   } catch (e) {
-    rmSync(part, { recursive: true, force: true });
+    try {
+      rmSync(part, { recursive: true, force: true });
+    } catch {
+      // Node 22 throws here when a file is where a folder should be; the first error is the one to report
+    }
     throw new UploadError(`the release files could not be kept: ${(e as Error).message}`, { cause: e });
   }
   return { dir: dest, files: listing.map(({ name, size }) => ({ name, size })), reused: false };

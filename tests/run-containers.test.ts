@@ -147,6 +147,8 @@ function runnerDocker(): DockerExec {
       const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);
       const results = mountSource(args, "/scf/results");
       const hostPath = (p: string) => {
+        // The fake CLIs are files of this checkout, which may itself be at /work (tests inside a run container).
+        if (p.startsWith(`${resolve("tests/fixtures")}/`)) return p;
         const hit = maps.find(([t]) => p === t || p.startsWith(`${t}/`));
         return hit ? hit[1] + p.slice(hit[0].length) : p;
       };
@@ -764,7 +766,7 @@ describe("runProcess with a container (the shared path of claude, codex and shel
     const resultsDir = join(base, "container", "results");
     for (const d of [workspace, requestsDir, resultsDir]) mkdirSync(d, { recursive: true });
     const runner = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
-    const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
+    const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, secretsDir: "", hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
     // a stand-in for the container service: `exec` runs the step with the runner's `step` mode, and `step` answers with a code that
     // the test may set (Docker's word); `status` is what the test says the container is
     const svc = {
@@ -949,6 +951,20 @@ describe("runProcess with a container (the shared path of claude, codex and shel
 });
 
 // ── Codex steps in a run container (#1511) ──
+
+describe("the container service over TCP (a Foundry in a container)", () => {
+  it("fails the run before its first step when SCF_CONTAINERS_URL is not valid, and says what is wrong", async () => {
+    process.env.SCF_CONTAINERS_URL = "http://host:1";
+    try {
+      const s = await go(THREE, startService(), { containerClient: undefined });
+      expect(s.status).toBe("failed");
+      expect(s.reason).toMatch(/SCF_CONTAINERS_URL must look like tcp:\/\/host:port/);
+      expect(s.history).toHaveLength(0);
+    } finally {
+      delete process.env.SCF_CONTAINERS_URL;
+    }
+  });
+});
 
 describe("Codex steps in a run container", () => {
   const codexHomes = () => readdirSync(tmp).filter((n) => n.startsWith("home-"));
