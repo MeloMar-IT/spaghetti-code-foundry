@@ -73,7 +73,7 @@ describe("contracts-nightly flow", { timeout: 60_000 }, () => {
     expect(seen).toContain("FOUNDRY_CONTRACT=real");
     expect(seen).toContain("FOUNDRY_CONTRACT_GH_TOKEN=read-only-value");
     expect(seen).not.toMatch(/server-token-value|paid-key-value|FOUNDRY_CONTRACT_PAID|FAKE_GH_/);
-    if (sandboxAvailable()) expect(existsSync(join(gh.tmp, "outside"))).toBe(false);
+    if (process.platform === "darwin" && sandboxAvailable()) expect(existsSync(join(gh.tmp, "outside"))).toBe(false);
 
     const second = await run();
     expect(second.status).toBe("failed");

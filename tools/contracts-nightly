@@ -73,7 +73,8 @@ function sandboxEnv() {
 /** macOS: no write outside the run folder, no read of the account's sign-in files. `ps` is setuid and cannot start inside a sandbox. */
 async function wrapper() {
   const O = await dist("engine/os-sandbox.js");
-  if (!O.sandboxAvailable()) return (bin, args) => [bin, args];
+  // the profile below is a macOS one; on Linux the suites run as before (bubblewrap holds user runs, not these)
+  if (process.platform !== "darwin" || !O.sandboxAvailable()) return (bin, args) => [bin, args];
   const q = (p) => {
     if (/[\n\r\0"\\]/.test(p)) fail("the run folder has a character that cannot be used in a sandbox profile");
     return `"${p}"`;

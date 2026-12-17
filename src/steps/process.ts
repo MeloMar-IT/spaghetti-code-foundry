@@ -9,6 +9,7 @@ import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } 
 import { replayKeptOutput } from "../containers/kept-steps.js";
 import { ByteSplitter, RawLedger, type RawPiece, type Stream } from "./raw-ledger.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
+import { linuxSpawnWords } from "../platform/linux-sandbox.js";
 import { PeakMemory, type PeakMemoryOptions } from "./proc-memory.js";
 import { pausedLine, readSlotWaits, slotClock, waitedLine, type SlotWaitWatch } from "./slot-waits.js";
 import { KEY_VARS } from "../credentials/key-source.js";
@@ -70,7 +71,7 @@ export interface ProcessOptions {
   trackEveryMs?: number;
   /** Start from nothing instead of the server's environment: only `env` is passed (a user's run, see short-env.ts). */
   cleanEnv?: boolean;
-  /** Start the command inside `/usr/bin/sandbox-exec` with this profile (a shell step of a user's run, see os-sandbox.ts). */
+  /** Start the command inside `/usr/bin/sandbox-exec` (macOS) or `bwrap` (Linux) with this profile (a shell step of a user's run, see os-sandbox.ts). */
   sandboxProfile?: string;
   /** Where test-slot records its waits: the time limit does not count them (at most `maxExtraMs`). */
   slotWaits?: SlotWaitWatch;
@@ -164,7 +165,7 @@ export function priorityPrefix(priority: RunPriority | undefined, machine: Prior
  * and with a priority behind the priority wrappers (outside the sandbox: `nice … taskpolicy … sandbox-exec … cmd`).
  */
 export function spawnTarget(cmd: string, args: string[], profile?: string, priority?: RunPriority, machine?: PriorityMachine): { cmd: string; args: string[] } {
-  const inner = profile === undefined ? [cmd, ...args] : [SANDBOX_EXEC, "-p", profile, cmd, ...args];
+  const inner = profile === undefined ? [cmd, ...args] : (linuxSpawnWords(profile, cmd, args) ?? [SANDBOX_EXEC, "-p", profile, cmd, ...args]);
   const words = [...(machine ? priorityPrefix(priority, machine) : []), ...inner];
   return { cmd: words[0]!, args: words.slice(1) };
 }

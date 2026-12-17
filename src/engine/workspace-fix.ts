@@ -14,7 +14,7 @@ import { runProcess } from "../steps/process.js";
 import { cleanEnv, SAFE_OPTIONS } from "./diff.js";
 import { evaluationLimits } from "./eval-limits.js";
 import { heldWorkspace, noMachineSignIn } from "./isolation.js";
-import { sandboxAvailable, sandboxHomeEnv, sandboxProfile, stepSandboxPaths } from "./os-sandbox.js";
+import { sandboxAvailable, sandboxHomeEnv, stepProfile, stepSandboxPaths } from "./os-sandbox.js";
 import { shortEnv } from "./short-env.js";
 import type { RunSummary } from "./state.js";
 import { compareCodeUnits } from "../code-unit-order.js";
@@ -226,8 +226,9 @@ function programPath(name: string): string {
 /** The sandbox profile of one command. `box` is the only folder it may write; only an install reaches the network. */
 export function fixProfile(box: string, kind: FixKind, config: Config, gh: string): string {
   const paths = stepSandboxPaths({ runDir: box, learnings: join(box, "tmp", "learnings.md"), ghDir: gh, userRead: config.sandbox.user_read, lockDir: join(box, "tmp", "locks") });
-  const outbound = kind !== "install" ? [] : evaluationLimits() ? paths.outbound : ["*:443"];
-  return sandboxProfile({ ...paths, outbound });
+  // bubblewrap has no port rules: an install on Linux has the open network, every other command none
+  const outbound = kind !== "install" ? [] : evaluationLimits() ? paths.outbound : process.platform === "linux" ? undefined : ["*:443"];
+  return stepProfile({ ...paths, outbound });
 }
 
 /** The environment of a command: the short one of a step, without any sign-in, key, data folder or admin pass list. */

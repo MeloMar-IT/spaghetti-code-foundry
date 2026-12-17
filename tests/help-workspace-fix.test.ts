@@ -127,7 +127,8 @@ describe("workspace-fix", () => {
     // the dry check worked on a copy, which is gone
     expect(existsSync(join(s.dir, "out.txt"))).toBe(false);
     expect(calls.every((c) => c.cwd !== s.dir && !existsSync(c.cwd))).toBe(true);
-    expect(calls[0]!.profile).toContain('(deny network-outbound (remote ip "*:*"))');
+    // a command that is not an install has no network: a macOS profile denies it, a Linux (bubblewrap) step has no network namespace to reach it
+    expect(calls[0]!.profile).toContain(process.platform === "linux" ? "--unshare-net" : '(deny network-outbound (remote ip "*:*"))');
     expect(calls[0]!.profile).not.toContain('(remote tcp "*:443")');
     expect(Object.keys(calls[0]!.env).filter((k) => /TOKEN|^FACTORY_|^SCF_/.test(k))).toEqual([]);
 
@@ -161,7 +162,8 @@ describe("workspace-fix", () => {
     const first = await prep(s);
     expect(first.preview.fix!.commands[0]!.network).toBe(true);
     const second = await prep(s, { step: "build", shown: first.preview.fix!.shown });
-    expect(calls[0]!.profile).toContain('(remote tcp "*:443")');
+    if (process.platform === "linux") expect(calls[0]!.profile).not.toContain("--unshare-net");
+    else expect(calls[0]!.profile).toContain('(remote tcp "*:443")');
     // the fake fails it: nothing to approve
     expect(second.token).toBeUndefined();
     expect(second.preview.fix).toMatchObject({ failed: true });

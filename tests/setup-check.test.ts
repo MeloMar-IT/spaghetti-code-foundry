@@ -304,7 +304,7 @@ describe("image tools", () => {
     expect(text).toContain("Image tools for agent steps");
     expect(text).toContain("✘ magick");
     expect(text).toContain("brew install imagemagick webp pngquant");
-    const linux = await run(GOOD, { path: withTools(["magick", "cwebp", "dwebp", "pngquant"]), platform: "linux" });
+    const linux = await run({ ...GOOD, "bwrap --version": ok("bubblewrap 0.9.0") }, { path: withTools(["magick", "cwebp", "dwebp", "pngquant"]), platform: "linux" });
     expect(linux.r.imageTools!.map((t) => t.name)).toEqual(["magick", "cwebp", "dwebp", "pngquant"]);
     const linuxText = setupText(linux.r, { simple: true });
     expect(linuxText).not.toContain("sips");
