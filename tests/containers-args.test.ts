@@ -55,7 +55,7 @@ describe("startArgs", () => {
       "run", "-d", "--init", "--name", NET,
       "--label", `scf.install=${INSTALL}`, "--label", "scf.run=r1", "--label", "scf.role=run", "--label", "scf.deadline=1800000000000",
       "--user", "501:20", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-      "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=256m,mode=1777",
+      "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=512m,mode=1777",
       "--tmpfs", "/home/scf:rw,exec,nosuid,nodev,size=256m,mode=0700,uid=501,gid=20",
       "--tmpfs", "/scf/secrets:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=501,gid=20",
       "-e", "HOME=/home/scf",
