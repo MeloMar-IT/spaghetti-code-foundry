@@ -61,7 +61,7 @@ describe("install.sh", () => {
     expect(sh(["--mode", "docker", "--dry-run"], { git: "exit 0" }).err).toContain("docker is missing");
     expect(sh(["--mode", "docker", "--dry-run"], { git: "exit 0", docker: "exit 1" }).err).toContain("Docker Compose is missing");
     const os = process.platform === "darwin" ? "mac" : "linux";
-    expect(sh(["--mode", os, "--dry-run"], { git: "exit 0" }).err).toMatch(/Node\.js 22 or newer/);
+    expect(sh(["--mode", os, "--dry-run"], { git: "exit 0" }).err).toMatch(/Node\.js 20 or newer/);
   });
 
   it("a dry run of the docker mode shows the steps in order and changes nothing", () => {

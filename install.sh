@@ -69,10 +69,10 @@ esac
 need() { have "$1" || die "$1 is missing. $2"; }
 node_ok() {
   have node && have npm || return 1
-  [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 22 ]
+  [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]
 }
 need_node() {
-  node_ok || die "Node.js 22 or newer and npm are needed. $( [ "$OS" = Darwin ] && echo 'Mac: brew install node@22' || echo 'Linux: https://nodejs.org/en/download (or your distribution'"'"'s NodeSource package)')"
+  node_ok || die "Node.js 20 or newer and npm are needed. $( [ "$OS" = Darwin ] && echo 'Mac: brew install node@22' || echo 'Linux: https://nodejs.org/en/download (or your distribution'"'"'s NodeSource package)')"
 }
 
 say "Spaghetti Code Foundry installer: mode $MODE, ref $REF, folder $DIR"
