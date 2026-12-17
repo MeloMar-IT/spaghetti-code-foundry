@@ -11,8 +11,8 @@ import { currentWorkspaces } from "../workspaces/index.js";
  * refuses addresses that are not public (DNS rebinding to the LAN or the metadata service) and connects to the address it checked.
  */
 
-/** GitHub: what git, `gh` and a deploy key over ssh need. A missing port means 443. */
-export const GITHUB_HOSTS: readonly string[] = ["github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com", "ssh.github.com", "github.com:22"];
+/** GitHub: what git, `gh` and a deploy key over ssh need (the Actions host is where `gh run view --log-failed` reads a log, #1547). A missing port means 443. */
+export const GITHUB_HOSTS: readonly string[] = ["github.com", "api.github.com", "codeload.github.com", "uploads.github.com", "objects.githubusercontent.com", "raw.githubusercontent.com", "*.actions.githubusercontent.com", "ssh.github.com", "github.com:22"];
 
 /** The package registries of the usual build tools. */
 export const PACKAGE_HOSTS: readonly string[] = [

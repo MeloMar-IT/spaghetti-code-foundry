@@ -522,6 +522,35 @@ export function newLogFile(engine: Engine, id: string): string {
   return file;
 }
 
+/**
+ * A test step with `github_tests: true` (#1547): before it runs, a small trusted step gets the committed code tested by the
+ * repository's GitHub Actions and writes github-tests.json into the run folder. The helper is the only code that holds the
+ * repository's sign-in (in the GitHub container of a run container); the test step itself, which runs the repository's own
+ * code, never does, and only reads the file. Anything that goes wrong here is no answer: the step then runs the tests itself.
+ */
+export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter): Promise<void> {
+  const off = /^(no|off|false)$/i.test(scope.ctx.vars.github_tests ?? "");
+  if (off || !scope.ctx.vars.github_repo) return;
+  // "unless_quick": a story's own test steps run only the quick tests when quick_test_cmd is set; the full suite on GitHub would cost more.
+  if (step.type === "shell" && step.github_tests === "unless_quick" && !/^(|off|no|none)$/i.test((scope.ctx.vars.quick_test_cmd ?? "").trim())) return;
+  const helper = { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: 3000, run: 'node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"' } as Step;
+  // Only a step that can sign in: a refusal would end the run, and here it only means that GitHub is not asked.
+  const access = stepRepoAccess(helper, scope.depth, scope.flow.name, engine.summary, scope.ctx.vars);
+  if (access?.kind !== "token" && access?.kind !== "app") {
+    engine.log(`    · ${step.id}: the tests do not run on GitHub (no sign-in for the repository); they run here`);
+    return;
+  }
+  const failedBefore = engine.accessFailed;
+  try {
+    const r = await executeStep(helper, scope, engine, logFile.replace(/\.log$/, "-github.log"), meter);
+    engine.log(`    · ${step.id}: ${r.ok ? "GitHub was asked for the tests" : "GitHub could not be asked; the tests run here"}`);
+  } catch (e) {
+    engine.log(`    · ${step.id}: GitHub could not be asked (${e instanceof Error ? e.message : String(e)}); the tests run here`);
+  } finally {
+    engine.accessFailed = failedBefore;
+  }
+}
+
 /** Execute a claude, shell, parallel or flow step (approvals are handled by the loop). */
 export async function executeStep(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter): Promise<StepResult> {
   const d = scope.flow.defaults;
@@ -535,6 +564,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       return runAgentStep(step, scope, engine, logFile, timeoutMs, meter);
 
     case "shell": {
+      if (step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
       // a step with its own Docker image needs the host's Docker, which a run container does not have: it fails at once
       const own = containerStepRefusal({ type: step.type, sandbox: step.sandbox }, shellImage(scope, engine), Boolean(engine.container));
       if (own) return { ok: false, output: own, error: own };

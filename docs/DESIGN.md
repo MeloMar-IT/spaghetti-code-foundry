@@ -770,6 +770,10 @@ API). Its network is therefore not Docker's default.
   refusals. `tests/containers-hosts.test.ts` checks the list. `tests/containers-service.test.ts`,
   `tests/containers-sweep.test.ts` and `tests/containers-lifecycle.test.ts` check the start order and the leftovers.
 
+### Tests on GitHub (#1547)
+
+A test step runs the repository's own code, so it must not hold the repository's sign-in; in a run container only a step with `repo_access` gets a token, and only inside the GitHub container (see "Run container credentials"). The old `scripts/github-tests.mjs` pushed from the test step itself, so inside a run container the push failed and it fell back to the whole suite locally. The built-in way splits the work in two. The engine (`githubTestsBefore` in `src/engine/execute.ts`) runs, before a step with `github_tests`, a synthetic trusted step `<id>__github` with `repo_access`: `tools/github-ci.mjs run`. It pushes the committed HEAD to `ci/scf-…`, polls `gh run list` for that commit until all runs are complete (twice the same list), retries once on a failure, deletes the branch, and writes `github-tests.json` (`passed`, `failed` with a report, or `none` with a reason). It reads the failed log through `gh run view --log-failed` (host `*.actions.githubusercontent.com`); it does not download artifacts, whose host (Azure storage) the run proxy does not allow. The test step runs `github-ci.mjs verdict`, which compares the file's commit with HEAD and answers pass, fail or no answer; no answer means the step's own local run, so every failure of GitHub falls back to what ran before. The helper never fails a run: a missing sign-in, a refusal or an error means no answer, and `engine.accessFailed` is restored. The file is in the run folder, which the agent container can write; it is an optimisation, not a gate: the push of develop still needs `develop-tested`, written by `test_develop` after its own pass.
+
 ### Run container credentials (#1452)
 
 - **Choice.** `runCredentials` (`src/containers/credentials.ts`) walks every agent step of the flow, including sub-flows
