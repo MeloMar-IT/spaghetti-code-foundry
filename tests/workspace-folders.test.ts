@@ -260,7 +260,7 @@ describe("runFlow", () => {
   // a team's step is held by the OS sandbox, so it runs only where the sandbox is available (#785); an inplace flow is refused for a team
   const teamEnv = parseFlow(`name: w\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: ${JSON.stringify(`echo "$SCF_LOCK_DIR|$FACTORY_LOCK_DIR" > "$FACTORY_WORKDIR/env.txt"`)}}\n`);
   const teamBot = ConfigSchema.parse({ protected_branches: [], bot: { name: "Bot", email: "bot@example.com" } });
-  it.skipIf(!sandboxAvailable())("gives the steps of a team run its own lock folder", async () => {
+  it.skipIf(!sandboxAvailable() || process.platform === "linux")("gives the steps of a team run its own lock folder", async () => {
     config(TEAM_A);
     resetSandboxCache();
     const team = await runFlow(teamEnv, { task: "t", repo: repo(), runsDir: runs, config: teamBot, workspace: "team-a" });

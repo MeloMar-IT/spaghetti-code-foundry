@@ -86,7 +86,7 @@ describe("platform layer", () => {
     it("knows the parts of each setup", () => {
       expect(setupParts("macos").map((p) => [p.part, p.level])).toEqual(PART_IDS.map((p) => [p, "full"]));
       const levels = Object.fromEntries(setupParts("linux").map((p) => [p.part, p.level]));
-      expect(levels).toMatchObject({ secrets: "full", services: "full", schedules: "full", watchdog: "full", notifications: "partial", load: "full", "setup-check": "full" });
+      expect(levels).toEqual({ secrets: "full", services: "full", schedules: "full", watchdog: "full", sandbox: "partial", notifications: "partial", load: "full", "setup-check": "full" });
       for (const id of ["macos", "linux", "windows", "other"] as const) {
         for (const p of setupParts(id)) {
           expect(p.how).not.toBe("");
