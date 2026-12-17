@@ -1067,7 +1067,7 @@ const STORY_DEVELOP = {};
   const TEST_ACTIVITY = 'FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; ';
   const TEST_SIZES = 'node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true';
   const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; ' + TEST_ACTIVITY + TEST_SIZES + '; ' + HOME_AFTER;
-  // The answer of GitHub for the checked-out commit (#1547): the engine runs tools/github-ci.mjs (the only code with the sign-in)
+  // The answer of GitHub for the checked-out commit (#1548): the engine runs tools/github-ci.mjs (the only code with the sign-in)
   // before a step with github_tests, and this step reads github-tests.json. 0 passed there, 1 failed there (the report is the
   // log), 2 no answer: the tests run here. Not with a red baseline: its names are compared with the reports of a local run.
   const GH_ASK = [

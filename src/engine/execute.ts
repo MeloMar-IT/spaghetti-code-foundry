@@ -523,7 +523,7 @@ export function newLogFile(engine: Engine, id: string): string {
 }
 
 /**
- * A test step with `github_tests: true` (#1547): before it runs, a small trusted step gets the committed code tested by the
+ * A test step with `github_tests: true` (#1548): before it runs, a small trusted step gets the committed code tested by the
  * repository's GitHub Actions and writes github-tests.json into the run folder. The helper is the only code that holds the
  * repository's sign-in (in the GitHub container of a run container); the test step itself, which runs the repository's own
  * code, never does, and only reads the file. Anything that goes wrong here is no answer: the step then runs the tests itself.
