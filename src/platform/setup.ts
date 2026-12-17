@@ -89,7 +89,7 @@ const LINUX: Record<PartId, Row> = {
 
   watchdog: ["none", "restart the server with your service manager"],
 
-  sandbox: ["none", "user and team runs are not started; an admin can allow user runs without it in Settings"],
+  sandbox: ["partial", "`bubblewrap` holds users' runs (needs `apt install bubblewrap` and user namespaces); a team's run is not started"],
 
   notifications: ["partial", "Slack and the notify command; no desktop notices"],
 

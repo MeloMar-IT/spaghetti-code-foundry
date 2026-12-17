@@ -25,7 +25,7 @@ import { sessionToolGrant, sessionTools, sessionToolsLine, type SessionToolGrant
 import { ghConfigDir, removeGhConfigDir } from "../engine/repo-access.js";
 import { lockRoot } from "../engine/running.js";
 import { noSonarEnv } from "../engine/sonar-step.js";
-import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
+import { runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
@@ -214,7 +214,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
       const readOnly = t.agent === "codex" && gate.mapping.codexSandbox === "read-only";
       // the exact program the step will start (also one under the home, like the Claude desktop app's): the profile opens it, and runClaude/runCodex get the same path
       bin = t.agent === "codex" ? (engine.codexBin ?? resolveCodexBin()) : (engine.claudeBin ?? (await resolveClaudeBinAsync()));
-      profile = sandboxProfile(
+      profile = stepProfile(
         stepSandboxPaths({
           runDir,
           learnings: env.FACTORY_LEARNINGS_FILE ?? "",

@@ -6,6 +6,7 @@ import type { Config } from "../config.js";
 import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { factoryHome } from "../flow/load.js";
+import { linuxProfile, linuxSandboxStatus, resetLinuxSandboxCache, LINUX_TEAM_REFUSED } from "../platform/linux-sandbox.js";
 import { hasPart } from "../platform/setup.js";
 import { checkOutbound, evaluationLimits, READ_DENY_REFUSED } from "./eval-limits.js";
 import { toolDependencyDirs, TOOLS_DIR as TOOLS } from "./guards.js";
@@ -34,13 +35,16 @@ let cached: boolean | undefined;
 /** Forget the trial (tests); with a value, the next `sandboxAvailable()` answers it. */
 export function resetSandboxCache(value?: boolean): void {
   cached = value;
+  resetLinuxSandboxCache(value);
 }
 
-/** macOS, `sandbox-exec` is there, and a trial profile runs. Asked once per process (a sandbox inside a sandbox fails the trial). */
+/** macOS: `sandbox-exec` is there and a trial profile runs. Linux: `bwrap` is there and starts with its own namespaces. Asked once per process (a sandbox inside a sandbox fails the trial). */
 export function sandboxAvailable(): boolean {
   if (cached !== undefined) return cached;
   let ok = false;
-  if (hasPart(process.platform, "sandbox") && existsSync(SANDBOX_EXEC)) {
+  if (process.platform === "linux") {
+    ok = hasPart("linux", "sandbox") && linuxSandboxStatus().ok;
+  } else if (hasPart(process.platform, "sandbox") && existsSync(SANDBOX_EXEC)) {
     try {
       ok = spawnSync(SANDBOX_EXEC, ["-p", "(version 1)(allow default)", "/usr/bin/true"], { stdio: "ignore", timeout: 10_000 }).status === 0;
     } catch {
@@ -65,6 +69,8 @@ export const TEAM_SANDBOX_REFUSED = "This computer cannot hold a team's run in a
  * and SCF_USER_SANDBOX say, also for an admin; `default` runs follow `sandboxedRun` exactly.
  */
 export function runSandbox(run: { owner?: string; workspace?: string }, config: Pick<Config, "sandbox">, available: () => boolean = sandboxAvailable): "on" | "off" | { refused: string } {
+  // on Linux a team's run needs port rules for its network, which bubblewrap cannot give (only the real check, not a test's `available`)
+  if (heldWorkspace(run.workspace) && available === sandboxAvailable && process.platform === "linux") return { refused: LINUX_TEAM_REFUSED };
   if (heldWorkspace(run.workspace)) return available() ? "on" : { refused: TEAM_SANDBOX_REFUSED };
   return sandboxedRun(run.owner, config, available);
 }
@@ -125,7 +131,7 @@ export interface SandboxPaths {
 type Real = (p: string) => string;
 
 /** Real path of `p`; the part that does not exist yet is kept as named. */
-function deepReal(p: string, real: Real): string {
+export function deepReal(p: string, real: Real): string {
   try {
     return real(p);
   } catch {
@@ -294,6 +300,11 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   }
   out.push("(deny lsopen)", "(deny appleevent-send)", "(deny job-creation)");
   return out.join("\n");
+}
+
+/** The sandbox text for one step on this computer: a `sandbox-exec` profile on macOS, the `bwrap` arguments on Linux. */
+export function stepProfile(paths: SandboxPaths, real: Real = realpathSync): string {
+  return process.platform === "linux" ? linuxProfile(paths, real) : sandboxProfile(paths, real);
 }
 
 /** Where `name` is on the PATH (for the profile: its folder may be readable). */
