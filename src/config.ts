@@ -375,6 +375,11 @@ const SelfUpdateSchema = z
     repo: z.string().refine(validGithubName, "not a GitHub repository name (owner/name)").optional(),
     /** "early": follows main. "stable": only commits that ran well on an early install. Not set: early only for a login that can push. */
     channel: z.enum(["early", "stable"]).optional(),
+    /**
+     * What the update does with the tests of a commit that the Foundry's own release check has no record for: "github" (default) accepts the
+     * green checks that GitHub ran on this code and, without them, runs a short check; "smoke" always runs the short check; "full" runs the whole suite here.
+     */
+    tests: z.enum(["full", "github", "smoke"]).default("github"),
   })
   .strict()
   .refine((u) => !u.enabled || u.repo, { message: "name the repository the Foundry may update from (owner/name)", path: ["repo"] })
