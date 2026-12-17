@@ -7,6 +7,7 @@ import type { SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import { gh } from "./github.js";
+import { storeFor } from "./stories/store.js";
 import { readFindings, type Finding } from "./monitor/findings.js";
 import type { UpdateState } from "./self-update-state.js";
 
@@ -302,7 +303,6 @@ export interface ChannelGh {
 
 export type ChecksVerdict = { ok: true; by: string } | { ok: false; why: string };
 export interface CheckRun { name: string; status: string; conclusion: string | null }
-const CheckRunsSchema = z.array(z.object({ name: z.string(), status: z.string(), conclusion: z.string().nullable() }));
 const SHA_RE = /^[0-9a-f]{40}$/;
 
 /**
@@ -321,7 +321,10 @@ export function judgeChecks(runs: readonly CheckRun[]): ChecksVerdict {
 
 export type GhRun = (args: string[], timeoutMs: number) => Promise<string>;
 
-export function ghChannel(run: GhRun = (args, t) => gh(args, undefined, t), tmpDir: string = tmpdir()): ChannelGh {
+/** The check runs of a commit: read through the story store, the one place that talks to GitHub about them. */
+export type ChecksOf = (repo: string, sha: string) => Promise<CheckRun[]>;
+
+export function ghChannel(run: GhRun = (args, t) => gh(args, undefined, t), tmpDir: string = tmpdir(), checks: ChecksOf = (repo, sha) => storeFor(repo).checks(sha, API_TIMEOUT_MS)): ChannelGh {
   return {
     async canPush(repo) {
       return (await run(["api", `repos/${repo}`, "--jq", ".permissions.push"], API_TIMEOUT_MS)).trim() === "true";
@@ -360,20 +363,20 @@ export function ghChannel(run: GhRun = (args, t) => gh(args, undefined, t), tmpD
     async checksPassed(repo, commit) {
       try {
         if (!SHA_RE.test(commit)) return { ok: false, why: "the commit is not known" };
-        const treeOf = async (sha: string): Promise<string> => (await run(["api", `repos/${repo}/commits/${sha}`, "--jq", ".commit.tree.sha"], API_TIMEOUT_MS)).trim();
-        const tree = await treeOf(commit);
-        if (!SHA_RE.test(tree)) return { ok: false, why: "the tree of the commit is not known" };
-        // the commit itself, then the heads of the pull requests that brought it in (a merge made on GitHub is tested on the pull request)
-        const heads = z.array(z.string().regex(SHA_RE)).parse(JSON.parse(await run(["api", `repos/${repo}/commits/${commit}/pulls`, "--jq", "[.[].head.sha]"], API_TIMEOUT_MS)));
+        // the tree and the parents of the commit: a merge made on GitHub has the head of its pull request as the second parent
+        const info = async (sha: string): Promise<{ tree: string; parents: string[] }> => {
+          const out = await run(["api", `repos/${repo}/commits/${sha}`, "--jq", "{tree: .commit.tree.sha, parents: [.parents[].sha]}"], API_TIMEOUT_MS);
+          return z.object({ tree: z.string().regex(SHA_RE), parents: z.array(z.string().regex(SHA_RE)) }).parse(JSON.parse(out));
+        };
+        const here = await info(commit);
         let why = "GitHub has no checks for this code";
-        for (const sha of [commit, ...heads.filter((h) => h !== commit).slice(0, 5)]) {
-          if (sha !== commit && (await treeOf(sha)) !== tree) {
-            why = "the pull request head is not the same code";
+        for (const sha of [commit, ...here.parents.slice(1, 6)]) {
+          if (sha !== commit && (await info(sha)).tree !== here.tree) {
+            why = "the merged branch is not the same code";
             continue;
           }
-          const out = await run(["api", `repos/${repo}/commits/${sha}/check-runs?per_page=100`, "--jq", "[.check_runs[] | {name, status, conclusion}]"], API_TIMEOUT_MS);
-          const v = judgeChecks(CheckRunsSchema.parse(JSON.parse(out)));
-          if (v.ok) return { ok: true, by: `${v.by} on ${sha === commit ? "this commit" : `pull request head ${sha.slice(0, 7)}`}` };
+          const v = judgeChecks(await checks(repo, sha));
+          if (v.ok) return { ok: true, by: `${v.by} on ${sha === commit ? "this commit" : `the merged branch ${sha.slice(0, 7)}`}` };
           why = v.why;
         }
         return { ok: false, why };

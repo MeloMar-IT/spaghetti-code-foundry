@@ -42,22 +42,21 @@ describe("judgeChecks", () => {
 
 describe("ghChannel().checksPassed", () => {
   const C = "c".repeat(40);
-  const H = "d".repeat(40);
+  const P1 = "b".repeat(40); // the first parent: the earlier main
+  const H = "d".repeat(40); // the second parent: the merged branch
   const T = "e".repeat(40);
-  /** A fake gh: answers by the path of the call. */
-  const gh = (answers: { tree?: Record<string, string>; heads?: string[]; checks?: Record<string, CheckRun[]>; fail?: boolean }) => {
+  /** A fake gh and a fake check reader: the gh answers `{tree, parents}` by commit, the reader gives the check runs by commit. */
+  const gh = (answers: { info?: Record<string, { tree: string; parents: string[] }>; checks?: Record<string, CheckRun[]>; fail?: boolean }) => {
     const calls: string[] = [];
     const run = async (args: string[]): Promise<string> => {
       calls.push(args.join(" "));
       if (answers.fail) throw new Error("gh: not signed in");
-      const path = args[1] ?? "";
-      const m = /commits\/([0-9a-f]{40})(\/pulls|\/check-runs)?/.exec(path);
-      const sha = m?.[1] ?? "";
-      if (m?.[2] === "/pulls") return JSON.stringify(answers.heads ?? []);
-      if (m?.[2] === "/check-runs") return JSON.stringify(answers.checks?.[sha] ?? []);
-      return `${answers.tree?.[sha] ?? T}\n`;
+      const sha = /commits\/([0-9a-f]{40})/.exec(args[1] ?? "")?.[1] ?? "";
+      return JSON.stringify(answers.info?.[sha] ?? { tree: T, parents: [] });
     };
-    return { channel: ghChannel(run), calls };
+    const asked: string[] = [];
+    const checks = async (_repo: string, sha: string): Promise<CheckRun[]> => (asked.push(sha), answers.checks?.[sha] ?? []);
+    return { channel: ghChannel(run, undefined, checks), calls, asked };
   };
 
   it("accepts a commit whose own checks passed", async () => {
@@ -65,14 +64,15 @@ describe("ghChannel().checksPassed", () => {
     expect(await g.channel.checksPassed("o/r", C)).toEqual({ ok: true, by: "2 checks on this commit" });
   });
 
-  it("accepts the checks of the pull request head that has the same tree (a merge made on GitHub)", async () => {
-    const g = gh({ heads: [H], checks: { [H]: [ok("all tests"), ok("build")] } });
-    expect(await g.channel.checksPassed("o/r", C)).toEqual({ ok: true, by: `2 checks on pull request head ${H.slice(0, 7)}` });
+  it("accepts the checks of the merged branch (the second parent) when it has the same tree: a merge made on GitHub", async () => {
+    const g = gh({ info: { [C]: { tree: T, parents: [P1, H] }, [H]: { tree: T, parents: [] } }, checks: { [H]: [ok("all tests"), ok("build")] } });
+    expect(await g.channel.checksPassed("o/r", C)).toEqual({ ok: true, by: `2 checks on the merged branch ${H.slice(0, 7)}` });
+    expect(g.asked).toEqual([C, H]); // the first parent is never asked: it is the old main
   });
 
-  it("refuses a pull request head with another tree, and a commit whose checks failed", async () => {
-    const other = gh({ heads: [H], tree: { [H]: "f".repeat(40) }, checks: { [H]: [ok("tests")] } });
-    expect(await other.channel.checksPassed("o/r", C)).toEqual({ ok: false, why: "the pull request head is not the same code" });
+  it("refuses a merged branch with another tree, and a commit whose checks failed", async () => {
+    const other = gh({ info: { [C]: { tree: T, parents: [P1, H] }, [H]: { tree: "f".repeat(40), parents: [] } }, checks: { [H]: [ok("tests")] } });
+    expect(await other.channel.checksPassed("o/r", C)).toEqual({ ok: false, why: "the merged branch is not the same code" });
     const failed = gh({ checks: { [C]: [ok("tests"), { name: "build", status: "completed", conclusion: "failure" }] } });
     expect((await failed.channel.checksPassed("o/r", C)).ok).toBe(false);
   });
@@ -81,17 +81,19 @@ describe("ghChannel().checksPassed", () => {
     const down = (await gh({ fail: true }).channel.checksPassed("o/r", C)) as { ok: false; why: string };
     expect(down.ok).toBe(false);
     expect(down.why).toMatch(/GitHub could not be asked/);
-    const odd = ghChannel(async () => "not json");
+    const odd = ghChannel(async () => "not json", undefined, async () => []);
     expect((await odd.checksPassed("o/r", C)).ok).toBe(false);
+    const broken = ghChannel(async () => JSON.stringify({ tree: T, parents: [] }), undefined, async () => { throw new Error("no check runs list"); });
+    expect(await broken.checksPassed("o/r", C)).toEqual({ ok: false, why: "GitHub could not be asked: no check runs list" });
     const g = gh({});
     expect(await g.channel.checksPassed("o/r", "main; rm -rf")).toEqual({ ok: false, why: "the commit is not known" });
     expect(g.calls).toEqual([]);
   });
 
-  it("only reads: every call is an api GET of the repository", async () => {
-    const g = gh({ heads: [H], checks: { [H]: [ok("tests")] } });
+  it("only reads: every gh call is an api read of a commit of the repository", async () => {
+    const g = gh({ info: { [C]: { tree: T, parents: [P1, H] }, [H]: { tree: T, parents: [] } }, checks: { [H]: [ok("tests")] } });
     await g.channel.checksPassed("o/r", C);
-    for (const c of g.calls) expect(c).toMatch(/^api repos\/o\/r\/commits\/[0-9a-f]{40}/);
+    for (const c of g.calls) expect(c).toMatch(/^api repos\/o\/r\/commits\/[0-9a-f]{40} --jq /);
   });
 });
 

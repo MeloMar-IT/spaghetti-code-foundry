@@ -696,8 +696,8 @@ describe("self-update: managed services (#867)", () => {
 
 describe("self-update: the setting", () => {
   it("is off by default and needs the repository when on", () => {
-    expect(ConfigSchema.parse({}).self_update).toEqual({ enabled: false });
-    expect(ConfigSchema.parse({ self_update: { enabled: true, repo: "acme/foundry" } }).self_update).toEqual({ enabled: true, repo: "acme/foundry" });
+    expect(ConfigSchema.parse({}).self_update).toEqual({ enabled: false, tests: "github" });
+    expect(ConfigSchema.parse({ self_update: { enabled: true, repo: "acme/foundry" } }).self_update).toEqual({ enabled: true, repo: "acme/foundry", tests: "github" });
     for (const bad of [{ enabled: true }, { enabled: true, repo: "owner/repo" }, { enabled: true, repo: "x/.." }, { enabled: true, repo: `${"a".repeat(40)}/x` }, { enabled: true, repo: "_owner/x" }, { enabled: false, extra: 1 }]) {
       expect(() => ConfigSchema.parse({ self_update: bad }), JSON.stringify(bad)).toThrow();
     }
