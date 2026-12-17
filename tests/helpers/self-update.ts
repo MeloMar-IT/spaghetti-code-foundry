@@ -91,6 +91,7 @@ export const fakeChannelGh = (over: Partial<ChannelGh> = {}): ChannelGh => ({
   verifyGood: async () => ({ ok: true }),
   dispatch: async () => {},
   resolveCommit: async (_repo, ref) => ref,
+  checksPassed: async () => ({ ok: false, why: "GitHub was not asked in this test" }),
   ...over,
 });
 

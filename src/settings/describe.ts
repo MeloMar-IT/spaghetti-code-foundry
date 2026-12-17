@@ -353,6 +353,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   secret_scan: A("Secret scan", "Refuse pushes whose new commits add secrets such as API keys, private keys or .env files.", "new-runs"),
   "self_update.enabled": A("Self-update", "Build, test and restart on new commits of main of the Foundry's own repository without a person.", "now"),
   "self_update.repo": A("Self-update repository", "The repository, as owner/name, that updates may come from.", "now"),
+  "self_update.tests": A("Tests of an update", "With no record of the release check for a new commit: github accepts the checks GitHub ran on that code and otherwise runs a short check, smoke always runs the short check, and full runs the whole test suite here.", "now"),
   "self_update.channel": A("Update channel", "early follows main, stable takes only commits that ran well on an early install, and automatic is early only when the GitHub login can push to the repository.", "now"),
   "sandbox.user_runs": A("OS sandbox for user runs", "required: a shell step of a user's run runs in the OS sandbox or the run is refused; off: it may run without it.", "new-runs"),
   "notify.macos": A("macOS notifications", "Show a macOS notification when something waits for you.", "now"),

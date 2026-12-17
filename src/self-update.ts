@@ -16,7 +16,7 @@ import {
 } from "./self-update-channel.js";
 import { UpdateStatusTracker, compareMain, type OffReason, type UpdateStatus } from "./self-update-status.js";
 import {
-  SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, countTestFiles, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, testProgress, updaterCmds,
+  SELF_UPDATE_SLOT_WAIT_SEC, TESTED_DIR, countTestFiles, detectTestCmd, failingTests, hung, lastAttempt, releaseRecord, slotPostponed, slotStep, smokeStep, testProgress, updaterCmds,
 } from "./self-update-tests.js";
 import { versionLabel } from "./release/commit-tag.js";
 import {
@@ -1053,6 +1053,24 @@ export class SelfUpdater {
           if ("by" in before) {
             this.say(`self-update: ${short(commit)} is not tested again: the release check passed these tests on this code (${before.by})`);
             continue;
+          }
+          // no record of the release check: GitHub's checks on this code, or a short check, instead of the whole suite here (`self_update.tests`)
+          const mode = this.o.config().tests ?? "full";
+          if (mode !== "full") {
+            const proof = mode === "github" ? await this.channelGh.checksPassed(this.o.config().repo ?? "", commit) : undefined;
+            if (this.stopped) return "stopped";
+            if (proof?.ok) {
+              this.say(`self-update: ${short(commit)} is not tested again: GitHub ran the tests on this code (${this.safe(proof.by).slice(0, 200)})`);
+              continue;
+            }
+            const why = proof ? proof.why : "self_update.tests is smoke";
+            const smoke = smokeStep(step, this.stageDir());
+            this.say(`self-update: ${short(commit)} runs a short check instead of the full tests: ${this.safe(`${before.why}; ${why}`).slice(0, 300)}${smoke ? "" : "; the build is the only check"}`);
+            if (!smoke) continue;
+            const s = await runStep(smoke, this.stageDir(), {});
+            if (s.killed || this.stopped) return "stopped";
+            if (s.ok) continue;
+            return fail("test", s.output, s.timedOut ? (smoke.timeoutMs ?? 10 * 60_000) : undefined);
           }
           this.say(`self-update: ${short(commit)} runs its tests: ${this.safe(before.why).slice(0, 300)}`);
         }
