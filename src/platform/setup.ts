@@ -91,9 +91,9 @@ const LINUX: Record<PartId, Row> = {
 
   sandbox: ["none", "user and team runs are not started; an admin can allow user runs without it in Settings"],
 
-  notifications: ["partial", "Slack and the notify command; no desktop notices"],
+  notifications: ["partial", "desktop notices with `notify-send` (libnotify) when the server runs in a desktop session; Slack and the notify command always"],
 
-  load: ["partial", "load and CPU only; no memory pressure, swap or thermal state"],
+  load: ["full", "load, CPU, memory pressure (PSI), swap and thermal zones from /proc and /sys, with the limits of a container; a figure the machine cannot give is reported as not measured"],
 
   "setup-check": ["full", "with Linux install hints"],
 };

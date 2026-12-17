@@ -298,7 +298,7 @@ versions, and `--json` prints the report. `--need node` adds Node.js. The comman
 needed is ready, so it can be used in a script. It does not need the data folder to be set up.
 
 The first lines of `scf doctor` name this computer's setup (macOS, Linux, Windows or other) and list each part of the
-Foundry as available, partly available (for example no desktop notices outside macOS) or not available here, with a
+Foundry as available, partly available (for example desktop notices that need a desktop session) or not available here, with a
 short reason. `--json` has the same list as `parts`. These lines do not change whether the check passes.
 
 **Clean up the credential key items (`scf doctor keychain`).** This command checks the macOS Keychain items of the
@@ -6169,6 +6169,16 @@ load has been above 2.5 for three checks in a row. A spike of a minute or two (a
 does not lower the cap. Memory pressure "warning" alone does not lower it either: macOS reports it for
 hours on a full but idle machine. It counts only with a load above 2.5 per core.
 
+**Linux.** The governor reads `/proc` and `/sys`: the load average, the CPU counters, memory pressure (the pressure stall
+information, `/proc/pressure/memory`, and the memory left in `/proc/meminfo`), swap and the thermal zones. Memory pressure
+is "warning" when some tasks wait for memory for 10% of the last minute or under 10% of the memory is left, and "critical"
+when all tasks wait for 10% of the minute or under 3% is left. A thermal zone at or above its passive, hot or critical limit
+counts as throttled. In a container the cgroup v2 limits count: the CPU quota is the number of cores, the memory limit is the
+memory, and the container's own swap and CPU use are read (the load average is always the machine's). Run processes start
+with `ionice` and `nice` at the `governor.priority` you chose (`low`: best-effort disk priority 7 and nice 5, `background`:
+idle disk priority and nice 15). A figure the machine cannot give (for example no thermal zones in a virtual machine) is not
+shown as zero: `scf governor report` and the daily digest say "thermal state: not measured on this system".
+
 **CPU, heat and swap.** The load average also counts threads that only wait (on macOS), so the governor
 reads three more signals. The busy share is the part of the CPU time, over all cores, that was not idle
 since the last check (from the idle time per core; the first check has none). Its rules:
@@ -6668,6 +6678,9 @@ No notification and no `notify.command` is sent for a run whose issue is known t
   "Done since yesterday: 3 stories, 2 other runs. Waiting for you: 1. Expected today: 2 stories
   being built, release pull request around 17:00." It follows the throttle and quiet hours, and
   is skipped when there is nothing to say.
+- **Linux:** a desktop notice goes out through `notify-send` (package `libnotify-bin`) when the server runs in a desktop
+  session (`DISPLAY` or `WAYLAND_DISPLAY` is set; a service started by systemd at boot has none). Without a desktop nothing
+  fails: Slack and your notify command still work. The notice carries the link as text; there is no click.
 - **Click:** on macOS a click opens the item, if `terminal-notifier` is installed
   (`brew install terminal-notifier`, allow it in the macOS notification settings). It must be on
   the `PATH` the server runs with; run `scf service install` again after installing it. Without

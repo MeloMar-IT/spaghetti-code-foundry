@@ -86,7 +86,7 @@ describe("platform layer", () => {
     it("knows the parts of each setup", () => {
       expect(setupParts("macos").map((p) => [p.part, p.level])).toEqual(PART_IDS.map((p) => [p, "full"]));
       const levels = Object.fromEntries(setupParts("linux").map((p) => [p.part, p.level]));
-      expect(levels).toMatchObject({ secrets: "full", services: "full", schedules: "full", watchdog: "full", notifications: "partial", "setup-check": "full" });
+      expect(levels).toMatchObject({ secrets: "full", services: "full", schedules: "full", watchdog: "full", notifications: "partial", load: "full", "setup-check": "full" });
       for (const id of ["macos", "linux", "windows", "other"] as const) {
         for (const p of setupParts(id)) {
           expect(p.how).not.toBe("");
@@ -100,7 +100,7 @@ describe("platform layer", () => {
       expect(hasPart("linux", "secrets")).toBe(true);
       expect(partLevel("win32", "secrets")).toBe("full");
       expect(partLevel("freebsd", "secrets")).toBe("full");
-      expect(partLevel("linux", "load")).toBe("partial");
+      expect(partLevel("linux", "load")).toBe("full");
       expect(() => requirePart("darwin", "services")).not.toThrow();
       let error: unknown;
       try {
@@ -286,7 +286,7 @@ describe("platform layer", () => {
       const r = await check("linux");
       const text = setupText(r, { simple: true });
       expect(text).toContain("✔ Secret store:");
-      expect(text).toContain("✔ Machine load (partly):");
+      expect(text).toContain("✔ Machine load:");
       expect(r.ready).toBe(true);
       const out: string[] = [];
       const code = await doctorCommand({ json: true }, { out: (s) => out.push(s), err: () => {} }, () => Promise.resolve(r));
