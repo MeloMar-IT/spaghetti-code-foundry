@@ -167,7 +167,7 @@ Usage:
                                                  board, find, repos, settings, providers, monitor, flows, blocks, users,
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
-  scf containers                                 Start the container service (the only part that talks to Docker; runs use it when containers.runs is on)
+  scf containers [--tcp host:port]                Start the container service (the only part that talks to Docker; runs use it when containers.runs is on); --tcp also listens for a Foundry in a container
   scf images build                               Build the local run image (the published base with Claude Code at this release's version); never pushed
   scf analyst run|report|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
@@ -300,6 +300,7 @@ async function main(argv: string[]): Promise<number> {
     allowPositionals: true,
     options: {
       task: { type: "string", short: "t" },
+      tcp: { type: "string" },
       "task-file": { type: "string" },
       repo: { type: "string", short: "r" },
       ref: { type: "string" },
@@ -997,7 +998,7 @@ async function main(argv: string[]): Promise<number> {
 
     case "containers": {
       const { containersCommand } = await import("./containers/command.js");
-      return containersCommand(positionals.slice(1), { out: (s) => void process.stdout.write(s + "\n") });
+      return containersCommand([...positionals.slice(1), ...(values.tcp === undefined ? [] : ["--tcp", values.tcp])], { out: (s) => void process.stdout.write(s + "\n") });
     }
     case "images": {
       const { imagesCommand } = await import("./containers/images.js");

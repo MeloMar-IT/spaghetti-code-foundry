@@ -952,6 +952,20 @@ describe("runProcess with a container (the shared path of claude, codex and shel
 
 // ── Codex steps in a run container (#1511) ──
 
+describe("the container service over TCP (a Foundry in a container)", () => {
+  it("fails the run before its first step when SCF_CONTAINERS_URL is not valid, and says what is wrong", async () => {
+    process.env.SCF_CONTAINERS_URL = "http://host:1";
+    try {
+      const s = await go(THREE, startService(), { containerClient: undefined });
+      expect(s.status).toBe("failed");
+      expect(s.reason).toMatch(/SCF_CONTAINERS_URL must look like tcp:\/\/host:port/);
+      expect(s.history).toHaveLength(0);
+    } finally {
+      delete process.env.SCF_CONTAINERS_URL;
+    }
+  });
+});
+
 describe("Codex steps in a run container", () => {
   const codexHomes = () => readdirSync(tmp).filter((n) => n.startsWith("home-"));
   const codexFlow = (...steps: string[]) => `name: codex\nworkspace: empty\nsteps:\n${steps.map((s) => `  - ${s}`).join("\n")}\n`;

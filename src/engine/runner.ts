@@ -45,7 +45,7 @@ import { explainFailure } from "../failure-explain.js";
 import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
-import { containersSocket } from "../containers/requests.js";
+import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
 import { runDockerAllowed } from "../containers/run-docker.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
@@ -551,6 +551,15 @@ async function drive(
   if (noContainer) return finish(summary, opts, config, { outcome: "failed", reason: noContainer, next: summary.state.next, lastOutput: "" });
   const noImage = inContainer ? containerImageRefusal(config.containers, { version: releaseVersion() }) : undefined;
   if (noImage) return finish(summary, opts, config, { outcome: "failed", reason: noImage, next: summary.state.next, lastOutput: "" });
+  // a server in a container reaches the container service over TCP (SCF_CONTAINERS_URL); a setting that is not valid fails the run here
+  let target: ContainerTarget = containersSocket(process.env.FACTORY_HOME ?? factoryHome());
+  if (inContainer && !opts.containerClient) {
+    try {
+      target = containerTarget(process.env.FACTORY_HOME ?? factoryHome(), process.env);
+    } catch (e) {
+      return finish(summary, opts, config, { outcome: "failed", reason: e instanceof Error ? e.message : "The container service is not set up.", next: summary.state.next, lastOutput: "" });
+    }
+  }
   const sandbox = inContainer ? "off" : runSandbox(summary, config);
   if (typeof sandbox === "object") return finish(summary, opts, config, { outcome: "failed", reason: sandbox.refused, next: summary.state.next, lastOutput: "" });
   // a key folder that an interrupted run left behind is removed before anything runs; one that stays blocks the run
@@ -726,7 +735,7 @@ async function drive(
   if (!marker) log("! the running marker could not be written; area locks of this run follow its run.json");
   let result: LoopResult;
   if (!resume) engine.evidence?.started(summary);
-  const client = opts.containerClient ?? socketClient(containersSocket(process.env.FACTORY_HOME ?? factoryHome()));
+  const client = opts.containerClient ?? socketClient(target);
   let box: StepContainer | undefined;
   try {
     // the container starts inside the try whose finally removes it: a failure while starting or saving cannot leave one behind
