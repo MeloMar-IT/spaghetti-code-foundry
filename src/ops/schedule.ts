@@ -2,7 +2,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { factoryHome } from "../flow/load.js";
-import { hasPart, requirePart } from "../platform/setup.js";
+import * as systemd from "../platform/linux-services.js";
+import { hasPart, requirePart, setupOf } from "../platform/setup.js";
 import { launchdSaysAbsent, loadAgent, macHost, unloadAgent, type ServiceHost } from "../service.js";
 
 /** A helper process of the Foundry that launchd starts by itself: every so many seconds, or once a day at a time. */
@@ -50,7 +51,8 @@ ${when}
 export { loadAgent };
 
 export function installJob(job: Job, cliPath: string, host: ServiceHost = macHost(), pause?: (ms: number) => void): string {
-  requirePart(host.platform, "schedules", `scf ${job.name} install supports macOS (launchd) only; elsewhere run \`scf ${job.name} run\` from cron`);
+  if (setupOf(host.platform) === "linux") return systemd.installJob(job, cliPath, host.systemd);
+  requirePart(host.platform, "schedules", `scf ${job.name} install supports macOS (launchd) and Linux (systemd) only; elsewhere run \`scf ${job.name} run\` from cron`);
   mkdirSync(host.agentsDir, { recursive: true });
   mkdirSync(jobDir(job.name), { recursive: true });
   const path = plistPath(host, job.name);
@@ -62,6 +64,7 @@ export function installJob(job: Job, cliPath: string, host: ServiceHost = macHos
 }
 
 export function uninstallJob(name: string, host: ServiceHost = macHost(), pause?: (ms: number) => void): string {
+  if (setupOf(host.platform) === "linux") return systemd.uninstallJob(name, host.systemd);
   unloadAgent(host, labelOf(name), pause);
   const path = plistPath(host, name);
   if (!existsSync(path)) return `${name} was not installed`;
@@ -77,6 +80,7 @@ export function uninstallJob(name: string, host: ServiceHost = macHost(), pause?
 export type JobState = "loaded" | "not loaded" | "not installed" | "unknown";
 
 export function jobState(name: string, host: ServiceHost = macHost()): JobState {
+  if (setupOf(host.platform) === "linux") return systemd.jobState(name, host.systemd);
   const file = existsSync(plistPath(host, name));
   if (hasPart(host.platform, "schedules")) {
     try {

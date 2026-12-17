@@ -83,11 +83,11 @@ const OTHER: Record<PartId, Row> = {
 const LINUX: Record<PartId, Row> = {
   ...OTHER,
 
-  services: ["none", "run `scf serve` under systemd"],
+  services: ["full", "systemd user unit with linger (`scf service install`), as your own account, never root"],
 
-  schedules: ["none", "run `scf <helper> run` from cron"],
+  schedules: ["full", "systemd timers for the helpers"],
 
-  watchdog: ["none", "restart the server with your service manager"],
+  watchdog: ["full", "restarts the server's systemd unit"],
 
   sandbox: ["none", "user and team runs are not started; an admin can allow user runs without it in Settings"],
 

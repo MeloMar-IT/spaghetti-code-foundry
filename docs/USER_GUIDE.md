@@ -5798,19 +5798,118 @@ AI assistant ([Let any AI write a flow](#let-any-ai-write-a-flow)). **A flow tha
 enabled or disabled, or as its questions check — or that another flow runs as a step can't be
 deleted**; the Foundry says which watchers or flows use it.
 
+### Install on a Linux server
+
+This is for a clean **Ubuntu 24.04 LTS** server (other systemd distributions work the same way). The Foundry
+runs as its own **unprivileged account**, never as root: `scf service install` refuses to run as root. It is a
+systemd **user unit** of that account, so installing and updating need no `sudo` after the first set-up, and a
+run can never do more than the account can. (A system unit with `User=` would need root for every change, so there
+is none.)
+
+**1. Packages and Node.js (as an admin).**
+
+```bash
+sudo apt update
+sudo apt install -y git curl ca-certificates bubblewrap libpam-systemd dbus-user-session
+curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+sudo apt install -y nodejs
+```
+
+`libpam-systemd` and `dbus-user-session` are on every Ubuntu Server already; a minimal image or container needs
+them, because the user manager of an account cannot start without them.
+
+**2. The account (as an admin).** `enable-linger` lets the account's services start at boot and keep running when
+nobody is logged in. An admin does it once (an account may not be allowed to do it for itself):
+
+```bash
+sudo adduser --disabled-password --gecos "" scf
+sudo loginctl enable-linger scf
+```
+
+**3. The Foundry (as that account).** `sudo -iu scf` opens a shell as the account. The commands put the `scf`
+command in the account's own `~/.local/bin`, no root needed:
+
+```bash
+git clone https://github.com/MeloMar-IT/spaghetti-code-foundry.git
+cd spaghetti-code-foundry
+npm ci && npm run build
+npm config set prefix ~/.local
+npm link
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile && . ~/.profile
+```
+
+Install and sign in to Claude Code (`claude`) and the GitHub CLI (`gh`) as the same account (`scf doctor` lists
+what is missing and the command for it). Without root, `npm install -g --prefix ~/.local @anthropic-ai/claude-code`
+puts Claude Code in the account's home.
+
+**4. Make the admin and start the service (as that account).**
+
+```bash
+scf user create --admin
+scf service install --repo ~/code/my-project
+scf service status        # installed · running (pid 1234)
+```
+
+The unit is `~/.config/systemd/user/scf-server.service`. What it does:
+
+- `Restart=always` with a 3 second pause: a crash or `kill -9` brings the server back by itself, and it never gives up.
+- It sets `PATH` as it was when you ran the command (so `claude`, `gh` and `git` are found), and `SCF_HOME` /
+  `FACTORY_HOME` when you set them. After you install a tool or move the data folder, run `scf service install` again.
+- It passes no address: the server listens on `127.0.0.1` only (`server.listen`), see the proxy below.
+- A new version (`npm run build` or the self-update) and **Restart when no change is running** restart the server
+  inside the unit, at a safe moment, as on a Mac: the main process of the unit (the supervisor) stays and starts the new
+  server. Only a crash of the supervisor itself is a restart by systemd. Stopping the unit gives the server 90 seconds
+  to finish what it is doing (`KillMode=mixed`).
+- Logs: `~/.spaghetti-code-foundry/service.log` (or the data folder you use) and `journalctl --user -u scf-server`.
+- `scf service status` also says when linger is off (the server would stop at logout) or the unit is not enabled.
+- `scf service uninstall` stops and removes the unit. It switches linger off again only when `scf service install`
+  switched it on and nothing else of the Foundry is installed; linger an admin switched on stays.
+
+**The helpers** (`scf analyst install`, `scf governor install`, `scf digest install`, `scf housekeeping install`,
+`scf watchdog install` and the others) become one systemd **timer** and one service each, `scf-<helper>.timer` and
+`scf-<helper>.service`, with the same schedule as on a Mac. `systemctl --user list-timers` shows them, and a helper
+that is late after a reboot or a sleep runs at the next start (`Persistent=true` for the daily ones). The watchdog
+restarts `scf-server.service`.
+
+**If `scf service install` cannot reach the user manager** it says so and what to do: an admin runs
+`sudo loginctl enable-linger scf`, then you log in again (or set `XDG_RUNTIME_DIR=/run/user/$(id -u)`) and retry.
+
+**Reach it from other computers: a reverse proxy with TLS.** The Foundry has no TLS of its own and listens on this
+computer only. To let colleagues in, put an HTTPS proxy on the same server in front of it. With
+[Caddy](https://caddyserver.com/docs/install#debian-ubuntu-raspbian) and a DNS name (`scf.example.com`) that points to
+the server, Caddy asks for a certificate by itself:
+
+```
+scf.example.com {
+    reverse_proxy 127.0.0.1:4777
+}
+```
+
+Put it in `/etc/caddy/Caddyfile`, run `sudo systemctl reload caddy`, and open only ports 80 and 443 (for example
+`sudo ufw allow 80,443/tcp`); port 4777 stays closed. Then, as an admin of the Foundry, add `scf.example.com` to
+**Allowed host names** and set **Public address** to `https://scf.example.com` (Settings → Network). What a proxy
+must do (nginx works too) is under [Access from other computers](#access-from-other-computers).
+
+**What stops a server without TLS.** By default other computers get `HTTPS required`: a request that does not come
+through the proxy over HTTPS is refused. The first admin can only be made on the server itself. A listen address other
+than `127.0.0.1` needs an admin account first. The only way to serve plain HTTP to other computers is `listen: 0.0.0.0`
+together with `allow_insecure_http: true`; the server then writes a `warning: … unencrypted` line to its log at every
+start. Do not use it on the internet.
+
 ### Keep it running
 
 Watchers only run while `scf ui` (or `scf serve`) runs. When a new version of
 Spaghetti Code Foundry is built (`npm run build`), the running server restarts itself as soon as no run
-is active — no need to stop and start it. To keep the Foundry running in the background on macOS,
-also after a restart of your Mac:
+is active — no need to stop and start it. To keep the Foundry running in the background on macOS (a login agent) or Linux (a systemd user unit),
+also after a restart of the computer:
 
 ```bash
 scf service install     # uninstall | status
 ```
 
-On Linux and Windows the Foundry has no service command: `scf service install` says so. Run `scf serve` under
-your own service manager (for example systemd on Linux) instead.
+On Linux, `scf service install` makes a systemd user unit instead (see
+[Install on a Linux server](#install-on-a-linux-server)). On Windows the Foundry has no service command:
+`scf service install` says so. Run `scf serve` under your own service manager instead.
 
 If you installed the service before, run `scf service install` once. It replaces the old
 `com.claude-factory.server` agent with `com.spaghetti-code-foundry.server`, and puts the old one
@@ -5833,7 +5932,7 @@ need the server. By default it only advises; with self-tuning on it changes the 
 step by itself (see below).
 
 ```bash
-scf analyst install     # run every 6 hours as its own macOS login agent; the first time now
+scf analyst install     # run every 6 hours as its own macOS login agent or systemd timer; the first time now
 scf analyst run         # write a report now (--no-web: do not look up published figures)
 scf analyst report      # print the last report
 scf analyst status      # uninstall removes the agent
@@ -6036,7 +6135,7 @@ is kept and `status` says that launchd could not be asked: run `status` again, o
 - no watcher has finished a check (`watchdog.watcher_minutes`, default 30 minutes, and never less than three times the shortest watcher interval);
 - the server has written no heartbeat for that long (also `watchdog.pump_minutes`).
 
-Then it restarts the server's login agent (`com.spaghetti-code-foundry.server`) with `launchctl kickstart -k`, as an automatic repair. It restarts at most once an hour. A second restart within 24 hours does not happen: the watchdog asks you instead, with a desktop notice that says to look at the server. The watchdog does not restart while a push, merge or release step runs (the same steps as a restart at a safe moment, see [Your turn](#your-turn)), or while the self-update installs a new version (building and testing do not hold it back). Then it asks you once, and the notice names the run and the step. The server and the watchdog hand over through two small files in the data folder, `restart-guard.json` and `restart-intent.json`. A process that is not the server's login agent is never restarted. The watchdog writes its last result to `watchdog/report.md`, and its events to `watchdog/events.log`. `scf watchdog report` shows the last result. The limits are in **System → Settings**, in the **Watchdog** card.
+Then it restarts the server's login agent (`com.spaghetti-code-foundry.server`) with `launchctl kickstart -k`, as an automatic repair. On Linux it restarts the server's systemd unit (`scf-server.service`) with `systemctl --user restart`, and asks systemd for the process of the unit to know that the heartbeat is the server's. It restarts at most once an hour. A second restart within 24 hours does not happen: the watchdog asks you instead, with a desktop notice that says to look at the server. The watchdog does not restart while a push, merge or release step runs (the same steps as a restart at a safe moment, see [Your turn](#your-turn)), or while the self-update installs a new version (building and testing do not hold it back). Then it asks you once, and the notice names the run and the step. The server and the watchdog hand over through two small files in the data folder, `restart-guard.json` and `restart-intent.json`. A process that is not the server's login agent is never restarted. The watchdog writes its last result to `watchdog/report.md`, and its events to `watchdog/events.log`. `scf watchdog report` shows the last result. The limits are in **System → Settings**, in the **Watchdog** card.
 
 **Caps on the runs at once.** The governor and the limits helper can each lower the number of runsThe governor and the limits helper can each lower the number of runs
 at once for a while. The lowest cap that still holds counts, never above the configured number. A cap
@@ -10730,7 +10829,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 |---|---|
 | `scf ui [--port 4777] [--no-open] [--dev]` | Web UI, queue and watchers. Restarts itself when a new build is installed and no run is active (set `SCF_NO_SUPERVISE=1` to turn that off) |
 | `scf serve [--port 4777] [--dev]` | The same without opening a browser. `--dev` (also on `scf ui`) serves the component gallery at `/gallery/` for developers; leave it off in normal use |
-| `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS) |
+| `scf service install \| uninstall \| status` | Run `scf serve` in the background (macOS login agent, Linux systemd user unit) |
 | `scf doctor [--simple] [--need node] [--json]` | Check what this computer needs (git, Claude Code and Codex with their sign-ins, and with `--need node` Node.js) and print how to fix each problem; `--simple` prints plain words only. Exits 0 only when everything needed is ready ([Setup check](#setup-check)) |
 | `scf data inventory [--json]` | List what the data folder holds: each kind of item with its kind, scope, sensitivity, count, size and oldest and newest date, the total, and the paths the catalogue does not know. Read only; it never moves an old data folder. `--json` prints the whole result. The same as `GET /api/admin/data/inventory` (admins) |
 | `scf data export [--selection f] [--save f] [--out f [--encrypt [--passphrase-stdin]]] [--wait minutes] [--json]` | Choose what a move or backup takes along, and see the count and size of each choice; saves the choice as `data-selection.json` (or to `--save`). With `--out`, drains a running Foundry (see `--wait`, default 10 minutes), writes one checked bundle (a tar file; secrets are left out unless `--encrypt`, which asks for a passphrase) ([Choose what a move or backup takes along](#choose-what-a-move-or-backup-takes-along), [Write the export bundle](#write-the-export-bundle)) |

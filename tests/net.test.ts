@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ConfigSchema, type ServerConfig } from "../src/config.js";
-import { access, clientAddress, effectiveListen, hostAllowed, isLoopback, listenChangeProblem, listenCovers, listenProblem, localUrl, sameOrigin } from "../src/server/net.js";
+import { access, clientAddress, effectiveListen, hostAllowed, isLoopback, listenChangeProblem, listenCovers, listenProblem, listenWarning, localUrl, sameOrigin } from "../src/server/net.js";
 
 const PORT = 4777;
 
@@ -248,5 +248,15 @@ describe("the UI under the Content-Security-Policy", () => {
       expect(src).not.toMatch(/from\s+["']yaml["']/);
       expect(src).toContain('from "/vendor/yaml/index.js"');
     }
+  });
+});
+
+describe("listenWarning", () => {
+  it("warns only for a network address that takes plain HTTP", () => {
+    expect(listenWarning("0.0.0.0", true)).toMatch(/unencrypted.*HTTPS reverse proxy/);
+    expect(listenWarning("0.0.0.0", false)).toBeUndefined();
+    expect(listenWarning("127.0.0.1", true)).toBeUndefined();
+    expect(listenWarning("::1", true)).toBeUndefined();
+    expect(listenWarning("0.0.0.0", true, true)).toBeUndefined();
   });
 });
