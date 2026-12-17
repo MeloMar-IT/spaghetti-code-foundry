@@ -6408,7 +6408,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
     scf:
       image: <your Foundry image>   # the image sets SCF_CONTAINER=1
       ports:
-        - "127.0.0.1:4777:4777"     # this computer only; see the warning above
+        - "127.0.0.1:${SCF_PORT:-4777}:4777"     # this computer only; see the warning above
       environment:
         - SCF_TRUST_GATEWAY=1       # browser access from this computer, without HTTPS
   ```

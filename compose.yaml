@@ -14,7 +14,7 @@ services:
     restart: unless-stopped
     # Only this computer reaches the port. SCF_TRUST_GATEWAY is safe only because of this.
     ports:
-      - "127.0.0.1:4777:4777"
+      - "127.0.0.1:${SCF_PORT:-4777}:4777"
     environment:
       SCF_TRUST_GATEWAY: "1"
       SCF_STOP_GRACE_SECONDS: "20"
