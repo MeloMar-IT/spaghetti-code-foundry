@@ -14,10 +14,12 @@ services:
     restart: unless-stopped
     # Only this computer reaches the port. SCF_TRUST_GATEWAY is safe only because of this.
     ports:
-      - "127.0.0.1:4777:4777"
+      - "127.0.0.1:${SCF_PORT:-4777}:4777"
     environment:
       SCF_TRUST_GATEWAY: "1"
       SCF_STOP_GRACE_SECONDS: "20"
+      # The port on this computer, so that the Host header "localhost:<this port>" is the Foundry's own name.
+      SCF_PUBLISHED_PORT: "${SCF_PORT:-4777}"
     # Longer than SCF_STOP_GRACE_SECONDS, so a stop can finish cleanly.
     stop_grace_period: 40s
     volumes:

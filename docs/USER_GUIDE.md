@@ -6418,7 +6418,7 @@ The Foundry can run in a container. The image sets `SCF_CONTAINER=1`; on macOS a
     scf:
       image: <your Foundry image>   # the image sets SCF_CONTAINER=1
       ports:
-        - "127.0.0.1:4777:4777"     # this computer only; see the warning above
+        - "127.0.0.1:${SCF_PORT:-4777}:4777"     # this computer only; see the warning above
       environment:
         - SCF_TRUST_GATEWAY=1       # browser access from this computer, without HTTPS
   ```
@@ -10818,7 +10818,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
 | `scf monitor steps [days]` | Print the measures of each flow and step over the last days (default 7, at most 90): runs, failed runs with their kind, median and longest time, waits for a test slot, time paused, time lost to the network, retries and peak memory. Steps that ran in a container show "memory not measured" for their memory, because the container's memory belongs to Docker. If a `step-stats*.jsonl` file cannot be read, the command still prints what it could read, says how many files were not read, and exits with 1; if nothing could be read, it exits with 1 too. A missing file is not an error. Lines cut by a crash are counted and reported, and the exit code stays 0. Reads `step-stats*.jsonl` in the data folder only; works when the server is not running |
 | `scf monitor changes [days]` | Print whether each recent change of a repository watcher's settings made the steps better or worse (default 30 days, at most 90): the failed share, the median time and the slot wait before and after, over a period that fits the setting. The answer is "unclear" when there are too few steps, the steps are not the same, step lines of the period are lost or damaged, or a run has no queue time in its id. Reads local files only; works when the server is not running |
-| `scf images build` | Build the local run image `scf-run:<version>` on this computer: the published base run image of this version plus Claude Code at the version pinned for this release. It is never pushed. A failed step is named in the message, and the image used before stays in use. Not available inside the Compose container or on Windows |
+| `scf images build [--from-source]` | Build the local run image `scf-run:<version>` on this computer: the published base run image of this version plus Claude Code at the version pinned for this release. `--from-source` builds the base from `images/run` of this code (with the versions of `images/run/versions.env`) instead of pulling it, for a release whose images are not published; `install.sh` uses it. It is never pushed. A failed step is named in the message, and the image used before stays in use. Not available inside the Compose container or on Windows |
 | `scf containers [--tcp host:port]` | Start the container service in the foreground (Ctrl-C stops it; containers keep running). It is the only part that talks to Docker, (with `--tcp`, also on TCP behind a token, for a Foundry in a container) listens on a Unix socket `containers/service.sock` in the data folder (only your account can use it) and has no network port. Not available inside the Compose container, on Windows or as root. With `containers.runs: on`, every step of a run runs in a container that this service starts; with `off` (the default), runs do not use it. At start-up and every 5 minutes it removes this install's containers whose run is no longer active |
 | `scf policy restore <id> [--force]` | Put back the last-known-good copy of a mandatory policy overlay as `policies/<id>.json`. A valid file is only replaced with `--force`; the replaced file is kept as `<id>.json.replaced-<time>` ([Restore the last-known-good copy](#restore-the-last-known-good-copy)) |
 | `scf policy break-glass --reason "<text>" --for <n>m\|<n>h` | Start a time-limited, audited break-glass record in the data folder. The reason is required (up to 200 characters, no credential-like text) and so is the duration (1 minute to 4 hours). A start while one is active is refused. While it is active, a privileged step that a broken mandatory policy would stop goes on ([Break-glass](#break-glass)) |
@@ -12984,7 +12984,7 @@ Before you start, you need Docker with Compose (`docker compose version` must pr
 5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
    `http://localhost:4777`.
 
-Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
+`SCF_PORT` in `.env` changes the port on this computer (default 4777); `compose.yaml` passes it to the server as `SCF_PUBLISHED_PORT`, so the browser's `localhost:<port>` is accepted as the Foundry's own name. Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
 
 ### The first admin
 

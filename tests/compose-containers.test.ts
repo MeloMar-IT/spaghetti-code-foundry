@@ -16,7 +16,7 @@ describe("compose.yaml", () => {
     expect(base.volumes).toHaveProperty("scf-data");
   });
   it("still publishes the port on this computer only", () => {
-    expect(base.services.scf?.ports).toEqual(["127.0.0.1:4777:4777"]);
+    expect(base.services.scf?.ports).toEqual(["127.0.0.1:${SCF_PORT:-4777}:4777"]);
   });
 });
 

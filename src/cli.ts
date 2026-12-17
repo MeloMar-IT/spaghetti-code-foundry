@@ -168,7 +168,7 @@ Usage:
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
   scf containers [--tcp host:port]                Start the container service (the only part that talks to Docker; runs use it when containers.runs is on); --tcp also listens for a Foundry in a container
-  scf images build                               Build the local run image (the published base with Claude Code at this release's version); never pushed
+  scf images build [--from-source]              Build the local run image (the published base, or with --from-source the base built from this code, plus Claude Code at this release's version); never pushed
   scf analyst run|report|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
@@ -301,6 +301,7 @@ async function main(argv: string[]): Promise<number> {
     options: {
       task: { type: "string", short: "t" },
       tcp: { type: "string" },
+      "from-source": { type: "boolean" },
       "task-file": { type: "string" },
       repo: { type: "string", short: "r" },
       ref: { type: "string" },
@@ -1003,7 +1004,7 @@ async function main(argv: string[]): Promise<number> {
     case "images": {
       const { imagesCommand } = await import("./containers/images.js");
       const out = (line: string): void => void process.stdout.write(line + "\n");
-      return imagesCommand(positionals.slice(1), { out });
+      return imagesCommand([...positionals.slice(1), ...(values["from-source"] ? ["--from-source"] : [])], { out });
     }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");

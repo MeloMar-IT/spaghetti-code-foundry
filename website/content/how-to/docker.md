@@ -145,7 +145,7 @@ Nothing has been checked on a real Docker host yet, so check the first start you
 4. Start it: `docker compose up -d`. The first start builds the image on this computer: the published image plus Claude Code.
 5. Wait until `docker compose ps` shows `healthy`, then open `http://localhost:4777`.
 6. Make the first admin on the setup page in the browser (`SCF_TRUST_GATEWAY` is set in the Compose file). Or run `docker compose exec scf scf user create --admin`.
-7. To reach it from another computer, keep the port on `127.0.0.1` (`"127.0.0.1:4777:4777"`). Put an HTTPS proxy on the host in front, and add its host name to **Allowed host names** (`server.allowed_hosts`). Never bind the port to `0.0.0.0`. See [Access from other computers](/guide/#access-from-other-computers).
+7. To reach it from another computer, keep the port on `127.0.0.1` (`"127.0.0.1:${SCF_PORT:-4777}:4777"`). Put an HTTPS proxy on the host in front, and add its host name to **Allowed host names** (`server.allowed_hosts`). Never bind the port to `0.0.0.0`. See [Access from other computers](/guide/#access-from-other-computers).
 
 Run containers need one more file in this mode: add `compose.containers.yaml`, start `scf containers --tcp` on the host, and set `SCF_DATA` in `.env` (see [Run containers with the Compose server](/guide/#run-containers-with-the-compose-server)). Without it, the steps run inside the server container. Build the run image on the host (`scf images build`). Inside the server container the same command says: "The run image is for runs on the host. In Compose, build the server image instead: docker compose build --pull". For upgrades, backups and going back, see [Run the server in Docker](/guide/#16-run-the-server-in-docker).
 
