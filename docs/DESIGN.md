@@ -3727,6 +3727,17 @@ A step up needs `calm` checks and a number above the cap. Without `measured` (no
 the part 3 rules run unchanged. `decide()` stays a pure function of state, sample and settings, so the target is
 tested with recorded days (`tests/governor-target.test.ts`).
 
+**Linux readings (#1242).** `sample()` calls `linuxSample()` (`src/platform/linux-sample.ts`) on Linux: it reads `<root>/proc` and
+`<root>/sys` (the root is a parameter, so tests use fake folders) and imports types only, so the governor and the supervisor do not
+pull in the server. Memory pressure is mapped to the macOS scale (1, 2, 4) from PSI (`memory.pressure` of the cgroup, else
+`/proc/pressure/memory`) and the memory left. The cgroup is found from `/proc/self/cgroup`, and the nearest folder up to the mount that sets
+`cpu.max` or `memory.max` holds the limit (Docker with systemd puts the process in `<container>/init.scope`). Inside a CPU quota the CPU
+counters are the cgroup's own (`usage_usec` against quota times uptime); the load average stays the machine's and is divided by the
+machine's cores. `Sample.unmeasured` names the figures a system cannot give; `governor/latest.json` keeps it and the digest and
+`scf governor report` print "not measured on this system". Run processes get `ionice` in front of `nice` (`priorityPrefix`).
+Where `ps` is missing or fails, `proc-tree.ts` reads `/proc` (`src/steps/proc-read.ts`) with the same row shape and start text as
+`ps -o lstart`. Desktop notices on Linux use `notify-send` and only with a display in the environment (`desktopPossible()` in `notify.ts`).
+
 **Pausing test runs (part 6).** Under critical memory pressure, or a 1-minute load above `testsHigh` for `hotChecks`
 checks, `decide()` sets `GovernorState.paused` (the time it began) and `tests` to 1. `runGovernor()` then writes
 the time into `test-slots/pause` (`PAUSE_FILE`) at every check, and removes the file when the pause ends or in
