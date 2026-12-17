@@ -54,7 +54,7 @@ describe("the Docker how-to page", () => {
   it("names the run container settings with the labels and defaults of the code", () => {
     const rows = page.split("\n").filter((l) => l.startsWith("| `containers."));
     const described = describeSettings().filter((d) => d.key.startsWith("containers."));
-    expect(described.length).toBe(6);
+    expect(described.length).toBe(7);
     const byName = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
     expect(rows.map((r) => (r.split("|")[1] ?? "").trim().replaceAll("`", "")).sort(byName)).toEqual(described.map((d) => d.key).sort(byName));
     for (const d of described) {
