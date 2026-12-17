@@ -134,7 +134,7 @@ export async function readJson(req: IncomingMessage, max = MAX_BODY): Promise<Re
   const chunks: Buffer[] = [];
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > max) throw new HttpError(413, "body too large");
+    if (size > max) throw new HttpError(413, "body too large", { connection: "close" }); // the rest of the body is not read, so the connection is not reused
     chunks.push(c as Buffer);
   }
   try {
@@ -155,7 +155,7 @@ export async function readOptionalJson(req: IncomingMessage): Promise<Record<str
   const chunks: Buffer[] = [];
   for await (const c of req) {
     size += (c as Buffer).length;
-    if (size > MAX_BODY) throw new HttpError(413, "body too large");
+    if (size > MAX_BODY) throw new HttpError(413, "body too large", { connection: "close" }); // the rest of the body is not read, so the connection is not reused
     chunks.push(c as Buffer);
   }
   if (size === 0) return {};
