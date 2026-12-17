@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -340,17 +340,29 @@ describe("area-lock wait file", () => {
   });
 
   describe("the record of the time waited (#1499)", () => {
-    // every child a case starts is killed afterwards, also when the case fails
+    // every child a case starts is killed afterwards, also when the case fails; its folders are removed once the children have ended
     const kids: ChildProcess[] = [];
-    afterEach(() => {
-      for (const c of kids.splice(0)) if (c.exitCode === null && c.signalCode === null) c.kill("SIGKILL");
-    });
+    const dirs: string[] = [];
+    const cleanup = async () => {
+      await Promise.all(
+        kids.splice(0).map((c) => {
+          if (c.exitCode !== null || c.signalCode !== null) return Promise.resolve();
+          const gone = new Promise<void>((r) => c.once("exit", () => r()));
+          c.kill("SIGKILL");
+          return gone;
+        }),
+      );
+      for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    };
+    afterEach(() => cleanup());
     const setup = () => {
       const own = mkdtempSync(join(tmpdir(), "lockwait-locks-")); // its own lock folder: other cases hold @develop in the shared one
+      dirs.push(own);
       const runs = join(own, "runs");
       for (const r of ["r1", "r2"]) mkdirSync(join(runs, r), { recursive: true });
       writeFileSync(join(runs, "r1", "run.json"), JSON.stringify({ status: "running" }));
       const records = mkdtempSync(join(tmpdir(), "lockwait-"));
+      dirs.push(records);
       const e = { ...env, FACTORY_LOCK_DIR: own, FACTORY_TEST_SLOT_WAIT_DIR: records };
       const acquire = (id: string, sec: string) => {
         const c = spawn("node", [tool, "acquire", id, join(runs, id), "@develop", "--wait-sec", sec], { env: e, stdio: "ignore" });
@@ -359,7 +371,7 @@ describe("area-lock wait file", () => {
       };
       const files = () => readdirSync(records).filter((f) => f.endsWith(".lockwait"));
       const value = (f: string) => Number(readFileSync(join(records, f), "utf8"));
-      return { runs, records, e, acquire, files, value };
+      return { own, runs, records, e, acquire, files, value };
     };
 
     it("leaves no record when the lock is free at once", () => {
@@ -416,6 +428,21 @@ describe("area-lock wait file", () => {
       await done;
       expect(files()).toHaveLength(1);
       expect(value(files()[0]!)).toBeGreaterThan(0);
+    });
+
+    it("removes both folders only after its children have ended", async () => {
+      const { own, records, runs, e, acquire, files, value } = setup();
+      execFileSync("node", [tool, "acquire", "r1", join(runs, "r1"), "@develop", "--wait-sec", "0"], { env: { ...e, FACTORY_TEST_SLOT_WAIT_DIR: "" } });
+      const c = acquire("r2", "5");
+      await until(() => files().length > 0 && value(files()[0]!) > 0);
+      let atExit: boolean[] = [];
+      c.once("exit", () => {
+        atExit = [existsSync(own), existsSync(records)];
+      });
+      await cleanup();
+      expect(atExit).toEqual([true, true]);
+      expect(c.signalCode).toBe("SIGKILL");
+      expect([existsSync(own), existsSync(records)]).toEqual([false, false]);
     });
   });
 });
