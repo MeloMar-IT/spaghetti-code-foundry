@@ -7,6 +7,7 @@ import type { SelfUpdateConfig } from "./config.js";
 import { redactText } from "./credentials/redact.js";
 import { cleanLine } from "./errors.js";
 import { gh } from "./github.js";
+import { storeFor } from "./stories/store.js";
 import { readFindings, type Finding } from "./monitor/findings.js";
 import type { UpdateState } from "./self-update-state.js";
 
@@ -296,11 +297,34 @@ export interface ChannelGh {
   verifyGood(repo: string, commit: string): Promise<Verified>;
   dispatch(repo: string, commit: string, verdict: Verdict): Promise<void>;
   resolveCommit(repo: string, ref: string): Promise<string>;
+  /** Whether GitHub ran the tests of this exact code (this commit, or a pull request head with the same tree) and every check passed. Reading only. */
+  checksPassed(repo: string, commit: string): Promise<ChecksVerdict>;
+}
+
+export type ChecksVerdict = { ok: true; by: string } | { ok: false; why: string };
+export interface CheckRun { name: string; status: string; conclusion: string | null }
+const SHA_RE = /^[0-9a-f]{40}$/;
+
+/**
+ * Pure: whether these check runs prove that the tests passed. At least one check must be about tests (its name says "test"), every
+ * check must be finished, and every one must have succeeded, been skipped or been neutral. Else why not.
+ */
+export function judgeChecks(runs: readonly CheckRun[]): ChecksVerdict {
+  if (!runs.length) return { ok: false, why: "GitHub has no checks for this code" };
+  if (!runs.some((r) => /test/i.test(r.name))) return { ok: false, why: "none of the checks on GitHub is about tests" };
+  const open = runs.filter((r) => r.status !== "completed");
+  if (open.length) return { ok: false, why: "a check on GitHub has not finished" };
+  const bad = runs.find((r) => !["success", "skipped", "neutral"].includes(r.conclusion ?? ""));
+  if (bad) return { ok: false, why: "a check on GitHub did not pass" };
+  return { ok: true, by: `${runs.length} checks` };
 }
 
 export type GhRun = (args: string[], timeoutMs: number) => Promise<string>;
 
-export function ghChannel(run: GhRun = (args, t) => gh(args, undefined, t), tmpDir: string = tmpdir()): ChannelGh {
+/** The check runs of a commit: read through the story store, the one place that talks to GitHub about them. */
+export type ChecksOf = (repo: string, sha: string) => Promise<CheckRun[]>;
+
+export function ghChannel(run: GhRun = (args, t) => gh(args, undefined, t), tmpDir: string = tmpdir(), checks: ChecksOf = (repo, sha) => storeFor(repo).checks(sha, API_TIMEOUT_MS)): ChannelGh {
   return {
     async canPush(repo) {
       return (await run(["api", `repos/${repo}`, "--jq", ".permissions.push"], API_TIMEOUT_MS)).trim() === "true";
@@ -335,6 +359,30 @@ export function ghChannel(run: GhRun = (args, t) => gh(args, undefined, t), tmpD
     },
     async dispatch(repo, commit, verdict) {
       await run(["workflow", "run", NOTE_WORKFLOW, "--repo", repo, "--ref", "main", "-f", `commit=${commit}`, "-f", `verdict=${verdict}`], API_TIMEOUT_MS);
+    },
+    async checksPassed(repo, commit) {
+      try {
+        if (!SHA_RE.test(commit)) return { ok: false, why: "the commit is not known" };
+        // the tree and the parents of the commit: a merge made on GitHub has the head of its pull request as the second parent
+        const info = async (sha: string): Promise<{ tree: string; parents: string[] }> => {
+          const out = await run(["api", `repos/${repo}/commits/${sha}`, "--jq", "{tree: .commit.tree.sha, parents: [.parents[].sha]}"], API_TIMEOUT_MS);
+          return z.object({ tree: z.string().regex(SHA_RE), parents: z.array(z.string().regex(SHA_RE)) }).parse(JSON.parse(out));
+        };
+        const here = await info(commit);
+        let why = "GitHub has no checks for this code";
+        for (const sha of [commit, ...here.parents.slice(1, 6)]) {
+          if (sha !== commit && (await info(sha)).tree !== here.tree) {
+            why = "the merged branch is not the same code";
+            continue;
+          }
+          const v = judgeChecks(await checks(repo, sha));
+          if (v.ok) return { ok: true, by: `${v.by} on ${sha === commit ? "this commit" : `the merged branch ${sha.slice(0, 7)}`}` };
+          why = v.why;
+        }
+        return { ok: false, why };
+      } catch (e) {
+        return { ok: false, why: `GitHub could not be asked: ${oneLine(e)}` };
+      }
     },
     async resolveCommit(repo, ref) {
       const sha = (await run(["api", `repos/${repo}/commits/${ref}`, "--jq", ".sha"], API_TIMEOUT_MS)).trim();

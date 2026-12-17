@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
-import { lstatSync, opendirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, opendirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { githubKey } from "./auth/repo-url.js";
@@ -300,6 +300,20 @@ export function judgeTestCmd(step: UpdateStep | undefined, cmd: string | undefin
   const full = base !== undefined && parts.length <= MAX_PARTS && parts.filter((p) => p === base).length === 1
     && parts.every((p) => p === base || BESIDE_TESTS.some((r) => r.test(p)));
   return full ? { ok: true } : no("it does not run the full test suite");
+}
+
+/** The tests of the short check: they start the CLI, read the settings and answer the health check. Only files that exist in the commit run. */
+export const SMOKE_TESTS: readonly string[] = ["tests/health.test.ts", "tests/cli.test.ts", "tests/config-save.test.ts", "tests/self-update-start.test.ts"];
+
+/**
+ * The step of the short check: the project's own vitest on `SMOKE_TESTS`, with the time limit and environment of the test step (at most 10 minutes).
+ * Undefined when the commit has no vitest or none of the files: the build is then the check.
+ */
+export function smokeStep(step: UpdateStep, dir: string): UpdateStep | undefined {
+  const vitest = join(dir, "node_modules", ".bin", "vitest");
+  const files = SMOKE_TESTS.filter((f) => existsSync(join(dir, f)));
+  if (!files.length || !existsSync(vitest)) return undefined;
+  return { name: "test", cmd: vitest, args: ["run", ...files], timeoutMs: Math.min(step.timeoutMs ?? 600_000, 600_000), ...(step.env ? { env: step.env } : {}) };
 }
 
 /** The release record in `dir` that lets the self-update skip `step` on `tree`: made with one of `cmds` that is accepted. Else why not. Never throws. */

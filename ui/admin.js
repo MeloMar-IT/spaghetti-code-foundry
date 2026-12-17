@@ -126,6 +126,8 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const selfRepo = input(c.self_update?.repo ?? "", { class: "mono", placeholder: "owner/name" });
   const selfChannel = h("select", {}, [["", "Automatic"], ["early", "early"], ["stable", "stable"]].map(([v, l]) => h("option", { value: v }, l)));
   selfChannel.value = c.self_update?.channel ?? "";
+  const selfTests = h("select", {}, [["github", "GitHub's checks, else a short check"], ["smoke", "A short check"], ["full", "The whole test suite here"]].map(([v, l]) => h("option", { value: v }, l)));
+  selfTests.value = c.self_update?.tests ?? "github";
   const net = c.server ?? { listen: "127.0.0.1", allowed_hosts: [], allow_insecure_http: false, memory_limit_mb: 2048 };
   const memIn = input(String(net.memory_limit_mb ?? 2048), { type: "number", min: 0, step: 1 });
   const listenSel = h("select", {}, ["127.0.0.1", "::1", "0.0.0.0", "::"].map((a) => h("option", { value: a }, a)));
@@ -220,7 +222,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       protected_branches: protectedB.value.split(",").map((s) => s.trim()).filter(Boolean),
       secret_scan: secrets.el.checked,
       hotfix_to_main: hotfix.el.checked,
-      self_update: { enabled: selfUpdate.el.checked, repo: selfRepo.value.trim() || undefined, channel: selfChannel.value || undefined },
+      self_update: { enabled: selfUpdate.el.checked, repo: selfRepo.value.trim() || undefined, channel: selfChannel.value || undefined, tests: selfTests.value },
       notify: notifyFrom({
         macos: macos.el.checked, slack: slack.value, removeSlack: slackRemove.el.checked, command: cmd.value, on: on.filter(([, x]) => x.el.checked).map(([s]) => s),
         successes: successes.el.checked, throttle: throttle.value, quietFrom: quietFrom.value, quietTo: quietTo.value, summaryAt: summaryAt.value,
@@ -370,6 +372,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       hinted(selfUpdate.row, selfUpdate.el, hint("self_update.enabled")),
       f("Repository the Foundry may update from", selfRepo, hint("self_update.repo", "Needs one stop and start of the Foundry after upgrading.")),
       f("Update channel", selfChannel, hint("self_update.channel")),
+      f("Tests of an update", selfTests, hint("self_update.tests")),
       hinted(sbxClaude.row, sbxClaude.el, hint("sandbox.claude")),
       hinted(sbxOff.row, sbxOff.el, hint("sandbox.user_runs", "Without the sandbox, a shell step of a user's run can read this Mac account's files.")),
       f("Docker image for sandboxed shell steps", sbxImage, hint("sandbox.docker_image", "Steps marked “Run in Docker” run in this image with only the workspace mounted.")),

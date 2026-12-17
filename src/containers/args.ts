@@ -526,6 +526,13 @@ export const stepCancelArgs = (ref: string, stepId: string, uid: number, gid: nu
 
 /** `-v` removes the anonymous volume of a run's own Docker (#1240) with the container. */
 export const stopArgs = (name: string): string[] => ["rm", "-f", "-v", name];
+
+/** `docker update --cpus`: changes the processor limit of a running container, nothing else. */
+export function cpusUpdateArgs(id: string, cpus: number): string[] {
+  if (!OBJECT_ID_RE.test(id)) throw new ContainerRefusal("not a valid container reference");
+  if (!Number.isFinite(cpus) || cpus < 0.5 || cpus > 64) throw new ContainerRefusal("not a valid processor limit");
+  return ["update", "--cpus", String(cpus), id];
+}
 export const statusArgs = (name: string): string[] => ["inspect", "--format", "{{.State.Status}}", name];
 export const logsArgs = (name: string, lines: number): string[] => ["logs", "--tail", String(lines), name];
 /** The run containers and proxies of this install (of one run when `runId` is given), found by their labels: `<id> <name> <run id> <role>`. */

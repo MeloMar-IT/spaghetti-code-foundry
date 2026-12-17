@@ -375,6 +375,11 @@ const SelfUpdateSchema = z
     repo: z.string().refine(validGithubName, "not a GitHub repository name (owner/name)").optional(),
     /** "early": follows main. "stable": only commits that ran well on an early install. Not set: early only for a login that can push. */
     channel: z.enum(["early", "stable"]).optional(),
+    /**
+     * What the update does with the tests of a commit that the Foundry's own release check has no record for: "github" (default) accepts the
+     * green checks that GitHub ran on this code and, without them, runs a short check; "smoke" always runs the short check; "full" runs the whole suite here.
+     */
+    tests: z.enum(["full", "github", "smoke"]).default("github"),
   })
   .strict()
   .refine((u) => !u.enabled || u.repo, { message: "name the repository the Foundry may update from (owner/name)", path: ["repo"] })
@@ -716,6 +721,8 @@ export const ConfigSchema = z
       image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("node:22-slim"),
       memory_mb: z.number().int().min(256).max(65_536).default(2048),
       cpus: z.number().min(0.5).max(64).default(2),
+      /** The processor limit of a run container while one of its steps runs the tests; `cpus` is the limit the rest of the time and the number the queue counts. Not above `cpus` means no change. */
+      test_cpus: z.number().min(0.5).max(64).default(4),
       max_minutes: z.number().int().min(5).max(1440).default(120),
       /** #1451: `on` runs every step of a run in that run's own container, started by the container service. */
       runs: z.enum(["on", "off"]).default("off"),

@@ -295,10 +295,18 @@ The output is stdout + stderr (long output is trimmed to the end).
   run: git push -q -u origin HEAD
 ```
 
+```yaml
+- id: tests
+  type: shell
+  github_tests: unless_quick        # a test step: GitHub's answer first (true, or unless_quick); see below
+  run: "{{vars.test_cmd}}"
+```
+
 - Set `repo_access: true` on every shell step that calls `gh`, uses the remote with git (`clone`,
   `fetch`, `pull`, `push`, `ls-remote`), or calls a helper script that does.
 - Only shell steps have it.
 - Never set it on a step that runs the project's tests or build. Split a step that does both.
+- To test on GitHub instead of here, give the test step `github_tests: true` (or `github_tests: unless_quick`: only when no `quick_test_cmd` is set), not `repo_access`. Before such a step the engine runs `node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"` as a trusted step with the sign-in, which writes `github-tests.json` into the run folder; the test step reads it with `node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}"` (exit 0 passed on GitHub, 1 failed, 2 no answer: run the tests here). The flow variable `github_tests: no` turns it off. See the test steps of `issue-gitflow`.
 - A step with it cannot have `sandbox: true` and cannot be listed in a `parallel` step.
 - In a run with an owner, a marked step signs in with the stored sign-in of the repository named by
   `github_repo`: a token (`GH_TOKEN` for `gh`, a credential helper for git), a deploy key (git over

@@ -80,6 +80,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
   z.object({ op: z.literal("status"), runId: RUN_ID }).strict(),
+  /** Sets the processor limit of the run container to the base or the test value of the settings; the caller never names a number. */
+  z.object({ op: z.literal("limits"), runId: RUN_ID, mode: z.enum(["base", "test"]) }).strict(),
   /** #1522: pauses the run container and starts the GitHub container next to it, for one step that signs in to the repository. */
   z.object({ op: z.literal("github-start"), runId: RUN_ID }).strict(),
   /** #1522: removes the GitHub container and lets the run container go on. */

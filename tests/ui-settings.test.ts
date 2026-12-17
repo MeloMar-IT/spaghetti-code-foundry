@@ -488,7 +488,14 @@ describe("Settings → Safety: self-update", () => {
     repo(main).value = " acme/foundry ";
     main.all("button").find((b) => b.textContent === "Save")!.click();
     await flush();
-    expect(puts[0].self_update).toEqual({ enabled: true, repo: "acme/foundry" });
+    expect(puts[0].self_update).toEqual({ enabled: true, repo: "acme/foundry", tests: "github" });
+  });
+
+  it("keeps the tests setting of an update when it saves", async () => {
+    const { main, puts } = await render({}, "127.0.0.1", 200, { self_update: { enabled: true, repo: "acme/foundry", tests: "full" } });
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(puts[0].self_update.tests).toBe("full");
   });
 
   it("keeps the update channel when it saves", async () => {
