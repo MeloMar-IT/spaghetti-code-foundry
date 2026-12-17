@@ -6,6 +6,7 @@ import { setCap } from "./caps.js";
 import { localDay } from "./digest.js";
 import { loadPerCore } from "./load.js";
 import { readBack } from "./read-back.js";
+import { linuxSample } from "../platform/linux-sample.js";
 
 export { loadPerCore };
 
@@ -27,7 +28,18 @@ export interface Sample {
   swapMb?: number;
   /** Why the machine is throttled. Absent: it is not, or this could not be read. */
   throttled?: string;
+  /** The figures this system cannot measure ("memory pressure", "swap", "thermal state"). Reports say so instead of showing a zero. Absent: all are measured. */
+  unmeasured?: string[];
 }
+
+/** What a report says of the figures a system cannot measure; undefined when all are measured. */
+export const unmeasuredLine = (list: unknown): string | undefined => {
+  const names = Array.isArray(list) ? list.filter((x): x is string => typeof x === "string" && /^[a-z ]{1,30}$/.test(x)) : [];
+  return names.length ? `${names.join(", ")}: not measured on this system` : undefined;
+};
+
+/** The figures only macOS measures; where `macProbes` is off and nothing else reads them, they are unmeasured. */
+export const MAC_ONLY_FIGURES = ["memory pressure", "swap", "thermal state"];
 
 /** CPU time of all cores since boot (ms, summed over cores): idle, and all states together. */
 export interface CpuTimes { idle: number; total: number }
@@ -301,14 +313,15 @@ export function decide(prev: GovernorState, s: Sample, configured: number, now: 
 export const calmLoad = (l: Pick<Sample, "load1" | "load5">, set: Settings = DEFAULTS): boolean => l.load1 <= set.low && l.load5 <= set.low;
 
 /**
- * The portable part is the load per core and the CPU times. Memory pressure, swap and thermal state come from macOS
+ * On Linux the figures come from /proc and /sys (`linuxSample`). The portable part is the load per core and the CPU times. Memory pressure, swap and thermal state come from macOS
  * tools; `macProbes: false` skips them (pressure stays 1, no swap, no throttle) where the setup has none.
  */
 export function sample(o: { macProbes?: boolean } = {}): Sample {
+  if (process.platform === "linux" && o.macProbes !== false) return linuxSample();
   const cores = availableParallelism();
   const load = loadPerCore();
   const cpu = cpuTimes(cpus());
-  if (o.macProbes === false) return { ...load, pressure: 1, cores, ...(cpu ? { cpu } : {}) };
+  if (o.macProbes === false) return { ...load, pressure: 1, cores, ...(cpu ? { cpu } : {}), unmeasured: [...MAC_ONLY_FIGURES] };
   let pressure = 1;
   try {
     pressure = Number(execFileSync("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"], { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim()) || 1;

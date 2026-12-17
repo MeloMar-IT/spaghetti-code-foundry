@@ -2,6 +2,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { procTable } from "./proc-read.js";
 
 /** A process as `ps` shows it. `start` (the start time) tells a process from a later one that got the same pid. */
 export interface ProcRow {
@@ -64,18 +65,21 @@ export function processTable(timeoutMs = 5000): ProcRow[] | undefined {
     const out = execFileSync(psPath(), PS_ARGS, { env: psEnv(), timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     return parsePs(out);
   } catch {
-    return undefined;
+    return linuxFallback();
   }
 }
+
+/** Where `ps` is missing or fails on Linux, /proc tells the same (the rows carry the same start text). Elsewhere: nothing. */
+const linuxFallback = (): DetailRow[] | undefined => (process.platform === "linux" && !process.env.FACTORY_TEST_SLOT_PS ? procTable() : undefined);
 
 export function processTableAsync(timeoutMs = 5000): Promise<ProcRow[] | undefined> {
   return new Promise((resolve) => {
     try {
       execFile(psPath(), PS_ARGS, { env: psEnv(), timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" }, (err, stdout) => {
-        resolve(err ? undefined : parsePs(stdout));
+        resolve(err ? linuxFallback() : parsePs(stdout));
       });
     } catch {
-      resolve(undefined);
+      resolve(linuxFallback());
     }
   });
 }
@@ -279,7 +283,7 @@ const psText = (args: string[], timeoutMs: number): Promise<string | undefined> 
 /** Every process now with its group and command; undefined when ps fails. */
 export async function processDetailsAsync(timeoutMs = 2000): Promise<DetailRow[] | undefined> {
   const out = await psText(["-ww", "-A", "-o", "pid=,ppid=,pgid=,lstart=,command="], timeoutMs);
-  return out === undefined ? undefined : parsePsDetails(out);
+  return out === undefined ? linuxFallback() : parsePsDetails(out);
 }
 
 /**
