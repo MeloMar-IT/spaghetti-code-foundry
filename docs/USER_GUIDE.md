@@ -12970,7 +12970,7 @@ Before you start, you need Docker with Compose (`docker compose version` must pr
 5. Wait until `docker compose ps` shows `healthy` (the first start can take about a minute), then open
    `http://localhost:4777`.
 
-Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
+`SCF_PORT` in `.env` changes the port on this computer (default 4777); `compose.yaml` passes it to the server as `SCF_PUBLISHED_PORT`, so the browser's `localhost:<port>` is accepted as the Foundry's own name. Compose refuses to start when `SCF_IMAGE_TAG` is not set; it says so and names the file to set it in.
 
 ### The first admin
 

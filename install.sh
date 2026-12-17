@@ -193,7 +193,7 @@ docker)
 The server answers on http://localhost:$PORT (this computer only).
   1. Open it and make the first admin account, or:  cd $DIR && docker compose exec scf scf user create --admin
   2. Keep a copy of $DIR/scf-credential-key outside this computer: without it the stored credentials cannot be read.
-  3. Stop: cd $DIR && docker compose $COMPOSE_FILES down   (your data stays in the volume or in $DATA)
+  3. Stop: cd $DIR && docker compose $COMPOSE_FILES down   (your data stays in $( [ "$RUN_CONTAINERS" = 1 ] && echo "$DATA" || echo "the Docker volume scf_scf-data"))
 N
   ;;
 esac
