@@ -1,7 +1,7 @@
 // The environment of a test process: a temporary data folder, a fake Keychain, no real services.
 // No imports from vitest: tests/setup.ts and the seeded server of the browser tests (tests/browser/server.ts) both use this.
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { useDefaultKeychain } from "./default-keychain.js";
 
@@ -18,6 +18,14 @@ export function isolateTestEnv(): void {
   // talk to local fakes only and set these themselves where they look at them.
   for (const k of Object.keys(process.env)) {
     if (/^((https?|all|no)_proxy|npm_config_(https_)?proxy|NODE_USE_ENV_PROXY|GIT_CONFIG_(GLOBAL|NOSYSTEM|PARAMETERS))$/i.test(k)) delete process.env[k];
+  }
+  // Tests commit in temporary repositories. A machine with no git settings of its own (a run container) gets the ones the
+  // tests on GitHub use.
+  if (![join(homedir(), ".gitconfig"), join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "git", "config")].some((f) => existsSync(f))) {
+    const xdg = mkdtempSync(join(tmpdir(), "git-config-"));
+    mkdirSync(join(xdg, "git"));
+    writeFileSync(join(xdg, "git", "config"), "[user]\n\tname = CI\n\temail = ci@example.invalid\n[init]\n\tdefaultBranch = main\n");
+    process.env.XDG_CONFIG_HOME = xdg;
   }
   // No test finds a credential key of this computer: no systemd credentials folder, and the Docker secrets folder is an empty one.
   delete process.env.CREDENTIALS_DIRECTORY;

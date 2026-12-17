@@ -116,7 +116,7 @@ describe("issue state store", () => {
       { ...good, failedAt: 7 },
       { ...good, checkedAt: "soon" },
       { ...good, repo: 5 },
-      { ...good, repo: "c/d" },
+      { ...good, repo: "c/dd" }, // not the same size as good: some file systems stamp two writes in one tick alike
     ];
     for (const b of bad) {
       writeFileSync(fileFor("a/b"), typeof b === "string" ? b : JSON.stringify(b));

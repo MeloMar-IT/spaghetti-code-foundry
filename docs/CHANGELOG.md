@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed: a request body that is too large (413) now closes the connection, so a client that is still sending the rest of it cannot block the next request on the same connection (seen with Node 22). The tests also work on a machine with no git settings of its own (they use the ones of the tests on GitHub) and on a file system with coarse file times.
 - A run container can run programs that a step writes to `/tmp` or its home folder. Both folders were `noexec` by
   Docker's default, so many tests failed inside a container.
 - Fixed: on Node 22, keeping the release files of a local project could end with a plain file error instead of the
