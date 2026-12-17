@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { inContainer } from "../platform/setup.js";
-import { imageBuildArgs, imageInspectArgs, imagePinArgs, imagePullArgs, imageRmArgs, imageTagArgs } from "./args.js";
+import { imageBuildArgs, imageBuildBaseArgs, imageInspectArgs, imagePinArgs, imagePullArgs, imageRmArgs, imageTagArgs } from "./args.js";
 import { PACKAGE_ROOT, baseRunImage, candidateRunImage, localImagesDir, localRunImage, readRelease } from "./run-image.js";
 import { type DockerExec, dockerExec } from "./service.js";
 
@@ -10,13 +10,25 @@ import { type DockerExec, dockerExec } from "./service.js";
  * at the version pinned for this release (Anthropic's npm package). It never pushes: Claude Code is not redistributed.
  */
 
-export type BuildStep = "read the release" | "pull the base run image" | "install Claude Code" | "check the new image" | "tag the new image";
+export type BuildStep = "read the release" | "build the base run image" | "pull the base run image" | "install Claude Code" | "check the new image" | "tag the new image";
 
 export interface BuildDeps {
   docker: DockerExec;
   /** The package root (it holds `package.json` and `images/local`); default: this package. */
   root?: string;
   log?: (line: string) => void;
+  /** Build the base run image from `images/run` of the package instead of pulling the published one (a release that is not published). */
+  source?: boolean;
+}
+
+/** The lines `NAME=value` of `images/run/versions.env`; a comment or an empty line is skipped. */
+export function readVersions(file: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of readFileSync(file, "utf8").split("\n")) {
+    const m = /^([A-Z][A-Z0-9_]*)=(\S+)\s*$/.exec(line);
+    if (m?.[1] && m[2]) out[m[1]] = m[2];
+  }
+  return out;
 }
 
 export type BuildResult =
@@ -55,9 +67,19 @@ export async function buildRunImage(d: BuildDeps): Promise<BuildResult> {
   const old = await d.docker(imageInspectArgs(image), INSPECT_MS);
   const before = old.code === 0 && !old.timedOut ? idOf(old.stdout) : undefined;
   const failed = (step: BuildStep, error: string): BuildResult => ({ ok: false, step, error, image, ...(before ? { before } : {}) });
-  log(`Pulling ${base} …`);
-  const pulled = await d.docker(imagePullArgs(base), PULL_MS);
-  if (pulled.code !== 0 || pulled.timedOut) return failed("pull the base run image", why(pulled));
+  if (d.source) {
+    const runDir = join(root, "images", "run");
+    const file = join(runDir, "base.Dockerfile");
+    const versions = join(runDir, "versions.env");
+    if (!existsSync(file) || !existsSync(versions)) return failed("build the base run image", "images/run/base.Dockerfile or images/run/versions.env is missing");
+    log(`Building ${base} from images/run (this release is not published) …`);
+    const baseBuilt = await d.docker(imageBuildBaseArgs({ dockerfile: file, context: runDir, versions: readVersions(versions), version: release.version, tag: base }), BUILD_MS);
+    if (baseBuilt.code !== 0 || baseBuilt.timedOut) return failed("build the base run image", why(baseBuilt));
+  } else {
+    log(`Pulling ${base} …`);
+    const pulled = await d.docker(imagePullArgs(base), PULL_MS);
+    if (pulled.code !== 0 || pulled.timedOut) return failed("pull the base run image", why(pulled));
+  }
   log(`Adding Claude Code ${release.claudeCode} …`);
   const built = await d.docker(imageBuildArgs({ dockerfile, context: localImagesDir(root), base, claudeCodeVersion: release.claudeCode, tag: candidate }), BUILD_MS);
   if (built.code !== 0 || built.timedOut) return failed("install Claude Code", why(built));
@@ -101,8 +123,8 @@ export interface ImagesCommandDeps {
 /** `scf images build`: returns the exit code. */
 export async function imagesCommand(args: string[], io: { out(s: string): void }, deps?: ImagesCommandDeps): Promise<number> {
   const d = deps ?? {};
-  if (args.length !== 1 || args[0] !== "build") {
-    io.out("Usage: scf images build");
+  if (args[0] !== "build" || args.length > 2 || (args.length === 2 && args[1] !== "--source")) {
+    io.out("Usage: scf images build [--source]   (--source builds the base run image from this code instead of pulling the published one)");
     return 2;
   }
   if (inContainer(d.env ?? process.env)) {
@@ -113,7 +135,7 @@ export async function imagesCommand(args: string[], io: { out(s: string): void }
     io.out("Run images are not available on Windows.");
     return 1;
   }
-  const r = await buildRunImage({ docker: d.docker ?? dockerExec("docker"), ...(d.root ? { root: d.root } : {}), log: io.out });
+  const r = await buildRunImage({ docker: d.docker ?? dockerExec("docker"), ...(d.root ? { root: d.root } : {}), ...(args[1] === "--source" ? { source: true } : {}), log: io.out });
   if (r.ok) {
     io.out(`Built ${r.image} from ${r.base} with Claude Code ${r.claudeCode}. It stays on this computer and is never pushed.`);
     return 0;
