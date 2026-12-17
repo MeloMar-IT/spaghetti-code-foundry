@@ -867,7 +867,8 @@ The images a run will later use are built from `images/run/`. Nothing pulls or s
 do that), so the Foundry's behaviour is unchanged. The aim is that a run gets only the tools it needs.
 
 - **Base image.** `images/run/base.Dockerfile` is `node:<NODE_VERSION>-bookworm-slim` with Git, `gh` (GitHub's apt
-  repository) and Codex (`@openai/codex`, from npm). Nothing else: no Claude Code, no Java, Python, Go or browser. The
+  repository), Codex (`@openai/codex`, from npm), and `ps`, `ssh` and `jq`, which the flows call in every run
+  (and a user entry for uid 501, which `ssh` needs). Nothing else: no Claude Code, no Java, Python, Go or browser. The
   image runs as `node` (uid 1000).
 - **Versions.** Every pinned version is one line of `images/run/versions.env`: Node.js, Git, `gh`, Codex, Temurin (Java),
   Python, Go and Playwright. The Image budget workflow passes each line as a `--build-arg`. A build with a missing
