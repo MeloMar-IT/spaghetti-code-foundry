@@ -85,6 +85,7 @@ vars:
   revise_above_risk: "75"
   review_twice_above_risk: off
   reuse_test_results: yes
+  github_tests: yes
   static_check_cmd: auto
   flow_check: yes
   quick_test_cmd: auto
@@ -202,6 +203,10 @@ var_info:
   reuse_test_results:
     label: Reuse test results
     help: Skip a test run when the same code was already tested.
+    kind: yes_no
+  github_tests:
+    label: Tests on GitHub
+    help: "If the repository is on GitHub and its Actions workflows start on a push to a ci/ branch, the full tests run there: the committed code goes to a temporary ci/ branch, the result is read, the branch is removed. Otherwise, or if GitHub cannot answer, they run here. no: always here."
     kind: yes_no
   static_check_cmd:
     label: Static check command
@@ -413,6 +418,7 @@ steps:
   - id: baseline_tests
     type: shell
     timeout_sec: 7200
+    github_tests: true
     run: |-
       rm -f "{{run.dir}}/baseline-red.json" "{{run.dir}}/baseline-note.md" "{{run.dir}}/baseline-verdict.txt" "{{run.dir}}/baseline-stop.json"
       base="$FACTORY_VAR_DEVELOP_BRANCH"; base_sha=""; base_clean=""
@@ -434,10 +440,18 @@ steps:
       [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
       if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
         [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+      elif [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
       else
         quarantine_ok=yes
         loads=0; alone_failed=""; alone_left=""
@@ -518,6 +532,7 @@ steps:
   - id: baseline_main
     type: shell
     timeout_sec: 7200
+    github_tests: true
     run: |-
       git checkout -q -B "$FACTORY_VAR_MAIN_BRANCH" "origin/$FACTORY_VAR_MAIN_BRANCH" || { echo "cannot switch to $FACTORY_VAR_MAIN_BRANCH"; exit 1; }
       rm -f "{{run.dir}}/baseline-red.json" "{{run.dir}}/baseline-note.md" "{{run.dir}}/baseline-verdict.txt" "{{run.dir}}/baseline-stop.json"
@@ -532,6 +547,16 @@ steps:
       [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
@@ -1578,6 +1603,7 @@ steps:
   - id: run_tests
     type: shell
     timeout_sec: 7200
+    github_tests: unless_quick
     run: |-
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
@@ -1620,6 +1646,16 @@ steps:
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       loads=0; alone_failed=""; alone_left=""
       trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
       load_check() {
@@ -1859,6 +1895,7 @@ steps:
   - id: run_tests_1
     type: shell
     timeout_sec: 7200
+    github_tests: unless_quick
     run: |-
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
@@ -1901,6 +1938,16 @@ steps:
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       loads=0; alone_failed=""; alone_left=""
       trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
       load_check() {
@@ -2153,6 +2200,7 @@ steps:
   - id: run_tests_2
     type: shell
     timeout_sec: 7200
+    github_tests: unless_quick
     run: |-
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
@@ -2195,6 +2243,16 @@ steps:
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       loads=0; alone_failed=""; alone_left=""
       trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
       load_check() {
@@ -2526,6 +2584,7 @@ steps:
   - id: run_tests_3
     type: shell
     timeout_sec: 7200
+    github_tests: unless_quick
     run: |-
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
@@ -2568,6 +2627,16 @@ steps:
       if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
       fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       loads=0; alone_failed=""; alone_left=""
       trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
       load_check() {
@@ -2832,6 +2901,16 @@ steps:
       fi
       if [ -n "$q" ] && grep -q '"build":true' "{{run.dir}}/baseline-red.json"; then echo "the full suite runs here, not quick_test_cmd: no test was named before the change, so a quick run cannot be compared"; cmd="$all_cmd"; q=""; fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       loads=0; alone_failed=""; alone_left=""
       trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
       load_check() {
@@ -3053,6 +3132,7 @@ steps:
   - id: pretest_tests
     type: shell
     timeout_sec: 7200
+    github_tests: unless_quick
     description: Test the merge with develop ahead of the merge turn (the turn then needs no test run when develop did not move)
     resume_from: pretest_merge
     run: |-
@@ -3081,10 +3161,18 @@ steps:
         [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
         if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
         echo "\$ $cmd"
+        gh_out=""; gh_code=2
+        [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+        [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
         if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
           code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
           [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
           echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+        elif [ "$gh_code" -le 1 ]; then
+          if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+          printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+          echo; echo "=== summary ==="
+          { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
         else
           node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
           FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
@@ -3258,6 +3346,7 @@ steps:
   - id: test_develop
     type: shell
     timeout_sec: 28800
+    github_tests: true
     description: The merged develop must pass the tests before it is pushed
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); rm -f "{{run.dir}}/develop-tested"
@@ -3310,10 +3399,18 @@ steps:
             [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
             if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
             echo "\$ $cmd"
+            gh_out=""; gh_code=2
+            [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+            [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
             if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
               code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
               [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
               echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+            elif [ "$gh_code" -le 1 ]; then
+              if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+              printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+              echo; echo "=== summary ==="
+              { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
             else
               node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
               FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
@@ -3349,10 +3446,18 @@ steps:
       [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
       if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
         [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+      elif [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
       else
         loads=0; alone_failed=""; alone_left=""
         trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
@@ -3794,6 +3899,16 @@ steps:
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
       FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
       if [ "$code" -ne 0 ] && ! grep -q "^test-silence: " "{{run.dir}}/tests.log"; then echo "the tests failed — running them once more (a test can fail by chance on a busy machine)"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"; mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"; FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?; if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi; fi
@@ -4029,6 +4144,16 @@ steps:
       [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
       marker="{{run.dir}}/tests.marker"; touch "$marker"
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
       loads=0; alone_failed=""; alone_left=""
       trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
       load_check() {

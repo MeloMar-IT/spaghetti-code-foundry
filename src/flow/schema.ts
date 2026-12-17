@@ -230,6 +230,8 @@ export const ShellStepSchema = z
     sandbox: z.boolean().optional(),
     /** The step talks to the repository's host (gh, git clone/fetch/pull/push/ls-remote). Only these steps will get the repository's credential. */
     repo_access: z.boolean().optional(),
+    /** A test step: before it runs (with "unless_quick": only when no quick test command is set), the engine has the committed code tested by the repository's GitHub Actions (a trusted helper holds the sign-in, not this step) and the step reads the answer. */
+    github_tests: z.union([z.boolean(), z.literal("unless_quick")]).optional(),
   })
   .strict();
 

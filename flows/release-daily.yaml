@@ -873,6 +873,7 @@ steps:
   - id: sonar_deliver_tests
     type: shell
     timeout_sec: 28800
+    github_tests: true
     description: The merge of the SonarQube fixes with the newest develop must pass the story's tests before it is pushed
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); rm -f "{{run.dir}}/develop-tested"
@@ -925,10 +926,18 @@ steps:
             [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
             if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
             echo "\$ $cmd"
+            gh_out=""; gh_code=2
+            [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+            [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
             if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
               code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
               [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
               echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+            elif [ "$gh_code" -le 1 ]; then
+              if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+              printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+              echo; echo "=== summary ==="
+              { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
             else
               node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
               FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
@@ -964,10 +973,18 @@ steps:
       [ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf '%s\n%s\n' "$tree" "$bare" | shasum -a 256 | cut -c1-64)
       if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi
       echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
         [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
         echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"
+      elif [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
       else
         loads=0; alone_failed=""; alone_left=""
         trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT

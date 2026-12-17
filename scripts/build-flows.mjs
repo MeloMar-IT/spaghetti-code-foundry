@@ -67,6 +67,7 @@ const VAR_INFO = {
   test_limit_large_sec: { label: "Time limit per large test file (seconds)", help: "Seconds allowed per large test file. A lane's time limit is the sum over its files, and the whole lane is stopped at that sum. 0 = no limit.", kind: "number", min: 0, max: 86400 },
   test_size_rules: { label: "Test size rules", help: "One rule per line: a glob and a size, for example tests/e2e/** large. A marker in the file wins over a rule.", kind: "list", separator: "line" },
   verify_timeout_min: { label: "Check time limit (minutes)", help: "How long the full tests and build of the daily check may work, in minutes. The wait for a test slot does not count. At the limit they are stopped and the pull request stays a draft. 1 to 720.", kind: "number", min: 1, max: 720 },
+  github_tests: { label: "Tests on GitHub", help: "If the repository is on GitHub and its Actions workflows start on a push to a ci/ branch, the full tests run there: the committed code goes to a temporary ci/ branch, the result is read, the branch is removed. Otherwise, or if GitHub cannot answer, they run here. no: always here.", kind: "yes_no" },
   reuse_test_results: { label: "Reuse test results", help: "Skip a test run when the same code was already tested.", kind: "yes_no" },
   merge_batch_size: { label: "Stories per develop merge", help: "When more stories wait for their merge into develop, up to this many are merged together and tested with one full test run. A failing batch is halved until the story that breaks it is found. Hotfixes and stories with merge conflicts are never batched. 1 = off, one story at a time.", kind: "number", min: 1, max: 20 },
   delete_merged_branches: { label: "Delete merged branches", help: "Delete the feature branch after it is merged.", kind: "yes_no" },
@@ -1066,6 +1067,20 @@ const STORY_DEVELOP = {};
   const TEST_ACTIVITY = 'FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; ';
   const TEST_SIZES = 'node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true';
   const TEST_TIMES = 'node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; ' + TEST_ACTIVITY + TEST_SIZES + '; ' + HOME_AFTER;
+  // The answer of GitHub for the checked-out commit (#1547): the engine runs tools/github-ci.mjs (the only code with the sign-in)
+  // before a step with github_tests, and this step reads github-tests.json. 0 passed there, 1 failed there (the report is the
+  // log), 2 no answer: the tests run here. Not with a red baseline: its names are compared with the reports of a local run.
+  const GH_ASK = [
+    'gh_out=""; gh_code=2',
+    '[ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }',
+    '[ -z "$gh_out" ] || printf \'%s\\n\' "$gh_out"',
+  ];
+  const GH_DONE = [
+    'if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi',
+    'printf \'%s\\n\' "$gh_out" > "{{run.dir}}/tests.log"',
+    'echo; echo "=== summary ==="',
+    '{ [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"',
+  ];
   const testsRunFull = [
     CLEAR_TIMES,
     ADD_NEW,
@@ -1077,6 +1092,12 @@ const STORY_DEVELOP = {};
     ACTIVITY_ON,
     'marker="{{run.dir}}/tests.marker"; touch "$marker"',
     'echo "\\$ $cmd"',
+    ...GH_ASK,
+    'if [ "$gh_code" -le 1 ]; then',
+    ...GH_DONE.map((l) => '  ' + l),
+    // not the text `exit "$code"`: the wrappers below replace the step's last line by that text
+    '  exit "${code}"',
+    'fi',
     DOCKER_UP,
     RUN_TESTS,
     'tail -150 "{{run.dir}}/tests.log"',
@@ -1140,10 +1161,13 @@ const STORY_DEVELOP = {};
     '[ -n "$key" ] && [ "$bare" != "$cmd" ] && alt=$(printf \'%s\\n%s\\n\' "$tree" "$bare" | shasum -a 256 | cut -c1-64)',
     'if [ -n "$alt" ] && [ ! -f "$passed_dir/$key" ] && [ -f "$passed_dir/$alt" ]; then key="$alt"; fi',
     'echo "\\$ $cmd"',
+    ...GH_ASK,
     'if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then',
     '  code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"',
     '  ' + MARK_REUSED,
     '  echo; echo "=== summary ==="; echo "result: PASSED (already tested)" | tee "{{run.dir}}/last-tests.txt"',
+    'elif [ "$gh_code" -le 1 ]; then',
+    ...GH_DONE.map((l) => '  ' + l),
     'else',
     '  ' + DOCKER_UP,
     '  ' + RUN_TESTS,
@@ -1431,7 +1455,7 @@ const STORY_DEVELOP = {};
     ].join("\n"));
   };
   const tests = (id, fixId, next) => [
-    { id, type: "shell", timeout_sec: 7200, run: withFailedFirst(testsRun), on_failure: fixId, ...(next ? { on_success: next } : {}) },
+    { id, type: "shell", timeout_sec: 7200, github_tests: "unless_quick", run: withFailedFirst(testsRun), on_failure: fixId, ...(next ? { on_success: next } : {}) },
     {
       id: fixId,
       type: "claude",
@@ -1759,7 +1783,7 @@ const STORY_DEVELOP = {};
       description: "Read the plan comments again, to check the skills of the plan against the Foundry's own record",
       run: 'node "$FACTORY_TOOLS/story" comments-labels | node "$FACTORY_TOOLS/plan-comment"',
     },
-    { ...tests("baseline_tests", "baseline_failed")[0], run: withBaselineCheck(testsRunReuse), description: "Tests must pass before we change anything, unless every failing test is one the issue names to fix (a failing run is tried once more)", on_failure: "baseline_failed" },
+    { ...tests("baseline_tests", "baseline_failed")[0], github_tests: true, run: withBaselineCheck(testsRunReuse), description: "Tests must pass before we change anything, unless every failing test is one the issue names to fix (a failing run is tried once more)", on_failure: "baseline_failed" },
     {
       id: "implement",
       type: "claude",
@@ -2356,7 +2380,7 @@ const STORY_DEVELOP = {};
       auto_split_max_risk: "50", review_plan_label: "Factory_review_plan",
       test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
       // read by steps shared with issue-gitflow; these values keep what the daily flow did without them
-      develop_branch: "", reuse_test_results: "yes", quick_test_cmd: "",
+      develop_branch: "", reuse_test_results: "yes", github_tests: "yes", quick_test_cmd: "",
     },
     // A rejected split stops the run and keeps the unfinished work: the daily flow has no planner to plan again,
     // and pull_ticket → daily_branch would reset the folder and code the issue straight away.
@@ -3095,6 +3119,7 @@ const STORY_DEVELOP = {};
     id: "pretest_tests",
     type: "shell",
     timeout_sec: 7200,
+    github_tests: "unless_quick",
     description: "Test the merge with develop ahead of the merge turn (the turn then needs no test run when develop did not move)",
     resume_from: "pretest_merge",
     run: [
@@ -3117,6 +3142,7 @@ const STORY_DEVELOP = {};
     type: "shell",
     // A failing batch is tested in halves: several full test runs.
     timeout_sec: 28800,
+    github_tests: true,
     description: "The merged develop must pass the tests before it is pushed",
     // This run holds the merge turn of the repository: its tests start at once, without waiting for a test
     // slot behind other stories (everything that wants to merge waits for this run).
@@ -3685,7 +3711,7 @@ const STORY_DEVELOP = {};
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
