@@ -31,7 +31,7 @@ function boxOf() {
   const resultsDir = join(tmp, "container", "results");
   for (const d of [workspace, requestsDir, resultsDir]) mkdirSync(d, { recursive: true });
   const runner = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
-  const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
+  const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, secretsDir: "", hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
   const svc = { requests: [] as ContainerRequest[], finished: new Map<string, number>(), controllers: new Set<AbortController>(), running: new Set<Promise<unknown>>() };
   const client: ContainerClient = {
     request: async (req): Promise<ContainerResponse> => {
