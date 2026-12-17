@@ -82,6 +82,7 @@ export const CATALOGUE_REDO: Readonly<Record<string, RedoId | null>> = {
   "test-slot-waits": null,
   "memory-growth.json": null,
   "service.log": "agent-server",
+  "linger-enabled-by-scf": null,
   services: null,
   ".migrated-from": null,
   "MOVED-TO-SPAGHETTI-CODE-FOUNDRY.txt": null,

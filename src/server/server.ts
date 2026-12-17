@@ -80,7 +80,7 @@ import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
-import { CSP, HSTS, effectiveListen, listenProblem, localUrl, requestAccess } from "./net.js";
+import { CSP, HSTS, effectiveListen, listenProblem, listenWarning, localUrl, requestAccess } from "./net.js";
 import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
@@ -788,6 +788,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   opts.onStartStage?.("listen");
   await listenOn(opts.port);
   stage("listening");
+  const exposed = listenWarning(listen, config.server.allow_insecure_http, inContainer());
+  if (exposed) log(exposed);
   // Runs of older versions have no owner. The first admin takes them: now, and again later, since the admin may be
   // made with `scf user create --admin` while we run, and runs that were live are skipped until they end.
   const adopt = () => {

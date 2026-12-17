@@ -142,6 +142,16 @@ export function listenProblem(listen: string, adminExists: () => boolean, contai
   return `cannot listen on ${listen} without an account — create the first admin with "scf user create --admin", then start again`;
 }
 
+/**
+ * A warning for the server log when the server listens on a network address and takes plain HTTP from other computers:
+ * passwords and session cookies then cross the network unencrypted. Without `allow_insecure_http` other computers
+ * are refused unless they come through an HTTPS proxy, so there is nothing to warn about.
+ */
+export function listenWarning(listen: string, allowInsecureHttp: boolean, container = false): string | undefined {
+  if (isLoopback(listen) || container || !allowInsecureHttp) return undefined;
+  return `warning: listening on ${listen} with allow_insecure_http: passwords and session cookies cross the network unencrypted. Use it only on a network you trust; otherwise keep listen: 127.0.0.1 and put an HTTPS reverse proxy in front`;
+}
+
 /** The address to listen on: in a container a loopback setting means all addresses inside it, or a published port does not work. */
 export const effectiveListen = (listen: string, container: boolean) => (container && isLoopback(listen) ? "0.0.0.0" : listen);
 

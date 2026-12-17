@@ -161,7 +161,7 @@ Usage:
   scf data import <bundle> [--dry-run] [--map old=new] [--replace] [--passphrase-stdin] [--json]
                                                  Bring a bundle into this install; --dry-run shows the plan and writes
                                                  nothing. Watchers and schedules then wait until you confirm
-  scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
+  scf service install|uninstall|status        Keep \`scf serve\` running: a macOS login agent or a systemd user unit (Linux)
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
                                                  board, find, repos, settings, providers, monitor, flows, blocks, users,

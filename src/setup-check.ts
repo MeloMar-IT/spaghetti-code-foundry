@@ -205,6 +205,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     if (claudeState === "missing") {
       item.explain = "Claude Code is not on this computer. It is the AI helper that does the work. Then sign in: type claude in a terminal, then /login.";
       if (platform !== "windows") item.command = "npm install -g @anthropic-ai/claude-code";
+      if (platform === "linux") item.explain += " Without root, install it in your home folder: add `--prefix ~/.local` and put ~/.local/bin on the PATH, then run `scf service install` again so the service sees it.";
       item.link = { label: "How to install Claude Code", url: "https://docs.claude.com/en/docs/claude-code/setup" };
     } else if (claudeState === "unknown") item.explain = "The Foundry could not check whether Claude Code is on this computer.";
     items.push(item);
@@ -229,6 +230,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     if (codexState === "missing") {
       item.explain = "Codex is not on this computer. You only need it for OpenAI models. Then sign in: codex login.";
       item.command = "npm install -g @openai/codex";
+      if (platform === "linux") item.explain += " Without root, add `--prefix ~/.local` and put ~/.local/bin on the PATH.";
       item.link = { label: "How to install Codex", url: "https://developers.openai.com/codex/cli" };
     } else if (codexState === "unknown") item.explain = "The Foundry could not check whether Codex is on this computer.";
     items.push(item);

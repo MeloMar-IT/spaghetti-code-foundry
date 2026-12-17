@@ -306,7 +306,7 @@ describe("the login agent", () => {
     } finally {
       delete process.env.FACTORY_HOME;
     }
-    expect(() => installAnalyst("/x/cli.js", fakeHost("linux").host)).toThrow(/cron/);
+    expect(() => installAnalyst("/x/cli.js", fakeHost("win32").host)).toThrow(/cron/);
   });
 
   it("tries bootstrap again, with the pauses of a job install", () => {
