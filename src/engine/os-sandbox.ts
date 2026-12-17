@@ -70,8 +70,10 @@ export const TEAM_SANDBOX_REFUSED = "This computer cannot hold a team's run in a
  */
 export function runSandbox(run: { owner?: string; workspace?: string }, config: Pick<Config, "sandbox">, available: () => boolean = sandboxAvailable): "on" | "off" | { refused: string } {
   // on Linux a team's run needs port rules for its network, which bubblewrap cannot give (only the real check, not a test's `available`)
-  if (heldWorkspace(run.workspace) && available === sandboxAvailable && process.platform === "linux") return { refused: LINUX_TEAM_REFUSED };
-  if (heldWorkspace(run.workspace)) return available() ? "on" : { refused: TEAM_SANDBOX_REFUSED };
+  if (heldWorkspace(run.workspace)) {
+    if (!available()) return { refused: TEAM_SANDBOX_REFUSED };
+    return available === sandboxAvailable && process.platform === "linux" ? { refused: LINUX_TEAM_REFUSED } : "on";
+  }
   return sandboxedRun(run.owner, config, available);
 }
 

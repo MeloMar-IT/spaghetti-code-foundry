@@ -226,7 +226,8 @@ function programPath(name: string): string {
 /** The sandbox profile of one command. `box` is the only folder it may write; only an install reaches the network. */
 export function fixProfile(box: string, kind: FixKind, config: Config, gh: string): string {
   const paths = stepSandboxPaths({ runDir: box, learnings: join(box, "tmp", "learnings.md"), ghDir: gh, userRead: config.sandbox.user_read, lockDir: join(box, "tmp", "locks") });
-  const outbound = kind !== "install" ? [] : evaluationLimits() ? paths.outbound : ["*:443"];
+  // bubblewrap has no port rules: an install on Linux has the open network, every other command none
+  const outbound = kind !== "install" ? [] : evaluationLimits() ? paths.outbound : process.platform === "linux" ? undefined : ["*:443"];
   return stepProfile({ ...paths, outbound });
 }
 

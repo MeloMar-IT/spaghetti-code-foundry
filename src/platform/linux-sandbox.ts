@@ -190,7 +190,18 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
       if (d !== "/" && d !== home && !opensSecrets(d)) add(ro, d);
     }
   };
-  for (const p of paths.programs ?? []) bin(p);
+  for (const p of paths.programs ?? []) {
+    bin(p);
+    if (!p || !isAbsolute(p)) continue;
+    // a program that is a script of an npm package (npm, claude) needs the files of its package
+    const pkg = installDir(deepReal(p, real));
+    if (pkg && !opensSecrets(pkg)) add(ro, pkg);
+    // node from a prefix like /opt/node/22 or ~/.nvm/versions/node/v22 (bin/, lib/node_modules/npm): the whole prefix, read-only
+    if (p.endsWith("/node")) {
+      const prefix = dirname(dirname(deepReal(p, real)));
+      if (prefix.split(sep).length > 2 && prefix !== home && !within(prefix, "/usr") && !opensSecrets(prefix)) add(ro, prefix);
+    }
+  }
   const agent = paths.agentProgram && isAbsolute(paths.agentProgram) ? paths.agentProgram : undefined;
   bin(agent);
   const agentInstall = agent ? installDir(deepReal(agent, real)) : undefined;
