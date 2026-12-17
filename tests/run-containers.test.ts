@@ -147,6 +147,8 @@ function runnerDocker(): DockerExec {
       const maps: [string, string][] = ["/work", "/scf/tools", "/scf/hooks"].map((t) => [t, mountSource(args, t)]);
       const results = mountSource(args, "/scf/results");
       const hostPath = (p: string) => {
+        // The fake CLIs are files of this checkout, which may itself be at /work (tests inside a run container).
+        if (p.startsWith(`${resolve("tests/fixtures")}/`)) return p;
         const hit = maps.find(([t]) => p === t || p.startsWith(`${t}/`));
         return hit ? hit[1] + p.slice(hit[0].length) : p;
       };

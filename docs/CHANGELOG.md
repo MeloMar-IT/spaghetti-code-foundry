@@ -4,6 +4,11 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- A run container can run programs that a step writes to `/tmp` or its home folder. Both folders were `noexec` by
+  Docker's default, so many tests failed inside a container.
+- Fixed: on Node 22, keeping the release files of a local project could end with a plain file error instead of the
+  message that says they could not be kept. The tests no longer inherit the proxy or the git settings of a run
+  container. A test of the run containers no longer fails when the code is checked out at `/work`.
 - Fixed (part of #1522): in a container run, a test step failed with "test-slot: cannot record the test run" because the folder for the step's wait records did not exist inside the container. `tools/test-slot` now makes it. Tests: `tests/test-counts.test.ts`.
 - Changed (part of #1220): fixed the SonarQube findings in code added since the last cleanup: patterns that could backtrack for long are rewritten, a throw moved out of a `finally`, and invisible characters in source files are written as escapes. No behaviour changes.
 - Hardening: the eval safety controls read a run's workspace the same way the run diff does, without using the workspace's own git settings.
