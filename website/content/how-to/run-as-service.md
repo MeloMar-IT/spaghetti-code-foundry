@@ -12,7 +12,7 @@ This page is for admins who want the Foundry to keep working when no terminal is
 ## Before you start
 
 - The Foundry is installed and the `scf` command works (see [Install](/how-to/install/)).
-- A Mac. The login service is for macOS.
+- A Mac. The login service is for macOS. On Linux, `scf service install` makes a systemd service instead: see [Install on a Linux server](/how-to/install-linux-server/).
 - You are an admin of the Foundry. Self-update is switched on in Settings, which only an admin can change.
 - For self-update only: the Foundry runs from a git checkout of its own repository, on `main`, with no local changes.
 

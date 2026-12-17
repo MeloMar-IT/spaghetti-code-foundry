@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { join, sep } from "node:path";
 import { factoryHome } from "./flow/load.js";
-import { requirePart } from "./platform/setup.js";
+import type { SystemdHost } from "./platform/linux-services.js";
+import { PartUnavailableError, setupOf } from "./platform/setup.js";
 
 /** macOS login agent that keeps `scf serve` (UI + watchers + queue) running. */
 export const SERVICE_LABEL = "com.spaghetti-code-foundry.server";
@@ -24,6 +25,8 @@ export interface ServiceHost {
   launchctl(args: string[]): string;
   writeFile(path: string, data: string): void;
   removeFile(path: string): void;
+  /** Linux: how to reach systemd. Not set means the real machine; tests put a fake `systemctl` on PATH instead. */
+  systemd?: SystemdHost;
 }
 
 /** `launchctl` did not answer in time: nothing is known about the job. */
@@ -165,7 +168,10 @@ ${args.map((a) => `    <string>${esc(a)}</string>`).join("\n")}
 }
 
 function requireMac(host: ServiceHost) {
-  requirePart(host.platform, "services", "the service command supports macOS (launchd) only; on Linux run `scf serve` under systemd");
+  // the launchd functions: Linux has its own (src/platform/linux-services.ts)
+  if (host.platform !== "darwin") {
+    throw new PartUnavailableError(setupOf(host.platform), "services", "the launchd service code runs on macOS only; on Linux `scf service install` makes a systemd unit, elsewhere run `scf serve` under your own service manager");
+  }
 }
 
 const plistPath = (host: ServiceHost, label: string) => join(host.agentsDir, `${label}.plist`);

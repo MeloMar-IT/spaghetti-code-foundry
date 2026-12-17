@@ -440,7 +440,7 @@ export async function opsCommand(name: string, positionals: string[], cliPath: s
       const platform = (host ?? macHost()).platform;
       if (hasPart(platform, "schedules")) {
         const state = jobState(name, host);
-        if (state === "unknown") out(`${name} is installed, but launchd could not be asked whether it runs (scf ${name} status again, or scf ${name} install)`);
+        if (state === "unknown") out(`${name} is installed, but ${platform === "linux" ? "systemd" : "launchd"} could not be asked whether it runs (scf ${name} status again, or scf ${name} install)`);
         else out(state === "loaded" ? `${name} is installed` : state === "not loaded" ? `${name} is installed but not loaded: nothing runs (scf ${name} install)` : `${name} is not installed (scf ${name} install)`);
       } else out(unavailableLine(name, platform));
       if (name === "governor" || name === "limits") {
