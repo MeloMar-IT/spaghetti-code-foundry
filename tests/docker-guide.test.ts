@@ -131,7 +131,7 @@ describe("the Docker how-to page", () => {
 
   it("describes the Compose setup of compose.yaml, with the files it needs", () => {
     const compose = read("compose.yaml");
-    for (const t of ["scf:", "SCF_IMAGE_TAG", "SCF_TRUST_GATEWAY", '"127.0.0.1:4777:4777"', "scf-credential-key"]) {
+    for (const t of ["scf:", "SCF_IMAGE_TAG", "SCF_TRUST_GATEWAY", '"127.0.0.1:${SCF_PORT:-4777}:4777"', "scf-credential-key"]) {
       expect(compose, t).toContain(t);
       expect(page, t).toContain(t.replace(/^scf:$/, "docker compose up -d"));
     }

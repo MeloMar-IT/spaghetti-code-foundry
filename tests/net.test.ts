@@ -12,6 +12,21 @@ describe("isLoopback", () => {
 });
 
 describe("hostAllowed", () => {
+  it("accepts the published port of a container (SCF_PUBLISHED_PORT) as the Foundry's own name, and nothing else", () => {
+    const old = process.env.SCF_PUBLISHED_PORT;
+    try {
+      process.env.SCF_PUBLISHED_PORT = "4790";
+      for (const h of ["localhost:4790", "127.0.0.1:4790", "[::1]:4790", "localhost:4777"]) expect(hostAllowed(h, [], PORT), h).toBe(true);
+      for (const h of ["localhost:4791", "evil.example:4790"]) expect(hostAllowed(h, [], PORT), h).toBe(false);
+      for (const bad of ["0", "70000", "47x", "-1", " 4790", ""]) {
+        process.env.SCF_PUBLISHED_PORT = bad;
+        expect(hostAllowed("localhost:4790", [], PORT), bad).toBe(false);
+      }
+    } finally {
+      if (old === undefined) delete process.env.SCF_PUBLISHED_PORT;
+      else process.env.SCF_PUBLISHED_PORT = old;
+    }
+  });
   it.each(["localhost:4777", "127.0.0.1:4777", "[::1]:4777"])("%s passes with no settings", (h) => expect(hostAllowed(h, [], PORT)).toBe(true));
   it.each(["localhost:4778", "localhost", "127.0.0.2:4777", ""])("%s fails with no settings", (h) => expect(hostAllowed(h, [], PORT)).toBe(false));
   it("matches a name without port on the server port or no port", () => {
