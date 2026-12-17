@@ -32,7 +32,7 @@ import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, auton
 import { lockRoot } from "./running.js";
 import { sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
-import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
+import { ownDir, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
@@ -698,7 +698,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             if (keyAccess && stepEnvVars.GIT_SSH_COMMAND) stepEnvVars.GIT_SSH_COMMAND += ` -o ${sshProxyOption(egress.port)}`;
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
-          sandboxProfileText = sandboxProfile(
+          sandboxProfileText = stepProfile(
             stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
           );
         }

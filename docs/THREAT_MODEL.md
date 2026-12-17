@@ -14,7 +14,7 @@ covered by pattern search only, not read line by line.
 - **Another machine on the network.** Can reach the server's port if the server listens beyond
   localhost.
 
-**Read this first.** Shell steps and agent steps of a user's run are held by a macOS sandbox profile (#304, #305). SR-O1 is fixed in #302. A step cannot read the Mac account's files, the Keychain or the agent login, and agent steps sign in by a token variable of the server only. This holds on macOS only, with `sandbox.user_runs: required` (default), and `sandbox-exec` is a deprecated tool. With `sandbox.user_runs: off` (or `SCF_USER_SANDBOX=off`) nothing is held, and an admin's run is never held. The limits that remain are under "OS sandbox for steps of a user's run". Still give a user account only to people you trust with the token the server sets for the agents.
+**Read this first.** Shell steps and agent steps of a user's run are held by a macOS sandbox profile (#304, #305). SR-O1 is fixed in #302. A step cannot read the Mac account's files, the Keychain or the agent login, and agent steps sign in by a token variable of the server only. This holds on macOS (`sandbox-exec`, a deprecated tool) and on Linux (`bubblewrap`, #1236; a team's run is not started there yet), with `sandbox.user_runs: required` (default). With `sandbox.user_runs: off` (or `SCF_USER_SANDBOX=off`) nothing is held, and an admin's run is never held. The limits that remain are under "OS sandbox for steps of a user's run". Still give a user account only to people you trust with the token the server sets for the agents.
 
 ## User isolation
 
@@ -56,7 +56,7 @@ Every shell step and every Claude or Codex step of a user's run starts under `/u
 - **Area locks:** a running run has a marker in the lock folder, so `tools/area-lock` need not read other runs' `run.json`.
 
 **Limits.**
-- macOS only. Where no sandbox works, a user's run is refused (or, with the setting off, not held). `sandbox-exec` is marked deprecated by Apple.
+- macOS and Linux only (on Linux `bwrap` shares the host network and its abstract Unix sockets, and cannot protect a server-written file that does not exist when the step starts). Where no sandbox works, a user's run is refused (or, with the setting off, not held). `sandbox-exec` is marked deprecated by Apple.
 - The lock folder and the hooks folder (`hooks/allow/<token>`) are readable by every user's run.
 - `ssh` can still be called, but without keys.
 - The token is visible to the agent's shell tool, which can send it over the open network.
