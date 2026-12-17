@@ -411,7 +411,8 @@ calls it yet, so runs behave as before. Epic #1238 splits the rest into later pa
     other runs and the Docker socket are never mounted. A missing workspace is refused, so Docker never creates an
     empty folder on the host;
   - runs as the user of the service (`--user uid:gid`; root is refused), with `--cap-drop ALL`,
-    `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`);
+    `--security-opt no-new-privileges`, `--read-only`, and tmpfs for `/tmp` and for `HOME` (`/home/scf`), both
+    with `exec`: Docker's default is `noexec`, and builds and tests write programs there and run them;
   - has the labels `scf.install=<install id>`, `scf.run=<run id>` and `scf.deadline=<unix ms>`, and the name
     a readable name (`src/containers/names.ts`): `scf-<repository>-<story>-<ending>`, or `scf-<flow>-<ending>` without a
     story (`scf-run-<ending>` when the flow has no usable name). The ending is the first 6 hex characters of SHA-256 over
