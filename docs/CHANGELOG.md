@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Changed: the base run image has `ps` (procps), `ssh` and `ssh-keygen` (openssh-client) and `jq`, and a user entry for the user id 501. The test tools of the flows call `ps`, the Jira and Linear flows call `jq` (their `curl` is still not in the base image), and `ssh` stops with "No user exists" for an id with no entry. Found by running a story in run containers. The image only changes for installs when images are published with a version tag; until then set `containers.image` to an image that has them.
 - Fixed: the tests of the area-lock wait record (#1499) left two temporary folders behind per case. They now remove them once their area-lock processes have ended.
 - Fixed: tests of the container step runner read the sign-ins in `/scf/secrets` when they ran inside a run container, and held back all output of their steps, so six tests failed there. They now pass no secrets folder.
 - Changed: the `/tmp` of a run container is a quarter of the container's memory limit (at least 256 MB, at most 2 GB). It was 256 MB, which a test run of a big repository fills ("no space left"). Restart `scf containers` after the update.

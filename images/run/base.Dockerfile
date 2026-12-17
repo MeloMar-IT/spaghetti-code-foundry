@@ -1,4 +1,7 @@
 # The base run image (#1459): Node.js, git, gh and Codex, and nothing else the agents and git do not need.
+# procps (ps, for the test tools of the flows), openssh-client (git over SSH and the deploy keys), and jq (the Jira and Linear
+# flows; their curl is not here: the base has no curl) are here because the Foundry's own flows call them in every run. The user id 501 (the first user on a Mac) has a name,
+# because ssh and ssh-keygen stop with "No user exists" for an id with no entry.
 # It never holds Claude Code or any sign-in file. A new tool here needs a reason in the pull request (docs/DESIGN.md, Run images).
 # Every version comes from images/run/versions.env as a build argument; there is no default, so a build without it fails.
 ARG NODE_VERSION
@@ -24,10 +27,11 @@ LABEL org.opencontainers.image.source="https://github.com/MeloMar-IT/spaghetti-c
 LABEL com.spaghetti-code-foundry.licenses="/usr/share/licenses/scf"
 RUN --mount=type=bind,from=gh-deb,source=/gh.deb,target=/scf-gh.deb \
     test -n "$GIT_VERSION" && test -n "$GH_VERSION" && test -n "$CODEX_VERSION" \
-    && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates procps openssh-client jq \
     && apt-get install -y --no-install-recommends "git=1:${GIT_VERSION}-*" /scf-gh.deb \
     && test "$(dpkg-query -W -f '${Version}' gh)" = "$GH_VERSION" \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb \
+    && echo "scf:x:501:20::/home/scf:/bin/sh" >> /etc/passwd \
     && npm install -g "@openai/codex@${CODEX_VERSION}" \
     && npm cache clean --force \
     && rm -rf /tmp/* /root/.npm
