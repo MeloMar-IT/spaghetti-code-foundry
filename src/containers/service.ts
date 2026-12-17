@@ -12,7 +12,7 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, type Listed, OBJECT_ID_RE, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs, pauseArgs, unpauseArgs, GITHUB_BOX } from "./args.js";
+import { ContainerRefusal, type Listed, OBJECT_ID_RE, cpusUpdateArgs, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs, pauseArgs, unpauseArgs, GITHUB_BOX } from "./args.js";
 import { type KeptDockerExec, keeperFileOf } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { NAME_ATTEMPTS, runNameParts, runNames } from "./names.js";
@@ -613,6 +613,19 @@ async function status(o: ServiceOptions, st: ServiceState, runId: string): Promi
   return refuse("docker gave a state that is not understood");
 }
 
+/** The processor limit of the run container: the base value, or the higher one of the test steps (`containers.test_cpus`, never below the base). */
+async function setLimits(o: ServiceOptions, st: ServiceState, runId: string, mode: "base" | "test"): Promise<ContainerResponse> {
+  const listed = await findRun(o, st, runId);
+  if ("response" in listed) return listed.response;
+  const first = listed.containers[0];
+  if (!first) return refuse("there is no container for this run");
+  const cfg = o.config();
+  const cpus = mode === "test" ? Math.max(cfg.cpus, cfg.test_cpus) : cfg.cpus;
+  const r = await run(st, o, cpusUpdateArgs(first.id, cpus), OP_TIMEOUT_MS);
+  if (r.code !== 0) return refuse("docker could not change the processor limit");
+  return ok();
+}
+
 // ── the steps of a run container (#1466) ──
 
 const StepRecordSchema = z.discriminatedUnion("state", [
@@ -932,6 +945,8 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
       return enqueue(st, req.runId, () => githubStop(o, st, req.runId));
     case "status":
       return enqueue(st, req.runId, () => status(o, st, req.runId));
+    case "limits":
+      return enqueue(st, req.runId, () => setLimits(o, st, req.runId, req.mode));
     case "logs":
       return enqueue(st, req.runId, () => logs(o, st, req.runId, req.lines));
     case "exec":

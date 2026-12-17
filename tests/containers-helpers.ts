@@ -34,6 +34,8 @@ export interface Box {
   oomKilled?: boolean;
   /** The networks this container is on (a network cannot be removed while one is). */
   networks?: string[];
+  /** The processor limit after a `docker update --cpus` (the fake keeps the text it was given). */
+  cpus?: string;
   /** How many times `logs` was asked (a proxy reports `listening` after `proxy.readyAfter` looks). */
   looks?: number;
   /** The image the container was made from, as it was asked for. */
@@ -162,6 +164,13 @@ export function memoryDocker(): MemoryDocker {
           if (!box) return fails(`Error: No such container: ${last}`);
           if (box.status !== (cmd === "pause" ? "running" : "paused")) return fails(`Error response from daemon: container is ${box.status}`);
           box.status = cmd === "pause" ? "paused" : "running";
+          return ok(`${last}\n`);
+        }
+        case "update": {
+          // `docker update --cpus N <id>`: the processor limit of a running container
+          const hit = boxOf(last);
+          if (!hit) return fails(`Error: No such container: ${last}`);
+          hit[1].cpus = args[args.indexOf("--cpus") + 1];
           return ok(`${last}\n`);
         }
         case "rm": {
@@ -371,7 +380,7 @@ export function harness(root: string, over: Partial<ServiceOptions> = {}, config
     runsDir: join(data, "runs"),
     toolsDir,
     installId: INSTALL,
-    config: () => ({ image: "example.invalid/scf-run:test", memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "off", allowed_images: [], ...config }),
+    config: () => ({ image: "example.invalid/scf-run:test", memory_mb: 2048, cpus: 2, test_cpus: 4, max_minutes: 120, runs: "off", allowed_images: [], ...config }),
     docker: mem.exec,
     log: (l) => logs.push(l),
     uid: 501,

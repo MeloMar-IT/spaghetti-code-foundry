@@ -198,7 +198,7 @@ function startService(): ContainerClient {
     runsDir,
     hooksDir: engineHooksDir(),
     installId: INSTALL,
-    config: () => ({ image: serviceImage, memory_mb: 2048, cpus: 2, max_minutes: 120, runs: "on", allowed_images: serviceAllowed }),
+    config: () => ({ image: serviceImage, memory_mb: 2048, cpus: 2, test_cpus: 4, max_minutes: 120, runs: "on", allowed_images: serviceAllowed }),
     docker: runnerDocker(),
     log: (l) => serviceLogs.push(l),
     uid: 501,
@@ -951,6 +951,20 @@ describe("runProcess with a container (the shared path of claude, codex and shel
 });
 
 // ── Codex steps in a run container (#1511) ──
+
+describe("the processor limit during a test step", () => {
+  it("is raised for a step that goes through the test slot and lowered after it; other steps do not ask", async () => {
+    resetSandboxCache(false);
+    const client = startService();
+    const s = await go(`name: lim\nworkspace: empty\nsteps:\n  - {id: plain, type: shell, run: "echo plain"}\n  - {id: tests, type: shell, run: "echo run through test-slot"}\n  - {id: after, type: shell, run: "echo after"}\n`, client);
+    expect(s.status).toBe("succeeded");
+    expect(requests.filter((r) => r.op === "limits").map((r) => (r as { mode: string }).mode)).toEqual(["test", "base"]);
+    // the raise comes after the plain step's request and the base limit is back before the next step is asked for
+    const ops = requests.map((r) => (r.op === "limits" ? `limits:${(r as { mode: string }).mode}` : r.op));
+    expect(ops.indexOf("limits:test")).toBeGreaterThan(ops.indexOf("exec"));
+    expect(ops.indexOf("limits:base")).toBeGreaterThan(ops.indexOf("limits:test"));
+  });
+});
 
 describe("the container service over TCP (a Foundry in a container)", () => {
   it("fails the run before its first step when SCF_CONTAINERS_URL is not valid, and says what is wrong", async () => {

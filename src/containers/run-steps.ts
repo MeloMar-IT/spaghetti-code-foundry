@@ -65,6 +65,31 @@ export interface ContainerClient {
 export const socketClient = (socketPath: ContainerTarget): ContainerClient => ({ request: (req, o) => containerRequest(socketPath, req, o) });
 
 /** One run container as the steps see it: the folders of the exchange and the folders that are mapped into it. */
+/** Whether a shell step runs the tests: its command goes through the test slot (`tools/test-slot`), as every test step of the built-in flows does. */
+export const runsTests = (step: { type: string; run?: string }): boolean => step.type === "shell" && typeof step.run === "string" && step.run.includes("test-slot");
+
+/**
+ * Runs `fn` with the container at its test processor limit (`containers.test_cpus`) when `tests` is true, and puts the base limit back
+ * when it ends, however it ends. A limit that cannot be changed never fails the step: it is said in the log and the step goes on.
+ */
+export async function withTestLimits<T>(container: Pick<StepContainer, "runId" | "client"> | undefined, tests: boolean, log: (line: string) => void, fn: () => Promise<T>): Promise<T> {
+  if (!container || !tests) return fn();
+  const set = async (mode: "base" | "test"): Promise<void> => {
+    try {
+      const r = await container.client.request({ op: "limits", runId: container.runId, mode });
+      if (!r.ok) log(`    · the processor limit of the run container was not changed (${mode}): ${r.error}`);
+    } catch {
+      log(`    · the processor limit of the run container was not changed (${mode})`);
+    }
+  };
+  await set("test");
+  try {
+    return await fn();
+  } finally {
+    await set("base");
+  }
+}
+
 export interface StepContainer {
   readonly runId: string;
   /** The run folder on the server: a step may use only its workspace and the folders mapped here. */

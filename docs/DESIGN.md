@@ -424,6 +424,7 @@ calls it yet, so runs behave as before. Epic #1238 splits the rest into later pa
     a volume flag or `--userns`. A final check of the finished argument list refuses any of them.
   The network is the run's own internal network (#1468, see "Run container network"); the image is `containers.image`,
   checked against the Docker image name rule.
+- **Processor limit during tests.** The container starts with `--cpus` = `containers.cpus` (the number the queue counts). Around a shell step that goes through the test slot (`runsTests`, `src/containers/run-steps.ts`) the engine sends the request `limits` with `test` and, in a `finally`, `base`. The service maps the word to `containers.test_cpus` (never below `cpus`) or `containers.cpus` and runs `docker update --cpus <n> <id>` (`cpusUpdateArgs`): no restart, no number from the caller. A container whose step is lost keeps the raised limit only until the engine asks for `base` after the resumed step; the container is removed at the end of the run. A failed change is logged and never fails the step.
 - **Config.** `containers.image` (`node:22-slim`), `containers.memory_mb` (2048, 256 to 65536), `containers.cpus`
   (2, 0.5 to 64) and `containers.max_minutes` (120, 5 to 1440). Each is shown in Settings (the Run containers card).
 - **Time limit.** The container runs `sleep <max_minutes × 60>`, and the service keeps a timer from the `scf.deadline`
