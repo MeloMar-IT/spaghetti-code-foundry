@@ -123,8 +123,8 @@ export interface ImagesCommandDeps {
 /** `scf images build`: returns the exit code. */
 export async function imagesCommand(args: string[], io: { out(s: string): void }, deps?: ImagesCommandDeps): Promise<number> {
   const d = deps ?? {};
-  if (args[0] !== "build" || args.length > 2 || (args.length === 2 && args[1] !== "--source")) {
-    io.out("Usage: scf images build [--source]   (--source builds the base run image from this code instead of pulling the published one)");
+  if (args[0] !== "build" || args.length > 2 || (args.length === 2 && args[1] !== "--from-source")) {
+    io.out("Usage: scf images build [--from-source]   (--from-source builds the base run image from this code instead of pulling the published one)");
     return 2;
   }
   if (inContainer(d.env ?? process.env)) {
@@ -135,7 +135,7 @@ export async function imagesCommand(args: string[], io: { out(s: string): void }
     io.out("Run images are not available on Windows.");
     return 1;
   }
-  const r = await buildRunImage({ docker: d.docker ?? dockerExec("docker"), ...(d.root ? { root: d.root } : {}), ...(args[1] === "--source" ? { source: true } : {}), log: io.out });
+  const r = await buildRunImage({ docker: d.docker ?? dockerExec("docker"), ...(d.root ? { root: d.root } : {}), ...(args[1] === "--from-source" ? { source: true } : {}), log: io.out });
   if (r.ok) {
     io.out(`Built ${r.image} from ${r.base} with Claude Code ${r.claudeCode}. It stays on this computer and is never pushed.`);
     return 0;

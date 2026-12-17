@@ -162,7 +162,7 @@ docker)
       grep -q "^containers:" "$DATA/config.yaml" || printf 'containers:\n  runs: on\n' >> "$DATA/config.yaml"
     fi
     say "building the run image on this computer (scf images build)"
-    if [ "$DRY" = 1 ]; then printf '    $ FACTORY_HOME=%s %s images build --source\n' "$DATA" "$SCF"; else FACTORY_HOME="$DATA" "$SCF" images build --source; fi
+    if [ "$DRY" = 1 ]; then printf '    $ FACTORY_HOME=%s %s images build --from-source\n' "$DATA" "$SCF"; else FACTORY_HOME="$DATA" "$SCF" images build --from-source; fi
     if [ "$DRY" = 1 ]; then printf '    $ write SCF_DATA, SCF_UID, SCF_GID to .env\n'; else
       { echo "SCF_DATA=$DATA"; echo "SCF_UID=$(id -u)"; echo "SCF_GID=$(id -g)"; } >> "$ENVFILE"
     fi

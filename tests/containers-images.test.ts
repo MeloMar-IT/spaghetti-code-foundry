@@ -72,7 +72,7 @@ describe("scf images build with the fake docker", () => {
     noPush(calls);
   });
 
-  it("--source builds the base from images/run with the pinned versions and the base-version label instead of pulling it", async () => {
+  it("--from-source builds the base from images/run with the pinned versions and the base-version label instead of pulling it", async () => {
     const pkg = release();
     mkdirSync(join(pkg, "images", "run"), { recursive: true });
     writeFileSync(join(pkg, "images", "run", "base.Dockerfile"), "");
@@ -90,14 +90,14 @@ describe("scf images build with the fake docker", () => {
     noPush(calls);
   });
 
-  it("--source names the step when the base cannot be built, and the command takes only that one option", async () => {
+  it("--from-source names the step when the base cannot be built, and the command takes only that one option", async () => {
     const pkg = release();
     const f = fake();
     const r = await buildRunImage({ docker: f.docker, root: pkg, source: true });
     expect(r.ok === false && r.step).toBe("build the base run image");
     const out: string[] = [];
     expect(await imagesCommand(["build", "--nope"], { out: (x) => out.push(x) }, { docker: f.docker, root: pkg, env: {}, platform: "darwin" })).toBe(2);
-    expect(out.join("\n")).toContain("scf images build [--source]");
+    expect(out.join("\n")).toContain("scf images build [--from-source]");
   });
 
   it("keeps the earlier image when the pull fails, names the step, and builds after a retry", async () => {
