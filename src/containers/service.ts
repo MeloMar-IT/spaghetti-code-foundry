@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -51,6 +52,8 @@ export interface ServiceOptions {
   version?: string;
   /** The engine's hooks folder; default: `hooks` in the data folder. */
   hooksDir?: string;
+  /** A second listener on TCP for a server in a container: every connection must start with `AUTH <token>`. */
+  tcp?: { host: string; port: number; token: string };
   uid?: number;
   gid?: number;
   /** The length of a minute of the time limit; only tests shorten it. */
@@ -76,6 +79,7 @@ const START_TIMEOUT_MS = 15 * 60_000;
 /** The pull of a repository's own run image (#1464). */
 const PULL_TIMEOUT_MS = 10 * 60_000;
 const RECEIVE_TIMEOUT_MS = 5000;
+const TOKEN_LINE_MAX = 200;
 const CLOSE_WAIT_MS = 5000;
 const MAX_CONNECTIONS = 64;
 const MAX_WAITING_PER_RUN = 8;
@@ -1088,7 +1092,7 @@ export async function sweepContainers(o: ServiceOptions, st: ServiceState, atSta
   }
 }
 
-function serve(server: Server, o: ServiceOptions, st: ServiceState, sockets: Set<Socket>): void {
+function serve(server: Server, o: ServiceOptions, st: ServiceState, sockets: Set<Socket>, token?: string): void {
   server.on("connection", (socket) => {
     if (sockets.size >= MAX_CONNECTIONS) {
       socket.destroy();
@@ -1111,15 +1115,32 @@ function serve(server: Server, o: ServiceOptions, st: ServiceState, sockets: Set
       );
     };
     socket.setEncoding("utf8");
+    // a TCP connection must open with `AUTH <token>`; anything else (or a wrong token) closes it without an answer
+    let authed = token === undefined;
+    const check = (): boolean => {
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return buf.length <= TOKEN_LINE_MAX;
+      const given = Buffer.from(buf.slice(0, nl));
+      const want = Buffer.from(`AUTH ${token}`);
+      if (given.length !== want.length || !timingSafeEqual(given, want)) return false;
+      authed = true;
+      buf = buf.slice(nl + 1);
+      return true;
+    };
     socket.on("data", (chunk: string) => {
       if (handled) return;
       buf += chunk;
+      if (!authed && !check()) {
+        socket.destroy();
+        return;
+      }
+      if (!authed) return;
       const nl = buf.indexOf("\n");
       if (nl >= 0) answer(buf.slice(0, Math.min(nl, MAX_REQUEST_BYTES + 1)));
       else if (buf.length > MAX_REQUEST_BYTES) answer(buf.slice(0, MAX_REQUEST_BYTES + 1));
     });
     socket.on("end", () => {
-      if (!handled && buf.length > 0) answer(buf.slice(0, MAX_REQUEST_BYTES + 1));
+      if (authed && !handled && buf.length > 0) answer(buf.slice(0, MAX_REQUEST_BYTES + 1));
     });
   });
 }
@@ -1132,6 +1153,7 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
   const st = newServiceState();
   const sockets = new Set<Socket>();
   const server = createServer();
+  const tcpServer = o.tcp ? createServer() : undefined;
   let ino: number | undefined;
   let closed: Promise<void> | undefined;
   let sweepTimer: NodeJS.Timeout | undefined;
@@ -1152,6 +1174,7 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
       for (const s of sockets) s.destroy();
       const putBack = shelterForeignSocket(o.socketPath, ino);
       await new Promise<void>((resolve) => (server.listening ? server.close(() => resolve()) : resolve()));
+      if (tcpServer) await new Promise<void>((resolve) => (tcpServer.listening ? tcpServer.close(() => resolve()) : resolve()));
       putBack();
       let wait: NodeJS.Timeout | undefined;
       await Promise.race([Promise.allSettled([...st.inflight]), new Promise<void>((resolve) => (wait = setTimeout(resolve, CLOSE_WAIT_MS)))]);
@@ -1176,6 +1199,18 @@ export async function startContainerService(o: ServiceOptions): Promise<{ close(
       });
     });
     server.on("error", (e) => o.log(`socket error: ${e.message}`));
+    if (tcpServer && o.tcp) {
+      const tcp = o.tcp;
+      serve(tcpServer, o, st, sockets, tcp.token);
+      await new Promise<void>((resolve, reject) => {
+        tcpServer.once("error", reject);
+        tcpServer.listen(tcp.port, tcp.host, () => {
+          tcpServer.off("error", reject);
+          resolve();
+        });
+      });
+      tcpServer.on("error", (e) => o.log(`tcp error: ${e.message}`));
+    }
     ino = socketInode(o.socketPath);
     chmodSync(o.socketPath, 0o600);
     scheduleSweep();

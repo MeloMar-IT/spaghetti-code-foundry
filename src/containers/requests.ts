@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { DIGEST_IMAGE_RE, SCANNER_IMAGE_RE } from "../config.js";
@@ -149,3 +150,36 @@ export const stepStatesDir =(home: string, runId: string): string => join(contai
 export const containersSocket =(home: string): string => join(containersDir(home), "service.sock");
 /** The folder (in the data folder) where self-update checks out a commit to build its run image from (#1463). */
 export const SELF_UPDATE_STAGE = "self-update-stage";
+
+/** Where the container service is: a Unix socket, or (for a server in a container) a TCP address and the token that opens it. */
+export type ContainerTarget = string | { host: string; port: number; token: string };
+export const TOKEN_RE = /^[0-9a-f]{32,128}$/;
+export const containersTokenFile = (home: string): string => join(containersDir(home), "token");
+/** `host:port` of the TCP listener: an IPv4 address or a name, never an address that listens everywhere. */
+export function parseTcpAddress(text: string): { host: string; port: number } | undefined {
+  const m = /^([A-Za-z0-9.-]{1,253}):(\d{1,5})$/.exec(text);
+  if (!m) return undefined;
+  const port = Number(m[2]);
+  if (port < 1 || port > 65535 || m[1] === "0.0.0.0") return undefined;
+  return { host: m[1]!, port };
+}
+/**
+ * The target of the engine: with `SCF_CONTAINERS_URL=tcp://host:port` (a server in a container) the TCP address and the token from
+ * `SCF_CONTAINERS_TOKEN_FILE` (default `/run/secrets/scf-containers-token`); otherwise the socket of the data folder.
+ * Throws a plain sentence for a setting that is not valid, so a run fails before its first step.
+ */
+export function containerTarget(home: string, env: NodeJS.ProcessEnv, read: (file: string) => string = (f) => readFileSync(f, "utf8")): ContainerTarget {
+  const url = env.SCF_CONTAINERS_URL;
+  if (!url) return containersSocket(home);
+  const addr = url.startsWith("tcp://") ? parseTcpAddress(url.slice(6)) : undefined;
+  if (!addr) throw new Error("SCF_CONTAINERS_URL must look like tcp://host:port.");
+  const file = env.SCF_CONTAINERS_TOKEN_FILE || "/run/secrets/scf-containers-token";
+  let token: string;
+  try {
+    token = read(file).trim();
+  } catch {
+    throw new Error(`The token of the container service cannot be read (${file}).`);
+  }
+  if (!TOKEN_RE.test(token)) throw new Error(`The token of the container service in ${file} is not valid.`);
+  return { ...addr, token };
+}

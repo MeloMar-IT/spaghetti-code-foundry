@@ -16,7 +16,7 @@ import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
 import { IMAGE_MISSING_ERROR, TOOL_MISSING_ERROR, TOOLS_UNCHECKED, VERSION_MISMATCH_ERROR, releaseVersion, shortImageId } from "./run-image.js";
 import { IMAGE_NOT_ALLOWED_ERROR, IMAGE_NOT_ON_BASE_ERROR, baseLine } from "./repo-run-image.js";
-import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type RunImage, type RunCredential, type RunTool, type StepState } from "./requests.js";
+import { STEP_LOST_ERROR, type ContainerRequest, type ContainerResponse, type ContainerTarget, type RunImage, type RunCredential, type RunTool, type StepState } from "./requests.js";
 
 /** The credential values of the runs of this process, per run id: hidden in every log and output while the run lasts (#1452). */
 const heldCredentials = new Map<string, readonly string[]>();
@@ -62,7 +62,7 @@ export interface ContainerClient {
   request(req: ContainerRequest, o?: { signal?: AbortSignal; timeoutMs?: number }): Promise<ContainerResponse>;
 }
 
-export const socketClient = (socketPath: string): ContainerClient => ({ request: (req, o) => containerRequest(socketPath, req, o) });
+export const socketClient = (socketPath: ContainerTarget): ContainerClient => ({ request: (req, o) => containerRequest(socketPath, req, o) });
 
 /** One run container as the steps see it: the folders of the exchange and the folders that are mapped into it. */
 export interface StepContainer {
