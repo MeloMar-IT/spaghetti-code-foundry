@@ -79,9 +79,22 @@ const OTHER: Record<PartId, Row> = {
   "setup-check": ["full", "with install links"],
 };
 
+// One part to a line, with a line between, so that the stories of each part change their own line only.
 const LINUX: Record<PartId, Row> = {
   ...OTHER,
+
   services: ["none", "run `scf serve` under systemd"],
+
+  schedules: ["none", "run `scf <helper> run` from cron"],
+
+  watchdog: ["none", "restart the server with your service manager"],
+
+  sandbox: ["none", "user and team runs are not started; an admin can allow user runs without it in Settings"],
+
+  notifications: ["partial", "Slack and the notify command; no desktop notices"],
+
+  load: ["partial", "load and CPU only; no memory pressure, swap or thermal state"],
+
   "setup-check": ["full", "with Linux install hints"],
 };
 

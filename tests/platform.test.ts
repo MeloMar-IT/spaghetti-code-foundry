@@ -300,3 +300,13 @@ describe("platform layer", () => {
     });
   });
 });
+
+describe("the Linux platform (#1231)", () => {
+  it("is the one platformFor answers for linux, with its parts in their own files", async () => {
+    const { linuxPlatform, platformFor } = await import("../src/platform/index.js");
+    expect(platformFor("linux").setup).toBe("linux");
+    const p = linuxPlatform();
+    expect(p.setup).toBe("linux");
+    expect(p.parts().map((x) => x.part)).toEqual(["secrets", "services", "schedules", "watchdog", "sandbox", "notifications", "load", "setup-check"]);
+  });
+});
