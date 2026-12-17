@@ -13046,6 +13046,20 @@ docker compose up -d
 The restore runs while the server is stopped, into the empty volume. See [Import a bundle](#import-a-bundle) for the
 choices it asks for.
 
+### Run containers with the Compose server
+
+By default the Compose server runs the steps of a run itself, inside its own container. To give each run its own run container instead (chapter 6), add `compose.containers.yaml`. The container service stays on the host, because only the host has Docker; the server reaches it over TCP and shares its data folder. This was checked on Docker Desktop for Mac: a shell flow started in the Compose server ran its step in a run container (the container's own host name, the user id of the host user, `/work` as folder).
+
+1. Choose the data folder, an absolute path on this computer that is not in the repository, for example `/home/you/scf-data`, and put it in `.env` as `SCF_DATA=…`. On Linux add your ids, `SCF_UID=$(id -u)` and `SCF_GID=$(id -g)`: the server then writes the folder as you, as the service does. Without them the server runs as uid 1000 and gid 1000.
+2. Make the folder and give it settings that switch run containers on: `containers:` with `runs: on` in `config.yaml` of that folder. The credential key stays the Docker secret of `compose.yaml`.
+3. Build the run image once, on the host: `scf images build`.
+4. Start the service on the host with the same folder: `FACTORY_HOME=/home/you/scf-data scf containers --tcp 127.0.0.1:4780`. On Linux the container reaches the host through the gateway, so listen on the address of the Docker bridge (for example `172.17.0.1:4780`) and set `SCF_CONTAINERS_PORT` in `.env` if the port differs. The first start makes the token in `containers/token` of the folder.
+5. Start the server with both files: `docker compose -f compose.yaml -f compose.containers.yaml up -d`.
+
+`compose.containers.yaml` replaces the volume by the folder (`SCF_DATA`), gives the token file as the Docker secret `scf-containers-token`, sets `SCF_CONTAINERS_URL` and `SCF_CONTAINERS_TOKEN_FILE`, and adds `host.docker.internal` (the host gateway on Linux; Docker Desktop has the name already). The server must be able to read the token: if it says the token file cannot be read, make the file readable for the server user (`chmod 640` with the same group, or `chmod 644` when the folder is private). Compose refuses to start without `SCF_DATA`. To go back to the volume, start with `compose.yaml` alone; the data in the volume is separate from the folder.
+
+Run containers are for runs on repositories; the server itself stays one container. This does not change the limits below.
+
 ### What the image holds
 
 The image holds Git, the GitHub CLI (`gh`), Claude Code, Codex and Node.js, which the agent steps and the flows need.
@@ -13060,7 +13074,7 @@ image. How the agents sign in is in [Claude and Codex in plain words](#claude-an
 - **One install.** Do not run this container and a Foundry on the same computer against the same repositories (see
   [Only one active install](#only-one-active-install)).
 - **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
-  your own host before you rely on it.
+  your own host before you rely on it. The run containers setup above was checked on Docker Desktop for Mac only; Linux is not checked yet.
 
 ## 17. Which setting does what
 

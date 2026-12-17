@@ -21,7 +21,8 @@ services:
     # Longer than SCF_STOP_GRACE_SECONDS, so a stop can finish cleanly.
     stop_grace_period: 40s
     volumes:
-      - scf-data:/data
+      # A named volume. SCF_DATA (a folder on this computer) replaces it when run containers are on: compose.containers.yaml.
+      - ${SCF_DATA:-scf-data}:/data
     # The credential key is read from /run/secrets/scf-credential-key.
     secrets:
       - scf-credential-key
