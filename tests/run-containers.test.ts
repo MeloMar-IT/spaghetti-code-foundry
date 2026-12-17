@@ -766,7 +766,7 @@ describe("runProcess with a container (the shared path of claude, codex and shel
     const resultsDir = join(base, "container", "results");
     for (const d of [workspace, requestsDir, resultsDir]) mkdirSync(d, { recursive: true });
     const runner = startStepRunner({ requestsDir, resultsDir, heartbeatMs: 50 });
-    const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
+    const opts = { requestsDir, resultsDir, pollMs: 10, killGraceMs: 200, secretsDir: "", hostPath: (p: string) => (p === "/work" || p.startsWith("/work/") ? workspace + p.slice(5) : p) };
     // a stand-in for the container service: `exec` runs the step with the runner's `step` mode, and `step` answers with a code that
     // the test may set (Docker's word); `status` is what the test says the container is
     const svc = {

@@ -53,7 +53,7 @@ const until = async (fn: () => boolean, ms = 10_000) => {
 /** The container's runner (ready and heartbeat); `relay()` then runs each step with `runStep`, like `docker exec … step <id>`. */
 const startRunner = (over: Record<string, unknown> = {}) => {
   runner = startStepRunner({ requestsDir: dirs.requests, resultsDir: dirs.results, heartbeatMs: 50 });
-  stepOpts = { requestsDir: dirs.requests, resultsDir: dirs.results, pollMs: 10, killGraceMs: 200, ...over };
+  stepOpts = { requestsDir: dirs.requests, resultsDir: dirs.results, pollMs: 10, killGraceMs: 200, secretsDir: "", ...over };
 };
 
 /** The marker the server writes when Docker says the step is over (temp file, then rename). */
@@ -465,14 +465,14 @@ describe("the exit code is not the relay's and not the container's (#1466)", () 
 
   it("runStep gives 125 for a request that is not there, and does not make the folder", async () => {
     const id = randomBytes(16).toString("hex");
-    expect(await runStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id })).toBe(RELAY_FAILED);
+    expect(await runStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id, secretsDir: "" })).toBe(RELAY_FAILED);
     expect(existsSync(stepDir(id))).toBe(false);
   });
 
   it("runStep gives 125 when the folder of its id exists already (it is not ours to trust)", async () => {
     const id = submit("echo hi");
     mkdirSync(stepDir(id));
-    expect(await runStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id })).toBe(RELAY_FAILED);
+    expect(await runStep({ requestsDir: dirs.requests, resultsDir: dirs.results, id, secretsDir: "" })).toBe(RELAY_FAILED);
     expect(readdirSync(stepDir(id))).toEqual([]);
   });
 });
