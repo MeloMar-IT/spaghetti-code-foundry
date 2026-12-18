@@ -1,3 +1,4 @@
+import { startContainerHelpers, type ContainerHelpers } from "../ops/container-helpers.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -828,6 +829,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let busyTimer: NodeJS.Timeout | undefined;
   let staleTimer: NodeJS.Timeout | undefined;
   let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
+  let containerHelpers: ContainerHelpers | undefined;
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
   let weekTimer: NodeJS.Timeout | undefined;
@@ -914,6 +916,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       workspaceCleaner?.start();
       supervisor.start();
       servicesWatch?.start();
+      if (inContainer() && opts.watchers !== false) containerHelpers = startContainerHelpers();
       reportFreed(startSweep, true);
     };
     const hook = opts.afterListen;
@@ -1051,6 +1054,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
       servicesWatch?.stop();
+      containerHelpers?.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(clearTimer);
