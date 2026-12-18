@@ -3,9 +3,9 @@ import { appendFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setupOf } from "../platform/setup.js";
-import { KeyError, KeyWriteUnconfirmed, type KeyErrorCode } from "./key-error.js";
+import { KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, type KeyErrorCode } from "./key-error.js";
 
-export { KeyError, KeyWriteUnconfirmed, type KeyErrorCode };
+export { KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, type KeyErrorCode };
 
 /**
  * The encrypted file backend (secret-file.ts). It registers itself when that module is loaded, so this module does not
@@ -261,10 +261,22 @@ function writeItem(service: string, account: string, value: string, problem: str
   if (r.status !== 0) throw new KeyError("failed", problem);
 }
 
-/** True when an item was removed, false when there was none. */
+/**
+ * True when an item was removed, false when there was none.
+ * Throws `KeyRemoveUnconfirmed` when the item may be gone but the tool did not say so.
+ */
 function removeItem(service: string, account: string, problem: string): boolean {
   if (secretBackend() === "file") return fileBackend().remove(service, account);
-  const r = security(["delete-generic-password", "-s", service, "-a", account]);
+  let r: SecurityResult;
+  try {
+    r = security(["delete-generic-password", "-s", service, "-a", account]);
+  } catch (e) {
+    // the tool did not finish (for example a timeout): the item may be gone
+    if (e instanceof KeyError && e.code === "failed") throw new KeyRemoveUnconfirmed(e.message);
+    throw e;
+  }
+  // no exit code (the tool was ended by a signal) may mean the item was removed: unconfirmed, not refused
+  if (r.status === null) throw new KeyRemoveUnconfirmed(problem);
   if (r.status === NOT_FOUND) return false;
   if (r.status !== 0) throw new KeyError("failed", problem);
   return true;
