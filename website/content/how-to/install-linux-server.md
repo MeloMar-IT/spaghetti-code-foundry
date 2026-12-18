@@ -7,7 +7,7 @@ group: "Get started"
 time: "PT30M"
 ---
 
-This page is for admins who want the Foundry to run on a Linux server, such as a clean Ubuntu 24.04 LTS. The Foundry runs as its own unprivileged account, never as root, as a systemd user service. At the end the server starts at boot, restarts after a crash, and answers on `127.0.0.1:4777`. A proxy with HTTPS in front of it lets other people in.
+This page is for admins who want the Foundry to run on a Linux server, such as a clean Ubuntu 24.04 LTS. The Foundry runs as its own unprivileged account, never as root, as a systemd user service. At the end the server starts at boot, restarts after a crash, and answers on `127.0.0.1:4777`. A proxy with HTTPS in front of it lets other people in. Read the [known limits](/guide/#known-limits-before-you-rely-on-it) first.
 
 ## Before you start
 

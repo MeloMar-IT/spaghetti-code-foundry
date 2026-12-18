@@ -20,7 +20,8 @@ Usage: install.sh [options]
   --port <number>           Docker mode: the port on this computer (default: 4777).
   --bin-dir <folder>        Where the scf command is linked (default: ~/.local/bin).
   --force                   Replace an scf command that belongs to another install.
-  --service                 Keep it running: a login agent (Mac), a systemd user service (Linux).
+  --service                 Mac and Linux: keep it running (a login agent, or a systemd user service)
+                            and install its helper timers. Docker does this by itself.
   --run-containers          Docker mode: every run in its own container. Builds the host side as well,
                             and keeps the data in --data.
   --data <folder>           Docker mode with --run-containers: the data folder (default: ~/.scf-data).

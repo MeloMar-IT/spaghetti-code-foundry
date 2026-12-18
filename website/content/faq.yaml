@@ -46,8 +46,8 @@
 - q: What do I need to run it?
   a: |
     Node.js 20 or newer and git, Claude Code logged in, and the GitHub CLI (`gh`) logged in for the GitHub flows.
-    The Codex CLI, Ollama or LM Studio and Docker are optional. It is built and used on macOS. See
-    [how to install it](/how-to/install/).
+    The Codex CLI, Ollama or LM Studio and Docker are optional. It runs on a Mac, on Linux and as a server in Docker. See
+    [choose where it runs](/how-to/choose-a-setup/).
 - q: Does my code leave my machine?
   a: |
     The Foundry runs on your own machine and works on a copy of your repository for every run. The agents it starts
@@ -61,8 +61,8 @@
     [keeping your code and secrets safe](/how-to/safety/).
 - q: Can several people or teams share one Foundry?
   a: |
-    Yes. An admin adds accounts; users see only their own work. Workspaces keep teams apart on one shared Mac: each
-    team sees only its own repositories and runs, every step of its runs is sandboxed, and each workspace can have
+    Yes. An admin adds accounts; users see only their own work. Workspaces keep teams apart on one shared Mac or
+    Linux server: each team sees only its own repositories and runs, every step of its runs is sandboxed, and each workspace can have
     its own limits. See [users and roles](/how-to/users-and-roles/) and [workspaces](/guide/#workspaces).
 - q: Why is it slower than asking Claude Code or Codex myself?
   a: |

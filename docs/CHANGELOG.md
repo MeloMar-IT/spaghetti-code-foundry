@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Docs: a new section, "Known limits before you rely on it" (user guide and "choose where the Foundry runs"), and statements about Linux, Docker and run containers that were out of date are corrected.
 - Linux: `scf analyst install`, `uninstall` and `status` use a systemd timer (they failed with `launchctl ENOENT`).
 - `scf service install` refuses a `--repo` folder that does not exist, instead of installing a service that cannot start.
 - Linux: a run refused for the sandbox now says what is wrong and how to fix it. The Docker hint needs

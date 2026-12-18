@@ -391,6 +391,9 @@ built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
 Each run may later get its own container. This part adds only the service that will start, stop and watch them; nothing
 calls it yet, so runs behave as before. Epic #1238 splits the rest into later parts.
 
+The "nothing has run against a real Docker Engine" lines in the parts below were written when each part was built.
+Runs have worked in run containers on Docker Desktop for Mac since then. A Linux Docker host has not been tried.
+
 - **Why a separate service.** Only the service talks to Docker. The server and a run never get the Docker socket, and
   neither can ask for a mount or an option that leaves a run container. The service is started by `scf containers`
   (`src/containers/service.ts`) and is refused inside the Compose container (the server there cannot reach Docker), on
@@ -2669,7 +2672,7 @@ say "nothing — it continues by itself" when that is true; use one vocabulary
   this. Not yet checked on a real CLI: whether `exec resume` lists the flag, and whether a private
   `CODEX_HOME` hides personal skills kept outside it.
   The skill payload path (`skillSession()`, `withSkillPayload()`, `skillsRecord()`) is shared by both agents (#422): a lock with skills forces Codex isolation, and `unsupported` refuses it.
-  Limits: macOS only, and `sandbox-exec` is deprecated; the token is visible to the agent's shell tool; the
+  Limits of the macOS profile (Linux uses `bwrap`, see "Sandbox on Linux"): `sandbox-exec` is deprecated; the token is visible to the agent's shell tool; the
   lock and hooks folders can be read; a Codex read-only step is held by the outer profile only; Docker
   steps are held by the container; with `sandbox.user_runs: off` nothing is held; the push hook does not
   run in a Docker step.

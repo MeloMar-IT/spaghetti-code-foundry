@@ -269,6 +269,38 @@ Everything else continues by itself.
 
 Everything the UI does is also available from the command line (see [section 9](#9-command-line)).
 
+### Known limits before you rely on it
+
+The Foundry runs on a Mac, on Linux and as a server in Docker (see
+[Install on a Linux server](#install-on-a-linux-server) and [Run the server in Docker](#16-run-the-server-in-docker)).
+The Mac setup has had the most use. These are the limits of the other two.
+
+**Linux**
+
+- A sandboxed step is held a little less strictly than on a Mac. It can create a file that only the server should
+  make, when that file does not exist yet (for example the skill lock or the evidence). The Foundry removes it when
+  the step ends, or before the run goes on after a crash. Until then the run page can show it. For this reason the
+  `parallel` steps of a team's run go one after another.
+- The real `claude` and `codex` have not run inside the Linux sandbox. The tests use stand-ins. Do one change as a
+  user before you give accounts to others.
+- The AppArmor step for Ubuntu 24.04 has not been tried on a system that enforces the restriction.
+- A team's run that uses `ssh` with a deploy key, through the sandbox's proxy, has not been run.
+- A server that started at boot sends no desktop notification until you restart it after a desktop login. Slack and
+  your notify command always work.
+
+**Docker**
+
+- Tried on Docker Desktop for Mac only. Neither the server nor run containers were tried on a Linux Docker host.
+- No watchdog. Docker starts a server that stops, but a server that hangs is not restarted.
+- No image is published yet. `install.sh --mode docker` builds the images from the code. To build the run image by
+  hand, use `scf images build --from-source`.
+- A team's run does not work in the Docker setup: it cannot run in a run container, and the server container has no
+  sandbox.
+- A user's run needs run containers (`containers.runs: on`). Without them it is refused, unless an admin allows user
+  runs without the sandbox.
+
+**All setups:** builds that need Apple tools (Xcode, simulators) run on a Mac only. Windows is not supported.
+
 ### Setup check
 
 ![The Setup check: what this computer still needs](images/setup-check.png)
@@ -5804,7 +5836,8 @@ This is for a clean **Ubuntu 24.04 LTS** server (other systemd distributions wor
 runs as its own **unprivileged account**, never as root: `scf service install` refuses to run as root. It is a
 systemd **user unit** of that account, so installing and updating need no `sudo` after the first set-up, and a
 run can never do more than the account can. (A system unit with `User=` would need root for every change, so there
-is none.)
+is none.) Read the [known limits](#known-limits-before-you-rely-on-it) first. `install.sh` (see the
+[README](../README.md)) can do step 3 for you.
 
 **1. Packages and Node.js (as an admin).**
 
@@ -6144,8 +6177,8 @@ scf governor report     # the last result
 scf governor status     # uninstall removes it and what it set
 ```
 
-`status` says "installed" only when macOS really runs the helper. "Installed but not loaded" means
-the file is there and nothing runs: run `install` again. If macOS does not answer in time, the file
+`status` says "installed" only when the system (launchd on a Mac, systemd on Linux) really runs the helper. "Installed but not loaded" means
+the file is there and nothing runs: run `install` again. If launchd does not answer in time, the file
 is kept and `status` says that launchd could not be asked: run `status` again, or `install`.
 
 | Helper | Runs | What it does |
@@ -6463,8 +6496,8 @@ Off by default: runs use the steps as before. With **`containers.runs: on`** (Se
 
 To turn it on:
 
-1. Run the container service on this computer: `scf containers` (see the command table in chapter 9). It needs Docker and must stay running.
-2. Build the local run image: `scf images build`. It pulls the base run image of this version and adds Claude Code at the version pinned for this release, then tags it `scf-run:<version>` on this computer. It is never pushed. Rebuild it after each update of the Foundry.
+1. Run the container service on this computer: `scf containers install` keeps it running across restarts, `scf containers` runs it until you stop it (see the command table in chapter 9). It needs Docker.
+2. Build the local run image: `scf images build`. It pulls the base run image of this version and adds Claude Code at the version pinned for this release, then tags it `scf-run:<version>` on this computer. It is never pushed. No base image is published yet, so use `scf images build --from-source`, which builds the base from this code too. Rebuild it after each update of the Foundry.
 3. Leave **Run container image** (`containers.image`) at its default, `node:22-slim`: with it, runs use `scf-run:<version>`. Any other image you set is used as it is (an override). Runs refuse to start while the local image is missing, and the message says to run `scf images build`.
 4. Set `containers.runs` to `on`.
 
@@ -6495,7 +6528,7 @@ What happens then:
 - **What runs where.** With `containers.runs: on`, every step of a run (the agents, the test steps and the repository's own code) runs in the run container; the clone, push and pull request steps sign in to GitHub in the GitHub container. The Foundry server and the container service run on the host. The full test suite does not need to run in the container: when the repository has GitHub Actions workflows, the tests run on GitHub (see **Tests on GitHub** below), and only without such workflows, or when GitHub cannot answer, they run in the container. Set `containers.cpus` (default 2) so a run's tests cannot take the whole machine.
 - **Tests on GitHub (#1548).** The test steps of the built-in flows (`baseline_tests`, `run_tests`, `pretest_tests`, `test_develop`) are not signed in, because they run the repository's own code, which must never hold the token. A small trusted step (`tools/github-ci.mjs`, run by the engine before the test step, in the GitHub container) sends the committed code to GitHub, and the test step only reads its answer. See the chapter on tests below.
 
-Nothing has been run against a real Docker Engine yet, so check the first run on your machine.
+Run containers were tried on Docker Desktop for Mac only, not on a Linux Docker host, so check the first run on your machine (see [Known limits](#known-limits-before-you-rely-on-it)).
 
 ### Tests on GitHub
 
@@ -7105,7 +7138,7 @@ show as "n runs ahead of you", without ids.
   - **Linux (bubblewrap).** On Linux the same rules are held by `bwrap`: install it with `sudo apt install bubblewrap`. The step sees a new, almost empty file system: the system (`/usr`, `/etc`) read-only, a private `/tmp`, `/dev` and `/proc` (it cannot see the server's or another run's processes), and only its run folder (writable, but not `run.json`, `live.log`, `logs/`, the evidence, context, delivery and reference files that exist when it starts), its `home` and `tmp`, the tools and compiled code (read-only), the lock folder and its own `gh` folder. Other homes, the data folder, other runs and the delivery keys do not exist for it. `git`, `node`, `gh`, `claude` and `codex` work inside. The Foundry starts `bwrap` once to check that it works. It does not where unprivileged user namespaces are off (some hardened kernels, Ubuntu 24.04 by default for programs without an AppArmor profile, and Docker containers with the default seccomp profile): then a user's run does not start, and the run and the Setup check (`scf doctor`) say how to fix it. On Ubuntu 24.04 load Ubuntu's profile for bubblewrap (see [Install on a Linux server](#install-on-a-linux-server)); on Debian `sudo sysctl -w kernel.unprivileged_userns_clone=1`; a Docker container needs `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`, which loosens the container, so prefer a server on the host. Differences from macOS: outside a team's run the network is open and has no port rules, so an evaluation limit with a list of hosts fails the step, and abstract Unix sockets of the machine (for example the desktop bus) stay reachable; file sockets (the Docker socket, `ssh-agent`) are not visible at all; a file of the server that does not exist yet when the step starts is not protected while the step runs, but is removed when the step ends.
   - **A team's run on Linux.** It is held like on macOS, and the network is limited in another way: each step has a network of its own with nothing in it, and reaches only its proxy (and a local model on this computer, on a port of 1024 or higher). It cannot look up names and cannot reach services that the step itself does not start; servers that the step starts on `localhost` work. `ssh` with a deploy key needs `nc` (`sudo apt install netcat-openbsd`). This needs user namespaces and an x64 or arm64 computer; where that is missing the run is not started and the reason is in the run. The `parallel` steps of a team's run go one after another.
   - **Extra read paths.** `sandbox.user_read` (Settings → User runs, **Extra readable paths**, or `config.yaml`) lists up to 50 absolute paths a user's shell step may also read (for example a tool installed in the home). Saving Settings keeps it.
-- **The limit.** Agent steps are **not in an operating-system sandbox** yet, and neither are runs with the sandbox switched off. For them, this is done through the environment of the steps. It is **not an operating-system sandbox**. A step runs as the server's macOS account, so it can still read that account's files and Keychain (`~/.ssh`, `~/.netrc`, a `gh` login kept in the Keychain), call `ssh` itself, or set the variables again. With `isolate_agents` on, Codex agents skip the account's `~/.codex/config.toml` too (see "Codex and your personal setup"); with it off, or in a step the OS sandbox holds, keep GitHub tokens and GitHub MCP servers out of that file. Claude Code agents skip the personal setup in these runs. A step marked **Run in Docker** gets nothing of the machine but the commit name; as before, the push hook does not run inside the container. A separate account or container per run is not included.
+- **The limit.** Runs with the sandbox switched off, and admin runs, are **not in an operating-system sandbox**. For them, this is done through the environment of the steps only. A step runs as the server's account, so it can still read that account's files and, on a Mac, its Keychain (`~/.ssh`, `~/.netrc`, a `gh` login kept in the Keychain), call `ssh` itself, or set the variables again. With `isolate_agents` on, Codex agents skip the account's `~/.codex/config.toml` too (see "Codex and your personal setup"); with it off, or in a step the OS sandbox holds, keep GitHub tokens and GitHub MCP servers out of that file. Claude Code agents skip the personal setup in these runs. A step marked **Run in Docker** gets nothing of the machine but the commit name; as before, the push hook does not run inside the container. A separate account or container per run is not included.
 - **A token** ("GitHub token" or "HTTPS token"): `gh` and git use it. Give it Contents, Issues and Pull requests, read and write, then press **Test connection**; a token made for reading only fails at the first push or comment.
 - **A deploy key:** git uses it over ssh, and nothing else (no ssh agent, no key or ssh settings of the server's account; host keys are kept in `known_hosts` in the data folder). The key is a file in the folder `sign-in` of the run folder, outside the workspace. It exists only while the marked step runs and is deleted when the step ends. **A deploy key gives git access only:** a step that calls `gh` fails with "a deploy key gives git access only; choose a token or the GitHub App under My repositories". Call `gh` by name; the check does not see `gh` called by its full path.
 - **The GitHub App:** each marked step gets a new token from the app, limited to this repository, for `gh` and git. It is never stored and is hidden in the output. **A token lives one hour,** so a marked step with the app must finish within one hour. A step that runs longer and is then refused fails with "the app's token ran out during the step"; resume the run to get a new token. If the app is not set up, not installed on the repository or GitHub cannot be reached, the run fails with a sentence that says so.
@@ -9753,7 +9786,7 @@ A flow step gets these checks with `skill_role: reviewer` on a `claude` step. Th
 
 ### Access from other computers
 
-By default the Foundry answers only on the Mac it runs on. Colleagues can reach it from their own
+By default the Foundry answers only on the computer it runs on. The steps below are for a Mac; for a Linux server see [Install on a Linux server](#install-on-a-linux-server). Colleagues can reach it from their own
 computers when you set three things in the **Network** section of the Settings page (**Administration** → **Settings**), or in `config.yaml`:
 
 ![The Settings page in the Admin view, with the Network and Skills settings](images/settings.png)
@@ -9872,8 +9905,9 @@ An admin can see them on the **Credentials** page (**Administration** → **Cred
 owner, provider, identity, scope, fingerprint, created and last used, never the secret. The secrets of shared AI accounts
 (see "Shared AI accounts" in chapter 7) are kept in the same store but are not listed there; they are on the AI accounts list. They are kept in
 `credentials.json` in the data folder (mode `0600`), encrypted with AES-256-GCM. The key is not in
-the data folder: it is in the macOS Keychain, as an item of the service
-`claude-factory-credential-key`. Only macOS is supported. The token or deploy key of a repository is stored here
+the data folder: on a Mac it is in the macOS Keychain, as an item of the service
+`claude-factory-credential-key`. On Linux and in Docker you give the key yourself (see **Stored secrets without the
+macOS Keychain** in chapter 7). The token or deploy key of a repository is stored here
 too, as `repo:<repository id>`; your own names must not start with `repo:`. The public key of a deploy key
 is not a secret: `/api/repos` always shows it in full, even when a stored secret is part of it (the rest of
 the answer is hidden as before).
@@ -9887,7 +9921,7 @@ the answer is hidden as before).
   and the API shows nothing until that is fixed.
 - **Deleting.** Deleting a credential or a user (`scf user delete`) replaces the key, so older
   copies of `credentials.json` are useless. `scf credential rotate-key` does the same on demand.
-- **Who can read the key.** Anyone who runs commands as your macOS user, flow steps included. The
+- **Who can read the key.** Anyone who runs commands as the server's account, flow steps included. The
   encryption protects copies of the data folder: backups, sync, another user.
 
 Global settings are stored in `~/.spaghetti-code-foundry/config.yaml`; runs in `~/.spaghetti-code-foundry/runs/`, and old runs that housekeeping has moved in `~/.spaghetti-code-foundry/runs-archive/` (see "Old runs move to `runs-archive/`" in chapter 4).
@@ -10941,8 +10975,8 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf admin ai-account-remove <id or name>` | Remove a shared AI account and its secret; refused while someone is assigned to it (admin) |
 | `scf users ai-account <id or e-mail> --claude <id or name> --codex <id or name>` | Choose the shared AI account of a person for Claude and Codex steps; `""` means the owner's setup (admin). The person can be named by e-mail; an AI account by its exact name (see "Naming a person or an AI account" in chapter 7) |
 | `scf credential rotate-key` | Re-encrypt all stored credentials under a new key |
-| `scf credential check` | Check that the macOS Keychain can store, read and remove the key |
-| `scf auth set-token` / `status` / `clear-token` | Store the Claude token in the macOS Keychain (stdin or a terminal; no operand or option), show where the sign-in comes from and when it was set, or remove it (chapter 7, "Claude token in the Keychain") |
+| `scf credential check` | Check the secret store (the macOS Keychain, or the secret file on other systems) |
+| `scf auth set-token` / `status` / `clear-token` | Store the Claude token in the secret store (the macOS Keychain, or the secret file) (stdin or a terminal; no operand or option), show where the sign-in comes from and when it was set, or remove it (chapter 7, "Claude token in the Keychain") |
 | `scf evidence verify <run-id> [--json] [--runs-dir dir]` | Check the evidence of a run: manifest, chain of events and named files ([Evidence of a run](#evidence-of-a-run)). Exit code 0 verified, 1 not verified, 2 nothing to verify |
 | `scf delivery validate --contract f --signature f --public-key k [--repo dir] [--checks f] [--comment f] [--events f] [--json]` | Check a delivery contract against the checked-out commit, for a CI job. Exit code 0 no stop, 1 a stop, 2 a usage or read error ([Check a delivery contract in CI](#check-a-delivery-contract-in-ci)) |
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
@@ -12817,8 +12851,8 @@ diff. Then the run resumes from the chosen step. It does not resume when a comma
 change other files than the dry check showed. Files that git ignores, such as installed packages, are not
 listed.
 
-The commands run in the same sandbox as the steps of a user's run (macOS), also for an administrator's run,
-without any sign-in or key. Only an install reaches the network (port 443). A test that starts a local server
+The commands run in the same sandbox as the steps of a user's run (macOS or Linux), also for an administrator's run,
+without any sign-in or key. Only an install reaches the network (port 443 on a Mac; on Linux the network is open for it). A test that starts a local server
 does not work there. On a computer without the sandbox, Ask Foundry does not run the commands.
 
 **Story actions.** Ask Foundry can also act on a story (a GitHub issue, or a local story), with the actions **Restart the change**, **Give the change the go** and **Retry the change with a hint**. It offers them only for a story you may act on in **Your turn**: the owner of the story's watcher, or an administrator where the role allows it. Another account's story gets the answer "story not found", as for an unknown one.
@@ -13087,7 +13121,12 @@ data in one volume, reads its credential key from a Docker secret, and listens o
 does inside a container (the stop, the health check, `SCF_TRUST_GATEWAY`) is in [Running in a container](#running-in-a-container)
 in chapter 6.
 
-Before you start, you need Docker with Compose (`docker compose version` must print a version).
+Before you start, you need Docker with Compose (`docker compose version` must print a version). Read the
+[known limits](#known-limits-before-you-rely-on-it) too.
+
+**The easy way** is `sh install.sh --mode docker` (add `--run-containers` for one container per run; see the
+[README](../README.md)). It builds the images from the code, so it needs no published image. To upgrade, back up and
+run it again with the same options. The steps below use a published release image, and none is published yet.
 
 ### Start
 
@@ -13193,11 +13232,11 @@ choices it asks for.
 
 ### Run containers with the Compose server
 
-By default the Compose server runs the steps of a run itself, inside its own container. To give each run its own run container instead (chapter 6), add `compose.containers.yaml`. The container service stays on the host, because only the host has Docker; the server reaches it over TCP and shares its data folder. This was checked on Docker Desktop for Mac: a shell flow started in the Compose server ran its step in a run container (the container's own host name, the user id of the host user, `/work` as folder).
+By default the Compose server runs the steps of a run itself, inside its own container. To give each run its own run container instead (chapter 6), add `compose.containers.yaml`. The container service stays on the host, because only the host has Docker; the server reaches it over TCP and shares its data folder. This was checked on Docker Desktop for Mac only: a shell flow started in the Compose server ran its step in a run container (the container's own host name, the user id of the host user, `/work` as folder).
 
 1. Choose the data folder, an absolute path on this computer that is not in the repository, for example `/home/you/scf-data`, and put it in `.env` as `SCF_DATA=…`. On Linux add your ids, `SCF_UID=$(id -u)` and `SCF_GID=$(id -g)`: the server then writes the folder as you, as the service does. Without them the server runs as uid 1000 and gid 1000.
 2. Make the folder and give it settings that switch run containers on: `containers:` with `runs: on` in `config.yaml` of that folder. The credential key stays the Docker secret of `compose.yaml`.
-3. Build the run image once, on the host: `scf images build`.
+3. Build the run image once, on the host: `scf images build --from-source` (no base image is published yet).
 4. Start the service on the host with the same folder, so that it also comes back after a restart: `FACTORY_HOME=/home/you/scf-data scf containers install --tcp 127.0.0.1:4780` (without `install` it runs only until you stop it). On Linux the container reaches the host through the gateway, so listen on the address of the Docker bridge (for example `172.17.0.1:4780`) and set `SCF_CONTAINERS_PORT` in `.env` if the port differs. The first start makes the token in `containers/token` of the folder.
 5. Start the server with both files: `docker compose -f compose.yaml -f compose.containers.yaml up -d`.
 
@@ -13221,8 +13260,8 @@ image. How the agents sign in is in [Claude and Codex in plain words](#claude-an
   one that hangs is not restarted.
 - **One install.** Do not run this container and a Foundry on the same computer against the same repositories (see
   [Only one active install](#only-one-active-install)).
-- **Not yet tested on a real Docker host.** The image is built and checked by its workflow. Check the first start on
-  your own host before you rely on it. The run containers setup above was checked on Docker Desktop for Mac only; Linux is not checked yet.
+- **Linux hosts.** The server and run containers were tried on Docker Desktop for Mac only. Check the first start on
+  a Linux host before you rely on it. See [Known limits](#known-limits-before-you-rely-on-it).
 
 ## 17. Which setting does what
 
