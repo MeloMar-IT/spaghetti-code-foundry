@@ -1,6 +1,7 @@
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { isHeldRunDir } from "./held-run.js";
+import { appendFileSync, chmodSync, closeSync, constants, existsSync, ftruncateSync, openSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
@@ -673,6 +674,8 @@ function replaceRunFile(file: string, text: string): void {
   } catch {
     mode = undefined; // a new run
   }
+  // A sandboxed Linux step holds run.json through a read-only mount, which a rename would drop (see held-run.ts).
+  if (mode !== undefined && basename(file) === "run.json" && isHeldRunDir(dirname(file))) return writeInPlace(file, text);
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     writeFileSync(tmp, text, mode === undefined ? { flag: "wx" } : { mode, flag: "wx" });
@@ -680,6 +683,18 @@ function replaceRunFile(file: string, text: string): void {
     renameSync(tmp, file);
   } finally {
     try { rmSync(tmp, { force: true }); } catch { /* nothing more to do */ }
+  }
+}
+
+/** Writes into the file itself, so it stays the same file. A link is never followed. */
+function writeInPlace(file: string, text: string): void {
+  const data = Buffer.from(text);
+  const fd = openSync(file, constants.O_WRONLY | constants.O_NOFOLLOW);
+  try {
+    for (let at = 0; at < data.length; ) at += writeSync(fd, data, at, data.length - at, at);
+    ftruncateSync(fd, data.length);
+  } finally {
+    closeSync(fd);
   }
 }
 

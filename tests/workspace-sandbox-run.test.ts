@@ -10,15 +10,22 @@ import { TEAM_INPLACE_REFUSED } from "../src/engine/isolation.js";
 import { resetSandboxCache, TEAM_SANDBOX_REFUSED } from "../src/engine/os-sandbox.js";
 import { runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
+import { linuxTeamProblem } from "../src/platform/linux-sandbox.js";
 import { claudeBin } from "./helpers/fake-github.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 
-// A team's steps in the OS sandbox (#785), with the real `sandbox-exec` and the fake `claude` and `codex` (the real ones are never started).
+// A team's steps in the OS sandbox (#785), with the real `sandbox-exec` (macOS) or `bwrap` (Linux) and the fake `claude` and `codex` (the real ones are never started).
 // An admin owns the runs: a team's run is held whoever owns it.
-const basic = process.platform === "darwin" && spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/usr/bin/true"], { stdio: "ignore" }).status === 0;
-if (!basic) console.warn(`workspace-sandbox-run tests skipped: ${process.platform === "darwin" ? "sandbox-exec does not work here (perhaps this process is already inside a sandbox)" : "they need macOS"}`);
+const basic =
+  process.platform === "darwin"
+    ? spawnSync("/usr/bin/sandbox-exec", ["-p", "(version 1)(allow default)", "/usr/bin/true"], { stdio: "ignore" }).status === 0
+    : process.platform === "linux" && linuxTeamProblem() === undefined;
+if (!basic) console.warn(`workspace-sandbox-run tests skipped: ${process.platform === "darwin" ? "sandbox-exec does not work here (perhaps this process is already inside a sandbox)" : process.platform === "linux" ? linuxTeamProblem() : "they need macOS or Linux"}`);
 
 const codexBin = resolve("tests/fixtures/fake-codex.mjs");
+// What must be unreadable of the account's home. On Linux the home itself exists in the sandbox as an empty frame for the
+// folders that are mounted below it, so a file of the checkout that no step needs stands for its content.
+const homeSecret = process.platform === "linux" ? resolve("README.md") : homedir();
 const VARS = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "FACTORY_HOME", "FACTORY_LOCK_DIR", "SCF_LOCK_DIR", "SCF_USER_SANDBOX", "FACTORY_USER_SANDBOX", "PATH"];
 const saved: Record<string, string | undefined> = {};
 let data: string;
@@ -90,7 +97,7 @@ describe.skipIf(!basic)("a team's step in the OS sandbox", () => {
             [
               probe("team-b", join(data, "workspaces", "team-b", "runs", "x", "secret.txt")),
               probe("data", join(data, "users-copy.json")),
-              `ls "${homedir()}" > /dev/null 2>&1 && echo "home:readable" || echo "home:denied"`,
+              `ls "${homeSecret}" > /dev/null 2>&1 && echo "home:readable" || echo "home:denied"`,
               `echo mine > "$FACTORY_WORKDIR/mine.txt" && cat "$FACTORY_WORKDIR/mine.txt" && echo "own:readable"`,
               `echo note >> "$FACTORY_LEARNINGS_FILE" && echo "learnings:written"`,
             ].join("\n"),
@@ -164,7 +171,7 @@ describe.skipIf(!basic)("a team's step in the OS sandbox", () => {
       mkdirSync(join(data, "workspaces", "team-b", "runs", "x"), { recursive: true });
       writeFileSync(join(data, "workspaces", "team-b", "runs", "x", "secret.txt"), "OTHER-TEAM-SECRET");
       writeFileSync(join(data, "users-copy.json"), "DATA-FOLDER-SECRET");
-      for (const path of [join(data, "workspaces", "team-b", "runs", "x", "secret.txt"), join(data, "users-copy.json"), homedir()]) {
+      for (const path of [join(data, "workspaces", "team-b", "runs", "x", "secret.txt"), join(data, "users-copy.json"), homeSecret]) {
         const s = await go(flowOf([agentStep("a", agent, `READ ${path}`)]));
         expect(s.status, path).toBe("failed");
       }

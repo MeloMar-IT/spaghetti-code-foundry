@@ -19,7 +19,7 @@ This page is for you if you have not installed the Foundry yet, or you want to m
 | Secrets | macOS Keychain | an encrypted file in the data folder | Docker secrets and the encrypted file |
 | Best for | one person on one Mac | a server that is always on | runs that must not see each other |
 
-What no setup supports: builds that need Apple tools (Xcode, simulators) run on the Mac only, a team's run is not supported on Linux yet, and Windows is not supported. The table of what each part does in each setup is in the setup check: `scf doctor`.
+What no setup supports: builds that need Apple tools (Xcode, simulators) run on the Mac only, and Windows is not supported. The table of what each part does in each setup is in the setup check: `scf doctor`.
 
 ## Install with one script
 

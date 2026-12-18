@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { factoryHome } from "./flow/load.js";
@@ -269,6 +269,8 @@ function newRunWaitDir(root: string): string | undefined {
 
 /** Removes the slots in `dir` held by one of `pids` (a killed `test-slot` cannot free its own). Slots of others stay. */
 function freeSlots(dir: string, pids: number[]): void {
+  // a Linux server with team runs keeps the slot folders in <dir>/shared (tools/test-slot)
+  if (basename(dir) !== "shared" && existsSync(join(dir, "shared"))) freeSlots(join(dir, "shared"), pids);
   try {
     for (const name of readdirSync(dir)) {
       if (!/^slot-\d+$/.test(name)) continue;
