@@ -2,10 +2,12 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, uti
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { saveRun, type RunSummary } from "../src/engine/state.js";
+import { runFlow } from "../src/engine/runner.js";
+import { loadRun, saveRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { Monitor, areaLockDir, logRing, readAreaLocks } from "../src/monitor/monitor.js";
 import { loadFindings, saveFindings } from "../src/monitor/findings.js";
+import { SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import type { DetectorInput } from "../src/monitor/detectors.js";
 import { recordRepair, repairFile, resetRepairMemory, serviceNotStarted, serviceStarted } from "../src/monitor/repair-log.js";
 import { repairFailed, repairStateFile } from "../src/monitor/repair-state.js";
@@ -14,6 +16,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { WatcherManager } from "../src/queue/watchers.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
+// test-budget: about 25 s alone, mostly the older cases with 1,000 runs and with the WatcherManager; a split is left to its own change.
 const MIN = 60_000;
 const SEC = 1000;
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
@@ -110,6 +113,47 @@ describe("monitor", () => {
     }
     await monitor().tick();
     expect(loadFindings(file).findings.filter((f) => f.detector === "test-leftovers")).toMatchObject([{ fingerprint: "test-leftovers|acme/app", evidence: { counts: { runs_in_a_row: 3, processes: 3 } } }]);
+  });
+
+  it("judges a batched test visit per full run, and leaves out a visit with an incomplete count, from the recorded run to the finding (#1478)", { timeout: 30_000 }, async () => {
+    const work = join(gh.tmp, "work");
+    mkdirSync(work, { recursive: true });
+    const record = 'echo full >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"';
+    const cut = `${record}; : > "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs.pending"`;
+    const shell = (id: string, run: string) => `  - { id: ${id}, type: shell, run: ${JSON.stringify(run)} }\n`;
+    const flow = parseFlow(
+      "name: batched\nworkspace: empty\nsteps:\n" +
+        shell("test_develop", `for i in 1 2 3 4 5; do ${record}; done`) +
+        shell("test_single", record) +
+        shell("test_cut", cut) +
+        shell("test_cut_failed", `${cut}; exit 1`),
+    );
+    const s = await runFlow(flow, { task: "t", repo: work, runsDir, config: ConfigSchema.parse({ protected_branches: [] }) });
+
+    const saved = loadRun(runsDir, s.runId);
+    if (!saved) throw new Error(`run ${s.runId} was not saved in ${runsDir}`);
+    expect(saved.history.map((h) => [h.id, h.testRuns, h.testRunsMissing, h.ok])).toEqual([
+      ["test_develop", { full: 5 }, undefined, true],
+      ["test_single", { full: 1 }, undefined, true],
+      ["test_cut", undefined, true, true],
+      ["test_cut_failed", undefined, true, false],
+    ]);
+
+    // real steps take milliseconds: only the times are changed, the recorded counts stay as the engine wrote them
+    for (const h of saved.history) Object.assign(h, { startedAt: ago(130 * MIN), durationMs: 120 * MIN });
+    saved.vars = { ...saved.vars, github_repo: "acme/app" };
+    saveRun(saved);
+
+    const m = monitor({
+      detectors: SLO_DETECTORS.filter((d) => d.name === "step-latency-p95"),
+      thresholds: () => ({ ...config.monitor, step_latency_p95: { ...config.monitor.step_latency_p95, min_visits: 1 } }),
+    });
+    await m.tick();
+    expect(m.status.lastError).toBeUndefined();
+    const found = loadFindings(file).findings;
+    expect(found).toHaveLength(2);
+    expect(new Set(found.map((f) => f.fingerprint))).toEqual(new Set(["step-latency-p95|acme/app|batched|test_single", "step-latency-p95|acme/app|batched|test_cut_failed"]));
+    expect(found.find((f) => f.fingerprint.endsWith("|test_single"))?.evidence.counts).toEqual({ visits: 1, slow_visits: 1, p95_minutes: 120, slowest_minutes: 120 });
   });
 
   describe("locksFreed", () => {
