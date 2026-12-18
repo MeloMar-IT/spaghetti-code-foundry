@@ -4373,9 +4373,10 @@ const SONAR_DELIVER_STEPS = (() => {
 
 // A skill branch that was pushed without a pull request (#1498) gets one in a later run. It runs first, before the run can end because
 // develop has nothing new, and never stops the release. The branch is the only record: its content is checked (tools/sonar-skill
-// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. Every branch is checked in each
-// run, oldest first, so an old delivery is reached before newer closed or refused ones; at most 5 pull requests are opened.
-// A closed or refused branch costs one check, so a run that runs out of time leaves only the newest branches unchecked.
+// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. A run has a time budget and opens
+// at most 5 pull requests, so it starts after the branch the run before checked last and wraps to the oldest (#1505): closed or
+// refused branches cannot keep newer ones from being reached. Each branch is recorded before its check, so one that hangs the step
+// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run.
 const SONAR_SKILL_PENDING = {
   id: "sonar_skill_pending",
   type: "shell",
@@ -4398,11 +4399,15 @@ const SONAR_SKILL_PENDING = {
     'list=$(git ls-remote origin \'refs/heads/sonar-skill/*\' 2>/dev/null) || no "the remote could not be asked"',
     "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
     '[ -n "$list" ] || no "no branch waits for a pull request"',
+    'if order=$(printf \'%s\\n\' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi',
+    // names that are not skill branches are dropped by scan-order
+    '[ -n "$list" ] || no "no branch waits for a pull request"',
     'git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"',
-    "set -- $list; opened=0",
+    'set -- $list; opened=0; b=""',
     'while [ "$#" -gt 0 ]; do',
     '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi',
-    "  b=$1; shift",
+    "  prev=$b; b=$1; shift",
+    '  node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"',
     '  git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }',
     '  v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }',
     '  case "$v" in "SKILL BRANCH: ok "*) ;; *) echo "SONAR SKILL: pending — $b: $(printf \'%s\\n\' "$v" | head -1)"; continue ;; esac',
@@ -4412,7 +4417,9 @@ const SONAR_SKILL_PENDING = {
     '    3) echo "SONAR SKILL: pending — $b has a pull request — $sp_url" ;;',
     '    1) echo "SONAR SKILL: pending — $b: the pull request was not opened; the next daily run tries again" ;;',
     // no more waits after a failure that lasts: the other branches still get one try each, so one branch cannot hold them back
-    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits="" ;;',
+    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits=""',
+    // the time is up: the next run starts with this branch. Not for the first branch of a run, so none can hold the place.
+    '      if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;',
     "  esac",
     "done",
   ].join("\n"),
