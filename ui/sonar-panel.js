@@ -76,7 +76,7 @@ export function sonarPanel({ readOnly = false } = {}) {
       const next = read ? "The status was read again; check it before you try again." : "Check the status before you try again.";
       let text;
       if (lateError(e)) text = `The server did not answer in time. ${maybe} ${next}`;
-      else if (e?.data?.stored === "unknown") text = `${maybe} The Keychain could not confirm it. ${next}`;
+      else if (e?.data?.stored === "unknown" || e?.data?.removed === "unknown") text = `${maybe} The Keychain could not confirm it. ${next}`;
       else if (noAnswer(e)) text = `The connection to the server was lost before it answered. ${maybe} ${next}`;
       else text = explainError(e, { what }).what;
       mount(failed, h("p", { class: "status bad", role: "alert" }, text));

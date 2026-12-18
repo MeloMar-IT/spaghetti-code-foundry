@@ -265,7 +265,7 @@ export const RULES: Rule[] = [
   r("POST", "admin/install/resume", "no", "start the watchers again after another install was seen; audited"),
   r("GET", "admin/sonar", "no", "the SonarQube address, scanner and scanner image, and whether a token is stored and when it was set; never the token"),
   r("PUT", "admin/sonar/token", "no", "store or replace the Foundry-wide SonarQube token in the Keychain (`{ token }`); never shown again; audited; when the Keychain may have stored it but did not confirm it, 500 with `stored: \"unknown\"` (a refusal gives 500 without it)"),
-  r("DELETE", "admin/sonar/token", "no", "remove the SonarQube token from the Keychain; audited"),
+  r("DELETE", "admin/sonar/token", "no", "remove the SonarQube token from the Keychain; audited; when the Keychain may have removed it but did not confirm it, 500 with `removed: \"unknown\"` (a refusal gives 500 without it)"),
   r("POST", "admin/sonar/check", "no", "check the saved SonarQube address and the stored token without a scan: `{ state, message, version?, missing? }` (`reachable`, `wrong-token`, `missing-rights` or `unreachable`); 400 when no address is set; never the token"),
   r("GET", "admin/mail", "no", "the mail server (SMTP) settings, whether e-mail is on and whether a password is stored; never the password"),
   r("PUT", "admin/mail/password", "no", "store or replace the SMTP password in the Keychain or the secret file (`{ password }`); never shown again; audited"),

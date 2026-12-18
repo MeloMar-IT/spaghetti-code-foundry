@@ -20,3 +20,11 @@ export class KeyWriteUnconfirmed extends KeyError {
     this.name = "KeyWriteUnconfirmed";
   }
 }
+
+/** A removal that may have happened although it was not confirmed. Same code and message as a plain failure. */
+export class KeyRemoveUnconfirmed extends KeyError {
+  constructor(message: string) {
+    super("failed", message);
+    this.name = "KeyRemoveUnconfirmed";
+  }
+}
