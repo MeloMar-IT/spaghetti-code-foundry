@@ -5007,6 +5007,8 @@ changes them. Reply `/approve` to split anyway. The same check runs when the spl
 without your approval creates no issues. If the Foundry cannot read the issues (or the repository has 1000 or
 more open issues), it asks you too and says "could not check".
 
+A split that stops halfway (a crash, a restart, or a GitHub call that does not answer within 120 seconds, see `FACTORY_GH_TIMEOUT_MS`) is finished by the next run: the parts already made are kept and not made again, and the original is closed only after its labels are removed and its closure is read back. An issue that depends on the original by its title only is not fixed by the Foundry: the original stays open, the run says which issue to change by hand, and the next run continues once it is changed.
+
 A change that is **mechanical** is not split for size, because splitting it would not make it smaller
 (every part would touch most of the same files). A change is mechanical when it only moves, renames or
 changes imports, with no behaviour change. The planner then marks the plan `MECHANICAL: yes` with a reason,
