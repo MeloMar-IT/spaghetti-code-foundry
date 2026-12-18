@@ -293,6 +293,50 @@ export function installServer(o: { cliPath: string; port: number; repo: string }
   return `installed ${path}\n  UI:  http://localhost:${o.port}\n  log: ${logFile}${warn}`;
 }
 
+/** A long-running user unit next to the server (the container service): restarted whenever it ends, back after a reboot. */
+export function installDaemon(o: { unit: string; description: string; command: string[]; logFile: string; home: string }, h: SystemdHost = systemdHost()): string {
+  requireAccount(h);
+  const warn = startManager(h);
+  writeUnit(
+    h,
+    o.unit,
+    `[Unit]
+Description=${o.description}
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=${o.command.map((a) => q(noNewline(a))).join(" ")}
+${environmentLines()}
+Environment=${q(`SCF_HOME=${noNewline(o.home)}`)}
+Environment=${q(`FACTORY_HOME=${noNewline(o.home)}`)}
+Restart=always
+RestartSec=5
+StandardOutput=append:${noNewline(o.logFile)}
+StandardError=append:${noNewline(o.logFile)}
+
+[Install]
+WantedBy=default.target
+`,
+  );
+  h.systemctl(["daemon-reload"]);
+  h.systemctl(["enable", o.unit]);
+  h.systemctl(["restart", o.unit]);
+  const p = settle(h, o.unit);
+  if (p.ActiveState !== "active") throw new Error(`the unit ${o.unit} is ${p.ActiveState}/${p.SubState}; see ${o.logFile}`);
+  return `installed ${unitPath(h, o.unit)}\n  log: ${o.logFile}${warn}`;
+}
+
+export function uninstallDaemon(unit: string, h: SystemdHost = systemdHost()): string {
+  const path = unitPath(h, unit);
+  if (!existsSync(path)) return "the container service was not installed";
+  requireManager(h);
+  h.systemctl(["disable", "--now", unit]);
+  rmSync(path, { force: true });
+  h.systemctl(["daemon-reload"]);
+  return `the container service was removed${releaseLinger(h)}`;
+}
+
 export function uninstallServer(h: SystemdHost = systemdHost()): string {
   requireManager(h);
   const path = unitPath(h, SERVER_UNIT);

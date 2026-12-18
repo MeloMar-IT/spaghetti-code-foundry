@@ -1,3 +1,6 @@
+import { fileURLToPath } from "node:url";
+import { installContainersDaemon, uninstallContainersDaemon } from "./daemon.js";
+import type { ServiceHost } from "../service.js";
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -10,6 +13,8 @@ import { containersDir, containersSocket, containersTokenFile, parseTcpAddress, 
 import { type DockerExec, dockerExec, startContainerService } from "./service.js";
 
 export interface CommandDeps {
+  /** How launchd and systemd are reached; tests pass a fake. */
+  host?: ServiceHost;
   env?: NodeJS.ProcessEnv;
   platform?: string;
   uid?: number;
@@ -23,7 +28,13 @@ export interface CommandDeps {
 /** `scf containers`: runs the service in the foreground until SIGINT or SIGTERM. */
 export async function containersCommand(args: string[], io: { out(s: string): void }, deps?: CommandDeps): Promise<number> {
   const d = deps ?? {};
-  const usage = "Usage: scf containers [--tcp host:port]";
+  const usage = "Usage: scf containers [install] [--tcp host:port] | scf containers uninstall";
+  if (args.length === 1 && args[0] === "uninstall") {
+    io.out(uninstallContainersDaemon(d.host));
+    return 0;
+  }
+  const install_ = args[0] === "install";
+  if (install_) args = args.slice(1);
   let tcpText: string | undefined;
   if (args.length === 2 && args[0] === "--tcp") tcpText = args[1];
   else if (args.length > 0) {
@@ -49,6 +60,10 @@ export async function containersCommand(args: string[], io: { out(s: string): vo
     return 1;
   }
   const home = d.home ?? factoryHome();
+  if (install_) {
+    io.out(installContainersDaemon({ cliPath: fileURLToPath(new URL("../cli.js", import.meta.url)), home, ...(tcpText ? { tcp: tcpText } : {}) }, d.host));
+    return 0;
+  }
   const install = ensureInstall(home);
   if (!install) {
     io.out("The install record of this data folder cannot be read or written, so the container service does not start.");

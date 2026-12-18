@@ -170,11 +170,17 @@ docker)
       { echo "SCF_DATA=$DATA"; echo "SCF_UID=$(id -u)"; echo "SCF_GID=$(id -g)"; } >> "$ENVFILE"
     fi
     COMPOSE_FILES="-f compose.yaml -f compose.containers.yaml"
-    say "starting the container service on this computer (127.0.0.1:4780); it makes the token in $DATA/containers/token"
-    if [ "$DRY" = 1 ]; then printf '    $ FACTORY_HOME=%s %s containers --tcp 127.0.0.1:4780 &\n' "$DATA" "$SCF"; else
-      FACTORY_HOME="$DATA" nohup "$SCF" containers --tcp 127.0.0.1:4780 > "$DATA/containers-service.log" 2>&1 &
+    # On Linux a container reaches this computer through the gateway of the Docker bridge, not through 127.0.0.1
+    ADDR=127.0.0.1
+    if [ "$(uname -s)" = Linux ]; then ADDR=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null || true); [ -n "$ADDR" ] || ADDR=172.17.0.1; fi
+    say "installing the container service on this computer ($ADDR:4780); it comes back after a restart and makes the token in $DATA/containers/token"
+    if [ "$DRY" = 1 ]; then printf '    $ FACTORY_HOME=%s %s containers install --tcp %s:4780\n' "$DATA" "$SCF" "$ADDR"; else
+      if ! FACTORY_HOME="$DATA" "$SCF" containers install --tcp "$ADDR:4780"; then
+        say "it could not be installed to start by itself; starting it now, start it again after a restart"
+        FACTORY_HOME="$DATA" nohup "$SCF" containers --tcp "$ADDR:4780" > "$DATA/containers-service.log" 2>&1 &
+      fi
       i=0; while [ ! -f "$DATA/containers/token" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-      [ -f "$DATA/containers/token" ] || die "the container service did not start; see $DATA/containers-service.log"
+      [ -f "$DATA/containers/token" ] || die "the container service did not start; see $DATA/containers/service.log"
     fi
   fi
   say "starting the server (docker compose up -d --build)"
