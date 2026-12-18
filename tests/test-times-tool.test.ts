@@ -1,12 +1,15 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync,mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isAbsolute, join, resolve } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Vitest } from "vitest/node";
 import { parse } from "yaml";
 // @ts-expect-error -- plain JavaScript tool, no types
+import { keepJunit } from "../tools/test-lanes.mjs";
+// @ts-expect-error -- plain JavaScript tool, no types
 import { findReport, fromJson, fromJunit, keep, summarize } from "../tools/test-times.mjs";
-import { QuietJsonReporter, reportOptions } from "../vitest.config.js";
+import { JUNIT_FILE, QuietJsonReporter, QuietJunitReporter, reportOptions } from "../vitest.config.js";
 
 type Entry = { file: string; tests: number; time: number; result: string };
 const fixture = (name: string) => resolve("tests/fixtures/test-times", name);
@@ -187,8 +190,11 @@ describe("the vitest report setting", () => {
   it("changes nothing without the variable, and keeps the usual reporters with it", () => {
     expect(reportOptions({})).toEqual({});
     const without = reportOptions({ FACTORY_TEST_REPORT_DIR: runDir }).reporters!;
-    expect(without.slice(0, -1).every((r) => typeof r === "string")).toBe(true);
-    expect(without.at(-1)).toBeInstanceOf(QuietJsonReporter);
+    expect(without.slice(0, -2).every((r) => typeof r === "string")).toBe(true);
+    expect(without.at(-2)).toBeInstanceOf(QuietJsonReporter);
+    expect(without.at(-1)).toBeInstanceOf(QuietJunitReporter);
+    expect(JUNIT_FILE).toMatch(/(^|\/)junit[^/]*\.xml$/);
+    expect(isAbsolute(JUNIT_FILE) || JUNIT_FILE.startsWith("..")).toBe(false);
   });
 
   const run = async (outputFile: string) => {
@@ -208,6 +214,123 @@ describe("the vitest report setting", () => {
   it("does not fail the run when the report cannot be written", async () => {
     writeFileSync(join(runDir, "a-file"), "");
     expect(await run(join(runDir, "a-file", "test-report.json"))).not.toHaveBeenCalled();
+  });
+});
+
+describe("the JUnit report of a Foundry test run", () => {
+  const fakeCtx = (log: () => void, formatError: () => { output: string } = () => ({ output: "AssertionError: boom" })): Vitest =>
+    ({ config: { root: work }, logger: { log, warn: log, error: log, formatError }, getProjectByName: () => undefined }) as unknown as Vitest;
+  const junitReporter = () => reportOptions({ FACTORY_TEST_REPORT_DIR: runDir }).reporters!.at(-1) as QuietJunitReporter;
+  const failingFile = (name: string, suite: string, test: string) => {
+    const t = { type: "test", name: test, mode: "run", result: { state: "fail", errors: [{ message: "boom" }], duration: 1 }, annotations: [], artifacts: [], benchmarks: [] };
+    const passing = { type: "test", name: "works", mode: "run", result: { state: "pass", duration: 1 }, annotations: [], artifacts: [], benchmarks: [] };
+    const s = { type: "suite", name: suite, mode: "run", result: { state: "fail" }, tasks: [t, passing] };
+    return { task: { name, filepath: join(work, name), type: "suite", mode: "run", result: { state: "fail", duration: 2 }, tasks: [s] } } as never;
+  };
+  const baseline = () => spawnSync(process.execPath, [resolve("tools/baseline-tests"), "red", marker, runDir], {
+    cwd: work, encoding: "utf8", timeout: 30_000,
+    env: Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("FACTORY_BASE_"))),
+  });
+
+  it("is written into the work folder, prints nothing, and baseline-tests names the failing test", async () => {
+    const log = vi.fn();
+    const reporter = junitReporter();
+    await reporter.onInit(fakeCtx(log));
+    await reporter.onTestRunEnd([failingFile("tests/a.test.ts", "group", "fails")]);
+    expect(log).not.toHaveBeenCalled();
+    expect(existsSync(join(work, JUNIT_FILE))).toBe(true);
+    const r = baseline();
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("tests/a.test.ts.group > fails");
+    expect(r.stdout).not.toContain("could not be named");
+  });
+
+  it("does not fail the run when the report cannot be written", async () => {
+    writeFileSync(join(work, ".test-reports"), "");
+    const log = vi.fn();
+    const reporter = junitReporter();
+    await reporter.onInit(fakeCtx(log));
+    await reporter.onTestRunEnd([failingFile("tests/a.test.ts", "group", "fails")]);
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("leaves no file behind when the report fails halfway", async () => {
+    const reporter = junitReporter();
+    await reporter.onInit(fakeCtx(vi.fn(), () => { throw new Error("cannot format"); }));
+    await reporter.onTestRunEnd([failingFile("tests/a.test.ts", "group", "fails")]);
+    expect(existsSync(join(work, JUNIT_FILE))).toBe(false);
+  });
+
+  const junitOf = (file: string, test: string) =>
+    `<?xml version="1.0" encoding="UTF-8" ?>\n<testsuites name="vitest tests" tests="1" failures="1" errors="0" time="1">\n<testsuite name="${file}" tests="1" failures="1" errors="0" skipped="0" time="1">\n<testcase classname="${file}" name="${test}" time="1">\n<failure message="boom">boom</failure>\n</testcase>\n</testsuite>\n</testsuites>\n`;
+
+  it("keeps the failures of both lanes readable", () => {
+    mkdirSync(join(work, ".test-reports"));
+    writeFileSync(join(work, ".test-reports", "junit.xml"), junitOf("tests/a.test.ts", "one"));
+    expect(keepJunit(work, marker, "main")).toBe(1);
+    expect(existsSync(join(work, ".test-reports", "junit-lane-main.xml"))).toBe(true);
+    writeFileSync(join(work, ".test-reports", "junit.xml"), junitOf("tests/b.test.ts", "two"));
+    const r = baseline();
+    expect(r.stdout).toContain("tests/a.test.ts.one");
+    expect(r.stdout).toContain("tests/b.test.ts.two");
+  });
+
+  it.each(["junit.xml", "junit-lane-main.xml", "junit-github.xml"])("is ignored by git: %s", (name) => {
+    const r = spawnSync("git", ["check-ignore", "-q", "--", `.test-reports/${name}`], { cwd: resolve("."), timeout: 10_000 });
+    expect(r.status).toBe(0);
+  });
+});
+
+// The real chain: one vitest run of a failing file through the repository's reporter config, then the readers.
+// test-budget: the single vitest run (a few seconds) is the cost; every other case reads files.
+describe("the JUnit report of a real vitest run", () => {
+  const cleanEnv = (drop: (key: string) => boolean) => Object.fromEntries(Object.entries(process.env).filter(([k]) => !drop(k)));
+  let dir: string;
+  let chain: { status: number | null; out: string; reportExists: boolean; before: string; kept: number; after: string };
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "junit-chain-"));
+    const work = join(dir, "work");
+    const run = join(dir, "run");
+    mkdirSync(join(work, "tests"), { recursive: true });
+    mkdirSync(run, { recursive: true });
+    const mark = join(run, "tests.marker");
+    writeFileSync(mark, "");
+    age(mark, 10);
+    // The repository's own reporter setting, read from the environment of the run.
+    writeFileSync(join(work, "vitest.config.mjs"), `import { reportOptions } from ${JSON.stringify(resolve("vitest.config.ts"))};\nexport default { test: { globals: true, include: ["tests/*.test.js"], ...reportOptions(process.env) } };\n`);
+    writeFileSync(join(work, "tests", "a.test.js"), 'describe("group", () => {\n  it("fails", () => { expect(1).toBe(2); });\n  it("works", () => { expect(1).toBe(1); });\n});\n');
+    const red = () => spawnSync(process.execPath, [resolve("tools/baseline-tests"), "red", mark, run], {
+      cwd: work, encoding: "utf8", timeout: 30_000, env: cleanEnv((k) => k.startsWith("FACTORY_BASE_")),
+    });
+    const vitest = spawnSync(process.execPath, [resolve("node_modules/vitest/vitest.mjs"), "run", "--root", work, "--config", join(work, "vitest.config.mjs")], {
+      cwd: work, encoding: "utf8", timeout: 60_000, env: { ...cleanEnv((k) => k.startsWith("VITEST")), FACTORY_TEST_REPORT_DIR: run },
+    });
+    const reportExists = existsSync(join(work, JUNIT_FILE));
+    const before = red().stdout;
+    // The second lane: its failures are kept under their own name, and the main lane's report is still read.
+    const kept = keepJunit(work, mark, "main");
+    writeFileSync(join(work, ".test-reports", "junit.xml"), '<testsuites><testsuite name="tests/b.test.ts" tests="1" failures="1" errors="0" skipped="0" time="1"><testcase classname="tests/b.test.ts" name="two" time="1"><failure message="boom">boom</failure></testcase></testsuite></testsuites>\n');
+    chain = { status: vitest.status, out: vitest.stdout + vitest.stderr, reportExists, before, kept, after: red().stdout };
+  }, 90_000);
+
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("writes the report into the work folder, and prints no JUnit line", () => {
+    expect(chain.status).toBe(1);
+    expect(chain.reportExists).toBe(true);
+    expect(chain.out).not.toContain("JUNIT report written");
+  });
+
+  it("baseline-tests names the failing test of the real run", () => {
+    expect(chain.before).toContain("tests/a.test.js.group > fails");
+    expect(chain.before).not.toContain("could not be named");
+  });
+
+  it("keeps the failures of both lanes readable", () => {
+    expect(chain.kept).toBe(1);
+    expect(chain.after).toContain("tests/a.test.js.group > fails");
+    expect(chain.after).toContain("tests/b.test.ts.two");
   });
 });
 
