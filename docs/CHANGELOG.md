@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1384): a GitHub label command that does not answer no longer blocks the label changes of its issue. Every label write of an issue's label order (start, end, correction, and the wait for a run) is stopped after 30 seconds, and the next label change for the issue goes ahead; a label correction without an explicit time limit now uses the same 30 seconds.
+
 - Fixed wording: the Settings page no longer says "macOS notifications" or "this Mac" where Linux is meant too, and a team's run refused in a Foundry in Docker no longer tells you to turn run containers off, which would only be refused again.
 
 - Docs: a new section, "Known limits before you rely on it" (user guide and "choose where the Foundry runs"), and statements about Linux, Docker and run containers that were out of date are corrected.

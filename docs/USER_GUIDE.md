@@ -4759,7 +4759,7 @@ repair (`correct-labels`, see [Self-repair](#13-self-repair-for-admins)). A
 status labels, and `factory:done` stays. An issue without a status label starts over. If you close
 an issue on GitHub while its run is still working or waits for approval, nothing is changed; the
 watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and you decide
-whether to cancel the run. Every label change is in the card's **Recent activity**. Next to the
+whether to cancel the run. A GitHub label command that does not answer is stopped after 30 seconds: the check's log shows it as failed, and the next label change for that issue goes ahead. Every label change is in the card's **Recent activity**. Next to the
 repository the card shows **last successful check …**, also when the newest check failed.
 
 The labels follow the end of a run whoever drives it: the service, the interface, or `scf resume` in a terminal. When such a run ends, the next check sets the label of its outcome: `factory:done` for a run that succeeded, which also removes the working and trigger labels (the labels in `remove_on_done`), and `factory:failed` for a run that failed. While another process drives a run, the issue shows `factory:working`; the watcher does not resume that run or start a second one beside it. An issue that is closed on GitHub gets the same outcome label when its run succeeded or failed (a split gets none); a stopped or cancelled run only loses its status labels.
