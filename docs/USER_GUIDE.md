@@ -6423,8 +6423,10 @@ the shipped flows clone when there is no `.git`), so the run goes on with a fres
 was only in the old workspace and not pushed is lost. The log of the run says so. `scf clean` and the nightly
 housekeeping above still work as before. A workspace is removed in two steps: it is first renamed to
 `workspace.removing` in the run's folder, then that folder is deleted. A resume never sees a half-deleted
-workspace. If the server stops or a delete fails, the next clean-up deletes the leftover and tries again. While the
-disk is nearly full, the clean-up removes the runs past the limit first, then the younger runs, oldest first, and
+workspace. If the server stops or a delete fails, the next clean-up deletes the leftover and tries again. A delete
+that does not finish within 5 minutes is stopped, logged, and tried again by a later clean-up; it does not hold up the
+other runs. Pruning the repository's worktree list (`git worktree prune`) is limited to 30 seconds and runs without
+blocking the server, so the server keeps answering requests meanwhile. While the disk is nearly full, the clean-up removes the runs past the limit first, then the younger runs, oldest first, and
 stops as soon as the disk has room again.
 
 **Low disk space.** The monitor reads the free space of the disk of the data folder at each check. Under
