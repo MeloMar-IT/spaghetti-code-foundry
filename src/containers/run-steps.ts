@@ -1,3 +1,4 @@
+import { inContainer } from "../platform/setup.js";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, posix, resolve, sep } from "node:path";
@@ -139,8 +140,13 @@ export const CODEX_HOME_IN_CONTAINER = posix.join(HOME_IN_CONTAINER, ".codex");
 export const RUN_DOCKER_SOCKET = "/tmp/scf-docker/docker.sock";
 
 /** Why this run cannot run in a container (the run fails before its first step), or undefined. */
-export function containerRunRefusal(s: Pick<RunSummary, "workspace" | "flowDef" | "workdir" | "runDir">): string | undefined {
-  if (heldWorkspace(s.workspace)) return "a team's run cannot run in a run container yet; turn containers.runs off to run it";
+export function containerRunRefusal(s: Pick<RunSummary, "workspace" | "flowDef" | "workdir" | "runDir">, serverInContainer = inContainer()): string | undefined {
+  if (heldWorkspace(s.workspace)) {
+    // A server in Docker has no sandbox of its own, so turning run containers off would only be refused again.
+    return serverInContainer
+      ? "a team's run does not work yet in a Foundry that runs in Docker; use a Foundry installed on a Mac or on a Linux machine"
+      : "a team's run cannot run in a run container yet; turn containers.runs off to run it";
+  }
   const mode = s.flowDef?.workspace;
   if (mode !== "empty") return `a flow with workspace "${mode ?? "?"}" cannot run in a run container yet (only "empty" can); turn containers.runs off to run it`;
   const ws = resolve(s.runDir, "workspace");

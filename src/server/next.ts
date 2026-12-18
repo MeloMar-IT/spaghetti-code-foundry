@@ -126,6 +126,33 @@ function workKey(repo?: string, issue?: string, pr?: string, ciRun?: string): st
   return undefined;
 }
 
+type RepeatRun = Pick<RunSummary, "runId" | "flow" | "status" | "startedAt" | "vars" | "source" | "task" | "repo" | "owner">;
+
+/**
+ * What a run without an issue, pull request or CI run repeats: a background check of one watcher, or else the same task
+ * on the same folder. Undefined when it cannot be told.
+ */
+function repeatKey(r: RepeatRun): string | undefined {
+  const v = r.vars ?? {};
+  if (v.issue || v.pr || v.ci_run) return undefined;
+  const watcher = /^watcher (\S+)/.exec(r.source ?? "")?.[1];
+  if (watcher) return JSON.stringify([r.flow, v.github_repo ?? r.repo, watcher]);
+  return r.task ? JSON.stringify([r.flow, v.github_repo ?? r.repo, r.owner ?? "", r.task]) : undefined;
+}
+
+/**
+ * Failed runs that a newer run of the same repeated work replaced. Nobody needs to look at them: the newest run shows how
+ * that work is now. Only failed runs: a run that waits for an approval or an answer stays.
+ */
+export function replacedRepeats(runs: RepeatRun[]): Set<string> {
+  const newest = new Map<string, string>();
+  for (const r of runs) {
+    const k = repeatKey(r);
+    if (k && r.startedAt > (newest.get(k) ?? "")) newest.set(k, r.startedAt);
+  }
+  return new Set(runs.filter((r) => r.status === "failed" && (newest.get(repeatKey(r) ?? "") ?? "") > r.startedAt).map((r) => r.runId));
+}
+
 /** "Is this run's flow retired?", with the "flow file exists" answers (not the results) kept per repository folder and flow name. */
 function retiredCheck(): (run: RunSummary) => boolean {
   const seen = new Map<string, boolean>();
@@ -164,6 +191,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     }
     return map;
   };
+  let repeats: Set<string> | undefined;
   const waitLeft = waitLeftFor(ctx);
   const isRetired = retiredCheck();
   const budgetOf = (id?: string) => (id ? ctx.scheduler.userDailyBudget(id) : undefined);
@@ -176,6 +204,8 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     if (run.status !== "running" && !queued && hasWork) {
       const n = newestOf().get(workKey(v.github_repo, v.issue, v.pr, v.ci_run)!);
       superseded = !!n && n.runId !== run.runId && n.startedAt >= run.startedAt;
+    } else if (run.status === "failed" && !queued) {
+      superseded = (repeats ??= replacedRepeats(load())).has(run.runId);
     }
     const title = tracked.flatMap((t) => t.issues.filter(() => t.watcher.github_repo === v.github_repo)).find((i) => String(i.issue) === v.issue)?.title;
     // The same test as `canAnswer` (api-runs.ts): the answer box is on the user's run page only.

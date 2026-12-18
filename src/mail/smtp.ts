@@ -37,6 +37,11 @@ export interface SendMailOptions {
 }
 
 export const SMTP_TIMEOUT_MS = 30_000;
+/**
+ * The most waits of SMTP_TIMEOUT_MS one send can make: connect, greeting, EHLO, STARTTLS, TLS, EHLO again, AUTH
+ * (up to three replies), MAIL FROM, RCPT TO, DATA, the message and QUIT. The web interface's time limit stays above it.
+ */
+export const SMTP_MAX_WAITS = 14;
 export const DEFAULT_PORTS: Record<SmtpSecurity, number> = { starttls: 587, tls: 465, none: 25 };
 
 const MAX_REPLY_LINES = 100;

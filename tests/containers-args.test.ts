@@ -300,7 +300,7 @@ describe("checkRunMounts", () => {
 
 describe("the settings and the catalogue", () => {
   it("has low defaults", () => {
-    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, test_cpus: 4, max_minutes: 120, runs: "off", allowed_images: [] });
+    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, test_cpus: 4, heavy_steps: 2, max_minutes: 120, runs: "off", allowed_images: [] });
   });
 
   it("takes on and off for containers.runs and nothing else", () => {
@@ -312,14 +312,14 @@ describe("the settings and the catalogue", () => {
 
   it("refuses values outside the ranges and unknown keys", () => {
     const bad = (c: Record<string, unknown>) => ConfigSchema.safeParse({ containers: c }).success;
-    for (const c of [{ memory_mb: 255 }, { memory_mb: 65_537 }, { memory_mb: 1.5 }, { cpus: 0.4 }, { cpus: 65 }, { max_minutes: 4 }, { max_minutes: 1441 }, { image: "Bad Image" }, { privileged: true }, { mounts: ["/"] }]) {
+    for (const c of [{ memory_mb: 255 }, { memory_mb: 65_537 }, { memory_mb: 1.5 }, { cpus: 0.4 }, { cpus: 65 }, { heavy_steps: -1 }, { heavy_steps: 65 }, { heavy_steps: 1.5 }, { max_minutes: 4 }, { max_minutes: 1441 }, { image: "Bad Image" }, { privileged: true }, { mounts: ["/"] }]) {
       expect(bad(c)).toBe(false);
     }
-    expect(bad({ memory_mb: 256, cpus: 0.5, max_minutes: 5 })).toBe(true);
+    expect(bad({ memory_mb: 256, cpus: 0.5, max_minutes: 5, heavy_steps: 0 })).toBe(true);
   });
 
   it("describes the keys, drawn by a generated control", () => {
-    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.test_cpus", "containers.max_minutes", "containers.runs", "containers.allowed_images"];
+    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.test_cpus", "containers.heavy_steps", "containers.max_minutes", "containers.runs", "containers.allowed_images"];
     for (const k of keys) {
       expect(isCovered(k)).toBe(true);
       expect(SETTING_TEXTS[k]?.control).toBeUndefined();

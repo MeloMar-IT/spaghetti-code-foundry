@@ -3,7 +3,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HeavySlots } from "../src/containers/heavy-steps.js";
 import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
 import type { StepKeeper } from "../src/containers/kept-steps.js";
 import type { ContainerClient, StepContainer } from "../src/containers/run-steps.js";
@@ -297,5 +298,83 @@ describe("a container step at a restart of the server (#1467)", () => {
     });
     expect(kept[0]).toMatchObject({ stdoutBytes: "out1\nout2\n".length, stderrBytes: "err1\n".length });
     expect(readFileSync(log, "utf8").split("\n").sort((a, b) => a.localeCompare(b))).toEqual(["", "err1", "out1", "out2"]);
+  });
+});
+
+describe("a heavy container step waits for a place (#1571)", () => {
+  const jsons = (dir: string) => readdirSync(dir).filter((f) => f.endsWith(".json"));
+  const base = (b: ReturnType<typeof boxOf>, over: Partial<Parameters<typeof runProcess>[2]> = {}) => ({ container: b.container(b.keeper().k), cwd: b.workspace, env: {}, logFile: b.log, redactor: makeRedactor([]), ...over });
+  const logHas = (file: string, text: string) => existsSync(file) && readFileSync(file, "utf8").includes(text);
+
+  it("writes no request until a place is free, does not count the wait against the time limit, and gives the place back", async () => {
+    const b = boxOf();
+    const slots = new HeavySlots();
+    const held = slots.takeNow();
+    const run = runProcess("/bin/sh", ["-c", "echo hi"], { ...base(b, { timeoutMs: 100 }), heavy: { slots, limit: 1 } });
+    await vi.waitFor(() => expect(logHas(b.log, "waiting for a place")).toBe(true));
+    expect(jsons(b.requestsDir)).toEqual([]);
+    await new Promise((r) => setTimeout(r, 250)); // longer than the step's time limit
+    held.release();
+    const r = await run;
+    expect(r.timedOut).toBe(false);
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(b.log, "utf8")).toContain("▶ a place is free");
+    expect(slots.inUse()).toBe(0);
+  });
+
+  it("ends the wait on cancel without a request", async () => {
+    const b = boxOf();
+    const slots = new HeavySlots();
+    const held = slots.takeNow();
+    const c = new AbortController();
+    const run = runProcess("/bin/sh", ["-c", "echo hi"], { ...base(b, { signal: c.signal }), heavy: { slots, limit: 1 } });
+    await vi.waitFor(() => expect(logHas(b.log, "waiting for a place")).toBe(true));
+    c.abort();
+    const r = await run;
+    expect(r.aborted).toBe(true);
+    expect(jsons(b.requestsDir)).toEqual([]);
+    expect(slots.inUse()).toBe(1);
+    held.release();
+  });
+
+  it("gives the place back at the time limit, and the step queued behind it goes on", async () => {
+    const b = boxOf();
+    const slots = new HeavySlots();
+    const first = runProcess("/bin/sh", ["-c", "sleep 30"], { ...base(b, { timeoutMs: 300 }), heavy: { slots, limit: 1 } });
+    await vi.waitFor(() => expect(slots.inUse()).toBe(1));
+    const second = runProcess("/bin/sh", ["-c", "exit 0"], { ...base(b, { logFile: join(tmp, "second.log") }), heavy: { slots, limit: 1 } });
+    expect((await first).timedOut).toBe(true);
+    expect((await second).exitCode).toBe(0);
+    expect(slots.inUse()).toBe(0);
+  });
+
+  it("gives the place back when the step is cancelled while it runs", async () => {
+    const b = boxOf();
+    const slots = new HeavySlots();
+    const c = new AbortController();
+    const run = runProcess("/bin/sh", ["-c", "sleep 30"], { ...base(b, { signal: c.signal }), heavy: { slots, limit: 1 } });
+    await vi.waitFor(() => expect(jsons(b.requestsDir).length).toBe(1));
+    c.abort();
+    expect((await run).aborted).toBe(true);
+    expect(slots.inUse()).toBe(0);
+  });
+
+  it("a detached step gives its place back, and a kept step takes one without waiting", async () => {
+    const b = boxOf();
+    const slots = new HeavySlots();
+    const first = b.keeper();
+    const controller = new AbortController();
+    await runProcess("/bin/sh", ["-c", SCRIPT], { ...base(b, { container: b.container(first.k), signal: controller.signal, onLine: () => controller.abort(REASON) }), heavy: { slots, limit: 1 } });
+    expect(first.kept).toHaveLength(1);
+    expect(slots.inUse()).toBe(0);
+    writeFileSync(join(b.workspace, "go"), "");
+    const block = slots.takeNow(); // every place is taken
+    const second = b.keeper({ take: () => ({ ...first.kept[0]!, stepId: "s" }) });
+    const again = join(tmp, "again.log");
+    const r = await runProcess("/bin/sh", ["-c", "not run"], { ...base(b, { container: b.container(second.k), logFile: again }), heavy: { slots, limit: 1 } });
+    expect(r.exitCode).toBe(4);
+    expect(logHas(again, "waiting for a place")).toBe(false);
+    expect(slots.inUse()).toBe(1);
+    block.release();
   });
 });
