@@ -2,7 +2,9 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { StepRecord } from "../src/engine/state.js";
+import type { RunSummary, StepRecord } from "../src/engine/state.js";
+import { OUTCOME_MIN_STEPS, changeOutcome } from "../src/monitor/change-outcome.js";
+import { stepTrends } from "../src/monitor/trends.js";
 import { failureOf, inspectStepStats, olderStepStatsFile, parseStepStat, readStepStats, recordStepStat, statRepoName, stepStatOf, stepSummaryLine, summarizeStepStats, type StepStat } from "../src/monitor/step-stats.js";
 
 let dir: string;
@@ -204,5 +206,80 @@ describe("names, dropped records and rotation (#1433)", () => {
     const sum = summarizeStepStats([stat({ memoryUnmeasured: true }), stat({ memoryUnmeasured: true }), stat()])[0]!;
     expect(sum.memoryUnmeasured).toBe(2);
     expect(stepSummaryLine(sum)).toContain("memory not measured in 2 runs (container)");
+  });
+});
+
+describe("lines written before long names were cut by size (#1496)", () => {
+  /** The name as the older writer left it: cut by UTF-16 units only. */
+  const oldCut = (name: string): string => name.slice(0, 120);
+  const longFlow = "中".repeat(60);
+  const DAY = 86_400_000;
+  const now = new Date("2026-12-10T12:00:00.000Z");
+  const write = (stats: readonly (StepStat | undefined)[]) => writeFileSync(file, stats.map((s) => JSON.stringify(s) + "\n").join(""));
+  /** The line the new writer makes for a record; throws when the fixture cannot be made, so the test fails there. */
+  const madeBy = (r: Pick<RunSummary, "runId" | "flow" | "vars">, rc: StepRecord): StepStat => {
+    const made = stepStatOf(r, rc);
+    if (!made) throw new Error("fixture: stepStatOf gave no line");
+    return made;
+  };
+  /** `n` lines of the long flow that ended `daysAgo` days ago, as the old or the new writer wrote them. */
+  const lines = (n: number, daysAgo: number, writer: "old" | "new"): StepStat[] =>
+    Array.from({ length: n }, (_, i) => {
+      const startedAt = new Date(now.getTime() - daysAgo * DAY + i * 1000).toISOString();
+      const runId = `${startedAt.slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}-${writer}${i}`;
+      const made = madeBy({ ...run, runId, flow: longFlow }, rec({ startedAt }));
+      return writer === "old" ? { ...made, flow: oldCut(longFlow) } : made;
+    });
+
+  it("gives old and new lines of one flow one group", () => {
+    write([stat({ flow: oldCut(longFlow) }), stepStatOf({ ...run, flow: longFlow }, rec())]);
+    const read = readStepStats({ file });
+    expect(read.map((s) => s.flow)).toEqual(["中".repeat(50), "中".repeat(50)]);
+    expect(summarizeStepStats(read)).toMatchObject([{ flow: "中".repeat(50), step: "build", count: 2 }]);
+  });
+  it("drops the half of an emoji pair that the old cut left", () => {
+    for (const full of ["x" + "\u{1F600}".repeat(100), "a".repeat(119) + "\u{1F600}"]) {
+      const read = parseStepStat(JSON.stringify(stat({ step: oldCut(full) })));
+      expect(read?.step).toBe(stepStatOf(run, rec({ id: full }))?.step);
+      expect(read?.step).not.toMatch(/[\uD800-\uDBFF]$/);
+    }
+    expect(parseStepStat(JSON.stringify(stat({ step: oldCut("a".repeat(119) + "\u{1F600}") })))?.step).toBe("a".repeat(119));
+  });
+  it("cuts old names with control characters like new ones", () => {
+    const full = "\u0001".repeat(200);
+    const read = parseStepStat(JSON.stringify(stat({ flow: oldCut(full) })));
+    expect(read?.flow).toBe("\u0001".repeat(25));
+    expect(read?.flow).toBe(stepStatOf({ ...run, flow: full }, rec())?.flow);
+  });
+  it("matches an old repository name with the full name", () => {
+    const full = "local:" + "中".repeat(100);
+    expect(parseStepStat(JSON.stringify(stat({ repo: oldCut(full) })))?.repo).toBe(statRepoName(full));
+  });
+  it("gives the same name when cut again, also for high surrogates without a pair", () => {
+    for (const name of ["build", "s".repeat(200), "中".repeat(200), "\u{1F600}".repeat(200), "\uD800\uD800", "a\uD800\uD800", "a".repeat(118) + "\uD800\uD800\uD800"]) {
+      const once = statRepoName(name);
+      expect(statRepoName(once)).toBe(once);
+      const written = madeBy({ ...run, flow: name }, rec({ id: name }));
+      expect(parseStepStat(JSON.stringify(written))).toEqual(written);
+    }
+    expect(statRepoName("a\uD800\uD800")).toBe("a");
+  });
+  it("reads an ordinary line unchanged, and leaves a repository that is not text as it is", () => {
+    expect(parseStepStat(JSON.stringify(stat()))).toEqual(stat());
+    expect(parseStepStat(JSON.stringify({ ...stat(), repo: 5 }))).toEqual({ ...stat(), repo: 5 });
+  });
+  it("compares old lines of the earlier period with new lines of the current one in the trends", () => {
+    write([...lines(10, 10, "old"), ...lines(10, 3, "new")]);
+    const rows = stepTrends(readStepStats({ file }), now, 7);
+    expect(rows).toMatchObject([{ flow: "中".repeat(50), step: "build", now: { steps: 10 }, before: { steps: 10 }, median: "same" }]);
+  });
+  it("compares old lines before a setting change with new lines after it", () => {
+    write([...lines(OUTCOME_MIN_STEPS, 4, "old"), ...lines(OUTCOME_MIN_STEPS, 1, "new")]);
+    const at = new Date(now.getTime() - 2 * DAY).toISOString();
+    const change = { id: "c1", at, repo: "owner/repo", watcherId: "w1", paths: ["max_per_tick"] };
+    const outcome = changeOutcome(change, readStepStats({ file }), [], now);
+    expect(outcome.before.steps).toBe(OUTCOME_MIN_STEPS);
+    expect(outcome.after.steps).toBe(OUTCOME_MIN_STEPS);
+    expect(outcome.why).toBe("no clear difference");
   });
 });
