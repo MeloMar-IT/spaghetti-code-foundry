@@ -1,4 +1,5 @@
 import type { WatcherConfig } from "./config.js";
+import { waitingRestart } from "./drain-limit.js";
 import { stepIs } from "./next-step.js";
 import type { Scheduler } from "./queue/scheduler.js";
 import type { RestartState } from "./server/next.js";
@@ -220,7 +221,7 @@ export function safeRestartFor(
     ...o,
     scheduler: ctx.scheduler,
     drain: () => {
-      ctx.restart = { why: "health", since: new Date().toISOString() };
+      ctx.restart = waitingRestart(ctx.restart, "health"); // a restart that already waits keeps its start
       ctx.scheduler.drain(); // the watchers keep running; nothing they queue starts before the restart
     },
   });

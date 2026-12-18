@@ -76,8 +76,8 @@ export const FAULTS: Fault[] = [
   { id: "2026-12-10 a branch stayed red without a fix story", detector: "red-fix-blocked", fingerprint: "red-fix-blocked|acme/app|develop", limitMinutes: 5,
     at: (t) => ({ ciReds: [], baseReds: t < 0 ? [] : [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), problem: "The autonomy level of this flow does not let a story push, so no fix story is made." }] }) },
   // ── the Foundry's own measures ──
-  // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. Both detectors stayed quiet.
-  { id: "2026-11-22 stall", detector: "monitor-blind", fingerprint: "monitor-blind|runs-started", limitMinutes: 60,
+  // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. `restart-overdue` reports it.
+  { id: "2026-11-22 stall", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
     at: (t) => ({ ...stall()(t), ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },
   { id: "watchers stand still during a drain", detector: "monitor-blind", fingerprint: "monitor-blind|watcher-checks", limitMinutes: 60,
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastTick: iso(t < 0 ? at(t).getTime() : T0.getTime()) } }], ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },

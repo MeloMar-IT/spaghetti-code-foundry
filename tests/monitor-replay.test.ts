@@ -62,13 +62,19 @@ describe("every fault is found within its limit, with the right class", () => {
 describe("the 2026-11-22 stall", () => {
   const stall = FAULTS.find((f) => f.id === "2026-11-22 stall")!;
 
-  it("is found by monitor-blind within 60 minutes, with default settings, while the two detectors it relied on stay quiet at 80 minutes", () => {
-    const at80 = detectAll(REAL, input(stall, 80), opts(stall));
-    expect(at80.found.map((x) => x.detector)).not.toContain("queue-stalled");
-    expect(at80.found.map((x) => x.detector)).not.toContain("restart-overdue");
-    expect(at80.blind.map((b) => b.measure)).toEqual(["runs-started"]);
-    expect(detectAll(REAL, input(stall, 55), opts(stall)).blind).toEqual([]);
-    expect(detectAll(REAL, input(stall, 60), opts(stall)).blind.map((b) => b.measure)).toEqual(["runs-started"]);
+  it("is found by restart-overdue at 60 minutes, with default settings, so the blind check stays quiet", () => {
+    const at60 = detectAll(REAL, input(stall, 60), opts(stall));
+    expect(at60.found.find((x) => x.detector === "restart-overdue")!.evidence.counts).toMatchObject({ stalled_minutes: 60 });
+    expect(at60.found.map((x) => x.detector)).not.toContain("queue-stalled");
+    expect(at60.blind).toEqual([]);
+    const at55 = detectAll(REAL, input(stall, 55), opts(stall));
+    expect(at55.found.map((x) => x.detector)).not.toContain("restart-overdue");
+    expect(at55.blind).toEqual([]);
+  });
+
+  it("is still found by monitor-blind at 60 minutes without restart-overdue", () => {
+    const rest = REAL.filter((d) => d.name !== "restart-overdue");
+    expect(detectAll(rest, input(stall, 60), opts(stall)).blind.map((b) => b.measure)).toEqual(["runs-started"]);
   });
 });
 
