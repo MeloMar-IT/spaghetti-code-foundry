@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { resetSandboxCache, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, type SandboxPaths } from "../src/engine/os-sandbox.js";
+import { resetSandboxCache, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, type SandboxPaths, withSandboxProblem } from "../src/engine/os-sandbox.js";
 import { bwrapArgs, BWRAP_MISSING, LINUX_NETWORK_RULES, LINUX_PROFILE_PREFIX, linuxProfile, linuxSandboxProbe, linuxSpawnWords, USERNS_OFF, type LinuxFs } from "../src/platform/linux-sandbox.js";
 import { setupCheck, type Probe, type ProbeResult } from "../src/setup-check.js";
 import { spawnTarget } from "../src/steps/process.js";
@@ -134,6 +134,9 @@ describe("linuxSandboxProbe", () => {
       expect(r).toMatchObject({ ok: false, problem: USERNS_OFF });
     }
     expect(USERNS_OFF).toContain("sysctl");
+    // Docker needs both options: without the second one bwrap cannot mount /proc
+    expect(USERNS_OFF).toContain("seccomp=unconfined --security-opt systempaths=unconfined");
+    expect(USERNS_OFF).toContain("bwrap-userns-restrict");
   });
   it("is not available when bwrap fails for another reason, and names it", () => {
     const r = linuxSandboxProbe(() => "/usr/bin/bwrap", run(1, "bwrap: weird"));
@@ -146,6 +149,12 @@ describe("linuxSandboxProbe", () => {
 });
 
 describe("a team's run and the setup check on Linux", () => {
+  it("a refusal on Linux adds what is wrong and how to fix it", () => {
+    expect(withSandboxProblem("Refused.", "linux", () => ({ problem: USERNS_OFF }))).toBe(`Refused. ${USERNS_OFF}`);
+    expect(withSandboxProblem("Refused.", "linux", () => ({}))).toBe("Refused.");
+    expect(withSandboxProblem("Refused.", "darwin", () => ({ problem: USERNS_OFF }))).toBe("Refused.");
+  });
+
   it("a team's run is refused on Linux by the real check; a test's own `available` is still asked", () => {
     const r = runSandbox({ workspace: "team-a" }, { sandbox: { user_runs: "on", user_read: [] } }, () => true);
     expect(r).toBe("on");

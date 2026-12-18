@@ -26,6 +26,14 @@ curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
 sudo apt install -y nodejs
 ```
 
+On Ubuntu 24.04, also let `bubblewrap` hold the runs of users who are not admins. This loads the profile Ubuntu ships for it:
+
+```bash
+sudo apt install -y apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
 ### 2. Make the account (as the admin)
 
 ```bash
@@ -53,6 +61,7 @@ Install and sign in to `claude` and `gh` as the same account. `scf doctor` lists
 
 ```bash
 scf user create --admin
+mkdir -p ~/code/my-project
 scf service install --repo ~/code/my-project
 scf service status
 ```
@@ -69,7 +78,22 @@ scf.example.com {
 }
 ```
 
-Run `sudo systemctl reload caddy` and open only ports 80 and 443. Then add `scf.example.com` to **Allowed host names** and set **Public address** to `https://scf.example.com` in Settings, section Network. Other computers are refused with `HTTPS required` when they do not come through the proxy over HTTPS.
+Replace the text that is in the file, then reload Caddy and open only SSH, 80 and 443:
+
+```bash
+sudo systemctl reload caddy
+sudo ufw allow OpenSSH
+sudo ufw allow 80,443/tcp
+sudo ufw enable
+```
+
+Now tell the Foundry the name. A server has no browser, so open a tunnel from your own computer (port 4777 on both ends):
+
+```bash
+ssh -L 4777:127.0.0.1:4777 you@scf.example.com
+```
+
+Open `http://localhost:4777`, add `scf.example.com` to **Allowed host names** and set **Public address** to `https://scf.example.com` in Settings, section Network. Other computers are refused when they do not come through the proxy over HTTPS.
 
 ## Check that it worked
 

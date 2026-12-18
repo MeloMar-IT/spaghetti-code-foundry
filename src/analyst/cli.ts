@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { listRunIds, loadRun, type RunSummary } from "../engine/state.js";
 import { factoryHome } from "../flow/load.js";
+import { jobState, installJob as installTimer, uninstallJob as uninstallTimer } from "../platform/linux-services.js";
 import { hasPart, requirePart, setupName, setupOf } from "../platform/setup.js";
 import { loadAgent, macHost, sleepSync, unloadAgent, type ServiceHost } from "../service.js";
 import { advise, type Advice } from "./advise.js";
@@ -14,12 +15,14 @@ import { loadTuning, reconcile, resetTuning, saveTuning, tune, tuningSection } f
 
 export const ANALYST_LABEL = "com.spaghetti-code-foundry.analyst";
 export const EVERY_HOURS = 6;
+/** On Linux the analyst is a systemd timer (`scf-analyst.timer`), made like the other helpers. */
+const JOB = { name: "analyst", everySec: EVERY_HOURS * 3600 };
 
 export const ANALYST_USAGE = `usage: scf analyst run [--no-web]   Write a new report now (--no-web: do not look up published figures)
        scf analyst report            Print the last report
-       scf analyst install           Run it every ${EVERY_HOURS} hours as its own macOS login agent
-       scf analyst uninstall         Remove that agent
-       scf analyst status            Say whether the agent is installed and when the last report was written
+       scf analyst install           Run it every ${EVERY_HOURS} hours as its own macOS login agent or systemd timer
+       scf analyst uninstall         Remove it
+       scf analyst status            Say whether it is installed and when the last report was written
        scf analyst auto on|off       Let the analyst change models and efforts by itself, or only advise
        scf analyst reset             Put back everything the analyst changed`;
 
@@ -55,10 +58,11 @@ ${[process.execPath, o.cliPath, "analyst", "run"].map((a) => `    <string>${esc(
 const plistPath = (host: ServiceHost) => join(host.agentsDir, `${ANALYST_LABEL}.plist`);
 
 function requireMac(host: ServiceHost) {
-  requirePart(host.platform, "schedules", "scf analyst install supports macOS (launchd) only; elsewhere run `scf analyst run` from cron every 6 hours");
+  requirePart(host.platform, "schedules", "scf analyst install supports macOS (launchd) and Linux (systemd) only; elsewhere run `scf analyst run` from cron every 6 hours");
 }
 
 export function installAnalyst(cliPath: string, host: ServiceHost = macHost(), pause: (ms: number) => void = sleepSync): string {
+  if (setupOf(host.platform) === "linux") return `${installTimer(JOB, cliPath, host.systemd)}\n  report: ${join(analystDir(), "report.md")}`;
   requireMac(host);
   mkdirSync(host.agentsDir, { recursive: true });
   mkdirSync(analystDir(), { recursive: true });
@@ -70,6 +74,7 @@ export function installAnalyst(cliPath: string, host: ServiceHost = macHost(), p
 }
 
 export function uninstallAnalyst(host: ServiceHost = macHost(), pause: (ms: number) => void = sleepSync): string {
+  if (setupOf(host.platform) === "linux") return uninstallTimer(JOB.name, host.systemd);
   requireMac(host);
   unloadAgent(host, ANALYST_LABEL, pause);
   const path = plistPath(host);
@@ -170,7 +175,10 @@ export async function analystCommand(positionals: string[], o: { cliPath: string
     case "status": {
       const host = macHost();
       if (!hasPart(host.platform, "schedules")) out(`schedules are not available on ${setupName(setupOf(host.platform))}: run \`scf analyst run\` from cron every 6 hours`);
-      else out(existsSync(plistPath(host)) ? `the analyst is installed: every ${EVERY_HOURS} hours` : "the analyst is not installed (scf analyst install)");
+      else if (setupOf(host.platform) === "linux") {
+        const state = jobState(JOB.name, host.systemd);
+        out(state === "loaded" ? `the analyst is installed: every ${EVERY_HOURS} hours` : state === "not installed" ? "the analyst is not installed (scf analyst install)" : "the analyst is installed but its timer is not active (scf analyst install)");
+      } else out(existsSync(plistPath(host)) ? `the analyst is installed: every ${EVERY_HOURS} hours` : "the analyst is not installed (scf analyst install)");
       const latest = join(analystDir(), "latest.json");
       const t = loadTuning(tuningFile);
       out(`self-tuning: ${t.auto ? "on" : "off"} · running trials: ${t.trials.filter((x) => x.status === "running").length} · steps set: ${Object.values(loadOverrides(overridesPath(dataDir()))).reduce((n, s) => n + Object.keys(s).length, 0)}`);

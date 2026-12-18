@@ -41,10 +41,10 @@ export function resetSandboxCache(value?: boolean): void {
 /** macOS: `sandbox-exec` is there and a trial profile runs. Linux: `bwrap` is there and starts with its own namespaces. Asked once per process (a sandbox inside a sandbox fails the trial). */
 export function sandboxAvailable(): boolean {
   if (cached !== undefined) return cached;
+  // Linux keeps its own trial, which the setup check renews: an admin's fix then counts without a restart
+  if (process.platform === "linux") return hasPart("linux", "sandbox") && linuxSandboxStatus().ok;
   let ok = false;
-  if (process.platform === "linux") {
-    ok = hasPart("linux", "sandbox") && linuxSandboxStatus().ok;
-  } else if (hasPart(process.platform, "sandbox") && existsSync(SANDBOX_EXEC)) {
+  if (hasPart(process.platform, "sandbox") && existsSync(SANDBOX_EXEC)) {
     try {
       ok = spawnSync(SANDBOX_EXEC, ["-p", "(version 1)(allow default)", "/usr/bin/true"], { stdio: "ignore", timeout: 10_000 }).status === 0;
     } catch {
@@ -54,11 +54,17 @@ export function sandboxAvailable(): boolean {
   return (cached = ok);
 }
 
+/** The refusal with what is wrong on this computer and how to fix it, where the trial can say so (Linux). */
+export function withSandboxProblem(refused: string, platform: NodeJS.Platform = process.platform, status: () => { problem?: string } = linuxSandboxStatus): string {
+  const problem = platform === "linux" ? status().problem : undefined;
+  return problem ? `${refused} ${problem}` : refused;
+}
+
 /** Does a user's run need the sandbox? `off` when the owner is an admin (or unknown), or an admin allowed runs without it. */
 export function sandboxedRun(owner: string | undefined, config: Pick<Config, "sandbox">, available: () => boolean = sandboxAvailable): "on" | "off" | { refused: string } {
   if (userAccount(owner) === undefined) return "off";
   if (config.sandbox.user_runs === "off" || process.env.SCF_USER_SANDBOX === "off" || process.env.FACTORY_USER_SANDBOX === "off") return "off";
-  return available() ? "on" : { refused: SANDBOX_REFUSED };
+  return available() ? "on" : { refused: available === sandboxAvailable ? withSandboxProblem(SANDBOX_REFUSED) : SANDBOX_REFUSED };
 }
 
 /** Why a team's run stops before any step when the sandbox cannot be used (#785). */
@@ -71,7 +77,7 @@ export const TEAM_SANDBOX_REFUSED = "This computer cannot hold a team's run in a
 export function runSandbox(run: { owner?: string; workspace?: string }, config: Pick<Config, "sandbox">, available: () => boolean = sandboxAvailable): "on" | "off" | { refused: string } {
   // on Linux a team's run needs port rules for its network, which bubblewrap cannot give (only the real check, not a test's `available`)
   if (heldWorkspace(run.workspace)) {
-    if (!available()) return { refused: TEAM_SANDBOX_REFUSED };
+    if (!available()) return { refused: available === sandboxAvailable ? withSandboxProblem(TEAM_SANDBOX_REFUSED) : TEAM_SANDBOX_REFUSED };
     return available === sandboxAvailable && process.platform === "linux" ? { refused: LINUX_TEAM_REFUSED } : "on";
   }
   return sandboxedRun(run.owner, config, available);

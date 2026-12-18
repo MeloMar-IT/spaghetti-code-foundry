@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { parseArgs } from "node:util";
@@ -972,6 +972,8 @@ async function main(argv: string[]): Promise<number> {
       const sub = arg ?? "status";
       if (sub === "install") {
         const port = Number(values.port ?? 4777);
+        // a service whose folder is missing would be installed, then fail at every start
+        if (!statSync(repo, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`scf service install: the folder ${repo} does not exist. Make it first, or give another folder with --repo.`);
         process.stdout.write(currentPlatform().services.install({ cliPath: fileURLToPath(import.meta.url), port, repo }) + "\n");
       } else if (sub === "uninstall") process.stdout.write(currentPlatform().services.uninstall() + "\n");
       else if (sub === "status") process.stdout.write(currentPlatform().services.status() + "\n");

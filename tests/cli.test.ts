@@ -38,6 +38,17 @@ describe("scf command", () => {
     expect(lock.packages[""].bin).toEqual(pkg.bin);
   });
 
+  it("service install refuses a --repo folder that does not exist", () => {
+    const home = mkdtempSync(join(tmpdir(), "scf-svc-"));
+    try {
+      const r = run(resolve("dist/cli.js"), ["service", "install", "--repo", join(home, "nope")], { SCF_HOME: home, FACTORY_HOME: home, HOME: home });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("does not exist");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("shows the warnings of a flow in flows and validate", () => {
     const home = mkdtempSync(join(tmpdir(), "scf-warn-"));
     try {
