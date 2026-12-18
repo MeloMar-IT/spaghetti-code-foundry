@@ -319,8 +319,8 @@ export class Watcher {
   checkTimeoutMs = 10 * 60_000;
   /** Time limit of one comment read. */
   commentReadMs = 15_000;
-  /** Time limit of a label correction the check makes on its own (#1255). */
-  labelFixMs = 30_000;
+  /** Time limit of every label write in an issue's label order (#1255, #1384). */
+  labelFixMs = LABEL_FIX_MS;
   /** Time all comment reads of one check share. */
   commentBudgetMs = 120_000;
   /** Issues whose comment read used its whole time limit, and until when they are not read again. */
@@ -1127,7 +1127,7 @@ export class Watcher {
     if (this.waitingFor.has(runId)) return;
     this.waitingFor.add(runId);
     const unwatch = this.d.scheduler.isActive(runId) ? undefined : this.labelWhenStarted(issue, runId);
-    const setLabels = (label: string | undefined, remove: string[]) => inOrder(this.labelKey(issue), () => this.store.setLabels(issue, label, remove));
+    const setLabels = (label: string | undefined, remove: string[]) => this.labelInOrder(issue, label, remove);
     void this.d.scheduler.wait(runId).then(async (s) => {
       this.waitingFor.delete(runId);
       unwatch?.();
@@ -1176,6 +1176,11 @@ export class Watcher {
     }).catch(() => {}); // prepare() can reject (no sign-in); the next check reconciles the labels
   }
 
+  /** A status label write in the issue's label order; bounded, so a hung gh cannot hold the order (#1384). */
+  private labelInOrder(n: number, label: string | undefined, remove: string[]): Promise<void> {
+    return inOrder(this.labelKey(n), () => this.store.setLabels(n, label, remove, this.labelFixMs));
+  }
+
   /** Label edits of one issue that can race (start, end, correction) go one after the other. */
   private labelKey(n: number) {
     return `labels:${this.repo}#${n}`;
@@ -1187,9 +1192,10 @@ export class Watcher {
       if (id !== runId) return;
       stop();
       if (this.stopped) return;
-      void inOrder(this.labelKey(issue), () => this.asRepo(async () => {
+      // Sign-in (asRepo) has no time limit, so it happens before the run takes its place in the order (#1384).
+      void this.asRepo(() => inOrder(this.labelKey(issue), async () => {
         if (!this.d.scheduler.isActive(runId)) return;
-        await this.store.setLabels(issue, this.L.working, this.allStatus);
+        await this.store.setLabels(issue, this.L.working, this.allStatus, this.labelFixMs);
         this.act(`#${issue} label → ${this.L.working} (its run started)`);
       })).catch(() => {}); // the next check corrects the label
     });
@@ -1200,7 +1206,7 @@ export class Watcher {
   private async followJob(n: number, runId: string, current: string | undefined): Promise<void> {
     const want = jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L);
     this.labelWhenDone(n, runId);
-    if (current !== want) await inOrder(this.labelKey(n), () => this.store.setLabels(n, want, this.allStatus));
+    if (current !== want) await this.labelInOrder(n, want, this.allStatus);
   }
 
   private async issueClosed(issue: number): Promise<boolean> {
@@ -1640,7 +1646,7 @@ export class Watcher {
       await inOrder(this.labelKey(n), () => {
         checked?.();
         if (o?.skipIf?.()) { skipped = true; return Promise.resolve(); } // the issue was seen closed while this waited: no write (#1261)
-        return this.store.setLabels(n, label, remove, o?.timeoutMs, guard);
+        return this.store.setLabels(n, label, remove, o?.timeoutMs ?? this.labelFixMs, guard);
       });
     } catch (e) {
       if (e instanceof ClosedMeanwhile) skipped = true;
@@ -1660,7 +1666,7 @@ export class Watcher {
         // A check given up while it waited in the order writes nothing; the write is bounded, so a hung gh cannot hold the order.
         alive();
         if (seenClosedAfter(this.repo, n, mark)) return false;
-        await this.store.setLabels(n, label, remove, LABEL_FIX_MS, () => {
+        await this.store.setLabels(n, label, remove, this.labelFixMs, () => {
           alive();
           if (seenClosedAfter(this.repo, n, mark)) throw new ClosedMeanwhile();
         });
