@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { AGENT_STDERR_KEEP, scanSplitter } from "./output-tail.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
+import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Where the Claude desktop app keeps its bundled Claude Code, one folder per version. */
@@ -408,6 +409,7 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
 
   if (res.aborted) return { ok: false, output: final?.result ?? "", error: "cancelled", ...measured };
   if (res.timedOut) return { ok: false, output: final?.result ?? "", error: timedOutError(res.slotWait), ...(sessionId ? { sessionId } : {}), ...measured };
+  if (res.dockerSharing && res.exitCode !== 0) return { ok: false, output: final?.result ?? "", error: DOCKER_SHARING_STOPPED, ...(sessionId ? { sessionId } : {}), ...measured };
   if (!final) {
     return {
       ...measured,

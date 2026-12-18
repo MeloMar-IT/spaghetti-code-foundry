@@ -172,6 +172,8 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   refusals?: CommandRefusal[];
   /** The allow rules the session was given. Not stored. */
   allowRules?: string[];
+  /** Docker's file sharing stopped (#1572): a retry waits for Docker. Not stored. */
+  dockerSharing?: boolean;
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -803,7 +805,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const spent = shellStepCost(r.output);
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
-      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
+      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error, exitCode: r.exitCode, ...(r.dockerSharing ? { dockerSharing: true } : {}), ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 
     case "parallel": {
