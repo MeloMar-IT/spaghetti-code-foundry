@@ -2403,8 +2403,8 @@ const STORY_DEVELOP = {};
     run: [
       LOCAL_GUARD,
       'mir=no; off=no',
-      '# A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id).',
-      'if [ -n "$FACTORY_MIRROR_ID" ] || { [ -d .git ] && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi',
+      '# A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id, or a cleanup marker, #1456).',
+      'if [ -n "$FACTORY_MIRROR_ID" ] || { { [ -d .git ] || [ -e .scf-cut-off ]; } && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi',
       'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + MIRROR_CLONE_ELSE,
       '# After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.',
       'has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }',

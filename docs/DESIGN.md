@@ -2382,8 +2382,11 @@ folder (the mirror path and the address); it is removed once `origin` is set. `r
 `issue-plan`, under the lock) empties a destination only when its record exists and `origin` is not the address the
 clone was made for. Without a record (#1394) it also empties a checkout whose `origin` is a mirror folder of this
 repository (`mirrorCheckout()`), unless the checkout holds local work (`hasLocalWork()`: changes, ignored files, or a
-commit no origin ref has; then it exits 1). The cleanup writes `.git/scf-cut-off` first and removes `.git` last, so an
-interrupted cleanup is finished by the next try. `feature_branch` calls `recover .` before its own checkout also when
+commit no origin ref has; then it exits 1). Before anything is removed, the cleanup writes a clone record (when a mirror id
+is set, in the format older versions read) and two markers: `.git/scf-cut-off` and `.scf-cut-off` next to `.git`. The
+outer marker is removed last, after `.git`, so a cleanup stopped at any point is finished by the next try, and an empty
+`.git` with the outer marker still counts as a cut-off clone (#1456). A marker or `.git` that is a symlink is never
+written through or followed. `feature_branch` calls `recover .` before its own checkout also when
 no mirror id is set. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
 the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
 treated as "GitHub cannot be reached" (exit 10 when the mirror is filled), and HEAD is repaired from `head-pending` before

@@ -1,7 +1,7 @@
 // The names and folders of tools/repo-mirror: where the mirror of a repository is, which addresses it fetches, and the record of
 // a clone into a destination folder.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -100,21 +100,99 @@ export const recordOf = (idDir, dest) => join(idDir, `clone-${createHash("sha256
 export const CUT_OFF_MARK = "scf-cut-off";
 
 /**
+ * The marker of a cleanup next to .git. It outlives .git and is removed last, so a cleanup that stops with only an empty
+ * .git left is still known (#1456).
+ */
+export const CUT_OFF_FILE = ".scf-cut-off";
+
+/** The lstat of a path (a link is not followed), or undefined. */
+function entry(path) {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a cleanup of this folder has started: .git holds the marker, or nothing is left but an empty .git (a real
+ * folder) and/or a marker next to it that is a regular file. A .git that holds anything without its own marker may hold
+ * local work, so the outer marker alone never counts for it. Never throws.
+ */
+export function cleanupStarted(dest) {
+  try {
+    const git = join(dest, ".git");
+    if (existsSync(join(git, CUT_OFF_MARK))) return true;
+    const names = readdirSync(dest);
+    if (names.some((n) => n !== ".git" && n !== CUT_OFF_FILE)) return false;
+    const hasGit = names.includes(".git");
+    if (hasGit && !(lstatSync(git).isDirectory() && readdirSync(git).length === 0)) return false;
+    if (names.includes(CUT_OFF_FILE)) return lstatSync(join(dest, CUT_OFF_FILE)).isFile();
+    return hasGit;
+  } catch {
+    return false;
+  }
+}
+
+/** Makes an empty marker file. A file that is there is not truncated; a link is replaced, never written through. */
+function writeMarker(path) {
+  const found = entry(path);
+  if (found?.isFile()) return;
+  if (found) rmSync(path, { recursive: true, force: true });
+  writeFileSync(path, "", { flag: "wx" });
+}
+
+/**
+ * Writes both markers before anything is removed. The one in .git goes first: git does not see it, so a stop between
+ * the two cannot look like local work. Throws when a marker cannot be written.
+ */
+export function markCleanup(dest) {
+  const git = join(dest, ".git");
+  if (entry(git)?.isDirectory()) writeMarker(join(git, CUT_OFF_MARK));
+  writeMarker(join(dest, CUT_OFF_FILE));
+}
+
+/**
+ * Writes the clone record of a cleanup, in the format every version of repo-mirror reads, so that an older one also
+ * finishes it after a rollback (#1456). Returns the path of the record. Throws when it cannot be written.
+ */
+export function writeCleanupRecord(idDir, dest, repo, url) {
+  let tmp;
+  try {
+    mkdirSync(idDir, { recursive: true, mode: 0o700 });
+    const record = recordOf(idDir, dest);
+    tmp = `${record}.${process.pid}.tmp`;
+    rmSync(tmp, { force: true });
+    writeFileSync(tmp, JSON.stringify({ repo, url }), { flag: "wx" });
+    renameSync(tmp, record);
+    return record;
+  } catch (cause) {
+    try {
+      if (tmp) rmSync(tmp, { force: true });
+    } catch {
+      // a temporary file that stays is never read
+    }
+    throw new Error("the clone record could not be written", { cause });
+  }
+}
+
+/**
  * Empties a folder and removes the evidence last: every other entry, then the entries of .git other than config and the
- * marker, then .git/config, then the marker, then .git. A cleanup that is cut off keeps the evidence for the next try.
- * Never throws.
+ * marker, then .git/config, then the marker, then .git, then the marker next to it. A cleanup that is cut off keeps the
+ * evidence for the next try. A .git that is a link is removed as a link. Never throws.
  */
 export function emptyFolder(dest) {
   const rm = (p) => rmSync(p, { recursive: true, force: true });
   try {
-    for (const f of readdirSync(dest)) if (f !== ".git") rm(join(dest, f));
+    for (const f of readdirSync(dest)) if (f !== ".git" && f !== CUT_OFF_FILE) rm(join(dest, f));
     const git = join(dest, ".git");
-    if (existsSync(git)) {
+    if (entry(git)?.isDirectory()) {
       for (const f of readdirSync(git)) if (f !== "config" && f !== CUT_OFF_MARK) rm(join(git, f));
       rm(join(git, "config"));
       rm(join(git, CUT_OFF_MARK));
-      rm(git);
     }
+    rm(git);
+    rm(join(dest, CUT_OFF_FILE));
   } catch {
     // the caller sees a folder that is not empty and clones again, which fails clearly
   }
