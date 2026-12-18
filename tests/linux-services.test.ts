@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { installAnalyst, uninstallAnalyst } from "../src/analyst/cli.js";
 import { agentPid, restartAgent } from "../src/ops/watchdog.js";
 import { installJob, jobState, uninstallJob } from "../src/ops/schedule.js";
 import { installServer, jobUnits, restartServer, serverPid, serverStatus, serverUnit, systemdHost, uninstallServer, type SystemdHost } from "../src/platform/linux-services.js";
@@ -58,6 +59,14 @@ describe("systemd services, schedules and watchdog (fake systemctl and loginctl 
     expect(text).toContain("WantedBy=default.target");
     expect(text).not.toMatch(/listen|0\.0\.0\.0/i);
     expect(() => serverUnit({ cliPath: "/x\ny", port: 1, repo: "/r", logFile: "/l" })).toThrow(/line break/);
+  });
+
+  it("installs the analyst as a timer, like the other helpers, and removes it", async () => {
+    expect(installAnalyst("/opt/scf/dist/cli.js", sh)).toContain("every 6 hours");
+    expect(readFileSync(unit("scf-analyst.service"), "utf8")).toContain('"analyst" "run"');
+    expect(jobState("analyst", sh)).toBe("loaded");
+    expect(uninstallAnalyst(sh)).toBe("analyst removed");
+    expect(existsSync(unit("scf-analyst.timer"))).toBe(false);
   });
 
   it("installs, shows the status, keeps linger, and removes everything on uninstall", () => {

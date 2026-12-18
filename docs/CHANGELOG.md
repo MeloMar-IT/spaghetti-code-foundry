@@ -4,6 +4,13 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Linux: `scf analyst install`, `uninstall` and `status` use a systemd timer (they failed with `launchctl ENOENT`).
+- `scf service install` refuses a `--repo` folder that does not exist, instead of installing a service that cannot start.
+- Linux: a run refused for the sandbox now says what is wrong and how to fix it. The Docker hint needs
+  `systempaths=unconfined` too, the Ubuntu 24.04 hint loads Ubuntu's AppArmor profile, and "Check again" sees the fix
+  without a restart.
+- Install guide for a Linux server: the AppArmor step, the project folder, the Caddyfile, the firewall and how to reach
+  Settings on a server without a browser.
 - Added: a team's run works on Linux. Each team step gets a network of its own (`--unshare-net`): nothing but its own loopback, so no other service of the machine, no outside address, no DNS and no abstract Unix socket. The only way out is a Unix socket per allowed port (the proxy of the step, a local model, the engine's scanner launch), mounted into the step, with a small forwarder (`tools/net-forward.mjs`) that keeps the port numbers. A seccomp filter refuses `AF_VSOCK`, `io_uring`, the kernel keyring and typing into the server's terminal. Test slots work across sandboxes (`test-slots/shared`, holders are told apart by their PID namespace). A computer that cannot give this (no user namespaces, not x64 or arm64) still refuses the run and says why. A local model on a port below 1024 is refused. `parallel` steps of a team's run go one after another on Linux. No root and no new dependency. Code: `src/platform/linux-net.ts`, `src/platform/linux-sandbox.ts`, `src/engine/os-sandbox.ts` (`openStepSandbox`). Tests: `tests/linux-team-sandbox.test.ts`, `tests/linux-team-real.test.ts`, `tests/workspace-sandbox-run.test.ts` (now also on Linux; a new CI job runs them).
 - Fixed: on Linux a sandboxed step (also of a user's run) could rewrite its `run.json` once the server had saved it during the step: saving by rename drops the read-only mount. The server now writes the file in place while a step is held. A file of the server that did not exist when a step started (for example `skill-lock.json`) is removed when the step ends if the step made it (`src/engine/held-run.ts`).
 - Added: `scf containers install` (and `uninstall`) keeps the container service running across restarts; `install.sh --run-containers` uses it, and on Linux listens on the Docker bridge address so the server can reach it.

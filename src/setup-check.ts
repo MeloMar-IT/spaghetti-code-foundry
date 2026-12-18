@@ -1,4 +1,4 @@
-import { linuxSandboxStatus } from "./platform/linux-sandbox.js";
+import { linuxSandboxStatus, resetLinuxSandboxCache } from "./platform/linux-sandbox.js";
 import { spawn } from "node:child_process";
 import { IMAGE_TOOLS, installedImageTools } from "./agents/command-allow.js";
 import { resolveClaudeBinAsync } from "./steps/claude.js";
@@ -256,6 +256,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
       item.explain = "Bubblewrap is not on this computer. It keeps the run of a user away from other users' files and the Foundry's data. Without it, only an admin's runs start.";
       item.command = "sudo apt install bubblewrap";
     } else if (st === "ok" && process.platform === "linux" && !o.probe) {
+      resetLinuxSandboxCache(); // "Check again" must see what the admin changed
       const trial = linuxSandboxStatus();
       if (!trial.ok) {
         item.state = "missing";

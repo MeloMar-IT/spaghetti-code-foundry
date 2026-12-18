@@ -5818,6 +5818,16 @@ sudo apt install -y nodejs
 `libpam-systemd` and `dbus-user-session` are on every Ubuntu Server already; a minimal image or container needs
 them, because the user manager of an account cannot start without them.
 
+Ubuntu 24.04 stops programs without an AppArmor profile from making a user namespace, so `bubblewrap` cannot hold the
+runs of users who are not admins: they are refused. Ubuntu ships a profile for it. Load it once (it stays after a
+restart); it does not switch the protection off:
+
+```bash
+sudo apt install -y apparmor-profiles
+sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
 **2. The account (as an admin).** `enable-linger` lets the account's services start at boot and keep running when
 nobody is logged in. An admin does it once (an account may not be allowed to do it for itself):
 
@@ -5846,6 +5856,7 @@ puts Claude Code in the account's home.
 
 ```bash
 scf user create --admin
+mkdir -p ~/code/my-project        # the folder the server starts in; it must exist
 scf service install --repo ~/code/my-project
 scf service status        # installed · running (pid 1234)
 ```
@@ -5885,10 +5896,29 @@ scf.example.com {
 }
 ```
 
-Put it in `/etc/caddy/Caddyfile`, run `sudo systemctl reload caddy`, and open only ports 80 and 443 (for example
-`sudo ufw allow 80,443/tcp`); port 4777 stays closed. Then, as an admin of the Foundry, add `scf.example.com` to
-**Allowed host names** and set **Public address** to `https://scf.example.com` (Settings → Network). What a proxy
-must do (nginx works too) is under [Access from other computers](#access-from-other-computers).
+Replace the text in `/etc/caddy/Caddyfile` with it (the file that comes with Caddy serves a welcome page) and run
+`sudo systemctl reload caddy`. Open only SSH and ports 80 and 443; port 4777 stays closed:
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 80,443/tcp
+sudo ufw enable
+```
+
+For a name without public DNS, add the line `tls internal` inside the braces. Caddy then signs the certificate itself
+(its root certificate is `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`), and each computer must
+trust it.
+
+Then tell the Foundry the name. Until you do, the proxy gets `forbidden host`, and a server has no browser of its own,
+so open a tunnel from your own computer (use port 4777 on both ends; stop a Foundry that runs on your computer first):
+
+```bash
+ssh -L 4777:127.0.0.1:4777 you@scf.example.com
+```
+
+Open `http://localhost:4777`, sign in as the admin, add `scf.example.com` to **Allowed host names** and set **Public
+address** to `https://scf.example.com` (Settings → Network). What a proxy must do (nginx works too) is under
+[Access from other computers](#access-from-other-computers).
 
 **What stops a server without TLS.** By default other computers get `HTTPS required`: a request that does not come
 through the proxy over HTTPS is refused. The first admin can only be made on the server itself. A listen address other
@@ -5935,7 +5965,7 @@ step by itself (see below).
 scf analyst install     # run every 6 hours as its own macOS login agent or systemd timer; the first time now
 scf analyst run         # write a report now (--no-web: do not look up published figures)
 scf analyst report      # print the last report
-scf analyst status      # uninstall removes the agent
+scf analyst status      # uninstall removes the agent or timer
 scf analyst auto on     # let it change models and efforts by itself; auto off: only advise
 scf analyst reset       # put back everything it changed
 ```
@@ -6013,8 +6043,7 @@ smaller model that scores far lower, and to know that a model exists before it i
 runs always decide. Coding scores are only compared when both name the same test. That session has
 the two web tools (search and fetch) and no others, no MCP servers, none of your personal or
 project settings, and runs in an empty temporary folder. When the search fails or finds nothing,
-the earlier figures are kept and it is tried again a day later. On Linux, run `scf analyst run`
-from cron.
+the earlier figures are kept and it is tried again a day later.
 
 #### The command line for a running Foundry
 
@@ -6679,7 +6708,8 @@ No notification and no `notify.command` is sent for a run whose issue is known t
   being built, release pull request around 17:00." It follows the throttle and quiet hours, and
   is skipped when there is nothing to say.
 - **Linux:** a desktop notice goes out through `notify-send` (package `libnotify-bin`) when the server runs in a desktop
-  session (`DISPLAY` or `WAYLAND_DISPLAY` is set; a service started by systemd at boot has none). Without a desktop nothing
+  session (`DISPLAY` or `WAYLAND_DISPLAY` is set; a service started by systemd at boot has none; after you log in to the
+  desktop, `systemctl --user restart scf-server` gives it one). Without a desktop nothing
   fails: Slack and your notify command still work. The notice carries the link as text; there is no click.
 - **Click:** on macOS a click opens the item, if `terminal-notifier` is installed
   (`brew install terminal-notifier`, allow it in the macOS notification settings). It must be on
@@ -7072,7 +7102,7 @@ show as "n runs ahead of you", without ids.
   - **The limit.** The agent's own key is still visible to the agent's shell tool unless the agent program hides it.
 - **OS sandbox for steps of a user's run.** On macOS, every shell step of a user's run starts inside a `sandbox-exec` profile; on Linux it starts inside `bubblewrap` (`bwrap`, see the Linux paragraph below). The step cannot read the Mac account's home, the data folder or other runs, cannot write outside its run folder (and not `run.json`, `live.log`, `logs/` or the evidence files), and cannot use the Keychain, unix sockets or open apps. The network stays open. The one exception is the SonarQube scan step (`sonar_scan`), which may reach the Foundry's local scan service (a loopback port) so the Docker scanner can run; the Docker socket stays out of reach. Its `HOME` is `<run folder>/home` and `TMPDIR`, `TMP` and `TEMP` are `<run folder>/tmp`, so caches in `~` start empty. A shell step marked **Run in Docker** is held by the container instead. Claude and Codex steps are held by the same profile. Their own sandbox is off, each run has its own empty agent folders, and they sign in by a token variable set for the server only (see "Trust"); without one the step is refused. Admin runs are unchanged.
   - **Settings.** Tick **Allow user runs without the OS sandbox** (`sandbox.user_runs: off`) to run user runs without it. If no sandbox works (not macOS or Linux, `sandbox-exec` or `bwrap` is missing, or it fails) and the box is not ticked, a user's run does not start: "This computer cannot hold a user's run in a sandbox, so the run was not started. An admin can allow user runs without it in Settings." The server variable `SCF_USER_SANDBOX=off` (or `FACTORY_USER_SANDBOX=off`) does the same.
-  - **Linux (bubblewrap).** On Linux the same rules are held by `bwrap`: install it with `sudo apt install bubblewrap`. The step sees a new, almost empty file system: the system (`/usr`, `/etc`) read-only, a private `/tmp`, `/dev` and `/proc` (it cannot see the server's or another run's processes), and only its run folder (writable, but not `run.json`, `live.log`, `logs/`, the evidence, context, delivery and reference files that exist when it starts), its `home` and `tmp`, the tools and compiled code (read-only), the lock folder and its own `gh` folder. Other homes, the data folder, other runs and the delivery keys do not exist for it. `git`, `node`, `gh`, `claude` and `codex` work inside. The Foundry starts `bwrap` once to check that it works. It does not where unprivileged user namespaces are off (some hardened kernels, Ubuntu 24.04 by default for programs without an AppArmor profile, and Docker containers with the default seccomp profile): then a user's run does not start, and Settings → Setup check says how to fix it (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` on Ubuntu 24.04, or `kernel.unprivileged_userns_clone=1` on Debian). Differences from macOS: outside a team's run the network is open and has no port rules, so an evaluation limit with a list of hosts fails the step, and abstract Unix sockets of the machine (for example the desktop bus) stay reachable; file sockets (the Docker socket, `ssh-agent`) are not visible at all; a file of the server that does not exist yet when the step starts is not protected while the step runs, but is removed when the step ends.
+  - **Linux (bubblewrap).** On Linux the same rules are held by `bwrap`: install it with `sudo apt install bubblewrap`. The step sees a new, almost empty file system: the system (`/usr`, `/etc`) read-only, a private `/tmp`, `/dev` and `/proc` (it cannot see the server's or another run's processes), and only its run folder (writable, but not `run.json`, `live.log`, `logs/`, the evidence, context, delivery and reference files that exist when it starts), its `home` and `tmp`, the tools and compiled code (read-only), the lock folder and its own `gh` folder. Other homes, the data folder, other runs and the delivery keys do not exist for it. `git`, `node`, `gh`, `claude` and `codex` work inside. The Foundry starts `bwrap` once to check that it works. It does not where unprivileged user namespaces are off (some hardened kernels, Ubuntu 24.04 by default for programs without an AppArmor profile, and Docker containers with the default seccomp profile): then a user's run does not start, and the run and the Setup check (`scf doctor`) say how to fix it. On Ubuntu 24.04 load Ubuntu's profile for bubblewrap (see [Install on a Linux server](#install-on-a-linux-server)); on Debian `sudo sysctl -w kernel.unprivileged_userns_clone=1`; a Docker container needs `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`, which loosens the container, so prefer a server on the host. Differences from macOS: outside a team's run the network is open and has no port rules, so an evaluation limit with a list of hosts fails the step, and abstract Unix sockets of the machine (for example the desktop bus) stay reachable; file sockets (the Docker socket, `ssh-agent`) are not visible at all; a file of the server that does not exist yet when the step starts is not protected while the step runs, but is removed when the step ends.
   - **A team's run on Linux.** It is held like on macOS, and the network is limited in another way: each step has a network of its own with nothing in it, and reaches only its proxy (and a local model on this computer, on a port of 1024 or higher). It cannot look up names and cannot reach services that the step itself does not start; servers that the step starts on `localhost` work. `ssh` with a deploy key needs `nc` (`sudo apt install netcat-openbsd`). This needs user namespaces and an x64 or arm64 computer; where that is missing the run is not started and the reason is in the run. The `parallel` steps of a team's run go one after another.
   - **Extra read paths.** `sandbox.user_read` (Settings → User runs, **Extra readable paths**, or `config.yaml`) lists up to 50 absolute paths a user's shell step may also read (for example a tool installed in the home). Saving Settings keeps it.
 - **The limit.** Agent steps are **not in an operating-system sandbox** yet, and neither are runs with the sandbox switched off. For them, this is done through the environment of the steps. It is **not an operating-system sandbox**. A step runs as the server's macOS account, so it can still read that account's files and Keychain (`~/.ssh`, `~/.netrc`, a `gh` login kept in the Keychain), call `ssh` itself, or set the variables again. With `isolate_agents` on, Codex agents skip the account's `~/.codex/config.toml` too (see "Codex and your personal setup"); with it off, or in a step the OS sandbox holds, keep GitHub tokens and GitHub MCP servers out of that file. Claude Code agents skip the personal setup in these runs. A step marked **Run in Docker** gets nothing of the machine but the commit name; as before, the push hook does not run inside the container. A separate account or container per run is not included.

@@ -108,7 +108,7 @@ export interface BwrapProbe {
 }
 
 export const BWRAP_MISSING = "bubblewrap is not installed, so a user's run cannot be held. Install it: `sudo apt install bubblewrap` (Debian, Ubuntu), `sudo dnf install bubblewrap` (Fedora, RHEL).";
-export const USERNS_OFF = "bubblewrap cannot start because this computer does not allow unprivileged user namespaces. Allow them: `sudo sysctl -w kernel.unprivileged_userns_clone=1` (Debian), on Ubuntu 24.04 `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` or install the AppArmor profile for `/usr/bin/bwrap`; a Docker container blocks it with its default seccomp profile, so run the server on the host (or allow it with `--security-opt seccomp=unconfined`).";
+export const USERNS_OFF = "bubblewrap cannot start because this computer does not allow unprivileged user namespaces, so a user's run cannot be held. Ubuntu 24.04: `sudo apt install apparmor-profiles && sudo cp /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/ && sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict`. Debian: `sudo sysctl -w kernel.unprivileged_userns_clone=1`. If `user.max_user_namespaces` is 0, raise it. A Docker container blocks it by default: run the server on the host, or start the container with `--security-opt seccomp=unconfined --security-opt systempaths=unconfined`.";
 
 /** Really starts a step with an empty file system: `bwrap` exists and a start with its own namespaces works. */
 export function linuxSandboxProbe(find: () => string | undefined = findBwrap, run: typeof spawnSync = spawnSync): BwrapProbe {
