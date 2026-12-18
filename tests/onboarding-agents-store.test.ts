@@ -8,6 +8,7 @@ import type { AgentAnswers } from "../src/onboarding/agents.js";
 import { agentsFile, readAgentAnswers, readLimitsStatus, realIo, writeAgentAnswersLocked, type AgentsIo } from "../src/onboarding/agents-store.js";
 import { getAgents, putAgents, type AgentsDeps } from "../src/server/api-onboarding.js";
 import { HttpError } from "../src/server/http.js";
+import { CONFIG_BACKUP_FAILED, configBackupsPath, listConfigBackups, planConfigUndo } from "../src/settings/config-backups.js";
 
 const MARK = "do-not-echo-769";
 const answers = (over: Partial<AgentAnswers> = {}): AgentAnswers => ({ have: "both", plans: { claude: "max", codex: "pro" }, share: "even", busy: "normal", ...over });

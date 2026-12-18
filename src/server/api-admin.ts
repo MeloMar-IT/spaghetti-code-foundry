@@ -1,8 +1,10 @@
 import { agentStatuses, providerStatuses, testSpec } from "../agents/health.js";
 import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/audit.js";
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
-import { StoreError, withAuthLock } from "../auth/store.js";
+import { StoreError } from "../auth/store.js";
 import { basename } from "node:path";
+import type { IncomingMessage } from "node:http";
+import { CONFIG_BACKUP_FAILED, ConfigMovedError, isConfigBackupError, writeSettingsFile, type ConfigBackup } from "../settings/config-backups.js";
 import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
@@ -10,7 +12,7 @@ import { configIssues, configView, storedConfigProblem, withStoredPlugins, withS
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
-import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
+import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenRemovalUnconfirmed, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
 import { CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
@@ -54,33 +56,62 @@ function fileSnapshot(text: string): Config | undefined {
 const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed"]);
 export const AUDIT_REQUIRED_FAILED = "the settings were not saved: the audit log cannot be written; see the server log";
 
+/** How a save of config.yaml is backed up. */
+export interface SaveBackup {
+  action: ConfigBackup["action"];
+  reason?: string;
+  undoOf?: string;
+}
+
+/** The answer for a settings write that failed because of its backup or because the file moved; undefined for any other error. */
+export function settingsWriteError(diagLog: ((m: string) => void) | undefined, e: unknown): HttpError | undefined {
+  if (e instanceof ConfigMovedError) return new HttpError(409, STALE_CONFIG);
+  if (!isConfigBackupError(e)) return undefined;
+  diagLog?.(`backup: ${basename(e.file)} ${e.kind}`);
+  return new HttpError(500, CONFIG_BACKUP_FAILED);
+}
+
+interface ConfigWrite {
+  text: string;
+  nextText: string;
+  before: Config;
+  after: Config;
+  changes: SettingChange[];
+  backup: SaveBackup;
+}
+
 /**
- * Writes config.yaml. For a change of a setting in AUDIT_REQUIRED, the audit lines are prepared under the auth lock before
- * the file is written (fail closed) and added after it. Returns the details of the other changes, for the best-effort log.
+ * Writes config.yaml with a backup of the change. For a change of a setting in AUDIT_REQUIRED, the audit lines are prepared under
+ * the auth lock before the file is written (fail closed) and added after it. Returns the details of the other changes, for the
+ * best-effort log, and the backup.
  */
-function writeConfig(ctx: Parameters<Route>[0], by: string, text: string, changes: SettingChange[]): string[] {
-  const required = changes.filter((c) => AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c));
-  const write = () => writeConfigFile(CONFIG_PATH(), text);
-  if (!required.length) {
-    write();
-    return changes.map((c) => changeDetail(c));
-  }
+function writeConfig(ctx: Parameters<Route>[0], by: string, w: ConfigWrite): { details: string[]; backup: ConfigBackup | undefined } {
+  const prefix = w.backup.action === "undo" ? "undo: " : "";
+  const required = w.changes.filter((c) => AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c, prefix));
+  const logs: PreparedAudit[] = [];
+  let backup: ConfigBackup | undefined;
   try {
-    withAuthLock(() => {
-      const logs: PreparedAudit[] = [];
-      try {
+    backup = writeSettingsFile({
+      meta: { by, reason: w.backup.reason }, action: w.backup.action, source: "settings", undoOf: w.backup.undoOf,
+      before: w.before, after: w.after, currentText: w.text, nextText: w.nextText,
+      write: () => writeConfigFile(CONFIG_PATH(), w.nextText),
+      beforeWrite: () => {
         for (const detail of required) logs.push(prepareAuditLocked(by, { action: "settings-change", result: "ok", target: "config.yaml", detail }));
-        write();
+      },
+      afterWrite: () => {
         for (const log of logs) log.write();
-      } finally {
-        for (const log of logs) log.close();
-      }
+      },
     });
   } catch (e) {
+    const known = settingsWriteError(ctx.diagLog, e);
+    if (known) throw known;
+    if (!required.length) throw e;
     ctx.diagLog?.(e instanceof StoreError ? `audit: ${basename(e.file)} ${e.kind} (settings-change)` : "audit: audit.jsonl not-valid (settings-change)");
     throw new HttpError(500, AUDIT_REQUIRED_FAILED);
+  } finally {
+    for (const log of logs) log.close();
   }
-  return changes.filter((c) => !AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c));
+  return { details: w.changes.filter((c) => !AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c, prefix)), backup };
 }
 
 /** A watcher setting (the monitor) that PUT /api/config refuses: the watcher's id and all problems. */
@@ -100,11 +131,84 @@ class PluginSettingsIssue extends Error {
 /** Logs a SonarQube token failure in fixed words (never the error text, which could hold a value) and returns the answer. */
 function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string, extra?: Record<string, unknown>): HttpError {
   try {
-    ctx.diagLog?.(e instanceof SonarTokenUnconfirmed ? "sonar: keychain write not confirmed" : e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
+    ctx.diagLog?.(e instanceof SonarTokenUnconfirmed ? "sonar: keychain write not confirmed" : e instanceof SonarTokenRemovalUnconfirmed ? "sonar: keychain removal not confirmed" : e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
   } catch {
     // the log must not hide the answer
   }
   return new HttpError(500, message, undefined, extra);
+}
+
+/**
+ * Saves a whole settings body as PUT /api/config does, with every check, on the text `text` of config.yaml. No await: the
+ * caller reads the text and calls this in one go.
+ */
+export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, by: string, text: string, body: unknown, backup: SaveBackup): { text: string; config: Config; backup: ConfigBackup | undefined } {
+  let saved;
+  let out: { text: string } | undefined;
+  let before: Config;
+  try {
+    before = parseConfigText(text);
+  } catch (e) {
+    throw new HttpError(400, `invalid config: ${storedConfigProblem(e)}`);
+  }
+  if (typeof body === "object" && body !== null && Object.hasOwn(body, "plugins")) {
+    throw new HttpError(400, "plugins are set in config.yaml only: edit the file, then restart the server");
+  }
+  if (typeof body === "object" && body !== null && Object.hasOwn(body, "services")) {
+    throw new HttpError(400, "services are set in config.yaml only: edit the file, then restart the server");
+  }
+  const merged = withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services);
+  try {
+    // Do not let a change shut out the browser that sends it (or the proxy it comes through).
+    // The monitor goes through the one watcher validator first: plain messages, and only what changed is checked.
+    const watcherBad = changedWatcherProblems(typeof merged === "object" && merged !== null ? (merged as { watchers?: unknown }).watchers : undefined, before.watchers);
+    if (watcherBad) throw new WatcherSettingsIssue(watcherBad.id, watcherBad.problems);
+    const parsed = ConfigSchema.parse(merged);
+    const next = parsed.server;
+    if (!hostAllowed(req.headers.host, next.allowed_hosts, ctx.opts.port)) {
+      throw new Error(`allowed_hosts must keep "${req.headers.host}", the name you are using now`);
+    }
+    const problem = listenChangeProblem(next.listen, req.socket.localAddress, () => hasIdentityProvider() || hasAdmin(), inContainer());
+    if (problem) throw new Error(problem);
+    const inFile = before.watchers;
+    // ids are unique on the whole install: only new duplicates and new collisions with the store are refused
+    const stored = [...ctx.config().watchers.filter((w) => w.repoId !== undefined), ...ctx.blockedWatchers()];
+    const bad = fileWatcherProblem(parsed.watchers, inFile) ?? configIdProblem(parsed.watchers, inFile, stored);
+    if (bad) throw new Error(bad);
+    // A body without plugin_settings keeps what is stored (the schema default {} would remove it). Obsolete keys of loaded plugins are dropped, never an error.
+    // An undo writes back what the backup holds and keeps every other stored setting as it is: plugin settings are not cleaned.
+    let toWrite = merged;
+    if (backup.action !== "undo" && typeof merged === "object" && merged !== null) {
+      if (Object.hasOwn(merged, "plugin_settings")) {
+        const checked = pluginSettingsProblem(parsed.plugin_settings, before.plugin_settings, ctx.plugins?.ui ?? []);
+        if (checked.problem) throw new PluginSettingsIssue(checked.problem.path, checked.problem.message);
+        toWrite = { ...merged, plugin_settings: checked.cleaned };
+      } else {
+        toWrite = { ...merged, plugin_settings: before.plugin_settings };
+      }
+    }
+    const edited = editConfigText(text, toWrite);
+    out = edited;
+    saved = edited.config;
+  } catch (e) {
+    if (e instanceof WatcherSettingsIssue) {
+      throw new HttpError(400, `invalid config: watcher "${e.id}": ${problemsSummary(e.problems)}`, undefined, { issues: e.problems });
+    }
+    if (e instanceof PluginSettingsIssue) {
+      throw new HttpError(400, `invalid config: ${e.path}: ${e.message}`, undefined, { issues: [{ path: e.path, message: e.message }] });
+    }
+    const issues = configIssues(e);
+    throw new HttpError(400, `invalid config: ${(e as Error).message}`, undefined, issues ? { issues } : undefined);
+  }
+  const changes = configChanges(before, saved);
+  // still no await since the version check: two saves cannot interleave
+  const written = out.text !== text
+    ? writeConfig(ctx, by, { text, nextText: out.text, before, after: saved, changes, backup })
+    : { details: changes.map((c) => changeDetail(c)), backup: undefined };
+  auditActions(ctx.diagLog, by, "settings-change", "config.yaml", written.details);
+  ctx.reloadConfig();
+  ctx.watchers.sync();
+  return { text: out.text, config: saved, backup: written.backup };
 }
 
 export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
@@ -149,6 +253,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     const body = await readJson(req);
     const key = typeof body.key === "string" ? body.key : "";
     if (!describeSettings().some((d) => d.key === key)) throw new HttpError(400, '"key" must name a setting');
+    const reason = reasonOf(req);
     // From here to the write there is no await, so two saves cannot interleave.
     const text = readConfigText();
     const sent = req.headers["x-config-version"];
@@ -168,7 +273,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     const removed = out.text !== text;
     if (removed) {
       const changes = configChanges(before, out.config);
-      const details = writeConfig(ctx, user.id, out.text, changes);
+      const { details } = writeConfig(ctx, user.id, { text, nextText: out.text, before, after: out.config, changes, backup: { action: "reset", reason } });
       // An effective value that stays the same (a stored default) is not a change, so the removal itself is logged.
       auditActions(ctx.diagLog, user.id, "settings-change", "config.yaml", changes.length ? details : [`${key}: removed from config.yaml`]);
       ctx.reloadConfig();
@@ -190,74 +295,14 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     }
     if (method === "PUT") {
       const body = await readJson(req);
+      const reason = reasonOf(req);
       // From here to the write there is no await, so two saves cannot interleave.
       const text = readConfigText();
       const sent = req.headers["x-config-version"];
       if (typeof sent === "string" && sent !== configVersion(text)) throw new HttpError(409, STALE_CONFIG);
-      let saved;
-      let out: { text: string } | undefined;
-      let before: Config;
-      try {
-        before = parseConfigText(text);
-      } catch (e) {
-        throw new HttpError(400, `invalid config: ${storedConfigProblem(e)}`);
-      }
-      if (typeof body === "object" && body !== null && Object.hasOwn(body, "plugins")) {
-        throw new HttpError(400, "plugins are set in config.yaml only: edit the file, then restart the server");
-      }
-      if (typeof body === "object" && body !== null && Object.hasOwn(body, "services")) {
-        throw new HttpError(400, "services are set in config.yaml only: edit the file, then restart the server");
-      }
-      const merged = withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services);
-      try {
-        // Do not let a change shut out the browser that sends it (or the proxy it comes through).
-        // The monitor goes through the one watcher validator first: plain messages, and only what changed is checked.
-        const watcherBad = changedWatcherProblems(typeof merged === "object" && merged !== null ? (merged as { watchers?: unknown }).watchers : undefined, before.watchers);
-        if (watcherBad) throw new WatcherSettingsIssue(watcherBad.id, watcherBad.problems);
-        const parsed = ConfigSchema.parse(merged);
-        const next = parsed.server;
-        if (!hostAllowed(req.headers.host, next.allowed_hosts, opts.port)) {
-          throw new Error(`allowed_hosts must keep "${req.headers.host}", the name you are using now`);
-        }
-        const problem = listenChangeProblem(next.listen, req.socket.localAddress, () => hasIdentityProvider() || hasAdmin(), inContainer());
-        if (problem) throw new Error(problem);
-        const inFile = before.watchers;
-        // ids are unique on the whole install: only new duplicates and new collisions with the store are refused
-        const stored = [...ctx.config().watchers.filter((w) => w.repoId !== undefined), ...ctx.blockedWatchers()];
-        const bad = fileWatcherProblem(parsed.watchers, inFile) ?? configIdProblem(parsed.watchers, inFile, stored);
-        if (bad) throw new Error(bad);
-        // A body without plugin_settings keeps what is stored (the schema default {} would remove it). Obsolete keys of loaded plugins are dropped, never an error.
-        let toWrite = merged;
-        if (typeof merged === "object" && merged !== null) {
-          if (Object.hasOwn(merged, "plugin_settings")) {
-            const checked = pluginSettingsProblem(parsed.plugin_settings, before.plugin_settings, ctx.plugins?.ui ?? []);
-            if (checked.problem) throw new PluginSettingsIssue(checked.problem.path, checked.problem.message);
-            toWrite = { ...merged, plugin_settings: checked.cleaned };
-          } else {
-            toWrite = { ...merged, plugin_settings: before.plugin_settings };
-          }
-        }
-        const edited = editConfigText(text, toWrite);
-        out = edited;
-        saved = edited.config;
-      } catch (e) {
-        if (e instanceof WatcherSettingsIssue) {
-          throw new HttpError(400, `invalid config: watcher "${e.id}": ${problemsSummary(e.problems)}`, undefined, { issues: e.problems });
-        }
-        if (e instanceof PluginSettingsIssue) {
-          throw new HttpError(400, `invalid config: ${e.path}: ${e.message}`, undefined, { issues: [{ path: e.path, message: e.message }] });
-        }
-        const issues = configIssues(e);
-        throw new HttpError(400, `invalid config: ${(e as Error).message}`, undefined, issues ? { issues } : undefined);
-      }
-      const changes = configChanges(before, saved);
-      // still no await since the version check: two saves cannot interleave
-      const details = out.text !== text ? writeConfig(ctx, user.id, out.text, changes) : changes.map((c) => changeDetail(c));
-      auditActions(ctx.diagLog, user.id, "settings-change", "config.yaml", details);
-      ctx.reloadConfig();
-      watchers.sync();
+      const out = saveConfigBody(ctx, req, user.id, text, body, { action: "change", reason });
       res.setHeader("x-config-version", configVersion(out.text));
-      return send(res, 200, configView(saved)), true;
+      return send(res, 200, configView(out.config)), true;
     }
   }
 
@@ -391,6 +436,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     try {
       return send(res, 200, { removed: clearSonarToken(user.id, ctx.diagLog) }), true;
     } catch (e) {
+      if (e instanceof SonarTokenRemovalUnconfirmed) {
+        throw sonarFailure(ctx, e, "the Keychain may have removed the token but could not confirm it; refresh the status before you try again; see the server log", { removed: "unknown" });
+      }
       throw sonarFailure(ctx, e, "the token was not removed; see the server log");
     }
   }

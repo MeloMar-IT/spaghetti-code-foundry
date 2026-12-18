@@ -139,6 +139,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT config": no("config", 400, { concurrency: 0 }),
   "GET settings": no("settings", 200),
   "POST settings/reset": no("settings/reset", 400, {}),
+  "GET settings/backups": no("settings/backups", 200),
+  "POST settings/backups/:id/undo": no("settings/backups/00000000-0000-4000-8000-000000000000/undo", 404, {}),
   "GET restart": no("restart", 200),
   "GET busy": no("busy", 200),
   "POST busy": no("busy", 400, { hours: 0 }),

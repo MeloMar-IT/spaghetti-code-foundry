@@ -7,6 +7,8 @@ import { parseTool, startSignIn, testCall, type OnboardingTool } from "../onboar
 import { agentsView, currentValues, parseAgentsRequest, type AgentSettingKey, type AgentsView } from "../onboarding/agents.js";
 import { AgentsConfigError, ConfigReadError, ConfigWriteError, readAgentAnswers, readConfigSafely, readLimitsStatus, saveAgentAnswers, StaleConfigError, type AgentsIo } from "../onboarding/agents-store.js";
 import { clearProgress, parseProgressRequest, ProgressError, readProgress, saveProgress } from "../onboarding/progress-store.js";
+import { settingsWriteError } from "./api-admin.js";
+import { reasonOf } from "./change-reason.js";
 import { storedConfigProblem } from "./config-view.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
@@ -25,6 +27,10 @@ export interface AgentsDeps {
   reload: () => void;
   audit: (details: string[]) => void;
   io?: AgentsIo;
+  /** Who saves, and why: kept with the backup of the change. */
+  by?: string;
+  reason?: string;
+  diagLog?: (message: string) => void;
 }
 
 /** A store or config file problem as an HTTP error: 500, with the kind and never a value from a file. */
@@ -67,12 +73,12 @@ export function putAgents(body: unknown, sentVersion: string | undefined, deps: 
   }
   let r: ReturnType<typeof saveAgentAnswers>;
   try {
-    r = saveAgentAnswers({ ...req, sentVersion, now, io: deps.io });
+    r = saveAgentAnswers({ ...req, sentVersion, now, io: deps.io, by: deps.by, reason: deps.reason });
   } catch (e) {
     if (e instanceof StaleConfigError) throw new HttpError(409, STALE_CONFIG);
     if (e instanceof AgentsConfigError) throw new HttpError(400, `invalid config: ${e.message}`);
     if (e instanceof ConfigWriteError) throw new HttpError(500, "config.yaml could not be written; try again");
-    throw serverProblem(e, "saved") ?? e;
+    throw settingsWriteError(deps.diagLog, e) ?? serverProblem(e, "saved") ?? e;
   }
   const warnings: (keyof typeof WARNING)[] = [...r.warnings];
   if (r.configWritten) {
@@ -154,6 +160,9 @@ export const onboardingRoutes: Route = async (ctx, req, res, seg, method, user) 
       runtime: ctx.fileConfig,
       reload: ctx.reloadConfig,
       audit: (d) => auditActions(ctx.diagLog, user.id, "settings-change", "config.yaml", d),
+      by: user.id,
+      reason: reasonOf(req),
+      diagLog: ctx.diagLog,
     });
     res.setHeader("x-config-version", out.version);
     return send(res, 200, out.reply), true;

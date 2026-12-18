@@ -657,7 +657,18 @@ describe("feature_branch with the mirror", () => {
       expect(origin(ws)).toBe(URL);
     });
 
-    const recoverWith = (ws: string, mirrorId: string) => spawnSync("node", [TOOL, "recover", ws], { env: { ...process.env, SCF_HOME: home, FACTORY_MIRROR_ID: mirrorId, FACTORY_VAR_GITHUB_REPO: "acme/app" }, encoding: "utf8" });
+    it("a workspace left with only the cleanup marker is emptied and cloned again from GitHub with no mirror id", async () => {
+      const ws = join(gh.tmp, `marked-${++n}`);
+      mkdirSync(ws);
+      writeFileSync(join(ws, ".scf-cut-off"), "");
+      const r = await step({ FACTORY_MIRROR_ID: "" }, ws);
+      expect(r.ok, r.output + r.stderr).toBe(true);
+      expect(r.output).toContain("a clone that was cut off is removed");
+      expect(origin(ws)).toBe(URL);
+      expect(existsSync(join(ws, ".scf-cut-off"))).toBe(false);
+    });
+
+    const recoverWith = (ws: string, mirrorId: string) =>spawnSync("node", [TOOL, "recover", ws], { env: { ...process.env, SCF_HOME: home, FACTORY_MIRROR_ID: mirrorId, FACTORY_VAR_GITHUB_REPO: "acme/app" }, encoding: "utf8" });
     const identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
 
     it("is left alone with a branch that was never pushed, while the default branch is checked out", () => {

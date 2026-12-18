@@ -7,7 +7,7 @@ import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
-import { branchRed, redFixBlocked } from "./branch-red.js";
+import { branchRed, redFixBlocked, redFixFailed } from "./branch-red.js";
 import { deadChains } from "./chains.js";
 import { redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
@@ -539,7 +539,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step often took much longer than usual, per full test run, without waits, pauses or short reuses of a test pass. A tool, the network or the machine may be slower.",
+  description: "A step often took much longer than usual, without waits, pauses or short reuses of a test pass; a test step per full test run, an agent step over its whole visit. A tool, the network or the machine may be slower.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
@@ -734,7 +734,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 

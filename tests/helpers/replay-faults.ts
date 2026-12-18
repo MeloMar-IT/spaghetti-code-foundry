@@ -75,6 +75,9 @@ export const FAULTS: Fault[] = [
     at: (t) => ({ baseReds: [], ciReds: t < 0 ? [] : [{ repo: "acme/app", workflow: 9, name: "CI", branch: "develop", since: T0.toISOString(), runId: 1 }] }) },
   { id: "2026-12-10 a branch stayed red without a fix story", detector: "red-fix-blocked", fingerprint: "red-fix-blocked|acme/app|develop", limitMinutes: 5,
     at: (t) => ({ ciReds: [], baseReds: t < 0 ? [] : [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), problem: "The autonomy level of this flow does not let a story push, so no fix story is made." }] }) },
+  { id: "a branch stays red after its fix story failed", detector: "red-fix-failed", fingerprint: "red-fix-failed|acme/app|develop", limitMinutes: 5,
+    at: (t) => (t < 0 ? { ciReds: [], baseReds: [], fixRuns: [] }
+      : { ciReds: [], baseReds: [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), fix: 77 }], fixRuns: [{ repo: "acme/app", issue: 77, status: "failed" as const, finishedAt: T0.toISOString() }] }) },
   // ── the Foundry's own measures ──
   // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. `restart-overdue` reports it.
   { id: "2026-11-22 stall", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,

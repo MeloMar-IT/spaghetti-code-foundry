@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mustNotCut, otherRestartIdle, restartIdle, SafeRestart,safeRestartFor, uncuttableRuns, UNCUTTABLE_STEPS, UPDATE_HOLD_MS, watcherResumes, type SafeRestartOptions } from "../src/safe-restart.js";
+import { markPlaceWait } from "../src/containers/heavy-steps.js";
 import { settingsRestartFor } from "../src/server/api-restart.js";
 import { RESTART_CODE } from "../src/supervise.js";
 
@@ -22,7 +23,7 @@ describe("which steps must not be cut", () => {
     const listed = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish", "sonar_deliver_merge", "sonar_deliver_push"];
     expect([...UNCUTTABLE_STEPS]).toEqual(listed);
     for (const id of listed) expect([mustNotCut(id), mustNotCut(`deliver/${id}`)]).toEqual([true, true]);
-    for (const id of ["implement", "test_develop", "merge", "pushx", "", null, undefined]) expect(mustNotCut(id)).toBe(false);
+    for (const id of ["implement", "test_develop", "wait_develop", "wait_back", "merge","pushx", "", null, undefined]) expect(mustNotCut(id)).toBe(false);
   });
 
   it("lists only the active runs in such a step", () => {
@@ -127,6 +128,40 @@ describe("SafeRestart", () => {
     expect(t.calls).toEqual(["beforeExit", `exit ${RESTART_CODE}`]);
     await t.r.tick();
     expect(t.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("is not held by runs that wait for the merge turn (#1590)", async () => {
+    const t = setup({ a: "wait_develop", b: "wait_back", c: "implement" });
+    t.r.request("memory");
+    await t.r.tick();
+    expect(t.scheduler.interrupt.mock.calls[0]![0]).toEqual(["a", "b", "c"]);
+    expect(t.exit).toHaveBeenCalledTimes(1);
+  });
+
+  it("is still held by a merge while another run waits for its turn", async () => {
+    const t = setup({ a: "merge_develop", b: "wait_develop" });
+    t.r.request("memory");
+    await t.r.tick();
+    expect(t.scheduler.interrupt).not.toHaveBeenCalled();
+    t.steps.set("a", "test_develop");
+    await t.r.tick();
+    expect(t.scheduler.interrupt.mock.calls[0]![0]).toEqual(["a", "b"]);
+  });
+
+  it("is not held by a merge that waits for a heavy-step place, and is held once the place is granted (#1590)", async () => {
+    // the one heavy place is taken by another step: the run waits for it before its merge step starts
+    const t = setup({ a: "merge_develop" });
+    markPlaceWait("a", true);
+    t.r.request("memory");
+    await t.r.tick();
+    expect(t.scheduler.interrupt.mock.calls[0]![0]).toEqual(["a"]);
+    markPlaceWait("a", false);
+    const held = setup({ b: "merge_develop" });
+    markPlaceWait("b", true);
+    markPlaceWait("b", false);
+    held.r.request("memory");
+    await held.r.tick();
+    expect(held.scheduler.interrupt).not.toHaveBeenCalled();
   });
 
   it("does not cut a merge or release step", async () => {

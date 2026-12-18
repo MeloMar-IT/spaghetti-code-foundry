@@ -1,4 +1,5 @@
 import type { WatcherConfig } from "./config.js";
+import { isPlaceWaiting } from "./containers/heavy-steps.js";
 import { waitingRestart } from "./drain-limit.js";
 import { stepIs } from "./next-step.js";
 import type { Scheduler } from "./queue/scheduler.js";
@@ -6,7 +7,10 @@ import type { RestartState } from "./server/next.js";
 import type { ApiContext } from "./server/server.js";
 import { RESTART_CODE } from "./supervise.js";
 
-/** Steps of the built-in flows that must not be cut: cutting one can leave a branch or a release half-done. */
+/**
+ * Steps of the built-in flows that must not be cut: cutting one can leave a branch or a release half-done. A wait for the
+ * merge turn (`wait_develop`, `wait_back`) is not one: a restart cuts it, and the run waits again after the restart.
+ */
 export const UNCUTTABLE_STEPS: readonly string[] = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish", "sonar_deliver_merge", "sonar_deliver_push"];
 
 /** How long a restart at a safe moment waits for the self-updater (`hold`). The tests of an update take 19 to 31 minutes. */
@@ -19,11 +23,14 @@ export function mustNotCut(stepId: string | null | undefined): boolean {
 
 export type StepScheduler = Pick<Scheduler, "queue" | "currentStep" | "interrupt" | "retryResumes">;
 
-/** Active runs in a step that must not be cut, with the step. */
+/**
+ * Active runs in a step that must not be cut, with the step. A run that only waits for a place for heavy steps before its
+ * step (a step with a GitHub token) is not held: the step is not started yet, so nothing is merged or pushed.
+ */
 export function uncuttableRuns(s: Pick<Scheduler, "queue" | "currentStep">): { runId: string; step: string }[] {
   return s.queue().active.flatMap(({ runId }) => {
     const step = s.currentStep(runId);
-    return step && mustNotCut(step) ? [{ runId, step }] : [];
+    return step && mustNotCut(step) && !isPlaceWaiting(runId) ? [{ runId, step }] : [];
   });
 }
 

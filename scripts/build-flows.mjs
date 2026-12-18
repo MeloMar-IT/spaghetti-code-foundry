@@ -2403,8 +2403,8 @@ const STORY_DEVELOP = {};
     run: [
       LOCAL_GUARD,
       'mir=no; off=no',
-      '# A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id).',
-      'if [ -n "$FACTORY_MIRROR_ID" ] || { [ -d .git ] && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi',
+      '# A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id, or a cleanup marker, #1456).',
+      'if [ -n "$FACTORY_MIRROR_ID" ] || { { [ -d .git ] || [ -e .scf-cut-off ]; } && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi',
       'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + MIRROR_CLONE_ELSE,
       '# After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.',
       'has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }',
@@ -2621,15 +2621,21 @@ const STORY_DEVELOP = {};
     type: "shell",
     repo_access: true,
     jump_only: true,
-    max_visits: 4,
-    timeout_sec: 7200,
+    // Each wait for the merge turn (wait_back) costs one more visit.
+    max_visits: 8,
+    timeout_sec: 3600,
     description: "Hotfix: merge main into develop (one merge at a time); conflicts go to an agent",
     run: [
       HOT_ONLY,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
       'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested" "{{run.dir}}/merge-conflicts"',
-      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"',
+      '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_back does.',
+      'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
+      'if [ "$code" -ne 0 ]; then',
+      '  printf \'%s\\n\' "$out"; printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" || behind "could not take the merge turn of $dev"',
+      '  echo "WAIT_DEVELOP"; exit 0',
+      'fi',
       'git merge --abort >/dev/null 2>&1 || true',
       'git fetch -q origin || behind "cannot fetch from GitHub"',
       'git rev-parse -q --verify "origin/$dev" >/dev/null || behind "there is no $dev branch"',
@@ -2642,11 +2648,31 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $main into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     routes: [
+      { if: "^WAIT_DEVELOP\\s*$", goto: "wait_back" },
       { if: "^CONFLICTS\\s*$", goto: "resolve_back" },
       { if: "^UP_TO_DATE:", goto: "hotfix_done" },
       { if: "^DEVELOP_BEHIND:", goto: "hotfix_done" },
     ],
     on_success: "test_back",
+  };
+  // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
+  const waitBack = {
+    id: "wait_back", on_failure: "fail",
+    type: "shell",
+    jump_only: true,
+    max_visits: 20,
+    timeout_sec: 7200,
+    description: "Hotfix: wait for the merge turn of develop; a restart may stop this step, and the run waits again after it",
+    run: [
+      HOT_ONLY,
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
+      'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
+      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000; code=$?',
+      '[ "$code" -ne 1 ] || behind "$dev stayed locked too long"',
+      '[ "$code" -eq 0 ] || behind "could not take the merge turn of $dev"',
+    ].join("\n"),
+    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
+    on_success: "merge_back",
   };
   // The unmerged-path check and the marker scan of finish_merge / finish_back (the text of both steps must not change).
   const UNMERGED = 'left=$(git diff --name-only --diff-filter=U)';
@@ -2936,17 +2962,22 @@ const STORY_DEVELOP = {};
     id: "merge_develop", on_failure: "fail",
     type: "shell",
     repo_access: true,
-    // 1 merge, 2 tests again, 2 fixes, and some re-merges because develop moved.
-    max_visits: 10,
-    timeout_sec: 28800,
+    // 1 merge, 2 tests again, 2 fixes, some re-merges because develop moved, and one more visit for each wait (wait_develop).
+    max_visits: 20,
+    timeout_sec: 3600,
     description: "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
       'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge"',
-      '# While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).',
-      'node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true',
-      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000 >/dev/null || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
+      '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.',
+      'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
+      'if [ "$code" -ne 0 ]; then',
+      '  printf \'%s\\n\' "$out"; printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" || { echo "could not take the merge turn of develop"; exit 1; }',
+      '  # While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).',
+      '  node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true',
+      '  echo "WAIT_DEVELOP"; exit 0',
+      'fi',
       'node "$FACTORY_TOOLS/develop-batch.mjs" withdraw "{{run.dir}}" || true',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")',
       'echo "$f" > "{{run.dir}}/feature-branch"',
@@ -2973,8 +3004,24 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     // Conflicts go to the agent; any other problem stops the run with the real message.
-    routes: [{ if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
+    routes: [{ if: "^WAIT_DEVELOP\\s*$", goto: "wait_develop" }, { if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
     on_success: "test_develop",
+  };
+  // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
+  // The batch offer of merge_develop stays until merge_develop has the turn, so a cut here loses nothing.
+  const waitDevelop = {
+    id: "wait_develop", on_failure: "fail",
+    type: "shell",
+    jump_only: true,
+    max_visits: 100,
+    timeout_sec: 28800,
+    description: "Wait for the merge turn of develop (one merge at a time); a restart may stop this step, and the run waits again after it",
+    run: [
+      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000; code=$?',
+      '[ "$code" -ne 1 ] || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
+      '[ "$code" -eq 0 ] || { echo "could not take the merge turn of develop"; exit 1; }',
+    ].join("\n"),
+    on_success: "merge_develop",
   };
   const resolveConflicts = {
     id: "resolve_conflicts",
@@ -3633,6 +3680,7 @@ const STORY_DEVELOP = {};
     pretestMerge,
     pretestTests,
     mergeDevelop,
+    waitDevelop,
     resolveConflicts,
     finishMerge,
     checkMerge,
@@ -3645,7 +3693,7 @@ const STORY_DEVELOP = {};
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
+    mergeBack, waitBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
     gitflowReport,
     byId("baseline_failed"),
   ];

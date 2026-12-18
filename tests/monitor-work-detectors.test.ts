@@ -811,6 +811,30 @@ describe("slow step", () => {
     expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
   });
 
+  describe("agent step (#1592)", () => {
+    // Synthetic numbers: the real run times of the report were not available.
+    const agentFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "claude", prompt: "p" }]);
+    const agentRun = (minutes: number, testRuns: object, endedMinAgo: number) =>
+      done(minutes, {
+        flowDef: agentFlow, testRecording: 1,
+        history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", type: "claude", durationMs: minutes * MIN, ...testRuns, startedAt: ago((endedMinAgo + minutes) * MIN) })],
+      });
+    const usual = buildHistory(Array.from({ length: 10 }, () => agentRun(30, { testRuns: { full: 5 } }, 40)));
+    const visits = (minutes: number, testRuns: object) => [10, 20, 30].map((end) => agentRun(minutes, testRuns, end));
+
+    it("an agent step that ran fewer full suites is not reported (implement, #1592)", () => {
+      expect(find("slow-step", { runs: visits(30, { testRuns: { full: 1 } }), history: usual })).toEqual([]);
+      expect(find("slow-step", { runs: visits(30, {}), history: usual })).toEqual([]);
+    });
+
+    it("still reports an agent step that really got slower", () => {
+      const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+    });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);
@@ -1228,7 +1252,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1259,8 +1283,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(40); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(40);
+    expect(info).toHaveLength(41); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(41);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");
