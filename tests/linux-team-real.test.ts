@@ -100,10 +100,14 @@ describe.skipIf(!real)("a team's step in bubblewrap (real)", () => {
   });
 
   it("gets no way out from a namespace of its own, and cannot undo a mount", async () => {
-    const { out } = await sh(`unshare -Urn /bin/sh -c 'echo routes=$(tail -n +2 /proc/net/route | wc -l)' 2>&1; unshare -Urm /bin/sh -c 'umount /run/scf-net 2>&1 || echo stays; mount -o remount,rw /run/scf-net 2>&1 || echo stays-ro' 2>&1`);
-    expect(out).toContain("routes=0");
-    expect(out).toContain("stays");
-    expect(out).toContain("stays-ro");
+    // some computers allow no further namespace in the sandbox; where one can be made, it leads nowhere and the mounts hold
+    const net = await sh(`unshare -Urn /bin/sh -c 'echo routes=$(tail -n +2 /proc/net/route | wc -l)' 2>&1`);
+    expect(net.out).toMatch(/routes=0|unshare failed/);
+    const { out } = await sh(`unshare -Urm /bin/sh -c 'umount /run/scf-net 2>&1 || echo stays; mount -o remount,rw /run/scf-net 2>&1 || echo stays-ro' 2>&1`);
+    if (!out.includes("unshare failed")) {
+      expect(out).toContain("stays");
+      expect(out).toContain("stays-ro");
+    }
     expect((await sh(`echo x > /run/scf-net/new 2>&1; rm /run/scf-net/${allowed}.sock 2>&1; ls /run/scf-net`)).out).toContain(`${allowed}.sock`);
     expect(existsSync(join(sandbox.paths.network!.bridge!.dir, "new"))).toBe(false);
   });
