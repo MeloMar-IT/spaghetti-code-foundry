@@ -30,6 +30,7 @@ For run containers:
 - Private repositories: a run container gets a GitHub token only for a repository that signs in with the GitHub App. A private repository that uses the machine's own `gh` login, a personal token or a deploy key gets none, and its runs stop before the first step. Connect such a repository with the GitHub App first (on its page), or leave run containers off for it. Public repositories run without a token.
 - Disk space: the images stay on the computer. Check what Docker uses with `docker system df`.
 - Memory: a run container may use up to `containers.memory_mb` (default 2048 MB). The queue starts no more runs at once than the memory of this computer divided by `containers.memory_mb`, and the processors divided by `containers.cpus`. While a step runs the tests, the container may use `containers.test_cpus` processors instead; only `containers.cpus` counts for the queue. With Docker Desktop, give its virtual machine at least that much memory.
+- Shell steps at once: every shell step of a run container (clone, install, build, tests) takes one of `containers.heavy_steps` places (default `2`, `0` means no limit), shared by all runs on this computer. Steps that find every place taken wait, and their log says so; the wait does not count against their time limit. This keeps many runs started together from overloading Docker Desktop's file sharing.
 
 For the server in Docker:
 
@@ -85,6 +86,7 @@ All the settings of this section:
 | `containers.memory_mb` | **Memory limit (MB)** | `2048` |
 | `containers.cpus` | **Processor limit** | `2` |
 | `containers.test_cpus` | **Processor limit while testing** | `4` |
+| `containers.heavy_steps` | **Heavy steps at once** | `2` |
 | `containers.max_minutes` | **Time limit (minutes)** | `120` |
 
 Only flows with `workspace: empty` run in a container. All built-in flows that work on a repository do. A team's run does not.

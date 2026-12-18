@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
-import { noRetryLeftLine, pause, shellFailureRetries, shellRetryAction, shellRetryLine } from "./transient-retry.js";
+import { noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -1144,8 +1144,9 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     const failureRetries = shellFailureRetries();
     const shellRetryBefore = summary.shellRetry;
+    const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together
-    if (!res.ok && shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries })) {
+    if (!res.ok && shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries })) {
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
@@ -1199,7 +1200,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
 
     if (!res.ok) {
-      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries });
+      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries });
       if (again) {
         engine.log(shellRetryLine(scope.prefix + step.id, res.error, res.output, again));
         if (again.cause === "outage") engine.evidence?.stepRetried(identity, "outage");
@@ -1211,7 +1212,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         if (engine.lost?.()) return lostResult();
         visits[step.id] = visit - 1; // a try again is not a new visit
         continue;
-      } else if (tries > 0 && step.type === "shell" && ranAndFailed) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+        // a step with a failure path that now fails for another reason was not out of retries: no such line
+      } else if (tries > 0 && step.type === "shell" && ranAndFailed && (step.on_failure === undefined || notRun)) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
     }
     if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 
