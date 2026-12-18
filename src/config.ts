@@ -723,6 +723,8 @@ export const ConfigSchema = z
       cpus: z.number().min(0.5).max(64).default(2),
       /** The processor limit of a run container while one of its steps runs the tests; `cpus` is the limit the rest of the time and the number the queue counts. Not above `cpus` means no change. */
       test_cpus: z.number().min(0.5).max(64).default(4),
+      /** The most shell steps (clone, install, build, tests) that run at once in run containers on this computer; 0 = no limit (#1571). */
+      heavy_steps: z.number().int().min(0).max(64).default(2),
       max_minutes: z.number().int().min(5).max(1440).default(120),
       /** #1451: `on` runs every step of a run in that run's own container, started by the container service. */
       runs: z.enum(["on", "off"]).default("off"),

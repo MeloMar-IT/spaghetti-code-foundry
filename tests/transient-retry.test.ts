@@ -1,11 +1,11 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { liveLogFile, runFile } from "../src/engine/state.js";
-import { noRetryLeftLine, pause, shellFailureRetries, shellRetryAction, shellRetryLine, transientWaits } from "../src/engine/transient-retry.js";
+import { noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine, transientWaits } from "../src/engine/transient-retry.js";
 import { parseFlow } from "../src/flow/load.js";
 
 let saved: string | undefined;
@@ -70,6 +70,62 @@ describe("shellRetryAction", () => {
     for (const base of [ask, plain]) {
       for (const c of cases) expect(shellRetryAction({ ...base, ...c, failureRetries: 2 }), JSON.stringify(c)).toBeUndefined();
     }
+  });
+});
+
+describe("a test run that did not start", () => {
+  const refused = (dir: string) => `test-slot: cannot record the test run in ${dir} — not running`;
+  const own = refused("/scf/files/slot-waits/003-tests");
+  const check = (output: string) => ownTestRunNotStarted(output, "/r/logs/003-tests.log");
+
+  it("is found by the line that names the step's own folder", () => {
+    expect(check(own)).toBe(true);
+    expect(check(`$ npm test\ntest lanes: off\n  ${own}  \n`)).toBe(true);
+    expect(check(refused("/tmp/runs/x/slot-waits/003-tests"))).toBe(true);
+    expect(check(`${own}\n\n=== summary ===\nresult: FAILED (exit 75)\nBASELINE: stopped`)).toBe(true);
+  });
+
+  it("is not found for another folder, another refusal or no output", () => {
+    for (const output of [
+      "",
+      refused("/scf/files/slot-waits/003-baseline_tests"),
+      refused("/scf/files/other/003-tests"),
+      own.replace(" — not running", ""),
+      "test-slot: no free slot after 60 s — not running",
+    ]) expect(check(output), output).toBe(false);
+  });
+
+  it("is not found when a test summary that is not exit 75 is in the output, whatever the order", () => {
+    // steps/shell.ts puts stdout before stderr: the refusal (stderr) can come last although the tests ran (stdout) before it
+    expect(check(`running the whole suite\n1 test failed\nresult: FAILED (exit 1)\n${own}`)).toBe(false);
+    expect(check(`${own}\nresult: FAILED (exit 75)\nrunning again\nresult: FAILED (exit 1)`)).toBe(false);
+    expect(check(`${own}\nresult: PASSED`)).toBe(false);
+    expect(check(`result: FAILED (exit 75)\n${own}`)).toBe(true);
+  });
+
+  const notRun = { ...ask, output: own, ownFailurePath: true, notRun: true, failureRetries: 2 };
+
+  it("is tried again also with a failure path, up to the limit", () => {
+    expect(shellRetryAction(notRun)).toMatchObject({ attempt: 1, of: 2, cause: "not-run" });
+    expect(shellRetryAction({ ...notRun, tries: 1 })).toMatchObject({ attempt: 2, of: 2 });
+    expect(shellRetryAction({ ...notRun, tries: 2 })).toBeUndefined();
+    expect(shellRetryAction({ ...notRun, failureRetries: 0 })).toBeUndefined();
+    expect(shellRetryAction({ ...notRun, notRun: false })).toBeUndefined();
+  });
+
+  it("keeps the other exclusions", () => {
+    const cases: Record<string, unknown>[] = [
+      { stepType: "claude" }, { accessFailed: true }, { envFailed: true }, { error: "timed out" }, { error: "cancelled" },
+      { output: "HTTP 401: bad credentials" }, { ranAndFailed: false },
+    ];
+    for (const c of cases) expect(shellRetryAction({ ...notRun, ...c }), JSON.stringify(c)).toBeUndefined();
+  });
+
+  it("is named in the log line", () => {
+    const a = { attempt: 1, of: 2, waitMs: 60000, cause: "not-run" as const };
+    expect(shellRetryLine("x", "exit code 75", own, a)).toBe(
+      "    ↻ x: the tests did not start (test-slot could not record the test run) — trying again in 60s (retry 1 of 2)",
+    );
   });
 });
 
@@ -276,5 +332,41 @@ steps:
     const log = readFileSync(liveLogFile(s.runDir), "utf8");
     expect(log.split("retry 1 of 2").length - 1).toBe(1);
     expect(log).toContain("no retry left");
+  });
+
+  // The real chain: the engine's step folder, tools/test-slot and its refusal (a folder where its pending record goes).
+  describe("a step whose test run test-slot cannot record", () => {
+    const slotRun = (command: string) =>
+      `FACTORY_IN_TEST_SLOT= FACTORY_TEST_SLOT_KIND=full FACTORY_VAR_TEST_SLOTS=0 ${JSON.stringify(resolve("tools/test-slot"))} ${JSON.stringify(join(tmp, "slots"))} ${command}`;
+    const block = 'mkdir -p "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs.pending"';
+    const firstTime = () => `[ ! -f ${JSON.stringify(join(tmp, "once"))} ] && touch ${JSON.stringify(join(tmp, "once"))}`;
+    const start = async (x: string) => {
+      const f = parseFlow(`
+name: t
+workspace: inplace
+steps:
+  - {id: x, type: shell, run: ${JSON.stringify(x)}, on_failure: h, on_success: end}
+  - {id: h, type: shell, jump_only: true, run: "echo handled"}
+`);
+      const s = await runFlow(f, { task: "t", repo, runsDir: join(tmp, "runs"), config: cfg });
+      return { s, log: readFileSync(liveLogFile(s.runDir), "utf8"), handled: s.history.filter((r) => r.id === "h").length };
+    };
+
+    it("is tried again and succeeds once the record can be written", async () => {
+      const { s, log, handled } = await start(`if ${firstTime()}; then ${block}; fi; ${slotRun("echo ran")}`);
+      expect(s.status).toBe("succeeded");
+      expect(recordsOf(s).map((r) => r.ok)).toEqual([false, true]);
+      expect(handled).toBe(0);
+      expect(log).toContain("the tests did not start");
+      expect(log).toContain("retry 1 of 2");
+    });
+
+    it("follows its failure path after the last try", async () => {
+      const { s, log, handled } = await start(`${block}; ${slotRun("echo ran")}`);
+      expect(recordsOf(s)).toHaveLength(3);
+      expect(handled).toBe(1);
+      expect(log).toContain("retry 2 of 2");
+      expect(log).toContain("no retry left");
+    });
   });
 });

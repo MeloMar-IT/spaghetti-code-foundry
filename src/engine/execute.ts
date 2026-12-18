@@ -6,6 +6,7 @@ import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
+import { heavySteps } from "../containers/heavy-steps.js";
 import { recordWorkspace } from "../containers/workspace-record.js";
 import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
@@ -738,6 +739,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
           container: engine.container,
+          heavy: engine.container ? { slots: heavySteps, limit: engine.config.containers.heavy_steps } : undefined,
           dockerEnv,
           dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
