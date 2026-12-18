@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Tests: a new test runs the whole chain of a story-like run in a run container (issue #1531, postmortem #1530): the engine, the container service, the step runner and the test command of the built-in flows (`test-lanes.mjs`, `test-env`, `test-slot`), with fakes only for the agent, the container runtime and the test command. It fails when a step of the chain breaks. Code: none. Tests: `tests/run-containers-tests-chain.test.ts`.
+
 - Fixed wording: the Settings page no longer says "macOS notifications" or "this Mac" where Linux is meant too, and a team's run refused in a Foundry in Docker no longer tells you to turn run containers off, which would only be refused again.
 
 - Docs: a new section, "Known limits before you rely on it" (user guide and "choose where the Foundry runs"), and statements about Linux, Docker and run containers that were out of date are corrected.
