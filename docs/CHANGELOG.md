@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1571): `containers.heavy_steps` (default `2`, `0` = no limit) caps how many shell steps (clone, install, build, tests) run at once in run containers on this computer, so many runs started together do not overload Docker Desktop's file sharing. A step that finds every place taken waits; its log says it waits and when it goes on, the wait does not count against its time limit, and cancelling the run ends it. A place is always given back when the step ends, also on failure, cancel, time limit or a server restart that leaves the step running. Runs with `containers.runs: off` are unchanged. Code: `src/containers/heavy-steps.ts`, `src/steps/process.ts`. Tests: `tests/heavy-steps.test.ts`, `tests/run-process-restart.test.ts`.
+
 - Fixed wording: the Settings page no longer says "macOS notifications" or "this Mac" where Linux is meant too, and a team's run refused in a Foundry in Docker no longer tells you to turn run containers off, which would only be refused again.
 
 - Docs: a new section, "Known limits before you rely on it" (user guide and "choose where the Foundry runs"), and statements about Linux, Docker and run containers that were out of date are corrected.
