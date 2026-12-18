@@ -728,7 +728,7 @@ async function drive(
   }
   // the read-only copies of the reference repositories (#878), made again at every start and resume
   if (summary.referenceRepos) {
-    await prepareReferences(summary, config, { log, policy, signal: opts.signal, hold: referenceHold(sandbox === "on" ? "on" : "off", summary.owner) });
+    await prepareReferences(summary, config, { log, policy, signal: opts.signal, hold: referenceHold(sandbox === "on" ? "on" : "off", summary.owner), container: inContainer });
     save();
     // the marker below would replace the one of the process that drives the run now
     if (lost()) return finish(summary, opts, config, { outcome: "stopped", reason: DRIVER_LOST, next: summary.state.next, lastOutput: "" });

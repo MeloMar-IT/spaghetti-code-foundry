@@ -161,3 +161,46 @@ describe("stepContextIndex", () => {
     expect(bound.items).toHaveLength(0);
   });
 });
+
+describe("stepContextIndex in a run container (#1574)", () => {
+  const given = (deps: StepContextIndexDeps, o: Parameters<typeof run>[1] = {}) => {
+    const calls: { id: string; bytes: number }[][] = [];
+    const r = run({ give: (s) => void calls.push([...s]), ...deps }, o);
+    return { r, calls };
+  };
+  const id = (uri: string) => contextSourceId(uri);
+
+  it("gives every eligible, fresh source, also one whose file is not there, and no other", () => {
+    const sources = [
+      source("issue:12"),
+      source("repo:a.md"),
+      source("repo:b.md", { consumers: ["reviewer"] }),
+      source("repo:c.md", { freshness: { maxAgeSeconds: 1 } }),
+    ];
+    const { r, calls } = given({ ...withBundle(bundleText(sources)), isFile: () => false });
+    expect(calls).toHaveLength(1);
+    expect(new Set(calls[0]!.map((c) => `${c.id}:${c.bytes}`))).toEqual(new Set([`${id("issue:12")}:10`, `${id("repo:a.md")}:10`]));
+    expect(r).toMatchObject({ log: "· context: 2 sources for coder, 2 left out" });
+  });
+
+  it("refuses with the message of give", () => {
+    const { r } = given({ ...withBundle(bundleText()), give: () => "the file is gone" });
+    expect(r).toEqual({ refuse: "CONTEXT_UNUSABLE container-copy: the file is gone; the step did not start" });
+  });
+
+  it("does not call give without the placeholder, a bundle or an eligible source", () => {
+    expect(given(withBundle(bundleText()), { prompt: "plain" }).calls).toEqual([]);
+    expect(given({ read: () => undefined }).calls).toEqual([]);
+    expect(given(withBundle(bundleText([source("issue:12", { consumers: ["planner"] })]))).calls).toEqual([]);
+  });
+
+  it("refuses with code internal when give throws", () => {
+    const { r } = given({
+      ...withBundle(bundleText()),
+      give: () => {
+        throw new Error("boom");
+      },
+    });
+    expect((r as { refuse: string }).refuse).toMatch(/^CONTEXT_UNUSABLE internal: /);
+  });
+});

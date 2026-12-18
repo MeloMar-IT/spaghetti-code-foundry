@@ -34,6 +34,7 @@ import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, aiAccountSig
 import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
+import { giveContextFiles } from "../containers/context-files.js";
 import { stepContextIndex } from "../engine/context-index.js";
 import { referencePrompt } from "../engine/reference-repos.js";
 import { checkReferences } from "../engine/reference-check.js";
@@ -730,7 +731,11 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   // Deterministic bounding of everything from outside the policy; a refusal here is a denial like the ones above.
   let bounded: BoundPrompt;
   // `{{context.index}}` becomes the list of the run's context files, or the pasted issue when there is no bundle; a bundle that cannot be used stops the step.
-  const withIndex = stepContextIndex({ summary: engine.summary, step, ctx: scope.ctx });
+  // A run container cannot see `<run>/context`, so the files are copied for it (#1574). A step picked up after a restart already
+  // has its copies and must not fail on a new one.
+  const box = engine.container;
+  const pickedUp = engine.keptStepId !== undefined && engine.summary.containerStep?.stepId === engine.keptStepId;
+  const withIndex = stepContextIndex({ summary: engine.summary, step, ctx: scope.ctx }, box ? { give: pickedUp ? () => undefined : (sources) => giveContextFiles(box, sources) } : {});
   if ("refuse" in withIndex) {
     engine.log(`    ! ${withIndex.refuse}`);
     engine.accessFailed = true;
