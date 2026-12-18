@@ -4,6 +4,10 @@ import {
   addedSkillRules,
   bumpMinor,
   runOfSkillBranch,
+  parseScanCursor,
+  SCAN_CURSOR_MAX,
+  scanCursorText,
+  scanOrder,
   checkData,
   choiceData,
   isOwnRepo,
@@ -21,6 +25,49 @@ import {
 const ADVICE = "Prefer constants for values that never change.";
 const line = (rule: string, text: string, count = 1) => `- ${text} (SonarQube ${rule}, fixed ${count} times)`;
 const file = (...lines: string[]) => ["# Project", "", RULES_BEGIN, RULES_HEADING, "", ...lines, RULES_END, ""].join("\n");
+
+describe("scan cursor (#1505)", () => {
+  const b = (n: number) => `sonar-skill/2026120${n}-170000-ab12`;
+
+  it("orders the branches after the last one first, then the oldest up to it", () => {
+    const input = [b(3), b(1), b(4), b(2), b(3)];
+    expect(scanOrder(input, b(2))).toEqual([b(3), b(4), b(1), b(2)]);
+    expect(scanOrder(input, b(4))).toEqual([b(1), b(2), b(3), b(4)]);
+    // the last one checked is gone
+    expect(scanOrder([b(1), b(4), b(2)], b(3))).toEqual([b(4), b(1), b(2)]);
+    expect(scanOrder(input, undefined)).toEqual([b(1), b(2), b(3), b(4)]);
+  });
+
+  it("drops names that are not skill branches", () => {
+    expect(scanOrder(["sonar-skill/-old", b(1), "main", "", "sonar-skill/../x"], undefined)).toEqual([b(1)]);
+  });
+
+  it("reads a valid record only", () => {
+    expect(parseScanCursor(scanCursorText(b(1)))).toBe(b(1));
+    const bad = ["", "not json", "null", "[]", "7", '{"last":5}', '{"last":"main"}', '{"last":"sonar-skill/../x"}'];
+    expect(bad.map((t) => parseScanCursor(t))).toEqual(bad.map(() => undefined));
+    expect(parseScanCursor(`${scanCursorText(b(1))}${" ".repeat(SCAN_CURSOR_MAX)}`)).toBeUndefined();
+  });
+
+  it("writes no record for another name", () => {
+    expect(() => scanCursorText("main")).toThrow("not a skill branch");
+  });
+
+  it("reaches every branch over runs that each have time for two", () => {
+    const branches = [1, 2, 3, 4, 5, 6, 7].map(b);
+    const seen = new Set<string>();
+    let last: string | undefined;
+    for (let run = 0; run < 4; run++) {
+      for (const name of scanOrder(branches, last).slice(0, 2)) {
+        seen.add(name);
+        last = name;
+      }
+    }
+    expect([...seen].sort((x, y) => x.localeCompare(y))).toEqual(branches);
+    // a fixed start never gets to the newest one
+    expect(scanOrder(branches, undefined).slice(0, 2)).not.toContain(b(7));
+  });
+});
 
 describe("isOwnRepo", () => {
   it("matches the same repository however it is written", () => {

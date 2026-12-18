@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -152,6 +152,26 @@ describe("the SonarQube token routes", () => {
     expect(kc.toolRuns()).toEqual({ self: calls.length, children: 0 });
     expect(takeToolSpawns()).toEqual(calls.map(() => join(kc.dir, "security")));
     expect(seen.filter((t) => t.includes(second))).toEqual([]);
+  });
+
+  it.skipIf(process.platform === "win32")("says that a removal cut off by a signal may have worked", async () => {
+    const remove = () => call(ann, "DELETE", "/api/admin/sonar/token");
+    expect((await call(ann, "PUT", "/api/admin/sonar/token", { token })).status).toBe(200);
+    kc.fail("delete");
+    const refused = await remove();
+    kc.fail();
+    expect(refused.json()).toEqual({ error: "the token was not removed; see the server log" });
+    // the same tool path, now a tool that deletes and is then ended by a signal
+    const fake = resolve("tests/fixtures/fake-security.mjs");
+    writeFileSync(join(kc.dir, "security"), `#!/bin/sh\n"${process.execPath}" "${fake}" "$@"\ncode=$?\nif [ "$1" = delete-generic-password ] && [ "$code" = 0 ]; then kill -KILL $$; fi\nexit "$code"\n`);
+    const r = await remove();
+    expect(r.status).toBe(500);
+    expect(r.json().error).toMatch(/^the Keychain may have removed the token/);
+    expect(r.json().removed).toBe("unknown");
+    expect(logs).toContain("sonar: keychain removal not confirmed");
+    expect((await call(ann, "GET", "/api/admin/sonar")).json().tokenSet).toBe(false);
+    expect((await remove()).json()).toEqual({ removed: false });
+    takeToolSpawns();
   });
 
   it("leaves the token in no answer, file or log", async () => {

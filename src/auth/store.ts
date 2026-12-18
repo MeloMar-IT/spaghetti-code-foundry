@@ -38,8 +38,12 @@ const lockHeldByUs = (lock: string) => {
   }
 };
 
-/** Runs `fn` with `<home>/auth.lock` held. Creates a missing data folder (mode 0700); waits at most `waitMs`. */
-export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS): T {
+/**
+ * Runs `fn` with `<home>/auth.lock` held. Creates a missing data folder (mode 0700); waits at most `waitMs`.
+ * A lock that cannot be released after `fn` returned is a `StoreError`. With `onUnlockFailed`, that error goes to the
+ * callback instead and the value of `fn` is returned: the work is done and its outcome must not be lost.
+ */
+export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: (e: StoreError) => void): T {
   if (held) throw new Error("withAuthLock is not re-entrant");
   const home = dataHome();
   const lock = join(home, LOCK_NAME);
@@ -78,7 +82,13 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS): T {
       try {
         release();
       } catch (e) {
-        throw new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+        const failed = new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+        if (!onUnlockFailed) throw failed;
+        try {
+          onUnlockFailed(failed);
+        } catch {
+          // the callback must not replace the outcome of `fn`
+        }
       }
     },
     waitMs,
