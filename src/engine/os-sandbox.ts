@@ -6,10 +6,12 @@ import type { Config } from "../config.js";
 import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { factoryHome } from "../flow/load.js";
-import { linuxProfile, linuxSandboxStatus, resetLinuxSandboxCache, LINUX_TEAM_REFUSED } from "../platform/linux-sandbox.js";
+import { startNetBridge, type BridgePort, type NetBridge } from "../platform/linux-net.js";
+import { linuxProfile, linuxSandboxStatus, linuxTeamProblem, linuxTeamRefused, resetLinuxSandboxCache } from "../platform/linux-sandbox.js";
 import { hasPart } from "../platform/setup.js";
 import { checkOutbound, evaluationLimits, READ_DENY_REFUSED } from "./eval-limits.js";
 import { toolDependencyDirs, TOOLS_DIR as TOOLS } from "./guards.js";
+import { holdRunFiles } from "./held-run.js";
 import { heldWorkspace, userAccount } from "./isolation.js";
 import { REFERENCE_DIR, workspaceDir, workspaceFolderIn } from "./state.js";
 
@@ -75,10 +77,11 @@ export const TEAM_SANDBOX_REFUSED = "This computer cannot hold a team's run in a
  * and SCF_USER_SANDBOX say, also for an admin; `default` runs follow `sandboxedRun` exactly.
  */
 export function runSandbox(run: { owner?: string; workspace?: string }, config: Pick<Config, "sandbox">, available: () => boolean = sandboxAvailable): "on" | "off" | { refused: string } {
-  // on Linux a team's run needs port rules for its network, which bubblewrap cannot give (only the real check, not a test's `available`)
   if (heldWorkspace(run.workspace)) {
     if (!available()) return { refused: available === sandboxAvailable ? withSandboxProblem(TEAM_SANDBOX_REFUSED) : TEAM_SANDBOX_REFUSED };
-    return available === sandboxAvailable && process.platform === "linux" ? { refused: LINUX_TEAM_REFUSED } : "on";
+    // on Linux a team's step needs a network namespace and a seccomp filter too (only the real check, not a test's `available`)
+    const why = available === sandboxAvailable && process.platform === "linux" ? linuxTeamProblem() : undefined;
+    return why ? { refused: linuxTeamRefused(why) } : "on";
   }
   return sandboxedRun(run.owner, config, available);
 }
@@ -123,7 +126,7 @@ export interface SandboxPaths {
   /** When set, the only outbound TCP: `*:<port>` or `localhost:<port>`. */
   outbound?: string[];
   /** A team's step (#785): all outbound IP is denied except the proxy port and the ports of a local model endpoint, on localhost. An evaluation limit narrows it. */
-  network?: { proxyPort?: number; localPorts: number[] };
+  network?: { proxyPort?: number; localPorts: number[]; bridge?: Pick<NetBridge, "dir" | "ports" | "filter"> };
   /** Localhost TCP ports of the engine's own services for this step (the scanner launch, #1352): allowed whatever the network rules say. */
   enginePorts?: number[];
   /** The one mirror folder of this step (`<data>/mirrors/<owner>/<name>/<id>`): read and write. No other mirror is named (#1325). */
@@ -315,6 +318,50 @@ export function stepProfile(paths: SandboxPaths, real: Real = realpathSync): str
   return process.platform === "linux" ? linuxProfile(paths, real) : sandboxProfile(paths, real);
 }
 
+/**
+ * The ports a team's step may use on this computer: the proxy and a local model (narrowed by an evaluation limit, like the
+ * macOS rules) and the engine's own services.
+ */
+export function teamPorts(paths: Pick<SandboxPaths, "network" | "outbound" | "enginePorts">): BridgePort[] {
+  const net = paths.network;
+  if (!net) return [];
+  const open = (p: number) => !paths.outbound || paths.outbound.includes(`localhost:${p}`);
+  const out = new Map<number, readonly string[]>();
+  for (const p of net.localPorts) if (open(p)) out.set(p, ["127.0.0.1", "::1"]);
+  for (const p of [...(net.proxyPort ? [net.proxyPort].filter(open) : []), ...(paths.enginePorts ?? [])]) out.set(p, ["127.0.0.1"]);
+  return [...out].map(([port, hosts]) => ({ port, hosts }));
+}
+
+export interface StepSandbox {
+  /** The paths to make the profile from. */
+  paths: SandboxPaths;
+  /** Call when the step's processes are gone. Gives the names of server files the step made, which were removed. */
+  close(): Promise<string[]>;
+}
+
+/**
+ * What one sandboxed step needs beside its profile. macOS: nothing. Linux: the run's server files are guarded
+ * (held-run.ts), and a team's step gets the bridge to the ports it may use (linux-net.ts).
+ */
+export async function openStepSandbox(paths: SandboxPaths, platform: NodeJS.Platform = process.platform): Promise<StepSandbox> {
+  if (platform !== "linux") return { paths, close: async () => [] };
+  const ports = teamPorts(paths);
+  const low = ports.find((p) => p.port < 1024);
+  if (low) throw new Error(`a team's step on Linux cannot use a service on port ${low.port}: only ports from 1024 can be passed into its sandbox`);
+  const bridge = paths.network ? await startNetBridge(ports) : undefined;
+  const release = holdRunFiles(paths.runDir, paths.lockDir, paths.data);
+  return {
+    paths: bridge ? { ...paths, network: { ...paths.network!, bridge } } : paths,
+    close: async () => {
+      await bridge?.close();
+      return release();
+    },
+  };
+}
+
+/** The log line for server files a step made. */
+export const removedLine = (names: readonly string[]): string => `the step made ${names.join(", ")}, which only the Foundry writes: removed`;
+
 /** Where `name` is on the PATH (for the profile: its folder may be readable). */
 function onPath(name: string, path = process.env.PATH ?? ""): string | undefined {
   for (const d of path.split(delimiter)) {
@@ -441,6 +488,8 @@ export function workspaceSlotsDir(runsDir: string | undefined, ws: string): { ro
   const rd = runsDir ?? join(data, "runs");
   mkdirSync(join(data, "test-slots", "workspaces", ws), { recursive: true });
   mkdirSync(join(data, "test-slots", "large"), { recursive: true });
+  // Linux: a team's step may write the slot folders but not the governor's files beside them, so they have a folder of their own (tools/test-slot)
+  if (process.platform === "linux") for (const d of [["shared"], ["large", "shared"]]) mkdirSync(join(data, "test-slots", ...d), { recursive: true });
   return { root: realpathSync(join(data, "test-slots")), workspace: ws, link: join(workspaceDir(rd, ws), "test-slots") };
 }
 

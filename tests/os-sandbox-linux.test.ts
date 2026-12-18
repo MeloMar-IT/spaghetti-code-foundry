@@ -103,7 +103,7 @@ describe("bwrapArgs", () => {
     for (const w of [`${R}/home`, `${R}/tmp`, `${R}/requests`, `${R}/push`]) expect(u).toContain(`--bind-try ${w} ${w}`);
   });
 
-  it("refuses rules of network ports, which need a network namespace of their own", () => {
+  it("refuses a network rule without the bridge of openStepSandbox, and port rules outside a team's run", () => {
     expect(() => bwrapArgs({ ...base, network: { proxyPort: 3128, localPorts: [] } }, same, sys)).toThrow(LINUX_NETWORK_RULES);
     expect(() => bwrapArgs({ ...base, outbound: ["*:443"] }, same, sys)).toThrow(LINUX_NETWORK_RULES);
   });
@@ -155,7 +155,7 @@ describe("a team's run and the setup check on Linux", () => {
     expect(withSandboxProblem("Refused.", "darwin", () => ({ problem: USERNS_OFF }))).toBe("Refused.");
   });
 
-  it("a team's run is refused on Linux by the real check; a test's own `available` is still asked", () => {
+  it("a test's own `available` is asked for a team's run, without a trial of this computer", () => {
     const r = runSandbox({ workspace: "team-a" }, { sandbox: { user_runs: "on", user_read: [] } }, () => true);
     expect(r).toBe("on");
   });

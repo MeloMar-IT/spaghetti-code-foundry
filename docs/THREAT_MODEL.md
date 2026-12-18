@@ -14,7 +14,7 @@ covered by pattern search only, not read line by line.
 - **Another machine on the network.** Can reach the server's port if the server listens beyond
   localhost.
 
-**Read this first.** Shell steps and agent steps of a user's run are held by a macOS sandbox profile (#304, #305). SR-O1 is fixed in #302. A step cannot read the Mac account's files, the Keychain or the agent login, and agent steps sign in by a token variable of the server only. This holds on macOS (`sandbox-exec`, a deprecated tool) and on Linux (`bubblewrap`, #1236; a team's run is not started there yet), with `sandbox.user_runs: required` (default). With `sandbox.user_runs: off` (or `SCF_USER_SANDBOX=off`) nothing is held, and an admin's run is never held. The limits that remain are under "OS sandbox for steps of a user's run". Still give a user account only to people you trust with the token the server sets for the agents.
+**Read this first.** Shell steps and agent steps of a user's run are held by a macOS sandbox profile (#304, #305). SR-O1 is fixed in #302. A step cannot read the Mac account's files, the Keychain or the agent login, and agent steps sign in by a token variable of the server only. This holds on macOS (`sandbox-exec`, a deprecated tool) and on Linux (`bubblewrap`, #1236), with `sandbox.user_runs: required` (default). With `sandbox.user_runs: off` (or `SCF_USER_SANDBOX=off`) nothing is held, and an admin's run is never held. The limits that remain are under "OS sandbox for steps of a user's run". Still give a user account only to people you trust with the token the server sets for the agents.
 
 ## User isolation
 
@@ -56,7 +56,8 @@ Every shell step and every Claude or Codex step of a user's run starts under `/u
 - **Area locks:** a running run has a marker in the lock folder, so `tools/area-lock` need not read other runs' `run.json`.
 
 **Limits.**
-- macOS and Linux only (on Linux `bwrap` shares the host network and its abstract Unix sockets, and cannot protect a server-written file that does not exist when the step starts). Where no sandbox works, a user's run is refused (or, with the setting off, not held). `sandbox-exec` is marked deprecated by Apple.
+- macOS and Linux only. Where no sandbox works, a user's run is refused (or, with the setting off, not held); a team's run is always refused. `sandbox-exec` is marked deprecated by Apple.
+- On Linux, outside a team's run, `bwrap` shares the host network and its abstract Unix sockets.
 - The lock folder and the hooks folder (`hooks/allow/<token>`) are readable by every user's run.
 - `ssh` can still be called, but without keys.
 - The token is visible to the agent's shell tool, which can send it over the open network.
@@ -66,6 +67,11 @@ Every shell step and every Claude or Codex step of a user's run starts under `/u
 - The network is open: a step can send what it may read to any host.
 - Profiles do not nest: `sandbox-exec` started inside a sandboxed step fails.
 - With the setting off, and for admin runs, nothing is held. The one exception is the read-only copies of reference repositories, held by file modes and checked before each agent step (see "Reference repositories").
+
+**A team's run on Linux.** The file rules are the mounts above; the userRead folders stay closed.
+- **Network:** a namespace of its own. Reachable are only the step's proxy (which allows the listed hosts and no private address), a local model and the engine's scanner launch, each through a Unix socket that only this step has mounted. No other port of the machine, no outside address, no UDP, no DNS (macOS lets a step ask the name resolver) and no abstract Unix socket. `AF_VSOCK`, `io_uring`, the kernel keyring and `TIOCSTI` are refused by a seccomp filter. A step's own nested user namespace gives it no way into the machine's network.
+- **Server files:** `run.json` is written in place while a step works. What only the server makes and was not there when a step started is removed when the step ends (or before the run goes on, after a crash). Until then the step's own run can show it, for example in the UI; macOS refuses the write. The server does not read it for a step: `parallel` steps of a team's run go one after another.
+- **Not the same as macOS:** the step sees the names (not the content) of the folders above the mounted ones; another process of the server's account that replaces `run.json` by rename during a step would drop its protection until the server writes it again. The bridge and filter are tested on arm64 in a container and on x64 by CI; the real `claude` and `codex` were not run in them.
 
 ## Credential leakage (to agents, logs, other users)
 

@@ -51,6 +51,7 @@ import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-ima
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
 import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
@@ -540,6 +541,8 @@ async function drive(
     const pluginBefore = await runBeforeStop(summary, log);
     if (pluginBefore) return finish(summary, opts, config, { outcome: "stopped", reason: pluginBefore, next: resume?.startAt ?? summary.state.next, lastOutput: "" });
   }
+  // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
+  sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
   const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
