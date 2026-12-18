@@ -4,6 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSy
 import { basename, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "../config.js";
+import { CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { engineHooksDir } from "../engine/guards.js";
 import { heldWorkspace } from "../engine/isolation.js";
 import { packageCacheEnv } from "../engine/os-sandbox.js";
@@ -12,6 +13,7 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { proxyEnv } from "../engine/egress.js";
 import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS, GITHUB_BOX } from "./args.js";
 import { containerRequest } from "./client.js";
+import { CONTEXT_IN_CONTAINER } from "./context-files.js";
 import { giveRunFiles, loadState, prepareRunFiles, takeRunFiles, type RunFilesState } from "./run-files.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
@@ -409,6 +411,8 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
       // the run folder is the files folder in the container (#1522); the workspace above is the longer path and wins
       ...hosts(runDir).flatMap((host) => [
         { host, target: MOUNTS.files.target },
+        // the context files are copied into the read-only request folder (#1574)
+        { host: join(host, CONTEXT_SOURCES_DIR), target: CONTEXT_IN_CONTAINER },
         // flows name two folders of the data folder from the run folder; a container has its own, gone with it
         { host: `${host}/../../test-slots`, target: "/tmp/scf-test-slots" },
         { host: `${host}/../../tested-v2`, target: "/tmp/scf-tested" },

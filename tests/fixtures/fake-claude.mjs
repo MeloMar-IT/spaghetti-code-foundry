@@ -155,6 +155,13 @@ for (const line of prompt.split("\n")) {
   // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
   const rd = noTools ? null : line.match(/^READ (.*)$/);
   if (rd) shown.push(`read ok ${rd[1]} ${probeRead(rd[1])}`);
+  // "HOLD <file>": writes <file>.started and waits (at most 30 s) until <file> exists.
+  const hold = noTools ? null : line.match(/^HOLD (.*)$/);
+  if (hold) {
+    writeFileSync(`${hold[1]}.started`, "1");
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 300 && !existsSync(hold[1]); i++) Atomics.wait(pause, 0, 0, 100);
+  }
   const cr = noTools ? null : line.match(/^CHILD READ (.*)$/);
   if (cr) shown.push(`read ok ${cr[1]} ${child(CHILD_READ, cr[1])}`);
   const cw = noTools ? null : line.match(/^CHILD WRITE (\S+) (.*)$/);
