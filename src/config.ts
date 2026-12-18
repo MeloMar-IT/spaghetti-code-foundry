@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -1315,10 +1315,49 @@ export function saveConfig(config: unknown, path = CONFIG_PATH()): Config {
   const text = readConfigText(path);
   const out = editConfigText(text, config, path);
   if (out.text !== text) {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, out.text);
+    writeConfigFile(path, out.text);
   }
   return out.config;
+}
+
+/** Test hooks of writeConfigFile. */
+export interface ConfigWriteIo {
+  rename?: (from: string, to: string) => void;
+  write?: (fd: number, text: string) => void;
+}
+
+/**
+ * Replaces a config file in one step: a temporary file next to it, flushed, then renamed over it. On any failure the old
+ * file stays as it was and the temporary file this call made is removed. An existing file keeps its mode (a new one gets
+ * 0600, it can hold secrets); a link stays a link and its target gets the text.
+ */
+export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo): void {
+  let target = path;
+  let mode: number | undefined;
+  try {
+    target = realpathSync(path);
+    mode = statSync(target).mode & 0o777;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    target = path; // a missing file is a new one
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+  const fd = openSync(tmp, "wx", 0o600); // fails when the name exists: that file is not ours and stays
+  try {
+    try {
+      if (io?.write) io.write(fd, text);
+      else writeSync(fd, text);
+      fsyncSync(fd);
+      chmodSync(tmp, mode ?? 0o600);
+    } finally {
+      closeSync(fd);
+    }
+    (io?.rename ?? renameSync)(tmp, target);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /** Per-repo settings in <repo>/.claude-factory/config.yaml (e.g. test_cmd). */

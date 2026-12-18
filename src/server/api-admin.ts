@@ -9,11 +9,9 @@ import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js
 import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import { KeyError } from "../credentials/keychain.js";
 import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
-import { CONFIG_PATH, ConfigSchema, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
+import { CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
 import { listEvalReports } from "../evals.js";
@@ -62,10 +60,7 @@ export const AUDIT_REQUIRED_FAILED = "the settings were not saved: the audit log
  */
 function writeConfig(ctx: Parameters<Route>[0], by: string, text: string, changes: SettingChange[]): string[] {
   const required = changes.filter((c) => AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c));
-  const write = () => {
-    mkdirSync(dirname(CONFIG_PATH()), { recursive: true });
-    writeFileSync(CONFIG_PATH(), text);
-  };
+  const write = () => writeConfigFile(CONFIG_PATH(), text);
   if (!required.length) {
     write();
     return changes.map((c) => changeDetail(c));
