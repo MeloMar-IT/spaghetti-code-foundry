@@ -81,7 +81,7 @@ describe("install.sh", () => {
   it("--run-containers adds the host side and the overlay file", () => {
     const r = sh(["--mode", "docker", "--run-containers", "--dry-run", "--dir", "/nonexistent/scf", "--data", "/nonexistent/data", "--bin-dir", "/nonexistent/bin"], { ...DOCKER, ...NODE });
     expect(r.code).toBe(0);
-    for (const s of ["containers.runs: on", "images build", "containers --tcp 127.0.0.1:4780", "SCF_DATA, SCF_UID, SCF_GID", "-f compose.yaml -f compose.containers.yaml up -d --build"]) expect(r.out, s).toContain(s);
+    for (const s of ["containers.runs: on", "images build", "containers install --tcp", "SCF_DATA, SCF_UID, SCF_GID", "-f compose.yaml -f compose.containers.yaml up -d --build"]) expect(r.out, s).toContain(s);
   });
 
   it("a dry run of the host install links scf where it is told, and never uses sudo", () => {

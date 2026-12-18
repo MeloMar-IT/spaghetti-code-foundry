@@ -286,7 +286,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     unchecked: needed.filter((i) => i.state === "unknown").length,
     checkedAt: (o.now ?? new Date()).toISOString(),
     imageTools: imageToolReport(platform, o.path ?? process.env.PATH),
-    parts: setupParts(platform),
+    parts: setupParts(platform, inContainer(o.env ?? process.env)),
     container: inContainer(o.env ?? process.env),
   };
 }
@@ -317,7 +317,7 @@ export function setupText(r: SetupReport, o: { simple: boolean }): string {
     const where = setupName(r.platform);
     lines.push(`This computer: ${where}${r.container ? " (in a container)" : ""}`);
     for (const p of r.parts) {
-      lines.push(p.level === "full" ? `✔ ${p.name}: ${p.how}` : p.level === "partial" ? `✔ ${p.name} (partly): ${p.how}` : `✘ ${p.name}: not on ${where}: ${p.how}`);
+      lines.push(p.notNeeded ? `– ${p.name}: not used in a container: ${p.how}` : p.level === "full" ? `✔ ${p.name}: ${p.how}` : p.level === "partial" ? `✔ ${p.name} (partly): ${p.how}` : `✘ ${p.name}: not on ${where}: ${p.how}`);
     }
     lines.push("");
   }

@@ -167,6 +167,7 @@ Usage:
                                                  board, find, repos, settings, providers, monitor, flows, blocks, users,
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
+  scf containers install [--tcp host:port] | uninstall  Keep the container service running across restarts (launchd or systemd)
   scf containers [--tcp host:port]                Start the container service (the only part that talks to Docker; runs use it when containers.runs is on); --tcp also listens for a Foundry in a container
   scf images build [--from-source]              Build the local run image (the published base, or with --from-source the base built from this code, plus Claude Code at this release's version); never pushed
   scf analyst run|report|install|uninstall|status|auto on|off|reset
