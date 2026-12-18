@@ -6716,7 +6716,7 @@ it; paused runs continue the next day. An admin can also set a daily budget per 
 
 **Skills** — the Skills card (after **Safety**) changes the skill folders, the sources and the limits without editing `config.yaml`. It has one control for each `skills.*` setting: the sources, the catalogue, the selection, the review checks, the skills that cannot be used, and the group **Tools a skill may ask for** (shell, network, file access, and what to do when a tool is not available), and the group **Skill source checks** (the catalogue clone for the scheduled checks and how often the server looks; see [Let the server run it](#let-the-server-run-it)). **Approved releases** (`skills.releases.approved`) is a row editor: each row has a catalogue, a version and a digest; **Remove** deletes a row and **Add a row** adds one (at most 50). Empty rows and fields are left out, and a row problem from the server is shown at its row, for example "Row 1, digest: …". Each control's hint gives the default; changes take effect when a run starts or resumes. Before a save, a change that lowers safety asks first in a dialog that names each risk, and **Cancel** saves nothing. The risky changes are: turning on **repository** skills or **unreleased** releases, adding a folder to **roots**, setting an unresolved case to `warn` (a skill that is unknown, not installed, not from an approved release, in conflict or too large no longer stops a run), removing a term from the high-risk list, turning on **network** access for skills, setting a missing tool to `degrade` (a run continues without a tool a skill asked for), and setting or changing the folder of **Catalogue clone for source checks** (the server then commits, pushes branches and opens pull requests there). Turning a risky value back off, or removing a folder, asks nothing. The dialog exists because those settings let skills the approved catalogue does not vouch for reach the agents, or let a run continue past a skill it should stop for. If the server cannot describe the skills settings, the card says so and a save keeps them unchanged. When the server refuses a save, each skills problem is shown under the control it belongs to (for a list, at its line, for example "Line 2: …"); a problem outside the skills settings stays in the banner at the top. A successful save clears all of these messages. Stored as `skills` in `config.yaml`.
 
-**Notifications** — macOS notifications and a Slack webhook tell you only when something new
+**Notifications** — desktop notifications and a Slack webhook tell you only when something new
 lands under **Needs you** on **Today** (a question, a risky plan or split, a release pull request, a failure, a
 watcher error). Nothing is sent for progress. A run that succeeds is told only if you switch on
 "Also notify when a run succeeds" (off by default; runs that finished before you switched it on are
@@ -6751,7 +6751,7 @@ No notification and no `notify.command` is sent for a run whose issue is known t
   messages always carry an "Open" link.
 - **Links:** the links in these messages open the Foundry at the address set as **Public address**
   (`server.public_url`, in the **Network** section of Settings), so they work from another device. Unset,
-  they use this Mac's local address.
+  they use this computer's local address.
 - **Command:** your own command still runs for every finished run, as before, for the outcomes
   you tick ("Run the command when a run is:"), with `FACTORY_STATUS`, `FACTORY_RUN_ID`,
   `FACTORY_FLOW` and `FACTORY_MESSAGE` set.
@@ -13274,7 +13274,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `server.listen` | **Listen on:** The address the server answers on: 127.0.0.1 or ::1 for this computer only, 0.0.0.0 or :: for all networks. | `127.0.0.1` | `127.0.0.1`, `::1`, `0.0.0.0` or `::` | after a restart | Settings |
 | `server.allowed_hosts` | **Allowed host names:** Host names, besides localhost, that people may type to reach this page. | none | list | at once | Settings |
 | `server.allow_insecure_http` | **Allow plain HTTP:** Accept other computers over plain HTTP, which sends passwords and cookies unencrypted. | `false` | `true` or `false` | at once | Settings |
-| `server.public_url` | **Public address:** The https address of this server for links in notifications and in the Foundry's issue comments; empty uses this Mac's local address. | not set | text | at once | Settings |
+| `server.public_url` | **Public address:** The https address of this server for links in notifications and in the Foundry's issue comments; empty uses this computer's local address. | not set | text | at once | Settings |
 | `server.memory_limit_mb` | **Memory limit (MB):** When the server's memory stays above this, it restarts at the next safe moment and the monitor files one bug story with the samples; 0 turns this off. | `2048` | whole number from 0 to 1048576 | at once | Settings |
 
 ### Settings: general
@@ -13402,7 +13402,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `notify.macos` | **macOS notifications:** Show a macOS notification when something waits for you. | `true` | `true` or `false` | at once | Settings |
+| `notify.macos` | **Desktop notifications:** Show a desktop notification on this computer (macOS, or Linux with notify-send) when something waits for you. | `true` | `true` or `false` | at once | Settings |
 | `notify.slack_webhook` | **Slack webhook:** The Slack address that gets the same notifications; it is never shown. | not set | text | at once | Settings |
 | `notify.command` | **Command:** A shell command run when a run ends, with $FACTORY\_STATUS, $FACTORY\_RUN\_ID and $FACTORY\_MESSAGE set. | not set | text | when a run starts or resumes | Settings |
 | `notify.on` | **Run the command when a run is:** The run outcomes that run the command. | `succeeded`, `failed`, `stopped`, `waiting` | list | when a run starts or resumes | Settings |
