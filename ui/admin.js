@@ -97,7 +97,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const conc = input(String(c.concurrency), { type: "number", min: 1 });
   const bugShare = input(String(c.bug_slots_percent ?? 33), { type: "number", min: 1, max: 100 });
   const protectedB = input(c.protected_branches.join(", "), { class: "mono" });
-  const macos = check(c.notify.macos, "macOS notifications");
+  const macos = check(c.notify.macos, "Desktop notifications");
   let hookSet = c.notify.slack_webhook_set === true;
   const slack = input("", { class: "mono", placeholder: "https://hooks.slack.com/services/…", autocomplete: "off" });
   const slackState = h("span", {}, hookSet ? "set" : "not set");

@@ -289,6 +289,10 @@ describe("containerRunRefusal", () => {
 
   it("refuses a team's run, a held workspace, inplace and worktree flows, and a folder outside the workspace", () => {
     expect(containerRunRefusal({ ...ok("/r/a"), workspace: "team1" } as never)).toMatch(/team/);
+    // in a Foundry in Docker, switching run containers off would not help, so the message must not say so
+    const inDocker = containerRunRefusal({ ...ok("/r/a"), workspace: "team1" } as never, true);
+    expect(inDocker).toMatch(/Docker/);
+    expect(inDocker).not.toMatch(/containers\.runs/);
     expect(containerRunRefusal({ ...ok("/r/a"), flowDef: { workspace: "inplace" } } as never)).toMatch(/"inplace"/);
     expect(containerRunRefusal({ ...ok("/r/a"), flowDef: { workspace: "worktree" } } as never)).toMatch(/"worktree"/);
     expect(containerRunRefusal({ ...ok("/r/a"), workdir: "/somewhere/else" } as never)).toMatch(/not inside its workspace/);
