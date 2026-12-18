@@ -15,7 +15,7 @@ import { markAutoDemotions, runAutoDemotions } from "../governance/auto-demote.j
 import { appendLiveLog } from "../engine/state.js";
 import { allLockRoots } from "../engine/running.js";
 import { detectAll, repairBlind } from "./blind.js";
-import { mergeKeepingUnknown, redReader, type RedUnsure } from "./branch-red.js";
+import { mergeKeepingUnknown, redReader, redStoryRuns, type RedUnsure } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
 import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
@@ -42,7 +42,7 @@ import { collectTestTimes, readTestTimesFile, type TestTimeSample } from "./test
 import { unlistedCandidates, UnlistedTracker, type RunState } from "./unlisted.js";
 
 export interface MonitorDeps {
-  scheduler: Pick<Scheduler, "briefs" | "get" | "queue"> & Partial<Pick<Scheduler, "briefsAsync" | "lastStart">>;
+  scheduler: Pick<Scheduler, "briefs" | "get" | "queue"> & Partial<Pick<Scheduler, "briefsAsync" | "lastStart" | "unreadableRunSince">>;
   /** The other watchers with their status. */
   watchers: () => { cfg: WatcherConfig; status: WatcherStatus; issues?: TrackedIssue[] }[];
   /** Set while the server waits to restart. */
@@ -388,6 +388,9 @@ export class Monitor {
     // A queued story job is not looked at either; the active jobs stay, they fill the slots.
     const noStories = (q: typeof queue) => ({ ...q, pending: q.pending.filter((p) => !isStoryRun({ githubRepo: p.githubRepo, issue: p.issue }, stories)) });
     const queueNow = () => noStories(this.d.scheduler.queue());
+    const baseReds = this.readReds("red base branch state", this.d.incidents?.baseReds);
+    const ciReds = this.readReds("GitHub CI state", this.d.incidents?.ciReds);
+    const fixRuns = redStoryRuns({ baseReds, ciReds }, briefs, queue, (dir) => this.d.scheduler.get(dir), (since) => this.d.scheduler.unreadableRunSince?.(since) === true);
     const input: DetectorInput = {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
@@ -396,7 +399,7 @@ export class Monitor {
       update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
-      baseReds: this.readReds("red base branch state", this.d.incidents?.baseReds), ciReds: this.readReds("GitHub CI state", this.d.incidents?.ciReds),
+      baseReds, ciReds, fixRuns,
       botPrs: this.d.botPrs?.(),
       errorBudgets: await Promise.resolve(this.d.errorBudgets?.()).catch(() => undefined), // no answer: nothing is judged, and nothing is closed
     };
@@ -417,7 +420,7 @@ export class Monitor {
       ...errorBudgetResolved(stored.findings, input.errorBudgets, this.d.budgetRepos?.() ?? new Set(seen.watchers.filter((w) => w.cfg.enabled && w.cfg.source === "issues").map((w) => w.cfg.github_repo.toLowerCase())), start),
     ]);
     const unsure = this.d.incidents?.redUnsure;
-    const reds = { baseReds: input.baseReds, ciReds: input.ciReds, ...(unsure ? { unsure: (...a: Parameters<RedUnsure>) => unsure(...a, start) } : {}) };
+    const reds = { baseReds: input.baseReds, ciReds: input.ciReds, fixRuns: input.fixRuns, ...(unsure ? { unsure: (...a: Parameters<RedUnsure>) => unsure(...a, start) } : {}) };
     const merged = mergeKeepingUnknown(stored.findings, keptSeverity(found, stored.findings, input.errorBudgets), reds, start, resolved);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.

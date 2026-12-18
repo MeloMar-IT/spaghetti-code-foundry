@@ -62,7 +62,7 @@ function readFile(file: string): RedFile {
   return { version: 1, repos: {} };
 }
 
-export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string }
+export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string; fix?: number }
 
 /** A state that `liveReds` lists: not cleared, with a commit, a list of failing tests and a valid time. */
 const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since));
@@ -79,7 +79,7 @@ export function liveReds(file: string): LiveRed[] {
   const j = JSON.parse(text) as RedFile;
   if (!j || j.version !== 1 || !j.repos || typeof j.repos !== "object") throw new Error("red-base.json is not a state file of version 1");
   return Object.entries(j.repos).flatMap(([repo, branches]) => Object.entries(branches ?? {}).flatMap(([branch, s]) =>
-    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}) }] : []));
+    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}), ...(s.fix && Number.isInteger(s.fix.issue) && s.fix.issue > 0 ? { fix: s.fix.issue } : {}) }] : []));
 }
 
 /** A stored state that is not cleared and that `liveReds` does not list (a damaged entry) cannot say the branch is green. A valid red state can. */
