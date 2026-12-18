@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
 import { AGENT_STDERR_KEEP } from "./output-tail.js";
@@ -35,7 +35,7 @@ export interface CodexRunOptions {
   logFile: string;
   codexBin?: string;
   model?: string;
-  /** ollama | lmstudio: run on a local model instead of OpenAI. */
+  /** ollama | lmstudio: run on a local model instead of OpenAI. Multi-agent, apps and plugins are then off, and the personal config.toml is skipped (see `ignoreUserConfig`). */
   localProvider?: string;
   /** Base URL of the local provider, if not the default port. */
   localBaseUrl?: string;
@@ -64,7 +64,7 @@ export interface CodexRunOptions {
   reviewer?: boolean;
   /** Put the agent note in `<instructions>` (an isolated session). */
   agentNote?: boolean;
-  /** Skip the personal config.toml. Unset: only a reviewer does. false: not even a reviewer (boxed, private folder, CLI without the flag). */
+  /** Skip the personal config.toml. Unset: only a reviewer does, and a local model when the CLI can. false: not even those (boxed, private folder, CLI without the flag). */
   ignoreUserConfig?: boolean;
   /** A clean Codex folder: no MCP servers and no hooks, whatever a config says. */
   clean?: boolean;
@@ -81,28 +81,76 @@ export const CODEX_AGENT_NOTE = [
   "If the prompt holds a <foundry-skills> block, those are the skills selected for this run; follow them.",
 ].join("\n");
 
-const FLAGS_TTL_MS = 10 * 60_000;
-const flagsCache = new Map<string, { at: number; flags: ReadonlySet<string> }>();
+const CHECK_TTL_MS = 10 * 60_000;
+const CHECK_TIMEOUT_MS = 5_000;
+
+/** Runs the CLI for a check and gives what it printed. */
+type CheckRun = (bin: string, args: string[]) => string | Promise<string>;
+/** The promise is cached, so calls that run at the same time share one process. */
+type CheckCache<T> = Map<string, { at: number; value: Promise<T> }>;
+
+const flagsCache: CheckCache<ReadonlySet<string>> = new Map();
+const featuresCache: CheckCache<string> = new Map();
+
+const runCheck: CheckRun = (bin, args) =>
+  new Promise<string>((done, fail) => {
+    const child = execFile(bin, args, { encoding: "utf8", timeout: CHECK_TIMEOUT_MS, killSignal: "SIGKILL" }, (err, stdout) => (err ? fail(err) : done(stdout)));
+    child.stdin?.end();
+  });
+
+function cachedCheck<T>(cache: CheckCache<T>, key: string, now: number, make: () => Promise<T>): Promise<T> {
+  const hit = cache.get(key);
+  if (hit && now - hit.at < CHECK_TTL_MS) return hit.value;
+  const value = make();
+  cache.set(key, { at: now, value });
+  return value;
+}
 
 /** The options `codex exec` (or `codex exec resume`) lists in its help; empty when the help cannot be read. Cached per program and form for 10 minutes. */
-export function codexExecFlags(bin: string, o: { resume?: boolean; now?: number; run?: (bin: string, args: string[]) => string } = {}): ReadonlySet<string> {
-  const key = `${bin}\n${o.resume ? "resume" : "new"}`;
-  const now = o.now ?? Date.now();
-  const hit = flagsCache.get(key);
-  if (hit && now - hit.at < FLAGS_TTL_MS) return hit.flags;
-  const run = o.run ?? ((b: string, a: string[]) => execFileSync(b, a, { encoding: "utf8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] }));
-  let flags: ReadonlySet<string>;
-  try {
-    flags = new Set(run(bin, o.resume ? ["exec", "resume", "--help"] : ["exec", "--help"]).match(/--[a-z][a-z-]+/g) ?? []);
-  } catch {
-    flags = new Set();
-  }
-  flagsCache.set(key, { at: now, flags });
-  return flags;
+export function codexExecFlags(bin: string, o?: { resume?: boolean; now?: number; run?: CheckRun }): Promise<ReadonlySet<string>> {
+  const run = o?.run ?? runCheck;
+  return cachedCheck(flagsCache, `${bin}\n${o?.resume ? "resume" : "new"}`, o?.now ?? Date.now(), async () => {
+    try {
+      const help = await run(bin, o?.resume ? ["exec", "resume", "--help"] : ["exec", "--help"]);
+      return new Set(help.match(/--[a-z][a-z-]+/g) ?? []);
+    } catch {
+      return new Set<string>(); // no help: assume the CLI has no optional flags
+    }
+  });
+}
+
+/** Does `codex features list` name this feature? False when the list cannot be read. Cached per program for 10 minutes. */
+export async function codexHasFeature(bin: string, name: string, o?: { now?: number; run?: CheckRun }): Promise<boolean> {
+  const run = o?.run ?? runCheck;
+  const list = await cachedCheck(featuresCache, bin, o?.now ?? Date.now(), async () => {
+    try {
+      return await run(bin, ["features", "list"]);
+    } catch {
+      return ""; // no list: assume the CLI does not know the feature
+    }
+  });
+  return list.split("\n").some((line) => line.trim().split(/\s+/)[0] === name);
 }
 
 export function resetCodexFlagsCache(): void {
   flagsCache.clear();
+  featuresCache.clear();
+}
+
+/** What the CLI can do for a session on a local model. */
+export interface CodexLocalSupport {
+  /** `--disable multi_agent` is accepted. */
+  disable: boolean;
+  /** `--ignore-user-config` is accepted. */
+  ignoreConfig: boolean;
+}
+
+/** Asks the CLI on this computer. A run container has another CLI, so nothing is asked and nothing is assumed. */
+export async function codexLocalSupport(bin: string, o: { resume?: boolean; container?: boolean; run?: CheckRun }): Promise<CodexLocalSupport> {
+  if (o.container) return { disable: false, ignoreConfig: false };
+  const flags = await codexExecFlags(bin, { resume: o.resume, run: o.run });
+  const disable = flags.has("--disable") && (await codexHasFeature(bin, "multi_agent", { run: o.run }));
+  return { disable, ignoreConfig: flags.has("--ignore-user-config") };
 }
 
 export interface CodexRunResult {
@@ -146,18 +194,25 @@ interface CodexEvent {
 
 const toml = (s: string) => JSON.stringify(s); // a JSON string is a valid TOML basic string
 
-export function buildCodexArgs(o: CodexRunOptions): string[] {
+export function buildCodexArgs(o: CodexRunOptions, cli?: CodexLocalSupport): string[] {
   const args = ["exec"];
   if (o.resumeSessionId) args.push("resume");
   args.push("--json", "--skip-git-repo-check");
-  if (o.ignoreUserConfig ?? o.reviewer) args.push("--ignore-user-config");
+  // a local model must not get the MCP servers of the personal config: `-c mcp_servers={}` is merged with them, not put in their place
+  const skipForLocal = Boolean(o.localProvider) && o.ignoreUserConfig !== false && Boolean(cli?.ignoreConfig);
+  if ((o.ignoreUserConfig ?? o.reviewer) || skipForLocal) args.push("--ignore-user-config");
   args.push("-c", `sandbox_mode=${toml(o.sandbox)}`, "-c", `approval_policy=${toml("never")}`);
   if (o.reviewer || o.clean) args.push("-c", "mcp_servers={}", "-c", "features.codex_hooks=false");
   if (o.noNetwork && o.sandbox === "workspace-write") args.push("-c", "sandbox_workspace_write.network_access=false");
   if (o.writableRoots?.length && o.sandbox === "workspace-write") args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(o.writableRoots)}`);
   if (o.model) args.push("-m", o.model);
   if (o.effort) args.push("-c", `model_reasoning_effort=${toml(o.effort === "max" ? "xhigh" : o.effort)}`);
-  if (o.localProvider) args.push("-c", `model_provider=${toml(o.localProvider)}`);
+  if (o.localProvider) {
+    // local servers reject the `namespace` tools that multi-agent, MCP servers and apps add (plugins bring both)
+    args.push("-c", `model_provider=${toml(o.localProvider)}`, "-c", "features.apps=false", "-c", "features.plugins=false");
+    if (cli?.disable) args.push("--disable", "multi_agent");
+    else args.push("-c", "features.multi_agent=false");
+  }
   if (o.resumeSessionId) args.push(o.resumeSessionId);
   else args.push("-C", o.cwd, "--color", "never");
   args.push("-");
@@ -174,7 +229,6 @@ function describe(item: CodexItem): string | undefined {
   }
 }
 
-/** Run the OpenAI Codex CLI headlessly (`codex exec --json`). The prompt goes via stdin. */
 /**
  * A command of the session that the autonomy level refused (the pre-push hook or a tool printed the fixed sentence and
  * exited non-zero). Codex writes these results itself, so the engine reads them even where the session cannot write the
@@ -182,6 +236,7 @@ function describe(item: CodexItem): string | undefined {
  */
 const AUTONOMY_REFUSED_COMMAND = /autonomy \S+ does not allow (a push|a pull request); next step: promote the repository or flow/;
 
+/** Run the OpenAI Codex CLI headlessly (`codex exec --json`). The prompt goes via stdin. */
 export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
   const bin = o.codexBin ?? resolveCodexBin();
   const instructions = [o.agentNote ? CODEX_AGENT_NOTE : "", o.systemPrompt ?? ""].filter(Boolean).join("\n\n");
@@ -197,9 +252,18 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
   const env: NodeJS.ProcessEnv = { ...o.env, NO_COLOR: "1" };
   if (o.localProvider && o.localBaseUrl) env.CODEX_OSS_BASE_URL = `${o.localBaseUrl.replace(/\/$/, "")}/v1`;
 
+  let local: CodexLocalSupport | undefined;
+  if (o.localProvider) {
+    local = await codexLocalSupport(bin, { resume: Boolean(o.resumeSessionId), container: Boolean(o.container) });
+    // the checks are shared, so a cancel does not stop them; they end after a few seconds
+    if (o.signal?.aborted) return { ok: false, output: "", inputTokens, outputTokens, cachedInputTokens, error: "cancelled" };
+    o.onProgress?.(`local model: multi-agent, apps and plugins are off (${local.disable ? "--disable multi_agent" : "features.multi_agent=false"})`);
+    if (o.ignoreUserConfig !== false && !o.reviewer && !o.container && !local.ignoreConfig) o.onProgress?.("warning: this Codex cannot skip config.toml, so its MCP servers may load");
+  }
+
   let res;
   try {
-    res = await runProcess(bin, buildCodexArgs(o), {
+    res = await runProcess(bin, buildCodexArgs(o, local), {
       cwd: o.cwd,
       env,
       cleanEnv: o.cleanEnv,

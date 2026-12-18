@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
-import { lstatSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
@@ -12,13 +12,14 @@ import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
 import { factoryHome } from "../home.js";
 import { inContainer } from "../platform/setup.js";
-import { ContainerRefusal, type Listed, OBJECT_ID_RE, cpusUpdateArgs, containerImageArgs, imageInspectArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs, pauseArgs, unpauseArgs, GITHUB_BOX } from "./args.js";
+import { ContainerRefusal, type Listed, OBJECT_ID_RE, cpusUpdateArgs, containerImageArgs, imageInspectArgs, imageDepsLabelArgs, imagePullArgs, checkCacheMounts, checkRunMounts, checkToolsArgs, credentialsArgs, detailArgs, listArgs, logsArgs, parseListed, startArgs, statusArgs, stepCancelArgs, stepExecArgs, stopArgs, pauseArgs, unpauseArgs, GITHUB_BOX } from "./args.js";
 import { type KeptDockerExec, keeperFileOf } from "./kept-exec.js";
 import { acquireLock, clearStaleSocket, prepareFolder, removeOwnSocket, shelterForeignSocket, socketInode } from "./lock.js";
 import { NAME_ATTEMPTS, runNameParts, runNames } from "./names.js";
 import { type DockerCall, type RunState as NetworkRunState, findRunObjects, nameTaken, notFound, prepareRunNetwork, removeRunNetwork, sweepRunNetworks, undoPrepared } from "./network.js";
 import type { RegistryLookup } from "./npm-registry.js";
 import { sweepRunImages } from "./image-sweep.js";
+import { dependencyFolders, type DependencyFolder } from "./deps-volume.js";
 import { TOOLS_UNCHECKED, containerImageRefusal, imageMissingText, releaseVersion, runImageOf, storedRunImage, toolMissingText, versionMismatchText } from "./run-image.js";
 import { baseVerdict, imageAllowed, imageLabelsArgs, notAllowedText, notOnBaseText, pinNeedsAllow } from "./repo-run-image.js";
 import { PackageCache } from "./package-cache.js";
@@ -363,7 +364,7 @@ async function proxyState(o: ServiceOptions, st: ServiceState, proxy: Listed | u
   return PROXY_DOWN_STATES.has(status) ? "down" : "unknown";
 }
 
-async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string, requiredTools?: RunTool[], repoImage?: string): Promise<ContainerResponse> {
+async function start(o: ServiceOptions, st: ServiceState, runId: string, credentials?: RunCredential[], docker?: boolean, hosts?: string[], serverVersion?: string, requiredTools?: RunTool[], repoImage?: string, deps?: DependencyFolder[]): Promise<ContainerResponse> {
   const runDir = runDirOf(o.runsDir, runId);
   if (!runDir) return refuse("no such run");
   // the service is a process of its own: after an update it may be older than the server, and must not use another release's image
@@ -419,6 +420,10 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   const tools = mounts.find((m) => m.name === "tools");
   if (!tools) throw new ContainerRefusal("the tools mount is missing");
   if (!hosts || hosts.length === 0) o.log(`run ${runId}: no hosts were given, so the run's proxy allows nothing`);
+  // #1573: a request can only narrow the mounts: each folder must also pass the service's own file checks
+  const volumes = deps === undefined ? undefined : await depsMounts(o, st, chosen.image, join(runDir, "workspace"), deps);
+  if (volumes?.kind === "failed") return refuse("the dependency volumes of the run image could not be read; the run container is not started");
+  const mountedDeps = volumes?.kind === "ok" ? volumes.folders : undefined;
   const call = callOf(o, st);
   // the run's own network and its proxy, ready before the run container starts; a failure has removed what it made
   // the names are made from the run's own record; Docker may say that one is taken (another run or install with the same ending),
@@ -459,6 +464,7 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
       deadline,
       mounts,
       docker: docker === true,
+      ...(mountedDeps ? { deps: mountedDeps } : {}),
     });
     const r = await run(st, o, args, START_TIMEOUT_MS);
     if (r.code === 0 && !r.timedOut) {
@@ -499,8 +505,27 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   o.log(`started the container of run ${runId}${docker === true ? " with its own Docker" : ""}${credentials?.length ? ` with the credentials ${credentials.map((c) => c.id).join(", ")}` : ""}${requiredTools?.length ? `, checked ${requiredTools.join(", ")}` : ""}`);
   o.onEvent?.({ kind: "started", runId });
   // the image fields only for an engine that sent its version: older engines parse the answer strictly
-  if (usedId === undefined) return { ok: true, state: "running" };
-  return { ok: true, state: "running", image: { ref: chosen.ref, id: usedId, ...(chosen.repo ? { repo: true as const } : {}) }, ...(chosen.gone ? { imageGone: chosen.gone } : {}), ...(chosen.base ? { imageBase: chosen.base } : {}) };
+  const mounted = mountedDeps ? { deps: mountedDeps } : {};
+  if (usedId === undefined) return { ok: true, state: "running", ...mounted };
+  return { ok: true, state: "running", ...mounted, image: { ref: chosen.ref, id: usedId, ...(chosen.repo ? { repo: true as const } : {}) }, ...(chosen.gone ? { imageGone: chosen.gone } : {}), ...(chosen.base ? { imageBase: chosen.base } : {}) };
+}
+
+/**
+ * The dependency folders that get a volume (#1573). `unsupported`: the image has no label (an old base or a custom image), so it
+ * gets none and says nothing. `failed`: the label could not be read or holds another value; the start is refused, because a run
+ * must not go on without the volumes it had before (the engine would otherwise forget what they held).
+ */
+type DepsMounts = { kind: "ok"; folders: DependencyFolder[] } | { kind: "unsupported" } | { kind: "failed" };
+async function depsMounts(o: ServiceOptions, st: ServiceState, image: string, workspace: string, wanted: readonly DependencyFolder[]): Promise<DepsMounts> {
+  const r = await run(st, o, imageDepsLabelArgs(image), OP_TIMEOUT_MS);
+  // an image that is not on this computer yet is left to the pull of `docker run`: its label cannot be read, so no volumes
+  if (!r.timedOut && r.code !== 0 && r.stderr.includes("No such image")) return { kind: "unsupported" };
+  if (r.code !== 0 || r.timedOut) return { kind: "failed" };
+  const label = r.stdout.trim();
+  if (label === "") return { kind: "unsupported" };
+  if (label !== "1") return { kind: "failed" };
+  const allowed = dependencyFolders(workspace).folders;
+  return { kind: "ok", folders: wanted.filter((f) => allowed.includes(f) && existsSync(join(workspace, f))) };
 }
 
 /** The base version of a repository image, with the reference of the image it was read from (#1464). */
@@ -936,7 +961,7 @@ export async function handleRequest(raw: string, o: ServiceOptions, st: ServiceS
     case "image":
       return fetchStagedImage(o);
     case "start":
-      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools, req.repoImage));
+      return enqueue(st, req.runId, () => start(o, st, req.runId, req.credentials, req.docker, req.hosts, req.serverVersion, req.tools, req.repoImage, req.deps));
     case "stop":
       return enqueue(st, req.runId, () => stop(o, st, req.runId));
     case "github-start":

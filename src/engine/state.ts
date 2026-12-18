@@ -1,3 +1,4 @@
+import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir } from "./held-run.js";
@@ -232,6 +233,11 @@ export interface RunSummary {
   containerStarts?: { at: string; ms: number }[];
   /** #1462: the image of the first run container (name and Docker's image id). Later containers of the run use it while Docker has it. Absent on older runs. */
   containerImage?: { ref: string; id: string };
+  /**
+   * #1573: the dependency folders of the run container. `supported`: the run image can have them as volumes; `mounted`: which
+   * are volumes; `filled`: which had files once (never taken back); `pending`: which a new container still has to install.
+   */
+  containerDeps?: { supported: boolean; mounted: DependencyFolder[]; filled: DependencyFolder[]; pending?: DependencyFolder[] };
   /** Set only while a run that a restart interrupted waits for its resume (#1467): the step that goes on in the run container, and the bytes of its output already in the step log. */
   containerStep?: KeptContainerStep;
   /** Set only while a top-level step whose routing rule has `else` runs (#1583): what a restart must not lose. */

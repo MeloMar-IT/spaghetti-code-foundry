@@ -825,6 +825,42 @@ describe("the run's own Docker (#1240)", () => {
   });
 });
 
+describe("the dependency report of a step (#1573)", () => {
+  const inWork = (p: string) => (p.startsWith("/work/") ? dirs.work + p.slice("/work".length) : p);
+  const reports = () => readdirSync(dirs.results).filter((f) => f.startsWith("deps-")).sort();
+
+  it("names the folders that have files; an empty or linked folder is not named", async () => {
+    startRunner({ hostPath: inWork });
+    mkdirSync(join(dirs.work, "node_modules"));
+    mkdirSync(join(dirs.work, "repo"));
+    symlinkSync(root, join(dirs.work, "repo", "node_modules"));
+    expect((await relay(submit("true"))).code).toBe(0);
+    expect(reports()).toEqual([]);
+    const id = submit("echo x > node_modules/a");
+    expect((await relay(id)).stepCode).toBe(0);
+    expect(reports()).toEqual([`deps-${id}.json`]);
+    expect(JSON.parse(readFileSync(join(dirs.results, `deps-${id}.json`), "utf8"))).toEqual({ filled: ["node_modules"] });
+  });
+
+  it("gives two steps at once a report each", async () => {
+    startRunner({ hostPath: inWork });
+    mkdirSync(join(dirs.work, "node_modules"));
+    const ids = [submit("echo x > node_modules/a"), submit("echo x > node_modules/b")];
+    await Promise.all(ids.map((id) => relay(id)));
+    expect(reports()).toEqual(ids.map((id) => `deps-${id}.json`).sort());
+  });
+
+  it("fails the step when the report cannot be written", async () => {
+    startRunner({ hostPath: inWork });
+    mkdirSync(join(dirs.work, "node_modules"));
+    const id = submit("echo x > node_modules/a");
+    mkdirSync(join(dirs.results, `deps-${id}.json`));
+    const r = await relay(id);
+    expect(r.stepCode).toBe(RELAY_FAILED);
+    expect(r.stderr).toMatch(/dependency report/);
+  });
+});
+
 describe("makeMasker says whether it hid a value (#1469)", () => {
   it("is false for text without a value, and true once a value was hidden, also when it is split across chunks", () => {
     const m = makeMasker(["secret-value-0001"]);

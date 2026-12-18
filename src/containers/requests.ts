@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { DIGEST_IMAGE_RE, SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE } from "../engine/state.js";
+import { DEPENDENCY_FOLDERS } from "./deps-volume.js";
 
 /** The wire format of the container service (#1450): one JSON line in, one JSON line out. */
 
@@ -50,6 +51,11 @@ export function isEgressHost(s: string): boolean {
 export const RUN_TOOLS = ["claude", "codex", "git", "gh"] as const;
 export type RunTool = (typeof RUN_TOOLS)[number];
 
+const DEPS = z
+  .array(z.enum(DEPENDENCY_FOLDERS))
+  .max(DEPENDENCY_FOLDERS.length)
+  .refine((list) => new Set(list).size === list.length);
+
 /** Only a run id (and `lines` for `logs`, `credentials` and `hosts` for `start`). No other field is allowed: the service builds every Docker argument itself. */
 export const ContainerRequestSchema = z.discriminatedUnion("op", [
   z
@@ -76,6 +82,8 @@ export const ContainerRequestSchema = z.discriminatedUnion("op", [
       serverVersion: z.string().max(50).regex(/^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.]{1,40})?$/).optional(),
       /** #1464: the run image the run's repository names as its own, by its digest. The service uses it only when `containers.allowed_images` lists it. */
       repoImage: z.string().max(400).regex(DIGEST_IMAGE_RE).optional(),
+      /** #1573: the dependency folders that should get a volume (`[]`: none, but say whether the image can). Absent: an old engine. */
+      deps: DEPS.optional(),
     })
     .strict(),
   z.object({ op: z.literal("stop"), runId: RUN_ID }).strict(),
@@ -128,6 +136,8 @@ export const ContainerResponseSchema = z.union([
       image: RunImageSchema.optional(),
       /** #1462: the image stored with the run, when Docker no longer has it (`image` is then the current one). */
       imageGone: RunImageSchema.optional(),
+      /** #1573: the folders that got a volume; only sent to a request with `deps`, and only when the image supports volumes. */
+      deps: DEPS.optional(),
       /** #1464: the base version label of a repository image, with the reference it was read from (a run's pin may differ from the image the repository names now). */
       imageBase: z.object({ ref: z.string().max(400).regex(DIGEST_IMAGE_RE), version: z.string().regex(BASE_VERSION_RE) }).strict().optional(),
       /** The answer of `image` (#1463): the run image is on this computer; `built` when it was built now. */
