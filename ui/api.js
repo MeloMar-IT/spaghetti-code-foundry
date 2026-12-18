@@ -83,6 +83,11 @@ export const START_TIMEOUT_MS = 180000;
 export const PROGRESS_TIMEOUT_MS = 15000;
 /** How long a call about the SonarQube token may take: a wait for the lock and three Keychain calls of 10 s each. */
 export const SONAR_TIMEOUT_MS = 45000;
+/**
+ * How long the test e-mail call may take: up to 14 SMTP waits of 30 s (src/mail/smtp.ts SMTP_MAX_WAITS), and room for the
+ * lock and the Keychain. After it the panel says "Not confirmed" and the button works again.
+ */
+export const MAIL_TEST_TIMEOUT_MS = 480000;
 /** How long the preview of a watcher change may take. */
 export const PREVIEW_TIMEOUT_MS = 15000;
 
@@ -302,7 +307,7 @@ export const api = {
   mail: () => req("GET", "/api/admin/mail"),
   setMailPassword: (password) => req("PUT", "/api/admin/mail/password", { password }),
   clearMailPassword: () => req("DELETE", "/api/admin/mail/password"),
-  testMail: () => req("POST", "/api/admin/mail/test"),
+  testMail: () => req("POST", "/api/admin/mail/test", undefined, false, false, undefined, AbortSignal.timeout(MAIL_TEST_TIMEOUT_MS)),
   sonar: () => req("GET", "/api/admin/sonar", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   clearSonarToken: () => req("DELETE", "/api/admin/sonar/token", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
