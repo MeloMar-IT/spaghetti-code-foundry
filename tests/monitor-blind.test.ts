@@ -217,12 +217,22 @@ describe("repairBlind", () => {
     }
   });
 
-  it("with the real detectors, the blind check finds the stall of a pending restart", () => {
+  it("with the real detectors, restart-overdue explains the stall of a pending restart", () => {
     const i = ready({ restart: { why: "new_version", since: ago(85 * MIN) } });
     const r = detectAll(ALL_DETECTORS, i, opts);
     expect(r.found.map((x) => x.detector)).not.toContain("queue-stalled");
-    expect(r.blind.map((b) => b.measure)).toEqual(["runs-started"]);
+    expect(r.found.map((x) => x.detector)).toContain("restart-overdue");
+    expect(r.blind).toEqual([]);
     expect(detectorStateLines(ALL_DETECTORS, r.found, i).length).toBe(ALL_DETECTORS.length + 1);
+  });
+
+  it.each(["new_version", "data_folder", "settings", "health"] as const)("covers every standstill of runs-started while a restart for %s waits", (why) => {
+    for (const minutes of [59, 60, 90, 150]) {
+      const i = ready({ lastStart: ago(minutes * MIN), restart: { why, since: ago(10 * MIN) } });
+      const stopped = stoppedMeasures(i, opts);
+      expect(stopped.map((s) => s.measure)).toEqual(minutes < 60 ? [] : ["runs-started"]);
+      expect(uncovered(stopped, detectAll(ALL_DETECTORS, i, opts).found)).toEqual([]);
+    }
   });
 });
 
@@ -236,25 +246,37 @@ describe("a Monitor check", () => {
   });
   afterEach(() => gh.restore());
 
-  it("saves monitor-blind while a restart waits and nothing started for 2 hours, and repair-failed at the second check", async () => {
+  const scheduler = (pending: object[], lastStart?: string) => ({
+    briefs: () => [], get: () => undefined,
+    queue: () => ({ pending, active: [], concurrency: 2 }) as never,
+    lastStart: () => lastStart,
+  });
+
+  /** Two checks, 5 minutes apart; returns the open findings after each. */
+  const twoChecks = async (over: Pick<ConstructorParameters<typeof Monitor>[1], "scheduler" | "restart" | "serverLog">) => {
     const file = join(gh.tmp, "monitor-findings.json");
-    const lines: string[] = [];
     let clock = NOW;
-    const scheduler = {
-      briefs: () => [], get: () => undefined,
-      queue: () => ({ pending: [job()], active: [], concurrency: 2 }) as never,
-      lastStart: () => ago(2 * 60 * MIN),
-    };
     const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
-      scheduler, watchers: () => [], thresholds: () => config, log: (l) => lines.push(l), file, now: () => clock,
-      restart: () => ({ why: "new_version", since: ago(50 * MIN) }),
+      watchers: () => [], thresholds: () => config, log: () => {}, file, now: () => clock, ...over,
     });
+    const open = () => loadFindings(file).findings.filter((x) => !x.gone).map((x) => x.fingerprint);
     await m.tick(true);
-    expect(loadFindings(file).findings.map((x) => [x.fingerprint, x.gone])).toEqual([["monitor-blind|runs-started", false]]);
-    expect(lines.some((l) => l.startsWith("[mon] detector queue-stalled: 0 findings"))).toBe(true);
+    const first = open();
     clock = new Date(NOW.getTime() + 5 * MIN);
     await m.tick(true);
-    expect(loadFindings(file).findings.some((x) => x.fingerprint.startsWith("repair-failed|") && !x.gone)).toBe(true);
+    return { first, second: open() };
+  };
+
+  it("saves restart-overdue, not monitor-blind, while a restart waits and nothing started for 2 hours", async () => {
+    const { first, second } = await twoChecks({ scheduler: scheduler([job()], ago(2 * 60 * MIN)), restart: () => ({ why: "new_version", since: ago(50 * MIN) }) });
+    expect(first).toContain("restart-overdue");
+    expect([...first, ...second].filter((x) => x.startsWith("monitor-blind|") || x.startsWith("repair-failed|"))).toEqual([]);
+  });
+
+  it("saves monitor-blind for a stopped server log, and repair-failed at the second check", async () => {
+    const { first, second } = await twoChecks({ scheduler: scheduler([]), serverLog: () => [{ at: ago(120 * MIN), text: "old" }] });
+    expect(first).toContain("monitor-blind|log-lines");
+    expect(second.some((x) => x.startsWith("repair-failed|"))).toBe(true);
   });
 });
 

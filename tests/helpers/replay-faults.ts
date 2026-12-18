@@ -79,8 +79,8 @@ export const FAULTS: Fault[] = [
     at: (t) => (t < 0 ? { ciReds: [], baseReds: [], fixRuns: [] }
       : { ciReds: [], baseReds: [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), fix: 77 }], fixRuns: [{ repo: "acme/app", issue: 77, status: "failed" as const, finishedAt: T0.toISOString() }] }) },
   // ── the Foundry's own measures ──
-  // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. Both detectors stayed quiet.
-  { id: "2026-11-22 stall", detector: "monitor-blind", fingerprint: "monitor-blind|runs-started", limitMinutes: 60,
+  // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. `restart-overdue` reports it.
+  { id: "2026-11-22 stall", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
     at: (t) => ({ ...stall()(t), ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },
   { id: "watchers stand still during a drain", detector: "monitor-blind", fingerprint: "monitor-blind|watcher-checks", limitMinutes: 60,
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastTick: iso(t < 0 ? at(t).getTime() : T0.getTime()) } }], ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },

@@ -80,6 +80,7 @@ describe("a restart that waits for a long run", () => {
     expect(limit.check()).toBe("none");
     now = at(61);
     expect(limit.check()).toBe("started");
+    expect(ctx.restart).toEqual({ why: "health", since: at(0).toISOString() }); // the wait keeps its start
     await safe.tick();
     expect(exit).toBe(RESTART_CODE);
 

@@ -318,4 +318,15 @@ describe("SafeRestart", () => {
     expect(scheduler.drain).toHaveBeenCalled();
     expect(settingsRestartFor(ctx, { ...o, idle: () => true }).request()).toBe("other");
   });
+
+  it("starts a fresh wait when no restart waits", () => {
+    const scheduler = { ...fake({}).scheduler, drain: vi.fn(), resume: vi.fn() };
+    const ctx = { scheduler, config: () => ({ watchers: [] }) } as any;
+    const r = safeRestartFor(ctx, { beforeExit: () => {}, log: () => {}, supervised: () => true, exit: () => {} });
+    made.push(r);
+    const before = Date.now();
+    r.request("memory");
+    expect(ctx.restart.why).toBe("health");
+    expect(Date.parse(ctx.restart.since)).toBeGreaterThanOrEqual(before);
+  });
 });
