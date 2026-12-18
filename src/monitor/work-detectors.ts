@@ -516,7 +516,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step often took much longer than usual, per full test run, without waits, pauses or short reuses of a test pass. A tool, the network or the machine may be slower.",
+  description: "A step often took much longer than usual, without waits, pauses or short reuses of a test pass; a test step per full test run, an agent step over its whole visit. A tool, the network or the machine may be slower.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
