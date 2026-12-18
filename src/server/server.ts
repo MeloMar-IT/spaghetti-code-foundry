@@ -486,6 +486,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         diskLow: freeSpace ? () => diskIsLow(freeSpace, dataDir, effective.monitor.disk_low.percent) : undefined,
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+        isScheduled: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
         holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
         ready: () => runIndex.whenReady(),
         now: opts.cleanupNow,
