@@ -693,7 +693,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   let before: string | undefined;
   // What a restart needs to go on with the same try: the active try, every try so far, the baseline of the work tree (see switchToElse).
   const persist = () => {
-    if (keeps && elseRoute) keepElseTry(engine, { step: step.id, before, switched, afterTimeout, earlier, earlierByAccount: Object.fromEntries(earlierByAccount), active: target.label, tried: [...tried] });
+    if (keeps && elseRoute) keepElseTry(engine, { step: step.id, before, switched, afterTimeout, earlier, earlierByAccount: Object.fromEntries(earlierByAccount), active: target.label, tried: [...new Set([...tried, target.label])] });
   };
   const accountOfTarget = (): string | undefined => {
     const id = accountIdFor(engine.summary.aiAccounts, target);
@@ -841,7 +841,6 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     blipsBefore = blips;
     fallbackFrom = target.label;
     target = route.to;
-    tried.add(target.label);
     // The `else` try is judged against the work tree it starts from: what the failed try left in it is its baseline, not the start of the step (#1583 review).
     before = engine.summary.workdir && codingStep(step, scope.flow.defaults) ? await workNow() : undefined;
     persist();
@@ -993,7 +992,6 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     engine.evidence?.stepRetried(identity, "limit");
     fallbackFrom = target.label;
     target = next;
-    tried.add(next.label);
     persist();
   }
 }
