@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1534): a Foundry test run of this repository writes a JUnit report, so `tools/baseline-tests` names the failing tests instead of stopping with "the failing tests could not be named". With `FACTORY_TEST_REPORT_DIR` set, vitest also writes `.test-reports/junit.xml` (written under a temporary name and renamed when the run ends; a report that cannot be written is removed and does not fail the run). The GitHub test path writes `.test-reports/junit-github.xml` from GitHub's report, and its local re-run on macOS gets a folder of its own. The `.test-reports/` folder is ignored by git. Without the setting the reporters are unchanged. Code: `vitest.config.ts` (`QuietJunitReporter`, `reportOptions`), `scripts/github-tests.mjs` (`junitReport`, `filesHere`, `GITHUB_JUNIT`). Tests: `tests/test-times-tool.test.ts`, `tests/github-tests.test.ts`. The stop rule of `tools/baseline-tests` is unchanged: unnamed failures still stop the run.
+
 - Fixed wording: the Settings page no longer says "macOS notifications" or "this Mac" where Linux is meant too, and a team's run refused in a Foundry in Docker no longer tells you to turn run containers off, which would only be refused again.
 
 - Docs: a new section, "Known limits before you rely on it" (user guide and "choose where the Foundry runs"), and statements about Linux, Docker and run containers that were out of date are corrected.
