@@ -147,9 +147,19 @@ describe("show_run", () => {
     expect(await show({ id: ann.user.id, role: "admin" }, "run-bob-1")).toEqual(other);
   });
 
+  /** A dollar sign or the amount itself, but not the seconds of a timestamp ("10:46:12.504Z", "10:46:07.250Z"). */
+  const amount = (digits: string) => new RegExp(`\\$|(?<![\\d:])${digits}(?!\\d)`);
+
+  it("the amount check ignores the seconds of a timestamp", () => {
+    expect("2026-12-18T10:46:12.504Z 2026-12-18T10:46:07.250Z").not.toMatch(amount("12\\.5"));
+    expect("2026-12-18T10:46:07.250Z").not.toMatch(amount("7\\.25"));
+    for (const leak of ["budget of 12.5 USD", "$12", "(12.5)"]) expect(leak).toMatch(amount("12\\.5"));
+    expect("reached 7.25.").toMatch(amount("7\\.25"));
+  });
+
   it("keeps amounts out of a budget stop, also for an administrator", async () => {
     writeRun("run-ann-money", ann.user.id, { status: "stopped", reason: "daily budget of $7.25 reached — resume tomorrow" });
-    expect(text(await show(asUser(ann), "run-ann-money"))).not.toMatch(/\$|7\.25/);
+    expect(text(await show(asUser(ann), "run-ann-money"))).not.toMatch(amount("7\\.25"));
     setUserLimits(ann.user.id, { dailyBudgetUsd: 12.5 }, { by: admin.user.id });
     try {
       // its own issue: a newer run of the same work would replace the record
@@ -159,7 +169,7 @@ describe("show_run", () => {
       expect(JSON.stringify(runWithNext(started.ctx, adminUser as Parameters<typeof runWithNext>[1], "run-ann-held")!.next)).toContain("$12.5");
       const r = await show(asAdmin(), "run-ann-held");
       expect(text(r)).toContain("nextWhy: ");
-      expect(JSON.stringify(r)).not.toMatch(/\$|12\.5/);
+      expect(JSON.stringify(r)).not.toMatch(amount("12\\.5"));
     } finally {
       setUserLimits(ann.user.id, null, { by: admin.user.id });
     }
