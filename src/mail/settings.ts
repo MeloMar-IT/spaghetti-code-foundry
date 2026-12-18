@@ -1,9 +1,12 @@
-import { auditAction, writeAudit } from "../auth/audit.js";
-import { withAuthLock } from "../auth/store.js";
+import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
+import { appendAuditLocked, auditAction, prepareAuditLocked } from "../auth/audit.js";
+import { StoreError, withAuthLock } from "../auth/store.js";
 import type { Config } from "../config.js";
 import { addItem, deleteItem, findItem, hasItem, KeyError } from "../credentials/keychain.js";
 import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "../credentials/redact.js";
+import { beginMailIntentLocked, endMailIntentLocked, intentRef, withMailLock } from "./intents.js";
 import { DEFAULT_PORTS, sendMail, SmtpError, type SendMailOptions, type SmtpSettings } from "./smtp.js";
 
 /**
@@ -52,23 +55,44 @@ export function hasSmtpPassword(): boolean {
   }
 }
 
-/** Stores the password and writes the audit line (best effort, after the change). */
+/**
+ * Stores the password with an audit trail that survives a crash (#1419). Under one lock: the audit log is opened, an
+ * intent is saved, then the Keychain is changed, then the outcome line is written and the intent removed. A log or an
+ * intent file that cannot be written stops the change before it starts.
+ */
 export function setSmtpPassword(v: unknown, by = "cli", log?: Log): void {
   checkSmtpPassword(v);
   // Before the store: addItem writes first and checks after, so a failed read-back can leave the item stored.
   hide(v);
-  try {
-    withAuthLock(() => addItem(SMTP_PASSWORD_SERVICE, SMTP_PASSWORD_ACCOUNT, v));
-  } catch (e) {
-    // addItem writes before it checks, so a failed check can leave the new password stored: say so in the audit log
+  withAuthLock(() => {
+    const id = randomUUID();
+    const ref = intentRef(id);
+    const ok = prepareAuditLocked(by, { action: "mail-password-set", result: "ok", target: AUDIT_TARGET, detail: ref });
     try {
-      writeAudit(by, { action: "mail-password-set", result: "failed", target: AUDIT_TARGET, detail: UNVERIFIED }, 0);
-    } catch {
-      log?.("audit: audit.jsonl not written (mail-password-set)");
+      beginMailIntentLocked("mail-password-set", by, id);
+      try {
+        addItem(SMTP_PASSWORD_SERVICE, SMTP_PASSWORD_ACCOUNT, v);
+      } catch (e) {
+        // addItem writes before it checks, so a failed check can leave the new password stored: say so in the audit log
+        try {
+          appendAuditLocked(by, { action: "mail-password-set", result: "failed", target: AUDIT_TARGET, detail: `${UNVERIFIED} ${ref}` });
+          endMailIntentLocked(id);
+        } catch {
+          log?.("audit: audit.jsonl not written (mail-password-set)");
+        }
+        throw e;
+      }
+      try {
+        ok.write();
+        endMailIntentLocked(id);
+      } catch {
+        // the intent stays: the next start writes the line
+        log?.("audit: audit.jsonl not written (mail-password-set)");
+      }
+    } finally {
+      ok.close();
     }
-    throw e;
-  }
-  auditAction(log, by, "mail-password-set", AUDIT_TARGET);
+  });
 }
 
 /** Removes the password. Returns false when there was none. */
@@ -130,17 +154,35 @@ async function trySend(
   }
 }
 
-/** Sends the test e-mail to `to` and writes the `mail-test` audit line, `ok` or `failed`. */
+/**
+ * Sends the test e-mail to `to` and writes the `mail-test` audit line, `ok` or `failed`. Before it connects, the audit
+ * log is checked and an intent is saved; without both, nothing is sent. The outcome line carries the intent's reference.
+ */
 export async function sendTestMail(cfg: Config, to: string, by: string, log?: Log, opts: SendMailOptions | undefined = testTransport): Promise<TestMailResult> {
   const message = {
     to,
     subject: "Test e-mail from Spaghetti Code Foundry",
     text: "This is a test e-mail from Spaghetti Code Foundry.\nThe mail server settings work.\n",
   };
+  const id = randomUUID();
+  const ref = intentRef(id);
+  try {
+    withMailLock(() => {
+      prepareAuditLocked(by, { action: "mail-test", result: "ok", target: AUDIT_TARGET, detail: ref }).close();
+      beginMailIntentLocked("mail-test", by, id);
+    });
+  } catch (e) {
+    log?.(`audit: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "audit log"} (mail-test)`);
+    return { sent: false, error: "the audit log cannot be written; see the server log" };
+  }
   const result = await trySend(cfg, message, log, opts);
   try {
-    writeAudit(by, { action: "mail-test", result: result.sent ? "ok" : "failed", target: AUDIT_TARGET }, 0);
+    withMailLock(() => {
+      appendAuditLocked(by, { action: "mail-test", result: result.sent ? "ok" : "failed", target: AUDIT_TARGET, detail: ref });
+      endMailIntentLocked(id);
+    });
   } catch {
+    // the intent stays: the next start writes the line
     log?.("audit: audit.jsonl not written (mail-test)");
   }
   return result;
