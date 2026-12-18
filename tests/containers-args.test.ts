@@ -378,3 +378,30 @@ describe("startArgs with a Docker of the run's own (#1240)", () => {
     expect(stopArgs("x")).toEqual(["rm", "-f", "-v", "x"]);
   });
 });
+
+describe("startArgs with dependency folders (#1573)", () => {
+  const d = makeData();
+  const volumes = (a: string[]) => pairs(a, "--mount").filter((m) => m?.startsWith("type=volume"));
+  const targets = (a: string[]) => pairs(a, "--mount").map((m) => /target=([^,]+)/.exec(m ?? "")?.[1]);
+
+  it("adds one volume mount for each folder, and none without a list", () => {
+    expect(volumes(build(mountsOf(d)))).toEqual([]);
+    expect(build(mountsOf(d), { deps: [] })).toEqual(build(mountsOf(d)));
+    expect(volumes(build(mountsOf(d), { deps: ["node_modules", "repo/node_modules"] }))).toEqual(["type=volume,target=/work/node_modules", "type=volume,target=/work/repo/node_modules"]);
+  });
+
+  it("refuses another folder, one given twice, and the GitHub container", () => {
+    expect(() => build(mountsOf(d), { deps: ["x/node_modules"] })).toThrow(/dependency folder/);
+    expect(() => build(mountsOf(d), { deps: ["node_modules", "node_modules"] })).toThrow(/dependency folder/);
+    expect(() => build(checkRun(d), { deps: ["node_modules"], github: true })).toThrow(/no dependency volume/);
+  });
+
+  it("keeps the fixed Docker block and gives every mount a target of its own", () => {
+    const a = build(mountsOf(d), { docker: true, deps: ["node_modules", "repo/node_modules"] });
+    const at = a.indexOf("--security-opt");
+    expect(a.slice(at, at + DOCKER_BLOCK.length)).toEqual([...DOCKER_BLOCK]);
+    expect(new Set(targets(a)).size).toBe(targets(a).length);
+    expect(volumes(a)).toHaveLength(3);
+    expect(stopArgs("x")).toContain("-v");
+  });
+});

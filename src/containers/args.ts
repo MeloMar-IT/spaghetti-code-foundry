@@ -4,6 +4,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SCANNER_IMAGE_RE } from "../config.js";
 import { RUN_ID_RE, runsArchiveDir } from "../engine/state.js";
+import { DEPENDENCY_FOLDERS, DEPS_VOLUME_LABEL, type DependencyFolder } from "./deps-volume.js";
 import { RUN_FILES } from "./run-files.js";
 import { MAX_EGRESS_HOSTS, RUN_TOOLS, STEP_ID_RE, isEgressHost } from "./requests.js";
 
@@ -431,6 +432,8 @@ export function startArgs(o: {
   docker?: boolean;
   /** The GitHub container of a run (#1522): a name and a role of its own, no package cache and no Docker. */
   github?: boolean;
+  /** The dependency folders of the checkouts that get an anonymous volume (#1573), from the fixed list; never with `github`. */
+  deps?: readonly DependencyFolder[];
 }): string[] {
   const { container: name, network } = checkRunNames(o.names);
   if (!/^[\w.-]+$/.test(o.installId)) throw new ContainerRefusal("not a valid install id");
@@ -448,6 +451,11 @@ export function startArgs(o: {
   for (const name of wanted) if (o.mounts.filter((m) => m.name === name).length !== 1) throw new ContainerRefusal(`the mount "${name}" must be given once`);
   if (o.mounts.length !== wanted.length) throw new ContainerRefusal("a mount that is not known");
   const mounts = o.mounts.flatMap((m) => ["--mount", mountText(m)]);
+  const deps = o.deps ?? [];
+  if (deps.length > 0 && o.github) throw new ContainerRefusal("the GitHub container gets no dependency volume");
+  if (new Set(deps).size !== deps.length || deps.some((d) => !DEPENDENCY_FOLDERS.includes(d))) throw new ContainerRefusal("not a valid dependency folder");
+  // anonymous volumes: `rm -v` removes them with the container
+  for (const d of deps) mounts.push("--mount", `type=volume,target=${MOUNTS.workspace.target}/${d}`);
   const home = HOME_IN_CONTAINER;
   // A quarter of the memory limit (what a tmpfs holds counts as memory), at least 256 MB, at most 2 GB: a test run of a big repository fills 256 MB.
   const tmpMb = Math.min(2048, Math.max(256, Math.floor(memoryMb / 4)));
@@ -524,7 +532,7 @@ export const unpauseArgs = (ref: string): string[] => ["unpause", checkObjectRef
 /** The call that stops one step: the runner's `cancel` mode ends the step's process group. */
 export const stepCancelArgs = (ref: string, stepId: string, uid: number, gid: number): string[] => stepRunnerArgs("cancel", ref, stepId, uid, gid);
 
-/** `-v` removes the anonymous volume of a run's own Docker (#1240) with the container. */
+/** `-v` removes the anonymous volumes with the container: a run's own Docker (#1240) and the dependency folders (#1573). */
 export const stopArgs = (name: string): string[] => ["rm", "-f", "-v", name];
 
 /** `docker update --cpus`: changes the processor limit of a running container, nothing else. */
@@ -575,6 +583,8 @@ function absolutePath(p: string): string {
 export const CLAUDE_CODE_LABEL = "com.spaghetti-code-foundry.claude-code";
 /** The pin label of an image (#1463): an empty line when the image has none. */
 export const imagePinArgs = (ref: string): string[] => checkImageCall(["image", "inspect", "--format", `{{index .Config.Labels "${CLAUDE_CODE_LABEL}"}}`, imageRef(ref)]);
+/** The dependency volume label of a run image (#1573): an empty line when the image has none. */
+export const imageDepsLabelArgs = (ref: string): string[] => checkImageCall(["image", "inspect", "--format", `{{index .Config.Labels "${DEPS_VOLUME_LABEL}"}}`, imageRef(ref)]);
 /** The local run image tags and claim tags with their ids (#1463): `<repository>:<tag> sha256:<id>` per line. */
 export const runImageListArgs = (): string[] =>
   checkImageCall(["image", "ls", "--no-trunc", "--filter", "reference=scf-run", "--filter", "reference=scf-run-claim", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}"]);

@@ -18,7 +18,7 @@
 // Everything the container wrote is untrusted: the relay reads plain files only, and any doubt fails the step (125).
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, createWriteStream, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, opendirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -49,6 +49,29 @@ const END_REASONS = Object.freeze({
   lost: { text: "the run container service did not answer", fails: true },
   refused: { text: "the run container service did not take the step; restart `scf containers` after an upgrade", fails: true },
 });
+
+/** The dependency folders that can be volumes of the container (#1573): a copy of DEPENDENCY_FOLDERS in src/containers/deps-volume.ts. */
+export const DEPENDENCY_FOLDERS = Object.freeze(["node_modules", "repo/node_modules"]);
+
+function hasFiles(folder) {
+  try {
+    if (!lstatSync(folder).isDirectory()) return false;
+    const dir = opendirSync(folder);
+    try {
+      return dir.readSync() !== null;
+    } finally {
+      dir.closeSync();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Says which dependency folders have files after a step: `deps-<id>.json`, one file a step. Throws when it cannot be written. */
+function writeDepsReport(resultsDir, id, hostPath) {
+  const filled = DEPENDENCY_FOLDERS.filter((f) => hasFiles(hostPath(`/work/${f}`)));
+  if (filled.length > 0) writeAtomic(join(resultsDir, `deps-${id}.json`), JSON.stringify({ filled }));
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -544,6 +567,11 @@ export async function runStep(o) {
       await endStream(err);
       // nothing of a Codex sign-in stays after the session; a folder that cannot be cleared fails the step (a text with no secret)
       if (afterEnd && !afterEnd()) error = error ?? "the Codex sign-in could not be removed in the run container";
+      try {
+        writeDepsReport(resultsDir, id, hostPath);
+      } catch {
+        error = error ?? "the dependency report could not be written";
+      }
       let wrote = true;
       try {
         // stdoutMasked: a run credential was hidden in the stdout file (the server then refuses it as a git fact, #1469)
