@@ -99,6 +99,14 @@ describe("the agent sign-in of a run container", () => {
     expect(codexStepTargets(CLAUDE, config, "/repo", load).map((t) => t.label)).toEqual(["codex:openai"]);
   });
 
+  it("counts the else model of the rule that matches a step, and keeps the rule's model when `else` is bad", () => {
+    const config = cfg({ router: { rules: [{ step: "^a$", model: "ollama:q", else: "codex" }] } });
+    expect(flowAgentTargets(CLAUDE, config, "/repo", load).map((t) => t.label)).toEqual(expect.arrayContaining(["claude:ollama:q", "codex:openai"]));
+    expect(runTools({ flow: CLAUDE, config, repo: "/repo", load })).toContain("codex");
+    const bad = cfg({ router: { rules: [{ step: "^a$", model: "ollama:q", else: "claude:openai" }] } });
+    expect(flowAgentTargets(CLAUDE, bad, "/repo", load).map((t) => t.label)).toEqual(["claude:ollama:q"]);
+  });
+
   it("gives a local provider nothing, and a provider with api_key_env its own variable", async () => {
     const local = flow("  - {id: a, type: claude, model: ollama:qwen, prompt: x}");
     const l = await runCredentials(deps({ flow: local, env: { OPENAI_API_KEY: OPENAI } }).d);

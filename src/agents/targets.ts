@@ -175,6 +175,17 @@ export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: n
   return stepRule(step, flow, config, visit, roles, risk)?.rule.model;
 }
 
+/** The target of a rule's `else`, or undefined when it has none. Throws like `toTarget`. */
+export function ruleElse(rule: Pick<RouterRule, "else">, config: Config): Target | undefined {
+  return rule.else ? toTarget(specOf(rule.else, config), config) : undefined;
+}
+
+/** The `else` target of the router rule that matches this step (see stepRule). */
+export function stepElse(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs, risk?: number): Target | undefined {
+  const match = stepRule(step, flow, config, visit, roles, risk);
+  return match ? ruleElse(match.rule, config) : undefined;
+}
+
 /**
  * The risk scores that can give different targets: no score, and every `max_risk` of the rules. For checks made
  * before a run has a score, so a rule with `max_risk` does not hide the model a step falls back to.

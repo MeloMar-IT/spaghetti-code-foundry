@@ -1,5 +1,5 @@
 import { aiAccountSignIn, CLAUDE_LOGIN_VARS, CODEX_LOGIN_VARS } from "../agents/ai-account-env.js";
-import { fallbackTargets, LOCAL_KINDS, resolveTarget, routerRisks, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
+import { fallbackTargets, LOCAL_KINDS, resolveTarget, routerRisks, stepElse, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
 import { codexModelStop, knownWrongCodexModel } from "../agents/codex-model.js";
 import { readAiToken } from "../auth/ai-token.js";
 import type { RunAiAccounts } from "../auth/ai-accounts.js";
@@ -106,6 +106,13 @@ export function flowAgentTargets(flow: Flow, config: Config, repo: string, load:
               out.push(resolveTarget(step, flow, config, visit, roles, risk));
             } catch {
               // a target that cannot be worked out reports its own error when the step runs
+            }
+            try {
+              // the step may switch to the rule's `else` model (#1583): the container needs its tool, sign-in and host
+              const other = stepElse(step, flow, config, visit, roles, risk);
+              if (other) out.push(other);
+            } catch {
+              // a bad `else` is logged when the step runs
             }
           }
         }

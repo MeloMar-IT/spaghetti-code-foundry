@@ -199,14 +199,14 @@ const PRESETS = (local) => [
 function routingCard(cfg, specs, localSpec, form) {
   const rules = cfg.router.rules.map((r) => ({ ...r }));
   // The shared table draws the box and the head; the rules are mounted into its body.
-  const rulesBox = domTable(["Step", "Flow", "From visit", "Agent", "Max plan risk", "Model", h("span", { class: "sr-only" }, "Actions")], [], { label: "Routing rules", class: "compact" });
+  const rulesBox = domTable(["Step", "Flow", "From visit", "Agent", "Max plan risk", "Model", "Else", h("span", { class: "sr-only" }, "Actions")], [], { label: "Routing rules", class: "compact" });
   const body = rulesBox.querySelector("tbody");
   const defModel = input(cfg.default_model ?? "", { class: "mono", list: "models", placeholder: "Claude Code's default" });
   const fallback = input(cfg.router.fallback.join(", "), { class: "mono", placeholder: `e.g. codex, ${localSpec ?? "ollama:qwen3-coder"}` });
   const onRate = h("input", { type: "checkbox", class: "fit", checked: cfg.router.fallback_on.includes("rate_limit") });
   const onBudget = h("input", { type: "checkbox", class: "fit", checked: cfg.router.fallback_on.includes("budget") });
 
-  const COLUMN = { step: "Step", flow: "Flow", min_visit: "From visit", agent: "Agent", max_risk: "Max plan risk", model: "Model" };
+  const COLUMN = { step: "Step", flow: "Flow", min_visit: "From visit", agent: "Agent", max_risk: "Max plan risk", model: "Model", else: "Else" };
   // the inputs of each rule by key, filled by `cell` on every draw
   let ruleInputs = [];
   const cell = (r, key, attrs, i) => {
@@ -235,9 +235,10 @@ function routingCard(cfg, specs, localSpec, form) {
       agentCell(r, i),
       cell(r, "max_risk", { type: "number", min: 0, max: 100, class: "mono w-70", placeholder: "any" }, i),
       cell(r, "model", { list: "models", placeholder: "model spec" }, i),
+      cell(r, "else", { list: "models", placeholder: "none" }, i),
       h("td", {}, h("button", { class: "small", title: "Move up", "aria-label": `Move rule ${i + 1} up`, disabled: i === 0, onClick: () => { rules.splice(i - 1, 0, rules.splice(i, 1)[0]); draw(); } }, "↑"),
         h("button", { class: "small danger", title: "Remove rule", "aria-label": `Remove rule ${i + 1}`, onClick: () => { rules.splice(i, 1); draw(); } }, glyph("✕"))))) :
-      h("tr", {}, h("td", { colspan: 7, class: "muted" }, "No rules: steps use their own model, then the flow's, then the default.")));
+      h("tr", {}, h("td", { colspan: 8, class: "muted" }, "No rules: steps use their own model, then the flow's, then the default.")));
   };
   draw();
   const everyInput = () => [defModel, fallback, ...ruleInputs.flatMap((x) => Object.values(x))];
@@ -278,7 +279,8 @@ function routingCard(cfg, specs, localSpec, form) {
       "A model spec picks agent, provider and model: ", h("code", {}, "sonnet"), " · ", h("code", {}, "codex"), " · ", h("code", {}, "codex:gpt-5"), " · ",
       h("code", {}, "ollama:qwen3-coder"), " · ", h("code", {}, "codex:ollama:gpt-oss:20b"),
       ". The first matching rule wins — even over models set in flows and blocks. Otherwise: the step's model, the flow's default, then the default below.",
-      " A rule with a max plan risk (0–100) matches only when the run's plan risk score is at or below it; a run with no score never matches."),
+      " A rule with a max plan risk (0–100) matches only when the run's plan risk score is at or below it; a run with no score never matches.",
+      " Else is a second model: it takes over once when the rule's model cannot be reached, runs out of time or gives no usable result."),
     f("Default model", defModel),
     h("div", {}, h("div", { class: "row mb-6" }, h("b", {}, "Rules"), h("span", { class: "spacer" }),
       ...PRESETS(localSpec).map((p) => h("button", { class: "small", onClick: () => { rules.push(...p.rules.map((r) => ({ ...r }))); draw(); } }, `+ ${p.label}`)),
@@ -341,6 +343,7 @@ function routingUse(cfg, name, names) {
   if (uses(cfg.default_model)) out.push(`Default model: ${cfg.default_model}`);
   cfg.router.rules.forEach((r, i) => {
     if (uses(r.model)) out.push(`Rule ${i + 1}: ${r.step ?? "any step"} · ${r.flow ?? "any flow"}${r.min_visit ? ` · from visit ${r.min_visit}` : ""}${r.agent ? ` · ${r.agent} steps` : ""}${r.max_risk === undefined ? "" : ` · plan risk up to ${r.max_risk}`} → ${r.model}`);
+    if (uses(r.else)) out.push(`Rule ${i + 1} else: ${r.step ?? "any step"} · ${r.flow ?? "any flow"} → ${r.else}`);
   });
   cfg.router.fallback.forEach((spec, i) => {
     if (uses(spec)) out.push(`Fallback ${i + 1}: ${spec}`);

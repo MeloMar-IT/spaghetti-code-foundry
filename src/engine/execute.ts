@@ -163,7 +163,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -293,6 +293,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     codex_home: res.codexHome ?? "",
     agent: res.agent ?? "",
     skills_digest: res.skills?.digest ?? "",
+    switched: res.switched ? "yes" : "",
     visit,
   };
   if (!scope.prefix) {

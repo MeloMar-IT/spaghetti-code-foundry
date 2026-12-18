@@ -114,6 +114,8 @@ export interface CodexRunResult {
   /** Part of `inputTokens` the service read from its cache. */
   cachedInputTokens?: number;
   error?: string;
+  /** The session failed without any answer of the agent. */
+  noResult?: boolean;
   /** Time the session waited for a test slot (ms). Absent when it did not wait. */
   slotWaitMs?: number;
   /** Pushes or pull requests the run's autonomy level refused in the session's own commands. Absent when none. */
@@ -247,7 +249,7 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
   if (res.dockerSharing && res.exitCode !== 0) return { ...base, ok: false, error: DOCKER_SHARING_STOPPED };
   if (failure || res.exitCode !== 0) {
     const err = failure ?? `codex exited with code ${res.exitCode}. ${res.stderr.trim().slice(-500)}`;
-    return { ...base, ok: false, error: /not logged in|\b401\b|unauthorized/i.test(err) ? `${err} — run \`codex login\`` : err };
+    return { ...base, ok: false, ...(last ? {} : { noResult: true as const }), error: /not logged in|\b401\b|unauthorized/i.test(err) ? `${err} — run \`codex login\`` : err };
   }
   return { ...base, ok: true };
 }

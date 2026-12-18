@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -385,6 +386,41 @@ export async function changedPaths(cwd: string, base: string, opts: PathsOptions
     const list = [...all];
     if (!list.every(isSafeRelativePath)) return undefined;
     return list.sort(compareCodeUnits);
+  } catch {
+    return undefined;
+  } finally {
+    if (priv) await priv.remove();
+  }
+}
+
+/**
+ * A SHA-256 of what the work tree holds now: HEAD and the staged listing of every file that is not ignored, read through a private
+ * git folder (#1583). Two equal answers mean nothing changed. Undefined when it cannot be known (no checkout, too slow, cancelled).
+ * Never throws.
+ */
+export async function workState(cwd: string, opts: PathsOptions = {}): Promise<string | undefined> {
+  // without its own `.git`, git would answer for a repository further up
+  if (opts.signal?.aborted || !existsSync(join(cwd, ".git"))) return undefined;
+  const via = opts.via ?? hostPathsGit(opts.gitBin ?? "git");
+  const git = via.make(opts.budgetMs ?? BUDGET_MS, opts.signal);
+  let priv: PrivateGit | undefined;
+  try {
+    // a branch with no commit yet has no HEAD: the calls below still fail when this is no usable repository
+    const head = await git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).then(
+      (out) => out.trim(),
+      (e: unknown) => {
+        if (e instanceof DiffTimeout) throw e;
+        return "";
+      },
+    );
+    const objects = (await git(cwd, ["rev-parse", "--git-path", "objects"])).trim();
+    const format = (await git(cwd, ["rev-parse", "--show-object-format"])).trim();
+    if (format !== "sha1" && format !== "sha256") return undefined;
+    priv = await via.privateFolder(git, cwd, objects, format);
+    if (head) await git(cwd, ["read-tree", head], priv.env);
+    await git(cwd, ["add", "-A"], priv.env);
+    const listing = await git(cwd, ["ls-files", "--stage", "-z"], priv.env);
+    return createHash("sha256").update(`${head}\0${listing}`).digest("hex");
   } catch {
     return undefined;
   } finally {

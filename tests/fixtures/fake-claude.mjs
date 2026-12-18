@@ -75,6 +75,15 @@ if (authFile) {
 let prompt = "";
 for await (const chunk of process.stdin) prompt += chunk;
 const args = process.argv.slice(2);
+// "MODEL <name> <directive>": the directive counts only for `--model <name>`; for another model the line is dropped.
+const modelArg = args[args.indexOf("--model") + 1];
+prompt = prompt
+  .split("\n")
+  .flatMap((line) => {
+    const m = /^MODEL (\S+) (.*)$/.exec(line);
+    return !m ? [line] : m[1] === modelArg ? [m[2]] : [];
+  })
+  .join("\n");
 const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 // FAKE_PICTURES_SEEN (a file path): one line per run, the first prompt line and the sorted entries of ./pictures as name:size:first4hex, or "none".
 if (process.env.FAKE_PICTURES_SEEN) {
