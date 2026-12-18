@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
-import { gitflowRefusal, HISTORICAL_GITFLOW_DIGEST, PREVIOUS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
+import { DEVELOP_WAIT_GITFLOW_DIGEST, gitflowRefusal, HISTORICAL_GITFLOW_DIGEST, HOTFIX_WAIT_GITFLOW_DIGEST,PREVIOUS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
@@ -299,6 +299,44 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
       upgradeGitflowSteps(saved);
       const push = saved.steps.find((s) => s.id === "push_develop") as { routes: { if: string; goto: string }[] };
       expect(push.routes).toContainEqual({ if: "^MOVED\\s*$", goto: "wait_quiet_develop" });
+    });
+
+    // The shipped flow before the develop wait steps (#1590): merge_develop, test_develop, push_develop and merge_back.
+    const beforeWait: string[] = JSON.parse(readFileSync(resolve("tests/fixtures/gitflow-before-develop-wait.json"), "utf8"));
+    const savedBeforeWait = (runs: string[] = beforeWait): Flow => {
+      const f = structuredClone(flow);
+      f.steps = f.steps.filter((s) => s.id !== "wait_develop" && s.id !== "wait_back");
+      ["merge_develop", "test_develop", "push_develop", "merge_back"].forEach((id, i) => {
+        const s = f.steps.find((x) => x.id === id) as { run: string; routes?: { goto: string }[] };
+        s.run = runs[i]!;
+        if (s.routes) s.routes = s.routes.filter((r) => r.goto !== "wait_develop" && r.goto !== "wait_back");
+      });
+      return f;
+    };
+
+    it("the fingerprints are those of the shipped flow before the develop wait steps", () => {
+      const digest = (runs: string[]) => createHash("sha256").update(JSON.stringify(runs)).digest("hex");
+      expect(digest(beforeWait.slice(0, 3))).toBe(DEVELOP_WAIT_GITFLOW_DIGEST);
+      expect(digest(beforeWait.slice(3))).toBe(HOTFIX_WAIT_GITFLOW_DIGEST);
+    });
+
+    it("a run saved before the develop wait gets wait_develop, wait_back and the merge steps that go there", () => {
+      const saved = savedBeforeWait();
+      expect(upgradeGitflowSteps(saved)).toBe(true);
+      for (const id of ["merge_develop", "wait_develop", "merge_back", "wait_back"]) {
+        expect(saved.steps.find((s) => s.id === id)).toEqual(flow.steps.find((s) => s.id === id));
+      }
+      expect([...saved.steps.map((s) => s.id)].sort()).toEqual([...flow.steps.map((s) => s.id)].sort());
+      expect(() => parseFlow(stringify(saved))).not.toThrow();
+    });
+
+    it("an own merge_back is kept while the develop steps are upgraded", () => {
+      const own = `${beforeWait[3]}\n# own`;
+      const saved = savedBeforeWait([...beforeWait.slice(0, 3), own]);
+      expect(upgradeGitflowSteps(saved)).toBe(true);
+      expect((saved.steps.find((s) => s.id === "merge_back") as { run: string }).run).toBe(own);
+      expect(saved.steps.map((s) => s.id)).toContain("wait_develop");
+      expect(saved.steps.map((s) => s.id)).not.toContain("wait_back");
     });
 
     it("a same-name override that pushes develop unchecked is not rewritten, and is refused", () => {
