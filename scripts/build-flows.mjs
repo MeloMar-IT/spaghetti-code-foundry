@@ -1249,10 +1249,14 @@ const STORY_DEVELOP = {};
   // A story that fixes failing tests: when the tests fail before any change and every failing test is one the issue
   // names ("## Failing tests to fix"), the run goes on (tools/baseline-tests decides, from the JUnit reports).
   const BASELINE_CLEAN = 'rm -f "{{run.dir}}/baseline-red.json" "{{run.dir}}/baseline-note.md" "{{run.dir}}/baseline-verdict.txt" "{{run.dir}}/baseline-stop.json"';
+  // The server reads BASE_GREEN only from the last line of the step (test output cannot fake it there), so the line is
+  // kept back here and printed by BASE_GREEN_LAST, after everything else the step says.
   const baselineCheck = [
+    'base_green=""',
     'if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0',
-    'else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi',
+    'else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf \'%s\\n\' "$base_green" | sed \'/^BASE_GREEN: /d;/^$/d\'; fi',
   ].join("\n");
+  const BASE_GREEN_LAST = 'printf \'%s\\n\' "$base_green" | sed -n \'/^BASE_GREEN: /p\'';
   // The base branch facts for the tool: its commit, and whether the tree is the base commit's tree and clean. A base branch
   // that is already known to be red (the server's FACTORY_RED_BASE) stops the run before the tests.
   const BASE_FACTS = [
@@ -1262,7 +1266,7 @@ const STORY_DEVELOP = {};
     'export FACTORY_BASE_BRANCH="$base" FACTORY_BASE_SHA="$base_sha" FACTORY_BASE_CLEAN="$base_clean"',
     'node "$FACTORY_TOOLS/baseline-tests" known-red "{{run.dir}}" || { rm -f "{{run.dir}}/tests.log"; exit 1; }',
   ].join("\n");
-  const withBaselineCheck = (run) => BASELINE_CLEAN + "\n" + BASE_FACTS + "\n" + swap(run, '\nexit "$code"', "\n" + baselineCheck + '\nexit "$code"');
+  const withBaselineCheck = (run) => BASELINE_CLEAN + "\n" + BASE_FACTS + "\n" + swap(run, '\nexit "$code"', "\n" + baselineCheck + "\n" + BASE_GREEN_LAST + '\nexit "$code"');
   // After a change, with a red baseline: the named tests pass and no test that passed before was lost or broke.
   // Used on every full run that gates a push or merge (the report files of this very run are read, never a cache).
   // The old reports go first, so a runner that skips unchanged work (Gradle's UP-TO-DATE) has to write new ones.
@@ -2499,7 +2503,7 @@ const STORY_DEVELOP = {};
     run: 'git checkout -q -B "$FACTORY_VAR_MAIN_BRANCH" "origin/$FACTORY_VAR_MAIN_BRANCH" || { echo "cannot switch to $FACTORY_VAR_MAIN_BRANCH"; exit 1; }\n' +
       BASELINE_CLEAN + '\n' +
       'rm -f "{{run.dir}}/baseline-sha"; git rev-parse HEAD > "{{run.dir}}/baseline-sha.new"\n' +
-      swap(testsRunRetry, 'exit "$code"', baselineCheck + '\nif [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi\nexit "$code"'),
+      swap(testsRunRetry, 'exit "$code"', baselineCheck + '\nif [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi\n' + BASE_GREEN_LAST + '\nexit "$code"'),
     on_success: "hotfix_branch",
     on_failure: "baseline_failed",
   };
@@ -3674,7 +3678,9 @@ const STORY_DEVELOP = {};
     }
     else if (["baseline_tests", "baseline_main"].includes(x.id)) {
       // A hotfix's tests on main (baseline_main) count every test.
-      const run = swap(x.run, '\nexit "$code"', "\n" + STATIC_PROBE + '\nexit "$code"');
+      // Before BASE_GREEN_LAST, where the step has it: the green line stays the last one.
+      const before = x.run.includes(BASE_GREEN_LAST) ? BASE_GREEN_LAST : 'exit "$code"';
+      const run = swap(x.run, "\n" + before, "\n" + STATIC_PROBE + "\n" + before);
       gitflowSteps[i] = { ...x, run: x.id === "baseline_tests" ? quarantineBaseline(run) : run };
     }
     else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
