@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -461,6 +461,26 @@ describe("more new rules than one batch holds (#1488)", () => {
     await firstBatch();
     writeFileSync(progressFile(), "{");
     expect((await step("sonar_learn")).output).toMatch(/^SONAR LEARN: nothing — the progress of the learning could not be read/);
+  });
+
+  it("learns and commits nothing when the saved progress is there but cannot be read, and does not overwrite it (#1504)", async () => {
+    const { good } = await firstBatch();
+    await written(answers(20, 1));
+    // a folder at the name of the file makes the read fail, also for root
+    rmSync(progressFile());
+    mkdirSync(progressFile());
+    const nothing = /^SONAR LEARN: nothing — the progress of the learning could not be read/;
+    const learn = await step("sonar_learn");
+    expect(learn.output).toMatch(nothing);
+    expect(learn.output).not.toContain("write —");
+    const c = await checked("LINE 1: OK");
+    expect(c.output).toMatch(nothing);
+    expect(c.output).not.toContain("GOOD:");
+    expect(c.output).not.toContain("next —");
+    expect(commits()).toBe(1);
+    expect(git(work, "rev-parse", "HEAD")).toBe(good);
+    expect(readFileSync(FILE(), "utf8")).toBe("# Project\n\nSome notes.\n");
+    expect(statSync(progressFile()).isDirectory()).toBe(true);
   });
 });
 

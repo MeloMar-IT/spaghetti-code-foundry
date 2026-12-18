@@ -788,6 +788,30 @@ describe("slow step", () => {
     expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
   });
 
+  describe("agent step (#1592)", () => {
+    // Synthetic numbers: the real run times of the report were not available.
+    const agentFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "claude", prompt: "p" }]);
+    const agentRun = (minutes: number, testRuns: object, endedMinAgo: number) =>
+      done(minutes, {
+        flowDef: agentFlow, testRecording: 1,
+        history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", type: "claude", durationMs: minutes * MIN, ...testRuns, startedAt: ago((endedMinAgo + minutes) * MIN) })],
+      });
+    const usual = buildHistory(Array.from({ length: 10 }, () => agentRun(30, { testRuns: { full: 5 } }, 40)));
+    const visits = (minutes: number, testRuns: object) => [10, 20, 30].map((end) => agentRun(minutes, testRuns, end));
+
+    it("an agent step that ran fewer full suites is not reported (implement, #1592)", () => {
+      expect(find("slow-step", { runs: visits(30, { testRuns: { full: 1 } }), history: usual })).toEqual([]);
+      expect(find("slow-step", { runs: visits(30, {}), history: usual })).toEqual([]);
+    });
+
+    it("still reports an agent step that really got slower", () => {
+      const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+    });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);

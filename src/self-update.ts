@@ -20,7 +20,7 @@ import {
 } from "./self-update-tests.js";
 import { versionLabel } from "./release/commit-tag.js";
 import {
-  addReport, branchOf, DEFAULT_STEPS, foundryDir, git, headOf, mergeInPlace, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
+  addReport, branchOf, DEFAULT_STEPS, foundryDir, git, gitErrorLine, headOf, mergeInPlace, isClean, killSteps, loadUpdateState, readVersion, rollBack, runStep, short, START_TRIES, TEST_TRIES, updateFile, updateState,
   type FailStage, type RetryStage, type UpdateState, type UpdateStep,
 } from "./self-update-state.js";
 import { aboutTime, laterDue, laterExpired, looksLikeLoad, scheduleLater, type TryOutcome } from "./self-update-later.js";
@@ -1283,12 +1283,17 @@ export class SelfUpdater {
       this.tracker.stage({ kind: "restarting", commit });
       const pending = { from, to: commit, phase: "apply" as const };
       const back = async (lines?: string[]) => {
-        await rollBack({ why: "apply", pending, log: (m) => this.say(`self-update: ${m}`), lines, dir: this.dir, file: this.file, steps: this.steps, stepRetryWaitMs: this.o.stepRetryWaitMs, stopped: () => this.stopped });
+        await rollBack({ why: "apply", pending, log: (m) => this.say(`self-update: ${m}`), lines, dir: this.dir, file: this.file, steps: this.steps, stepRetryWaitMs: this.o.stepRetryWaitMs, stopped: () => this.stopped, redact: this.o.redact ?? redactText });
         this.leave();
       };
       const merged = await mergeInPlace({ dir: this.dir, from, commit, log: (m) => this.say(`self-update: ${m}`), stopped: () => this.stopped, waitMs: this.o.stepRetryWaitMs });
       if (this.stopped) return; // cut off: the supervisor finishes going back at the next start
-      if (!merged.ok) return back([merged.moved ? "the checkout changed" : this.safe(merged.output).slice(0, 300)]);
+      if (!merged.ok) {
+        if (merged.moved) return back(["the checkout changed"]);
+        const detail = this.safe(gitErrorLine(merged.output, this.o.redact ?? redactText)).slice(0, 300);
+        this.say(`self-update: the merge of ${short(commit)} failed: ${detail}`);
+        return back([detail]);
+      }
       const differs = !(await git(this.dir, ["diff", "--quiet", from, commit, "--", "package.json", "package-lock.json"])).ok;
       for (const name of differs ? (["install", "build"] as const) : (["build"] as const)) {
         const step = this.steps.find((s) => s.name === name);
