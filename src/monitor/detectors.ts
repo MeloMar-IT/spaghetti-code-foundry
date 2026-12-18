@@ -5,7 +5,7 @@ import type { BurningTarget, EdgeTarget, LowTarget }from "../reliability/budget.
 import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
-import type { RunLeftovers, RunSummary } from "../engine/state.js";
+import type { RunLeftovers, RunStatus, RunSummary } from "../engine/state.js";
 import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED, outputErrorLines } from "../errors.js";
 import { classifyFailure, failedIndex, safeSentence } from "../failure.js";
 import type { RateReading } from "../github.js";
@@ -29,6 +29,17 @@ export interface LogLine { at: string; text: string }
 
 /** A run that runs now, with the newest write to any of its logs. */
 export interface ActiveRun { run: RunSummary; lastWrite?: string }
+
+/** The newest run of the story that fixes a red branch (redStoryRuns in branch-red.ts). Plain data, no run id. */
+export interface FixRun {
+  repo: string; issue: number; status: RunStatus; finishedAt?: string; interrupted?: boolean;
+  /** A job of the story is queued or running (a new run of the issue, or a resume of one of its runs). */
+  busy?: boolean;
+  /** The failed run could not be loaded, so its state now is not known: nothing is judged about it. */
+  unknown?: boolean;
+  /** The failed step and its error, when the run has them. */
+  step?: string; error?: string;
+}
 
 /** A lock the lock tool honours. `orphanSince` is set while its owner is not running. No run id. */
 export interface AreaLock { repo: string; areas: string[]; at: string; orphanSince?: string }
@@ -88,6 +99,8 @@ export interface DetectorInput {
   ciWatch?: CiMainRed[];
   /** Red base branches and red CI workflows (as for the red-branch incident); undefined: not known. */
   baseReds?: LiveRed[]; ciReds?: CiRed[];
+  /** The newest run of each red branch's fix or bug story; undefined: not known. */
+  fixRuns?: FixRun[];
   /** Repositories set to Ask that have open pull requests of dependency-update bots (see bot-prs.ts). */
   botPrs?: BotPrsAsk[];
   /** The newest error-budget answers of the watched repositories; undefined: not known (then nothing is judged). */
