@@ -89,7 +89,7 @@ const LINUX: Record<PartId, Row> = {
 
   watchdog: ["full", "restarts the server's systemd unit"],
 
-  sandbox: ["partial", "`bubblewrap` holds users' runs (needs `apt install bubblewrap` and user namespaces); a team's run is not started"],
+  sandbox: ["partial", "`bubblewrap` holds users' and team runs (needs `apt install bubblewrap` and user namespaces; a team's run needs x64 or arm64)"],
 
   notifications: ["partial", "desktop notices with `notify-send` (libnotify) when the server runs in a desktop session; Slack and the notify command always"],
 

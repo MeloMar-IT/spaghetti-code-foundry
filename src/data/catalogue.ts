@@ -257,6 +257,7 @@ const SKILLS: CatalogueItem[] = [
 const RUN_DATA: CatalogueItem[] = [
   tree("lock", "locks", "area locks and markers of running runs", { scope: "workspace" }),
   tree("lock", "test-slots", "the test slots of this computer"),
+  tree("lock", "sandbox-guard", "Linux: what the sandboxed steps that work now may not leave in their run folder"),
   item("lock", "workspaces/*/test-slots", "a workspace's link to the test slots", { id: "workspace-test-slots-link" }),
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
