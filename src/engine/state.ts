@@ -274,6 +274,8 @@ export interface RunSummary {
   heldContent?: { step: string; sha256: string[] };
   /** A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
   shellRetry?: { step: string; tries: number };
+  /** A shell step that failed because Docker's file sharing stopped (#1572) and waits for Docker: its key and the deadline (ISO time). Kept across a restart; the step is not run again before Docker answers. Absent otherwise. */
+  dockerHold?: { step: string; until: string };
   /** Content hashes a person approved on resume (the newest 200). Absent on older runs. */
   approvedContent?: string[];
   /** When the run was archived (taken out of the default list). Absent: not archived. */

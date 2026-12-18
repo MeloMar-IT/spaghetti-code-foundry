@@ -3,6 +3,7 @@ import type { HeavyStepLimit } from "../containers/heavy-steps.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { AnsiStripper, scanSplitter, TailText } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
+import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Characters of shell output the engine keeps when a step sets no `max_output`. */
@@ -28,6 +29,8 @@ export interface ShellRunResult {
   slotWaitMs?: number;
   /** Time test runs were paused while the machine was overloaded (ms). Absent when not paused. */
   pausedMs?: number;
+  /** Docker's file sharing stopped (#1572). */
+  dockerSharing?: true;
 }
 
 export async function runShell(o: {
@@ -105,6 +108,7 @@ export async function runShell(o: {
   const truncated = cut ? { truncated: true } : {};
   if (res.aborted) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: "cancelled", ...truncated, ...slot };
   if (res.timedOut) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: timedOutError(res.slotWait), ...truncated, ...slot };
+  if (res.dockerSharing && res.exitCode !== 0) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: DOCKER_SHARING_STOPPED, dockerSharing: true, ...truncated, ...slot };
   return {
     ok: res.exitCode === 0,
     output,
