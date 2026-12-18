@@ -890,41 +890,41 @@ describe("codexExecFlags", () => {
     calls.length = 0;
   });
 
-  it("parses the help text", () => {
-    const f = codexExecFlags("c1", { run });
+  it("parses the help text", async () => {
+    const f = await codexExecFlags("c1", { run });
     expect(f.has("--json")).toBe(true);
     expect(f.has("--ignore-user-config")).toBe(true);
     expect(f.has("-m")).toBe(false);
   });
 
-  it("gives an empty set on a throw and caches it", () => {
+  it("gives an empty set on a throw and caches it", async () => {
     let n = 0;
     const bad = () => {
       n++;
       throw new Error("x");
     };
-    expect(codexExecFlags("c2", { run: bad }).size).toBe(0);
-    expect(codexExecFlags("c2", { run: bad }).size).toBe(0);
+    expect((await codexExecFlags("c2", { run: bad })).size).toBe(0);
+    expect((await codexExecFlags("c2", { run: bad })).size).toBe(0);
     expect(n).toBe(1);
   });
 
-  it("reads each form once and keeps them apart", () => {
-    codexExecFlags("c3", { run });
-    codexExecFlags("c3", { run });
-    codexExecFlags("c3", { run, resume: true });
-    codexExecFlags("c3", { run, resume: true });
+  it("reads each form once and keeps them apart", async () => {
+    await codexExecFlags("c3", { run });
+    await codexExecFlags("c3", { run });
+    await codexExecFlags("c3", { run, resume: true });
+    await codexExecFlags("c3", { run, resume: true });
     expect(calls).toEqual([["exec", "--help"], ["exec", "resume", "--help"]]);
   });
 
-  it("reads again after a reset or after 10 minutes", () => {
+  it("reads again after a reset or after 10 minutes", async () => {
     const t0 = 1_000_000;
-    codexExecFlags("c4", { run, now: t0 });
-    codexExecFlags("c4", { run, now: t0 + 599_999 });
+    await codexExecFlags("c4", { run, now: t0 });
+    await codexExecFlags("c4", { run, now: t0 + 599_999 });
     expect(calls).toHaveLength(1);
-    codexExecFlags("c4", { run, now: t0 + 600_000 });
+    await codexExecFlags("c4", { run, now: t0 + 600_000 });
     expect(calls).toHaveLength(2);
     resetCodexFlagsCache();
-    codexExecFlags("c4", { run, now: t0 + 600_000 });
+    await codexExecFlags("c4", { run, now: t0 + 600_000 });
     expect(calls).toHaveLength(3);
   });
 });
