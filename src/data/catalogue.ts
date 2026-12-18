@@ -95,6 +95,8 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "controller-suggestions.json", "suggested watcher changes that wait for an admin, and dismissed ones (never a secret)", { ...PERSONAL, ...VERSIONED }),
   item("state", "setting-backups.json", "backups of watcher changes, for undo (never a secret)", { ...PERSONAL, ...VERSIONED }),
   item("state", "setting-backups.*.done", "empty marks that a watcher change was saved, until its backup is completed"),
+  item("state", "config-backups.json", "backups of settings changes, for undo (never a secret)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "config-backups.*.done", "empty marks that the settings were saved, until their backup is completed"),
   item("essential", "known_hosts", "SSH host keys"),
   tree("essential", "delivery-keys", "keys that sign delivery contracts", SECRET),
   item("essential", "skill-lifecycle.jsonl", "quarantined and revoked skill versions (a security record, never cleaned up)"),

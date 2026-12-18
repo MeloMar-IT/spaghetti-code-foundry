@@ -118,6 +118,31 @@ describe("Settings → Network", () => {
     expect(puts[0].server.memory_limit_mb).toBe(3000);
   });
 
+  it("sends the typed reason with the save, empties the field and shows Recent changes", async () => {
+    const { main } = await render({});
+    const urls: string[] = [];
+    const stub = globalThis.fetch;
+    globalThis.fetch = ((url: string, init?: RequestInit) => {
+      urls.push(`${init?.method ?? "GET"} ${url}`);
+      return stub(url, init);
+    }) as typeof fetch;
+    const label = main.all("label").find((l) => l.textContent.startsWith("Why (optional)"))!;
+    label.all("input")[0]!.value = "  slower ";
+    main.all("button").find((b) => b.textContent === "Save")!.click();
+    await flush();
+    expect(urls).toContain("PUT /api/config?reason=slower");
+    expect(urls).toContain("GET /api/settings/backups?limit=20");
+    expect(label.all("input")[0]!.value).toBe("");
+    expect(main.all("h3").map((h) => h.textContent)).toContain("Recent changes");
+  });
+
+  it("has no Why field on a read-only screen", async () => {
+    await render({});
+    const main = new FakeElement("main");
+    offs.push(await ui.renderSettings(main, { readOnly: true }));
+    expect(main.all("label").filter((l) => l.textContent.startsWith("Why (optional)"))).toEqual([]);
+  });
+
   it("shows the message of a failed save", async () => {
     const { main, puts } = await render({}, "127.0.0.1", 400);
     main.all("button").find((b) => b.textContent === "Save")!.click();

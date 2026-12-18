@@ -368,8 +368,11 @@ export const api = {
   restartState: () => req("GET", "/api/restart"),
   requestRestart: () => req("POST", "/api/restart"),
   cancelRestart: () => req("DELETE", "/api/restart"),
-  saveConfig: (config, version = configVersions.get(config)) => req("PUT", "/api/config", config, false, false, version ? { "x-config-version": version } : undefined),
-  resetSetting: (key, version) => req("POST", "/api/settings/reset", { key }, false, false, version ? { "x-config-version": version } : undefined),
+  saveConfig: (config, version = configVersions.get(config), reason) => req("PUT", withReason("/api/config", reason), config, false, false, version ? { "x-config-version": version } : undefined),
+  resetSetting: (key, version, reason) => req("POST", withReason("/api/settings/reset", reason), { key }, false, false, version ? { "x-config-version": version } : undefined),
+  // The recent changes of the settings, newest first. Both calls have a time limit.
+  configBackups: ({ limit } = {}) => req("GET", `/api/settings/backups${limit ? `?limit=${enc(String(limit))}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
+  undoConfigBackup: (id, reason) => req("POST", withReason(`/api/settings/backups/${enc(id)}/undo`, reason), undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),
   watchers: () => req("GET", "/api/watchers"),
   monitor: () => req("GET", "/api/monitor"),
   monitorTrends: (days) => req("GET", `/api/monitor/trends${days ? `?days=${enc(String(days))}` : ""}`, undefined, false, false, undefined, AbortSignal.timeout(SAVE_TIMEOUT_MS)),

@@ -32,6 +32,7 @@ beforeEach(() => {
   (globalThis as any).fetch = async (url: string, init: { method: string; body?: string }) => {
     if (init.method === "GET") {
       if (configGate) await configGate;
+      if (url.startsWith("/api/settings/backups")) return reply([]);
       return url === "/api/config" ? reply(config) : url === "/api/settings" ? reply({ settings: describeSettings(), startup: [] }) : reply(info);
     }
     sent.push({ method: init.method, url, body: init.body ? JSON.parse(init.body) : undefined });
@@ -72,6 +73,7 @@ describe("loading", () => {
     expect(main.textContent).toContain("Loading settings…");
     g.release();
     await done;
+    await flush(); // the "Recent changes" card loads after the page
     expect(main.all("div").some((d) => d.attrs["aria-busy"] === "true")).toBe(false);
   });
   it("rejects when /api/config fails, so the router draws the error", async () => {

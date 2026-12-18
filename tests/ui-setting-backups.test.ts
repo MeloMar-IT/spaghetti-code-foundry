@@ -142,6 +142,40 @@ describe("Recent changes", () => {
   });
 });
 
+describe("Recent changes of the settings", () => {
+  const entry = change({ action: "reset", watcherId: undefined, changes: [{ path: "concurrency", old: "1", new: "2" }] });
+  const settingsApi = (undone: unknown[]) => ({
+    configBackups: async (q: unknown) => {
+      calls.list.push(q);
+      return [entry, change({ id: "b2", canUndo: false, cannotUndo: "this change was undone already" })];
+    },
+    undoConfigBackup: async (...args: unknown[]) => void undone.push(args),
+  });
+
+  it("lists the changes and undoes one after the dialog", async () => {
+    const undone: unknown[] = [];
+    let after = 0;
+    const box = new FakeElement("div");
+    ui = await mod.renderConfigChanges(box, { a: settingsApi(undone), onUndone: () => void after++ });
+    expect(box.textContent).toContain("Reset");
+    expect(box.textContent).toContain("concurrency: 1 → 2");
+    expect(box.all("button").filter((b) => b.textContent === "Undo")).toHaveLength(1);
+    expect(calls.list).toEqual([{ limit: 20 }]);
+    button(box, "Undo")!.click();
+    expect(root().textContent).toContain("concurrency: 2 → 1");
+    button(root(), "Undo")!.click();
+    await settled();
+    expect(undone).toEqual([["b1", ""]]);
+    expect(after).toBe(1);
+  });
+
+  it("offers no Undo on a read-only screen", async () => {
+    const box = new FakeElement("div");
+    ui = await mod.renderConfigChanges(box, { a: settingsApi([]), readOnly: true });
+    expect(button(box, "Undo")).toBeUndefined();
+  });
+});
+
 describe("the Why field", () => {
   it("is a labelled input that reads trimmed", () => {
     const why = mod.reasonField();
