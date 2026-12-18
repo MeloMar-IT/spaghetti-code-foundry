@@ -54,7 +54,13 @@ Local models cost nothing and keep your code on your machine. Choose models trai
 
 ### 4. Set routing rules
 
-Rules decide which model runs which step. The first matching rule wins, even over models written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a visit number (`From visit 2` means only retries). The **Agent** column narrows a rule to *Claude Code steps* or *Codex steps*; the default is *any agent*. The presets add common rules:
+Rules decide which model runs which step. The first matching rule wins, even over models written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a visit number (`From visit 2` means only retries). The **Agent** column narrows a rule to *Claude Code steps* or *Codex steps*; the default is *any agent*.
+
+To send only low-risk stories to a cheaper model, set **Max plan risk** (0 to 100) on the rule. The rule then matches only when the run's plan risk score, from the flow's `risk_gate` step, is at or below that number. A run with no score never matches it, so unknown risk is treated as high. The run log shows the score and the rule when the rule picks the model.
+
+To keep a run going when a local model is down or stuck, set **Else** on the rule to a second model. The step runs on the rule's model first. It switches to the **Else** model, once, when the first model cannot be reached, runs out of time, or gives no usable result (a review without its `VERDICT:` line, or a coding step that changed nothing). If the **Else** model also fails, the step fails or waits as it does without a rule. The run log shows the switch and why, and both tries count in the cost. Rate limits and sign-in errors do not switch; use fallback models for those. Set `else` in `config.yaml` with `router.rules` (the `else` key of a rule), or in the **Else** column of the Models page.
+
+The presets add common rules:
 
 - **Retries on Opus**: fix steps use Opus from their second attempt.
 - **Codex reviews Claude's code**: review steps run on Codex.

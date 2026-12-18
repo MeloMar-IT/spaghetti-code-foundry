@@ -6,6 +6,7 @@ import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
+import { heavySteps } from "../containers/heavy-steps.js";
 import { recordWorkspace } from "../containers/workspace-record.js";
 import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
@@ -14,6 +15,7 @@ import { refusedCommandReason } from "../agents/command-allow.js";
 import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
+import type { DependencyFolder } from "../containers/deps-volume.js";
 import { containerStepRefusal, runsTests, withTestLimits, type StepContainer } from "../containers/run-steps.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
@@ -152,6 +154,14 @@ export interface Engine {
   deliverySettings?: () => Config["delivery"];
   /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
   container?: StepContainer;
+  /** #1573: makes a new run container with these folders as volumes, and puts it in `container`. */
+  replaceContainer?: (folders: DependencyFolder[]) => Promise<void>;
+  /** #1573: how many `parallel` steps run now: the container is never replaced then. */
+  parallel?: number;
+  /** #1573: what this process already tried or said about dependency folders. */
+  depsSeen?: Set<string>;
+  /** #1573: the dependencies could not be installed again: each loop up to the top one fails the run with this reason. */
+  depsFailed?: string;
   /** The top-level claude or shell step that runs now and may go on in the run container through a restart of the server (#1467). */
   keptStepId?: string;
 }
@@ -162,7 +172,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -171,6 +181,8 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   refusals?: CommandRefusal[];
   /** The allow rules the session was given. Not stored. */
   allowRules?: string[];
+  /** Docker's file sharing stopped (#1572): a retry waits for Docker. Not stored. */
+  dockerSharing?: boolean;
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -290,6 +302,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     codex_home: res.codexHome ?? "",
     agent: res.agent ?? "",
     skills_digest: res.skills?.digest ?? "",
+    switched: res.switched ? "yes" : "",
     visit,
   };
   if (!scope.prefix) {
@@ -738,6 +751,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
           container: engine.container,
+          heavy: engine.container ? { slots: heavySteps, limit: engine.config.containers.heavy_steps } : undefined,
           dockerEnv,
           dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
@@ -801,7 +815,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const spent = shellStepCost(r.output);
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
-      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
+      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error, exitCode: r.exitCode, ...(r.dockerSharing ? { dockerSharing: true } : {}), ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 
     case "parallel": {
@@ -810,6 +824,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // A team's steps on Linux run one after another: what a sandboxed step makes of the server's files is only removed when
       // that step ends (held-run.ts), so no other step of the run may work meanwhile.
       const oneByOne = process.platform === "linux" && !engine.container && heldWorkspace(engine.summary.workspace);
+      engine.parallel = (engine.parallel ?? 0) + 1;
       const results = await runParallel(
         step.steps.map((id) => async () => {
           const sub = byId.get(id)!;
@@ -848,7 +863,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           return { id, res };
         }),
         oneByOne,
-      );
+      ).finally(() => {
+        engine.parallel = (engine.parallel ?? 1) - 1;
+      });
       const failed = results.filter((r) => !r.res.ok).map((r) => r.id);
       // A hold needs a person at this step; inside a parallel step it cannot be kept, so the run ends here (on_failure is not followed).
       if (results.some((r) => r.res.held)) {

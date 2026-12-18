@@ -124,6 +124,38 @@ describe("the E-mail panel", () => {
     }
   });
 
+  it("gives the test call a time limit above the longest SMTP conversation", async () => {
+    const { MAIL_TEST_TIMEOUT_MS } = (await import("../ui/api.js" as string)) as { MAIL_TEST_TIMEOUT_MS: number };
+    const { SMTP_MAX_WAITS, SMTP_TIMEOUT_MS } = await import("../src/mail/smtp.js");
+    expect(MAIL_TEST_TIMEOUT_MS).toBeGreaterThanOrEqual(SMTP_MAX_WAITS * SMTP_TIMEOUT_MS + 30_000);
+    const signals: unknown[] = [];
+    const inner = (globalThis as any).fetch;
+    (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") signals.push(init.signal);
+      return inner(url, init);
+    };
+    const { el } = mailPanel();
+    await shown(el, "Password: not set");
+    button(el, "Send test e-mail")!.click();
+    await vi.waitFor(() => expect(signals.length).toBe(1));
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+  });
+
+  it("says 'Not confirmed' and turns the button on again when the time limit passes", async () => {
+    const inner = (globalThis as any).fetch;
+    (globalThis as any).fetch = async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") throw new DOMException("x", "TimeoutError");
+      return inner(url, init);
+    };
+    const { el } = mailPanel();
+    await shown(el, "Password: not set");
+    button(el, "Send test e-mail")!.click();
+    await shown(el, "Not confirmed:");
+    expect(el.textContent).toContain("may or may not arrive");
+    expect(el.textContent).not.toContain("not sent");
+    expect((button(el, "Send test e-mail") as any).disabled).toBe(false);
+  });
+
   it("shows nothing when the state cannot be loaded", async () => {
     state = "fail";
     const { el, refresh } = mailPanel();

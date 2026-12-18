@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -291,8 +291,12 @@ export const RouterRuleSchema = z
     min_visit: z.number().int().positive().optional(),
     /** Only steps whose own target (without the router) runs on this agent. */
     agent: z.enum(["claude", "codex"]).optional(),
+    /** Only when the run's plan risk score (risk_gate) is at or below this; a run with no score never matches. */
+    max_risk: z.number().int().min(0).max(100).optional(),
     /** Model spec, e.g. sonnet, codex, codex:gpt-5, ollama:qwen3-coder. */
     model: z.string().min(1),
+    /** Model spec that takes over when the rule's model cannot be reached, runs out of time or gives no usable result (#1583). */
+    else: z.string().min(1).optional(),
   })
   .strict();
 
@@ -723,6 +727,8 @@ export const ConfigSchema = z
       cpus: z.number().min(0.5).max(64).default(2),
       /** The processor limit of a run container while one of its steps runs the tests; `cpus` is the limit the rest of the time and the number the queue counts. Not above `cpus` means no change. */
       test_cpus: z.number().min(0.5).max(64).default(4),
+      /** The most shell steps (clone, install, build, tests) that run at once in run containers on this computer; 0 = no limit (#1571). */
+      heavy_steps: z.number().int().min(0).max(64).default(2),
       max_minutes: z.number().int().min(5).max(1440).default(120),
       /** #1451: `on` runs every step of a run in that run's own container, started by the container service. */
       runs: z.enum(["on", "off"]).default("off"),
@@ -1313,10 +1319,49 @@ export function saveConfig(config: unknown, path = CONFIG_PATH()): Config {
   const text = readConfigText(path);
   const out = editConfigText(text, config, path);
   if (out.text !== text) {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, out.text);
+    writeConfigFile(path, out.text);
   }
   return out.config;
+}
+
+/** Test hooks of writeConfigFile. */
+export interface ConfigWriteIo {
+  rename?: (from: string, to: string) => void;
+  write?: (fd: number, text: string) => void;
+}
+
+/**
+ * Replaces a config file in one step: a temporary file next to it, flushed, then renamed over it. On any failure the old
+ * file stays as it was and the temporary file this call made is removed. An existing file keeps its mode (a new one gets
+ * 0600, it can hold secrets); a link stays a link and its target gets the text.
+ */
+export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo): void {
+  let target = path;
+  let mode: number | undefined;
+  try {
+    target = realpathSync(path);
+    mode = statSync(target).mode & 0o777;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    target = path; // a missing file is a new one
+  }
+  mkdirSync(dirname(target), { recursive: true });
+  const tmp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+  const fd = openSync(tmp, "wx", 0o600); // fails when the name exists: that file is not ours and stays
+  try {
+    try {
+      if (io?.write) io.write(fd, text);
+      else writeSync(fd, text);
+      fsyncSync(fd);
+      chmodSync(tmp, mode ?? 0o600);
+    } finally {
+      closeSync(fd);
+    }
+    (io?.rename ?? renameSync)(tmp, target);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /** Per-repo settings in <repo>/.claude-factory/config.yaml (e.g. test_cmd). */

@@ -1,7 +1,9 @@
 import { dockerCommand, hookMounts, type ExtraMount, type LineScan } from "../engine/guards.js";
+import type { HeavyStepLimit } from "../containers/heavy-steps.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { AnsiStripper, scanSplitter, TailText } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
+import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Characters of shell output the engine keeps when a step sets no `max_output`. */
@@ -27,6 +29,8 @@ export interface ShellRunResult {
   slotWaitMs?: number;
   /** Time test runs were paused while the machine was overloaded (ms). Absent when not paused. */
   pausedMs?: number;
+  /** Docker's file sharing stopped (#1572). */
+  dockerSharing?: true;
 }
 
 export async function runShell(o: {
@@ -62,6 +66,8 @@ export async function runShell(o: {
   slotWaits?: SlotWaitWatch;
   /** Run the command in the run container (#1451). */
   container?: StepContainer;
+  /** The heavy-step limit of run containers (#1571); used only with `container`. */
+  heavy?: HeavyStepLimit;
 }):Promise<ShellRunResult> {
   const env: NodeJS.ProcessEnv = { ...NO_COLOR_ENV, ...o.env };
   let cmd = "/bin/sh";
@@ -94,6 +100,7 @@ export async function runShell(o: {
     meter: o.meter,
     slotWaits: o.slotWaits,
     container: o.container,
+    heavy: o.container ? o.heavy : undefined,
     memoryUnavailable: o.dockerImage ? true : undefined,
   });
   const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs, ...(res.slotWait.pausedMs ? { pausedMs: res.slotWait.pausedMs } : {}) } : {};
@@ -101,6 +108,7 @@ export async function runShell(o: {
   const truncated = cut ? { truncated: true } : {};
   if (res.aborted) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: "cancelled", ...truncated, ...slot };
   if (res.timedOut) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: timedOutError(res.slotWait), ...truncated, ...slot };
+  if (res.dockerSharing && res.exitCode !== 0) return { ok: false, output, stderr, scanned, exitCode: res.exitCode, error: DOCKER_SHARING_STOPPED, dockerSharing: true, ...truncated, ...slot };
   return {
     ok: res.exitCode === 0,
     output,

@@ -18,6 +18,13 @@ export const DRIVER_LOST = "another process drives this run now";
 export const bootTime = (): number => Date.now() - uptime() * 1000;
 const processStart = (): number => Date.now() - process.uptime() * 1000;
 
+/** The run's state lock stayed held for as long as the caller was willing to wait. */
+export class RunStateBusyError extends Error {
+  constructor() {
+    super("another scf process is writing the state of this run; try again");
+  }
+}
+
 /**
  * Runs `write` while holding the run's state lock. Saving a run as interrupted, taking the driver lock and starting a
  * resume all take it, so one cannot overwrite the other between its read and its write, also across processes. Throws
@@ -25,7 +32,7 @@ const processStart = (): number => Date.now() - process.uptime() * 1000;
  */
 export function withRunStateLock<T>(runDir: string, write: () => T, waitMs = 5_000): T {
   const lock = join(runDir, ".state.lock");
-  if (!acquireLock(lock, waitMs)) throw new Error("another scf process is writing the state of this run; try again");
+  if (!acquireLock(lock, waitMs)) throw new RunStateBusyError();
   try {
     return write();
   } finally {
@@ -205,8 +212,8 @@ export interface RunDriver {
   tookOver?: DriverHolder;
   /** True once the lock holds another token or is gone; it stays true. A read that fails for a moment does not count. */
   lost(): boolean;
-  /** Removes the lock when it is still ours. Never throws. */
-  release(): void;
+  /** Removes the lock when it is still ours. Waits at most `waitMs` for the state lock (default 5 s). Never throws. */
+  release(waitMs?: number): void;
 }
 
 /** Makes this process the driver of the run. Throws RunHeldError when another driver holds it. */
@@ -246,12 +253,12 @@ function handle(runDir: string, token: string, tookOver: DriverHolder | undefine
       isLost = "missing" in r || ("lock" in r && r.lock.token !== token);
       return isLost;
     },
-    release() {
+    release(waitMs = 5_000) {
       if (released) return;
       released = true;
       try {
         try {
-          withRunStateLock(runDir, removeOwn);
+          withRunStateLock(runDir, removeOwn, waitMs);
         } catch {
           removeOwn();
         }

@@ -4,7 +4,7 @@ import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { excusedRefusal, ruleAllows } from "../src/agents/command-allow.js";
 import { analystSet, claudeIsolated, codexSandbox, readOnlyNote, sessionToResume } from "../src/agents/run.js";
-import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_VARS, needsClaudeSignIn, parseSpec, providerKeyVars, resolveTarget, stepRoute, toTarget } from "../src/agents/targets.js";
+import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_VARS, needsClaudeSignIn, parseSpec, providerKeyVars, resolveTarget, riskAllows, riskRuleLine, routerRisks, stepRoute, stepRule, toTarget } from "../src/agents/targets.js";
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
 import { envAiTokenVar } from "../src/auth/ai-token.js";
 import { SIGN_IN_REASON } from "../src/errors.js";
@@ -703,6 +703,108 @@ steps:
   });
 });
 
+describe("routing rules with max_risk", () => {
+  const f = parseFlow(`
+name: f
+defaults: {model: sonnet}
+steps:
+  - {id: fix, type: claude, prompt: x}
+  - {id: cross, type: claude, agent: codex, prompt: x}
+`);
+  const [fix, cross] = f.steps as ClaudeStep[];
+  const rules = (...r: Record<string, unknown>[]) => cfg({ router: { rules: r } });
+  const cheap = { step: "^fix$", max_risk: 30, model: "ollama:qwen3-coder:30b" };
+
+  it("allows any risk without max_risk, and needs a score at or below it otherwise", () => {
+    expect([undefined, 100].map((r) => riskAllows({}, r))).toEqual([true, true]);
+    expect([0, 30, 31, undefined].map((r) => riskAllows({ max_risk: 30 }, r))).toEqual([true, true, false, false]);
+    expect([0, 1].map((r) => riskAllows({ max_risk: 0 }, r))).toEqual([true, false]);
+  });
+
+  it("picks the rule's model only for a low enough score", () => {
+    const c = rules(cheap);
+    const label = (risk?: number) => resolveTarget(fix!, f, c, 1, undefined, risk).label;
+    expect(label(30)).toBe("claude:ollama:qwen3-coder:30b");
+    expect(label(31)).toBe("claude:anthropic:sonnet");
+    expect(label()).toBe("claude:anthropic:sonnet");
+    expect(resolveTarget(fix!, f, rules(cheap, { model: "opus" }), 1, undefined, 31).label).toBe("claude:anthropic:opus");
+  });
+
+  it("names the rule, model, score and limit", () => {
+    const match = stepRule(fix!, f, rules({ step: "^other$", model: "opus" }, cheap), 1, undefined, 20)!;
+    expect(match.index).toBe(1);
+    expect(riskRuleLine(match, 20)).toBe("    · model ollama:qwen3-coder:30b: routing rule 2 (plan risk 20, at or below max_risk 30)");
+  });
+
+  it("tries no score and every distinct max_risk before a run has one", () => {
+    expect(routerRisks(rules({ model: "opus" }))).toEqual([undefined]);
+    expect(routerRisks(rules({ max_risk: 30, model: "a" }, { max_risk: 60, model: "b" }, { max_risk: 30, model: "c" }))).toEqual([undefined, 30, 60]);
+  });
+
+  it("the analyst and stepRoute see the same score", () => {
+    const c = rules(cheap);
+    expect(analystSet(fix!, f, c, 1, undefined, 20)).toEqual({});
+    expect(stepRoute(fix!, f, c, 1, undefined, 31)).toBeUndefined();
+  });
+
+  it("holds for a Claude sign-in when the rule's model or the step's own model needs it", () => {
+    const needs = (step: ClaudeStep, rule: Record<string, unknown>) => needsClaudeSignIn({ ...f, steps: [step] }, rules(rule), "/repo");
+    expect(needs(cross!, { max_risk: 30, model: "sonnet" })).toBe(true);
+    expect(needs(fix!, { max_risk: 30, model: "codex" })).toBe(true);
+    expect(needs(cross!, { max_risk: 30, model: "codex:ollama:x" })).toBe(false);
+    expect(needs(cross!, { min_visit: 2, max_risk: 30, model: "sonnet" })).toBe(true);
+    expect(needs({ ...cross!, skip_if_signed_out: true }, { max_risk: 30, model: "sonnet" })).toBe(false);
+  });
+
+  it("the server's config check takes a whole number from 0 to 100 only", () => {
+    const ok = (max_risk: unknown) => ConfigSchema.safeParse({ router: { rules: [{ model: "opus", max_risk }] } }).success;
+    expect([0, 50, 100].map(ok)).toEqual([true, true, true]);
+    expect([-1, 101, 2.5, "20"].map(ok)).toEqual([false, false, false, false]);
+  });
+});
+
+describe("a run with a max_risk rule", () => {
+  let tmp: string;
+  let repo: string;
+  let runsDir: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "factory-risk-"));
+    repo = join(tmp, "repo");
+    runsDir = join(tmp, "runs");
+    mkdirSync(repo);
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const config = cfg({ router: { rules: [{ step: "^a$", max_risk: 30, model: "codex" }] } });
+  const start = (steps: string, conf = config, limits = "") => runFlow(parseFlow(`
+name: t
+workspace: inplace
+${limits}
+steps:
+${steps}`), { task: "t", repo, runsDir, claudeBin, config: conf });
+  const gate = (out: string) => `  - {id: risk_gate, type: shell, run: 'echo "${out}"'}
+  - {id: a, type: claude, prompt: "SAY done"}
+`;
+  const log = (runDir: string) => readFileSync(liveLogFile(runDir), "utf8");
+  const line = "routing rule 1 (plan risk 20, at or below max_risk 30)";
+
+  it("routes by the stored score, also after a resume", async () => {
+    const s = await start(gate("RISK: 20"));
+    expect(s.history.at(-1)!.agent).toBe("codex:openai");
+    expect(log(s.runDir)).toContain(line);
+    const r = await resumeRun({ runId: s.runId, runsDir, claudeBin, from: "a", config });
+    expect(r.history.at(-1)!.agent).toBe("codex:openai");
+    expect(log(r.runDir).split(line)).toHaveLength(3);
+  });
+
+  it("does not name the rule when the budget fallback picked the model", async () => {
+    const conf = cfg({ router: { rules: config.router.rules, fallback: ["codex:gpt-5"] } });
+    const s = await start(`  - {id: paid, type: claude, prompt: "SAY paid"}\n${gate("RISK: 20")}`, conf, "limits: {max_cost_usd: 0.005}");
+    expect(s.history.at(-1)!.agent).toBe("codex:openai:gpt-5");
+    expect(log(s.runDir)).not.toContain("routing rule");
+  });
+});
+
 describe("evals", () => {
   it("withModel overrides agent and provider on every agent step", () => {
     const f = withModel(parseFlow(`
@@ -788,41 +890,41 @@ describe("codexExecFlags", () => {
     calls.length = 0;
   });
 
-  it("parses the help text", () => {
-    const f = codexExecFlags("c1", { run });
+  it("parses the help text", async () => {
+    const f = await codexExecFlags("c1", { run });
     expect(f.has("--json")).toBe(true);
     expect(f.has("--ignore-user-config")).toBe(true);
     expect(f.has("-m")).toBe(false);
   });
 
-  it("gives an empty set on a throw and caches it", () => {
+  it("gives an empty set on a throw and caches it", async () => {
     let n = 0;
     const bad = () => {
       n++;
       throw new Error("x");
     };
-    expect(codexExecFlags("c2", { run: bad }).size).toBe(0);
-    expect(codexExecFlags("c2", { run: bad }).size).toBe(0);
+    expect((await codexExecFlags("c2", { run: bad })).size).toBe(0);
+    expect((await codexExecFlags("c2", { run: bad })).size).toBe(0);
     expect(n).toBe(1);
   });
 
-  it("reads each form once and keeps them apart", () => {
-    codexExecFlags("c3", { run });
-    codexExecFlags("c3", { run });
-    codexExecFlags("c3", { run, resume: true });
-    codexExecFlags("c3", { run, resume: true });
+  it("reads each form once and keeps them apart", async () => {
+    await codexExecFlags("c3", { run });
+    await codexExecFlags("c3", { run });
+    await codexExecFlags("c3", { run, resume: true });
+    await codexExecFlags("c3", { run, resume: true });
     expect(calls).toEqual([["exec", "--help"], ["exec", "resume", "--help"]]);
   });
 
-  it("reads again after a reset or after 10 minutes", () => {
+  it("reads again after a reset or after 10 minutes", async () => {
     const t0 = 1_000_000;
-    codexExecFlags("c4", { run, now: t0 });
-    codexExecFlags("c4", { run, now: t0 + 599_999 });
+    await codexExecFlags("c4", { run, now: t0 });
+    await codexExecFlags("c4", { run, now: t0 + 599_999 });
     expect(calls).toHaveLength(1);
-    codexExecFlags("c4", { run, now: t0 + 600_000 });
+    await codexExecFlags("c4", { run, now: t0 + 600_000 });
     expect(calls).toHaveLength(2);
     resetCodexFlagsCache();
-    codexExecFlags("c4", { run, now: t0 + 600_000 });
+    await codexExecFlags("c4", { run, now: t0 + 600_000 });
     expect(calls).toHaveLength(3);
   });
 });

@@ -15,6 +15,9 @@ const wrongKind: Record<string, string[]> = {
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   "keychain-doctor": ["credentials.json"],
+  "mail-intents": ["audit.jsonl"],
+  // The real files moved aside while a folder takes their place.
+  "mail-audit-trail": ["audit.jsonl", "mail-intents.json", "audit.jsonl.aside", "mail-intents.json.aside"],
   "metrics-sharing-api": ["audit.jsonl"],
   monitor: ["monitor-repair-state.json"],
   "monitor-cli": ["step-stats.1.jsonl"],

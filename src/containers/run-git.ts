@@ -178,6 +178,49 @@ export function containerGit(container: StepContainer, args: readonly string[], 
   return inContainer(container, { program: "git", args: [...SAFE_OPTIONS, "-c", "protocol.allow=never", ...args] }, o);
 }
 
+export interface ContainerCommandResult {
+  code: number | null;
+  /** The end of stderr. */
+  stderr: string;
+  timedOut: boolean;
+}
+
+/**
+ * Runs a program in the run container for the engine (#1573): an install from a lockfile. Unlike `containerGit` it has none of
+ * the git restrictions, gets no variables of its own and no limit on the output. Never rejects.
+ */
+export async function containerCommand(container: StepContainer, program: string, args: readonly string[], o: { cwd: string; timeoutMs: number; signal?: AbortSignal }): Promise<ContainerCommandResult> {
+  // a copy without the keeper: a call of ours is never the step that goes on through a restart of the server (#1467)
+  const { restart: dropped, ...box } = container;
+  void dropped;
+  let id: string | undefined;
+  try {
+    const r = await runProcess(program, [...args], {
+      cwd: o.cwd,
+      env: {},
+      stdin: "",
+      timeoutMs: o.timeoutMs,
+      ...(o.signal ? { signal: o.signal } : {}),
+      logFile: "/dev/null",
+      redactor: makeRedactor([]),
+      keep: { stdout: 1, stderr: STDERR_KEEP },
+      container: box,
+      onContainerRequest: (requestId) => (id = requestId),
+    });
+    return { code: r.aborted ? null : r.exitCode, stderr: r.stderr, timedOut: r.timedOut };
+  } catch (e) {
+    return { code: null, stderr: e instanceof Error ? e.message : String(e), timedOut: false };
+  } finally {
+    if (id) {
+      try {
+        rmSync(join(box.resultsDir, id), { recursive: true, force: true });
+      } catch {
+        // the run's folder goes with the run
+      }
+    }
+  }
+}
+
 /** `containerGit` bound to a folder: the shape the git readers take. */
 export function boundContainerGit(container: StepContainer, cwd: string, signal?: AbortSignal): AsyncGitCall {
   return (args, o = {}) =>

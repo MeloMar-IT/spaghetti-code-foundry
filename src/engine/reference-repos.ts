@@ -33,6 +33,8 @@ export const REF_POLICY = "a policy refused access to it";
 export const REF_PATH = "the reference folder of this run cannot be used";
 export const REF_NO_SANDBOX = "this run has no OS sandbox, so a shell step could make a copy writable again; references need a sandboxed run";
 
+export const REF_IN_CONTAINER = "a run container cannot reach reference repositories yet; turn containers.runs off to use them";
+
 export type Visibility = "public" | "private" | "unknown";
 type Credential = "none" | "machine" | "repository";
 
@@ -233,6 +235,8 @@ export interface PrepareContext {
   signal?: AbortSignal;
   /** What holds the copies read only (see referenceHold). Undefined: no copy is made, file modes alone do not stop a user's shell step. */
   hold: ReferenceHold | undefined;
+  /** The steps run in a run container, which cannot see the copies (#1574): none is made. */
+  container?: boolean;
 }
 
 /**
@@ -273,9 +277,9 @@ export async function prepareReferences(summary: RunSummary, config: Pick<Config
     say(`! reference ${repo}: skipped — ${reason}`);
   };
   const base = referencesDir(summary.runDir);
-  if (!ctx.hold) {
+  if (ctx.container || !ctx.hold) {
     removeReferences(summary.runDir);
-    for (const repo of refs.repos) skip(repo, REF_NO_SANDBOX);
+    for (const repo of refs.repos) skip(repo, ctx.container ? REF_IN_CONTAINER : REF_NO_SANDBOX);
     summary.references = [...(Array.isArray(summary.references) ? summary.references : []), ...records].slice(-MAX_RECORDS);
     return;
   }

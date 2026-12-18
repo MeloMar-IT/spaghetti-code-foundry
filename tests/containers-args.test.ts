@@ -300,7 +300,7 @@ describe("checkRunMounts", () => {
 
 describe("the settings and the catalogue", () => {
   it("has low defaults", () => {
-    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, test_cpus: 4, max_minutes: 120, runs: "off", allowed_images: [] });
+    expect(ConfigSchema.parse({}).containers).toEqual({ image: "node:22-slim", memory_mb: 2048, cpus: 2, test_cpus: 4, heavy_steps: 2, max_minutes: 120, runs: "off", allowed_images: [] });
   });
 
   it("takes on and off for containers.runs and nothing else", () => {
@@ -312,14 +312,14 @@ describe("the settings and the catalogue", () => {
 
   it("refuses values outside the ranges and unknown keys", () => {
     const bad = (c: Record<string, unknown>) => ConfigSchema.safeParse({ containers: c }).success;
-    for (const c of [{ memory_mb: 255 }, { memory_mb: 65_537 }, { memory_mb: 1.5 }, { cpus: 0.4 }, { cpus: 65 }, { max_minutes: 4 }, { max_minutes: 1441 }, { image: "Bad Image" }, { privileged: true }, { mounts: ["/"] }]) {
+    for (const c of [{ memory_mb: 255 }, { memory_mb: 65_537 }, { memory_mb: 1.5 }, { cpus: 0.4 }, { cpus: 65 }, { heavy_steps: -1 }, { heavy_steps: 65 }, { heavy_steps: 1.5 }, { max_minutes: 4 }, { max_minutes: 1441 }, { image: "Bad Image" }, { privileged: true }, { mounts: ["/"] }]) {
       expect(bad(c)).toBe(false);
     }
-    expect(bad({ memory_mb: 256, cpus: 0.5, max_minutes: 5 })).toBe(true);
+    expect(bad({ memory_mb: 256, cpus: 0.5, max_minutes: 5, heavy_steps: 0 })).toBe(true);
   });
 
   it("describes the keys, drawn by a generated control", () => {
-    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.test_cpus", "containers.max_minutes", "containers.runs", "containers.allowed_images"];
+    const keys = ["containers.image", "containers.memory_mb", "containers.cpus", "containers.test_cpus", "containers.heavy_steps", "containers.max_minutes", "containers.runs", "containers.allowed_images"];
     for (const k of keys) {
       expect(isCovered(k)).toBe(true);
       expect(SETTING_TEXTS[k]?.control).toBeUndefined();
@@ -376,5 +376,32 @@ describe("startArgs with a Docker of the run's own (#1240)", () => {
   it("holds a frozen block, and a stop that removes the volume", () => {
     expect(Object.isFrozen(DOCKER_BLOCK)).toBe(true);
     expect(stopArgs("x")).toEqual(["rm", "-f", "-v", "x"]);
+  });
+});
+
+describe("startArgs with dependency folders (#1573)", () => {
+  const d = makeData();
+  const volumes = (a: string[]) => pairs(a, "--mount").filter((m) => m?.startsWith("type=volume"));
+  const targets = (a: string[]) => pairs(a, "--mount").map((m) => /target=([^,]+)/.exec(m ?? "")?.[1]);
+
+  it("adds one volume mount for each folder, and none without a list", () => {
+    expect(volumes(build(mountsOf(d)))).toEqual([]);
+    expect(build(mountsOf(d), { deps: [] })).toEqual(build(mountsOf(d)));
+    expect(volumes(build(mountsOf(d), { deps: ["node_modules", "repo/node_modules"] }))).toEqual(["type=volume,target=/work/node_modules", "type=volume,target=/work/repo/node_modules"]);
+  });
+
+  it("refuses another folder, one given twice, and the GitHub container", () => {
+    expect(() => build(mountsOf(d), { deps: ["x/node_modules"] })).toThrow(/dependency folder/);
+    expect(() => build(mountsOf(d), { deps: ["node_modules", "node_modules"] })).toThrow(/dependency folder/);
+    expect(() => build(checkRun(d), { deps: ["node_modules"], github: true })).toThrow(/no dependency volume/);
+  });
+
+  it("keeps the fixed Docker block and gives every mount a target of its own", () => {
+    const a = build(mountsOf(d), { docker: true, deps: ["node_modules", "repo/node_modules"] });
+    const at = a.indexOf("--security-opt");
+    expect(a.slice(at, at + DOCKER_BLOCK.length)).toEqual([...DOCKER_BLOCK]);
+    expect(new Set(targets(a)).size).toBe(targets(a).length);
+    expect(volumes(a)).toHaveLength(3);
+    expect(stopArgs("x")).toContain("-v");
   });
 });

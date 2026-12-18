@@ -541,6 +541,49 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
     expect(logged()).toEqual(["correct-labels failed", "correct-labels done"]);
   });
 
+  it("a stalled correction with no time limit of its own ends, and the next label edit of the issue goes on (#1384)", async () => {
+    plant([LABELS.failed], "running");
+    const release = gh.hold("issue edit 6");
+    const w = watcher();
+    w.labelFixMs = 1000;
+    const tick = w.tick().catch(() => {});
+    let mark = 0;
+    try {
+      await vi.waitFor(() => expect(gh.ghLog()).toContain("issue edit 6"), { timeout: 20_000 });
+      const started = Date.now();
+      await tick;
+      expect(Date.now() - started).toBeLessThan(15_000);
+      expect(w.status.lastError).toBeTruthy();
+      expect(logged()).toEqual(["correct-labels failed"]);
+      await expect(inOrder(`labels:${REPO}#6`, async () => "next")).resolves.toBe("next");
+      mark = edits().length;
+    } finally {
+      release();
+    }
+    delete process.env.FAKE_GH_HOLD;
+    delete process.env.FAKE_GH_HOLD_ON;
+    await w.tick();
+    expect(w.status.lastError).toBeUndefined();
+    expect(logged()).toEqual(["correct-labels failed", "correct-labels done"]);
+    expect(edits().slice(mark).join("\n")).toContain("--add-label factory:waiting");
+  });
+
+  it("a stalled edit after a run ends frees the issue's label order (#1384)", async () => {
+    plant([LABELS.working], "succeeded");
+    const w = watcher();
+    w.labelFixMs = 1000;
+    vi.spyOn(scheduler, "isActive").mockReturnValue(true);
+    vi.spyOn(scheduler, "wait").mockResolvedValue({ runId: "r6", status: "succeeded", history: [], state: { next: null, steps: {}, visits: {} } } as unknown as RunSummary);
+    const release = gh.hold("issue edit 6");
+    try {
+      (w as unknown as { labelWhenDone(n: number, id: string): void }).labelWhenDone(6, "r6");
+      await vi.waitFor(() => expect(gh.ghLog()).toContain("issue edit 6"), { timeout: 20_000 });
+      await expect(inOrder(`labels:${REPO}#6`, async () => "next")).resolves.toBe("next");
+    } finally {
+      release();
+    }
+  });
+
   it("an edit that waited behind another edit while its check was given up writes nothing and logs nothing", async () => {
     plant([LABELS.done, LABELS.working], "succeeded");
     const key = `labels:${REPO}#6`;

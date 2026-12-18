@@ -14,3 +14,6 @@ __pycache__/
 # Docker: the credential key and the Compose settings
 /scf-credential-key
 /.env
+
+# The JUnit reports of a Foundry test run (vitest.config.ts, scripts/github-tests.mjs)
+/.test-reports/*

@@ -30,6 +30,7 @@ For run containers:
 - Private repositories: a run container gets a GitHub token only for a repository that signs in with the GitHub App. A private repository that uses the machine's own `gh` login, a personal token or a deploy key gets none, and its runs stop before the first step. Connect such a repository with the GitHub App first (on its page), or leave run containers off for it. Public repositories run without a token.
 - Disk space: the images stay on the computer. Check what Docker uses with `docker system df`.
 - Memory: a run container may use up to `containers.memory_mb` (default 2048 MB). The queue starts no more runs at once than the memory of this computer divided by `containers.memory_mb`, and the processors divided by `containers.cpus`. While a step runs the tests, the container may use `containers.test_cpus` processors instead; only `containers.cpus` counts for the queue. With Docker Desktop, give its virtual machine at least that much memory.
+- Shell steps at once: every shell step of a run container (clone, install, build, tests) takes one of `containers.heavy_steps` places (default `2`, `0` means no limit), shared by all runs on this computer. Steps that find every place taken wait, and their log says so; the wait does not count against their time limit. This keeps many runs started together from overloading Docker Desktop's file sharing.
 
 For the server in Docker:
 
@@ -85,6 +86,7 @@ All the settings of this section:
 | `containers.memory_mb` | **Memory limit (MB)** | `2048` |
 | `containers.cpus` | **Processor limit** | `2` |
 | `containers.test_cpus` | **Processor limit while testing** | `4` |
+| `containers.heavy_steps` | **Heavy steps at once** | `2` |
 | `containers.max_minutes` | **Time limit (minutes)** | `120` |
 
 Only flows with `workspace: empty` run in a container. All built-in flows that work on a repository do. A team's run does not.
@@ -112,6 +114,7 @@ Set **Run every step in a container** to off. Runs that start or resume afterwar
 - **Codex model.** A Codex step in a container with no model set gets `gpt-6.3-astra`, unless the default model of the OpenAI provider names another model. A model the Foundry knows OpenAI refuses (`gpt-5-codex`, `gpt-5`, or a Claude name) stops the run before its first step, and the message names the setting to change. See [Run every step in a run container](/guide/#run-every-step-in-a-run-container) in the guide.
 - **Network.** A run cannot reach the Foundry server, anything else on this computer, or a local model. It reaches only GitHub, the package registries, the hosts of the flow's models and the workspace's `hosts` list. `docker logs <run container name>-proxy` lists each refused host. A run's objects are named `scf-<repository>-<story>-<ending>` (or `scf-<flow>-<ending>` without a story), and the proxy adds `-proxy`.
 - **Package cache.** npm packages are shared after a check. Gradle, Maven and pip use a cache per run, so they download again.
+- **Dependency folders stay in the container (#1573).** The `node_modules` folder of the workspace root and of `repo/` is a Docker volume of the run container, so `npm ci` does not write thousands of files to the shared folder. It is removed with the container. Only a git checkout with a `package.json` and a lockfile gets one, and only when its `node_modules` is empty or missing; a link, a tracked folder, or one that already has files stays on the shared folder, and the run log says why. The dependencies are installed again in a new container before the next step. The sources, test reports and the run's `files` folder stay on the shared folder, and git does not show `node_modules`. The GitHub container gets none. Run `scf images build` after an update, because older run images have no volume label. Not yet checked on a real Docker Engine.
 - **Docker for tests.** Off by default. An admin can allow it per repository, on the repository's page. It also needs an image that has rootless Docker (the default local image does not) and it loosens the sandbox of the run container: no seccomp or AppArmor profile, and the rights to map users. See [Run every step in a run container](/guide/#run-every-step-in-a-run-container).
 
 ## When something is wrong

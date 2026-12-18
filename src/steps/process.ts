@@ -4,6 +4,8 @@ import { getPriority } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import type { KeptContainerStep } from "../engine/state.js";
 import { followContainerStep, giveStepFiles, relayTarget, takeStepFiles, RELAY_FAILED, writeStepRequest, type StepContainer, type StepFollower } from "../containers/run-steps.js";
+import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
+import { withHeavySlot, type HeavyStepLimit } from "../containers/heavy-steps.js";
 import { busyHolds } from "../ops/busy.js";
 import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } from "./output-tail.js";
 import { replayKeptOutput } from "../containers/kept-steps.js";
@@ -25,6 +27,8 @@ export interface ProcessResult {
   aborted: boolean;
   /** The time the process waited for a test slot (see slot-waits.ts). Set only when it waited. */
   slotWait?: { waitedMs: number; countedMs: number; capped: boolean; pausedMs?: number };
+  /** A container step: Docker's file sharing stopped (#1572). */
+  dockerSharing?: true;
 }
 
 /** Filled by runProcess whenever it settles, also when it rejects: how long the process ran and how many bytes it printed. */
@@ -40,6 +44,8 @@ export interface ProcessMeter {
 }
 
 export interface ProcessOptions {
+  /** A container step that is heavy (a shell step, #1571): it waits for a place before its request is written. */
+  heavy?: HeavyStepLimit;
   /** The process is only the client of a container (`docker run`): its memory says nothing about the step, so it is not sampled (#1433). */
   memoryUnavailable?: boolean;
   /** For tests: how the memory of the process is read (only used with `meter`). */
@@ -302,7 +308,18 @@ export function busyPriority(p: RunPriority | undefined, busy: boolean): RunPrio
 
 /** Spawn a process, tee stdout/stderr into a log file, and collect output. While busy mode holds, a process with a priority starts at background. */
 export async function runProcess(cmd: string, args: string[], given: ProcessOptions): Promise<ProcessResult> {
-  if (given.container) return startProcess(cmd, args, { ...given, priority: undefined, sandboxProfile: undefined }, undefined);
+  if (given.container) {
+    const opts: ProcessOptions = { ...given, priority: undefined, sandboxProfile: undefined };
+    // a step that went on through a restart of the server (#1467) is taken here: it already runs and does not wait for a place
+    const kept = opts.container?.restart?.take();
+    if (!opts.heavy) return startProcess(cmd, args, opts, undefined, kept);
+    return withHeavySlot(
+      opts.heavy,
+      { logFile: opts.logFile, signal: opts.signal, running: kept !== undefined },
+      () => startProcess(cmd, args, opts, undefined, kept),
+      () => cancelledBeforeStart(opts),
+    );
+  }
   const priority = busyPriority(given.priority, busyHolds());
   const opts: ProcessOptions = priority === given.priority ? given : { ...given, priority };
   let machine: PriorityMachine | undefined;
@@ -316,7 +333,18 @@ export async function runProcess(cmd: string, args: string[], given: ProcessOpti
   }
 }
 
-function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine: PriorityMachine | undefined): Promise<ProcessResult> {
+/** The result of a container step that was cancelled while it waited for a place: nothing of it ran. */
+function cancelledBeforeStart(opts: ProcessOptions): ProcessResult {
+  if (opts.meter) {
+    opts.meter.ms = 0;
+    opts.meter.printedBytes = 0;
+    opts.meter.slotWaitMs = undefined;
+    opts.meter.memoryUnmeasured = true;
+  }
+  return { exitCode: null, stdout: "", stderr: "", timedOut: false, aborted: true };
+}
+
+function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine: PriorityMachine | undefined, keptStep?: KeptContainerStep): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
     if (opts.meter) {
       opts.meter.ms = undefined;
@@ -342,10 +370,9 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
     let relay: { cmd: string; args: string[] } | undefined;
     let stepId: string | undefined;
     // a step that went on through a restart of the server (#1467): no new request, the relay starts where the old one stopped
-    let kept: KeptContainerStep | undefined;
+    const kept: KeptContainerStep | undefined = keptStep;
     if (opts.container) {
       try {
-        kept = opts.container.restart?.take();
         // a step that is still running keeps what it has written
         if (!kept) giveStepFiles(opts.container);
         stepId = kept ? kept.requestId : writeStepRequest(opts.container, { cmd, args, cwd: opts.cwd, env: opts.env ?? {}, stdin: opts.stdin ?? "" });
@@ -591,6 +618,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       if (wrapped && !child.pid) return reject(new WrapperStartError(err.message));
       reject(new Error(`failed to start "${cmd}": ${err.message}`));
     });
+    let dockerSharing = false;
     child.on("close", (code) => {
       cleanup();
       if (phase === "detaching") resumeFeed(); // the step ended by itself while the log was flushed
@@ -601,7 +629,8 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       };
       if (!follow) return finish(code);
       // the relay copied everything (0): the exit code is the one Docker reported; any other relay result stands
-      void follow.result(followFailed ? RELAY_FAILED : code).then((o) => {
+      void follow.result(followFailed ? RELAY_FAILED : code, opts.signal).then((o) => {
+        dockerSharing = o.sharing === true;
         // the step is over: what it kept in the run folder comes back before anyone reads it (#1522)
         try {
           takeStepFiles(opts.container!);
@@ -647,13 +676,14 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
           }
         }
       }
+      if (dockerSharing && !logError) log.write(`! ${DOCKER_SHARING_STOPPED}\n`);
       if (logError) {
         log.end();
         return reject(new Error(`could not write the log file (${logError.code ?? "error"})`));
       }
       log.end((err?: Error | null) => {
         if (err || logError) return reject(new Error(`could not write the log file (${(err as NodeJS.ErrnoException | null | undefined)?.code ?? logError?.code ?? "error"})`));
-        resolve({ exitCode: code, ...collected(stdout, stderr), timedOut, aborted, ...(slotWait ? { slotWait } : {}) });
+        resolve({ exitCode: code, ...collected(stdout, stderr), timedOut, aborted, ...(slotWait ? { slotWait } : {}), ...(dockerSharing ? { dockerSharing: true as const } : {}) });
       });
     };
 

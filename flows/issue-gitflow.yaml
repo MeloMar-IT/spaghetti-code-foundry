@@ -499,8 +499,9 @@ steps:
         if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
       fi
       if [ -z "$alone_left$excused_run" ]; then
+      base_green=""
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
-      else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
+      else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       fi
       rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
       if [ "$code" -eq 0 ]; then
@@ -519,6 +520,7 @@ steps:
         if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
+      printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
       exit "$code"
     on_failure: baseline_failed
     description: Tests must pass before we change anything, unless every failing test is one the issue names to fix (a failing run is tried once more)
@@ -565,8 +567,9 @@ steps:
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
       node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+      base_green=""
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
-      else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
+      else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       if [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi
       rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
       if [ "$code" -eq 0 ]; then
@@ -585,6 +588,7 @@ steps:
         if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
+      printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
       exit "$code"
     on_failure: baseline_failed
     description: "Hotfix: the tests must pass on the newest main before we change anything"

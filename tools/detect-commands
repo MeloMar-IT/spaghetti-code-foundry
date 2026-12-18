@@ -18,9 +18,10 @@ if [ -f package.json ]; then
   if [ -f pnpm-lock.yaml ]; then pm=pnpm; install="pnpm install --frozen-lockfile"
   elif [ -f yarn.lock ]; then pm=yarn; install="yarn install --frozen-lockfile"
   elif [ -f bun.lockb ] || [ -f bun.lock ]; then pm=bun; install="bun install"
-  elif [ -f package-lock.json ]; then pm=npm; install="npm ci"
+  elif [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then pm=npm; install="npm ci"
   else pm=npm; install="npm install"; fi
-  pre=""; [ -d node_modules ] || pre="$install && "
+  # an empty node_modules (a volume of a run container, #1573) is not an install
+  pre=""; [ -n "$(ls -A node_modules 2>/dev/null)" ] || pre="$install && "
   case "$kind" in
     test)  has_script test  && { echo "${pre}$pm test"; exit 0; } ;;
     lint)  has_script lint  && { echo "${pre}$pm run lint"; exit 0; } ;;

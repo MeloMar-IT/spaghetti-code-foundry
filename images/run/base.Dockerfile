@@ -25,6 +25,10 @@ ARG GH_VERSION
 ARG CODEX_VERSION
 LABEL org.opencontainers.image.source="https://github.com/MeloMar-IT/spaghetti-code-foundry"
 LABEL com.spaghetti-code-foundry.licenses="/usr/share/licenses/scf"
+# node_modules of a checkout is a volume of the run container (#1573). Docker copies the mode of the folder in the image onto a
+# new volume, so the run user (not root, any id) can write to it.
+LABEL com.spaghetti-code-foundry.deps-volume="1"
+RUN mkdir -p /work/node_modules /work/repo/node_modules && chmod 0777 /work/node_modules /work/repo/node_modules
 RUN --mount=type=bind,from=gh-deb,source=/gh.deb,target=/scf-gh.deb \
     test -n "$GIT_VERSION" && test -n "$GH_VERSION" && test -n "$CODEX_VERSION" \
     && apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends ca-certificates procps openssh-client jq \

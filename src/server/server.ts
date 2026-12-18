@@ -117,6 +117,7 @@ import { settingBackupRoutes } from "./api-setting-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
+import { resolveMailIntents } from "../mail/intents.js";
 import { userRoutes } from "./api-users.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
@@ -485,6 +486,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         diskLow: freeSpace ? () => diskIsLow(freeSpace, dataDir, effective.monitor.disk_low.percent) : undefined,
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+        isScheduled: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
         holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
         ready: () => runIndex.whenReady(),
         now: opts.cleanupNow,
@@ -625,6 +627,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     auditSweep();
+    resolveMailIntents(ctx.diagLog);
   };
   if (!warming) writeAfterQueue();
   else refreshStored(); // only reads

@@ -1,9 +1,14 @@
+import { basename, dirname } from "node:path";
 import { isAuthError, isTransientError } from "../agents/targets.js";
 import { isTimedOut } from "../errors.js";
 import type { Step } from "../flow/schema.js";
+import { SLOT_WAITS_DIR } from "../steps/slot-waits.js";
 
-/** Why a shell step is tried again: a brief outage (always 2 retries) or any other failure (`shellFailureRetries()`). */
-export type ShellRetryCause = "outage" | "failure";
+/**
+ * Why a shell step is tried again: a brief outage (always 2 retries), its own test run did not start, or any other failure
+ * (both `shellFailureRetries()`).
+ */
+export type ShellRetryCause = "outage" | "failure" | "not-run";
 
 /** How many times a shell step is tried again after a brief outage (3 tries in all). */
 export const SHELL_RETRIES = 2;
@@ -46,6 +51,8 @@ export function shellFailureRetries(): number {
 export interface ShellRetryAsk {
   stepType: Step["type"];
   ownFailurePath: boolean;
+  /** This step's own test run did not start: test-slot could not record it. Tried again also with a failure path. */
+  notRun?: boolean;
   error?: string;
   output: string;
   accessFailed: boolean;
@@ -64,17 +71,41 @@ export interface ShellRetry {
   cause: ShellRetryCause;
 }
 
+// The words of tools/test-slot when it cannot write its record of the run: nothing was started then.
+const NOT_RECORDED_START = "test-slot: cannot record the test run in ";
+const NOT_RECORDED_END = " — not running";
+const NOT_RECORDED_RESULT = "result: FAILED (exit 75)";
+
+/**
+ * True when the step of this log file failed because test-slot could not record its test run. The line must name the step's
+ * own folder (a step may quote another step's output). The order of the lines is not known: the output is stdout and then
+ * stderr (steps/shell.ts), so a refusal on stderr can sit after tests that ran on stdout. Therefore a test summary that does
+ * not say exit 75 anywhere in the output rules the refusal out (the flows print one `result:` line after every test run).
+ * A test run without such a line is not told apart from a refusal here: the refusal line is then the only evidence.
+ */
+export function ownTestRunNotStarted(output: string, logFile: string): boolean {
+  const lines = output.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  const own = basename(logFile).replace(/\.log$/, "");
+  const refused = lines.some((l) => {
+    if (!l.startsWith(NOT_RECORDED_START) || !l.endsWith(NOT_RECORDED_END)) return false;
+    const dir = l.slice(NOT_RECORDED_START.length, -NOT_RECORDED_END.length);
+    return basename(dir) === own && basename(dirname(dir)) === SLOT_WAITS_DIR;
+  });
+  return refused && lines.every((l) => !l.startsWith("result:") || l === NOT_RECORDED_RESULT);
+}
+
 /** Whether a failed shell step is tried again after a brief outage or a failure, and after how long. */
 export function shellRetryAction(o: ShellRetryAsk): ShellRetry | undefined {
-  if (o.stepType !== "shell" || o.ownFailurePath || o.accessFailed || o.envFailed) return undefined;
+  if (o.stepType !== "shell" || (o.ownFailurePath && !o.notRun) || o.accessFailed || o.envFailed) return undefined;
   if (o.ranAndFailed === false) return undefined;
   if (isTimedOut(o.error) || o.error === "cancelled") return undefined;
   if (isAuthError(o.error, o.output)) return undefined;
   const outage = isTransientError(o.error, o.output);
-  const of = outage ? SHELL_RETRIES : (o.failureRetries ?? 0);
+  const cause: ShellRetryCause = o.notRun ? "not-run" : outage ? "outage" : "failure";
+  const of = cause === "outage" ? SHELL_RETRIES : (o.failureRetries ?? 0);
   if (o.tries >= of) return undefined;
   const waits = transientWaits();
-  return { attempt: o.tries + 1, of, waitMs: waits[Math.min(o.tries, waits.length - 1)] ?? 0, cause: outage ? "outage" : "failure" };
+  return { attempt: o.tries + 1, of, waitMs: waits[Math.min(o.tries, waits.length - 1)] ?? 0, cause };
 }
 
 function firstLine(error: string | undefined, output: string): string {
@@ -84,7 +115,8 @@ function firstLine(error: string | undefined, output: string): string {
 }
 
 export function shellRetryLine(step: string, error: string | undefined, output: string, a: ShellRetry): string {
-  return `    ↻ ${step}: ${firstLine(error, output)} — trying again in ${Math.round(a.waitMs / 1000)}s (retry ${a.attempt} of ${a.of})`;
+  const why = a.cause === "not-run" ? "the tests did not start (test-slot could not record the test run)" : firstLine(error, output);
+  return `    ↻ ${step}: ${why} — trying again in ${Math.round(a.waitMs / 1000)}s (retry ${a.attempt} of ${a.of})`;
 }
 
 export function noRetryLeftLine(step: string, tries: number): string {

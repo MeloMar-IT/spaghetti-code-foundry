@@ -6,10 +6,13 @@
 // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
 // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
 // "CODEX_SIGNED_OUT" fails with a 401 answer.
+// "CODEX_NO_RESULT" ends with exit code 1 and no answer.
 // "CODEX_MODEL_NOT_FOUND" fails with OpenAI's 404 "The model `<-m value or gpt-5-codex>` does not exist or you do not have access to it."
 // "RUN <command>" (a whole line) runs it with /bin/sh -c (at most 10 s), emits a command_execution item and adds "ran <exit> <command>" to the end of the answer.
 // With --help in the args it prints the options of `exec` and exits (before reading stdin); it lists --ignore-rules always
-// and --ignore-user-config unless FAKE_CODEX_NO_IGNORE_CONFIG is set.
+// and --ignore-user-config unless FAKE_CODEX_NO_IGNORE_CONFIG is set, and --disable unless FAKE_CODEX_NO_DISABLE is set (passing it then fails).
+// `features list` prints multi_agent unless FAKE_CODEX_NO_MULTI_AGENT is set (`--disable multi_agent` then fails).
+// FAKE_CODEX_PROBE_FILE gets the arguments of each --help and `features list` call.
 // "SHOWCODEXHOME" (a whole line) puts one line before the answer: codex_home=<path|unset> config=<read|ignored|none> mcp=<names|-> skills=<names|-> instructions=<yes|no> rules=<names|->.
 // The line ends with login=<yes|no> env=<yes|no> (whether $CODEX_HOME/auth.json and $CODEX_HOME/.env exist).
 // "CODEX_REFRESH <text>" (a whole line) writes <text> to $CODEX_HOME/auth.json, to stand in for a token refresh.
@@ -31,9 +34,25 @@ function child(code, ...a) {
 }
 
 const args = process.argv.slice(2);
+const probed = () => {
+  if (process.env.FAKE_CODEX_PROBE_FILE) writeFileSync(process.env.FAKE_CODEX_PROBE_FILE, `${args.join(" ")}\n`, { flag: "a" });
+};
 if (args.includes("--help")) {
-  process.stdout.write(`Usage: codex exec [resume] [OPTIONS]\n  --json\n  --skip-git-repo-check\n  --ignore-rules\n${process.env.FAKE_CODEX_NO_IGNORE_CONFIG ? "" : "  --ignore-user-config\n"}`);
+  probed();
+  process.stdout.write(`Usage: codex exec [resume] [OPTIONS]\n  --json\n  --skip-git-repo-check\n  --ignore-rules\n${process.env.FAKE_CODEX_NO_IGNORE_CONFIG ? "" : "  --ignore-user-config\n"}${process.env.FAKE_CODEX_NO_DISABLE ? "" : "  --disable <FEATURE>\n"}`);
   process.exit(0);
+}
+if (args[0] === "features" && args[1] === "list") {
+  probed();
+  process.stdout.write(`apps  stable  true\n${process.env.FAKE_CODEX_NO_MULTI_AGENT ? "" : "multi_agent  stable  true\n"}plugins  stable  true\n`);
+  process.exit(0);
+}
+if (args.includes("--disable")) {
+  const bad = process.env.FAKE_CODEX_NO_DISABLE ? "unexpected argument '--disable'" : process.env.FAKE_CODEX_NO_MULTI_AGENT ? "Unknown feature flag: multi_agent" : "";
+  if (bad) {
+    process.stderr.write(`error: ${bad}\n`);
+    process.exit(2);
+  }
 }
 // Sign-in state (only when FAKE_CODEX_AUTH_FILE is set; the file exists = signed in): --version, `login status`, `login` (writes the file), and an
 // `exec` call that fails with a 401 when signed out (FAKE_CODEX_CALL_FAIL: another failure). FAKE_CODEX_ARGS_FILE gets the arguments of an `exec` call.
@@ -118,6 +137,7 @@ if (once && !existsSync(once)) {
   emit({ type: "turn.failed", error: { message: "Selected model is at capacity. Please try a different model." } });
   process.exit(1);
 }
+if (prompt.includes("CODEX_NO_RESULT")) process.exit(1);
 // Hits the usage limit until the file exists (fails once, then works), so a fallback or a retry can succeed.
 const limitOnce = /CODEX_LIMIT_ONCE (\S+)/.exec(prompt)?.[1];
 if (limitOnce && !existsSync(limitOnce)) {
