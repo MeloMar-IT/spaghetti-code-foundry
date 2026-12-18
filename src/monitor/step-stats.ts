@@ -66,8 +66,14 @@ export function failureOf(rec: Pick<StepRecord, "ok" | "held" | "unreachable" | 
 /** The repository name as a step line holds it: lower case, cut to MAX_NAME. Comparisons use this too, so a long name still matches. */
 export const statRepoName = (name: string): string => cutName(name.trim().toLowerCase());
 
-/** A name cut to MAX_NAME characters and NAME_BYTES bytes as written in the line (escapes count). Never splits a surrogate pair. */
+/**
+ * A name cut to MAX_NAME characters and NAME_BYTES bytes as written in the line (escapes count). Never splits a surrogate pair.
+ * Cutting twice gives the same name, and a name the older character cut left (`slice(0, MAX_NAME)`) gives the same name as
+ * the full one: readers cut again, so old and new lines group together.
+ */
 function cutName(s: string): string {
+  // Most names fit: one size check for the whole name (JSON escapes each character on its own, so the sum is the same).
+  if (s.length <= MAX_NAME && Buffer.byteLength(JSON.stringify(s)) - 2 <= NAME_BYTES) return dropHighEnd(s);
   let out = "";
   let bytes = 0;
   for (const ch of s) {
@@ -76,7 +82,14 @@ function cutName(s: string): string {
     out += ch;
     bytes += size;
   }
-  return out;
+  return dropHighEnd(out);
+}
+
+/** Without the high surrogates at the end that have no other half (the older character cut could leave one). */
+function dropHighEnd(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) >= 0xd800 && s.charCodeAt(end - 1) <= 0xdbff) end--;
+  return s.slice(0, end);
 }
 
 const num = (n: number | undefined): number | undefined => (typeof n === "number" && Number.isFinite(n) && n > 0 ? Math.round(n) : undefined);
@@ -161,7 +174,10 @@ export function recordStepStat(s: StepStat | undefined, o: RecordOptions = {}): 
   }
 }
 
-/** One line → a stat; undefined for a broken line, another version or a wrong shape. */
+/**
+ * One line → a stat; undefined for a broken line, another version or a wrong shape. Its names are cut as new lines cut them,
+ * so lines written before #1433 group with new ones.
+ */
 export function parseStepStat(line: string): StepStat | undefined {
   if (line.length > MAX_LINE) return undefined;
   try {
@@ -175,7 +191,15 @@ export function parseStepStat(line: string): StepStat | undefined {
       (r.failure === undefined || FAILURES.includes(r.failure as StepFailure)) &&
       (r.memoryUnmeasured === undefined || r.memoryUnmeasured === true) &&
       ["slotWaitMs", "pausedMs", "retries", "netLostMs", "peakRssMb"].every(numOk);
-    return ok ? (r as unknown as StepStat) : undefined;
+    if (!ok) return undefined;
+    const stat = r as unknown as StepStat;
+    return {
+      ...stat,
+      runId: cutName(stat.runId),
+      flow: cutName(stat.flow),
+      step: cutName(stat.step),
+      ...(typeof r.repo === "string" ? { repo: cutName(r.repo) } : {}),
+    };
   } catch {
     return undefined;
   }
