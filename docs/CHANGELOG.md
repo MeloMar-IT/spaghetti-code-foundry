@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed: "Needs your check" kept old failed runs of background checks and repeated tasks. A newer run of the same watcher check, or of the same task, now replaces them.
+
 - Fixed: a test of the budget stop failed by chance when a timestamp ended in `:12.5…`, which stopped stories at their first test run.
 
 - Added (#1532, postmortem #1530): a shell step whose own test run did not start, because `tools/test-slot` could not record it (its record folder was not writable), is tried again like any other failed shell step, also when the step has its own `on_failure` path. It uses the same count, `FACTORY_SHELL_FAILURE_RETRIES` (default 2; `0` turns it off), and the same waits (1 and 3 minutes). Each try is logged as `↻ <step>: the tests did not start … (retry N of M)`. The retry happens only when every `result:` line of the run says `FAILED (exit 75)` (or the refusal is the last line), so a full run that did start and failed is not retried this way. Code: `src/engine/transient-retry.ts`, `src/engine/runner.ts`. Tests: `tests/transient-retry.test.ts` (unit cases, and the real `tools/test-slot` with its record blocked). Also fixed: a flaky assertion in `tests/help-tools.test.ts` that matched time stamps for amounts.
