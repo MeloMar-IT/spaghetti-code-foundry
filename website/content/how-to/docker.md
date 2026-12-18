@@ -7,7 +7,7 @@ group: "Configure and extend"
 time: "PT30M"
 ---
 
-This page is for admins. Docker can be used in two ways: **run containers** (each run gets its own container, shared by all its steps, started by a service on the host) and **the server in Docker** (the Foundry itself runs in a container, started with Compose). In Compose, `scf containers` refuses to start: "The container service needs a server that runs on the host. It is not available when the Foundry runs in its own container (Compose). Run it on the host with `scf containers --tcp host:port` and set SCF_CONTAINERS_URL for the Foundry in the container." To use both together, see "Run containers for a server in a container (TCP)" in the user guide. When you are done, you know which one you need and how to set it up.
+This page is for admins. Docker can be used in two ways: **run containers** (each run gets its own container, shared by all its steps, started by a service on the host) and **the server in Docker** (the Foundry itself runs in a container, started with Compose). In Compose, `scf containers` refuses to start: "The container service needs a server that runs on the host. It is not available when the Foundry runs in its own container (Compose). Run it on the host with `scf containers --tcp host:port` and set SCF_CONTAINERS_URL for the Foundry in the container." To use both together, see "Run containers for a server in a container (TCP)" in the user guide. When you are done, you know which one you need and how to set it up. Read the [known limits](/guide/#known-limits-before-you-rely-on-it) first. `sh install.sh --mode docker` sets up the server for you (see [choose where the Foundry runs](/how-to/choose-a-setup/)).
 
 ## Two ways to use Docker
 
@@ -54,15 +54,15 @@ Both must answer without an error. If not, start Docker first.
 scf containers
 ```
 
-It is the only part that talks to Docker. Leave it running in its own terminal. It prints "The container service is listening on …".
+It is the only part that talks to Docker. Leave it running in its own terminal. It prints "The container service is listening on …". To have it start by itself after a restart, run `scf containers install` instead.
 
 ### 3. Build the local run image
 
 ```sh
-scf images build
+scf images build --from-source
 ```
 
-It pulls the published base run image and adds Claude Code at the version pinned for this release. It is tagged `scf-run:<version>` and stays on this computer. At the end it says "Built … It stays on this computer and is never pushed." Build it again after each update of the Foundry.
+It builds the base run image from this code and adds Claude Code at the version pinned for this release. (Without `--from-source` it pulls the published base image; none is published yet.) It is tagged `scf-run:<version>` and stays on this computer. At the end it says "Built … It stays on this computer and is never pushed." Build it again after each update of the Foundry.
 
 The Codex CLI in the image comes from the base image, which is published only on a release tag. A base image you built on this computer keeps its old Codex until you rebuild it; then run `scf images build` again.
 
@@ -137,7 +137,7 @@ Set **Run every step in a container** to off. Runs that start or resume afterwar
 
 ## Run the server in Docker
 
-Nothing has been checked on a real Docker host yet, so check the first start yourself.
+This has been tried on Docker Desktop for Mac only, so check the first start on a Linux host yourself. The easy way is `sh install.sh --mode docker`, which builds the images from the code. The steps below need a published release image, and none is published yet.
 
 1. Get the files of the release: `git clone --branch v<version> https://github.com/MeloMar-IT/spaghetti-code-foundry.git`. Work in that folder. `compose.yaml` builds the image from `images/local/server.Dockerfile`, so `compose.yaml` alone is not enough.
 2. Make the credential key and keep a copy somewhere safe: `openssl rand -hex 32 > scf-credential-key`. Compose reads it as the Docker secret `scf-credential-key`.
@@ -147,7 +147,7 @@ Nothing has been checked on a real Docker host yet, so check the first start you
 6. Make the first admin on the setup page in the browser (`SCF_TRUST_GATEWAY` is set in the Compose file). Or run `docker compose exec scf scf user create --admin`.
 7. To reach it from another computer, keep the port on `127.0.0.1` (`"127.0.0.1:${SCF_PORT:-4777}:4777"`). Put an HTTPS proxy on the host in front, and add its host name to **Allowed host names** (`server.allowed_hosts`). Never bind the port to `0.0.0.0`. See [Access from other computers](/guide/#access-from-other-computers).
 
-Run containers need one more file in this mode: add `compose.containers.yaml`, start `scf containers --tcp` on the host, and set `SCF_DATA` in `.env` (see [Run containers with the Compose server](/guide/#run-containers-with-the-compose-server)). Without it, the steps run inside the server container. Build the run image on the host (`scf images build`). Inside the server container the same command says: "The run image is for runs on the host. In Compose, build the server image instead: docker compose build --pull". For upgrades, backups and going back, see [Run the server in Docker](/guide/#16-run-the-server-in-docker).
+Run containers need one more file in this mode: add `compose.containers.yaml`, install the container service on the host with `scf containers install --tcp`, and set `SCF_DATA` in `.env` (see [Run containers with the Compose server](/guide/#run-containers-with-the-compose-server)). Without it, the steps run inside the server container. Build the run image on the host (`scf images build --from-source`). Inside the server container the same command says: "The run image is for runs on the host. In Compose, build the server image instead: docker compose build --pull". For upgrades, backups and going back, see [Run the server in Docker](/guide/#16-run-the-server-in-docker).
 
 ## Check that it worked
 

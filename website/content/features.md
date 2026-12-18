@@ -183,6 +183,8 @@ change is, who has the next move and why.
 - **Tests that fail only on a busy machine** are quarantined, with a limit, and get a repair story. They stop blocking
   a story's own test steps for a while, but still count on the merge with `develop`. Security, sign-in, delivery and
   merge tests are never quarantined.
+- **Tests on GitHub.** A repository on GitHub with an Actions workflow for `ci/**` branches runs its full tests on
+  GitHub's machines. When GitHub cannot answer, they run here.
 
 Guide: [how the gitflow pipeline tests](/guide/#branches-gitflow-recommended-or-one-rolling-pull-request)
 
@@ -248,7 +250,7 @@ App.
 
 ![My repositories](../../docs/images/repos.png)
 
-- **Workspaces** keep teams apart on one shared Mac. Each team sees only its own repositories and runs. Every step of
+- **Workspaces** keep teams apart on one shared Mac or Linux server. Each team sees only its own repositories and runs. Every step of
   a team's run is sandboxed, never uses the machine's GitHub login, and reaches only the hosts it is allowed to.
   Each workspace can have its own limits, and free slots are shared fairly between teams.
 - **Your own account system.** A plugin can connect an identity provider: sign-in, role and workspace then come from
@@ -340,7 +342,7 @@ work on the Foundry. That scan is run by hand, not in CI. The Foundry can scan y
 ## Everything from the command line
 
 Everything the web interface does is also a command: `scf login`, then for example `scf runs list` or
-`scf turn list`. `scf doctor --simple` runs the setup check in a terminal. The Foundry can run as a macOS login
-service and update itself when you merge a release.
+`scf turn list`. `scf doctor --simple` runs the setup check in a terminal. The Foundry can run as a service (macOS or
+Linux) and update itself when you merge a release.
 
 How-to: [use the command line](/how-to/command-line/) · [keep it running as a service](/how-to/run-as-service/)

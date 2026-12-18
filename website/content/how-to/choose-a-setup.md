@@ -14,12 +14,25 @@ This page is for you if you have not installed the Foundry yet, or you want to m
 | | **Mac** | **Linux** | **Docker** |
 |---|---|---|---|
 | The server | a login agent (`launchd`) | a `systemd` service | one container, started with Compose, on a Mac or a Linux host |
-| The runs | on the Mac | on the server | one new container for every run, removed afterwards |
-| A user's run is held by | the macOS sandbox | `bubblewrap` | its own container |
+| The runs | on the Mac | on the server | with run containers, one new container for every run |
+| A user's run is held by | the macOS sandbox | `bubblewrap` | its own container (with run containers on) |
+| A team's run | held by the macOS sandbox | held by `bubblewrap` (x64 or arm64) | does not work |
 | Secrets | macOS Keychain | an encrypted file in the data folder | Docker secrets and the encrypted file |
 | Best for | one person on one Mac | a server that is always on | runs that must not see each other |
 
 What no setup supports: builds that need Apple tools (Xcode, simulators) run on the Mac only, and Windows is not supported. The table of what each part does in each setup is in the setup check: `scf doctor`.
+
+## Before you rely on it
+
+The Mac setup has had the most use. Know these limits of the other two:
+
+- **Linux:** a sandboxed step can create a server-only file that does not exist yet. It is removed when the step ends, and the `parallel` steps of a team's run go one after another.
+- **Linux, not yet proven:** the real `claude` and `codex` have not run inside the sandbox, the Ubuntu 24.04 AppArmor step has not been tried where it is enforced, and `ssh` with a deploy key in a team's run has not been run.
+- **Linux:** a server started at boot sends no desktop notification until you restart it after a desktop login.
+- **Docker:** tried on Docker Desktop for Mac only, not on a Linux host. A server that hangs is not restarted. No image is published yet, so the installer builds from the code.
+- **Docker:** a team's run does not work, and a user's run needs run containers.
+
+The full list is in the [user guide](/guide/#known-limits-before-you-rely-on-it).
 
 ## Install with one script
 
