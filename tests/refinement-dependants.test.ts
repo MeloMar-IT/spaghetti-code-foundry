@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CLOSES_LINE, announcesClose, dependantComment, dependsOnText, findDependants, moveDependantToParts, originalComment, rangeHash, replaceMarker, rewriteDependsOn } from "../src/refinement/dependants.js";
+import { CLOSES_LINE, announcesClose, dependantComment, dependsOnText, findDependants, moveDependantToParts, originalComment, partsMoveState, rangeHash, replaceMarker, rewriteDependsOn } from "../src/refinement/dependants.js";
 import { DEPS_MARK, DEPS_MARK_END, crossDependencies, dependencies } from "../src/queue/deps.js";
 
 describe("moveDependantToParts (#1458)", () => {
@@ -278,5 +278,19 @@ describe("comments", () => {
     const body = "Intro\n### Depends on\n#12\n\n### Notes";
     expect(dependsOnText(body)).toBe(rewriteDependsOn(body, 12, [31])!.before);
     expect(dependsOnText("no section")).toBeUndefined();
+  });
+});
+
+describe("partsMoveState (#1486)", () => {
+  const all = [{ number: 5, title: "Add a feature" }];
+  const state = (body: string) => partsMoveState(body, 7, 5, [101, 102], all);
+  it.each([
+    ["no longer names the original", "Depends on #3.", "done"],
+    ["still names the number", "Depends on #5.", "pending"],
+    ["names the parts", "Depends on #101, #102 (parts of #5).", "done"],
+    ["names the original by title, parts not there", "Depends on: Add a feature", "pending"],
+    ["names the original by title, parts there", "### Depends on\nAdd a feature\n#101, #102", "left"],
+  ] as const)("%s", (_name, body, want) => {
+    expect(state(body)).toBe(want);
   });
 });

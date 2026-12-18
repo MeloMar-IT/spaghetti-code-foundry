@@ -68,6 +68,18 @@ export function moveDependantToParts(body: string, self: number, original: numbe
   return { body: result, left: dependencies(result, self, [...all]).includes(original) };
 }
 
+/**
+ * Where a dependant stands after the parts were made. "done": it no longer names the original. "left": it names the original
+ * only by its title (the parts are there as numbers already), so a person must change it. "pending": the number is still there,
+ * or the parts are not named yet. Pure.
+ */
+export function partsMoveState(body: string, self: number, original: number, parts: readonly number[], all: readonly DepIssue[]): "done" | "left" | "pending" {
+  if (!dependencies(body, self, [...all]).includes(original)) return "done";
+  const numeric = dependencies(body, self, []);
+  if (numeric.includes(original)) return "pending";
+  return parts.every((p) => numeric.includes(p)) ? "left" : "pending";
+}
+
 /** The other-repository references ("owner/name#12") of a body's "Depends on" text, as keys. */
 const crossKeys = (body: string): string[] => crossDependencies(body).map((c) => `${c.repo.toLowerCase()}#${c.issue}`);
 
