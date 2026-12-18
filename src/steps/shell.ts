@@ -1,4 +1,5 @@
 import { dockerCommand, hookMounts, type ExtraMount, type LineScan } from "../engine/guards.js";
+import type { HeavyStepLimit } from "../containers/heavy-steps.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { AnsiStripper, scanSplitter, TailText } from "./output-tail.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
@@ -62,6 +63,8 @@ export async function runShell(o: {
   slotWaits?: SlotWaitWatch;
   /** Run the command in the run container (#1451). */
   container?: StepContainer;
+  /** The heavy-step limit of run containers (#1571); used only with `container`. */
+  heavy?: HeavyStepLimit;
 }):Promise<ShellRunResult> {
   const env: NodeJS.ProcessEnv = { ...NO_COLOR_ENV, ...o.env };
   let cmd = "/bin/sh";
@@ -94,6 +97,7 @@ export async function runShell(o: {
     meter: o.meter,
     slotWaits: o.slotWaits,
     container: o.container,
+    heavy: o.container ? o.heavy : undefined,
     memoryUnavailable: o.dockerImage ? true : undefined,
   });
   const slot = res.slotWait ? { slotWaitMs: res.slotWait.waitedMs, ...(res.slotWait.pausedMs ? { pausedMs: res.slotWait.pausedMs } : {}) } : {};
