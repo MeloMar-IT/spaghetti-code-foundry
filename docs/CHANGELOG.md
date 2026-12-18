@@ -4,6 +4,8 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1582): a router rule can take `max_risk` (0 to 100). It matches only when the run's plan risk score, the one `risk_gate` decided on, is at or below it. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run reads the same score from its history. The run log names the score and the rule when the rule picks the model. The Models page has a **Max plan risk** column, and the server refuses a value outside 0 to 100. A rule without `max_risk` works as before. Before a run has a score (sign-in and container checks), a rule with `max_risk` does not hide the model a step falls back to: both models count. Code: `src/agents/plan-risk.ts`, `src/agents/targets.ts`, `src/agents/run.ts`, `src/containers/credentials.ts`, `ui/models.js`. Tests: `tests/plan-risk.test.ts`, `tests/agents.test.ts`, `tests/containers-credentials.test.ts`, `tests/ui-models.test.ts`, `tests/ui-models-states.test.ts`.
+
 - Fixed: "Needs your check" kept old failed runs of background checks and repeated tasks. A newer run of the same watcher check, or of the same task, now replaces them.
 
 - Fixed: a test of the budget stop failed by chance when a timestamp ended in `:12.5…`, which stopped stories at their first test run.
