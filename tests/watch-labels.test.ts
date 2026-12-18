@@ -1,3 +1,4 @@
+// test-budget: most cases run a watcher check against the fake gh process (a real child per gh call, about 40 s in all); the label-write logging cases after a run moved to tests/watch-label-after-run.test.ts (#1577). Splitting this file is a separate change.
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
