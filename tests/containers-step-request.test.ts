@@ -1,9 +1,10 @@
 // The server side of the steps in a run container (#1451): the step request, the lifecycle calls and their failure paths. Unit tests: no Docker, no process.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
+import { containerCommand } from "../src/containers/run-git.js";
 import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
 import { imageMissingText, releaseVersion, versionMismatchText } from "../src/containers/run-image.js";
 import {
@@ -13,6 +14,7 @@ import {
   RUN_DOCKER_SOCKET,
   containerImageRefusal,
   containerStepRefusal,
+  replaceRunContainer,
   RUN_CONTAINER_HINT,
   containerRunRefusal,
   relayTarget,
@@ -494,6 +496,52 @@ describe("startRunContainer", () => {
     writeFileSync(target, '{"protocol":3}');
     const svc = fakeService({ ready: null, onStart: async () => (await import("node:fs")).symlinkSync(target, join(runDir, "container", "results", "ready")) });
     await expect(start(runDir, svc).done).rejects.toThrow(/did not start in time/);
+  });
+});
+
+describe("replaceRunContainer (#1573)", () => {
+  const deps = (runDir: string, svc: ReturnType<typeof fakeService>) => {
+    svc.runDirRef.dir = runDir;
+    return { client: svc.client, summary: { runId: "r1", runDir }, log: () => {}, readyMs: 150, pollMs: 5, deps: ["node_modules" as const] };
+  };
+
+  it("removes the old container and its folders, then starts a new one with the folders", async () => {
+    const { runDir } = makeRun();
+    const left = join(runDir, "container", "results", "left");
+    writeFileSync(left, "x");
+    const svc = fakeService({ state: "running" });
+    await replaceRunContainer(deps(runDir, svc));
+    expect(svc.calls.filter((c) => c === "stop" || c === "start")).toEqual(["stop", "start"]);
+    expect(svc.requests.find((r) => r.op === "start")).toMatchObject({ deps: ["node_modules"] });
+    expect(existsSync(left)).toBe(false);
+  });
+
+  it("starts nothing when the old container cannot be removed", async () => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ state: "running", stopFails: true });
+    await expect(replaceRunContainer(deps(runDir, svc))).rejects.toThrow(/could not be replaced/);
+    expect(svc.calls).not.toContain("start");
+  });
+});
+
+describe("containerCommand (#1573)", () => {
+  it("asks for the program with none of the git restrictions of the fact readers, and no sign-in", async () => {
+    const { runDir, workspace, c } = makeRun();
+    let sent: { cmd: string; args: string[]; env: Record<string, string>; cwd: string } | undefined;
+    const client: ContainerClient = {
+      request: async (req): Promise<ContainerResponse> => {
+        if (req.op !== "exec") return { ok: true, state: "running" };
+        sent = JSON.parse(readFileSync(join(runDir, "container", "requests", `${req.stepId}.json`), "utf8"));
+        return { ok: false, error: "not now" };
+      },
+    };
+    const box = { ...c, client, relayScript: resolve("tools/containers/step-runner.mjs") };
+    const r = await containerCommand(box, "npm", ["ci"], { cwd: workspace, timeoutMs: 10_000 });
+    expect(r.code).not.toBe(0);
+    expect(sent).toMatchObject({ cmd: "npm", args: ["ci"], cwd: "/work" });
+    const names = Object.keys(sent!.env);
+    for (const n of ["GIT_ALLOW_PROTOCOL", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_LAZY_FETCH", "GIT_OPTIONAL_LOCKS", "GIT_NO_REPLACE_OBJECTS", "GH_TOKEN"]) expect(names).not.toContain(n);
+    expect(sent!.env.npm_config_cache).toBe("/scf/cache/run/npm");
   });
 });
 

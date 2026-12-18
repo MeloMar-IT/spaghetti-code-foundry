@@ -12,6 +12,7 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { proxyEnv } from "../engine/egress.js";
 import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS, GITHUB_BOX } from "./args.js";
 import { containerRequest } from "./client.js";
+import type { DependencyFolder } from "./deps-volume.js";
 import { giveRunFiles, loadState, prepareRunFiles, takeRunFiles, type RunFilesState } from "./run-files.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
@@ -131,6 +132,8 @@ export interface StepContainer {
   readonly files?: RunFilesState;
   /** The GitHub container (#1522): the step's request gets no AI sign-in, and the service starts it there. */
   readonly github?: boolean;
+  /** The dependency folders that are volumes of this container (#1573). Undefined: its image has no such volumes. */
+  readonly deps?: readonly DependencyFolder[];
 }
 
 /** The clean Codex folder of a Codex step in a run container (the runner has the same path). */
@@ -199,6 +202,8 @@ export interface StartDeps {
   tools?: readonly RunTool[];
   /** The run image the run's repository names as its own (#1464), by its digest; the service uses it only when an administrator allowed it. */
   repoImage?: string;
+  /** The dependency folders that should be volumes (#1573); `[]` only asks whether the image can have them. */
+  deps?: readonly DependencyFolder[];
   /** Called with the image and the base version the service found on it (#1464); the engine records it on the repository for that image only. */
   onImageBase?: (ref: string, version: string) => void;
   /** The step that the resumed run starts at, and the keeper of the step in flight (#1467): a step kept through a restart is reused. */
@@ -320,13 +325,15 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   let image: RunImage | undefined;
   let imageGone: RunImage | undefined;
   let imageBase: { ref: string; version: string } | undefined;
+  let deps: readonly DependencyFolder[] | undefined;
   try {
     const serverVersion = releaseVersion();
-    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}), ...(d.repoImage ? { repoImage: d.repoImage } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}), ...(d.repoImage ? { repoImage: d.repoImage } : {}), ...(d.deps ? { deps: [...d.deps] } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
     image = r.image;
     imageGone = r.imageGone;
     imageBase = r.imageBase;
+    deps = r.deps;
   } catch (e) {
     await undo();
     if (d.signal?.aborted) throw new Error("cancelled while the run container started");
@@ -423,9 +430,23 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
     docker: d.docker === true,
+    ...(deps ? { deps } : {}),
     proxy: { host: EGRESS_ALIAS, port: EGRESS_PORT },
     ...(d.keeper ? { restart: d.keeper } : {}),
   };
+}
+
+/**
+ * Replaces the run container between two steps (#1573): the old one must be gone before the new one is made. Mounts are fixed
+ * when a container starts, so this is how a checkout that appeared gets its dependency volume.
+ */
+export async function replaceRunContainer(d: StartDeps): Promise<StepContainer> {
+  const { gone, why } = await removeContainer(d.client, d.summary.runId);
+  if (!gone) throw new Error(`the run container could not be replaced (${why || "unknown reason"}); ${RUN_CONTAINER_HINT}`);
+  removeBox(d.summary.runDir);
+  const { resumeAt: dropped, ...rest } = d;
+  void dropped;
+  return startRunContainer(rest);
 }
 
 /**

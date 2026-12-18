@@ -50,7 +50,8 @@ import { runDockerAllowed } from "../containers/run-docker.js";
 import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-image.js";
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
-import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, replaceRunContainer, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { collectDeps, depsBeforeStep, noteContainerDeps, prepareRecorded } from "./run-deps.js";
 import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
@@ -777,7 +778,21 @@ async function drive(
         // the tools the run needs: the service checks the run image for them before the first step (#1465)
         const tools = summary.flowDef ? runTools({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary) }) : undefined;
         const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
-        box = await startRunContainer({ client, summary, signal: opts.signal, log, save, keyVars: providerKeyVars(config), keeper, ...(resume ? { resumeAt: resume.startAt } : {}), ...(docker ? { docker } : {}), ...(own ? { repoImage: own.image, onImageBase: (ref: string, version: string): void => { recordRepoImageBase(own.id, ref, version); } } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...(tools ? { tools } : {}), ...opts.containerStart });
+        // #1573: what an earlier container left about its dependency folders is read before its exchange folder goes
+        collectDeps(engine);
+        const wanted = summary.containerDeps?.mounted ?? [];
+        prepareRecorded(summary.runDir, wanted);
+        const startDeps = { client, summary, signal: opts.signal, log, save, keyVars: providerKeyVars(config), keeper, ...(docker ? { docker } : {}), ...(own ? { repoImage: own.image, onImageBase: (ref: string, version: string): void => { recordRepoImageBase(own.id, ref, version); } } : {}), ...(chosen ? { credentials: chosen.credentials } : {}), ...(egress ? { hosts: egress.hosts } : {}), ...(tools ? { tools } : {}), ...opts.containerStart };
+        box = await startRunContainer({ ...startDeps, deps: wanted, ...(resume ? { resumeAt: resume.startAt } : {}) });
+        // a step kept through a restart is still recorded: its container, with its volumes, is the old one
+        if (!summary.containerStep) noteContainerDeps(summary, wanted, box.deps);
+        else if (summary.containerDeps?.supported) box = { ...box, deps: summary.containerDeps.mounted };
+        engine.replaceContainer = async (folders) => {
+          box = await replaceRunContainer({ ...startDeps, deps: folders });
+          noteContainerDeps(summary, folders, box.deps);
+          engine.container = box;
+          save();
+        };
         if (tools) log(`· run container: the run image has ${tools.join(", ")}`);
       } catch (e) {
         // a kept step that could not be looked up, or a restart during the lookup: the container and the record stay, and the run is
@@ -1069,6 +1084,18 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       }
     }
 
+    // #1573: the dependency volumes of the run container: between two steps, and before the visit is counted
+    if (engine.container && step.type !== "approval") {
+      const failed = await depsBeforeStep(engine, step);
+      if (engine.lost?.()) return lostResult();
+      if (engine.signal?.aborted) return { outcome: "cancelled", reason: stopReason("cancelled by user"), ...here() };
+      if (failed) {
+        engine.log(`! ${failed}`);
+        if (!top) engine.depsFailed = failed;
+        return { outcome: "failed", reason: failed, ...here() };
+      }
+    }
+
     const visit = (visits[step.id] = (visits[step.id] ?? 0) + 1);
     const maxVisits = step.max_visits ?? flow.defaults.max_visits ?? DEFAULT_MAX_VISITS;
     if (visit > maxVisits) return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" exceeded max_visits (${maxVisits})`, ...here() };
@@ -1150,6 +1177,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
+    if (engine.container) collectDeps(engine);
     // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
     if (!scope.prefix && engine.container) {
       await deliveryAfterStepInContainer(engine);
@@ -1188,6 +1216,14 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       return { outcome: "stopped", reason, next: step.id, lastOutput };
     }
     if (engine.signal?.aborted) return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
+    if (engine.depsFailed !== undefined) {
+      // a failed restore inside a sub-flow fails the run: `on_failure` of the parent step is not followed
+      const reason = engine.depsFailed;
+      if (top) engine.depsFailed = undefined;
+      visits[step.id] = visit - 1;
+      setNext(step.id);
+      return { outcome: "failed", reason, next: step.id, lastOutput };
+    }
     if (engine.nestedStop !== undefined) {
       // a limit or plugin stop inside a parallel step or a sub-flow: each loop up to the top one stops here, and only the
       // top loop clears it, so the parent of a sub-flow never sees an ordinary failure (on_failure is not followed)

@@ -15,6 +15,7 @@ import { refusedCommandReason } from "../agents/command-allow.js";
 import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
+import type { DependencyFolder } from "../containers/deps-volume.js";
 import { containerStepRefusal, runsTests, withTestLimits, type StepContainer } from "../containers/run-steps.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
@@ -153,6 +154,14 @@ export interface Engine {
   deliverySettings?: () => Config["delivery"];
   /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
   container?: StepContainer;
+  /** #1573: makes a new run container with these folders as volumes, and puts it in `container`. */
+  replaceContainer?: (folders: DependencyFolder[]) => Promise<void>;
+  /** #1573: how many `parallel` steps run now: the container is never replaced then. */
+  parallel?: number;
+  /** #1573: what this process already tried or said about dependency folders. */
+  depsSeen?: Set<string>;
+  /** #1573: the dependencies could not be installed again: each loop up to the top one fails the run with this reason. */
+  depsFailed?: string;
   /** The top-level claude or shell step that runs now and may go on in the run container through a restart of the server (#1467). */
   keptStepId?: string;
 }
@@ -812,6 +821,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // A team's steps on Linux run one after another: what a sandboxed step makes of the server's files is only removed when
       // that step ends (held-run.ts), so no other step of the run may work meanwhile.
       const oneByOne = process.platform === "linux" && !engine.container && heldWorkspace(engine.summary.workspace);
+      engine.parallel = (engine.parallel ?? 0) + 1;
       const results = await runParallel(
         step.steps.map((id) => async () => {
           const sub = byId.get(id)!;
@@ -850,7 +860,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           return { id, res };
         }),
         oneByOne,
-      );
+      ).finally(() => {
+        engine.parallel = (engine.parallel ?? 1) - 1;
+      });
       const failed = results.filter((r) => !r.res.ok).map((r) => r.id);
       // A hold needs a person at this step; inside a parallel step it cannot be kept, so the run ends here (on_failure is not followed).
       if (results.some((r) => r.res.held)) {
