@@ -4017,6 +4017,8 @@ visit number (`From visit 2` = only retries). The **Agent** column narrows a rul
 
 A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
 
+A rule can also name an **Else** model (`else`, a model spec). It takes over once, in the same visit, when the rule's model cannot be reached (a service outage), runs out of time, or gives no usable result: a review without its `VERDICT:` line, or a coding step that changed nothing in the work tree. A rate limit, a sign-in error and any other failure do not switch; the normal fallbacks still apply. A step switches at most once: if the `else` model also fails, the step fails or waits as it does today. The run log has a `↪` line with the switch and its reason, and the step record has `switched` (from, to, why, rule). Both tries count in the step's cost. A later step that resumes the session of a switched step starts a new session and receives the earlier step's context and answer as data. `else` does not change `router.fallback`, and a rule without `else` works as before.
+
 The presets add common rules:
 
 - **Retries on Opus** — fix steps use Opus from their second attempt.
@@ -13671,7 +13673,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- |
 | `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
 | `providers` | **Providers:** Where a model runs: its kind, address, key variable and default model. | `kind`, `base_url`, `api_key_env`, `default_model` | when a run starts or resumes |
-| `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `max_risk`, `model` | when a run starts or resumes |
+| `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `max_risk`, `model`, `else` | when a run starts or resumes |
 
 ### Set at start-up
 

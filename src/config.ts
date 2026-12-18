@@ -295,6 +295,8 @@ export const RouterRuleSchema = z
     max_risk: z.number().int().min(0).max(100).optional(),
     /** Model spec, e.g. sonnet, codex, codex:gpt-5, ollama:qwen3-coder. */
     model: z.string().min(1),
+    /** Model spec that takes over when the rule's model cannot be reached, runs out of time or gives no usable result (#1583). */
+    else: z.string().min(1).optional(),
   })
   .strict();
 

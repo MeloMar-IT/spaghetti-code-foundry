@@ -6,6 +6,7 @@
 // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
 // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
 // "CODEX_SIGNED_OUT" fails with a 401 answer.
+// "CODEX_NO_RESULT" ends with exit code 1 and no answer.
 // "CODEX_MODEL_NOT_FOUND" fails with OpenAI's 404 "The model `<-m value or gpt-5-codex>` does not exist or you do not have access to it."
 // "RUN <command>" (a whole line) runs it with /bin/sh -c (at most 10 s), emits a command_execution item and adds "ran <exit> <command>" to the end of the answer.
 // With --help in the args it prints the options of `exec` and exits (before reading stdin); it lists --ignore-rules always
@@ -136,6 +137,7 @@ if (once && !existsSync(once)) {
   emit({ type: "turn.failed", error: { message: "Selected model is at capacity. Please try a different model." } });
   process.exit(1);
 }
+if (prompt.includes("CODEX_NO_RESULT")) process.exit(1);
 // Hits the usage limit until the file exists (fails once, then works), so a fallback or a retry can succeed.
 const limitOnce = /CODEX_LIMIT_ONCE (\S+)/.exec(prompt)?.[1];
 if (limitOnce && !existsSync(limitOnce)) {

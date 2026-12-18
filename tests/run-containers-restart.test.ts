@@ -94,7 +94,8 @@ function runnerDocker(): DockerExec {
       };
       const requestsDir = mountSource(args, "/scf/requests");
       const r = startStepRunner({ requestsDir, resultsDir: results, heartbeatMs: 50 });
-      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => ({ ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
+      // the Codex folder of the container (#1511): a folder of this test
+      const opts = { requestsDir, resultsDir: results, pollMs: 10, killGraceMs: 200, hostPath, codexHomeDir: join(tmp, `codex-${name}`),secretsDir: join(tmp, `secrets-${name}`), hostEnv: (env: Record<string, string>) => ({ ...env, PATH: `${dirname(process.execPath)}:${env.PATH ?? ""}` }) };
       const box = { opts, results, controllers: new Set<AbortController>(), running: new Set<Promise<number>>() };
       boxes.set(name, box);
       runners.set(name, {
@@ -219,6 +220,66 @@ describe("a restart and a private repository without a GitHub token (#1508)", ()
     expect(done.history.at(-1)?.error).toMatch(/3/);
     expect(stepExecs).toHaveLength(1);
     expect(gh).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a restart while a step runs on the else model of its routing rule (#1583)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("picks up the Codex try: one switch, its own parser and both costs", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "fake-openai-key-value");
+    vi.stubEnv("CODEX_API_KEY", "");
+    const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"], cost_limits: false, router: { rules: [{ step: "^review$", model: "haiku", else: "codex" }] } });
+    const prompt = "Check it. End with one line VERDICT: OK\nSAY VERDICT: OK\nMODEL haiku SAY looks fine\nRUN touch started; i=0; while [ ! -f go ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done";
+    const yaml = JSON.stringify({ name: "review", workspace: "empty", steps: [{ id: "review", type: "claude", permission_mode: "plan", prompt }] });
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(yaml, client, { config, signal: controller.signal });
+    await until("the else try", () => existsSync(join(workspace(), "started")));
+    expect(runJson().elseTry).toMatchObject({ step: "review", switched: { to: "codex:openai" } });
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    release();
+    const done = await resume(client, { config });
+
+    expect(done.status).toBe("succeeded");
+    expect(stepExecs).toHaveLength(2); // the first model and the else model, each once
+    expect(liveLog().split("\n").filter((l) => l.includes("↪"))).toHaveLength(1);
+    const [interrupted, resumed] = done.history;
+    expect(interrupted?.earlierCostUsd).toBeCloseTo(0.01);
+    expect(resumed?.agent).toMatch(/^codex:openai/);
+    expect(resumed).toMatchObject({ ok: true, switched: { to: "codex:openai", why: "gave no verdict line" } });
+    expect(resumed?.output).toMatch(/^VERDICT: OK/); // read by the Codex parser
+    expect(resumed?.earlierCostUsd).toBeUndefined();
+    expect(done.totalCostUsd).toBeCloseTo(0.01 + (interrupted?.costUsd ?? 0) + (resumed?.costUsd ?? 0));
+    expect(runJson().elseTry).toBeUndefined();
+  });
+
+  it("goes on with the fallback that ran after the else model, and keeps its parser and the switch record", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "fake-openai-key-value");
+    vi.stubEnv("CODEX_API_KEY", "");
+    const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"], cost_limits: false, router: { rules: [{ step: "^review$", model: "haiku", else: "opus" }], fallback: ["codex"] } });
+    // the first two models fail on their own lines; the Codex fallback waits for the release file
+    const prompt = "MODEL haiku NO_RESULT\nMODEL opus CLAUDE_LIMIT\nRUN touch started; i=0; while [ ! -f go ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done\nSAY done";
+    const yaml = JSON.stringify({ name: "review", workspace: "empty", steps: [{ id: "review", type: "claude", permission_mode: "plan", prompt }] });
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(yaml, client, { config, signal: controller.signal });
+    await until("the fallback", () => existsSync(join(workspace(), "started")));
+    expect(runJson().elseTry).toMatchObject({ step: "review", active: "codex:openai", switched: { to: "claude:anthropic:opus" } });
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    release();
+    const done = await resume(client, { config });
+
+    expect(done.status).toBe("succeeded");
+    expect(liveLog().split("\n").filter((l) => l.includes("↪"))).toHaveLength(2); // the switch, then the limit
+    const last = done.history.at(-1)!;
+    expect(last.agent).toMatch(/^codex:openai/);
+    expect(last.switched).toEqual({ from: "claude:anthropic:haiku", to: "claude:anthropic:opus", why: "ended without a result", rule: 1 });
+    expect(runJson().elseTry).toBeUndefined();
   });
 });
 

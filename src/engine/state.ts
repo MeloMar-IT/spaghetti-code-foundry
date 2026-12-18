@@ -73,6 +73,8 @@ export interface StepRecord {
   unreachable?: boolean;
   /** Extra tries inside this step: after a brief outage, and on another model after a limit. */
   retried?: { blips: number; models: number };
+  /** The step gave up on the model of a routing rule and ran on the rule's `else` model (#1583). */
+  switched?: { from: string; to: string; why: string; rule: number };
   /** Tool calls Claude Code refused (at most 5), e.g. "Bash: mkdir out". */
   denied?: string[];
   /** The step was refused by an access rule (no key, no sign-in, no sandbox); the run failed at once. Absent on older runs. */
@@ -153,6 +155,24 @@ export interface KeptContainerStep {
   stderrBytes: number;
 }
 
+/** The state of the `else` switch of the step in flight (#1583). */
+export interface ElseTry {
+  step: string;
+  /** The work tree at the start of the step (coding steps only). */
+  before?: string;
+  switched?: NonNullable<StepRecord["switched"]>;
+  /** The label of the try that was running, and the labels of every try of the step so far (a fallback may follow the `else` try). */
+  active?: string;
+  tried?: string[];
+  /** The first model ran out of time, so the `else` try says so. */
+  afterTimeout?: boolean;
+  /** The cost of the earlier tries, and the same cost by account. */
+  earlier?: number;
+  earlierByAccount?: Record<string, number>;
+  /** A step record already holds these earlier costs (the one of the try the restart interrupted). */
+  recorded?: boolean;
+}
+
 export interface RunSummary {
   runId: string;
   /** Set on runs whose test runs are recorded from their start; without it the test counts are not known (older runs). */
@@ -220,6 +240,8 @@ export interface RunSummary {
   containerDeps?: { supported: boolean; mounted: DependencyFolder[]; filled: DependencyFolder[]; pending?: DependencyFolder[] };
   /** Set only while a run that a restart interrupted waits for its resume (#1467): the step that goes on in the run container, and the bytes of its output already in the step log. */
   containerStep?: KeptContainerStep;
+  /** Set only while a top-level step whose routing rule has `else` runs (#1583): what a restart must not lose. */
+  elseTry?: ElseTry;
   /** Process that last started or resumed the run. */
   pid?: number;
   /** When the top-level step in `state.next` started; only while that step runs. */
