@@ -32,7 +32,7 @@ import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, auton
 import { lockRoot } from "./running.js";
 import { sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
-import { ownDir, runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths } from "./os-sandbox.js";
+import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
@@ -551,6 +551,14 @@ export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine
   }
 }
 
+/** The branches of a `parallel` step: together, or one after another. */
+async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean): Promise<T[]> {
+  if (!oneByOne) return Promise.all(branches.map((b) => b()));
+  const out: T[] = [];
+  for (const b of branches) out.push(await b());
+  return out;
+}
+
 /** Execute a claude, shell, parallel or flow step (approvals are handled by the loop). */
 export async function executeStep(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter): Promise<StepResult> {
   const d = scope.flow.defaults;
@@ -663,6 +671,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       let gone = true;
       let noGh = false;
       let egress: Egress | undefined;
+      let sandbox: StepSandbox | undefined;
       let launch: ScannerLaunch | undefined;
       try {
         // A shell step of a user's or a team's run is held in an OS sandbox (a user's step in a Docker image is held by the container).
@@ -698,9 +707,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             if (keyAccess && stepEnvVars.GIT_SSH_COMMAND) stepEnvVars.GIT_SSH_COMMAND += ` -o ${sshProxyOption(egress.port)}`;
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
-          sandboxProfileText = sandboxProfile(
+          sandbox = await openStepSandbox(
             stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
           );
+          sandboxProfileText = stepProfile(sandbox.paths);
         }
         // The step's folder holds its test run records and the waits of test-slot. A container gets it mounted for the records;
         // its waits still count against the time limit.
@@ -756,6 +766,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           }
           engine.log(`    · ${unfinished}`);
         }
+        const removed = await sandbox?.close();
+        if (removed?.length) engine.log(`    ! ${step.id}: ${removedLine(removed)}`);
         if (launch) await launch.close();
         if (egress) {
           const refusedHosts = egress.refused();
@@ -795,8 +807,11 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
     case "parallel": {
       const byId = new Map(scope.flow.steps.map((s) => [s.id, s]));
       engine.log(`  ⇉ running ${step.steps.join(", ")} in parallel`);
-      const results = await Promise.all(
-        step.steps.map(async (id) => {
+      // A team's steps on Linux run one after another: what a sandboxed step makes of the server's files is only removed when
+      // that step ends (held-run.ts), so no other step of the run may work meanwhile.
+      const oneByOne = process.platform === "linux" && !engine.container && heldWorkspace(engine.summary.workspace);
+      const results = await runParallel(
+        step.steps.map((id) => async () => {
           const sub = byId.get(id)!;
           const visit = (scope.visits[id] = (scope.visits[id] ?? 0) + 1);
           const started = new Date();
@@ -832,6 +847,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           if (res.refusedCommand) engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);
           return { id, res };
         }),
+        oneByOne,
       );
       const failed = results.filter((r) => !r.res.ok).map((r) => r.id);
       // A hold needs a person at this step; inside a parallel step it cannot be kept, so the run ends here (on_failure is not followed).

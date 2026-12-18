@@ -9,6 +9,7 @@ import { collected, LineSplitter, MAX_LINE, outputSink, pacedWriter, TailText } 
 import { replayKeptOutput } from "../containers/kept-steps.js";
 import { ByteSplitter, RawLedger, type RawPiece, type Stream } from "./raw-ledger.js";
 import { anyPidAlive, markStep, ProcessTracker, processTable, processTableAsync, signalRows, type ProcRow } from "./proc-tree.js";
+import { linuxSpawnWords } from "../platform/linux-sandbox.js";
 import { PeakMemory, type PeakMemoryOptions } from "./proc-memory.js";
 import { pausedLine, readSlotWaits, slotClock, waitedLine, type SlotWaitWatch } from "./slot-waits.js";
 import { KEY_VARS } from "../credentials/key-source.js";
@@ -70,7 +71,7 @@ export interface ProcessOptions {
   trackEveryMs?: number;
   /** Start from nothing instead of the server's environment: only `env` is passed (a user's run, see short-env.ts). */
   cleanEnv?: boolean;
-  /** Start the command inside `/usr/bin/sandbox-exec` with this profile (a shell step of a user's run, see os-sandbox.ts). */
+  /** Start the command inside `/usr/bin/sandbox-exec` (macOS) or `bwrap` (Linux) with this profile (a shell step of a user's run, see os-sandbox.ts). */
   sandboxProfile?: string;
   /** Where test-slot records its waits: the time limit does not count them (at most `maxExtraMs`). */
   slotWaits?: SlotWaitWatch;
@@ -88,6 +89,8 @@ export interface ProcessOptions {
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 export const NICE = "/usr/bin/nice";
 export const TASKPOLICY = "/usr/sbin/taskpolicy";
+/** Linux: the disk priority of a process (util-linux). */
+export const IONICE = "/usr/bin/ionice";
 
 /** How much of the machine a run process may take (setting `governor.priority`). */
 export type RunPriority = "normal" | "low" | "background";
@@ -96,13 +99,15 @@ export type RunPriority = "normal" | "low" | "background";
 export interface PriorityMachine {
   nice: boolean;
   taskpolicy: boolean;
+  /** `ionice` works here (Linux). Absent: no. */
+  ionice?: boolean;
   /** Nice value of this process. */
   current: number;
 }
 
 const PRIORITIES = {
-  low: { nice: 5, qos: "utility" },
-  background: { nice: 15, qos: "background" },
+  low: { nice: 5, qos: "utility", io: ["-c", "2", "-n", "7"] },
+  background: { nice: 15, qos: "background", io: ["-c", "3"] },
 } as const;
 
 const toolTrials = new Map<string, Promise<boolean>>();
@@ -133,8 +138,13 @@ function niceValue(): number {
 
 /** Which wrapper tools work here (trial runs without blocking the event loop, cached) and the nice value of this process. */
 export async function priorityMachine(): Promise<PriorityMachine> {
-  const [nice, taskpolicy] = await Promise.all([toolWorks(NICE, ["-n", "1", "/usr/bin/true"]), toolWorks(TASKPOLICY, ["-c", "utility", "/usr/bin/true"])]);
-  return { nice, taskpolicy, current: niceValue() };
+  const linux = process.platform === "linux";
+  const [nice, taskpolicy, ionice] = await Promise.all([
+    toolWorks(NICE, ["-n", "1", "/usr/bin/true"]),
+    linux ? Promise.resolve(false) : toolWorks(TASKPOLICY, ["-c", "utility", "/usr/bin/true"]),
+    linux ? toolWorks(IONICE, ["-c", "3", "/usr/bin/true"]) : Promise.resolve(false),
+  ]);
+  return { nice, taskpolicy, ...(ionice ? { ionice } : {}), current: niceValue() };
 }
 
 /** The command words in front of the real command for this priority; none for normal or when no tool works. */
@@ -142,6 +152,7 @@ export function priorityPrefix(priority: RunPriority | undefined, machine: Prior
   if (!priority || priority === "normal") return [];
   const want = PRIORITIES[priority];
   const prefix: string[] = [];
+  if (machine.ionice) prefix.push(IONICE, ...want.io);
   // nice adds to the current value; the target is absolute and a priority is never raised
   const delta = want.nice - machine.current;
   if (machine.nice && delta > 0) prefix.push(NICE, "-n", String(delta));
@@ -154,7 +165,7 @@ export function priorityPrefix(priority: RunPriority | undefined, machine: Prior
  * and with a priority behind the priority wrappers (outside the sandbox: `nice … taskpolicy … sandbox-exec … cmd`).
  */
 export function spawnTarget(cmd: string, args: string[], profile?: string, priority?: RunPriority, machine?: PriorityMachine): { cmd: string; args: string[] } {
-  const inner = profile === undefined ? [cmd, ...args] : [SANDBOX_EXEC, "-p", profile, cmd, ...args];
+  const inner = profile === undefined ? [cmd, ...args] : (linuxSpawnWords(profile, cmd, args) ?? [SANDBOX_EXEC, "-p", profile, cmd, ...args]);
   const words = [...(machine ? priorityPrefix(priority, machine) : []), ...inner];
   return { cmd: words[0]!, args: words.slice(1) };
 }

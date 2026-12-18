@@ -1,3 +1,4 @@
+import { startContainerHelpers, type ContainerHelpers } from "../ops/container-helpers.js";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -80,7 +81,7 @@ import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
 import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
-import { CSP, HSTS, effectiveListen, listenProblem, localUrl, requestAccess } from "./net.js";
+import { CSP, HSTS, effectiveListen, listenProblem, listenWarning, localUrl, requestAccess } from "./net.js";
 import { inContainer } from "../platform/setup.js";
 import { ACCOUNT_SWEEP_MS, accountActive, accountSweeper } from "./account-work.js";
 import { adoptRuns } from "../auth/run-owner.js";
@@ -788,6 +789,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   opts.onStartStage?.("listen");
   await listenOn(opts.port);
   stage("listening");
+  const exposed = listenWarning(listen, config.server.allow_insecure_http, inContainer());
+  if (exposed) log(exposed);
   // Runs of older versions have no owner. The first admin takes them: now, and again later, since the admin may be
   // made with `scf user create --admin` while we run, and runs that were live are skipped until they end.
   const adopt = () => {
@@ -826,6 +829,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let busyTimer: NodeJS.Timeout | undefined;
   let staleTimer: NodeJS.Timeout | undefined;
   let servicesWatch: ReturnType<typeof watchServiceConfig> | undefined;
+  let containerHelpers: ContainerHelpers | undefined;
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
   let weekTimer: NodeJS.Timeout | undefined;
@@ -912,6 +916,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       workspaceCleaner?.start();
       supervisor.start();
       servicesWatch?.start();
+      if (inContainer() && opts.watchers !== false) containerHelpers = startContainerHelpers();
       reportFreed(startSweep, true);
     };
     const hook = opts.afterListen;
@@ -1049,6 +1054,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
       servicesWatch?.stop();
+      containerHelpers?.stop();
       void ctx.services?.stop();
       clearInterval(auditTimer);
       clearInterval(clearTimer);

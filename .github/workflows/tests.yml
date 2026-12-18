@@ -50,11 +50,37 @@ jobs:
           path: test-report.json
           retention-days: 7
 
+  # The sandbox tests with the real bubblewrap, as an unprivileged user (on the other machines they are skipped).
+  linux-sandbox:
+    name: linux sandbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: bubblewrap, and user namespaces for it (Ubuntu 24.04 restricts them)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - name: The sandbox tests (they must not be skipped)
+        shell: bash
+        run: |
+          npx vitest run tests/os-sandbox-linux.test.ts tests/linux-team-sandbox.test.ts tests/linux-team-real.test.ts tests/workspace-sandbox-run.test.ts 2>&1 | tee sandbox-tests.log
+          ! grep -q "tests skipped" sandbox-tests.log
+
   # One check with one name, whatever the number of machines.
   all:
     name: all tests
-    needs: shard
+    needs: [shard, linux-sandbox]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: '[ "${{ needs.shard.result }}" = success ]'
+      - run: '[ "${{ needs.shard.result }}" = success ] && [ "${{ needs.linux-sandbox.result }}" = success ]'

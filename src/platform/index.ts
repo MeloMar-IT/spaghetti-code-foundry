@@ -12,6 +12,9 @@ import { installJob, jobState, uninstallJob, type Job, type JobState } from "../
 import { agentPid, restartAgent } from "../ops/watchdog.js";
 import { installService, macHost, serviceStatus, uninstallService, type ServiceHost } from "../service.js";
 import { setupCheck, type SetupCheckOptions, type SetupReport } from "../setup-check.js";
+import { linuxLoad, linuxNotifications } from "./linux-load.js";
+import { linuxSandbox } from "./linux-sandbox.js";
+import { linuxSchedules, linuxServices, linuxWatchdog } from "./linux-services.js";
 import { PartUnavailableError, requirePart, setupOf, setupName, setupParts, type PartSupport, type SetupId } from "./setup.js";
 
 export * from "./setup.js";
@@ -102,9 +105,22 @@ export function otherPlatform(setup: Exclude<SetupId, "macos">): Platform {
   };
 }
 
+/** The Linux setup (#1231): systemd for the services and schedules, bubblewrap for users' runs, /proc for the load. */
+export function linuxPlatform(): Platform {
+  return {
+    ...otherPlatform("linux"),
+    services: linuxServices(),
+    schedules: linuxSchedules(),
+    watchdog: linuxWatchdog(),
+    sandbox: linuxSandbox(),
+    notifications: linuxNotifications(),
+    load: linuxLoad(),
+  };
+}
+
 export function platformFor(p: NodeJS.Platform = process.platform, host?: ServiceHost): Platform {
   const id = setupOf(p);
-  return id === "macos" ? macosPlatform(host) : otherPlatform(id);
+  return id === "macos" ? macosPlatform(host) : id === "linux" ? linuxPlatform() : otherPlatform(id);
 }
 
 export const currentPlatform = (): Platform => platformFor(process.platform);

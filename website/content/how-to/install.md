@@ -7,7 +7,7 @@ group: "Get started"
 time: "PT15M"
 ---
 
-This page is for you if you want to run Spaghetti Code Foundry (SCF) on your own Mac. The Foundry is built and used on macOS. At the end you have the `scf` command, the web UI at `http://localhost:4777`, an admin account to sign in with, and a computer that passes the Setup check.
+This page is for you if you want to run Spaghetti Code Foundry (SCF) on your own Mac. For Linux or Docker, see [choose where the Foundry runs](/how-to/choose-a-setup/). One script, `install.sh`, can do the first three steps for you (see that page). At the end you have the `scf` command, the web UI at `http://localhost:4777`, an admin account to sign in with, and a computer that passes the Setup check.
 
 ## Before you start
 

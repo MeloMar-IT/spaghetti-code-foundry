@@ -586,6 +586,27 @@ export const imageTagArgs = (from: string, to: string): string[] => checkImageCa
 /** Removes a tag (the candidate's, after the promotion). */
 export const imageRmArgs = (ref: string): string[] => checkImageCall(["image", "rm", imageRef(ref)]);
 
+const VERSION_KEY_RE = /^[A-Z][A-Z0-9_]{0,40}$/;
+const VERSION_VALUE_RE = /^[A-Za-z0-9._+-]{1,128}$/;
+
+/**
+ * The build of the base run image from this code (`scf images build --source`), for a release whose images are not published.
+ * The build arguments are the lines of `images/run/versions.env`; the label is the one the published base carries (#1464).
+ */
+export function imageBuildBaseArgs(o: { dockerfile: string; context: string; versions: Record<string, string>; version: string; tag: string }): string[] {
+  const dockerfile = absolutePath(o.dockerfile);
+  const context = absolutePath(o.context);
+  if (dirname(dockerfile) !== context) throw new ContainerRefusal("the Dockerfile is not inside the build folder");
+  if (!VERSION_VALUE_RE.test(o.version)) throw new ContainerRefusal("not a release version");
+  const args = ["build", "--quiet", "--file", dockerfile];
+  for (const [k, v] of Object.entries(o.versions)) {
+    if (!VERSION_KEY_RE.test(k) || !VERSION_VALUE_RE.test(v)) throw new ContainerRefusal("a version line that is not usable");
+    args.push("--build-arg", `${k}=${v}`);
+  }
+  args.push("--label", `com.spaghetti-code-foundry.base-version=${o.version}`, "--tag", imageRef(o.tag), context);
+  return checkImageCall(args);
+}
+
 /** The build of the local run image: the published base plus Claude Code at the pin. Docker tags only when the build succeeds. */
 export function imageBuildArgs(o: { dockerfile: string; context: string; base: string; claudeCodeVersion: string; tag: string }): string[] {
   if (!PIN_RE.test(o.claudeCodeVersion)) throw new ContainerRefusal("not a Claude Code version");

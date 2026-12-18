@@ -91,16 +91,16 @@ describe("summaryNotice", () => {
 
 describe("desktopCommands", () => {
   it("opens only http(s) links", () => {
-    const open = (url: string) => desktopCommands({ title: "t", message: "m", url })[0]!.args;
+    const open = (url: string) => desktopCommands({ title: "t", message: "m", url }, "darwin")[0]!.args;
     expect(open("https://a/b")).toEqual(["-title", "t", "-message", "m", "-open", "https://a/b"]);
     expect(open("file:///etc/passwd")).not.toContain("-open");
     expect(open("javascript:alert(1)")).not.toContain("-open");
   });
   it("escapes a leading character", () => {
-    for (const c of ["[", "(", "<", "-"]) expect(desktopCommands({ title: "t", message: `${c}x` })[0]!.args[3]).toBe(`\\${c}x`);
+    for (const c of ["[", "(", "<", "-"]) expect(desktopCommands({ title: "t", message: `${c}x` }, "darwin")[0]!.args[3]).toBe(`\\${c}x`);
   });
   it("quotes for osascript", () => {
-    const [, o] = desktopCommands({ title: 'a"b', message: "c\\d" });
+    const [, o] = desktopCommands({ title: 'a"b', message: "c\\d" }, "darwin");
     expect(o).toEqual({ cmd: "osascript", args: ["-e", 'display notification "c\\\\d" with title "a\\"b"'] });
   });
 });
@@ -109,12 +109,12 @@ describe("sendDesktop", () => {
   const n = { title: "t", message: "m" };
   it("goes on when the first program fails", async () => {
     const calls: string[] = [];
-    await sendDesktop(n, async (cmd) => (calls.push(cmd), cmd === "terminal-notifier" ? "failed" : "ok"));
+    await sendDesktop(n, async (cmd) => (calls.push(cmd), cmd === "terminal-notifier" ? "failed" : "ok"), "darwin");
     expect(calls).toEqual(["terminal-notifier", "osascript"]);
   });
   it("stops when the first one works", async () => {
     const calls: string[] = [];
-    await sendDesktop(n, async (cmd) => (calls.push(cmd), "ok"));
+    await sendDesktop(n, async (cmd) => (calls.push(cmd), "ok"), "darwin");
     expect(calls).toEqual(["terminal-notifier"]);
   });
 });
@@ -137,7 +137,7 @@ describe("with programs on the PATH", () => {
     script("terminal-notifier", "exit 1");
     script("osascript", `printf '%s' "$2" > ${out}`);
     process.env.PATH = `${dir}:${savedPath}`;
-    await sendDesktop({ title: "T", message: "M" });
+    await sendDesktop({ title: "T", message: "M" }, undefined, "darwin");
     expect(readFileSync(out, "utf8")).toBe('display notification "M" with title "T"');
   });
 

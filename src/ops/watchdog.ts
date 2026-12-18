@@ -7,6 +7,7 @@ import { readHeartbeat, type Heartbeat } from "../heartbeat.js";
 import { recordRepair, wedgedServerRestart } from "../monitor/repair-log.js";
 import { announceRestart, readGuard, withdrawRestart, writeAtomic, type Guard } from "../restart-gate.js";
 import { hasPart, partSupport, setupName, setupOf } from "../platform/setup.js";
+import * as systemd from "../platform/linux-services.js";
 import { SERVICE_LABEL, type ServiceHost } from "../service.js";
 import { pidAlive, withStoryLockSync } from "../stories/story-lock.js";
 
@@ -94,6 +95,7 @@ export function decideWatchdog(o: { hb: Heartbeat | undefined; state: WatchdogSt
 
 /** The pid launchd has for the server's login agent; undefined off macOS or when it is not loaded or not running. */
 export function agentPid(host: ServiceHost): number | undefined {
+  if (host.platform === "linux") return systemd.serverPid(host.systemd);
   if (host.platform !== "darwin") return undefined;
   try {
     const m = /^[^\S\r\n\u2028\u2029]*pid = (\d+)/m.exec(host.launchctl(["print", `${host.domain}/${SERVICE_LABEL}`]));
@@ -105,6 +107,7 @@ export function agentPid(host: ServiceHost): number | undefined {
 
 /** Restart the server's login agent (`kickstart -k`). Throws when launchctl fails. */
 export function restartAgent(host: ServiceHost): void {
+  if (host.platform === "linux") return systemd.restartServer(host.systemd);
   host.launchctl(["kickstart", "-k", `${host.domain}/${SERVICE_LABEL}`]);
 }
 

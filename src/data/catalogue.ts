@@ -189,6 +189,7 @@ const MACHINE: CatalogueItem[] = [
   tree("lock", "home-watch.lock", "lock for changing the home-watch state"),
   item("machine", "memory-growth.json", "memory measurements of the server"),
   item("machine", "service.log", "the log of the login service"),
+  item("machine", "linger-enabled-by-scf", "a sign that `scf service install` switched on systemd linger for this account (Linux), so uninstall switches it off again"),
   tree("state", "service-backup", "copies of the installed service, kept while an install runs"),
   tree("machine", "services", "logs of managed services"),
   item("machine", ".migrated-from", "where this data folder was moved from"),
@@ -256,6 +257,7 @@ const SKILLS: CatalogueItem[] = [
 const RUN_DATA: CatalogueItem[] = [
   tree("lock", "locks", "area locks and markers of running runs", { scope: "workspace" }),
   tree("lock", "test-slots", "the test slots of this computer"),
+  tree("lock", "sandbox-guard", "Linux: what the sandboxed steps that work now may not leave in their run folder"),
   item("lock", "workspaces/*/test-slots", "a workspace's link to the test slots", { id: "workspace-test-slots-link" }),
   tree("state", "learnings", "what runs learned about repositories", { scope: "workspace" }),
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),

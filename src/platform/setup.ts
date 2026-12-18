@@ -13,6 +13,8 @@ export interface PartSupport {
   level: PartLevel;
   /** What it uses, or (level none) what to do instead. One line. */
   how: string;
+  /** A part the server does not use here, because Docker does the work (in a container). */
+  notNeeded?: boolean;
 }
 
 export function setupOf(p: NodeJS.Platform = process.platform): SetupId {
@@ -79,9 +81,22 @@ const OTHER: Record<PartId, Row> = {
   "setup-check": ["full", "with install links"],
 };
 
+// One part to a line, with a line between, so that the stories of each part change their own line only.
 const LINUX: Record<PartId, Row> = {
   ...OTHER,
-  services: ["none", "run `scf serve` under systemd"],
+
+  services: ["full", "systemd user unit with linger (`scf service install`), as your own account, never root"],
+
+  schedules: ["full", "systemd timers for the helpers"],
+
+  watchdog: ["full", "restarts the server's systemd unit"],
+
+  sandbox: ["partial", "`bubblewrap` holds users' and team runs (needs `apt install bubblewrap` and user namespaces; a team's run needs x64 or arm64)"],
+
+  notifications: ["partial", "desktop notices with `notify-send` (libnotify) when the server runs in a desktop session; Slack and the notify command always"],
+
+  load: ["full", "load, CPU, memory pressure (PSI), swap and thermal zones from /proc and /sys, with the limits of a container; a figure the machine cannot give is reported as not measured"],
+
   "setup-check": ["full", "with Linux install hints"],
 };
 
@@ -91,8 +106,20 @@ export function partSupport(id: SetupId, part: PartId): PartSupport {
   return { part, name: NAMES[part], level, how };
 }
 
-export function setupParts(id: SetupId): PartSupport[] {
-  return PART_IDS.map((p) => partSupport(id, p));
+/** What differs when the server runs in a container (the Docker setup). */
+const CONTAINER: Partial<Record<PartId, { level: PartLevel; how: string; notNeeded?: boolean }>> = {
+  services: { level: "full", how: "Docker keeps the server running (`restart: unless-stopped` in compose.yaml)" },
+  schedules: { level: "full", how: "the server runs the load governor, the daily digest and housekeeping itself" },
+  watchdog: { level: "none", how: "Docker starts a server that stops again; one that hangs is not restarted", notNeeded: true },
+  sandbox: { level: "none", how: "users' runs are held by run containers (`containers.runs: on`), not by `bubblewrap`", notNeeded: true },
+};
+
+export function setupParts(id: SetupId, container = false): PartSupport[] {
+  return PART_IDS.map((p) => {
+    const base = partSupport(id, p);
+    const c = container ? CONTAINER[p] : undefined;
+    return c ? { ...base, ...c } : base;
+  });
 }
 
 export const partLevel = (p: NodeJS.Platform, part: PartId): PartLevel => partSupport(setupOf(p), part).level;

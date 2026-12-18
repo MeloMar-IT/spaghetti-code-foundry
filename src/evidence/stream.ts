@@ -1,3 +1,4 @@
+import { noteServerWrite } from "../engine/held-run.js";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, ftruncateSync, lstatSync, openSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
@@ -34,6 +35,7 @@ export function evidenceIncomplete(runDir: string): boolean {
 }
 
 function markIncomplete(runDir: string): void {
+  noteServerWrite(join(runDir, EVIDENCE_INCOMPLETE_FILE));
   try {
     closeSync(openSync(join(runDir, EVIDENCE_INCOMPLETE_FILE), constants.O_WRONLY | constants.O_CREAT | SAFE, 0o600));
   } catch {

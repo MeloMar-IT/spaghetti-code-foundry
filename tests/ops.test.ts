@@ -1051,7 +1051,7 @@ describe("the login agents of the helpers", () => {
     expect(jobInstalled("blockage", host)).toBe(true);
     expect(uninstallJob("blockage", host)).toBe("blockage removed");
     expect(uninstallJob("digest", host)).toBe("digest was not installed");
-    expect(() => installJob({ name: "digest", daily: { hour: 7, minute: 30 } }, "/x/cli.js", { ...host, platform: "linux" })).toThrow(/cron/);
+    expect(() => installJob({ name: "digest", daily: { hour: 7, minute: 30 } }, "/x/cli.js", { ...host, platform: "win32" })).toThrow(/cron/);
   });
 
   it("waits until the old job is gone, and tries to load the new one again when launchd is not ready", () => {
@@ -1100,7 +1100,7 @@ describe("the login agents of the helpers", () => {
       expect(jobState("governor", odd)).toBe("unknown");
     }
     // not macOS: the file decides
-    expect(jobState("governor", { ...gone, platform: "linux" })).toBe("loaded");
+    expect(jobState("governor", { ...gone, platform: "win32" })).toBe("loaded");
   });
 
   it("status says when launchd could not be asked", async () => {

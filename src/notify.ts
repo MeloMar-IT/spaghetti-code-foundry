@@ -122,8 +122,22 @@ export function summaryNotice(f: SummaryFacts, pageUrl: string): Notice | undefi
 const q = (t: string) => `"${t.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 const isHttp = (u: string | undefined): u is string => !!u && /^https?:\/\//.test(u);
 
-/** The programs to try, in order, to show a desktop notification. */
-export function desktopCommands(n: Notice): { cmd: string; args: string[] }[] {
+/** Is there a desktop session to show a notice in? On Linux: a display (X11 or Wayland) in the environment. Without one `notify-send` only fails. */
+export function hasDesktopSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return !!(env.DISPLAY || env.WAYLAND_DISPLAY);
+}
+
+/** Can a desktop notice be shown here: macOS always, Linux when there is a desktop session, no other system. */
+export function desktopPossible(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): boolean {
+  return platform === "linux" ? hasDesktopSession(env) : partLevel(platform, "notifications") === "full";
+}
+
+/** The programs to try, in order, to show a desktop notification. On Linux: `notify-send` (libnotify). */
+export function desktopCommands(n: Notice, platform: NodeJS.Platform = process.platform): { cmd: string; args: string[] }[] {
+  if (platform === "linux") {
+    const body = isHttp(n.url) ? `${n.message}\n${n.url}` : n.message;
+    return [{ cmd: "notify-send", args: ["-a", "Spaghetti Code Foundry", "--", n.title, body] }];
+  }
   const message = /^[[(<-]/.test(n.message) ? `\\${n.message}` : n.message;
   const tn = ["-title", n.title, "-message", message];
   if (isHttp(n.url)) tn.push("-open", n.url);
@@ -138,9 +152,10 @@ export type Runner = (cmd: string, args: string[]) => Promise<"ok" | "failed">;
 const defaultRunner: Runner = (cmd, args) =>
   new Promise((r) => execFile(cmd, args, { timeout: 10_000 }, (err) => r(err ? "failed" : "ok")));
 
-/** Shows a desktop notification; goes on to the next program when one fails. */
-export async function sendDesktop(n: Notice, run: Runner = defaultRunner): Promise<boolean> {
-  for (const c of desktopCommands(n)) if ((await run(c.cmd, c.args)) === "ok") return true;
+/** Shows a desktop notification; goes on to the next program when one fails. False (never an error) when there is no desktop to show it in. */
+export async function sendDesktop(n: Notice, run: Runner = defaultRunner, platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (platform === "linux" && !hasDesktopSession(env)) return false;
+  for (const c of desktopCommands(n, platform)) if ((await run(c.cmd, c.args)) === "ok") return true;
   return false;
 }
 
@@ -178,15 +193,15 @@ export async function sendSlack(webhook: string, n: Notice): Promise<boolean> {
 
 type NotifyConfig = Config["notify"];
 
-/** Is a channel for notices (macOS or Slack) switched on here? */
+/** Is a channel for notices (desktop or Slack) switched on here? */
 export function hasChannel(n: NotifyConfig): boolean {
-  return (n.macos && partLevel(process.platform, "notifications") === "full") || !!n.slack_webhook;
+  return (n.macos && desktopPossible()) || !!n.slack_webhook;
 }
 
-/** Sends a notice through the macOS and Slack channels. True when at least one channel got it. Never throws. */
+/** Sends a notice through the desktop and Slack channels. True when at least one channel got it. Never throws. */
 export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
   const jobs: Promise<boolean>[] = [];
-  if (cfg.macos && partLevel(process.platform, "notifications") === "full") jobs.push(sendDesktop(n).catch(() => false));
+  if (cfg.macos && desktopPossible()) jobs.push(sendDesktop(n).catch(() => false));
   if (cfg.slack_webhook) jobs.push(sendSlack(cfg.slack_webhook, n));
   return (await Promise.all(jobs)).some(Boolean);
 }

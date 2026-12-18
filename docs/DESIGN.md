@@ -391,6 +391,9 @@ built and published by `.github/workflows/image.yml` on each `v*.*.*` tag.
 Each run may later get its own container. This part adds only the service that will start, stop and watch them; nothing
 calls it yet, so runs behave as before. Epic #1238 splits the rest into later parts.
 
+The "nothing has run against a real Docker Engine" lines in the parts below were written when each part was built.
+Runs have worked in run containers on Docker Desktop for Mac since then. A Linux Docker host has not been tried.
+
 - **Why a separate service.** Only the service talks to Docker. The server and a run never get the Docker socket, and
   neither can ask for a mount or an option that leaves a run container. The service is started by `scf containers`
   (`src/containers/service.ts`) and is refused inside the Compose container (the server there cannot reach Docker), on
@@ -1594,6 +1597,9 @@ So custom flows and runs that already took an agent step get no bundle, and no l
   the mode with `fchmodSync`. If locking fails, the bundle's own paths are removed, never recursively.
   `unlockRunContext` sets the folders back to 0700, top-down, and never throws. `scf clean` calls it
   before the purge removes the run folder.
+- **Sandbox on Linux (#1236).** `src/platform/linux-sandbox.ts` builds the same rules as `bwrap` mounts instead of a Seatbelt profile. Callers use `stepProfile()` (`os-sandbox.ts`), which gives the macOS profile text or, on Linux, a text that starts with `bwrap:` and holds the program and its arguments as JSON; `spawnTarget` (`src/steps/process.ts`) turns that into `bwrap … -- cmd args`. So the callers, the step runners and the tests of the profile did not change. The step starts with `--unshare-pid --unshare-ipc --die-with-parent` and sees only what is mounted: `/usr`, `/etc` and the `/bin`, `/lib` links read-only, the folder `resolv.conf` points into, a new `/tmp`, `/dev`, `/proc`, and then the folders of the profile (the run folder, lock, gh and mirror folders writable; tools, compiled code, hooks, program folders and `sandbox.user_read` read-only). What the server alone writes is mounted read-only over the run folder, but only if it exists when the step starts. The evaluation limit's folders and the delivery keys are hidden last (`--tmpfs`, or `/dev/null` for a file). `available()` starts `bwrap` once with the same flags and caches the answer, and keeps the reason (no `bwrap`, user namespaces off) for the setup check. Outside a team's run there are no port rules: a step with an outbound host list throws `LINUX_NETWORK_RULES`; an empty list gives `--unshare-net`. A privileged container and a real host differ for user namespaces; the probe tells which one a computer is.
+- **A team's step on Linux.** bubblewrap has no port rules, so the step gets `--unshare-net`. `openStepSandbox()` (`os-sandbox.ts`) starts a bridge (`src/platform/linux-net.ts`): for each allowed port (`teamPorts()`: proxy and local model, narrowed by an evaluation limit, plus the engine's ports) the server listens on `<dir>/<port>.sock`, the folder is mounted read-only at `/run/scf-net`, and `tools/net-forward.mjs` inside the sandbox listens on the same port on loopback and then runs the command. So proxy variables and `ssh` `ProxyCommand` are as on macOS. The forwarder guards nothing: the mounted sockets are the limit. Not chosen: `slirp4netns` or `pasta` (new programs, and their host filtering is coarse), a `veth` pair with firewall rules (needs root). `--seccomp` (written by `seccompFilter()`, handed over on descriptor 9) refuses what a namespace does not: `AF_VSOCK`, `io_uring`, the keyring calls, `TIOCSTI`. The resolver folder is not mounted (it holds sockets of the resolver). Test slots: the slot root is read-only, `shared/`, `large/shared/` and the workspace's own folder are writable; when `<slots>/shared` exists `tools/test-slot` keeps the machine's slots there, and a slot names the PID namespace of its holder, who touches it every 5 s (a pid says nothing across namespaces).
+- **The server's files during a Linux step (`src/engine/held-run.ts`).** A read-only bind mount is dropped when the file is replaced by rename, so while a step is held `saveRun` writes `run.json` in place. A file that does not exist yet cannot be mounted: the ones that only the server makes are noted as absent before the step and removed after it, unless the server made them (`noteServerWrite`). A journal in `<data>/sandbox-guard/` does the same before a run goes on after the server was killed. Branches of `parallel` run one after another for a team's run, so none reads what another planted.
 - **Sandbox.** The OS sandbox denies writes to `context.json`, `context.attempt` and `context/`, in the
   normal and the read-only variant (`src/engine/os-sandbox.ts`).
 - **Log.** `contextBeforeStep` logs exactly one line, with no path and no value, and never throws. It
@@ -2666,7 +2672,7 @@ say "nothing — it continues by itself" when that is true; use one vocabulary
   this. Not yet checked on a real CLI: whether `exec resume` lists the flag, and whether a private
   `CODEX_HOME` hides personal skills kept outside it.
   The skill payload path (`skillSession()`, `withSkillPayload()`, `skillsRecord()`) is shared by both agents (#422): a lock with skills forces Codex isolation, and `unsupported` refuses it.
-  Limits: macOS only, and `sandbox-exec` is deprecated; the token is visible to the agent's shell tool; the
+  Limits of the macOS profile (Linux uses `bwrap`, see "Sandbox on Linux"): `sandbox-exec` is deprecated; the token is visible to the agent's shell tool; the
   lock and hooks folders can be read; a Codex read-only step is held by the outer profile only; Docker
   steps are held by the container; with `sandbox.user_runs: off` nothing is held; the push hook does not
   run in a Docker step.
@@ -3726,6 +3732,17 @@ which the cap is above it (with a 0.5-core slack, `SLACK_CORES`), and a step dow
 A step up needs `calm` checks and a number above the cap. Without `measured` (no figures, or no learned value),
 the part 3 rules run unchanged. `decide()` stays a pure function of state, sample and settings, so the target is
 tested with recorded days (`tests/governor-target.test.ts`).
+
+**Linux readings (#1242).** `sample()` calls `linuxSample()` (`src/platform/linux-sample.ts`) on Linux: it reads `<root>/proc` and
+`<root>/sys` (the root is a parameter, so tests use fake folders) and imports types only, so the governor and the supervisor do not
+pull in the server. Memory pressure is mapped to the macOS scale (1, 2, 4) from PSI (`memory.pressure` of the cgroup, else
+`/proc/pressure/memory`) and the memory left. The cgroup is found from `/proc/self/cgroup`, and the nearest folder up to the mount that sets
+`cpu.max` or `memory.max` holds the limit (Docker with systemd puts the process in `<container>/init.scope`). Inside a CPU quota the CPU
+counters are the cgroup's own (`usage_usec` against quota times uptime); the load average stays the machine's and is divided by the
+machine's cores. `Sample.unmeasured` names the figures a system cannot give; `governor/latest.json` keeps it and the digest and
+`scf governor report` print "not measured on this system". Run processes get `ionice` in front of `nice` (`priorityPrefix`).
+Where `ps` is missing or fails, `proc-tree.ts` reads `/proc` (`src/steps/proc-read.ts`) with the same row shape and start text as
+`ps -o lstart`. Desktop notices on Linux use `notify-send` and only with a display in the environment (`desktopPossible()` in `notify.ts`).
 
 **Pausing test runs (part 6).** Under critical memory pressure, or a 1-minute load above `testsHigh` for `hotChecks`
 checks, `decide()` sets `GovernorState.paused` (the time it began) and `tests` to 1. `runGovernor()` then writes

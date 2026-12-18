@@ -9,6 +9,7 @@ import { SkillRequestItemSchema, type SkillRequest } from "./request.js";
 import { RESOLVE_RANGE, RESOLVE_REASONS } from "./resolve-rules.js";
 import type { SkillResolution } from "./resolve.js";
 import { SKILL_DIGEST_RE, SKILL_ROLES, SkillIdSchema, SkillVersionSchema } from "./schema.js";
+import { noteServerWrite } from "../engine/held-run.js";
 
 // The skill lock of a run: the exact skills (id, version, digest) the run's plan was resolved to, kept in the run
 // folder so a resumed run uses the same approved bytes. Pure apart from the read and the write of one file.
@@ -142,6 +143,7 @@ export function writeRunSkillLock(runDir: string, lock: RunSkillLock): { lockDig
   const text = serializeRunSkillLock(lock);
   if (Buffer.byteLength(text) > MAX_RUN_SKILL_LOCK_BYTES) throw new Error("the skill lock is too large");
   const file = join(runDir, RUN_SKILL_LOCK_FILE);
+  noteServerWrite(file);
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     writeFileSync(tmp, text, { mode: 0o600 });

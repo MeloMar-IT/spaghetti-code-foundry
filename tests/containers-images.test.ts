@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { parse } from "yaml";
-import { ContainerRefusal, PIN_RE, checkImageCall, imageBuildArgs, imageInspectArgs, imagePinArgs, imagePullArgs, imageRmArgs, imageTagArgs, runImageListArgs } from "../src/containers/args.js";
+import { ContainerRefusal, PIN_RE, checkImageCall, imageBuildArgs, imageBuildBaseArgs, imageInspectArgs, imagePinArgs, imagePullArgs, imageRmArgs, imageTagArgs, runImageListArgs } from "../src/containers/args.js";
 import { buildRunImage, fetchRunImage, imagesCommand } from "../src/containers/images.js";
 import {
   DEFAULT_CONTAINER_IMAGE, IMAGE_MISSING_ERROR, VERSION_MISMATCH_ERROR, baseRunImage, containerImageRefusal, imageMissingText, localRunImage, readRelease, runImageNeeded, runImageOf, versionMismatchText,
@@ -70,6 +70,34 @@ describe("scf images build with the fake docker", () => {
     expect(f.state().images["scf-run:9.8.7"]?.id).toBe("sha256:built1");
     expect(f.state().images["scf-run:9.8.7-candidate"]).toBeUndefined();
     noPush(calls);
+  });
+
+  it("--from-source builds the base from images/run with the pinned versions and the base-version label instead of pulling it", async () => {
+    const pkg = release();
+    mkdirSync(join(pkg, "images", "run"), { recursive: true });
+    writeFileSync(join(pkg, "images", "run", "base.Dockerfile"), "");
+    writeFileSync(join(pkg, "images", "run", "versions.env"), "# pins\nNODE_VERSION=22.14.0\nGH_SHA256_AMD64=abc123\n\nCODEX_VERSION=0.1.2\n");
+    const f = fake();
+    const r = await buildRunImage({ docker: f.docker, root: pkg, source: true });
+    expect(r).toEqual({ ok: true, image: "scf-run:9.8.7", base: BASE, claudeCode: "1.2.3" });
+    const calls = f.calls();
+    expect(calls.map((c) => c[0])).toEqual(["image", "build", "build", "image", "tag", "image"]);
+    expect(calls.some((c) => c[0] === "pull")).toBe(false);
+    const dir = join(pkg, "images", "run");
+    expect(calls[1]).toEqual(imageBuildBaseArgs({ dockerfile: join(dir, "base.Dockerfile"), context: dir, versions: { NODE_VERSION: "22.14.0", GH_SHA256_AMD64: "abc123", CODEX_VERSION: "0.1.2" }, version: "9.8.7", tag: BASE }));
+    expect(calls[1]).toContain("NODE_VERSION=22.14.0");
+    expect(calls[1]).toContain("com.spaghetti-code-foundry.base-version=9.8.7");
+    noPush(calls);
+  });
+
+  it("--from-source names the step when the base cannot be built, and the command takes only that one option", async () => {
+    const pkg = release();
+    const f = fake();
+    const r = await buildRunImage({ docker: f.docker, root: pkg, source: true });
+    expect(r.ok === false && r.step).toBe("build the base run image");
+    const out: string[] = [];
+    expect(await imagesCommand(["build", "--nope"], { out: (x) => out.push(x) }, { docker: f.docker, root: pkg, env: {}, platform: "darwin" })).toBe(2);
+    expect(out.join("\n")).toContain("scf images build [--from-source]");
   });
 
   it("keeps the earlier image when the pull fails, names the step, and builds after a retry", async () => {

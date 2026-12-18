@@ -86,7 +86,7 @@ describe("platform layer", () => {
     it("knows the parts of each setup", () => {
       expect(setupParts("macos").map((p) => [p.part, p.level])).toEqual(PART_IDS.map((p) => [p, "full"]));
       const levels = Object.fromEntries(setupParts("linux").map((p) => [p.part, p.level]));
-      expect(levels).toEqual({ secrets: "full", services: "none", schedules: "none", watchdog: "none", sandbox: "none", notifications: "partial", load: "partial", "setup-check": "full" });
+      expect(levels).toEqual({ secrets: "full", services: "full", schedules: "full", watchdog: "full", sandbox: "partial", notifications: "partial", load: "full", "setup-check": "full" });
       for (const id of ["macos", "linux", "windows", "other"] as const) {
         for (const p of setupParts(id)) {
           expect(p.how).not.toBe("");
@@ -100,23 +100,23 @@ describe("platform layer", () => {
       expect(hasPart("linux", "secrets")).toBe(true);
       expect(partLevel("win32", "secrets")).toBe("full");
       expect(partLevel("freebsd", "secrets")).toBe("full");
-      expect(partLevel("linux", "load")).toBe("partial");
+      expect(partLevel("linux", "load")).toBe("full");
       expect(() => requirePart("darwin", "services")).not.toThrow();
       let error: unknown;
       try {
-        requirePart("linux", "services", "x");
+        requirePart("win32", "services", "x");
       } catch (e) {
         error = e;
       }
       expect(error).toBeInstanceOf(PartUnavailableError);
-      expect(error).toMatchObject({ message: "x", part: "services", setup: "linux", code: "part-unavailable" });
-      expect(() => requirePart("linux", "schedules")).toThrow(/Schedules is not available on Linux: run `scf <helper> run` from cron/);
+      expect(error).toMatchObject({ message: "x", part: "services", setup: "windows", code: "part-unavailable" });
+      expect(() => requirePart("win32", "schedules")).toThrow(/Schedules is not available on Windows: run `scf <helper> run` from cron/);
     });
   });
 
   describe("missing parts", () => {
-    it("install functions refuse on Linux with their old text and the new type", () => {
-      const { host, calls } = fakeHost("linux");
+    it("install functions refuse on Windows with their old text and the new type", () => {
+      const { host, calls } = fakeHost("win32");
       const job = JOBS.governor!;
       const attempts: [() => unknown, RegExp][] = [
         [() => installService({ cliPath: "/x", port: 1, repo: "/r" }, host), /scf serve/],
@@ -130,8 +130,8 @@ describe("platform layer", () => {
       expect(calls).toEqual([]);
     });
 
-    it("the schedule uninstall and state of the platform refuse on a Linux host; the helpers stay lenient", () => {
-      const { host, calls } = fakeHost("linux");
+    it("the schedule uninstall and state of the platform refuse on a Windows host; the helpers stay lenient", () => {
+      const { host, calls } = fakeHost("win32");
       const p = macosPlatform(host);
       expect(() => p.schedules.uninstall("governor")).toThrow(PartUnavailableError);
       expect(() => p.schedules.state("governor")).toThrow(PartUnavailableError);
@@ -140,26 +140,26 @@ describe("platform layer", () => {
       expect(calls.filter((c) => c[0] === "print")).toEqual([]);
     });
 
-    it("the ops and analyst commands say schedules are not available on Linux", async () => {
-      const { host, calls } = fakeHost("linux");
+    it("the ops and analyst commands say schedules are not available on Windows", async () => {
+      const { host, calls } = fakeHost("win32");
       const lines: string[] = [];
       expect(await opsCommand("governor", ["uninstall"], "/x", (l) => lines.push(l), host)).toBe(0);
       expect(await opsCommand("flaky", ["status"], "/x", (l) => lines.push(l), host)).toBe(0);
       expect(lines).toHaveLength(2);
-      expect(lines[0]).toMatch(/schedules are not available on Linux/);
-      expect(lines[1]).toMatch(/schedules are not available on Linux/);
+      expect(lines[0]).toMatch(/schedules are not available on Windows/);
+      expect(lines[1]).toMatch(/schedules are not available on Windows/);
       expect(lines.join("\n")).not.toContain("not installed");
       expect(calls).toEqual([]);
     });
 
-    it("the analyst status and uninstall do not pretend on a Linux machine", async () => {
+    it("the analyst status and uninstall do not pretend on a Windows machine", async () => {
       const real = process.platform;
-      Object.defineProperty(process, "platform", { value: "linux" });
+      Object.defineProperty(process, "platform", { value: "win32" });
       try {
         for (const sub of ["status", "uninstall"]) {
           const lines: string[] = [];
           await analystCommand([sub], { cliPath: "/x" }, (l) => lines.push(l));
-          expect(lines[0], sub).toMatch(/schedules are not available on Linux/);
+          expect(lines[0], sub).toMatch(/schedules are not available on Windows/);
           expect(lines.join("\n"), sub).not.toContain("was not installed");
         }
       } finally {
@@ -257,16 +257,16 @@ describe("platform layer", () => {
       expect(decideWatchdog(base).action).toBe("restart");
     });
 
-    it("runWatchdog with a Linux host says it cannot restart and calls nothing", () => {
+    it("runWatchdog with a Windows host says it cannot restart and calls nothing", () => {
       const { now, hb } = stalled();
       const data = join(dir, "data");
       mkdirSync(join(data, "watchdog"), { recursive: true });
       writeHeartbeat(data, hb);
       writeFileSync(join(data, "watchdog", "state.json"), JSON.stringify({ ...state(new Date(now.getTime() - 40 * 3600_000).toISOString()), checkedAt: new Date(now.getTime() - 5 * 60_000).toISOString() }));
-      const { host, calls } = fakeHost("linux");
+      const { host, calls } = fakeHost("win32");
       const r = runWatchdog({ dir: join(data, "watchdog"), dataDir: data, host, settings, now: () => now, parentOf: () => 4242 });
       expect(r).toMatchObject({ action: "none", notices: [] });
-      expect(r.line).toContain("Linux");
+      expect(r.line).toContain("Windows");
       expect(r.line).toContain("no watchdog");
       expect(calls).toEqual([]);
     });
@@ -286,7 +286,7 @@ describe("platform layer", () => {
       const r = await check("linux");
       const text = setupText(r, { simple: true });
       expect(text).toContain("✔ Secret store:");
-      expect(text).toContain("✔ Machine load (partly):");
+      expect(text).toContain("✔ Machine load:");
       expect(r.ready).toBe(true);
       const out: string[] = [];
       const code = await doctorCommand({ json: true }, { out: (s) => out.push(s), err: () => {} }, () => Promise.resolve(r));
@@ -298,5 +298,15 @@ describe("platform layer", () => {
       const { parts: _parts, ...old } = await check("darwin");
       expect(setupText(old, { simple: true })).not.toContain("This computer:");
     });
+  });
+});
+
+describe("the Linux platform (#1231)", () => {
+  it("is the one platformFor answers for linux, with its parts in their own files", async () => {
+    const { linuxPlatform, platformFor } = await import("../src/platform/index.js");
+    expect(platformFor("linux").setup).toBe("linux");
+    const p = linuxPlatform();
+    expect(p.setup).toBe("linux");
+    expect(p.parts().map((x) => x.part)).toEqual(["secrets", "services", "schedules", "watchdog", "sandbox", "notifications", "load", "setup-check"]);
   });
 });

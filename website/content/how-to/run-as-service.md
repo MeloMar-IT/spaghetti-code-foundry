@@ -1,18 +1,18 @@
 ---
 title: "How to keep the Foundry running as a login service"
-description: "Install the Foundry as a macOS login service so watchers keep running after a restart, and learn how restarts and self-update work."
+description: "Install the Foundry as a macOS or Linux service so watchers keep running after a restart, and learn how restarts and self-update work."
 slug: run-as-service
 order: 5
 group: "Get started"
 time: "PT10M"
 ---
 
-This page is for admins who want the Foundry to keep working when no terminal is open. Watchers only run while `scf ui` or `scf serve` runs. On macOS you can install the Foundry as a login service, so it runs in the background and starts again after a restart of your Mac.
+This page is for admins who want the Foundry to keep working when no terminal is open. Watchers only run while `scf ui` or `scf serve` runs. You can install the Foundry as a service, so it runs in the background and starts again after a restart: a login service on a Mac, a systemd user unit on Linux. The steps below are for a Mac; the commands are the same on Linux.
 
 ## Before you start
 
 - The Foundry is installed and the `scf` command works (see [Install](/how-to/install/)).
-- A Mac. The login service is for macOS.
+- A Mac or Linux. For a Linux server, do [Install on a Linux server](/how-to/install-linux-server/) first. In Docker, Docker keeps the server running and there is nothing to install.
 - You are an admin of the Foundry. Self-update is switched on in Settings, which only an admin can change.
 - For self-update only: the Foundry runs from a git checkout of its own repository, on `main`, with no local changes.
 

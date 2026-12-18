@@ -43,7 +43,20 @@ function splitHost(value: string): { name: string; port?: string } | undefined {
   return i > 0 && i < value.length - 1 ? { name: value.slice(0, i), port: value.slice(i + 1) } : undefined;
 }
 
-const localHosts = (port: number) => new Set([`localhost:${port}`, `127.0.0.1:${port}`, `[::1]:${port}`]);
+/** The port that a container publishes on this computer when it is not the server port (`SCF_PUBLISHED_PORT`, set by compose.yaml): a browser on this computer sends it in the Host header. */
+function publishedPort(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const t = env.SCF_PUBLISHED_PORT;
+  if (!t || !/^[0-9]{1,5}$/.test(t)) return undefined;
+  const n = Number(t);
+  return n >= 1 && n <= 65535 ? n : undefined;
+}
+
+const localHosts = (port: number) => {
+  const ports = new Set([port]);
+  const pub = publishedPort();
+  if (pub !== undefined) ports.add(pub);
+  return new Set([...ports].flatMap((p) => [`localhost:${p}`, `127.0.0.1:${p}`, `[::1]:${p}`]));
+};
 
 /** The Host header is one of this computer's own names (with the server port) or an allowed host name. */
 export function hostAllowed(host: string | undefined, allowed: string[], port: number): boolean {
@@ -127,6 +140,16 @@ export function listenProblem(listen: string, adminExists: () => boolean, contai
     return `cannot listen on ${listen}: the accounts cannot be read`;
   }
   return `cannot listen on ${listen} without an account — create the first admin with "scf user create --admin", then start again`;
+}
+
+/**
+ * A warning for the server log when the server listens on a network address and takes plain HTTP from other computers:
+ * passwords and session cookies then cross the network unencrypted. Without `allow_insecure_http` other computers
+ * are refused unless they come through an HTTPS proxy, so there is nothing to warn about.
+ */
+export function listenWarning(listen: string, allowInsecureHttp: boolean, container = false): string | undefined {
+  if (isLoopback(listen) || container || !allowInsecureHttp) return undefined;
+  return `warning: listening on ${listen} with allow_insecure_http: passwords and session cookies cross the network unencrypted. Use it only on a network you trust; otherwise keep listen: 127.0.0.1 and put an HTTPS reverse proxy in front`;
 }
 
 /** The address to listen on: in a container a loopback setting means all addresses inside it, or a published port does not work. */

@@ -25,7 +25,7 @@ import { sessionToolGrant, sessionTools, sessionToolsLine, type SessionToolGrant
 import { ghConfigDir, removeGhConfigDir } from "../engine/repo-access.js";
 import { lockRoot } from "../engine/running.js";
 import { noSonarEnv } from "../engine/sonar-step.js";
-import { runSandbox, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir } from "../engine/os-sandbox.js";
+import { openStepSandbox, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceJavaDir, workspaceSlotsDir, type StepSandbox } from "../engine/os-sandbox.js";
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
@@ -111,6 +111,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
   if (pushLog) base.FACTORY_PUSH_LOG = pushLog;
   const ghDir = ghConfigDir();
   let egress: Egress | undefined;
+  let sandbox: StepSandbox | undefined;
   let commands: StepCommands | undefined;
   try {
     const held = heldWorkspace(engine.summary.workspace);
@@ -214,7 +215,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
       const readOnly = t.agent === "codex" && gate.mapping.codexSandbox === "read-only";
       // the exact program the step will start (also one under the home, like the Claude desktop app's): the profile opens it, and runClaude/runCodex get the same path
       bin = t.agent === "codex" ? (engine.codexBin ?? resolveCodexBin()) : (engine.claudeBin ?? (await resolveClaudeBinAsync()));
-      profile = sandboxProfile(
+      sandbox = await openStepSandbox(
         stepSandboxPaths({
           runDir,
           learnings: env.FACTORY_LEARNINGS_FILE ?? "",
@@ -231,6 +232,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
           lockDir: lockRoot(engine.summary.workspace),
         }),
       );
+      profile = stepProfile(sandbox.paths);
     }
     // again, after everything that adds to the environment
     env = { ...env, ...noSonarEnv(process.env, env) };
@@ -243,6 +245,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     return { ...ran, denied: [...new Set([...shown, ...(ran.denied ?? [])])].slice(0, 5), refusals: [...refused, ...(ran.refusals ?? [])].slice(0, MAX_REFUSALS) };
   } finally {
     commands?.cleanup();
+    const removed = await sandbox?.close();
+    if (removed?.length) engine.log(`    ! ${step.id}: ${removedLine(removed)}`);
     if (egress) {
       const refusedHosts = egress.refused();
       await egress.close();

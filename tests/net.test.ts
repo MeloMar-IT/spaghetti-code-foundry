@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ConfigSchema, type ServerConfig } from "../src/config.js";
-import { access, clientAddress, effectiveListen, hostAllowed, isLoopback, listenChangeProblem, listenCovers, listenProblem, localUrl, sameOrigin } from "../src/server/net.js";
+import { access, clientAddress, effectiveListen, hostAllowed, isLoopback, listenChangeProblem, listenCovers, listenProblem, listenWarning, localUrl, sameOrigin } from "../src/server/net.js";
 
 const PORT = 4777;
 
@@ -12,6 +12,21 @@ describe("isLoopback", () => {
 });
 
 describe("hostAllowed", () => {
+  it("accepts the published port of a container (SCF_PUBLISHED_PORT) as the Foundry's own name, and nothing else", () => {
+    const old = process.env.SCF_PUBLISHED_PORT;
+    try {
+      process.env.SCF_PUBLISHED_PORT = "4790";
+      for (const h of ["localhost:4790", "127.0.0.1:4790", "[::1]:4790", "localhost:4777"]) expect(hostAllowed(h, [], PORT), h).toBe(true);
+      for (const h of ["localhost:4791", "evil.example:4790"]) expect(hostAllowed(h, [], PORT), h).toBe(false);
+      for (const bad of ["0", "70000", "47x", "-1", " 4790", ""]) {
+        process.env.SCF_PUBLISHED_PORT = bad;
+        expect(hostAllowed("localhost:4790", [], PORT), bad).toBe(false);
+      }
+    } finally {
+      if (old === undefined) delete process.env.SCF_PUBLISHED_PORT;
+      else process.env.SCF_PUBLISHED_PORT = old;
+    }
+  });
   it.each(["localhost:4777", "127.0.0.1:4777", "[::1]:4777"])("%s passes with no settings", (h) => expect(hostAllowed(h, [], PORT)).toBe(true));
   it.each(["localhost:4778", "localhost", "127.0.0.2:4777", ""])("%s fails with no settings", (h) => expect(hostAllowed(h, [], PORT)).toBe(false));
   it("matches a name without port on the server port or no port", () => {
@@ -248,5 +263,15 @@ describe("the UI under the Content-Security-Policy", () => {
       expect(src).not.toMatch(/from\s+["']yaml["']/);
       expect(src).toContain('from "/vendor/yaml/index.js"');
     }
+  });
+});
+
+describe("listenWarning", () => {
+  it("warns only for a network address that takes plain HTTP", () => {
+    expect(listenWarning("0.0.0.0", true)).toMatch(/unencrypted.*HTTPS reverse proxy/);
+    expect(listenWarning("0.0.0.0", false)).toBeUndefined();
+    expect(listenWarning("127.0.0.1", true)).toBeUndefined();
+    expect(listenWarning("::1", true)).toBeUndefined();
+    expect(listenWarning("0.0.0.0", true, true)).toBeUndefined();
   });
 });

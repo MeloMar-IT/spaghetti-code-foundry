@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { parseArgs } from "node:util";
@@ -161,14 +161,15 @@ Usage:
   scf data import <bundle> [--dry-run] [--map old=new] [--replace] [--passphrase-stdin] [--json]
                                                  Bring a bundle into this install; --dry-run shows the plan and writes
                                                  nothing. Watchers and schedules then wait until you confirm
-  scf service install|uninstall|status        Keep \`scf serve\` running as a macOS login agent
+  scf service install|uninstall|status        Keep \`scf serve\` running: a macOS login agent or a systemd user unit (Linux)
   scf login | logout | whoami                    Sign the command line in to a running Foundry
   scf <area> <action> … [--json]                 Everything the web interface can do, as commands. Areas: runs, turn,
                                                  board, find, repos, settings, providers, monitor, flows, blocks, users,
                                                  account, secrets, audit, admin, refine, watchers, server, autonomy.
                                                  \`scf <area>\` lists an area's commands; \`scf api routes\` lists every call
+  scf containers install [--tcp host:port] | uninstall  Keep the container service running across restarts (launchd or systemd)
   scf containers [--tcp host:port]                Start the container service (the only part that talks to Docker; runs use it when containers.runs is on); --tcp also listens for a Foundry in a container
-  scf images build                               Build the local run image (the published base with Claude Code at this release's version); never pushed
+  scf images build [--from-source]              Build the local run image (the published base, or with --from-source the base built from this code, plus Claude Code at this release's version); never pushed
   scf analyst run|report|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
@@ -301,6 +302,7 @@ async function main(argv: string[]): Promise<number> {
     options: {
       task: { type: "string", short: "t" },
       tcp: { type: "string" },
+      "from-source": { type: "boolean" },
       "task-file": { type: "string" },
       repo: { type: "string", short: "r" },
       ref: { type: "string" },
@@ -971,6 +973,8 @@ async function main(argv: string[]): Promise<number> {
       const sub = arg ?? "status";
       if (sub === "install") {
         const port = Number(values.port ?? 4777);
+        // a service whose folder is missing would be installed, then fail at every start
+        if (!statSync(repo, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`scf service install: the folder ${repo} does not exist. Make it first, or give another folder with --repo.`);
         process.stdout.write(currentPlatform().services.install({ cliPath: fileURLToPath(import.meta.url), port, repo }) + "\n");
       } else if (sub === "uninstall") process.stdout.write(currentPlatform().services.uninstall() + "\n");
       else if (sub === "status") process.stdout.write(currentPlatform().services.status() + "\n");
@@ -1003,7 +1007,7 @@ async function main(argv: string[]): Promise<number> {
     case "images": {
       const { imagesCommand } = await import("./containers/images.js");
       const out = (line: string): void => void process.stdout.write(line + "\n");
-      return imagesCommand(positionals.slice(1), { out });
+      return imagesCommand([...positionals.slice(1), ...(values["from-source"] ? ["--from-source"] : [])], { out });
     }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");

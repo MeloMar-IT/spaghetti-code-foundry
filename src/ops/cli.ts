@@ -16,7 +16,7 @@ import { capsPath, loadCaps, runLimit, setCap } from "./caps.js";
 import { digestFacts, digestLine, digestReport, localDay, supersededLines } from "./digest.js";
 import { collectHits, flakyReport, stories, suspects, withLoadSensitive, type Story } from "./flaky.js";
 import { readLoadSensitive } from "../self-tests.js";
-import { changesToday, clearGovernor, DEFAULTS, fitsText, freeCores, HOLD_MS, loadState, MANY_CHANGES, runGovernor, runsFit, sample, type Sample } from "./governor.js";
+import { changesToday, clearGovernor, DEFAULTS, fitsText, freeCores, HOLD_MS, loadState, MANY_CHANGES, runGovernor, runsFit, sample, unmeasuredLine, type Sample } from "./governor.js";
 import { belowLine, capHistory, heldCap, logSince } from "./governor-history.js";
 import { EMPTY_LIMITS, FAMILIES, MAX_RESET_AHEAD_MS, forecast, limitsReport, parseReset, thresholdRuns, usageThreshold, type Family, type LimitsState } from "./limits.js";
 import { measureUsage, measurement, readCpuTable, runRepos, usageLine, type Usage } from "./usage.js";
@@ -94,17 +94,18 @@ function governor(out: Out, now = new Date()) {
   // before the check, so the change line can name the cause; never throws, and without figures the check is as it always was
   const table = readCpuTable();
   const usage = measureUsage({ dir, runsDir: join(dataDir(), "runs"), slotsDir, now, read: () => table });
-  const measured = usage ? measurement(usage, runRepos(join(dataDir(), "queue.json"), join(dataDir(), "runs")), availableParallelism()) : undefined;
+  const sampled0 = sample();
+  const measured = usage ? measurement(usage, runRepos(join(dataDir(), "queue.json"), join(dataDir(), "runs")), sampled0.cores ?? availableParallelism()) : undefined;
   const fit = measured ? runsFit(measured, c.governor.reserve_cores) : undefined;
   const cause = usage ? `${usageLine(usage)}${fit !== undefined ? `; ${fitsText(fit)}` : ""}` : undefined;
-  const sampled: Sample = { ...sample(), ...(measured ? { measured } : {}) };
+  const sampled: Sample = { ...sampled0, ...(measured ? { measured } : {}) };
   const d = runGovernor({ dir, slotsDir, capsFile: capsPath(dataDir()), configured: c.concurrency, now, sample: sampled, settings: { ...DEFAULTS, floor: c.governor.floor, reserveCores: c.governor.reserve_cores }, ...(cause ? { cause } : {}) });
   // the free cores need only the cores and what other programs use; the runs that fit also need what a run uses
-  const cores = availableParallelism();
+  const cores = sampled.cores ?? availableParallelism();
   const capacity = usage && Number.isFinite(usage.other.cores) ? { cores, free: freeCores({ cores, other: usage.other.cores, perRun: 1 }, c.governor.reserve_cores) } : {};
   // the caps are written by now: a result that cannot be saved must not fail the check
   try {
-    save(dir, "latest.json", JSON.stringify({ at: now.toISOString(), load1: sampled.load1, load5: sampled.load5, pressure: sampled.pressure, ...(d.state.runs !== undefined ? { runs: d.state.runs } : {}), ...(d.state.tests ? { tests: d.state.tests } : {}), ...(d.state.workers ? { workers: d.state.workers } : {}), ...(usage ? { usage } : {}), ...(fit !== undefined ? { fit } : {}), ...capacity }, null, 2));
+    save(dir, "latest.json", JSON.stringify({ at: now.toISOString(), load1: sampled.load1, load5: sampled.load5, pressure: sampled.pressure, ...(sampled.unmeasured?.length ? { unmeasured: sampled.unmeasured } : {}), ...(d.state.runs !== undefined ? { runs: d.state.runs } : {}), ...(d.state.tests ? { tests: d.state.tests } : {}), ...(d.state.workers ? { workers: d.state.workers } : {}), ...(usage ? { usage } : {}), ...(fit !== undefined ? { fit } : {}), ...capacity }, null, 2));
   } catch {
     // best effort
   }
@@ -121,15 +122,18 @@ function governor(out: Out, now = new Date()) {
 /** The usage lines of `scf governor report`, from the last check. Nothing when that is older than the hold time or does not look right. */
 export function usageReport(dir: string, now: Date): string[] {
   try {
-    const l = readJson<{ at?: string; usage?: Usage; fit?: unknown }>(join(dir, "latest.json"), {});
+    const l = readJson<{ at?: string; usage?: Usage; fit?: unknown; unmeasured?: unknown }>(join(dir, "latest.json"), {});
     const age = now.getTime() - Date.parse(l.at ?? "");
     const u = l.usage;
-    if (!(age <= HOLD_MS) || !u || !Number.isFinite(u.foundry?.cores) || !Number.isFinite(u.other?.cores) || !Array.isArray(u.other.top)) return [];
+    const un = age <= HOLD_MS ? unmeasuredLine(l.unmeasured) : undefined;
+    if (!(age <= HOLD_MS)) return [];
+    if (!u || !Number.isFinite(u.foundry?.cores) || !Number.isFinite(u.other?.cores) || !Array.isArray(u.other.top)) return un ? [un] : [];
     const top = u.other.top.filter((p) => typeof p?.program === "string" && Number.isFinite(p.cores));
     const fit = typeof l.fit === "number" && Number.isInteger(l.fit) && l.fit >= 0 ? `; ${fitsText(l.fit)}` : "";
     const lines = [`now: ${usageLine({ foundry: u.foundry, other: { cores: u.other.cores, top } })}${fit}`];
     const per = Object.entries(u.perRun ?? {}).filter(([, v]) => Number.isFinite(v));
     if (per.length) lines.push(`a run uses about: ${per.map(([repo, v]) => `${repo} ${v.toFixed(1)} cores`).join(", ")}`);
+    if (un) lines.push(un);
     return lines;
   } catch {
     return [];
@@ -306,8 +310,10 @@ export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; onl
       const from = o.now.getTime() - 86_400_000;
       const load = logSince(dir, from);
       const below = o.configured !== undefined ? belowLine(capHistory(load, { since: from, now: o.now.getTime(), configured: o.configured, held: heldCap(dir, o.now) }), o.configured) : undefined;
+      const un = unmeasuredLine(latest<{ unmeasured?: unknown }>("governor").unmeasured);
       return [
         ...(below ? [below] : []),
+        ...(un ? [un] : []),
         ...(load.length > MANY_CHANGES ? [`the governor changed the limits ${load.length} times in the last day (more than ${MANY_CHANGES}); last: ${load.at(-1)!.slice(25)}`] : []),
       ];
     }),
@@ -434,7 +440,7 @@ export async function opsCommand(name: string, positionals: string[], cliPath: s
       const platform = (host ?? macHost()).platform;
       if (hasPart(platform, "schedules")) {
         const state = jobState(name, host);
-        if (state === "unknown") out(`${name} is installed, but launchd could not be asked whether it runs (scf ${name} status again, or scf ${name} install)`);
+        if (state === "unknown") out(`${name} is installed, but ${platform === "linux" ? "systemd" : "launchd"} could not be asked whether it runs (scf ${name} status again, or scf ${name} install)`);
         else out(state === "loaded" ? `${name} is installed` : state === "not loaded" ? `${name} is installed but not loaded: nothing runs (scf ${name} install)` : `${name} is not installed (scf ${name} install)`);
       } else out(unavailableLine(name, platform));
       if (name === "governor" || name === "limits") {

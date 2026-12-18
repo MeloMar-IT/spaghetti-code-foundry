@@ -36,7 +36,8 @@ issue that gets a label, a task you type, a red CI build, or a schedule.
   different areas are built in parallel without merge conflicts.
 - **Less waiting for tests.** Before the merge, a story runs the tests its change affects (vitest,
   jest and pytest; all of them when in doubt). Stories that wait to merge at the same time are tested
-  together, with the full suite. A test that fails only on a busy machine is quarantined for a while.
+  together, with the full suite. A test that fails only on a busy machine is quarantined for a while. A repository
+  on GitHub with an Actions workflow for `ci/**` branches runs its full tests on GitHub.
 - **Gitflow.** Each story on its own feature branch, merged into `develop` when it is done;
   one pull request a day from `develop` to `main` for you to merge.
 - **Two agents, any model.** Steps run on Claude Code or Codex, on Anthropic, OpenAI or local
@@ -67,9 +68,34 @@ issue that gets a label, a task you type, a red CI build, or a schedule.
   use it for reviews), [Ollama](https://ollama.com) or LM Studio for local models, Docker for
   sandboxed test runs
 
-Built and used on macOS.
+Runs on a Mac, on Linux, and as a server in Docker (see [Where it runs](#where-it-runs)).
+On Linux, `bubblewrap` holds the runs of users and teams.
+
+## Where it runs
+
+| Setup | The server | The runs | Secrets | Choose it when |
+|---|---|---|---|---|
+| **Mac** | a login agent (`launchd`) | on the Mac; a user's run is held by the macOS sandbox | macOS Keychain | you work on one Mac (today's setup) |
+| **Linux** | a `systemd` service under its own account | on the server; a user's or a team's run is held by `bubblewrap` | encrypted file in the data folder | you want it always on, on a server |
+| **Docker** | the server in a container (Compose), on a Mac or a Linux host | with run containers: one new container for every run, removed afterwards | Docker secrets and the encrypted file | you want every run separated from the others |
+
+Read the [known limits](docs/USER_GUIDE.md#known-limits-before-you-rely-on-it) before you rely on the Linux or Docker setup.
+
+Not supported in any setup: builds that need Apple tools (Xcode, simulators) run on the Mac only. Windows is not supported.
 
 ## Install
+
+One script for all three setups. It never uses `sudo` and writes only into your home folder and the folder you choose:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MeloMar-IT/spaghetti-code-foundry/main/install.sh -o install.sh
+sh install.sh --dry-run     # shows every step and runs none
+sh install.sh               # Mac: --mode mac, Linux: --mode linux (the default for the system you are on)
+sh install.sh --mode docker # the server in Docker, built from the code
+sh install.sh --mode docker --run-containers   # and every run in its own container
+```
+
+`--service` keeps the Foundry running and installs its helper timers (login agents on a Mac, systemd user units on Linux). `sh install.sh --help` lists every option. The longer way, by hand:
 
 ```bash
 git clone https://github.com/MeloMar-IT/spaghetti-code-foundry.git

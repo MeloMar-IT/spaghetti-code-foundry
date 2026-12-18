@@ -1,3 +1,4 @@
+import { linuxSandboxStatus, resetLinuxSandboxCache } from "./platform/linux-sandbox.js";
 import { spawn } from "node:child_process";
 import { IMAGE_TOOLS, installedImageTools } from "./agents/command-allow.js";
 import { resolveClaudeBinAsync } from "./steps/claude.js";
@@ -8,7 +9,7 @@ import { inContainer, setupName, setupOf,setupParts, type PartSupport, type Setu
 // The setup check: is what the Foundry needs on this computer, in plain words. The API, `scf doctor` and the page all show this report.
 // It only runs fixed programs with fixed arguments (--version, --help, auth status, login status). It never reads a secret.
 
-export type SetupItemId = "git" | "claude" | "claude-sign-in" | "codex" | "codex-sign-in" | "node";
+export type SetupItemId = "git" | "claude" | "claude-sign-in" | "codex" | "codex-sign-in" | "node" | "bubblewrap";
 export type SetupState = "ok" | "missing" | "signed-out" | "unknown";
 export type ExtraTool = "node";
 export const EXTRA_TOOLS: readonly ExtraTool[] = ["node"];
@@ -204,6 +205,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     if (claudeState === "missing") {
       item.explain = "Claude Code is not on this computer. It is the AI helper that does the work. Then sign in: type claude in a terminal, then /login.";
       if (platform !== "windows") item.command = "npm install -g @anthropic-ai/claude-code";
+      if (platform === "linux") item.explain += " Without root, install it in your home folder: add `--prefix ~/.local` and put ~/.local/bin on the PATH, then run `scf service install` again so the service sees it.";
       item.link = { label: "How to install Claude Code", url: "https://docs.claude.com/en/docs/claude-code/setup" };
     } else if (claudeState === "unknown") item.explain = "The Foundry could not check whether Claude Code is on this computer.";
     items.push(item);
@@ -228,6 +230,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     if (codexState === "missing") {
       item.explain = "Codex is not on this computer. You only need it for OpenAI models. Then sign in: codex login.";
       item.command = "npm install -g @openai/codex";
+      if (platform === "linux") item.explain += " Without root, add `--prefix ~/.local` and put ~/.local/bin on the PATH.";
       item.link = { label: "How to install Codex", url: "https://developers.openai.com/codex/cli" };
     } else if (codexState === "unknown") item.explain = "The Foundry could not check whether Codex is on this computer.";
     items.push(item);
@@ -241,6 +244,25 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
       item.explain = "Codex is not signed in. Type this in a terminal and sign in with your ChatGPT account in the window that opens.";
       item.command = `${bare(codexBin, "codex")} login`;
     } else if (item.state === "unknown") item.explain = "The Foundry could not check whether Codex is signed in.";
+    items.push(item);
+  }
+
+  // Linux: bubblewrap holds a user's run (optional: without it only an admin's runs start)
+  if (platform === "linux") {
+    const bw = await probe("bwrap", ["--version"]);
+    const st = presence(bw);
+    const item: SetupItem = { id: "bubblewrap", name: "Bubblewrap", needed: false, state: st, explain: "", version: st === "ok" ? firstLine(bw.out) : undefined };
+    if (st === "missing") {
+      item.explain = "Bubblewrap is not on this computer. It keeps the run of a user away from other users' files and the Foundry's data. Without it, only an admin's runs start.";
+      item.command = "sudo apt install bubblewrap";
+    } else if (st === "ok" && process.platform === "linux" && !o.probe) {
+      resetLinuxSandboxCache(); // "Check again" must see what the admin changed
+      const trial = linuxSandboxStatus();
+      if (!trial.ok) {
+        item.state = "missing";
+        item.explain = trial.problem ?? "Bubblewrap does not start here.";
+      }
+    } else if (st === "unknown") item.explain = "The Foundry could not check whether Bubblewrap is on this computer.";
     items.push(item);
   }
 
@@ -264,7 +286,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     unchecked: needed.filter((i) => i.state === "unknown").length,
     checkedAt: (o.now ?? new Date()).toISOString(),
     imageTools: imageToolReport(platform, o.path ?? process.env.PATH),
-    parts: setupParts(platform),
+    parts: setupParts(platform, inContainer(o.env ?? process.env)),
     container: inContainer(o.env ?? process.env),
   };
 }
@@ -295,7 +317,7 @@ export function setupText(r: SetupReport, o: { simple: boolean }): string {
     const where = setupName(r.platform);
     lines.push(`This computer: ${where}${r.container ? " (in a container)" : ""}`);
     for (const p of r.parts) {
-      lines.push(p.level === "full" ? `✔ ${p.name}: ${p.how}` : p.level === "partial" ? `✔ ${p.name} (partly): ${p.how}` : `✘ ${p.name}: not on ${where}: ${p.how}`);
+      lines.push(p.notNeeded ? `– ${p.name}: not used in a container: ${p.how}` : p.level === "full" ? `✔ ${p.name}: ${p.how}` : p.level === "partial" ? `✔ ${p.name} (partly): ${p.how}` : `✘ ${p.name}: not on ${where}: ${p.how}`);
     }
     lines.push("");
   }
