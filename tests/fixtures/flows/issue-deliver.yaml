@@ -148,8 +148,10 @@ steps:
         # Remember a pass: the tree must still be clean and the same (the tests may not change tracked files or move HEAD).
         if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
       fi
+      base_green=""
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
-      else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
+      else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
+      printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
       exit "$code"
     on_failure: baseline_failed
     description: Tests must pass before we change anything, unless every failing test is one the issue names to fix (a failing run is tried once more)

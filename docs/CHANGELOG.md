@@ -5,6 +5,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 ## Unreleased
 
 - Fixed: "Needs your check" kept old failed runs of background checks and repeated tasks. A newer run of the same watcher check, or of the same task, now replaces them.
+- Tests (#1580, postmortem #1578, "A branch stayed red"): a new test runs the whole red-branch chain from the JUnit report that this repository's own vitest setting writes, with the real shell steps of `issue-gitflow` and the fakes of `tests/fixtures/`. It runs two stops at the baseline, the fix story, the incident, the held story and the fix run's baseline, guard and verify, and checks that develop is green again, the held story starts and the incident ends. It fails when a step of the chain breaks. Code: `scripts/build-flows.mjs`, `flows/issue-gitflow.yaml`, `flows/issue-code-daily.yaml`, `tests/fixtures/flows/issue-deliver.yaml` (the `BASE_GREEN:` line is printed last, after the step's other output, so the server reads it from the last line only). Test: `tests/red-branch-vitest-chain.test.ts` (new).
 
 - Fixed: a test of the budget stop failed by chance when a timestamp ended in `:12.5…`, which stopped stories at their first test run.
 
