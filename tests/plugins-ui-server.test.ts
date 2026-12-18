@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { parse } from "yaml";
+import { parse, stringify } from "yaml";
 import { signInAs, type TestSession } from "./helpers/session.js";
 
 // The ui extension point through a real server: the file route, the views, the settings. One server with the plugin, one without.
@@ -186,6 +186,28 @@ describe("saving plugin settings", () => {
     expect((await save((c) => void (c.plugin_settings = { tui: { limit: 3 }, gone: { a: 2 } }))).status).toBe(400);
     expect((await save((c) => void (c.plugin_settings = { tui: { limit: 4 } }))).status).toBe(200);
     expect(stored().plugin_settings).toEqual({ tui: { limit: 4 }, gone: { a: 1 } });
+  });
+});
+
+describe("undo of a settings change keeps the other plugin settings", () => {
+  const stored = () => parse(readFileSync(configPath(), "utf8")) as { plugin_settings?: Record<string, Record<string, unknown>> };
+
+  it("writes back the changed value and leaves a stored key that the plugin no longer has", async () => {
+    for (const limit of [7, 9]) {
+      const get = await call(admin, "GET", "/api/config");
+      const config = (await get.json()) as Record<string, unknown>;
+      config.plugin_settings = { tui: { limit, verbose: false } };
+      const put = await call(admin, "PUT", "/api/config", config, { "x-config-version": get.headers.get("x-config-version")! });
+      expect(put.status, await put.clone().text()).toBe(200);
+    }
+    // a key that no loaded setting names, written by hand after the change: the undo must keep it
+    const doc = stored();
+    doc.plugin_settings!.tui!.obsolete = 1;
+    writeFileSync(configPath(), stringify(doc));
+    const list = (await (await call(admin, "GET", "/api/settings/backups")).json()) as { id: string }[];
+    const undo = await call(admin, "POST", `/api/settings/backups/${list[0]!.id}/undo`);
+    expect(undo.status).toBe(200);
+    expect(stored().plugin_settings?.tui).toEqual({ limit: 7, verbose: false, obsolete: 1 });
   });
 });
 

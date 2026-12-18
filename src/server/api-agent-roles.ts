@@ -14,7 +14,10 @@ import { specReadiness, type ReadinessFacts, type SpecReadiness } from "../agent
 import { AGENT_ROLES } from "../flow/schema.js";
 import { sharedSetupCheck } from "../setup-check.js";
 import { DEFAULT_ROLE_AGENTS, roleSpecs, specOf, toTarget, type Agent, type AgentRole } from "../agents/targets.js";
+import { writeSettingsFile } from "../settings/config-backups.js";
+import { settingsWriteError } from "./api-admin.js";
 import { guardedRepos } from "./api-repos.js";
+import { reasonOf } from "./change-reason.js";
 import { storedConfigProblem } from "./config-view.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
@@ -224,6 +227,7 @@ export const agentRoleRoutes: Route = async (ctx, req, res, seg, method, user) =
     repository = githubNameOf(rec.url)?.toLowerCase() ?? null;
   }
   const change = method === "PUT" ? parseRolesBody(await readJson(req)) : undefined;
+  const reason = change ? reasonOf(req) : undefined;
   if (change && repository === null) throw new HttpError(409, LOCAL_ONLY);
   // The probes run on the providers of this copy of config.yaml, so what is checked is what is saved onto.
   const probed = readConfigText();
@@ -240,8 +244,17 @@ export const agentRoleRoutes: Route = async (ctx, req, res, seg, method, user) =
   if (typeof sent === "string" && sent !== configVersion(text)) throw new HttpError(409, STALE_CONFIG);
   const applied = applyRolesChange({ text, change, repository: repository ?? undefined, facts });
   if (applied.changed) {
-    mkdirSync(dirname(CONFIG_PATH()), { recursive: true });
-    writeAtomic(CONFIG_PATH(), applied.text);
+    try {
+      writeSettingsFile({
+        meta: { by: user.id, reason }, action: "change", source: "agent-roles", before: applied.before, after: applied.config, currentText: text, nextText: applied.text,
+        write: () => {
+          mkdirSync(dirname(CONFIG_PATH()), { recursive: true });
+          writeAtomic(CONFIG_PATH(), applied.text);
+        },
+      });
+    } catch (e) {
+      throw settingsWriteError(ctx.diagLog, e) ?? e;
+    }
     auditActions(ctx.diagLog, user.id, "settings-change", "config.yaml", configChanges(applied.before, applied.config).map((c) => changeDetail(c)));
     try {
       ctx.reloadConfig();
