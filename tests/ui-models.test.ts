@@ -39,7 +39,7 @@ beforeEach(async () => {
   config = {
     providers: { ollama: { kind: "ollama", base_url: "http://localhost:11434", default_model: "qwen3-coder", price: { input: 1 } }, px: { kind: "anthropic-compatible", base_url: "http://px" }, mine: { kind: "openai" } },
     default_model: "ollama:qwen3-coder",
-    router: { rules: [{ step: "^review$", model: "codex" }, { step: "^fix$", min_visit: 2, model: "codex:ollama:gpt-oss:20b" }], fallback: ["ollama:x", "opus"], fallback_on: [] },
+    router: { rules: [{ step: "^review$", model: "codex" }, { step: "^fix$", min_visit: 2, max_risk: 0, model: "codex:ollama:gpt-oss:20b" }], fallback: ["ollama:x", "opus"], fallback_on: [] },
     other: { keep: true },
   };
   saved = [];
@@ -246,7 +246,7 @@ describe("Provider detail", () => {
       await detail(name);
       return main().all("li").map((l) => l.textContent);
     };
-    expect(await uses("ollama")).toEqual(["Default model: ollama:qwen3-coder", "Rule 2: ^fix$ · any flow · from visit 2 → codex:ollama:gpt-oss:20b", "Fallback 1: ollama:x"]);
+    expect(await uses("ollama")).toEqual(["Default model: ollama:qwen3-coder", "Rule 2: ^fix$ · any flow · from visit 2 · plan risk up to 0 → codex:ollama:gpt-oss:20b", "Fallback 1: ollama:x"]);
     expect(await uses("openai")).toEqual(["Rule 1: ^review$ · any flow → codex"]);
     expect(await uses("anthropic")).toEqual(["Fallback 2: opus"]);
     await detail("px");

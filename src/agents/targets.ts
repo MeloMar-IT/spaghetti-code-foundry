@@ -120,22 +120,42 @@ export function specOf(text: string | undefined, config: Config): ModelSpec {
   return parseSpec(text, Object.keys(providers(config)));
 }
 
+export type RouterRule = Config["router"]["rules"][number];
+
+export interface RuleMatch {
+  rule: RouterRule;
+  /** Position in `router.rules`, from 0. */
+  index: number;
+}
+
+/** A rule with `max_risk` needs a plan risk score at or below it: an unknown risk counts as high. */
+export function riskAllows(rule: Pick<RouterRule, "max_risk">, risk: number | undefined): boolean {
+  return rule.max_risk === undefined || (risk !== undefined && risk <= rule.max_risk);
+}
+
 /**
  * First router rule matching this step, if any. A rule with `agent` matches only when `agentOf()` gives that
- * agent (the agent the step would run on without the router).
+ * agent (the agent the step would run on without the router). `risk` is the run's plan risk score.
  */
-export function routeModel(config: Config, flowName: string, stepId: string, visit: number, agentOf?: () => Agent | undefined): string | undefined {
-  return config.router.rules.find(
+export function matchRule(config: Config, flowName: string, stepId: string, visit: number, agentOf?: () => Agent | undefined, risk?: number): RuleMatch | undefined {
+  const index = config.router.rules.findIndex(
     (r) =>
       (!r.step || new RegExp(r.step).test(stepId)) &&
       (!r.flow || new RegExp(r.flow).test(flowName)) &&
       (!r.min_visit || visit >= r.min_visit) &&
+      riskAllows(r, risk) &&
       (!r.agent || agentOf?.() === r.agent),
-  )?.model;
+  );
+  return index < 0 ? undefined : { rule: config.router.rules[index]!, index };
 }
 
-/** The router's model for this step. A rule with `agent` looks at the step's own target (once, and only when needed). */
-export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): string | undefined {
+/** The model of the first matching router rule (see matchRule). */
+export function routeModel(config: Config, flowName: string, stepId: string, visit: number, agentOf?: () => Agent | undefined, risk?: number): string | undefined {
+  return matchRule(config, flowName, stepId, visit, agentOf, risk)?.rule.model;
+}
+
+/** The router's rule for this step. A rule with `agent` looks at the step's own target (once, and only when needed). */
+export function stepRule(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs, risk?: number): RuleMatch | undefined {
   let own: Agent | undefined | null = null;
   const agentOf = () => {
     if (own === null) {
@@ -147,17 +167,35 @@ export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: n
     }
     return own;
   };
-  return routeModel(config, flow.name, step.id, visit, agentOf);
+  return matchRule(config, flow.name, step.id, visit, agentOf, risk);
+}
+
+/** The router's model for this step (see stepRule). */
+export function stepRoute(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs, risk?: number): string | undefined {
+  return stepRule(step, flow, config, visit, roles, risk)?.rule.model;
+}
+
+/**
+ * The risk scores that can give different targets: no score, and every `max_risk` of the rules. For checks made
+ * before a run has a score, so a rule with `max_risk` does not hide the model a step falls back to.
+ */
+export function routerRisks(config: Pick<Config, "router">): (number | undefined)[] {
+  return [undefined, ...new Set(config.router.rules.flatMap((r) => (r.max_risk === undefined ? [] : [r.max_risk])))];
+}
+
+/** The run log line for a model that a rule with `max_risk` picked. */
+export function riskRuleLine({ rule, index }: RuleMatch, risk: number): string {
+  return `    · model ${rule.model}: routing rule ${index + 1} (plan risk ${risk}, at or below max_risk ${rule.max_risk})`;
 }
 
 /**
  * Which agent/provider/model runs this step, first that applies: a matching router rule (your global policy, and blocks
  * hard-code models), the step's own `model`/`agent`/`provider`, a flow that names an agent or provider, the step's role
  * (`agent_role`, see `roles` in config.yaml), then the flow's `defaults.model` and `default_model`.
- * `roles` are the ones a run started with; without them the current setting is read.
+ * `roles` are the ones a run started with; without them the current setting is read. `risk` is the run's plan risk score.
  */
-export function resolveTarget(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): Target {
-  const routed = stepRoute(step, flow, config, visit, roles);
+export function resolveTarget(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs, risk?: number): Target {
+  const routed = stepRoute(step, flow, config, visit, roles, risk);
   if (routed) return toTarget(specOf(routed, config), config);
   return ownTarget(step, flow, config, roles);
 }
@@ -241,16 +279,26 @@ const SUB_FLOW_DEPTH = 5;
 
 /**
  * Does a step of this flow, or of a sub-flow, run Claude on an anthropic provider? A step whose target or sub-flow
- * cannot be worked out does not count: it reports its own error when it runs.
+ * cannot be worked out does not count: it reports its own error when it runs. A rule with `max_risk` counts next to
+ * the model the step gets without it, also when the rule starts on a later visit.
  */
 export function needsClaudeSignIn(flow: Flow, config: Config, repo: string, load: typeof loadFlow = loadFlow, seen: ReadonlySet<string> = new Set(), depth = 0, roles?: RoleSpecs): boolean {
+  const visits = [...new Set([1, ...config.router.rules.flatMap((r) => (r.max_risk === undefined ? [] : [r.min_visit ?? 1]))])];
   return flow.steps.some((step) => {
     try {
       if (step.type === "claude") {
         // an advisory review may be skipped when its agent is signed out: it must not hold the whole job for a sign-in
         if (step.skip_if_signed_out) return false;
-        const t = resolveTarget(step, flow, config, 1, roles);
-        return t.agent === "claude" && t.provider.kind === "anthropic";
+        return visits.some((visit) =>
+          routerRisks(config).some((risk) => {
+            try {
+              const t = resolveTarget(step, flow, config, visit, roles, risk);
+              return t.agent === "claude" && t.provider.kind === "anthropic";
+            } catch {
+              return false; // a broken spec of one rule must not hide another target
+            }
+          }),
+        );
       }
       if (step.type !== "flow" || depth >= SUB_FLOW_DEPTH) return false;
       const child = load(step.flow, repo);

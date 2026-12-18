@@ -54,7 +54,9 @@ Local models cost nothing and keep your code on your machine. Choose models trai
 
 ### 4. Set routing rules
 
-Rules decide which model runs which step. The first matching rule wins, even over models written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a visit number (`From visit 2` means only retries). The **Agent** column narrows a rule to *Claude Code steps* or *Codex steps*; the default is *any agent*. The presets add common rules:
+Rules decide which model runs which step. The first matching rule wins, even over models written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a visit number (`From visit 2` means only retries). The **Agent** column narrows a rule to *Claude Code steps* or *Codex steps*; the default is *any agent*.
+
+To send only low-risk stories to a cheaper model, set **Max plan risk** (0 to 100) on the rule. The rule then matches only when the run's plan risk score, from the flow's `risk_gate` step, is at or below that number. A run with no score never matches it, so unknown risk is treated as high. The run log shows the score and the rule when the rule picks the model. The presets add common rules:
 
 - **Retries on Opus**: fix steps use Opus from their second attempt.
 - **Codex reviews Claude's code**: review steps run on Codex.

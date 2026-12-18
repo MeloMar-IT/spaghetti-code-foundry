@@ -2,6 +2,7 @@ import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
+import { planRiskScore } from "./plan-risk.js";
 import type { StepRecord } from "../engine/state.js";
 import { pause, transientWaits } from "../engine/transient-retry.js";
 import { readOnlyStep, reviewerStepProblem, type ClaudeStep, type Flow } from "../flow/schema.js";
@@ -42,7 +43,7 @@ import { CODEX_CONTAINER_LINE, CODEX_CONTAINER_NO_KEY, CODEX_PUSH_BLOCKED_LINE, 
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
 import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
-import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, runRoles, stepRoute, type RoleSpecs, type Target } from "./targets.js";
+import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, riskRuleLine, runRoles, stepRoute, stepRule, type RoleSpecs, type Target } from "./targets.js";
 import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { stepOverride, type Override } from "../analyst/overrides.js";
@@ -356,13 +357,13 @@ function catalogueRecord(o: WithOptions): Pick<StepResult, "skillCatalogue"> {
  * step's own target: the agent and the provider stay, and it must be a Claude step (the analyst only
  * knows the Claude model levels).
  */
-export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs): { target?: Target; effort?: Override["effort"] } {
+export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: number, roles?: RoleSpecs, risk?: number): { target?: Target; effort?: Override["effort"] } {
   const o = stepOverride(flow.name, step.id);
   if (!o.model && !o.effort) return {};
-  if (stepRoute(step, flow, config, visit, roles)) return {};
+  if (stepRoute(step, flow, config, visit, roles, risk)) return {};
   let own: Target;
   try {
-    own = resolveTarget(step, flow, config, visit, roles);
+    own = resolveTarget(step, flow, config, visit, roles, risk);
   } catch {
     return {}; // the step's own target is the error to report, not the override
   }
@@ -385,7 +386,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   // profiles may not nest: the outer profile holds a boxed step, so the agent's own sandbox is off
   const sandboxed = boxed ? false : o.mapping.claudeSandbox;
   if (boxed && asked && t.agent === "claude") engine.log("    · Claude's own sandbox is off: the run's sandbox holds this step");
-  const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1, runRoles(engine.summary)).effort;
+  const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1, runRoles(engine.summary), planRiskScore(engine.summary)).effort;
   if (tuned && tuned !== (step.effort ?? d.effort)) engine.log(`    · effort ${tuned}: set by the analyst`);
   const effort = tuned ?? step.effort ?? d.effort;
   const { asked: resumeAsked, id: askedId, prevAgent, holds } = sessionToResume(step, o.records, t.agent);
@@ -629,10 +630,15 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   try {
     const visit = scope.visits[step.id] ?? 1;
     const roles = runRoles(engine.summary);
+    const risk = planRiskScore(engine.summary);
     // your router rules are your policy and win; below them the analyst may have set another model for this step
-    const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit, roles).target;
-    target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit, roles);
+    const tuned = engine.budgetFallback ? undefined : analystSet(step, scope.flow, config, visit, roles, risk).target;
+    target = engine.budgetFallback ?? tuned ?? resolveTarget(step, scope.flow, config, visit, roles, risk);
     if (tuned) engine.log(`    · model ${tuned.model}: set by the analyst`);
+    if (!engine.budgetFallback && !tuned && risk !== undefined) {
+      const match = stepRule(step, scope.flow, config, visit, roles, risk);
+      if (match?.rule.max_risk !== undefined) engine.log(riskRuleLine(match, risk));
+    }
   } catch (e) {
     return { ok: false, output: "", error: (e as Error).message };
   }

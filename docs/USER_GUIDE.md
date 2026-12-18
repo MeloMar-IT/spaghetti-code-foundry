@@ -4011,7 +4011,11 @@ often fail to call tools. Use **Try a model** to check one works before you rely
 
 **Rules** decide which model runs which step. The first matching rule wins — even over models
 written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a
-visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps* or *Codex steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex. The presets add common rules:
+visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps* or *Codex steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
+
+A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
+
+The presets add common rules:
 
 - **Retries on Opus** — fix steps use Opus from their second attempt.
 - **Codex reviews Claude's code** — review steps run on Codex.
@@ -13660,7 +13664,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | --- | --- | --- | --- |
 | `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
 | `providers` | **Providers:** Where a model runs: its kind, address, key variable and default model. | `kind`, `base_url`, `api_key_env`, `default_model` | when a run starts or resumes |
-| `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `model` | when a run starts or resumes |
+| `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `max_risk`, `model` | when a run starts or resumes |
 
 ### Set at start-up
 
