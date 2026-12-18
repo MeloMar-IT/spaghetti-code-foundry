@@ -4,6 +4,7 @@ import { delimiter, join } from "node:path";
 import { AGENT_STDERR_KEEP } from "./output-tail.js";
 import type { StepContainer } from "../containers/run-steps.js";
 import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
+import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** Codex CLIs that ship inside apps (the ChatGPT desktop app bundles one). */
@@ -243,6 +244,7 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
   const base = { output: last, sessionId, inputTokens, outputTokens, cachedInputTokens, ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}), ...(refusals.length ? { refusals } : {}) };
   if (res.aborted) return { ...base, ok: false, error: "cancelled" };
   if (res.timedOut) return { ...base, ok: false, error: timedOutError(res.slotWait) };
+  if (res.dockerSharing && res.exitCode !== 0) return { ...base, ok: false, error: DOCKER_SHARING_STOPPED };
   if (failure || res.exitCode !== 0) {
     const err = failure ?? `codex exited with code ${res.exitCode}. ${res.stderr.trim().slice(-500)}`;
     return { ...base, ok: false, error: /not logged in|\b401\b|unauthorized/i.test(err) ? `${err} — run \`codex login\`` : err };

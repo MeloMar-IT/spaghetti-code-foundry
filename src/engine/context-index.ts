@@ -27,6 +27,8 @@ export interface StepContextIndexDeps {
   real?: (path: string) => string;
   /** True for a regular file (not a link). */
   isFile?: (path: string) => boolean;
+  /** Set in a run container (#1574): every eligible source is listed, and this makes them readable there or says why not. */
+  give?: (sources: readonly { id: string; bytes: number }[]) => string | undefined;
 }
 
 const PLACEHOLDER = /\{\{\s*context\.index\s*\}\}/g;
@@ -108,7 +110,8 @@ export function stepContextIndex(
       role,
       now: (deps.now ?? (() => new Date().toISOString()))(),
       runDir: summary.runDir,
-      present: (s) => isFile(join(summary.runDir, CONTEXT_SOURCES_DIR, s.id)),
+      // in a run container a missing file is not "left out": `give` fails the step for it
+      present: deps.give ? () => true : (s) => isFile(join(summary.runDir, CONTEXT_SOURCES_DIR, s.id)),
     });
     const folder = join(summary.runDir, CONTEXT_SOURCES_DIR);
     const dirs = [folder];
@@ -120,6 +123,10 @@ export function stepContextIndex(
       }
     } catch {
       // the folder is not there; every source is listed as missing
+    }
+    if (deps.give && index.entries.length > 0) {
+      const why = deps.give(index.entries.map((e) => ({ id: e.id, bytes: e.bytes })));
+      if (why !== undefined) return unusable("container-copy", why);
     }
     return {
       prompt: step.prompt.replace(PLACEHOLDER, "{{context.index}}"),

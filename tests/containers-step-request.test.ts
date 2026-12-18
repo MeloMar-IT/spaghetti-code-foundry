@@ -347,6 +347,14 @@ describe("startRunContainer", () => {
     return { summary, logs, done: startRunContainer({ client: svc.client, summary, log: (l) => logs.push(l), readyMs: 150, pollMs: 5, toolsDir: join(root, "tools"), hooksDir: join(root, "hooks"), ...over }) };
   };
 
+  it("maps the context folder to the read-only request folder, and nothing else of the run folder (#1574)", async () => {
+    const { runDir, workspace } = makeRun();
+    const c = await start(runDir, fakeService()).done;
+    const r = stepRequest(c, "a".repeat(32), input({ cwd: workspace, args: ["--settings", `Read(/${runDir}/context/**)`], stdin: `${runDir}/context/s-0123456789abcdef ${runDir}/context.json` }));
+    expect(r.stdin).toBe("/scf/requests/context/s-0123456789abcdef /scf/files/context.json");
+    expect(r.args).toEqual(["--settings", "Read(//scf/requests/context/**)"]);
+  });
+
   it("makes the folders, starts, waits for the runner, and records the start time", async () => {
     const { runDir } = makeRun();
     rmSync(join(runDir, "container"), { recursive: true });

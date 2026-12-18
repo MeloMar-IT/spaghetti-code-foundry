@@ -51,6 +51,17 @@ import { recordRepoImageBase, repoRunImageFor } from "../containers/repo-run-ima
 import { KeptStepUnknownError } from "../containers/kept-steps.js";
 import { releaseVersion } from "../containers/run-image.js";
 import { containerImageRefusal, containerRunRefusal, runContainersOn, socketClient, startRunContainer, stopRunContainer, type ContainerClient, type StartDeps, type StepContainer } from "../containers/run-steps.js";
+import { DOCKER_HOLD_MS, DOCKER_SHARING_STOPPED, forgetRunHeartbeat, holdShellRetry, type HoldResult } from "../containers/heartbeats.js";
+
+/**
+ * The step of a run that was held for Docker (#1572) waits again before it runs, also after a restart: the wait ends at the stored
+ * deadline. "retry" when Docker answers again, "fail" when it does not (or the container is gone), "cancelled" when the run is.
+ */
+function waitForDockerBeforeRetry(box: StepContainer, engine: { log: (line: string) => void; signal?: AbortSignal; summary: RunSummary }, stepId: string, prefix: string, until: string): Promise<HoldResult> {
+  const deadline = Date.parse(until);
+  const waitMs = Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : 0;
+  return holdShellRetry({ client: box.client, runId: box.runId, resultsDir: box.resultsDir, log: engine.log, step: prefix + stepId, retry: { attempt: engine.summary.shellRetry?.tries ?? 1, of: shellFailureRetries() }, signal: engine.signal, waitMs, everyMs: box.pollMs?.every });
+}
 import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
@@ -728,7 +739,7 @@ async function drive(
   }
   // the read-only copies of the reference repositories (#878), made again at every start and resume
   if (summary.referenceRepos) {
-    await prepareReferences(summary, config, { log, policy, signal: opts.signal, hold: referenceHold(sandbox === "on" ? "on" : "off", summary.owner) });
+    await prepareReferences(summary, config, { log, policy, signal: opts.signal, hold: referenceHold(sandbox === "on" ? "on" : "off", summary.owner), container: inContainer });
     save();
     // the marker below would replace the one of the process that drives the run now
     if (lost()) return finish(summary, opts, config, { outcome: "stopped", reason: DRIVER_LOST, next: summary.state.next, lastOutput: "" });
@@ -810,6 +821,7 @@ async function drive(
       }
     }
     releaseRunCredentials(summary.runId);
+    forgetRunHeartbeat(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
   result = completeRun(policy, evidence, result, summary.totalCostUsd, log);
@@ -1122,17 +1134,29 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       if (began?.denied) res = refuseByPolicy(engine, identity, began.denied);
       else {
         // only a top-level claude or shell step can go on in the run container through a restart (one record in run.json, #1467)
-        if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
-        try {
-          res = await executeStep(step, scope, engine, logFile, meter);
-        } catch (e) {
-          res = { ok: false, output: "", error: (e as Error).message };
-        } finally {
-          engine.keptStepId = undefined;
+        // a retry that was held for Docker (#1572) is not run before Docker answers again (also after a restart); a hold that ends
+        // without an answer fails the step, and nothing of it runs
+        const hold = summary.dockerHold;
+        const box = engine.container;
+        const waited = box && hold?.step === scope.prefix + step.id ? await waitForDockerBeforeRetry(box, engine, step.id, scope.prefix, hold.until) : undefined;
+        if (waited === "cancelled") return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
+        if (waited !== undefined) summary.dockerHold = undefined;
+        if (waited === "fail") {
+          res = { ok: false, output: "", error: DOCKER_SHARING_STOPPED, dockerSharing: true };
+          ranAndFailed = false; // nothing ran: the failure is not retried
+        } else {
+          if (top && (step.type === "claude" || step.type === "shell")) engine.keptStepId = step.id;
+          try {
+            res = await executeStep(step, scope, engine, logFile, meter);
+          } catch (e) {
+            res = { ok: false, output: "", error: (e as Error).message };
+          } finally {
+            engine.keptStepId = undefined;
+          }
+          ranAndFailed = !res.ok; // before the checks: a command that ran fine is never run again for a failed check
+          // a step with repo_ops was checked before its requests ran (repo-requests.ts)
+          if (!(step.type === "claude" && stepRepoOps(step))) res = applyChecks(step, res);
         }
-        ranAndFailed = !res.ok; // before the checks: a command that ran fine is never run again for a failed check
-        // a step with repo_ops was checked before its requests ran (repo-requests.ts)
-        if (!(step.type === "claude" && stepRepoOps(step))) res = applyChecks(step, res);
       }
     }
     if (top) summary.stepStartedAt = undefined; // recordStep saves it
@@ -1202,16 +1226,25 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     if (!res.ok) {
       const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries });
       if (again) {
-        engine.log(shellRetryLine(scope.prefix + step.id, res.error, res.output, again));
+        // Docker's file sharing stopped (#1572): the retry waits for Docker, not for a set time
+        const box = res.dockerSharing ? engine.container : undefined;
+        if (!box) engine.log(shellRetryLine(scope.prefix + step.id, res.error, res.output, again));
         if (again.cause === "outage") engine.evidence?.stepRetried(identity, "outage");
-        // saved before the wait: a restart during it resumes this step with the retries already used
+        // saved before the wait: a restart during it resumes this step with the retries already used, and waits for Docker first
         summary.shellRetry = { step: retryKey, tries: tries + 1 };
+        if (box) summary.dockerHold = { step: retryKey, until: new Date(Date.now() + (box.pollMs?.hold ?? DOCKER_HOLD_MS)).toISOString() };
         setNext(step.id);
         engine.save();
-        if (!(await pause(again.waitMs, engine.signal))) return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
+        const held = box
+          ? await holdShellRetry({ client: box.client, runId: box.runId, resultsDir: box.resultsDir, log: engine.log, step: scope.prefix + step.id, retry: again, signal: engine.signal, waitMs: box.pollMs?.hold, everyMs: box.pollMs?.every })
+          : (await pause(again.waitMs, engine.signal)) ? "retry" : "cancelled";
+        if (held === "cancelled") return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
         if (engine.lost?.()) return lostResult();
-        visits[step.id] = visit - 1; // a try again is not a new visit
-        continue;
+        if (box) summary.dockerHold = undefined; // Docker answered, or the hold ended: no hold is pending any more
+        if (held === "retry") {
+          visits[step.id] = visit - 1; // a try again is not a new visit
+          continue;
+        }
         // a step with a failure path that now fails for another reason was not out of retries: no such line
       } else if (tries > 0 && step.type === "shell" && ranAndFailed && (step.on_failure === undefined || notRun)) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
     }

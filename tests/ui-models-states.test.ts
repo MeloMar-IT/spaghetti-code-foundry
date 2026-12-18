@@ -250,3 +250,39 @@ describe("Models page: the Agent of a routing rule", () => {
     expect("agent" in saved[0].router.rules[1]).toBe(false);
   });
 });
+
+describe("Models page: the max plan risk of a routing rule", () => {
+  const risk = (n: number) => main().all("input").find((i) => i.getAttribute("aria-label") === `Max plan risk of rule ${n}`)!;
+  const type = (n: number, value: string) => {
+    const i = risk(n);
+    i.value = value;
+    i.fire("input", { target: i });
+  };
+  beforeEach(() => {
+    config.router.rules = [{ step: "^a$", model: "sonnet", max_risk: 0 }, { step: "^b$", model: "codex" }];
+  });
+
+  it("shows a saved value, also 0", async () => {
+    await show();
+    expect(String(risk(1).value)).toBe("0");
+    expect(risk(2).value).toBe("");
+  });
+
+  it("saves a typed value as a number and drops a cleared one", async () => {
+    await show();
+    type(2, "40");
+    type(1, "");
+    button("Save routing").click();
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].router.rules[1].max_risk).toBe(40);
+    expect("max_risk" in saved[0].router.rules[0]).toBe(false);
+  });
+
+  it("marks the field the server refuses", async () => {
+    routes["PUT /api/config"] = () => ({ status: 400, body: { error: 'invalid config: {"path": ["router", "rules", 0, "max_risk"]}' } });
+    await show();
+    type(1, "101");
+    button("Save routing").click();
+    await vi.waitFor(() => expect(risk(1).getAttribute("aria-invalid")).toBe("true"));
+  });
+});
