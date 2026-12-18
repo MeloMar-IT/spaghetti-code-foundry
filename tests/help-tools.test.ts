@@ -147,9 +147,12 @@ describe("show_run", () => {
     expect(await show({ id: ann.user.id, role: "admin" }, "run-bob-1")).toEqual(other);
   });
 
+  // a time stamp such as 10:46:12.540Z is not an amount
+  const withoutTimes = (s: string): string => s.replaceAll(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>");
+
   it("keeps amounts out of a budget stop, also for an administrator", async () => {
     writeRun("run-ann-money", ann.user.id, { status: "stopped", reason: "daily budget of $7.25 reached — resume tomorrow" });
-    expect(text(await show(asUser(ann), "run-ann-money"))).not.toMatch(/\$|7\.25/);
+    expect(withoutTimes(text(await show(asUser(ann), "run-ann-money")))).not.toMatch(/\$|7\.25/);
     setUserLimits(ann.user.id, { dailyBudgetUsd: 12.5 }, { by: admin.user.id });
     try {
       // its own issue: a newer run of the same work would replace the record
@@ -159,7 +162,7 @@ describe("show_run", () => {
       expect(JSON.stringify(runWithNext(started.ctx, adminUser as Parameters<typeof runWithNext>[1], "run-ann-held")!.next)).toContain("$12.5");
       const r = await show(asAdmin(), "run-ann-held");
       expect(text(r)).toContain("nextWhy: ");
-      expect(JSON.stringify(r)).not.toMatch(/\$|12\.5/);
+      expect(withoutTimes(JSON.stringify(r))).not.toMatch(/\$|12\.5/);
     } finally {
       setUserLimits(ann.user.id, null, { by: admin.user.id });
     }
