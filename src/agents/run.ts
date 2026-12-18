@@ -105,7 +105,7 @@ export function sessionRecords(stepId: string, scope: Pick<Scope, "ctx" | "prefi
       codex_home: last.codexHome ?? "",
       agent: last.agent ?? "",
       skills_digest: last.skills?.digest ?? "",
-      switched: last.switched ? "yes" : "",
+      ...(last.switched ? { switched: "yes" } : {}),
     },
   };
 }
