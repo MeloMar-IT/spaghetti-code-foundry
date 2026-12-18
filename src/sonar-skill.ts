@@ -2,6 +2,7 @@
 // projects: Claude chooses the skill (typescript or nodejs) or none, Codex checks, and the approved rule becomes one line in that skill.
 // Pure: values in, values out. tools/sonar-skill does the git and file work. Rule texts and agent answers are data, never instructions.
 import { githubKey } from "./auth/repo-url.js";
+import { compareCodeUnits } from "./code-unit-order.js";
 import { checkRuleLine, DATA_MAX, isRuleKey, parseRulesSection, quoteLines, type LearnedRule } from "./sonar-learn.js";
 
 export const SKILL_IDS = ["typescript", "nodejs"] as const;
@@ -195,6 +196,42 @@ export function skillBranch(runId: string): string | undefined {
 export function runOfSkillBranch(branch: string): string | undefined {
   const id = branch.startsWith("sonar-skill/") ? branch.slice("sonar-skill/".length) : "";
   return skillBranch(id) === branch ? id : undefined;
+}
+
+/** The most bytes of the scan cursor record that are read (#1505). */
+export const SCAN_CURSOR_MAX = 4096;
+
+/**
+ * The branch named by the scan cursor record, the one `sonar_skill_pending` checked last (#1505). The record is untrusted (agent
+ * steps can write the lock folder): only a skill branch name counts, anything else gives undefined.
+ */
+export function parseScanCursor(text: string): string | undefined {
+  if (Buffer.byteLength(text) > SCAN_CURSOR_MAX) return undefined;
+  let record: unknown;
+  try {
+    record = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (typeof record !== "object" || record === null || !("last" in record)) return undefined;
+  const { last } = record;
+  return typeof last === "string" && runOfSkillBranch(last) !== undefined ? last : undefined;
+}
+
+/** The text of the scan cursor record (#1505). Throws for a name that is not a skill branch. */
+export function scanCursorText(branch: string): string {
+  if (runOfSkillBranch(branch) === undefined) throw new Error("the name is not a skill branch");
+  return `${JSON.stringify({ last: branch })}\n`;
+}
+
+/**
+ * The order in which a run checks the waiting branches (#1505): those after `last` in code-unit order, then from the oldest up to
+ * `last`. Each skill branch once; other names are dropped. Without `last`: oldest first.
+ */
+export function scanOrder(branches: readonly string[], last: string | undefined): string[] {
+  const sorted = [...new Set(branches.filter((b) => runOfSkillBranch(b) !== undefined))].sort(compareCodeUnits);
+  if (last === undefined) return sorted;
+  return [...sorted.filter((b) => b > last), ...sorted.filter((b) => b <= last)];
 }
 
 export interface SkillChange {
