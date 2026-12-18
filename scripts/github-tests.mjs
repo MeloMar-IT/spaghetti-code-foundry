@@ -8,10 +8,11 @@
 // In a flow that runs it without a test slot (test_slots 0), only the tests on this computer take a slot, so a run that
 // tests on GitHub waits for nobody. A flow that already holds a slot never asks for a second one.
 // Exit code: 0 the tests passed, 1 they failed.
-// Env: FACTORY_TEST_REPORT_DIR (the times of all test files go to test-report.json there), GITHUB_TESTS=off (run here),
+// Env: FACTORY_TEST_REPORT_DIR (the times of all test files go to test-report.json there; GitHub's failures go to
+//      .test-reports/junit-github.xml in the work folder), GITHUB_TESTS=off (run here),
 //      GITHUB_TESTS_WAIT_SEC (longest wait for GitHub; 1800), GITHUB_TESTS_POLL_MS (30000).
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,6 +108,63 @@ function failures(report, root) {
   return out;
 }
 
+/** GitHub's answer as a JUnit file for the readers of the Foundry (tools/baseline-tests), in the work folder. */
+export const GITHUB_JUNIT = ".test-reports/junit-github.xml";
+
+const escapeXml = (s) =>
+  String(s).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+
+/** The test files that run again on this computer: only on macOS, and only when few files failed. */
+export function filesHere(failed, platform) {
+  const again = [...new Set(failed.map((f) => f.file))];
+  if (platform !== "darwin" || again.length > MAX_AGAIN) return [];
+  return [...new Set([...again, ...MAC_TESTS])];
+}
+
+/** The JUnit XML of a merged report, with the test names of vitest's own JUnit reporter. Files in `skip` are left out. */
+export function junitReport(report, root, skip = []) {
+  const suites = [];
+  for (const f of report.testResults) {
+    const file = f.name.slice(root.length + 1);
+    if (skip.includes(file)) continue;
+    const cases = f.assertionResults.map((a) => ({ name: [...(a.ancestorTitles ?? []), a.title].join(" > "), status: a.status, message: a.failureMessages?.[0] ?? "", time: (a.duration ?? 0) / 1000 }));
+    if (!cases.some((c) => c.status === "failed") && f.status === "failed") cases.push({ name: file, status: "failed", message: f.message ?? "", time: 0 });
+    const lines = (c) => c.message.split("\n");
+    const body = cases.map((c) => {
+      let inner = "";
+      if (c.status === "failed") {
+        const text = lines(c);
+        inner = `<failure message="${escapeXml((text[0] ?? "").slice(0, 500))}">${escapeXml(text.slice(0, 20).join("\n"))}</failure>`;
+      } else if (c.status !== "passed") inner = "<skipped/>";
+      return `    <testcase classname="${escapeXml(file)}" name="${escapeXml(c.name)}" time="${c.time}">${inner}</testcase>`;
+    });
+    const count = (s) => cases.filter((c) => c.status === s).length;
+    const skipped = cases.filter((c) => c.status !== "failed" && c.status !== "passed").length;
+    suites.push(`  <testsuite name="${escapeXml(file)}" tests="${cases.length}" failures="${count("failed")}" errors="0" skipped="${skipped}" time="0">\n${body.join("\n")}\n  </testsuite>`);
+  }
+  return `<?xml version="1.0" encoding="UTF-8" ?>\n<testsuites name="vitest tests">\n${suites.join("\n")}\n</testsuites>\n`;
+}
+
+/** Written through a temporary name that no reader matches, then renamed: a reader never sees half a file. */
+function writeJunit(report, root, skip) {
+  const dir = join(root, ".test-reports");
+  const tmp = join(dir, ".junit-github.tmp");
+  try {
+    mkdirSync(dir, { recursive: false });
+  } catch (e) {
+    if (e?.code !== "EEXIST") return;
+  }
+  try {
+    writeFileSync(tmp, junitReport(report, root, skip));
+    renameSync(tmp, join(root, GITHUB_JUNIT));
+  } catch {
+    try {
+      rmSync(tmp, { force: true });
+    } catch { /* an extra: the result stands */ }
+  }
+}
+
 function download(run, id, parts, env, root) {
   const dir = mkdtempSync(join(tmpdir(), "github-tests-"));
   try {
@@ -135,6 +193,7 @@ export async function onGitHub(o) {
     const report = await again(o, () => download(run, done.databaseId, o.parts, env, root));
     if (env.FACTORY_TEST_REPORT_DIR) writeFileSync(join(env.FACTORY_TEST_REPORT_DIR, "test-report.json"), JSON.stringify(report));
     const failed = failures(report, root);
+    if (env.FACTORY_TEST_REPORT_DIR) writeJunit(report, root, filesHere(failed, o.platform));
     say(`GitHub ran ${report.numTotalTests} tests in run ${done.databaseId}: ${failed.length ? `${failed.length} failed` : "none failed"}`);
     // A run that failed without a failing test (the build, a process left behind, GitHub itself) is no answer.
     if (done.conclusion !== "success" && !failed.length) throw new NoAnswer(`the run ended as ${done.conclusion} without a failing test`);
@@ -180,14 +239,30 @@ export async function main(o) {
   const again = [...new Set(failed.map((f) => f.file))];
   if (again.length > MAX_AGAIN) return 1;
   if (again.length) say(`running ${again.length} failing file(s) again on this computer`);
-  const files = [...new Set([...again, ...(o.platform === "darwin" ? MAC_TESTS : [])])];
+  const files = filesHere(failed, o.platform);
   // Without macOS there is nothing GitHub could not run; a failure there stays a failure.
   if (o.platform !== "darwin" && again.length) return 1;
   if (!files.length) return 0;
   say(`running ${files.length} test files on this computer`);
-  // These few files must not write their report over the one of the whole suite.
-  const { FACTORY_TEST_REPORT_DIR: _whole, ...env } = o.env;
-  return local("npx", ["vitest", "run", ...files], env);
+  // These few files must not write their report over the one of the whole suite: they get a folder of their own.
+  const { FACTORY_TEST_REPORT_DIR: whole, ...rest } = o.env;
+  let scratch;
+  if (whole) {
+    try {
+      scratch = (o.makeDir ?? mkdtempSync)(join(tmpdir(), "github-tests-here-"));
+    } catch {
+      scratch = undefined; // the run goes on without a report
+    }
+  }
+  try {
+    return local("npx", ["vitest", "run", ...files], scratch ? { ...rest, FACTORY_TEST_REPORT_DIR: scratch } : rest);
+  } finally {
+    if (scratch) {
+      try {
+        rmSync(scratch, { recursive: true, force: true });
+      } catch { /* the result stands */ }
+    }
+  }
 }
 
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
