@@ -145,7 +145,7 @@ describe.skipIf(!real)("a team's step in bubblewrap (real)", () => {
   it("cannot write run.json after the server saved it during the step", async () => {
     const file = join(runDir, "run.json");
     const ino = statSync(file).ino;
-    const step = sh(`while [ ! -e go ]; do sleep 0.05; done; echo '{"workspace":"default"}' > ${file} && echo WROTE; cat ${file}`);
+    const step = sh(`n=0; while [ ! -e go ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done; echo '{"workspace":"default"}' > ${file} && echo WROTE; cat ${file}`);
     await new Promise((r) => setTimeout(r, 300));
     saveRun({ runDir, runId: "r1", workspace: "a", saved: "during" } as unknown as RunSummary);
     writeFileSync(join(runDir, "workspace", "go"), "");
