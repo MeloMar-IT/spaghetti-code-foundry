@@ -5,7 +5,7 @@ import { ownerNames } from "../auth/run-owner.js";
 import { listUsers } from "../auth/users.js";
 import { StoreError } from "../auth/store.js";
 import { KeyError } from "../credentials/keychain.js";
-import { NO_KEY_ANSWER, OLD_KEY_LEFT } from "./api-credentials.js";
+import { NO_KEY_ANSWER } from "./api-credentials.js";
 import { lookupHttpError, refuseSlashInPath } from "./api-users.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
@@ -17,6 +17,11 @@ const STATUS: Record<AiAccountErrorCode, number> = {
   "not-found": 404, "no-user": 404,
   "not-audited": 500, unreadable: 500,
 };
+
+const retryOf = (id: string): string => `scf admin ai-account-remove ${id}`;
+/** The record is gone, so its name finds nothing: only the id reaches the old keys again. */
+const oldKeyLeftAfterRemove = (id: string): string =>
+  `the AI account was removed, but an old key is still in the Keychain, so older copies of the data could be read; try again with its id: ${retryOf(id)}, or run scf credential rotate-key`;
 
 /** Runs store code. Input errors become 4xx; everything else is logged in fixed words and answered with a plain 500. */
 function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
@@ -71,10 +76,11 @@ export const aiAccountRoutes: Route = async (ctx, req, res, seg, method, user) =
   }
   if (seg.length === 3 && method === "DELETE") {
     refuseSlashInPath(req);
-    const { oldKeysLeft } = guarded(log, () => removeAiAccount(findAiAccountId(seg[2]!, aiAccountRefs()), user.id));
+    const id = guarded(log, () => findAiAccountId(seg[2]!, aiAccountRefs()));
+    const { oldKeysLeft } = guarded(log, () => removeAiAccount(id, user.id));
     if (oldKeysLeft) {
       log?.(`ai accounts: ${oldKeysLeft} old key(s) still in the Keychain; run scf credential rotate-key`);
-      throw new HttpError(500, `the AI account was removed, but ${OLD_KEY_LEFT}`);
+      throw new HttpError(500, oldKeyLeftAfterRemove(id), undefined, { id, retry: retryOf(id) });
     }
     send(res, 200, { ok: true });
     return true;
