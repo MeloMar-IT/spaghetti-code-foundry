@@ -21,8 +21,8 @@ vi.mock("../src/auth/audit.js", async (original) => {
       const log = real.prepareAuditLocked(by, event);
       return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
     },
-    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1]) => {
-      const log = real.prepareAuditBatchLocked(by, events);
+    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1], time?: string) => {
+      const log = real.prepareAuditBatchLocked(by, events, time);
       return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
     },
   };
