@@ -11986,6 +11986,7 @@ The automatic repairs the Foundry does today:
 | `release-held` | fixes alone | the release to `main` is held because the tests or the GitHub CI on `develop` are red, and one fix story is filed for the red commit (see "The release gate" under Gitflow) |
 | `close-bot-pr` | fixes alone | a repository set to Close bot pull requests has an open pull request of a dependency-update bot, which is closed and its branch deleted (see [Dependency-update bot pull requests](#dependency-update-bot-pull-requests)) |
 | `ask-foundry-action` | fixes alone | with `help.act_alone` on, you told Ask Foundry to resume your failed run or restart your story, and it did so without a press (see "Act alone, then say so" under Ask Foundry) |
+| `self-heal-action` | fixes alone | with `help.self_heal` and `help.act_alone` on, Ask Foundry's investigation of a failed run named one safe repair (resume, retry with a hint, label correction or a filed story), and it carried it out without a press (see "Acting alone on the investigation" under Investigate failed runs by itself) |
 
 **Test values after a blocked push.** Coding agents are told to use only `https://example.invalid/...`
 or clearly fake placeholders in tests. When an agent still writes a secret-shaped value into a test, the
@@ -12813,10 +12814,34 @@ All of this must be true. Otherwise you get the usual **Review the change** butt
 **Investigate failed runs by itself (`help.self_heal.enabled`).** Off by default; an administrator switches it on
 in the **Ask Foundry** card (**Investigate failed runs by itself**) or in `config.yaml`. With it, Ask Foundry looks
 into a failed story run once, when no fixed rule explains the failure, without anyone asking. It reads the run
-and its own story with the same read-only look-ups as your question, and changes nothing. When it finds a cause
-and a change, the story's status comment gets one **Note** with the cause and the proposed change, shown
-literally in a code block, and the run shows the same question as a **You** next step. Only you decide whether
-to make the change.
+and its own story with the same read-only look-ups as your question, and changes nothing (unless acting alone is
+on, see below). When it finds a cause and a change, the story's status comment gets one **Note** with the cause
+and the proposed change, shown literally in a code block, and the run shows the same question as a **You** next
+step. Only you decide whether to make the change.
+
+**Acting alone on the investigation (`help.self_heal.enabled`, `help.act_alone` and `help.actions`).** With all
+three on, Ask Foundry may carry out one safe repair by itself when its investigation names one. Nothing else
+changes without you. It does one of these, and no more than one per failure:
+
+| Repair | Done alone only when |
+|---|---|
+| **Resume the run** | the run may go alone (it failed, is not waiting, and no Hotfixes are on) |
+| **Retry the story with a hint** | the same checks as a restart apply, including that a watcher runs the story's flow; the hint is posted as a comment signed "Self-healing", then the failed label comes off |
+| **Correct the status label** | the story still says working or queued while its newest run failed; the watcher corrects it |
+| **File a story** | the story is about the failure, with a fixed title and text (the flow, the step and one line of cause), no path, and no secret; it gets no build label |
+
+- **Never over a decision.** A change to the code, settings, permissions, a merge or a release to `main`, secrets,
+  a force push, deleted data, spending limits or a turned-off check is still one question to you, as before.
+  A proposal that also asks for a change is never acted on; you are asked.
+- **Checked again before the change.** The same preview and confirmation as your own press apply, and the
+  switches are read again just before the change, so turning one off meanwhile stops it.
+- **Limit.** Together with the actions Ask Foundry takes alone when you ask, a run or a story gets at most 2 in
+  30 days.
+- **Record.** Before the change, one audit line (`help-action`, "alone, self-heal") is written; if it cannot be
+  written, nothing changes. Afterwards the repair log gets a `self-heal-action` line (class *fixes alone*, in the
+  daily digest), and the failure's record keeps the action and its result. The story's status comment says what
+  was found and what was done, for example "The Foundry looked into the failure: <cause>. It resumed the run."
+  A change that was started when the server stopped is shown as not confirmed; it is never done again.
 
 - **One try per failure.** A failure (run and failed step) is looked into once, also after a restart. A later
   failure with the same error (same repository, flow, step and first error line) is not looked into again within
@@ -13518,7 +13543,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
 | `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
-| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; it changes nothing. | `false` | `true` or `false` | at once | Settings |
+| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; with `help.act_alone` and `help.actions` on, it may also carry out one safe repair alone (see "Acting alone on the investigation"). | `false` | `true` or `false` | at once | Settings |
 | `help.self_heal.model` | **Self-healing model:** The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model. | not set | text | at once | Settings |
 | `help.self_heal.max_rounds` | **Most look-ups per failed run:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.self_heal.max_seconds` | **Most time per failed run (seconds):** The whole investigation of one failed run is stopped after this time. | `300` | whole number from 30 to 1800 | at once | Settings |
