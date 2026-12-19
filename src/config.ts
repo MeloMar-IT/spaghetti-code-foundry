@@ -1347,6 +1347,20 @@ export function saveConfig(config: unknown, path = CONFIG_PATH()): Config {
 export interface ConfigWriteIo {
   rename?: (from: string, to: string) => void;
   write?: (fd: number, text: string) => void;
+  /** Replaces one writeSync call: writes from `at` and returns the number of bytes written, which may be fewer than asked. */
+  writeChunk?: (fd: number, data: Buffer, at: number) => number;
+}
+
+const writeChunkSync = (fd: number, data: Buffer, at: number): number => writeSync(fd, data, at, data.length - at);
+
+/** Writes the whole text: one writeSync may write only a part (a full disk), and that part must never replace the old file. */
+function writeAll(fd: number, text: string, writeChunk = writeChunkSync): void {
+  const data = Buffer.from(text, "utf8");
+  for (let at = 0; at < data.length; ) {
+    const written = writeChunk(fd, data, at);
+    if (written <= 0) throw new Error("the file could not be written completely");
+    at += written;
+  }
 }
 
 /**
@@ -1370,7 +1384,7 @@ export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo):
   try {
     try {
       if (io?.write) io.write(fd, text);
-      else writeSync(fd, text);
+      else writeAll(fd, text, io?.writeChunk);
       fsyncSync(fd);
       chmodSync(tmp, mode ?? 0o600);
     } finally {
