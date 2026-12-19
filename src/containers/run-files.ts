@@ -23,12 +23,13 @@ export const EXCHANGED_FILES: readonly string[] = [
   "outputs.json", "decided.json", "risky-check.json", "risky-check.attempt.json", "risky-approval.json", "risky-stale", "merge-conflicts", "hotfix",
   "tests.log", "tests.first.log", "gate.md", "test-activity.json", "test-activity.jsonl", "test-sizes.json", "test-times.json", "test-report.json", "affected-tests.json", "baseline-stop.json", "develop-tested",
   "push-scan-fix.json", "docker-api.json", "home-changes.json", "area-wait.json",
-  "sonar.md", "sonar-scan.log", "sonar-findings.json", "sonar-rules.json", "sonar-fix.json", "approval.json", "learn.json",
+  "sonar.md", "sonar-scan.log", "sonar-findings.json", "sonar-records-in.json", "sonar-record.json", "sonar-hold.md", "sonar-rules.json", "sonar-fix.json", "approval.json", "learn.json",
 ];
 /** The logs may be large; everything else is a small note or report. The server reads some of these whole. */
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_NOTE_BYTES = 2 * 1024 * 1024;
-const limitOf = (path: string): number => (/\.(log|jsonl)$/.test(path) ? MAX_LOG_BYTES : MAX_NOTE_BYTES);
+// the scan records of the release hold (#1536) hold many key hashes: up to some MB for a large project
+const limitOf = (path: string): number => (/(?:\.(?:log|jsonl)|sonar-records-in\.json|sonar-record\.json)$/.test(path) ? MAX_LOG_BYTES : MAX_NOTE_BYTES);
 /** Where the server keeps what it knows of both sides, so a resume or a restart forgets no removal. Not on the list, so never in the container. */
 const STATE_FILE = ".scf-files.json";
 
