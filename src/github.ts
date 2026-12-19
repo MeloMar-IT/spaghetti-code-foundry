@@ -4,6 +4,7 @@ import { constants } from "node:os";
 import { promisify } from "node:util";
 import { isLocalRepoName } from "./auth/local-name.js";
 import { ghReadOnly, ghRetryDelays, retryableGhError } from "./gh-retry.js";
+import { ghTimed } from "./gh-timed.js";
 
 const exec = promisify(execFile);
 
@@ -61,7 +62,8 @@ function scrub(e: unknown, token: string): unknown {
 }
 
 /**
- * `timeoutMs` kills the process and rejects; without it gh may take as long as it likes.
+ * `timeoutMs` kills the process and everything it started (SIGKILL, see ghTimed) and then rejects; without it gh may take as
+ * long as it likes.
  * A read that fails with a temporary error (HTTP 499 or 5xx, a timeout, a dropped connection) is tried up to 2 more times, after
  * 1 s and 3 s. Calls that change something are never repeated. `timeoutMs` is one budget for all tries and the waits between them.
  */
@@ -82,17 +84,16 @@ export async function gh(args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: nu
 
 async function ghOnce(args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: number, input?: string): Promise<string> {
   const session = sessions.getStore();
-  const p = exec(process.env.FACTORY_GH_BIN ?? "gh", args, {
-    maxBuffer: 20_000_000,
-    env: childEnv(env, session),
-    timeout: timeoutMs,
-  });
-  if (input !== undefined) {
-    p.child.stdin?.on("error", () => {}); // gh may exit before it reads everything; its exit code tells
-    p.child.stdin?.end(input);
-  }
+  const bin = process.env.FACTORY_GH_BIN ?? "gh";
   const token = !env ? session?.env?.GH_TOKEN : undefined;
   try {
+    // A time limit has to end the whole process tree, which execFile cannot do.
+    if (timeoutMs !== undefined) return await ghTimed(bin, args, childEnv(env, session), timeoutMs, input);
+    const p = exec(bin, args, { maxBuffer: 20_000_000, env: childEnv(env, session) });
+    if (input !== undefined) {
+      p.child.stdin?.on("error", () => {}); // gh may exit before it reads everything; its exit code tells
+      p.child.stdin?.end(input);
+    }
     return (await p).stdout;
   } catch (e) {
     throw token ? scrub(e, token) : e;

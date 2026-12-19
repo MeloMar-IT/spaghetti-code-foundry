@@ -12,7 +12,7 @@ import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
-import { failureComment, finishedLine, labelLies } from "../src/queue/watcher.js";
+import { failureComment, finishedLine, labelLies, labelNote } from "../src/queue/watcher.js";
 import { cancelledForGood, labelFor } from "../src/queue/status-labels.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
@@ -796,6 +796,12 @@ describe("a run the Foundry stopped for an update or a restart", () => {
     expect(finishedLine(7, stopped, labels.working, "x: y")).toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working");
     expect(finishedLine(7, run({ status: "failed", totalCostUsd: 0 }), undefined, "x: y")).toBe("#7 → failed (x: y) · $0.000 · label → none");
     expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done")).toBe("#7 → succeeded · $0.000 · label → factory:done");
+  });
+
+  it("the log line does not claim a label that was not written (#1577)", () => {
+    expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done", undefined, false))
+      .toBe("#7 → succeeded · $0.000 · label → factory:done not written (the next check tries again)");
+    expect(labelNote(undefined, false)).toBe("label → none not written (the next check tries again)");
   });
 });
 
