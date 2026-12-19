@@ -50,6 +50,7 @@ import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAu
 import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { evidenceTarget, prepareApiStep, quarantinedContext, runApiStep, type ApiPrepared } from "./api-step.js";
+import { MODEL_WAIT_CANCELLED, releaseReservedPlace, waitForModel } from "./model-places.js";
 import { codingStep, elseRouteOf, failedWhy, handoffText, HANDOFF_END, keepElseTry, resumedTarget, settleElseTry, switchLine, unusableWhy, type ElseRoute, type SwitchWhy } from "./else-switch.js";
 import { workState } from "../engine/diff.js";
 import { containerPathsGit } from "../containers/run-git.js";
@@ -640,7 +641,10 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   try {
     return await agentTries(step, scope, engine, logFile, keeps, timeoutMs, meter);
   } finally {
-    if (keeps) settleElseTry(engine, step.id);
+    if (keeps) {
+      settleElseTry(engine, step.id);
+      releaseReservedPlace(engine.summary.runId); // a kept step that ended before it claimed its place (#1584)
+    }
   }
 }
 
@@ -846,6 +850,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   if (saved) before = saved.before;
   else if (elseRoute && engine.summary.workdir && codingStep(step, scope.flow.defaults)) before = await workNow();
   persist();
+  // a step picked up after a restart (#1467) already runs: its first try takes a place without waiting
+  let startedOnce = false;
   /** Why the answer of a finished try cannot be used, for a step whose rule has `else`. */
   const unusable = async (output: string): Promise<SwitchWhy | undefined> => {
     const now = before === undefined ? undefined : await workNow();
@@ -928,13 +934,29 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       engine.log(`    ! ${quarantined}`);
       return { ok: false, output: quarantined, error: quarantined, ...tries() };
     }
+    // A local model runs a limited number of steps at once (#1584): wait here, before the process and its time limit start.
+    const wait = await waitForModel(engine, { target, stepId: scope.prefix + step.id, logFile, canGiveUp: canSwitch(), running: engine.container !== undefined && pickedUp && keeps && !startedOnce });
+    if ("tooLong" in wait) {
+      await switchToElse({ costUsd: 0 }, "waited too long for the model");
+      continue;
+    }
+    if ("cancelled" in wait) return { ok: false, output: "", error: MODEL_WAIT_CANCELLED, ...tries() };
+    startedOnce = true;
     launchedOn = api ? undefined : accountOfTarget();
     const tryStarted = Date.now();
     // a new model after a time-out is told so too (runWith adds the note itself on the step's next visit)
     const sent = afterTimeout && !stepTimedOut(records, step.id) ? { ...classified, prompt: `${TIMED_OUT_NOTE}\n\n${classified.prompt}` } : classified;
-    const attempt: Ran = api
-      ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
-      : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+    let attempt: Ran;
+    // what a restart must keep for this step: the provider whose place this try holds (#1584)
+    engine.heldPlace = wait.place ? target.providerName : undefined;
+    try {
+      attempt = api
+        ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
+        : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+    } finally {
+      wait.place?.release();
+      engine.heldPlace = undefined;
+    }
     const { final, lostSession, noResult, busy, ...ran } = attempt;
     let r: StepResult = ran;
     seen(r);

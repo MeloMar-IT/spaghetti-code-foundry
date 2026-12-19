@@ -86,7 +86,8 @@ const stuckRun: Detector = {
     const { extra_minutes, no_timeout_minutes } = config.stuck_run;
     const groups = new Map<string, { flow: string; step: string; repo: string; runs: number; quiet: number; since: number[] }>();
     for (const { run, lastWrite } of active ?? []) {
-      if (run.status !== "running") continue;
+      // a step that waits for a local model is meant to be quiet (#1584)
+      if (run.status !== "running" || run.modelWait) continue;
       const timeout = stepTimeoutSec(run);
       if (timeout === "unknown") continue;
       const step = currentStep(run)!;

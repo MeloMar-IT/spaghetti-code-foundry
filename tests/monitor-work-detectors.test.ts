@@ -81,6 +81,12 @@ describe("stuck run", () => {
     expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN)] })).toHaveLength(1);
   });
 
+  it("leaves out a run whose step waits for a local model, not one that stopped waiting", () => {
+    const modelWait = { step: "build", provider: "ollama", target: "claude:ollama:q", since: ago(5 * HOUR) };
+    expect(find("stuck-run", { active: [stuck(5 * HOUR, { modelWait })] })).toEqual([]);
+    expect(find("stuck-run", { active: [stuck(5 * HOUR)] })).toHaveLength(1);
+  });
+
   it("is quiet when asleep, counts from the wake-up, and ignores runs that are not running", () => {
     const old = stuck(5 * HOUR);
     expect(find("stuck-run", { active: [old], asleep: true })).toEqual([]);

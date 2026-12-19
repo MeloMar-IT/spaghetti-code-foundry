@@ -171,6 +171,8 @@ export interface Engine {
   keptStepId?: string;
   /** #1618: the step that went on through a restart and could not be picked up: its container and record stay. */
   keptUncollected?: string;
+  /** The provider whose local-model place the running try holds (#1584), so a restart can keep it for the step. */
+  heldPlace?: string;
 }
 
 export interface ApprovalDecision {

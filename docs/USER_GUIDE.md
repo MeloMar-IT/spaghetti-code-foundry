@@ -4041,6 +4041,8 @@ Local models cost nothing and keep your code on your machine; runs record them a
 models trained for coding and tool use (e.g. `qwen3-coder`, `gpt-oss`) — general chat models
 often fail to call tools. Use **Try a model** to check one works before you rely on it.
 
+**One step at a time per local model.** An agent step on Ollama or LM Studio takes a place of its provider before it starts. By default one step at a time runs on each provider (**Steps at once per local model**, `local_models.places`, 0 means no limit), so several runs do not overload the computer or time out while they wait for the same model. A step that has to wait shows "waits for the model … since" on its run page (administrators also see the model), and its log says "waits for the model" and, when a place is free, when the step starts. The wait does not count against the step's time limit. A step that waits longer than **Longest wait for a local model** (`local_models.wait_minutes`, default 30 minutes) runs on the **else** model of its routing rule when the rule has one, and its log says why; without an else model it keeps waiting (0 means it always waits). Cancelling the run frees the place, and so does a stopped server. Steps on cloud providers do not wait for this queue.
+
 **Codex on a local model.** A Codex step on LM Studio or Ollama (`codex:lmstudio:<model>`, `codex:ollama:<model>`), including **Try a model** with agent Codex, runs with multi-agent, apps and plugins off and without the MCP servers of your personal `config.toml`. LM Studio rejects the tool types those features send. The step log says which switch was used. A Codex CLI that does not know a switch still runs; its log warns when the MCP servers may load. Cloud steps are unchanged. These settings were tested with a fake `codex` only; they have not yet been checked with a real Codex CLI (0.157.1) and LM Studio.
 
 **One provider.** Each provider in the list is a link; it opens at `#/models/<name>` (Administration › Models › name). The page shows the status, the models and the agents that use it, its settings (kind, base URL, API key env var, default model) with **Save provider**, a **Try a model** box that starts on this provider, and **Use in routing**: the default model, rules and fallbacks that use it, with a link back to the Models page, where routing is still changed. **Remove provider** is in the **Danger** group, only for providers in your config, and asks first. A built-in provider keeps its kind; saving adds an override with the same name. A name that is not a provider shows "This provider is not set up." with a link back. Saves send the same config as before.
@@ -13597,6 +13599,13 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `sonar.url` | **SonarQube server:** The address of the SonarQube server, for example https://sonar.example.org; plain http only for this computer (localhost, 127.0.0.1 or \[::1\]); empty means not set; with an address, the daily release scans develop. | not set | text | at once | Settings |
 | `sonar.scanner` | **How the scanner starts:** docker runs the scanner image; local runs sonar-scanner from PATH. | `docker` | `docker` or `local` | at once | Settings |
 | `sonar.scanner_image` | **Scanner image:** The Docker image of the scanner when it starts with docker, for example sonarsource/sonar-scanner-cli:11 or an @sha256: reference. | `sonarsource/sonar-scanner-cli` | text | at once | Settings |
+
+### Settings: local_models
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `local_models.places` | **Steps at once per local model:** How many agent steps run at once on each local provider (Ollama, LM Studio); the others wait their turn, and the wait does not count against their time limit; 0 means no limit. | `1` | whole number from 0 to 16 | when a run starts or resumes | Settings |
+| `local_models.wait_minutes` | **Longest wait for a local model (minutes):** A step that waits longer than this for a local model runs on the else model of its routing rule, when the rule has one; 0 means it always waits. | `30` | whole number from 0 to 1440 | when a run starts or resumes | Settings |
 
 ### Settings: containers
 

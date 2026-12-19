@@ -194,6 +194,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   const backupCard = generatedSection("Scheduled backups", "backup.", c, described, { section, readOnly });
   const sonarCard = generatedSection("SonarQube", "sonar.", c, described, { section, readOnly });
   const containersCard = generatedSection("Run containers", "containers.", c, described, { section, readOnly });
+  const localModelsCard = generatedSection("Local models", "local_models.", c, described, { section, readOnly });
   const mailCard = generatedSection("E-mail", "mail.", c, described, { section, readOnly });
   const mail = mailPanel({ readOnly });
   const restartsCard = generatedSection("Restarts", "restarts.", c, described, { section, readOnly });
@@ -204,12 +205,12 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   // one card per settings section a plugin registered; none without plugins
   const pluginCards = pluginSettingCards(c, s?.plugins, { section, readOnly });
   // the hand-built controls and the current controls of the described cards (those are drawn again when their message changes)
-  const fieldsNow = () => ({ ...fields, ...extra.inputs(), ...askScf.inputs(), ...simpleCard.inputs(), ...deliveryCard.inputs(), ...policyCard.inputs(), ...promotionCard.inputs(), ...governorCard.inputs(), ...gateCard.inputs(), ...retryCard.inputs(), ...watchdogCard.inputs(), ...reliabilityCard.inputs(), ...backupCard.inputs(), ...sonarCard.inputs(), ...containersCard.inputs(),...mailCard.inputs(),...restartsCard.inputs(), ...controllerCard.inputs(), ...contractsCard.inputs(), ...limitsCard.inputs(), ...sharingCard.inputs(), ...pluginCards.inputs() });
+  const fieldsNow = () => ({ ...fields, ...extra.inputs(), ...askScf.inputs(), ...simpleCard.inputs(), ...deliveryCard.inputs(), ...policyCard.inputs(), ...promotionCard.inputs(), ...governorCard.inputs(), ...gateCard.inputs(), ...retryCard.inputs(), ...watchdogCard.inputs(), ...reliabilityCard.inputs(), ...backupCard.inputs(), ...sonarCard.inputs(), ...containersCard.inputs(), ...localModelsCard.inputs(),...mailCard.inputs(),...restartsCard.inputs(), ...controllerCard.inputs(), ...contractsCard.inputs(), ...limitsCard.inputs(), ...sharingCard.inputs(), ...pluginCards.inputs() });
   const QUOTED = new Set(["name", "email", "repo", "command", "pass"]);
   const SETTINGS_PAIRS = Object.keys(fieldsNow()).map((k) => [new RegExp(QUOTED.has(k) ? `"${k}"` : `\\b${k}\\b`), k]);
 
   const save = async () => {
-    const bad = extra.check() ?? askScf.check() ?? simpleCard.check() ?? deliveryCard.check() ?? policyCard.check() ?? promotionCard.check() ?? governorCard.check() ?? gateCard.check() ?? retryCard.check() ?? watchdogCard.check() ?? reliabilityCard.check() ?? backupCard.check() ?? sonarCard.check() ?? containersCard.check() ??mailCard.check() ??restartsCard.check() ?? controllerCard.check() ?? contractsCard.check() ?? limitsCard.check() ?? sharingCard.check() ?? pluginCards.check();
+    const bad = extra.check() ?? askScf.check() ?? simpleCard.check() ?? deliveryCard.check() ?? policyCard.check() ?? promotionCard.check() ?? governorCard.check() ?? gateCard.check() ?? retryCard.check() ?? watchdogCard.check() ?? reliabilityCard.check() ?? backupCard.check() ?? sonarCard.check() ?? containersCard.check() ?? localModelsCard.check() ??mailCard.check() ??restartsCard.check() ?? controllerCard.check() ?? contractsCard.check() ?? limitsCard.check() ?? sharingCard.check() ?? pluginCards.check();
     if (bad) {
       mount(err);
       saveNote.setAttribute("class", "status bad");
@@ -261,6 +262,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       backup: backupCard.values(),
       sonar: sonarCard.values(),
       containers: containersCard.values(),
+      local_models: localModelsCard.values(),
       mail: mailCard.values(),
       restarts: restartsCard.values(),
       controller: controllerCard.values(),
@@ -307,6 +309,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       reliabilityCard.restore();
       sonarCard.restore();
       containersCard.restore();
+      localModelsCard.restore();
       mailCard.restore();
       restartsCard.restore();
       controllerCard.restore();
@@ -346,6 +349,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       reliabilityCard.restore();
       sonarCard.restore();
       containersCard.restore();
+      localModelsCard.restore();
       mailCard.restore();
       restartsCard.restore();
       controllerCard.restore();
@@ -374,6 +378,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
         f("Runs at the same time", conc, hint("concurrency")),
         f("Slots for bug fixes (%)", bugShare, hint("bug_slots_percent")))),
     ...(governorCard.card ? [governorCard.card] : []),
+    ...(localModelsCard.card ? [localModelsCard.card] : []),
     section("Redesign",
       hinted(redesign.row, redesign.el, hint("ui.redesign", "Off by default. Applies after you reload the page."))),
     section("Network",

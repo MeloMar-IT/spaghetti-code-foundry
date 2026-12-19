@@ -6,6 +6,7 @@ import type { RunSummary } from "../src/engine/state.js";
 import { RESTART_CODE } from "../src/supervise.js";
 import { stuckRuns } from "../src/server/stuck-runs.js";
 import { fixture, removeFixtures, updater } from "./helpers/self-update.js";
+// test-budget: the updater cases publish real git repositories (fixture), so this file takes about a minute; the case added for #1584 makes no repository and takes milliseconds.
 
 vi.setConfig({ testTimeout: 60_000 });
 
@@ -86,6 +87,12 @@ describe("stuckRuns", () => {
     expect(stuckRuns(b.scheduler, NOW).runs).toEqual([]);
     const c = world({ r1: { resumeLog: [{ at: iso(MIN), from: "a" }] } });
     expect(stuckRuns(c.scheduler, NOW).runs).toEqual([]);
+  });
+
+  it("is not stuck while a step waits for a local model, however long", () => {
+    const w = world({ r1: { modelWait: { step: "a", provider: "ollama", target: "claude:ollama:q", since: iso(40 * MIN) } } });
+    touch(join(w.root, "r1", "logs", "001-a.log"), 40 * MIN);
+    expect(stuckRuns(w.scheduler, NOW).runs).toEqual([]);
   });
 
   it("ignores runs without a summary or not running, and skips a run that cannot be read", () => {

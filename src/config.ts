@@ -721,6 +721,14 @@ export const ConfigSchema = z
       scanner_image: z.string().max(400).regex(SCANNER_IMAGE_RE, "not a Docker image name (lower case, optional :tag or @sha256:…)").default("sonarsource/sonar-scanner-cli"),
     }).strict().prefault({}),
     /**
+     * Local models (#1584): agent steps on an Ollama or LM Studio provider take a place per provider before they start.
+     * `places` 0 = no limit. After `wait_minutes` a step whose routing rule has `else` moves to that model; 0 = it keeps waiting.
+     */
+    local_models: z.object({
+      places: z.number().int().min(0).max(16).default(1),
+      wait_minutes: z.number().int().min(0).max(1440).default(30),
+    }).strict().prefault({}),
+    /**
      * Run containers (#1450): the limits of a container of a run. Limits only, never reservations.
      * #1453: with `runs` on, the queue also starts no more runs at once than this computer holds.
      */

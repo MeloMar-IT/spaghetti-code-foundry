@@ -12,7 +12,7 @@ import { isAuthError, isQuotaError, isTransientError, ruleElse, type RuleMatch, 
  * `else` model in the same visit. The decisions are here; the tries themselves are in run.ts.
  */
 
-export type SwitchWhy = "could not be reached" | "ran out of time" | "ended without a result" | "gave no verdict line" | "changed nothing";
+export type SwitchWhy = "could not be reached" | "ran out of time" | "ended without a result" | "gave no verdict line" | "changed nothing" | "waited too long for the model";
 
 export interface ElseRoute {
   /** The routing rule, from 1. */

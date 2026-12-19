@@ -227,6 +227,7 @@ export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bo
     const next: Record<string, unknown> = { ...s, status: "failed", reason: RESTART_INTERRUPTED, finishedAt: s.finishedAt ?? new Date(Math.round(mtimeMs)).toISOString() };
     next.healing = noteFailure(healingOf(s.healing), { cause: "interrupted", at: String(next.finishedAt), runId: typeof s.runId === "string" ? s.runId : basename(runDir) });
     delete next.stepStartedAt;
+    delete next.modelWait;
     delete next.waiting;
     return next;
   };

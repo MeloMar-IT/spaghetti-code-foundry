@@ -1,10 +1,12 @@
 // Run containers 8 (#1467): a step in a run container goes on when the server restarts. The container service is the real one
 // (handleRequest) over an in-memory docker whose `run` starts the step runner in this process; "the restart" is an abort with
 // RESTART_INTERRUPT and a second run of resumeRun with the same service, the same container and the same run folder.
+// test-budget: every case is a real run through the service, the step runner and a resume, with child processes; together they take about a minute.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { modelPlaces } from "../src/agents/model-places.js";
 import { compareModels } from "../src/analyst/compare.js";
 import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
@@ -355,6 +357,49 @@ describe("a restart while a step runs on the else model of its routing rule (#15
     expect(last.agent).toMatch(/^codex:openai/);
     expect(last.switched).toEqual({ from: "claude:anthropic:haiku", to: "claude:anthropic:opus", why: "ended without a result", rule: 1 });
     expect(runJson().elseTry).toBeUndefined();
+  });
+});
+
+describe("a restart while a step holds a place of a local model (#1584)", () => {
+  const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"] });
+  // Codex: a local model needs no sign-in in a run container
+  const prompt = "RUN touch started; i=0; while [ ! -f go ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done\nSAY done";
+  const yaml = JSON.stringify({ name: "local", workspace: "empty", steps: [{ id: "code", type: "claude", model: "codex:ollama:qwen3-coder", prompt }] });
+
+  async function restartLocalStep(client: ContainerClient) {
+    const controller = new AbortController();
+    const first = go(yaml, client, { config, signal: controller.signal });
+    await until("the agent", () => existsSync(join(workspace(), "started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep).toMatchObject({ stepId: "code", place: "ollama" });
+  }
+
+  it("takes the place of the surviving step at the resume, so no other run gets it", async () => {
+    const client = startService();
+    await restartLocalStep(client);
+    const done = resume(client, { config });
+    expect(modelPlaces.tryTake("ollama", 1)).toBeUndefined();
+    release();
+    expect((await done).status).toBe("succeeded");
+    expect(stepExecs).toHaveLength(1);
+    expect(modelPlaces.inUse("ollama")).toBe(0);
+  });
+
+  it("does not wait behind its own reservation when the container is gone and the step runs again", async () => {
+    const client = startService();
+    await restartLocalStep(client);
+    await client.request({ op: "stop", runId: "rc1" });
+    release();
+    const stop = new AbortController();
+    // a step that waits behind itself would never end: cancel it then, so the test fails on the status
+    const onUpdate = (s: { modelWait?: unknown }) => {
+      if (s.modelWait) stop.abort();
+    };
+    const done = await resume(client, { config, signal: stop.signal, onUpdate });
+    expect(done.status).toBe("succeeded");
+    expect(stepExecs).toHaveLength(2);
+    expect(modelPlaces.inUse("ollama")).toBe(0);
   });
 });
 
