@@ -168,10 +168,9 @@ export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit
 /**
  * Like prepareAuditLocked for several lines: every entry is checked and the log is opened before anything changes, and
  * write() adds the lines through that one handle, in order. It tries every line, then throws when one could not be
- * written. Only inside withAuthLock.
+ * written. Only inside withAuthLock. `time` is given by a replay of lines of an earlier change.
  */
-export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[]): PreparedAudit {
-  const time = new Date().toISOString();
+export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[], time = new Date().toISOString()): PreparedAudit {
   const entries = events.map((event) => entryOf(by, event, time));
   const file = openAppendLocked(auditPath());
   return {
@@ -517,6 +516,50 @@ export function tailAuditLocked(snap: AuditSnapshot, keep: (r: AuditRecord) => b
     if (fd !== undefined) closeSync(fd);
   }
   return found;
+}
+
+/**
+ * Gives every record of the log to `visit`, oldest first, read in chunks. A missing file has none; anything else that
+ * cannot be read is a StoreError. Only inside withAuthLock, so the file is not replaced meanwhile. `chunk` is for tests.
+ */
+export function scanAuditLocked(visit: (r: AuditRecord) => void, chunk = 64 * 1024): void {
+  if (!authLockHeld()) throw new Error("scanAuditLocked must run inside withAuthLock");
+  const file = auditPath();
+  const unreadable = () => new StoreError("unreadable", file, "cannot be read");
+  let regular: boolean;
+  try {
+    regular = lstatSync(file).isFile();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw unreadable();
+  }
+  if (!regular) throw unreadable();
+  // only AI account lines are visited, so the other lines are not parsed at all
+  const take = (lines: Iterable<string>) => {
+    for (const line of lines) {
+      if (!line.includes('"ai-account-')) continue;
+      const r = recordOf(line);
+      if (r) visit(r);
+    }
+  };
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const cutter = lineCutter();
+    let pos = 0;
+    let n: number;
+    do {
+      const buf = Buffer.allocUnsafe(chunk); // a new one each time: the cutter keeps views of it
+      n = readSync(fd, buf, 0, buf.length, pos);
+      take(cutter.push(buf.subarray(0, n)));
+      pos += n;
+    } while (n > 0);
+    take(cutter.end());
+  } catch {
+    throw unreadable();
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 /** The matching records in file order (oldest first). Lines that do not parse are skipped. Throws a StoreError. */

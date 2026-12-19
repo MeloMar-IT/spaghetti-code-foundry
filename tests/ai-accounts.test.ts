@@ -30,9 +30,9 @@ vi.mock("../src/auth/audit.js", async (original) => {
       return failing(event.action) ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
     },
     // the failing lines are left out of the real batch; the batch then reports the miss, as a real one would
-    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1]) => {
+    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1], time?: string) => {
       const kept = events.filter((e) => !failing(e.action));
-      const log = real.prepareAuditBatchLocked(by, kept);
+      const log = real.prepareAuditBatchLocked(by, kept, time);
       return kept.length === events.length ? log : { write: () => { log.write(); throw new Error("no space"); }, close: () => log.close() };
     },
     appendAuditLocked: (by: string, event: Parameters<typeof real.appendAuditLocked>[1]) => {

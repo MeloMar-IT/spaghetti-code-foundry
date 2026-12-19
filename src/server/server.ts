@@ -19,7 +19,7 @@ import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
-import { hideAiAccounts } from "../auth/ai-accounts.js";
+import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
@@ -694,6 +694,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    // before the clean-up, so it sees the lines a removal that stopped partway left behind
+    resolvePendingAiAudit(ctx.diagLog);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     void resumeResetMails(ctx);
