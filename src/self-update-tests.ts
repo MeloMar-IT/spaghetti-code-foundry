@@ -37,8 +37,8 @@ const SAFE_FILE = /^[\w./-]+\.(?:test|spec)\.\w+$/;
 export const safeTestFile = (file: unknown): file is string =>
   typeof file === "string" && file.length <= 200 && SAFE_FILE.test(file) && !file.includes("..") && !/^[/-]/.test(file);
 
-/** " FAIL  file > name", or " FAIL  file [ file ]" for a file that did not load. */
-const FAIL_FILE = /^\s*FAIL\s+(\S+\.(?:test|spec)\.\w+)(?=\s+(?:>|\[)|\s*$)/;
+/** " FAIL  file > name", or " FAIL  file [ file ]" for a file that did not load, with or without a project label. */
+const FAIL_FILE = /^\s*FAIL\s+(?:\|[^|\s]+\|\s+|[\w-]+\s{2,})?(\S+\.(?:test|spec)\.\w+)(?=\s+(?:>|\[)|\s*$)/;
 
 const plainLines = (output: string): string[] => output.replace(ANSI, "").split("\n").map((l) => l.replace(/\r$/, ""));
 
