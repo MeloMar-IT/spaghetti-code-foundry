@@ -199,7 +199,16 @@ export function editYamlText(text: string, before: Plain, next: Plain, defaults:
   return doc.toString({ lineWidth: 0 });
 }
 
-const joinText = (...parts: (string | null | undefined)[]) => parts.filter((p): p is string => !!p).join("\n") || null;
+/** The text with `value` at `path` (keys from the top); missing maps are made. Throws when the text is not YAML. */
+export function setYamlKey(text: string, path: string[], value: unknown): string {
+  const doc = parseDocument(text);
+  if (doc.errors.length) throw new Error(`config.yaml cannot be read: ${doc.errors[0]!.message}`);
+  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  doc.setIn(path, doc.createNode(clean(value)));
+  return doc.toString({ lineWidth: 0 });
+}
+
+const joinText =(...parts: (string | null | undefined)[]) => parts.filter((p): p is string => !!p).join("\n") || null;
 const keyComment = (p: Pair) => (isNode(p.key) ? (p.key as Node).commentBefore : undefined);
 
 /**

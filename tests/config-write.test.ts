@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -71,6 +71,40 @@ describe("writeConfigFile", () => {
     expect(readFileSync(p, "utf8")).toBe("old\n");
     expect(tmpFiles()).toEqual([]);
     expect(existsSync(p)).toBe(true);
+  });
+
+  it("writes every byte when each write takes only a few", () => {
+    const p = join(dir, "config.yaml");
+    writeFileSync(p, "old\n");
+    chmodSync(p, 0o640);
+    const text = "name: \u00e4\u20ac\nx: 1\n";
+    writeConfigFile(p, text, { write: (fd, data, offset, length) => writeSync(fd, data, offset, Math.min(length, 3)) });
+    expect(readFileSync(p, "utf8")).toBe(text);
+    expect(mode(p)).toBe(0o640);
+    expect(tmpFiles()).toEqual([]);
+  });
+
+  const notAll = "not written completely";
+  it.each<[string, (length: number) => number, string]>([
+    ["reports nothing", () => 0, notAll],
+    ["reports a negative count", () => -1, notAll],
+    ["reports a fraction", () => 0.5, notAll],
+    ["reports more than asked", (length) => length + 1, notAll],
+    ["finds the disk full", () => { throw new Error("disk full"); }, "disk full"],
+  ])("keeps the old file when a write after a partial one %s", (_name, then, message) => {
+    const p = join(dir, "config.yaml");
+    writeFileSync(p, "old\n");
+    chmodSync(p, 0o640);
+    let calls = 0;
+    expect(() =>
+      writeConfigFile(p, "a longer new text\n", {
+        write: (fd, data, offset, length) => (++calls === 1 ? writeSync(fd, data, offset, 3) : then(length)),
+      }),
+    ).toThrow(message);
+    expect(calls).toBe(2);
+    expect(readFileSync(p, "utf8")).toBe("old\n");
+    expect(mode(p)).toBe(0o640);
+    expect(tmpFiles()).toEqual([]);
   });
 });
 
