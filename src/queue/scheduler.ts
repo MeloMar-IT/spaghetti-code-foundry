@@ -16,7 +16,8 @@ import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
-import { isRefinementRun } from "../auth/run-owner.js";
+import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
+import { aiAccountIdsOf, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { projectDailyBudget as storedProjectBudget } from "../auth/repos.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -199,6 +200,8 @@ export interface SchedulerOptions {
   containersRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
+  /** Test hook: the AI accounts of a person (default: aiAccountIdsOf). Must not block. */
+  aiAccountsOf?: (owner: string | undefined) => RunAiAccounts | undefined;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
   /** Called once the finished run has left the active list (after onFinished); errors are ignored. */
   onSettled?: (summary: RunSummary, job: QueuedJob) => void;
@@ -1564,10 +1567,15 @@ export class Scheduler {
       let needs = claudeJobs.get(q.runId);
       if (needs === undefined) {
         try {
-          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
-          else {
+          // Claude steps with a shared AI account (#1378) do not use the Foundry's own sign-in
+          if (q.job.kind === "run") {
+            // the owner as runFlow picks it
+            const owner = q.owner ?? (isRefinementRun(q.source) ? undefined : defaultOwner());
+            needs = !(this.o.aiAccountsOf ?? aiAccountIdsOf)(owner)?.claude
+              && needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
+          } else {
             const run = loadRun(this.o.runsDir, q.runId);
-            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
+            needs = !!run?.flowDef && !run.aiAccounts?.claude && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
           }
         } catch {
           needs = false;

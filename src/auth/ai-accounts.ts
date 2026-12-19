@@ -8,7 +8,7 @@ import {
 } from "../credentials/store.js";
 import { checkAiToken } from "./ai-token.js";
 import { appendAuditLocked, prepareAuditBatchLocked, prepareAuditLocked, type AuditEvent } from "./audit.js";
-import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
+import { StoreError, authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
 import { getUser, listUsers } from "./users.js";
 
 /**
@@ -33,7 +33,7 @@ export const AI_ACCOUNTS_MAX = 100;
 
 export type AiAccountErrorCode =
   | "bad-name" | "bad-kind" | "bad-secret" | "bad-agent" | "duplicate" | "too-many" | "in-use" | "incomplete"
-  | "not-found" | "no-user" | "not-audited" | "unreadable";
+  | "not-found" | "no-user" | "not-audited" | "unreadable" | "busy";
 
 /** A problem with an AI account change. The message is safe to show and never holds a secret. */
 export class AiAccountError extends Error {
@@ -152,10 +152,12 @@ export function aiAccountIdsOf(owner: string | undefined): RunAiAccounts | undef
 }
 
 const UNREADABLE = "the secret of the assigned AI account cannot be read";
+const BUSY = "the credential store is temporarily unavailable; the AI account could not be read";
 
 /**
  * One AI account by id, with its secret, for the steps of `agent`. Throws an AiAccountError `unreadable` (no secret in the
- * message) when the file is broken, the account is gone, its kind does not fit the agent or its secret cannot be read.
+ * message) when the file is broken, the account is gone, its kind does not fit the agent or its secret cannot be read,
+ * and `busy` when another process holds the auth lock: that one passes, so the caller may try again.
  * Takes the auth lock: never call it inside withAuthLock.
  */
 export function readAiAccount(id: string, agent: AiAgent): { id: string; name: string; kind: AiAccountKind; secret: string } {
@@ -170,7 +172,8 @@ export function readAiAccount(id: string, agent: AiAgent): { id: string; name: s
   let secret: string;
   try {
     secret = readSecret(AI_ACCOUNTS_OWNER, id);
-  } catch {
+  } catch (e) {
+    if (e instanceof StoreError && e.kind === "locked") throw new AiAccountError("busy", BUSY);
     throw new AiAccountError("unreadable", UNREADABLE);
   }
   hide(secret);

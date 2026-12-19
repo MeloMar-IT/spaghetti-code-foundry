@@ -64,6 +64,34 @@ describe("the queue without an AI sign-in", () => {
     expect(limitOf("20261001-120000-aaaa")).toBe("sign_in");
   });
 
+  const uses = (owner: string | undefined) =>
+    ({ claude: { claude: "acc" }, codex: { codex: "acc" }, broken: { unreadable: true as const } })[owner ?? ""];
+
+  it("starts a new job or chore whose owner has a Claude AI account and holds the others", () => {
+    make({ aiSignIn: { missing: () => true, recheck: () => {} }, aiAccountsOf: uses });
+    const submitAs = (owner: string, source: string) => s.submit({ kind: "run", flow: CLAUDE, task: "t", repo: tmp, vars: {} }, { source, owner });
+    submitAs("claude", "story");
+    submitAs("claude", "watcher rel schedule");
+    const held = ["codex", "broken", "nobody"].map((owner) => submitAs(owner, owner));
+    const architect = submit(CLAUDE, "refinement 7d2b0c1e-0000-4000-8000-000000000001");
+    expect(started).toEqual(["story", "watcher rel schedule"]);
+    for (const id of [...held, architect]) expect(limitOf(id)).toBe("sign_in");
+  });
+
+  it("decides a resume by the accounts saved in its run.json", () => {
+    const snapshots = [["claude", { claude: "acc" }], ["broken", { unreadable: true }], ["codex", { codex: "acc" }], ["none", undefined]] as const;
+    const runs = snapshots.map(([name, aiAccounts], i) => {
+      const id = `20261001-12000${i}-cccc`;
+      mkdirSync(join(tmp, "runs", id));
+      writeFileSync(join(tmp, "runs", id, "run.json"), JSON.stringify({ runId: id, flow: "f", flowDef: CLAUDE, repo: tmp, status: "stopped", startedAt: new Date().toISOString(), vars: {}, history: [], totalCostUsd: 0, aiAccounts }));
+      return { id, name };
+    });
+    make({ aiSignIn: { missing: () => true, recheck: () => {} } });
+    for (const { id, name } of runs) s.submit({ kind: "resume", runId: id }, { source: name });
+    expect(started).toEqual(["claude"]);
+    for (const { id } of runs.slice(1)) expect(limitOf(id)).toBe("sign_in");
+  });
+
   it("looks again by itself and starts the held job once the token is there", async () => {
     let missing = true;
     let rechecks = 0;
