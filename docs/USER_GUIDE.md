@@ -633,6 +633,13 @@ Foundry tells it so in its system prompt: read and search files with Read, Glob 
 a git command, run that command alone. A refused shell command in such a step does not count toward the "repeated tool
 denial" problem when it only reads or searches, also when the step failed.
 
+A Claude step whose shell is limited by its Bash rules gets a note in its system prompt that lists the commands its rules
+allow, such as `git status *`, each written as the rule enforces it (`*` stands for any text). The note also says that a
+command outside the list is refused, that every command in a pipe or a chain must match a rule, that file tools cannot
+move or delete a file, and that `git push` and Keychain (`security`) commands are always refused. The list is left out
+when Claude's own sandbox lets Bash through, and when Bash is not one of the step's tools. Over 120 rules, the note says
+how many are not listed.
+
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
   are installed on the computer are allowed. Each call goes through a checked gate (`tools/image-gate.mjs`). The gate
   allows a fixed list of options and paths that stay inside the run's workspace (links are followed). It refuses

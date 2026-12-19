@@ -6,6 +6,7 @@ import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 
+// test-budget: two flow runs with the fake claude; importing the engine alone takes most of the time on a loaded machine.
 // Wiring: the arguments the (fake) claude CLI process really gets, for each step of a flow.
 const NOTE = "you have no shell of your own";
 let dir: string;
@@ -54,5 +55,32 @@ steps:
     const calls = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => parseArgs(line));
     expect(calls.map((a) => valueOf(a, "--append-system-prompt").includes(NOTE))).toEqual([true, false, false]);
     expect(calls.map((a) => valueOf(a, "--allowedTools").includes("Bash("))).toEqual([false, false, true]);
+  });
+
+  it("lists each session's own shell rules, also when it resumes", async () => {
+    const signedIn = join(dir, "signed-in-2");
+    const argsFile = join(dir, "args-2.jsonl");
+    const repo = join(dir, "repo-2");
+    mkdirSync(repo);
+    writeFileSync(join(repo, "package.json"), JSON.stringify({ scripts: { build: "true", test: "true" } }));
+    writeFileSync(signedIn, "1");
+    vi.stubEnv("FAKE_CLAUDE_AUTH_FILE", signedIn);
+    vi.stubEnv("FAKE_CLAUDE_ARGS_FILE", argsFile);
+    const flow = parseFlow(`
+name: t
+workspace: inplace
+defaults: {allowed_tools: [Read, Edit, "Bash(tail *)"]}
+steps:
+  - {id: d, type: claude, prompt: build, permission_mode: acceptEdits, allowed_tools: [Read, Edit, "Bash(make *)"], allow_commands: [project_scripts]}
+  - {id: e, type: claude, prompt: fix, permission_mode: acceptEdits, resume: d, allowed_tools: [Read, Edit, "Bash(cargo *)"]}
+  - {id: f, type: claude, prompt: more, permission_mode: acceptEdits}
+`);
+    const s = await runFlow(flow, { task: "t", repo, runsDir: join(dir, "runs"), claudeBin: resolve("tests/fixtures/fake-claude.mjs"), config: ConfigSchema.parse({ protected_branches: [] }) });
+    expect(s.status, s.reason).toBe("succeeded");
+    const calls = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => parseArgs(line));
+    const notes = calls.map((a) => valueOf(a, "--append-system-prompt"));
+    expect(calls.map((a) => a.includes("--resume"))).toEqual([false, true, false]);
+    const listed = (note: string) => ["`make *`", "`npm run build`", "`cargo *`", "`tail *`"].filter((p) => note.includes(p));
+    expect(notes.map((n) => listed(n))).toEqual([["`make *`", "`npm run build`"], ["`cargo *`"], ["`tail *`"]]);
   });
 });
