@@ -70,11 +70,13 @@ import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
+import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, type HealedBy } from "../monitor/healing.js";
+import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
 import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
-import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
+import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, runUpdatedAt, STOPPED_CANCEL_REASON,taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
@@ -192,6 +194,8 @@ export interface ResumeOptions extends CommonOptions {
   envRestart?: boolean;
   /** The one retry after the container service came back (#1600): refused when the run is no longer due for it. */
   dependencyRetry?: boolean;
+  /** Who started this resume, when the job knows it better than the actor does (#1568). */
+  healer?: HealedBy;
 }
 
 export function newRunId(now = new Date()): string {
@@ -274,8 +278,12 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
   const aiAccounts = aiAccountIdsOf(owner);
+  const startedAt = new Date().toISOString();
+  // a new run of a story goes on with the open failure of an earlier one (#1568)
+  const healing = opts.localTest || opts.evalRun ? undefined : healingForNewRun(opts.runsDir, { flow: flow.name, githubRepo: vars.github_repo, issue: vars.issue }, { at: startedAt, by: opts.envRestarts ? "rule" : "owner" });
   const summary: RunSummary = {
     runId,
+    ...(healing ? { healing } : {}),
     autonomy: autonomy.autonomy,
     pathsTracked: true,
     testRecording: 1,
@@ -288,7 +296,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     repo: opts.repo,
     status: "running",
     runDir,
-    startedAt: new Date().toISOString(),
+    startedAt,
     totalCostUsd: 0,
     history: [],
     state: { next: null, steps: {}, visits: {} },
@@ -496,6 +504,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // a step kept in the run container is picked up only by the resume of a run that a restart interrupted, or that its server stopped
   // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
   if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
+  recordResume(opts, summary); // before the status below replaces the stored one
   Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
@@ -523,9 +532,18 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   if (retryOver) {
     // the last retry went to another run of the story: this one fails as it would without retries
     summary.retryStep = undefined;
-    return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "" });
+    return finish(summary, opts, config, { outcome: "failed", reason: `step "${retryOver.step}" failed: timed out`, next: summary.state.next, lastOutput: "", problem: { cause: "time-limit", step: retryOver.step } });
   }
   return drive(summary, opts, config, { startAt: cloneFrom ?? from, decision });
+}
+
+/** The healing record of a resume (#1568): an interruption nobody saved yet, then who started the run again. Saved with the resumed run. */
+function recordResume(opts: ResumeOptions, summary: RunSummary): void {
+  const at = new Date().toISOString();
+  let healing = healingBeforeResume(opts.runsDir, summary, at);
+  if (summary.status === "running") healing = noteFailure(healing, { cause: "interrupted", at: runUpdatedAt(summary.runDir) ?? at, runId: summary.runId });
+  healing = noteStart(healing, { at, by: healerOfResume({ decision: !!opts.decision, healer: opts.healer, envRestart: !!opts.envRestart || !!opts.dependencyRetry, person: isPersonActor(opts.actor) }) });
+  if (healing) summary.healing = healing;
 }
 
 /** The log of a run: redacted, in the live log and to the caller. A driver that lost its lock writes no more to the run. */
@@ -754,7 +772,7 @@ async function drive(
   const skillStop = resume ? recheckRunSkills(summary, config, resume.startAt, log) : startRunSkills(summary, config, log);
   // where a stop before the first step of this start or resume goes on
   const stopNext = (): string => resume?.startAt ?? summary.flowDef!.steps.find((s) => !s.jump_only)?.id ?? summary.flowDef!.steps[0]!.id;
-  if (skillStop) return finish(summary, opts, config, { outcome: "stopped", reason: skillStop, next: stopNext(), lastOutput: "" });
+  if (skillStop) return finish(summary, opts, config, { outcome: "stopped", reason: skillStop, next: stopNext(), lastOutput: "", problem: { cause: "skills" } });
   // the read-only copies of the reference repositories (#878), made again at every start and resume
   if (summary.referenceRepos) {
     await prepareReferences(summary, config, { log, policy, signal: opts.signal, hold: referenceHold(sandbox === "on" ? "on" : "off", summary.owner), container: inContainer });
@@ -1018,6 +1036,8 @@ async function finish(summary: RunSummary, opts: CommonOptions, config: Config, 
   if (r.outcome !== "waiting") summary.waiting = undefined;
   summary.stepStartedAt = undefined;
   summary.finishedAt = new Date().toISOString();
+  const healing = healingAtEnd(healingOf(summary.healing), r, { at: summary.finishedAt, runId: summary.runId, interrupted: r.reason === RESTART_INTERRUPTED });
+  if (healing) summary.healing = healing;
   // The real outcome is saved first: a crash during the model call must not lose it.
   saveRun(summary);
   // what the tests of this run changed on this computer, counted per repository (never throws)
@@ -1176,7 +1196,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
 
     const visit = (visits[step.id] = (visits[step.id] ?? 0) + 1);
     const maxVisits = step.max_visits ?? flow.defaults.max_visits ?? DEFAULT_MAX_VISITS;
-    if (visit > maxVisits) return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" exceeded max_visits (${maxVisits})`, ...here() };
+    if (visit > maxVisits) return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" exceeded max_visits (${maxVisits})`, ...here(), problem: { cause: "loop-limit", step: scope.prefix + step.id } };
     if (top && step.type !== "shell" && step.type !== "approval") {
       if (engine.container) {
         await contextBeforeStepInContainer(engine);
@@ -1311,8 +1331,12 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       visits[step.id] = visit - 1;
       setNext(step.id);
       const reason = res.error ?? res.refusedCommand;
-      if (!top) engine.nestedStop ??= reason;
-      return { outcome: "stopped", reason, next: step.id, lastOutput };
+      const problem = { cause: "refused-command" as const, step: scope.prefix + step.id };
+      if (!top) {
+        if (engine.nestedStop === undefined) engine.nestedProblem = problem;
+        engine.nestedStop ??= reason;
+      }
+      return { outcome: "stopped", reason, next: step.id, lastOutput, problem };
     }
     if (engine.signal?.aborted) return { outcome: "cancelled", reason: stopReason(`cancelled during step "${step.id}"`), ...here() };
     if (engine.depsFailed !== undefined) {
@@ -1328,10 +1352,14 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       // top loop clears it, so the parent of a sub-flow never sees an ordinary failure (on_failure is not followed)
       summary.shellRetry = shellRetryBefore;
       const reason = engine.nestedStop;
-      if (top) engine.nestedStop = undefined;
+      const problem = engine.nestedProblem;
+      if (top) {
+        engine.nestedStop = undefined;
+        engine.nestedProblem = undefined;
+      }
       visits[step.id] = visit - 1;
       setNext(step.id);
-      return { outcome: "stopped", reason, next: step.id, lastOutput };
+      return { outcome: "stopped", reason, next: step.id, lastOutput, ...(problem ? { problem } : {}) };
     }
 
     if (!res.ok) {
@@ -1384,7 +1412,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     if (skillStop && target === "end") {
       // the gate ends the flow: stop at the gate itself, so a resume runs it again and checks the skills again
       setNext(step.id);
-      return { outcome: "stopped", reason: skillStop, ...here() };
+      return { outcome: "stopped", reason: skillStop, ...here(), problem: { cause: "skills" } };
     }
     if (target === "end") return { outcome: "succeeded", next: null, lastOutput };
     if (target === "fail") {
@@ -1407,7 +1435,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         setNext(entry.next);
         summary.retryStep = entry.retryStep ?? (step.id === "claim_areas" ? summary.retryStep : undefined);
         engine.log(`■ ${reason}`);
-        return { outcome: "stopped", reason, ...here() };
+        return { outcome: "stopped", reason, ...here(), problem: { cause: "time-limit", step: step.id } };
       }
       // The retries are used up: a further time-out of `implement` goes to the planner to be split (if the flow can take it).
       const handover = timeLimitHandover({ ...asked, stepId: step.id, flow, coded: () => timeLimitsUsed(summary, listRunBriefs(runsDir), step.id) + (summary.timeoutHandovers ?? 0) });
@@ -1424,13 +1452,15 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
     if (target === "stop") {
       if (top) summary.state.next = resumePoint(step, scope, engine);
-      return { outcome: "stopped", reason: `stopped at step "${scope.prefix}${step.id}" — needs attention`, ...here() };
+      // a failed step that its own `on_failure: stop` ends is a failure in the record; a planned stop (the step succeeded) is not (#1568)
+      const failure = res.ok ? undefined : failureOf({ outcome: "failed", ...(res.envFailed ? { envFailed: true } : {}), failedStep: identity }, false);
+      return { outcome: "stopped", reason: `stopped at step "${scope.prefix}${step.id}" — needs attention`, ...here(), ...(failure ? { problem: failure } : {}) };
     }
     idx = target === "next" ? sequential(idx + 1) : indexOf.get(target)!;
     setNext(steps[idx]?.id ?? null);
     if (skillStop) {
       if (!steps[idx] || carryStop) setNext(step.id); // a carry stop runs the check again on resume
-      return { outcome: "stopped", reason: skillStop, ...here() };
+      return { outcome: "stopped", reason: skillStop, ...here(), problem: { cause: "skills" } };
     }
     engine.save();
   }

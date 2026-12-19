@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { addQuestion, getConversation } from "../src/help/store.js";
+import { addQuestion, getConversation, helpPath, holdSpend, readHolds } from "../src/help/store.js";
 import { readStats, statsPath } from "../src/help/telemetry.js";
 import { helpSweeper, rolloutStage } from "../src/server/api-help.js";
 
@@ -52,6 +52,20 @@ describe("a restart", () => {
     sweep();
     helpSweeper(() => {})();
     expect(readStats()[0]!.failed).toEqual({ interrupted: 1 });
+  });
+
+  it("leaves a live turn and its hold alone when the first try to recover failed", () => {
+    writeFileSync(helpPath(), "not json");
+    const live = new Set<string>();
+    const sweep = helpSweeper(() => {}, undefined, () => live);
+    sweep();
+    rmSync(helpPath());
+    const turn = addQuestion(OWNER, { question: "Live?" });
+    live.add(turn.reply.id);
+    holdSpend(OWNER, turn.reply.id, 0.5);
+    sweep();
+    expect(getConversation(OWNER, turn.conversation.id).messages[1]!.status).toBe("pending");
+    expect(readHolds()).toHaveLength(1);
   });
 
   it("does not end a live turn at the next sweep when the statistics are broken", () => {

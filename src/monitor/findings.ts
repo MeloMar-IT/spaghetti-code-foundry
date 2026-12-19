@@ -182,8 +182,8 @@ export interface Finding extends FindingInput {
   skipped?: string[];
   /**
    * The fix failed: runs of its bug stories ended as failed. `at` is when the newest of them finished. `runs` names the
-   * counted finishes, so a run that can only be read later still counts, once. Every finish up to `from` is counted; a
-   * record with neither is from an older version and means `from` = `at`.
+   * counted finishes, with no limit, so a run that can only be read later still counts, once. Every finish up to `from` is
+   * counted; a record with neither is from an older version (or had a malformed list) and means `from` = `at`.
    */
   fixFailed?: { count: number; at: string; from?: string; runs?: { run: string; at: string }[] };
   /** First seen during the quiet time after a restart: it does not count for the circuit breaker. */
@@ -233,11 +233,6 @@ export function evidenceLines(e: Evidence | undefined): string[] {
 }
 
 export const MAX_EARLIER = 10;
-/**
- * At most this many counted runs are kept in `fixFailed.runs`. A longer list is not kept (the record is read as one of an
- * older version), so a run that is read later can only count by its time.
- */
-export const MAX_COUNTED_RUNS = 1000;
 
 export const GONE_AFTER_MS = 24 * 3_600_000;
 export const PRUNE_AFTER_MS = 30 * 86_400_000;
@@ -436,8 +431,10 @@ function tidyInvestigation(v: unknown): FindingInvestigation | undefined {
 }
 
 function tidyFixFailed({ count, at, from, runs }: NonNullable<Finding["fixFailed"]>): NonNullable<Finding["fixFailed"]> {
-  const named = Array.isArray(runs) && runs.length <= MAX_COUNTED_RUNS && runs.every((r) => !!r && typeof r === "object" && typeof r.run === "string" && isTime(r.at));
-  return { count, at, ...(isTime(from) ? { from } : {}), ...(named ? { runs: runs.map((r) => ({ run: r.run, at: r.at })) } : {}) };
+  const named = Array.isArray(runs) && runs.every((r) => !!r && typeof r === "object" && typeof r.run === "string" && isTime(r.at));
+  // A malformed list takes `from` with it: with `from` alone, the runs counted after it would count again.
+  const broken = runs !== undefined && !named;
+  return { count, at, ...(isTime(from) && !broken ? { from } : {}), ...(named ? { runs: runs.map((r) => ({ run: r.run, at: r.at })) } : {}) };
 }
 
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */

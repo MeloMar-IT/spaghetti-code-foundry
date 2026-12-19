@@ -27,6 +27,8 @@ const view = (over: object = {}) => ({
     { spec: "sonnet", label: "Claude Sonnet", agent: "claude", ...ok },
     { spec: "opus", label: "Claude Opus", agent: "claude", ...ok },
     { spec: "codex", label: "Codex (ChatGPT)", agent: "codex", ready: false, state: "signed-out", detail: "Codex is not signed in" },
+    { spec: "api:anthropic:m", label: "Claude API: m (no command-line tool)", agent: "claude", via: "api", note: "sent to Anthropic", ...ok },
+    { spec: "api:openai:m", label: "OpenAI API: m (no command-line tool)", agent: "codex", via: "api", note: "sent to OpenAI", ready: false, state: "signed-out", detail: "set TEST_KEY and restart the server" },
   ],
   ...over,
 });
@@ -98,6 +100,22 @@ describe("the card on the Models page", () => {
     button(card, "Save")!.click();
     expect(toastText()).toContain("Nothing changed");
     expect(calls.filter((c) => c.method === "PUT")).toEqual([]);
+  });
+
+  it("offers API choices to the reviewer only, and shows the note of the picked one", async () => {
+    const card = await loaded(roles());
+    const values = (name: string) => options(select(card, name)).map((o) => o.value);
+    expect(values("reviewer")).toContain("api:anthropic:m");
+    expect(values("coder").filter((v) => v.startsWith("api:"))).toEqual([]);
+    const note = () => walk(card).find((e) => e.attrs["data-role-note"] === "reviewer")!;
+    change(select(card, "reviewer"), "api:anthropic:m");
+    expect(note().textContent).toContain("sent to Anthropic");
+    change(select(card, "reviewer"), "sonnet");
+    expect(note().textContent).toBe("");
+    for (const label of walk(card).filter((e) => e.tag === "label")) expect(walk(label).some((e) => e.tag === "select")).toBe(true);
+    const openai = options(select(card, "reviewer")).find((o) => o.value === "api:openai:m")!;
+    expect(openai.attrs.disabled).toBeDefined();
+    expect(openai.textContent).toContain("no API key");
   });
 
   it("disables a choice that is not ready and says why in its text", async () => {

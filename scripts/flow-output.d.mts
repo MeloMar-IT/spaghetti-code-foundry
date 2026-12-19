@@ -12,9 +12,11 @@ export interface OutputIo {
 export const TEMP_RE: RegExp;
 export const PACK_LOCK: string;
 export function packProblem(root: string, io?: OutputIo): string | undefined;
-export function packOwner(parent?: number, ps?: (pid: number) => { ppid: number; command: string }): number | undefined;
-export function startPack(root: string, io?: OutputIo, owner?: number): string | undefined;
-export function endPack(root: string, io?: OutputIo, owner?: number): string | undefined;
+export const NO_ANSWER: "no-answer";
+export type PackOwnerAnswer = number | undefined | typeof NO_ANSWER;
+export function packOwner(parent?: number, ps?: (pid: number) => { ppid: number; command: string }, tries?: number, wait?: (ms: number) => void): PackOwnerAnswer;
+export function startPack(root: string, io?: OutputIo, owner?: PackOwnerAnswer, mine?: () => number[]): string | undefined;
+export function endPack(root: string, io?: OutputIo, owner?: PackOwnerAnswer, mine?: () => number[]): string | undefined;
 export const MARKER: string;
 export const realIo: OutputIo;
 export function tempPathOf(path: string, pid: number): string;

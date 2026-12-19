@@ -606,7 +606,26 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
       let moved = false;
       // the last probe that could not read HEAD, the branch or the tree (only a confirmed detached HEAD ends the recovery: see below)
       let unreadableProbe: string | undefined;
+      let resetError = ""; // set once a reset reported a failure
+      // A reset can report a failure (a timeout) after it moved the checkout: clean at `from` on main counts as done. An unreadable
+      // checkout after it is a failed try, not a change. Undefined: not at `from`, so the check against `to` decides.
+      const landed = async (): Promise<StepResult | undefined> => {
+        if (!resetError) return undefined;
+        const at = await checkoutState(dir, from, run);
+        if (at.state === "same") {
+          unreadableProbe = undefined;
+          o.log(`the reset to ${short(from)} reported a failure, but the checkout is at ${short(from)}, so going back goes on: ${gitErrorLine(resetError, hidden)}`);
+          return { ok: true, output: "" };
+        }
+        if (at.state === "unknown" && !at.detached) {
+          unreadableProbe = at.failed;
+          return { ok: false, output: at.failed };
+        }
+        return undefined;
+      };
       const reset = await runWithTries(async () => {
+        const early = await landed();
+        if (early) return early;
         // the checkout may have changed during the wait: look again before every try
         const probe = await checkoutState(dir, to, run);
         if (probe.state === "changed") {
@@ -620,7 +639,9 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
         }
         unreadableProbe = undefined;
         const r = await run(dir, ["reset", "--hard", "--quiet", from]);
-        return { ok: r.ok, output: r.ok ? r.out : `git reset --hard failed: ${r.out}` };
+        if (r.ok) return { ok: true, output: r.out };
+        resetError = `git reset --hard failed: ${r.out}`;
+        return (await landed()) ?? { ok: false, output: resetError };
       }, { what: `the reset to ${short(from)}`, log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped });
       if (!reset.ok && o.stopped?.()) return false; // stopped while trying: `pending.phase` stays "apply"; the next start goes back
       // every try of the checks failed to read the checkout: no change is confirmed, so the record stays

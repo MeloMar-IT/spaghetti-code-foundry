@@ -164,7 +164,7 @@ describe("acting alone", () => {
     expect(repairs()).toEqual([expect.objectContaining({ repair: "self-heal-action", class: "auto", where: "run res-1", result: "done" })]);
   });
 
-  it("shows what it did in the status comment and keeps the fields of the old record", async () => {
+  it("shows what it did in the status comment and keeps the fields of the record", async () => {
     const n = await storyRun("show-1");
     await healer({ action: "resume-run" }).check();
     expect(act()).toMatchObject({ name: "resume-run", result: "queued" });
@@ -177,7 +177,7 @@ describe("acting alone", () => {
     expect(body).toContain("The Foundry looked into the failure by itself. It resumed the run.");
     expect(body).toContain("```\nCause: The service was away.\n```");
     const file = JSON.parse(readFileSync(healPath(), "utf8")) as { entries: Record<string, unknown>[] };
-    expect(Object.keys(file.entries[0]!).sort((a, b) => a.localeCompare(b))).toEqual(["at", "audited", "cause", "confirmed", "costUsd", "fingerprint", "key", "result", "run", "step"]);
+    expect(Object.keys(file.entries[0]!).sort((a, b) => a.localeCompare(b))).toEqual(["at", "audited", "cause", "confirmed", "costUsd", "fingerprint", "key", "result", "run", "spentAt", "step"]);
   });
 
   it("posts a hint signed by self-healing and removes the failed label", async () => {

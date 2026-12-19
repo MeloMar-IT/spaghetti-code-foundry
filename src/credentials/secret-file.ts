@@ -4,7 +4,7 @@
 import { createCipheriv, createDecipheriv, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { authLockHeld, dataHome, readJsonFile, writeJsonFile } from "../auth/store.js";
+import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import { registerFileBackend } from "./keychain.js";
 import { KeyError, NO_KEY_HELP, findMasterKeys, originText, type KeySourceOptions, type MasterKey } from "./key-source.js";
 
@@ -194,11 +194,17 @@ export function checkSecretFile(o: KeySourceOptions = {}): FileCheck {
   return { ok: true, lines: [...lines, `secret file: ${v.items.length} item(s) can be decrypted`] };
 }
 
+/**
+ * A change that comes through keychain.ts takes the auth lock itself when its caller does not hold it: the calls that do
+ * not block (`addItemAsync`, `deleteItemAsync`) run outside the lock, because the Keychain tool is slow (#1623).
+ */
+const underLock = <T>(change: () => T): T => (authLockHeld() ? change() : withAuthLock(change, undefined, () => {})); // a lock left behind: the change is done
+
 // keychain.ts reaches this file through this registration (it does not import it)
 registerFileBackend({
   has: fileHas,
   find: (service, account) => fileFind(service, account),
-  add: (service, account, value) => fileAdd(service, account, value),
-  remove: fileRemove,
+  add: (service, account, value) => underLock(() => fileAdd(service, account, value)),
+  remove: (service, account) => underLock(() => fileRemove(service, account)),
   accounts: fileAccounts,
 });

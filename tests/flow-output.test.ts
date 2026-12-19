@@ -2,10 +2,12 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { commitOutputs as commitWithLock, endPack,leftoverTemps, MARKER, PACK_LOCK, packOwner, packProblem, realIo, startPack, tempPathOf, unfinished, type FlowOutput, type OutputIo } from "../scripts/flow-output.mjs";
+import { commitOutputs as commitWithLock, endPack,leftoverTemps, MARKER, NO_ANSWER, PACK_LOCK, packOwner, packProblem, realIo, startPack, tempPathOf, unfinished, type FlowOutput, type OutputIo } from "../scripts/flow-output.mjs";
+import { commitOutputs as oldCommit } from "./fixtures/flow-output-before-1613.mjs";
 import { IncompleteGenerationError, INCOMPLETE_MARKER,listFlows, loadFlow, readFlowText } from "../src/flow/load.js";
 
 const PID = 4242;
+const noWait = () => {};
 const text = (name: string, extra = "") => `name: ${name}\nsteps:\n  - {id: a, type: shell, run: 'true'}\n${extra}`;
 
 let tmp: string;
@@ -221,6 +223,8 @@ describe("the pack lock", () => {
   const OWNER = 111;
   const held = (owner: number) => writeFileSync(lockPath(), JSON.stringify({ owner, at: new Date().toISOString() }));
   const alive: OutputIo = { ...realIo, alive: () => true };
+  const hold = (pid: number) => join(dirs[0]!, `.generation-lock-${pid}`);
+  const holds = () => readdirSync(dirs[0]!).filter((n) => n.startsWith(".generation-lock-"));
 
   it("is held from the start of a pack to its end, and only by one pack", () => {
     expect(startPack(tmp, realIo, OWNER)).toBeUndefined();
@@ -252,8 +256,10 @@ describe("the pack lock", () => {
 
   it("is ignored by a generator, but not removed, when its process is gone", () => {
     held(OWNER);
+    writeFileSync(hold(OWNER), "");
     expect(commitOutputs(outputs, { ...realIo, alive: () => false }, PID).written).toHaveLength(3);
     expect(readdirSync(tmp)).toContain(PACK_LOCK);
+    expect(holds()).toEqual([]);
     expect(startPack(tmp, realIo, OWNER + 1)).toContain("if none runs, delete");
   });
 
@@ -270,6 +276,7 @@ describe("the pack lock", () => {
     writeFileSync(join(dirs[0]!, file), "");
     expect(startPack(tmp, alive, OWNER)).toContain(problem);
     expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(readdirSync(dirs[0]!)).toEqual([file]);
   });
 
   it("fails the end of a pack that left an unfinished generation", () => {
@@ -279,10 +286,106 @@ describe("the pack lock", () => {
   });
 
   it("fails the end of a pack whose lock was removed or replaced, and keeps the other pack's lock", () => {
+    writeFileSync(hold(0), "");
     expect(endPack(tmp, realIo, OWNER)).toContain("make it again");
+    expect(holds()).toEqual([]);
     held(OWNER + 1);
+    writeFileSync(hold(OWNER), "");
+    writeFileSync(hold(OWNER + 1), "");
     expect(endPack(tmp, realIo, OWNER)).toContain("belongs to another package");
     expect(readdirSync(tmp)).toContain(PACK_LOCK);
+    expect(holds()).toEqual([`.generation-lock-${OWNER + 1}`]);
+  });
+
+  it("holds a generation lock of its own in each pack folder that exists", () => {
+    expect(startPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(holds()).toEqual([`.generation-lock-${OWNER}`]);
+    expect(endPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(holds()).toEqual([]);
+  });
+
+  it.each([
+    ["its npm process", OWNER],
+    ["0, when the owner cannot be told", undefined],
+  ])("keeps a generator of the previous version out with a lock named after %s", (_, owner) => {
+    expect(startPack(tmp, realIo, owner)).toBeUndefined();
+    fill();
+    expect(() => oldCommit(outputs, alive, PID)).toThrow(`another run is writing the flows (process ${owner ?? 0})`);
+    expect(oldFlows()).toEqual(["a", "b", "c"]);
+    expect(endPack(tmp, realIo, owner)).toBeUndefined();
+    expect(oldCommit(outputs, alive, PID).written).toHaveLength(3);
+  });
+
+  it("keeps the previous version out without an owner also with the real process check", () => {
+    startPack(tmp, realIo, undefined);
+    fill();
+    expect(() => oldCommit(outputs, realIo, PID)).toThrow("(process 0)");
+  });
+
+  it.each([OWNER, undefined])("gives the pack's reason to a new generator that meets its generation lock (owner %s)", (owner) => {
+    startPack(tmp, realIo, owner);
+    expect(() => commitOutputs(outputs, alive, PID)).toThrow("a package is being made");
+  });
+
+  it.each([1, 2])("leaves no generation lock when number %i is created and cannot be written", (nth) => {
+    const second = join(tmp, "tests", "fixtures", "flows");
+    mkdirSync(second, { recursive: true });
+    fill();
+    let written = 0;
+    const full: OutputIo = {
+      ...realIo,
+      writeFile: (path, t) => {
+        if (path.includes(".generation-lock-") && ++written === nth) {
+          writeFileSync(path, "");
+          throw Object.assign(new Error("simulated"), { code: "ENOSPC" });
+        }
+        realIo.writeFile(path, t);
+      },
+    };
+    expect(startPack(tmp, full, OWNER)).toContain("could not take the pack lock (ENOSPC)");
+    expect(holds()).toEqual([]);
+    expect(readdirSync(second)).toEqual([]);
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(oldFlows()).toEqual(["a", "b", "c"]);
+  });
+
+  it("refuses cleanly when prepack gets no answer from ps", () => {
+    expect(startPack(tmp, realIo, NO_ANSWER)).toContain("pack again");
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(holds()).toEqual([]);
+  });
+
+  // [what, prepack's answer, the processes above prepack, postpack's answer, the processes above postpack]
+  it.each([
+    ["ps does not answer in postpack", OWNER, [], NO_ANSWER, [OWNER]],
+    ["ps is missing in postpack, npm's shell between", OWNER, [], undefined, [55, OWNER]],
+    ["ps is missing in prepack", undefined, [OWNER], OWNER, []],
+    ["ps is missing in prepack, npm's shell between", undefined, [55, OWNER], OWNER, []],
+    ["ps does not answer in postpack after none in prepack", undefined, [OWNER], NO_ANSWER, [OWNER]],
+  ] as const)("passes a healthy pack when %s", (_, first, above, then, aboveThen) => {
+    expect(startPack(tmp, realIo, first, () => [...above])).toBeUndefined();
+    expect(endPack(tmp, realIo, then, () => [...aboveThen])).toBeUndefined();
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(holds()).toEqual([]);
+  });
+
+  it("keeps the lock when the npm shell is retained and neither ps nor /proc can name npm (macOS)", () => {
+    // npm runs each hook in its own shell, so the shell of postpack is not the one of prepack. Without ps, npm's pid
+    // cannot be read back, so the recorded owner is not confirmed; the lock is kept rather than trusting a live pid.
+    expect(startPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(endPack(tmp, realIo, NO_ANSWER, () => [4002])).toContain("belongs to another package");
+    expect(readdirSync(tmp)).toContain(PACK_LOCK);
+  });
+
+  it.each([
+    ["ps does not answer and the lock names a live process that is not above this one", JSON.stringify({ owner: OWNER + 1, at: "x" }), NO_ANSWER],
+    ["there is no ps and the lock names another process", JSON.stringify({ owner: OWNER + 1, at: "x" }), undefined],
+    ["the new lock has no owner and other processes above it", JSON.stringify({ near: [OWNER + 1], at: "x" }), OWNER],
+    ["the new lock is not written yet", "", undefined],
+  ] as const)("rejects a replaced lock when %s", (_, content, owner) => {
+    writeFileSync(lockPath(), content);
+    expect(endPack(tmp, alive, owner, () => [OWNER])).toContain("belongs to another package");
+    expect(readFileSync(lockPath(), "utf8")).toBe(content);
   });
 });
 
@@ -298,8 +401,36 @@ describe("packOwner", () => {
     expect(packOwner(20, tree({ 20: [10, "sh -c node x.mjs"], 10: [1, "npm publish"] }))).toBe(10);
   });
 
-  it("is unknown without npm or without an answer from the system", () => {
+  it("is unknown without npm", () => {
     expect(packOwner(20, tree({ 20: [10, "sh -c x"], 10: [1, "zsh"] }))).toBeUndefined();
-    expect(packOwner(99, tree({}))).toBeUndefined();
+  });
+
+  /** A ps that fails `failures` times with `error` before it answers, and counts its calls. */
+  const flaky = (failures: number, error: object = new Error("busy")) => {
+    const calls = { ps: 0, wait: 0 };
+    const answer = tree({ 10: [1, "npm pack"] });
+    const ps = (pid: number) => {
+      if (++calls.ps <= failures) throw error;
+      return answer(pid);
+    };
+    return { calls, ps, wait: () => void calls.wait++ };
+  };
+
+  it("tries again after a passing failure", () => {
+    const { calls, ps } = flaky(1);
+    expect(packOwner(10, ps, 3, noWait)).toBe(10);
+    expect(calls.ps).toBe(2);
+  });
+
+  it("gives up after a bounded number of tries", () => {
+    const { calls, ps, wait } = flaky(Infinity);
+    expect(packOwner(10, ps, 3, wait)).toBe(NO_ANSWER);
+    expect(calls).toEqual({ ps: 3, wait: 2 });
+  });
+
+  it("is unknown without ps, at once", () => {
+    const { calls, ps } = flaky(Infinity, { code: "ENOENT" });
+    expect(packOwner(10, ps, 3, noWait)).toBeUndefined();
+    expect(calls.ps).toBe(1);
   });
 });

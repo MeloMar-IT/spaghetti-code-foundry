@@ -271,8 +271,12 @@ function usageView(ctx: ApiContext) {
   };
 }
 
-/** The start and the timer: marks turns a stopped server left behind as interrupted (first call only) and applies the retention policy. Never throws; a problem that stays is logged once. */
-export function helpSweeper(log: (msg: string) => void, keepDays?: () => number | undefined): () => void {
+/**
+ * The start and the timer: marks turns a stopped server left behind as interrupted (until that worked once) and applies
+ * the retention policy. `alive` names the replies of this server's own turns: a later try must not end them. Never
+ * throws; a problem that stays is logged once.
+ */
+export function helpSweeper(log: (msg: string) => void, keepDays?: () => number | undefined, alive?: () => ReadonlySet<string>): () => void {
   let told = false;
   let toldStats = false;
   let first = true;
@@ -281,7 +285,7 @@ export function helpSweeper(log: (msg: string) => void, keepDays?: () => number 
       setRetentionDays(keepDays?.());
       let settled = 0;
       if (first) {
-        settled = settleInterrupted();
+        settled = settleInterrupted(alive?.());
         // the start is done once the turns are settled: the statistics must never make a later sweep settle live turns
         first = false;
       }

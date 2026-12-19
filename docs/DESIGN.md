@@ -494,6 +494,14 @@ interrupted during the pack, and removes the lock. The lock has no time limit: i
 made it runs. A generator ignores it only when that process is gone, and on Windows, where the owner cannot be told,
 a leftover lock stays until someone deletes it.
 
+A generator from before `.flow-pack-lock` existed knows only the `.generation-lock-<pid>` files. So `prepack` also
+writes `.generation-lock-<npm pid>` into each flow folder (`flows/` and `tests/fixtures/flows/`), and `postpack`
+removes them again; when the npm process cannot be told, the file is `.generation-lock-0`, which always counts as
+running. The owner is looked up with `ps`, retried up to three times. `postpack` compares the owner with the one that
+`prepack` recorded in the lock, so a failing `ps` in only one hook does not make a healthy pack fail. `postpack` accepts
+a recorded owner that is alive only when it is the hook's parent, or the grandparent on Linux. If neither hook can tell
+the owner, a replacement lock that also has no owner is still accepted, as before.
+
 **Guarded reads.** Every place that runs a flow reads its file through `readFlowText` in `src/flow/load.ts`, which
 refuses a folder whose generation did not finish (`IncompleteGenerationError`). This covers `loadFlow`, the admin run
 start in `src/server/api-runs.ts`, the architect and the gitflow upgrade of a saved run.
@@ -3343,6 +3351,15 @@ refinement flows and `src/server/generate.ts`: no flow, no run folder, no schedu
   tokens. A file without `usage` (the first version) reads as none. The per-turn cap and
   `help.daily_budget_usd` use these rows, not the run budget. `GET /api/help/usage` is the
   administrators' view; `forRole` and `hideNames` keep model, provider, cost and tokens from users.
+- **Holds (#1619).** Before a question's model call, `holdSpend` writes its reservation as an optional `held` list of
+  `help.json`; when the call ends, `settleSpend` adds its cost to the usage row of the day of the end and removes the
+  hold in one write. A hold that is gone is not added again, so a repeated settle is harmless. At start-up,
+  `settleInterrupted` charges the leftover holds to their owner on the day of the recovery. `questionCostInFlight` sums the
+  holds of the day (and the cost of a usage write that failed, kept in memory and tried again by
+  `retryQuestionUsage`); `callCap` subtracts it from the Foundry's daily budget, so parallel questions see each
+  other. An investigation's entry in `help-self-heal.json` has an optional `spentAt`: the day it counts on is that of
+  its last model call. Older versions reject a `help.json` with `held` and a self-heal file with `spentAt`.
+  Tests: `tests/help-question-spend.test.ts`.
 
 Tests: `tests/help-turn.test.ts` (the service with a replaced model call, and the fake agent for
 the arguments) and `tests/help-turn-api.test.ts` (the routes with the fake agent).

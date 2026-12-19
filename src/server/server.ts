@@ -19,7 +19,7 @@ import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
-import { hideAiAccounts } from "../auth/ai-accounts.js";
+import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
@@ -636,6 +636,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     syncStored();
     scheduler.kick();
     void (ctx.services as ServiceSupervisor | undefined)?.update(retired() ? [] : wantedServices);
+    // pending reset mails wait while the install is retired
+    if (!warming && !retired()) void resumeResetMails(ctx, { off: retired });
   };
   const gone = retiredState(process.env.FACTORY_HOME ?? factoryHome());
   if (gone) log(`! this install is ${retiredText(gone)}: nothing starts and the data is read-only (\`scf admin activate\` is the way back)`);
@@ -691,12 +693,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
     stopDependencySweep = dependencySweep.stop;
     kickDependencySweep = () => void dependencySweep.kick();
-    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days));
+    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    // before the clean-up, so it sees the lines a removal that stopped partway left behind
+    resolvePendingAiAudit(ctx.diagLog);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
-    void resumeResetMails(ctx);
+    void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
   else refreshStored(); // only reads

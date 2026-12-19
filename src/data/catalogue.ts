@@ -90,6 +90,8 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "run-images.json", "the run image each repository names as its own, and the base version its last run found", VERSIONED),
   item("state", "controller-changes.json", "the controller's recent changes, for its limits (ids, setting names and times only)", VERSIONED),
   item("essential", "ai-accounts.json", "shared AI accounts (no secret) and which one each account's runs use", { ...PERSONAL, ...VERSIONED }),
+  item("state", "ai-accounts-pending.json", "audit lines of an AI account removal that may not be written yet (ids and kinds only, never a secret)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "ai-accounts-pending.set-aside.*.json", "such a record that was not replayed, because the log shows another removal (ids and kinds only, never a secret)", { ...PERSONAL, ...VERSIONED }),
   item("essential", "app-repos.json", "repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
   item("essential", "services-accounts.json", "the accounts of managed services", { ...PERSONAL, ...VERSIONED }),

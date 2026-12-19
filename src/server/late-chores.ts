@@ -6,6 +6,8 @@ import { DEFAULT_FLOWS, minutesNow, watcherAccount, type WatcherStatus } from ".
 
 /** How long after its time a daily schedule run may wait before it is a problem. */
 export const CHORE_LATE_MS = 60 * 60_000;
+/** How long a schedule run may wait for another schedule run that is working before it is a problem again. */
+export const CHORE_WAIT_SHOWN_MS = 6 * 60 * 60_000;
 const DAY = 86_400_000;
 
 /**
@@ -27,7 +29,7 @@ export function slotTime(day: string, at: string, timeZone?: string): number {
 
 export interface LateChoreInput {
   watchers: (WatcherConfig & { status?: WatcherStatus })[];
-  pending: { runId: string; kind: string; source?: string; enqueuedAt: string; choreDay?: string; waitingFor?: string; limit?: string }[];
+  pending: { runId: string; kind: string; source?: string; enqueuedAt: string; choreDay?: string; waitingFor?: string; limit?: string; capped?: boolean; choreHeld?: boolean }[];
   active: { runId: string; source?: string; choreDay?: string }[];
   briefs: () => Pick<RunBrief, "runId" | "source" | "startedAt" | "choreDay">[];
   concurrency: number;
@@ -41,7 +43,8 @@ export interface LateChoreInput {
 const dayBefore = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) - DAY).toISOString().slice(0, 10);
 
 /**
- * The daily schedule runs that have not started an hour after their time, one record each. Pure: the caller passes in
+ * The daily schedule runs that have not started an hour after their time, one record each. A queued run that only waits
+ * for another schedule run that is working is left out for CHORE_WAIT_SHOWN_MS. Pure: the caller passes in
  * everything. A watcher with bad data (time zone, day) gives no record; the others still do.
  */
 export function lateChores(i: LateChoreInput): NextStep[] {
@@ -71,13 +74,21 @@ export function lateChores(i: LateChoreInput): NextStep[] {
     const job = i.pending.find((p) => p.kind === "run" && choreWatcherOf(p.source) === w.id);
     if (job) {
       const day = job.choreDay ?? minutesNow(zone, new Date(job.enqueuedAt)).day;
-      if (now - slotTime(day, at, zone) < CHORE_LATE_MS) return undefined;
+      const slot = slotTime(day, at, zone);
+      if (now - slot < CHORE_LATE_MS) return undefined;
       if (i.waitsToRestart) return record(w, "restart", job.runId);
       if (i.concurrency < 1) return record(w, "no_runs", job.runId);
-      if (job.waitingFor) return record(w, "other_run", job.runId, job.waitingFor);
       if (job.limit === "budget") return record(w, "owner_budget", job.runId);
+      // Quiet while the working schedule run is all it waits for: no other hold (a limit, a cap, the budget), and not for too long.
+      const queuedAt = Date.parse(job.enqueuedAt);
+      const waitedLong = now - (Number.isNaN(queuedAt) ? slot : Math.max(slot, queuedAt)) > CHORE_WAIT_SHOWN_MS;
+      const quiet = !waitedLong && !job.capped && !job.choreHeld && !job.limit;
+      if (job.waitingFor) {
+        const working = i.active.some((a) => a.runId === job.waitingFor && choreWatcherOf(a.source) !== undefined);
+        return working && quiet ? undefined : record(w, "other_run", job.runId, job.waitingFor);
+      }
       const other = i.active.find((a) => { const id = choreWatcherOf(a.source); return id !== undefined && id !== w.id; });
-      if (other) return record(w, "other_chore", job.runId, other.runId);
+      if (other) return quiet ? undefined : record(w, "other_chore", job.runId, other.runId);
       return record(w, "in_queue", job.runId);
     }
 

@@ -1085,6 +1085,10 @@ const STORY_DEVELOP = {};
     'echo; echo "=== summary ==="',
     '{ [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"',
   ];
+  // Before any change, GitHub's red answer names no test, and a red base needs the names: tools/baseline-tests reads the
+  // JUnit reports of a local run. So the tests run here then (#1650), and this computer's result counts.
+  const GH_RED_HERE = 'if [ "$gh_code" -eq 1 ]; then echo "github tests: failed on GitHub before any change — running the tests here, so the failing tests can be named"; gh_code=2; fi';
+  const redHere = (run) => swap(run, GH_ASK.at(-1), GH_ASK.at(-1) + "\n" + GH_RED_HERE);
   const testsRunFull = [
     CLEAR_TIMES,
     ADD_NEW,
@@ -1270,7 +1274,7 @@ const STORY_DEVELOP = {};
     'export FACTORY_BASE_BRANCH="$base" FACTORY_BASE_SHA="$base_sha" FACTORY_BASE_CLEAN="$base_clean"',
     'node "$FACTORY_TOOLS/baseline-tests" known-red "{{run.dir}}" || { rm -f "{{run.dir}}/tests.log"; exit 1; }',
   ].join("\n");
-  const withBaselineCheck = (run) => BASELINE_CLEAN + "\n" + BASE_FACTS + "\n" + swap(run, '\nexit "$code"', "\n" + baselineCheck + "\n" + BASE_GREEN_LAST + '\nexit "$code"');
+  const withBaselineCheck = (run) => BASELINE_CLEAN + "\n" + BASE_FACTS + "\n" + swap(redHere(run), '\nexit "$code"', "\n" + baselineCheck + "\n" + BASE_GREEN_LAST + '\nexit "$code"');
   // After a change, with a red baseline: the named tests pass and no test that passed before was lost or broke.
   // Used on every full run that gates a push or merge (the report files of this very run are read, never a cache).
   // The old reports go first, so a runner that skips unchanged work (Gradle's UP-TO-DATE) has to write new ones.
@@ -2507,7 +2511,7 @@ const STORY_DEVELOP = {};
     run: 'git checkout -q -B "$FACTORY_VAR_MAIN_BRANCH" "origin/$FACTORY_VAR_MAIN_BRANCH" || { echo "cannot switch to $FACTORY_VAR_MAIN_BRANCH"; exit 1; }\n' +
       BASELINE_CLEAN + '\n' +
       'rm -f "{{run.dir}}/baseline-sha"; git rev-parse HEAD > "{{run.dir}}/baseline-sha.new"\n' +
-      swap(testsRunRetry, 'exit "$code"', baselineCheck + '\nif [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi\n' + BASE_GREEN_LAST + '\nexit "$code"'),
+      swap(redHere(testsRunRetry), 'exit "$code"', baselineCheck + '\nif [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi\n' + BASE_GREEN_LAST + '\nexit "$code"'),
     on_success: "hotfix_branch",
     on_failure: "baseline_failed",
   };
