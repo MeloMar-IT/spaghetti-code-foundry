@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunBrief, type RunSummary } from "../src/engine/state.js";
 import { decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns } from "../src/monitor/breaker.js";
@@ -98,7 +98,7 @@ describe("failedFixes", () => {
 
   it("counts each failed finish once, and names the story", () => {
     const first = failedFixes([f], [brief("r1", "failed", 10)]);
-    expect(first.findings[0]!.fixFailed).toEqual({ count: 1, at: iso(10) });
+    expect(first.findings[0]!.fixFailed).toMatchObject({ count: 1, at: iso(10) });
     expect(first.failed.map((x) => [x.issue, x.count])).toEqual([[12, 1]]);
     const again = failedFixes(first.findings, [brief("r1", "failed", 10)]);
     expect(again.failed).toEqual([]);
@@ -106,7 +106,7 @@ describe("failedFixes", () => {
     const later = failedFixes(first.findings, [brief("r1", "failed", 10), brief("r2", "failed", 20)]);
     expect(later.findings[0]!.fixFailed!.count).toBe(2);
     const resumed = failedFixes(later.findings, [brief("r1", "failed", 10), brief("r2", "failed", 30)]);
-    expect(resumed.findings[0]!.fixFailed).toEqual({ count: 3, at: iso(30) });
+    expect(resumed.findings[0]!.fixFailed).toMatchObject({ count: 3, at: iso(30) });
     const earlier = failedFixes([f], [brief("r3", "failed", 10, "3")]);
     expect(earlier.failed.map((x) => [x.repo, x.issue])).toEqual([[TARGET, 3]]);
   });
@@ -116,7 +116,30 @@ describe("failedFixes", () => {
     expect(only.failed).toEqual([]);
     expect(only.findings[0]).toBe(f);
     const mixed = failedFixes([f], [brief("n1", "failed", 10), brief("r1", "failed", 11), brief("n2", "failed", 12)], new Set(["n1", "n2"]));
-    expect(mixed.findings[0]!.fixFailed).toEqual({ count: 1, at: iso(11) });
+    expect(mixed.findings[0]!.fixFailed).toMatchObject({ count: 1, at: iso(11) });
+  });
+
+  it("counts an older run that shows up after newer ones were counted, once", () => {
+    const newer = failedFixes([f], [brief("r2", "failed", 20)]);
+    const both = [brief("r1", "failed", 10), brief("r2", "failed", 20)];
+    const out = failedFixes(newer.findings, both);
+    expect(out.findings[0]!.fixFailed).toMatchObject({ count: 2, at: iso(20) });
+    expect(failedFixes(out.findings, both).failed).toEqual([]);
+  });
+
+  it("a record of an older version covers everything up to its time", () => {
+    const old = finding("a", { report: story(12), fixFailed: { count: 1, at: iso(20) } });
+    const out = failedFixes([old], [brief("r1", "failed", 10), brief("r2", "failed", 30)]);
+    expect(out.findings[0]!.fixFailed).toEqual({ count: 2, at: iso(30), from: iso(20), runs: [{ run: "r2", at: iso(30) }] });
+  });
+
+  it("an older run that can be read only after more than a thousand newer ones were counted still counts once", () => {
+    const newer = Array.from({ length: 1001 }, (_, i) => brief(`n${i}`, "failed", i + 10));
+    const first = failedFixes([f], newer);
+    expect(first.findings[0]!.fixFailed).toMatchObject({ count: 1001, at: iso(1010) });
+    const back = failedFixes(first.findings, [brief("old", "failed", 5), ...newer]);
+    expect(back.findings[0]!.fixFailed).toMatchObject({ count: 1002, at: iso(1010) });
+    expect(failedFixes(back.findings, [brief("old", "failed", 5), ...newer]).failed).toEqual([]);
   });
 
   it("does not count other statuses, interrupted runs or runs of another story", () => {
@@ -295,7 +318,7 @@ describe("the monitor with the circuit breaker", () => {
     saveFindings(list, file);
     await check(15);
     expect(breakerNow()).toMatchObject({ reason: "failed_fixes", count: 3 });
-    expect(stored()[0]!.fixFailed).toEqual({ count: 3, at: iso(12) });
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 3, at: iso(12) });
     expect(logLines().filter((l) => l.event === "fix-failed")).toHaveLength(1);
     expect(logLines().filter((l) => l.event === "breaker-open")).toHaveLength(2);
   });
@@ -308,7 +331,7 @@ describe("the monitor with the circuit breaker", () => {
     storyRun("failed", 3);
     storyRun("failed", 4);
     await check(10);
-    expect(stored()[0]!.fixFailed).toEqual({ count: 3, at: iso(4) });
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 3, at: iso(4) });
     expect(breakerNow()).toBeUndefined();
     expect(logLines().filter((l) => l.event === "fix-failed").map((l) => l.count)).toEqual([3]);
     expect(repairsSince(0)).toMatchObject([{ repair: "bug-story", result: "failed", where: TARGET, what: "the fix of bug story #12 for restart-loop failed (3 times)" }]);
@@ -332,8 +355,50 @@ describe("the monitor with the circuit breaker", () => {
     storyRun("failed", 12);
     storyRun("failed", 13);
     await check(15);
-    expect(stored()[0]!.fixFailed).toEqual({ count: 3, at: iso(13) });
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 3, at: iso(13) });
     expect(breakerNow()).toMatchObject({ reason: "failed_fixes" });
+  });
+
+  it("counts a run whose file is corrupt for more than four checks once, when it can be read again, also after a restart", async () => {
+    found = [];
+    seedStory();
+    storyRun("failed", 1);
+    storyRun("failed", 2);
+    const runFile = join(runsDir, "run-1", "run.json");
+    const good = readFileSync(runFile, "utf8");
+    writeFileSync(runFile, "{ cut off");
+    for (const min of [10, 11, 12, 13, 14]) await check(min);
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 1, at: iso(2) });
+    writeFileSync(runFile, good);
+    monitor = mk(); // a restart
+    await check(15);
+    await check(16);
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 2, at: iso(2) });
+    expect(logLines().filter((l) => l.event === "fix-failed").map((l) => l.count)).toEqual([1, 2]);
+  });
+
+  it("a listed run that cannot be read for now neither counts nor opens the breaker, and counts once it can", async () => {
+    found = [];
+    seedStory();
+    for (const m of [1, 2, 3]) storyRun("failed", m);
+    const get = Scheduler.prototype.get;
+    let broken = true;
+    const spy = vi.spyOn(Scheduler.prototype, "get").mockImplementation(function (this: Scheduler, id: string) {
+      if (broken && id === "run-1") throw new Error("busy");
+      return get.call(this, id);
+    });
+    try {
+      for (const min of [10, 11, 12, 13, 14]) await check(min);
+      expect(stored()[0]!.fixFailed).toMatchObject({ count: 2, at: iso(3) });
+      expect(breakerNow()).toBeUndefined();
+      broken = false;
+      await check(15);
+      await check(16);
+      expect(stored()[0]!.fixFailed).toMatchObject({ count: 3, at: iso(3) });
+      expect(breakerNow()).toMatchObject({ reason: "failed_fixes" });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("does not open without report_to or while off", async () => {
@@ -403,7 +468,7 @@ describe("the monitor with the circuit breaker", () => {
     saveFindings([finding("a", { report: story(30), earlier: [{ repo: TARGET, issue: 12 }], lastSeen: iso(0) })], file);
     storyRun("failed", 3, "12");
     await check(10);
-    expect(stored()[0]!.fixFailed).toEqual({ count: 1, at: iso(3) });
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 1, at: iso(3) });
     expect(stored()[0]!.earlier).toEqual([{ repo: TARGET, issue: 12 }]);
   });
 });

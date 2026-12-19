@@ -22,7 +22,7 @@ import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusCom
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { failedIndex, failureSummary, isBaselineStop } from "../failure.js";
-import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
+import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, hasLimitSpentNote, limitSpentComment,limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
@@ -263,6 +263,7 @@ const FILE_CHECK_MS = 30_000;
 const OVERRULE_GH_MS = 30_000;
 /** The limit of the label write that corrects a finished run's label while another story holds the lock. */
 const LABEL_FIX_MS = 30_000;
+const NOTE_WRITE_MS = 30_000;
 /** What `correctStatusLabel` did; "possible": a dry look found something to correct. */
 export type LabelCorrection = "done" | "not-done" | "unconfirmed" | "not-needed" | "refused" | "possible";
 
@@ -349,6 +350,12 @@ export class Watcher {
   commentReadMs = 15_000;
   /** Time limit of every label write in an issue's label order (#1255, #1384). */
   labelFixMs = LABEL_FIX_MS;
+  /** How long the write of the used-up usage limit comment may take. */
+  noteWriteMs = NOTE_WRITE_MS;
+  /** Runs whose used-up usage limit comment the issue shows. In memory only: the issue's comments are the record. */
+  private limitNoted = new Set<string>();
+  /** Runs whose used-up usage limit comment is being written: a later check does not write it a second time. */
+  private limitPosting = new Set<string>();
   /** Time all comment reads of one check share. */
   commentBudgetMs = 120_000;
   /** Issues whose comment read used its whole time limit, and until when they are not read again. */
@@ -1147,6 +1154,38 @@ export class Watcher {
       await this.store.comment(n, note);
     } catch (e) {
       this.d.log(`[${this.cfg.id}] ! #${n} note for the retry: ${errorLine((e as Error).message)}`);
+    }
+  }
+
+  /** Did this run stop on a usage limit, with all its retries used up? */
+  private limitSpent(run: RunSummary): boolean {
+    return this.cfg.restart_on_environment_failure && run.status === "stopped" && /usage limit reached/.test(run.reason ?? "") &&
+      !isSignInStop(run.reason) && limitRestart(run, (this.d.now ?? Date.now)()).kind === "spent";
+  }
+
+  /**
+   * The comment after the last retry on a usage limit: written once, and tried again on every check until the issue shows
+   * it. The comments are read first, so a comment GitHub took although the call failed is not written again.
+   */
+  private async noteLimitSpent(n: number, run: RunSummary, read: () => Promise<Comment[] | undefined>, alive: () => void): Promise<void> {
+    const id = run.runId;
+    if (this.limitNoted.has(id) || this.limitPosting.has(id)) return;
+    const comments = await read();
+    alive();
+    // Asked again: another check may have started the write while this one read.
+    if (!comments || this.limitPosting.has(id)) return;
+    if (hasLimitSpentNote(comments, id)) {
+      this.limitNoted.add(id);
+      return;
+    }
+    this.limitPosting.add(id);
+    try {
+      await this.store.comment(n, limitSpentComment(id), this.noteWriteMs);
+      this.limitNoted.add(id);
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! #${n} comment on the used up usage limit retries: ${errorLine(e instanceof Error ? e.message : String(e))}; a later check posts it`);
+    } finally {
+      this.limitPosting.delete(id);
     }
   }
 
@@ -2184,7 +2223,9 @@ export class Watcher {
       // A run that waits for a code area is not working, though it holds a slot.
       const job: JobState = running && !(run!.status === "running" && this.d.areaWait?.(run!)) ? "active"
         : running || queuedId !== undefined || (!!run && this.d.scheduler.isQueued(run.runId)) ? "queued" : undefined;
-      const off = worn.map((l) => labelLies(l, job, run, this.L)).find((x) => x !== undefined);
+      // The failed label of a story whose usage limit retries are used up is right, though its run only says "stopped".
+      const gaveUp = !job && !!run && status === this.L.failed && this.limitSpent(run);
+      const off = gaveUp ? undefined : worn.map((l) => labelLies(l, job, run, this.L)).find((x) => x !== undefined);
       if (off) {
         const checks = (this.labelOff.get(n) ?? 0) + 1;
         offNow.set(n, checks);
@@ -2579,7 +2620,7 @@ export class Watcher {
         if (limit?.kind === "spent") {
           if (!this.stillResumable(n, run, closedFrom)) continue;
           await this.labelUnlessClosed(n, this.L.failed, this.allStatus, closedFrom, alive);
-          if (this.cfg.comment_on_failure) await this.store.comment(n, `${envSpentSentence("limit")}\n\n<!-- claude-factory run=${run.runId} -->`).catch(() => {});
+          if (this.cfg.comment_on_failure) await this.noteLimitSpent(n, run, () => reads.read(n), alive);
           this.act(`#${n} stopped on a usage limit again after ${limit.tries} tries → label → ${this.L.failed}`);
           holds.push(this.failedHold(issue, run, run.reason));
           continue;
@@ -2672,7 +2713,7 @@ export class Watcher {
           // Resumable, but max_per_tick is used up: only the per-check limit is in the way.
           holds.push(limited(issue, run.runId));
         }
-      } else if (run && status !== this.L.done && labelFor(run, this.L) !== status) {
+      } else if (run && status !== this.L.done && !gaveUp && labelFor(run, this.L) !== status) {
         // Reconcile: the label does not match the newest run (e.g. approved in the UI, or the
         // server restarted meanwhile). A done label is left alone.
         const label = labelFor(run, this.L);
@@ -2811,7 +2852,8 @@ export class Watcher {
           started++;
           if (isFirst) firstStarted++;
         } else {
-          holds.push(this.failedHold(issue, run, run?.status === "failed" ? run.reason : undefined));
+          if (run && gaveUp && this.cfg.comment_on_failure) await this.noteLimitSpent(n, run, () => reads.read(n), alive);
+          holds.push(this.failedHold(issue, run, run?.status === "failed" || gaveUp ? run?.reason : undefined));
         }
       }
     }
