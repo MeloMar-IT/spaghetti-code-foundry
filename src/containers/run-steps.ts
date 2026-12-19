@@ -229,6 +229,11 @@ function removeBox(runDir: string): void {
   rmSync(join(runDir, GITHUB_BOX), { recursive: true, force: true });
 }
 
+/** Removes the exchange folders of a run. Only for a container the service has confirmed is gone. */
+export function removeRunContainerFolder(runDir: string): void {
+  removeBox(runDir);
+}
+
 /** Asks the service to remove the container, and whether it is gone: `status` first, then `stop`. Never throws. */
 async function removeContainer(client: ContainerClient, runId: string): Promise<{ gone: boolean; why: string }> {
   let why = "";

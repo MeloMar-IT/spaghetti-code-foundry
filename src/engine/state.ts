@@ -75,6 +75,8 @@ export interface StepRecord {
   retried?: { blips: number; models: number };
   /** The step gave up on the model of a routing rule and ran on the rule's `else` model (#1583). */
   switched?: { from: string; to: string; why: string; rule: number };
+  /** `switched` is the switch of this step's earlier record, whose try a restart of the server stopped (#1585): one visit, one switch. */
+  continuesSwitch?: true;
   /** Tool calls Claude Code refused (at most 5), e.g. "Bash: mkdir out". */
   denied?: string[];
   /** The step was refused by an access rule (no key, no sign-in, no sandbox); the run failed at once. Absent on older runs. */
@@ -177,6 +179,8 @@ export interface RunSummary {
   runId: string;
   /** Set on runs whose test runs are recorded from their start; without it the test counts are not known (older runs). */
   testRecording?: 1;
+  /** Set on runs that record a switch to a routing rule's else model (#1585); without it a missing `switched` is not known (older runs). */
+  elseRecording?: 1;
   /** Set when a restart found test run records no history names (see unrecordedTestRuns): the test counts are not known. */
   testCountsUnknown?: true;
   /** The workspace (#816). Absent: "default" (also older runs). */

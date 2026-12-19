@@ -2313,7 +2313,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
 | waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
 | waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near, or this computer has room for fewer run containers. Nothing to do — it starts by itself when there is room. |
-| waiting — the run container service is not running | The run container service does not answer, so no new run starts. Start it with `scf containers install`, or `scf containers` — the run then starts by itself. A user sees: nothing to do, it starts by itself when the service is back. |
+| waiting — the run container service is not running | The run container service does not answer, so no new run starts. The Foundry tries to start an installed service by itself (#1599). If that does not help, you get one notice; start it with `scf containers install`, or `scf containers` — the run then starts by itself. A user sees: nothing to do, it starts by itself when the service is back. |
 | waiting — Docker is not running | Docker does not answer the run container service, so no new run starts. Start Docker — the run then starts by itself. |
 | waits for your decision | Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
@@ -4019,7 +4019,7 @@ visit number (`From visit 2` = only retries). The **Agent** column narrows a rul
 
 A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
 
-A rule can also name an **Else** model (`else`, a model spec). It takes over once, in the same visit, when the rule's model cannot be reached (a service outage), runs out of time, or gives no usable result: a review without its `VERDICT:` line, or a coding step that changed nothing in the work tree. A rate limit, a sign-in error and any other failure do not switch; the normal fallbacks still apply. A step switches at most once: if the `else` model also fails, the step fails or waits as it does today. The run log has a `↪` line with the switch and its reason, and the step record has `switched` (from, to, why, rule). Both tries count in the step's cost. A later step that resumes the session of a switched step starts a new session and receives the earlier step's context and answer as data. `else` does not change `router.fallback`, and a rule without `else` works as before.
+A rule can also name an **Else** model (`else`, a model spec). It takes over once, in the same visit, when the rule's model cannot be reached (a service outage), runs out of time, or gives no usable result: a review without its `VERDICT:` line, or a coding step that changed nothing in the work tree. A rate limit, a sign-in error and any other failure do not switch; the normal fallbacks still apply. A step switches at most once: if the `else` model also fails, the step fails or waits as it does today. The run log has a `↪` line with the switch and its reason, and the step record has `switched` (from, to, why, rule). Both tries count in the step's cost. `scf analyst compare` counts these switches per model (see [Compare steps per model](#compare-steps-per-model)). A later step that resumes the session of a switched step starts a new session and receives the earlier step's context and answer as data. `else` does not change `router.fallback`, and a rule without `else` works as before.
 
 The presets add common rules:
 
@@ -4065,6 +4065,8 @@ For a **schedule**, the text becomes the run's task. Intervals: `30s`, `5m`, `1h
 **Once a day at** `17:00` with a time zone.
 
 **Preview before you save.** **Save watcher** first shows what the change will do: the settings after the change, each value that differs from the current one (before and after), and every problem. Press **Confirm and save** to save exactly what was shown; **Cancel** saves nothing. Enabling or disabling a watcher shows the change the same way. If you change the form after the preview, **Save watcher** makes a new preview first. A save that is sent with an out-of-date preview is refused (409), and nothing is saved. The save runs the same checks as the preview, so nothing is saved without them passing. The Get started guide's automatic watcher shows its change the same way.
+
+**A save that does not answer in time.** A watcher save (add or edit) gives up after 15 seconds and says "The save did not finish in time. It may have been saved: look at the watcher, then save again." The buttons work again. When you close the dialog, the watchers page reads the watchers again, so a change the server did write shows there. The Get started guide reads the watchers again too: if its watcher is there and on, it uses it; otherwise it shows the message and writes nothing more. Reading the watchers of a repository also gives up after 15 seconds.
 
 **Checked when you save.** The Foundry checks the watcher's settings before it saves them: the type, the range and the format of every option, the check interval and the variables the flow asks for. All problems are listed at once, each with a fix (for example "every: use e.g. 30s, 5m, 1h or 7d"). **Max new runs per check** takes whole numbers of 1 or more; any other text is refused with a message and the field is marked. The same rules apply on the command line (`scf watch` prints every problem before it asks GitHub anything) and in the monitor's settings in `config.yaml`. A watcher saved earlier with a value that is now refused still loads and runs; change it to a valid value when you next edit it.
 
@@ -4375,6 +4377,8 @@ The `red-fix-blocked` finding does not wait for the half hour. It is made at the
 finds a red `develop` or `main` whose latest attempt to make or start its fix story was blocked, and
 its summary gives the stored reason, for example that a person closed the bug story while GitHub CI
 is still red. It is kept in the same cases as `branch-red`. Once the reason is gone, the finding ends.
+
+If the red base state file (`red-base.json` in the data folder) exists but cannot be read, or is damaged, the Foundry does not write over it and does not check that red branch until it can be read again. Repair or restore the file and keep its entries. Do not delete it: its entries stop the Foundry from making a second fix story for the same red branch.
 
 The `red-fix-failed` finding also does not wait for the half hour. It is made at the first check that
 finds a red `develop` or `main` whose fix story (or CI bug story) has a newest run that failed. Its
@@ -6021,6 +6025,7 @@ step by itself (see below).
 scf analyst install     # run every 6 hours as its own macOS login agent or systemd timer; the first time now
 scf analyst run         # write a report now (--no-web: do not look up published figures)
 scf analyst report      # print the last report
+scf analyst compare     # how each step did per model (--since YYYY-MM-DD, --json); see below
 scf analyst status      # uninstall removes the agent or timer
 scf analyst auto on     # let it change models and efforts by itself; auto off: only advise
 scf analyst reset       # put back everything it changed
@@ -6100,6 +6105,47 @@ runs always decide. Coding scores are only compared when both name the same test
 the two web tools (search and fetch) and no others, no MCP servers, none of your personal or
 project settings, and runs in an empty temporary folder. When the search fails or finds nothing,
 the earlier figures are kept and it is tried again a day later.
+
+#### Compare steps per model
+
+`scf analyst compare` shows how the agent steps did, per flow, step and model. Use it to decide
+whether a local model does its work well enough. It reads your run history (the runs folder, the
+workspace runs and the runs archive, each run once) and writes nothing. It needs no server.
+
+```bash
+scf analyst compare                      # the last 14 days
+scf analyst compare --since 2026-12-01   # from that day, UTC midnight
+scf analyst compare --json               # the same numbers as JSON
+```
+
+The table has one row per flow, step and model:
+
+- **ran**: how many visits of the step ran on that model.
+- **not ok**: the share of the visits with a recorded outcome that did not succeed. Visits stopped
+  by a usage limit, an unreachable service, an access rule or the test environment are left out.
+- **repaired**: the share of the successful visits that a `fix_*` step followed.
+- **median** and **p90**: the time of the visits that have a recorded duration (p90 by nearest rank).
+- **else took over**: the share of the visits, among those whose switch is known, that switched to
+  the `else` model of a routing rule (see [Routing](#routing)).
+
+The model is the one a visit started on. For a visit that switched, that is the model it switched
+from. A value that was not recorded is shown as `unknown`, never as zero, and a share with no visit
+to take it from is `unknown` too. Runs from before this change are read without errors.
+
+Two limits to know before you read the **else took over** column:
+
+- A run from before this change does not say whether it records switches. For those runs only a
+  switch that was recorded can be seen, so their share is taken over the switched visits only and
+  reads high. Use `--since` with a date after the change for a fair share.
+- A visit that a server restart cut in two on its `else` try is counted once in new runs. Visits
+  restarted this way before the change have no mark, so they may count twice.
+
+`--json` prints the same numbers for scripts: `since`, `to`, `runs` (runs with a visit in the
+window), `unreadable` (run files that could not be read; they are counted, not an error) and `rows`.
+Each share is an object with `count`, `of` and `share`, where `null` means unknown.
+
+The output holds numbers and names only: flow and step names, model names and counts. No task text,
+step output, error text or secrets.
 
 #### The command line for a running Foundry
 
@@ -6534,6 +6580,7 @@ To turn it on:
 What happens then:
 
 - **A new run waits while the service is down (#1598).** With `containers.runs: on`, the server checks the run container service and Docker at start, after a failed run and every 30 seconds while a run waits. While the service or Docker does not answer, no new run starts: it waits with "waiting — the run container service is not running" (or "waiting — Docker is not running") and starts by itself when the service answers again. A run that is resumed or already working is not held. A run that fails because the service did not answer says so, with the fix `scf containers install`, or `scf containers`. The check is read-only and calls no model.
+- **The Foundry starts the run container service again by itself (#1599).** When the check finds the service down and it is installed on this computer (a login agent on a Mac, a systemd user unit on Linux), the server starts it once for that outage (`launchctl kickstart` on a Mac, `systemctl --user start` on Linux) and checks again every 2 seconds for up to 40 seconds. If it answers, the Foundry also removes the run containers of runs that have ended and are no longer active, so a crash does not leave them behind. Docker is never started by the Foundry. If the service still does not answer, is not installed, or runs on another computer, or a dependency stays down (Docker, a sign-in, the disk), the owner gets **one notice** for that outage, titled "Foundry · … is down", with the fix to run: `scf containers install` (or start the service on the other computer), "start Docker", `claude setup-token`, `codex login`, `gh auth login`, or a free disk. No second notice comes for the same outage, not even after a restart of the server. When the dependency comes back and goes down again, the owner gets one new notice. The repair is logged as `[self-repair]` lines in the server log.
 - Before the first step, the server asks the service to start the run's container; after the run ends (done, failed, stopped or waiting), it stops the container. A run that waits for you has no container while it waits; when you resume it, it gets a new container with the same workspace.
 - **A restart keeps the step.** When the server restarts, a step that is running in the container keeps running there, and the container stays. When the run resumes, the log continues from where it stopped (no line is repeated), and the step ends with its real exit code. If the step finished while the server was down, its result is kept. If the container or the step is gone by then, the step runs again in a new container, and the run log says why. A run that the restart interrupts keeps its container until it resumes or its time limit (`containers.max_minutes`) ends, whichever comes first. Restarting `scf containers` alone also keeps the step running.
 - The time to start the container is shown on the run page ("run container started in N ms"), with the image the run uses.

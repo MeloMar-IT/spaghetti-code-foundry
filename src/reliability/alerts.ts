@@ -14,7 +14,7 @@ export const FAR_MIN_USED = 2;
 /** The newest alerts that are remembered; an incident older than that is long over. */
 export const MAX_REMEMBERED = 300;
 
-export type AlertKind = "rollback" | "no-answer" | "red-main" | "budget";
+export type AlertKind = "rollback" | "no-answer" | "red-main" | "budget" | "dependency";
 export interface Alert {
   /** One per incident: it is never sent twice. */
   key: string;
@@ -56,6 +56,42 @@ export function budgetAlert(repo: string, since: string, targets: readonly Spent
   const far = farTargets(targets);
   if (!far.length) return undefined;
   return { key: `budget|${repo.toLowerCase()}|${since}`, kind: "budget", title: "Foundry · far out of error budget", text: noticeText(repo, far) };
+}
+
+/** Why the Foundry did not get a dependency back. Unset: there is no repair for it. */
+export type RepairOutcome = "remote" | "not-installed" | "start-failed" | "still-down";
+
+const DID: Record<RepairOutcome, string> = {
+  remote: "The service runs outside this server, so the Foundry does not start it.",
+  "not-installed": "The service is not installed, so the Foundry cannot start it.",
+  "start-failed": "The Foundry tried to start the service and that failed.",
+  "still-down": "The Foundry started the service and it still does not answer.",
+};
+
+const FIXES: Record<string, string> = {
+  "container-service": "scf containers install",
+  docker: "start Docker",
+  "claude-sign-in": "claude setup-token",
+  "codex-sign-in": "codex login",
+  "gh-sign-in": "install gh, then run gh auth login",
+  disk: "free space on the disk of the data folder, or lower limits.min_free_gb",
+};
+
+const MAX_DEPENDENCY_TEXT = 500;
+
+/** The alert for something runs depend on that is down (#1599), once for each down period (`since`). */
+export function dependencyAlert(d: { id: string; name: string; reason: string; fix?: string; since: string; did?: RepairOutcome }): Alert {
+  const holds = d.id === "container-service" || d.id === "docker";
+  const fix = d.did === "remote" ? "run `scf containers install` on the host computer" : (d.fix ?? FIXES[d.id]);
+  const about = [
+    d.reason.endsWith(".") ? d.reason : `${d.reason}.`,
+    d.did ? DID[d.did] : "The Foundry cannot fix this itself.",
+    ...(holds ? ["New runs wait until it is back."] : []),
+  ].join(" ");
+  const tail = fix ? ` Fix: ${fix}` : "";
+  // the fix is never cut off: the reason gives way
+  const text = `${about.slice(0, MAX_DEPENDENCY_TEXT - tail.length)}${tail}`;
+  return { key: `dependency|${d.id}|${d.since}`, kind: "dependency", title: `Foundry · ${d.name} is down`, text };
 }
 
 // ---- what was sent

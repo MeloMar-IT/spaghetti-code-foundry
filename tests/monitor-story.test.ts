@@ -341,7 +341,7 @@ describe("buildStory", () => {
     expect(buildStory(f, { lines: undefined, builtinSteps: steps }).body).toContain(LINES_LEFT_OUT);
   });
 
-  it("chain: the cleaning keeps the error line of a failed step and drops only what is unsafe", async () => {
+  it("cleanLines and buildStory keep the error line of a failed step and drop only what is unsafe (scan stubbed; the full chain is in monitor-story-chain.test.ts)",async () => {
     const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
     const raw = ["exit code 1", "AssertionError: expected 2 to be 3", "failed C:\\Users2\\x\\y", "cannot push to acme/secret-app"];
     const cleaned = await cleanLines(raw, names, { redactor: () => makeRedactor([]), scan: async (t) => t });
