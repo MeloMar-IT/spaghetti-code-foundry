@@ -5,7 +5,7 @@ import {
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
-import { classifyFailure, notAFixOf, shortDenied, type FailureCause, type NotAFix } from "../src/failure.js";
+import { classifyFailure, failureSummary, notAFixOf, shortDenied, type FailureCause, type NotAFix } from "../src/failure.js";
 
 const rec = (over: Partial<StepRecord> & { id: string }): StepRecord =>
   ({ type: "shell", visit: 1, ok: false, output: "", startedAt: "x", durationMs: 1, logFile: "l", ...over }) as StepRecord;
@@ -13,6 +13,16 @@ const run = (status: RunSummary["status"], reason: string | undefined, history: 
   ({ status, reason, history }) as Pick<RunSummary, "status" | "reason" | "history">;
 const failedStep = (output: string, id = "s") => [rec({ id, output })];
 const FAILED = 'step "s" failed: exit code 1';
+
+describe("a run container service that does not answer (#1598)", () => {
+  it.each(["the run container service did not answer: x", 'step "a" failed: Cannot reach the container service: x'])("is a problem of the environment: %s", (reason) => {
+    const failed = run("failed", reason);
+    expect(classifyFailure(failed)).toMatchObject({ cause: "factory", what: "the run container service is not running" });
+    const why = failureSummary(failed as RunSummary).why;
+    expect(why).toContain("run container service is not running");
+    expect(why).not.toContain("not one the Foundry can explain");
+  });
+});
 
 describe("classifyFailure", () => {
   it.each<[string, string, FailureCause]>([

@@ -125,7 +125,9 @@ import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.j
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
-import { diskIsLow, diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
+import { runContainersOn } from "../containers/run-steps.js";
+import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -195,6 +197,8 @@ export interface ServerOptions {
   afterListenMaxMs?: number;
   /** Reads the free space of a disk (default: the real one; off when FACTORY_NO_DISK_CHECK=1). A test passes its own. */
   freeSpace?: FreeSpace;
+  /** How often a new run held for the run container service is looked at again, in ms (default 30000). A test makes it short. */
+  containersRecheckMs?: number;
   /** The clock of the workspace clean-up (default: the real one; the clean-up is off when FACTORY_NO_WORKSPACE_CLEANUP=1 unless a clock is given). A test passes its own. */
   cleanupNow?: () => number;
   /**
@@ -435,15 +439,26 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // Free space: the monitor warns under `monitor.disk_low.percent`, and no new run starts under `limits.min_free_gb`.
   const freeSpace: FreeSpace | undefined = opts.freeSpace ?? (process.env.FACTORY_NO_DISK_CHECK === "1" ? undefined : readFreeSpace);
   const dataDir = process.env.FACTORY_HOME ?? factoryHome();
+  // One look at the disk, shared by the queue and the health report.
+  const disk = () => diskState(freeSpace, dataDir, effective.limits.min_free_gb);
+  // Health of what runs depend on (#1598): new runs wait while the container service or its Docker is down.
+  let wake: (() => void) | undefined;
+  const health = new DependencyHealth({
+    checks: serverDependencyChecks({ home: dataDir, env: process.env, containersOn: () => runContainersOn(effective), disk, claudeBin: opts.claudeBin }),
+    onChange: () => wake?.(),
+    log,
+  });
+  if (!warming) await health.waitForContainers(); // before the queue exists; a warm-up start asks in begin()
   const scheduler = new Scheduler({
     importPaused: queueWaits,
     lowDisk: freeSpace
       ? () => {
-          const gb = effective.limits.min_free_gb;
-          const d = gb > 0 ? freeSpace(dataDir) : undefined;
-          return d && underGb(d, gb) ? `only ${gbText(d.freeBytes)} are free on the disk of the data folder, under the limit of ${gb} GB (limits.min_free_gb)` : undefined;
+          const d = disk();
+          return d.state === "down" ? d.reason : undefined;
         }
       : undefined,
+    containerService: { down: () => health.containersDown(), dockerDown: () => health.dockerDown(), stale: () => health.containersStale(), recheck: () => health.refreshContainers() },
+    containersRecheckMs: opts.containersRecheckMs,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
@@ -462,6 +477,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
       ctx.feed?.kick();
+      if (s.status === "failed") checkHealth();
       // A run that stopped for a missing skill may be the reason for a skill gap issue.
       if (s.status === "stopped" && s.skillPlan?.action === "stop") gapSweep?.kick();
       // The architect's read for a refinement session: the session takes in the end; no watcher has anything to do with it.
@@ -477,6 +493,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
+  wake = () => scheduler.recheck();
+  /** The full report, in the background. It does not reject; the catch keeps that true for a later change. */
+  const checkHealth = () => void health.refresh().catch(() => undefined);
+  if (!warming) checkHealth();
   // Ended runs lose their workspace folder after `limits.workspace_keep_days` (sooner while the disk is nearly full):
   // once at start, then at most once an hour.
   const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
@@ -1010,6 +1030,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // the reads come first: when one fails, nothing is written and the new listener is closed
       await untilReady(runIndex);
       ctx.reloadConfig();
+      await health.waitForContainers(); // with the settings as they are now, before the queue is released
       scheduler.reload();
     } catch (e) {
       result.close();
@@ -1024,6 +1045,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     writeAfterQueue();
     warming = false;
     live();
+    checkHealth();
     result.url = localUrl(listen, opts.port);
     result.port = opts.port;
     result.notifier = notifier;
@@ -1039,6 +1061,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // still warming: nothing was started, and nothing may be written
       if (warming) {
         scheduler.close();
+        health.close();
         runIndex.stop();
         plugins.dispose?.();
         server.close();
@@ -1075,6 +1098,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      health.close();
       workspaceCleaner?.stop();
       ctx.queueWatch?.stop();
       runIndex.stop();

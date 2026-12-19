@@ -145,9 +145,19 @@ const rows: Row[] = [
   ['invalid interval "soon" (use e.g. 30s, 5m, 1h, 7d)', "The watcher cannot start", "watcher", "its check interval is not a valid time"],
   ["interval must be at least 10s", "The watcher cannot start", "watcher", "its check interval is outside what is allowed"],
   ["internal error: x is not a function", "The run failed", "run", "the Foundry hit an error of its own"],
+  ["the run container service did not answer: Cannot reach the container service: connect ENOENT /x", "The run failed", "run", "the run container service is not running"],
+  ['step "plan" failed: Cannot reach the container service: connect ECONNREFUSED 127.0.0.1:4780', "The step plan failed", "run", "the run container service is not running"],
   ["boom", "The run failed", "run", WHY_GENERAL],
   ["boom", "The watcher has an error", "watcher", WHY_GENERAL],
 ];
+
+describe("a run container service that does not answer (#1598)", () => {
+  it.each(["the run container service did not answer: x", 'step "a" failed: Cannot reach the container service: x'])("has a fixed rule for %s", (reason) => {
+    expect(matchesRule(reason)).toBe(true);
+    expect(explainError(reason).todo).toBe("Start it: run `scf containers install`, or `scf containers`");
+    expect(explainError(reason, "run", true).todo).toBe("Ask the administrator");
+  });
+});
 
 describe("temporary GitHub errors", () => {
   it("HTTP 499 is explained as a connection problem the watcher tries again", () => {
