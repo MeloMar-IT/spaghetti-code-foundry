@@ -13,6 +13,7 @@ import { Watcher } from "../../src/queue/watcher.js";
 import { fakeGithub } from "../helpers/fake-github.js";
 import { contractSide, realTool } from "./contract.js";
 import { startGithubStub } from "./github-api-stub.js";
+import { tearDown, within } from "./teardown.js";
 
 const REPO = "acme/app";
 const ISSUE = 6;
@@ -21,6 +22,8 @@ const DONE_LINE = "#6 → succeeded · $0.000 · label";
 /** The finished line of a run whose label was written: nothing follows the label. */
 const SET = /#6 → succeeded · \$0\.000 · label → Factory_done$/m;
 const WAIT = { timeout: 30_000 };
+/** The time limit of each cleanup stage. */
+const TEARDOWN_MS = 10_000;
 
 interface World {
   /** The time limit of a label write; the real `gh` starts more slowly than the fake. */
@@ -33,7 +36,10 @@ interface World {
   terminated?(): boolean;
   /** Real side: requests the stub does not know, and tunnels it refused. */
   problems?(): readonly string[];
-  close(): Promise<void>;
+  /** Lets every hung call end. The environment stays, so what was released can finish. */
+  release(): unknown;
+  /** Restores the environment and removes the world's own files. Only after the released work ended. */
+  close(): void;
 }
 
 function fakeWorld(): World {
@@ -51,10 +57,8 @@ function fakeWorld(): World {
       mark = gh.ghLog().length;
     },
     added: () => [...gh.ghLog().slice(mark).matchAll(/--add-label (\S+)/g)].map((m) => m[1]!),
-    close: async () => {
-      release();
-      gh.restore();
-    },
+    release: () => release(),
+    close: () => gh.restore(),
   };
 }
 
@@ -96,10 +100,10 @@ async function realWorld(bin: string, dir: string, labels: readonly string[]): P
     added: () => stub.added().slice(mark),
     terminated: () => stub.held().length > 0 && stub.held().every((h) => h.closed),
     problems: () => [...stub.unknown(), ...stub.tunnels()],
-    close: async () => {
+    release: () => stub.close(), // drops the held requests, which ends a hung gh
+    close: () => {
       for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
       Object.assign(process.env, saved);
-      await stub.close();
     },
   };
 }
@@ -132,6 +136,7 @@ describe(`gh label chain, ${side} side`, () => {
     const actions = () => w.status.lastActions.join("\n");
     const labelOrder = () => inOrder(`labels:${REPO}#${ISSUE}`, async () => "next");
     let world: World | undefined;
+    let cleanup: string[] = [];
     try {
       world = real && "path" in real ? await realWorld(real.path, dir, [...watcher.allStatus, "Factory_go"]) : fakeWorld();
       w.labelFixMs = world.labelMs;
@@ -143,7 +148,7 @@ describe(`gh label chain, ${side} side`, () => {
       expect(actions()).not.toMatch(SET);
       const { terminated } = world;
       if (terminated) await vi.waitFor(() => expect(terminated()).toBe(true), WAIT);
-      await expect(labelOrder()).resolves.toBe("next");
+      await expect(within(labelOrder(), WAIT.timeout, "the label order")).resolves.toBe("next");
 
       world.answer();
       endRun();
@@ -151,14 +156,25 @@ describe(`gh label chain, ${side} side`, () => {
       expect(world.added()).toContain("Factory_done");
       expect(world.problems?.() ?? []).toEqual([]);
     } finally {
-      // Nothing may still run when the environment is restored and the folder is removed.
-      w.stop();
-      for (const id of runs) if (scheduler.isActive(id)) scheduler.cancel(id);
-      scheduler.close();
-      await vi.waitFor(() => expect(runs.filter((id) => scheduler.isActive(id))).toEqual([]), WAIT);
-      await labelOrder();
-      await world?.close();
-      rmSync(dir, { recursive: true, force: true });
+      // A hung gh is released first, and the environment and the folders go only after the released work ended.
+      cleanup = await tearDown([
+        ["stop", () => {
+          w.stop();
+          for (const id of runs) if (scheduler.isActive(id)) scheduler.cancel(id);
+          scheduler.close();
+        }],
+        ["release", () => world?.release()],
+        ["drain", async () => {
+          await vi.waitFor(() => expect(runs.filter((id) => scheduler.isActive(id))).toEqual([]), { timeout: TEARDOWN_MS });
+          await labelOrder();
+        }],
+        ["restore", () => world?.close()],
+        ["remove", () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })],
+      ], TEARDOWN_MS);
+      // Logged here: when the body failed, its error is the one reported and the check below is not reached.
+      if (cleanup.length) console.error(`teardown failed: ${cleanup.join("; ")}`);
     }
-  }, 120_000);
+    expect(cleanup).toEqual([]);
+    // Room for every wait of the body (4 × 30 s) and every cleanup stage (5 × 10 s).
+  }, 180_000);
 });
