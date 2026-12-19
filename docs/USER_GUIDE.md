@@ -4004,6 +4004,17 @@ Wherever you can pick a model — a step, a flow's defaults, a routing rule, an 
 | `ollama:qwen3-coder:30b` | Claude Code on a local Ollama model |
 | `codex:ollama:gpt-oss:20b` | Codex on a local Ollama model |
 | `lmstudio:<model>` | Claude Code on LM Studio |
+| `api:anthropic:<model>`, `api:openai:<model>` | One read-only call through the provider's API; no Claude Code or Codex needed (reviewer only) |
+
+An `api:` spec takes the provider's `default_model` when no model is named (`api:anthropic`). It is only
+for the reviewer role: `roles.coder` refuses it, and a step that may write code cannot use it. The key is
+read from the server's environment, not from `config.yaml`: the provider's `api_key_env`, else
+`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Set it and restart the server. A missing or refused key ends the
+step at once with a message that names the variable. The run log says "API review, no repository search":
+the diff and the files the review asks to read go to the provider. The review does not search the
+repository and runs without a sandbox. A run in a run container, or in a run with an assigned AI account,
+refuses an `api:` model with a message; choose a Claude Code or Codex model for those steps. The tokens and
+cost of each call are recorded on the step, like the other agents.
 
 You can also set **Agent** and **Provider** separately on a step.
 

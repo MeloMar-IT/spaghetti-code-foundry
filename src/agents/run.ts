@@ -48,6 +48,7 @@ import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKe
 import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, riskRuleLine, runRoles, stepRoute, stepRule, type RoleSpecs, type Target } from "./targets.js";
 import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
+import { evidenceTarget, prepareApiStep, quarantinedContext, runApiStep, type ApiPrepared } from "./api-step.js";
 import { codingStep, elseRouteOf, failedWhy, handoffText, HANDOFF_END, keepElseTry, resumedTarget, settleElseTry, switchLine, unusableWhy, type ElseRoute, type SwitchWhy } from "./else-switch.js";
 import { workState } from "../engine/diff.js";
 import { containerPathsGit } from "../containers/run-git.js";
@@ -389,6 +390,7 @@ export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: 
   } catch {
     return {}; // the step's own target is the error to report, not the override
   }
+  if (own.via) return {}; // the analyst only knows the models of Claude Code
   if (o.from && (o.from.model !== modelOf(own.label) || o.from.effort !== (step.effort ?? flow.defaults.effort ?? ""))) return {};
   const model = own.agent === "claude" && o.model !== own.model ? o.model : undefined;
   return {
@@ -679,7 +681,10 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   } catch (e) {
     return { ok: false, output: "", error: (e as Error).message };
   }
-  const fallbacks = config.router.fallback_on.includes("rate_limit") ? fallbackTargets(config) : [];
+  // a writing step cannot run through the API, so such a fallback is left out for it
+  const fallbacks = config.router.fallback_on.includes("rate_limit") ? fallbackTargets(config, (t) => !t.via || readOnlyStep(step, scope.flow.defaults)) : [];
+  // the context of an API review, collected once for all tries of this step
+  let apiContext: ApiPrepared["context"] | undefined;
   const tried = new Set<string>();
   let blips = 0;
   // the retries of a brief outage start again for the `else` model
@@ -867,7 +872,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       meter.slotWaitMs = undefined;
     }
     // Before every session of the agent, retries and fallbacks included: the skills this run locked must still be what they were.
-    const session = skillSession(engine, await skillDepsInContainer(engine), step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" ? tools : undefined);
+    const session = skillSession(engine, await skillDepsInContainer(engine), step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" && !target.via ? tools : undefined);
     if ("refused" in session) {
       engine.log(`    ! skill context: rejected (${session.refused})`);
       engine.accessFailed = true;
@@ -882,7 +887,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       const write = engine.policy?.at("agent.write", { repository, step: step.id, isolated: iso !== undefined, sandboxed }, identity);
       if (write?.denied) return { ...refuseByPolicy(engine, identity, write.denied), ...tries() };
     }
-    if (!tried.has(target.label)) engine.evidence?.stepRouted(identity, target.label, stepOverride(scope.flow.name, step.id).effort ?? step.effort ?? scope.flow.defaults.effort, fallbackFrom);
+    if (!tried.has(target.label)) engine.evidence?.stepRouted(identity, evidenceTarget(target.label, config), stepOverride(scope.flow.name, step.id).effort ?? step.effort ?? scope.flow.defaults.effort, fallbackFrom && evidenceTarget(fallbackFrom, config));
     tried.add(target.label);
     // Every try records how well this agent holds the profile; a declared profile it cannot hold is refused here, with no retry or fallback.
     const gated = gateTarget(target, resolved, { step, engine, boxed, isolated: iso !== undefined, skills: session.payload, check: session.tools, draft: Boolean(session.draft), repo: scope.ctx.vars.github_repo });
@@ -893,7 +898,18 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       return { ok: false, output: gated.refused, error: gated.refused, ...tries() };
     }
     // After every deterministic denial: the optional classifier, then the hold for a person's approval.
-    const asks = handoffBound && needsHandoff(own, records, target.agent) ? handoffBound : bounded;
+    // an API call has no session to continue, so it always needs the earlier answer
+    let asks = handoffBound && (target.via || needsHandoff(own, records, target.agent)) ? handoffBound : bounded;
+    let api: ApiPrepared | undefined;
+    if (target.via) {
+      const made = await prepareApiStep({ target, step, scope, engine, known: apiContext });
+      if ("refused" in made) return { ...made.refused, ...tries() };
+      const bound = made.bind(asks);
+      if ("refused" in bound) return { ...bound.refused, ...tries() };
+      api = made;
+      apiContext = made.context;
+      asks = bound;
+    }
     const classified = await classifyBound(asks, { classifier: engine.classifier, approved: engine.summary.approvedContent, heldFor, stepId: step.id, memo });
     if (classified.items.length) engine.log(`    · ${classified.items.length} data block${classified.items.length === 1 ? "" : "s"}, highest risk ${classified.labels.reduce((m, l) => (l.risk === "high" || (l.risk === "elevated" && m === "low") ? l.risk : m), "low" as OutputLabel["risk"])}, ${classified.quarantined.size} quarantined`);
     if (classified.held) {
@@ -905,11 +921,20 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       }
       return { ok: false, output: reason, error: reason, held: classified.held.sha256, ...tries() };
     }
-    launchedOn = accountOfTarget();
+    const quarantined = api && quarantinedContext(classified);
+    if (quarantined) {
+      engine.accessFailed = true;
+      engine.log(`    ! ${quarantined}`);
+      return { ok: false, output: quarantined, error: quarantined, ...tries() };
+    }
+    launchedOn = api ? undefined : accountOfTarget();
     const tryStarted = Date.now();
     // a new model after a time-out is told so too (runWith adds the note itself on the step's next visit)
     const sent = afterTimeout && !stepTimedOut(records, step.id) ? { ...classified, prompt: `${TIMED_OUT_NOTE}\n\n${classified.prompt}` } : classified;
-    const { final, lostSession, noResult, busy, ...ran } = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+    const attempt: Ran = api
+      ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
+      : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+    const { final, lostSession, noResult, busy, ...ran } = attempt;
     let r: StepResult = ran;
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).

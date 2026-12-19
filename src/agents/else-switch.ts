@@ -75,14 +75,14 @@ const STEP_OUTPUT = /^steps\.([\w-]+)\.output$/;
  * given (the context index, the task and earlier answers its prompt names) and what it answered. Every value goes in as a data
  * block of this step. None when no target would need it, there is no answer, or the prompt already has the answer.
  */
-export function handoffText(step: Pick<ClaudeStep, "resume" | "prompt">, scope: Pick<Scope, "ctx" | "flow">, records: Record<string, Record<string, unknown>>, targets: Pick<Target, "agent">[]): string | undefined {
+export function handoffText(step: Pick<ClaudeStep, "resume" | "prompt">, scope: Pick<Scope, "ctx" | "flow">, records: Record<string, Record<string, unknown>>, targets: Pick<Target, "agent" | "via">[]): string | undefined {
   const id = step.resume;
   const prev = id ? records[id] : undefined;
   const steps = scope.ctx.steps as Record<string, Record<string, unknown>>;
   // a sub-flow starts with no outputs of its own: there is then no answer to hand over
   if (!id || !prev || !steps[id]?.output) return undefined;
   const prevAgent = String(prev.agent || "claude").split(":")[0];
-  if (!prev.switched && targets.every((t) => t.agent === prevAgent)) return undefined;
+  if (!prev.switched && targets.every((t) => !t.via && t.agent === prevAgent)) return undefined;
   const has = new Set(placeholders(step.prompt));
   const answer = `steps.${id}.output`;
   const earlier = scope.flow.steps.find((s) => s.id === id);
