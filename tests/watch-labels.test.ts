@@ -1,4 +1,4 @@
-// test-budget: most cases run a watcher check against the fake gh process (a real child per gh call, about 40 s in all); the label-write logging cases after a run moved to tests/watch-label-after-run.test.ts (#1577). Splitting this file is a separate change.
+// test-budget: most cases run a watcher check against the fake gh process (a real child per gh call, about 48 s in all); the label-write logging cases after a run are units in tests/watch-label-after-run.test.ts (#1577), and the #1591 cases here add about 3 s for the real write and timeout wiring. Splitting this file is a separate change.
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -399,9 +399,21 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
     gh.restore();
   });
 
+  let lines: string[] = [];
+  beforeEach(() => {
+    lines = [];
+  });
   const watcher = (extra: Record<string, unknown> = {}) => new Watcher(WatcherSchema.parse({
     id: "go", github_repo: REPO, label: "Factory_go", flow: "issue-deliver", status_labels: LABELS, remove_on_done: ["Factory_go"], ...extra,
-  }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: () => {} });
+  }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: (m: string) => lines.push(m) });
+  const failures = () => lines.filter((l) => l.includes("! #6 label → "));
+  const actions = (w: Watcher) => w.status.lastActions.join("\n");
+  /** Run r6 of issue 6 ends as succeeded, and the watcher sets the label. */
+  const endRun = (w: Watcher) => {
+    vi.spyOn(scheduler, "isActive").mockReturnValue(true);
+    vi.spyOn(scheduler, "wait").mockResolvedValue({ runId: "r6", status: "succeeded", totalCostUsd: 0, history: [], state: { next: null, steps: {}, visits: {} } } as unknown as RunSummary);
+    (w as unknown as { labelWhenDone(n: number, id: string): void }).labelWhenDone(6, "r6");
+  };
   /** Issue 6 wears `labels` (and the trigger label); its newest run has `status`. */
   const plant = (labels: string[], status: RunSummary["status"], reason?: string) => {
     process.env.FAKE_GH_ISSUES = JSON.stringify([{ number: 6, title: "issue 6", state: "OPEN", labels: ["Factory_go", ...labels].map((name) => ({ name })), body: "" }]);
@@ -573,16 +585,43 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
     plant([LABELS.working], "succeeded");
     const w = watcher();
     w.labelFixMs = 1000;
-    vi.spyOn(scheduler, "isActive").mockReturnValue(true);
-    vi.spyOn(scheduler, "wait").mockResolvedValue({ runId: "r6", status: "succeeded", history: [], state: { next: null, steps: {}, visits: {} } } as unknown as RunSummary);
     const release = gh.hold("issue edit 6");
     try {
-      (w as unknown as { labelWhenDone(n: number, id: string): void }).labelWhenDone(6, "r6");
+      endRun(w);
       await vi.waitFor(() => expect(gh.ghLog()).toContain("issue edit 6"), { timeout: 20_000 });
       await expect(inOrder(`labels:${REPO}#6`, async () => "next")).resolves.toBe("next");
+      await vi.waitFor(() => expect(actions(w)).toContain("#6 → succeeded · $0.000 · label → Factory_done not written (the next check tries again)"), { timeout: 20_000 });
+      expect(failures()).toEqual(["[go] ! #6 label → Factory_done: gh did not answer within 1 s; the next check corrects it"]);
+      expect(actions(w)).not.toMatch(/label → Factory_done$/m);
     } finally {
       release();
     }
+  });
+
+  it("a failed edit after a run ends is logged on its own line, and the next check sets the label (#1591)", async () => {
+    plant([LABELS.working], "succeeded");
+    const w = watcher();
+    process.env.FAKE_GH_FAIL = "issue edit";
+    endRun(w);
+    await vi.waitFor(() => expect(actions(w)).toContain("label → Factory_done not written"), { timeout: 20_000 });
+    expect(failures()).toHaveLength(1);
+    expect(failures()[0]).toContain("! #6 label → Factory_done: ");
+    expect(failures()[0]).not.toContain("did not answer");
+    expect(actions(w)).not.toMatch(/label → Factory_done$/m);
+    vi.restoreAllMocks();
+    delete process.env.FAKE_GH_FAIL;
+    const mark = edits().length;
+    await w.tick();
+    expect(edits().slice(mark).join("\n")).toContain("--add-label Factory_done");
+    expect(logged().at(-1)).toBe("correct-labels done");
+  });
+
+  it("an edit after a run ends that works logs no failure line (#1591)", async () => {
+    plant([LABELS.working], "succeeded");
+    const w = watcher();
+    endRun(w);
+    await vi.waitFor(() => expect(actions(w)).toMatch(/#6 → succeeded · \$0\.000 · label → Factory_done$/m), { timeout: 20_000 });
+    expect(failures()).toEqual([]);
   });
 
   it("an edit that waited behind another edit while its check was given up writes nothing and logs nothing", async () => {

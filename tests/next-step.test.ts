@@ -12,7 +12,7 @@ import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
-import { failureComment, finishedLine, labelLies, labelNote } from "../src/queue/watcher.js";
+import { failureComment, finishedLine, labelLies, labelNote, labelWriteError } from "../src/queue/watcher.js";
 import { cancelledForGood, labelFor } from "../src/queue/status-labels.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
@@ -802,6 +802,17 @@ describe("a run the Foundry stopped for an update or a restart", () => {
     expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done", undefined, false))
       .toBe("#7 → succeeded · $0.000 · label → factory:done not written (the next check tries again)");
     expect(labelNote(undefined, false)).toBe("label → none not written (the next check tries again)");
+    expect(finishedLine(7, stopped, labels.working, "x: y", false))
+      .toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working not written (the next check tries again)");
+  });
+
+  it("says why a label write failed, whatever was thrown (#1591)", () => {
+    expect(labelWriteError(Object.assign(new Error("Command failed: gh issue edit"), { killed: true }), 1000)).toBe("gh did not answer within 1 s");
+    expect(labelWriteError(new Error("HTTP 502\nmore"), 1000)).toBe("HTTP 502");
+    expect(labelWriteError("boom", 1000)).toBe("boom");
+    expect(labelWriteError(null, 1000)).toBe("null");
+    expect(labelWriteError({}, 1000)).toBe("[object Object]");
+    expect(labelWriteError({ message: 42 }, 1000)).toBe("[object Object]");
   });
 });
 
