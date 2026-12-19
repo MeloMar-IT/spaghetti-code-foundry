@@ -253,7 +253,7 @@ export const RULES: Rule[] = [
   r("GET", "admin/credentials", "no", "the stored credentials of all accounts, without any secret"),
   r("GET", "admin/ai-accounts", "no", "the shared AI accounts with their kind, fingerprint, whether the secret is there (`ready`) and who uses each; never a secret"),
   r("POST", "admin/ai-accounts", "no", "add a shared AI account (`name`, `kind`: `anthropic-api-key`, `claude-oauth-token` or `openai-api-key`, `secret`); the secret is never returned; audited"),
-  r("DELETE", "admin/ai-accounts/:id", "no", "remove a shared AI account and its secret; refused with 409 while it is assigned to someone; audited"),
+  r("DELETE", "admin/ai-accounts/:id", "no", "remove a shared AI account and its secret; refused with 409 while it is assigned to someone; audited. `:id` is an id, or `name:<name>` for a name that looks like one. If an old key stays in the Keychain the answer is 500 with `id` and `retry` (the retry is by id)"),
   r("GET", "admin/components", "no", "the kind, id, version, owner, risk, lifecycle, approved version, last review, evaluation suite and status of each component, and the read problems as fixed text; no paths"),
   r("GET", "admin/data/inventory", "no", "every item of the data folder from the catalogue with its count, size and dates, and the paths the catalogue does not know or could not read, relative to the data folder; never file contents"),
   r("GET", "admin/data/selection", "no", "the saved choice of what a move or backup takes along (or the defaults), and the count and size of every option; no paths and no file contents"),
