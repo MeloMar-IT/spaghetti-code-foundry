@@ -130,7 +130,7 @@ import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js"
 import { runContainersOn, socketClient } from "../containers/run-steps.js";
 import { containerTarget } from "../containers/requests.js";
 import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
-import { DependencyRepair, PERIODS_FILE, containerServiceControl, staleRunContainers, type ServiceControl } from "../health/repair.js";
+import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRuns, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -607,10 +607,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         await health.refreshContainers();
         return health.entries().find((e) => e.id === "container-service")?.state;
       },
-      staleRuns: async () => {
-        await runIndex.whenReady();
-        return staleRunContainers(runIndex.entries().map((e) => e.brief), { busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id) });
-      },
+      staleRuns: (skip) => indexedStaleRuns(runIndex, skip),
       busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
       client: () => socketClient(containerTarget(dataDir, process.env)),
       notify: (alerts) => sendAlerts(ctx, alerts),
