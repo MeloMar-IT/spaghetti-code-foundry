@@ -1,7 +1,7 @@
 import type { Config } from "../config.js";
 import type { SetupItem } from "../setup-check.js";
 import type { ProviderStatus } from "./health.js";
-import { LOCAL_KINDS, specOf, toTarget, type Agent } from "./targets.js";
+import { apiKeyVariable, LOCAL_KINDS, specOf, toTarget, type Agent } from "./targets.js";
 
 export type ChoiceState = "ready" | "not-checked" | "not-installed" | "signed-out" | "provider-down" | "model-missing" | "invalid";
 
@@ -41,6 +41,12 @@ export function specReadiness(spec: string, config: Config, facts: ReadinessFact
     return { ready: false, state: "invalid", detail: e instanceof Error ? e.message : "not a valid model" };
   }
   const agent = target.agent;
+  // an API call needs no agent program: only the key in the server's environment (#1628)
+  if (target.via) {
+    const key = apiKeyVariable(target);
+    if (process.env[key]?.trim()) return { agent, ready: true, state: "ready", detail: "ready" };
+    return { agent, ready: false, state: "signed-out", detail: `set ${key} and restart the server` };
+  }
   const name = AGENT_NAMES[agent];
   const stateOf = (id: SetupItem["id"]) => facts.setup.items.find((i) => i.id === id)?.state ?? "unknown";
   const unsure = (): SpecReadiness => ({ agent, ready: false, state: "not-checked", detail: `${name} could not be checked: check again` });

@@ -33,6 +33,8 @@ export interface ApiRunOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress?: (msg: string) => void;
+  /** Checks what a file the model reads gives it before it goes into the conversation. Throwing stops the call (tokens so far are kept). */
+  review?: (text: string) => Promise<string>;
 }
 
 export interface ApiResult {
@@ -413,7 +415,10 @@ export async function runApi(o: ApiRunOptions): Promise<ApiResult> {
         } else if (done.ok) {
           progress(`List: ${text(record(call.input).dir) || "."}`);
         }
-        results.push({ id: call.id, content: done.ok ? done.content : done.error, isError: !done.ok });
+        let content = done.ok ? done.content : done.error;
+        // a file the model reads is checked the same way as the context: every later request carries it
+        if (done.ok && "read" in done && done.read && o.review) content = await o.review(content);
+        results.push({ id: call.id, content, isError: !done.ok });
       }
       messages.push(answer.assistant, ...adapter.toolResults(results));
     }

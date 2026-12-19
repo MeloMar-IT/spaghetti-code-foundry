@@ -1,3 +1,5 @@
+// test-budget: the run cases of this file start whole flows (runFlow) and the posted-plan and pull-request cases start git and
+// fake tools; the module load of the engine is most of the time. The role cases are unit tests of the resolver.
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -111,6 +113,28 @@ describe("roles", () => {
     expect(needsClaudeSignIn(advisory, cfg(), ".", undefined, undefined, undefined, { reviewer: "sonnet" })).toBe(false);
     const plain = flowOf("agent_role: reviewer");
     expect(needsClaudeSignIn(plain, cfg(), ".", undefined, undefined, undefined, { reviewer: "sonnet" })).toBe(true);
+  });
+
+  it("resolves an api: reviewer to a call through the provider's API (#1628)", () => {
+    const flow = flowOf("agent_role: reviewer");
+    const own = (spec: string, over: Record<string, unknown> = {}) => resolveTarget(flow.steps[0] as ClaudeStep, flow, cfg({ roles: { reviewer: spec }, ...over }), 1);
+    expect(own("api:anthropic:m")).toMatchObject({ label: "api:anthropic:m", via: "api", agent: "claude" });
+    expect(own("api:openai:gpt-5")).toMatchObject({ label: "api:openai:gpt-5", via: "api", agent: "codex" });
+    expect(own("api:openai", { providers: { openai: { kind: "openai", default_model: "d" } } }).label).toBe("api:openai:d");
+    expect(own("api:mine:m", { providers: { mine: { kind: "anthropic" } } }).label).toBe("api:mine:m");
+    expect(() => own("api:anthropic")).toThrow(/name a model/);
+    expect(() => own("api:ollama:x")).toThrow(/anthropic or openai/);
+    expect(() => own("api:nope:x")).toThrow(/known provider/);
+    // a rule for an agent leaves it alone; a rule without one still wins
+    expect(own("api:anthropic:m", { router: { rules: [{ agent: "claude", model: "sonnet" }] } }).label).toBe("api:anthropic:m");
+    expect(own("api:anthropic:m", { router: { rules: [{ model: "sonnet" }] } }).label).toBe("claude:anthropic:sonnet");
+  });
+
+  it("needs no Claude sign-in for an api: reviewer, and refuses an api: coder", () => {
+    expect(needsClaudeSignIn(flowOf("agent_role: reviewer"), cfg(), ".", undefined, undefined, undefined, { reviewer: "api:anthropic:m" })).toBe(false);
+    expect(() => cfg({ roles: { coder: "api:openai:gpt-5" } })).toThrow(/writing code through the API/);
+    expect(() => cfg({ roles: { repositories: { "acme/app": { coder: "api:openai:gpt-5" } } } })).toThrow(/writing code through the API/);
+    expect(cfg({ roles: { reviewer: "api:openai:gpt-5" } }).roles.reviewer).toBe("api:openai:gpt-5");
   });
 
   it("reads old runs as nothing set, and names the agent of a label", () => {

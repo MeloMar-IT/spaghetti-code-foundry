@@ -563,16 +563,18 @@ export type ServiceConfig = z.infer<typeof ServiceSchema>;
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 const roleSpec = z.string().trim().min(1).max(200).optional();
+/** The coder writes files, which an `api:` model (a read-only call, #1628) cannot do. */
+const coderSpec = roleSpec.refine((s) => s?.split(":")[0] !== "api", "writing code through the API is not supported: use api: for the reviewer only");
 
 /** Which agent codes and which reviews, as model specs ("sonnet", "codex:gpt-5"); a repository's entry wins, one role at a time. */
 const RolesSchema = z
   .object({
-    coder: roleSpec,
+    coder: coderSpec,
     reviewer: roleSpec,
     repositories: z
       .record(
         z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case'),
-        z.object({ coder: roleSpec, reviewer: roleSpec }).strict(),
+        z.object({ coder: coderSpec, reviewer: roleSpec }).strict(),
       )
       .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
       .default({}),
