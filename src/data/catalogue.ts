@@ -152,6 +152,7 @@ const SERVER: CatalogueItem[] = [
   item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
   item("state", "help.json", "Ask Foundry conversations", { ...PERSONAL, ...VERSIONED }),
   item("state", "help-alone.json", "which runs and changes Ask Foundry acted on without a press", VERSIONED),
+  item("state", "help-self-heal.json", "which failed runs Ask Foundry investigated by itself, the cost and the question to the owner", { ...PERSONAL, ...VERSIONED }),
   history("help-stats.json", "daily quality numbers of Ask Foundry", "telemetry", "day", VERSIONED),
   tree("state", "change-pictures", "pictures of change requests", PERSONAL),
   tree("state", "release-builds", "state of release builds"),

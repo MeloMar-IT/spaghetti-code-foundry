@@ -77,6 +77,15 @@ describe("renderAdminHome", () => {
     off();
   });
 
+  it("shows the question of self-healing with its text as it is, in a pre block", async () => {
+    const asked = { lead: "Nothing was changed: do you want to make it?", block: "Proposed change:\n  `retries`: 3" };
+    set({ turn: turn([turnItem({ ...approval(), asked })]) });
+    const { main, off } = await open();
+    expect(main.textContent).toContain(asked.lead);
+    expect(main.all("pre").map((p) => p.textContent)).toEqual([asked.block]);
+    off();
+  });
+
   it("Dismiss offers Undo, which restores only that item and draws it again in Needs you", async () => {
     const next = nextStep("approval", { repo: "o/a", issue: 5, runId: "r9" }, { watched: true, issueUrl: "https://github.com/o/a/issues/5" });
     const item = turnItem(next);

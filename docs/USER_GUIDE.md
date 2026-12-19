@@ -12716,6 +12716,12 @@ help:
   paused: false                 # true: the emergency stop, see "Pause" below
   actions: false                # Ask Foundry may propose actions, such as a resume or cancel of a run (below); default false
   act_alone: false              # with actions on: do a resume, restart or watch you asked for without a press; see "Act alone, then say so"
+  self_heal:                    # investigate failed story runs by itself; see "Investigate failed runs by itself"
+    enabled: false
+    max_rounds: 3
+    max_seconds: 300
+    per_run_usd: 2
+    per_day_usd: 10
   audience: everyone            # or admins, or pilot: administrators and pilot_accounts
   pilot_accounts: []            # account ids that may ask in the pilot stage, besides the administrators
   model: haiku                  # a model spec; without it, default_model
@@ -12798,6 +12804,26 @@ you ask for them, and says in the answer that it did:
 | **Watch the run** | the run is queued, running or waiting |
 
 All of this must be true. Otherwise you get the usual **Review the change** button.
+
+**Investigate failed runs by itself (`help.self_heal.enabled`).** Off by default; an administrator switches it on
+in the **Ask Foundry** card (**Investigate failed runs by itself**) or in `config.yaml`. With it, Ask Foundry looks
+into a failed story run once, when no fixed rule explains the failure, without anyone asking. It reads the run
+and its own story with the same read-only look-ups as your question, and changes nothing. When it finds a cause
+and a change, the story's status comment gets one **Note** with the cause and the proposed change, shown
+literally in a code block, and the run shows the same question as a **You** next step. Only you decide whether
+to make the change.
+
+- **One try per failure.** A failure (run and failed step) is looked into once, also after a restart. A later
+  failure with the same error (same repository, flow, step and first error line) is not looked into again within
+  30 days; its record says "looked into before".
+- **Limits.** `max_rounds` (look-ups, default 3), `max_seconds` (the whole investigation, default 300),
+  `per_run_usd` (default $2 reserved for one investigation) and `per_day_usd` (default $10 for all of a UTC day).
+  The reservation is taken before each investigation; when it does not fit, nothing runs and the record says
+  "daily limit reached". Each model call is also held to `help.max_cost_usd_per_turn` (default $0.10), so one
+  investigation can cost less than its reservation. `help.self_heal.model` sets another model; without it the
+  Ask Foundry model is used.
+- **Record.** Each attempt writes one audit line (`help-ask`, detail `self-heal`) with the result: `asked`,
+  `nothing-found`, `daily-limit`, `looked-into-before` or `failed`, and the cost.
 
 - **You gave a plain order.** Your whole message is a short order, for example "resume it", "please restart
   #12" or "retry the run and watch it". A question mark ("can you resume it?"), quoted text, other words
@@ -13487,6 +13513,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `help.investigate.max_rounds` | **Most look-ups per question:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
 | `help.investigate.max_seconds` | **Most time per question (seconds):** When this time is used up, no more look-ups are made and one last model call has to answer. | `180` | whole number from 10 to 1800 | at once | Settings |
 | `help.investigate.max_cost_usd` | **Most cost per question ($):** When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied. | `0.5` | number, more than 0, at most 100 | at once | Settings |
+| `help.self_heal.enabled` | **Investigate failed runs by itself:** Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; it changes nothing. | `false` | `true` or `false` | at once | Settings |
+| `help.self_heal.model` | **Self-healing model:** The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model. | not set | text | at once | Settings |
+| `help.self_heal.max_rounds` | **Most look-ups per failed run:** After this many look-ups one last model call has to answer. | `3` | whole number from 1 to 10 | at once | Settings |
+| `help.self_heal.max_seconds` | **Most time per failed run (seconds):** The whole investigation of one failed run is stopped after this time. | `300` | whole number from 30 to 1800 | at once | Settings |
+| `help.self_heal.per_run_usd` | **Most cost per failed run ($):** The most the investigation of one failed run may cost; not applied for a model without a price. | `2` | number, more than 0, at most 20 | at once | Settings |
+| `help.self_heal.per_day_usd` | **Most cost of self-healing per day ($):** The cost per failed run is set aside from this before each investigation, counted in UTC. | `10` | number, more than 0, at most 200 | at once | Settings |
 
 ### Settings: bot
 
