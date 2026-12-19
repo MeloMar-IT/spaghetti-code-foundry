@@ -494,6 +494,14 @@ interrupted during the pack, and removes the lock. The lock has no time limit: i
 made it runs. A generator ignores it only when that process is gone, and on Windows, where the owner cannot be told,
 a leftover lock stays until someone deletes it.
 
+A generator from before `.flow-pack-lock` existed knows only the `.generation-lock-<pid>` files. So `prepack` also
+writes `.generation-lock-<npm pid>` into each flow folder (`flows/` and `tests/fixtures/flows/`), and `postpack`
+removes them again; when the npm process cannot be told, the file is `.generation-lock-0`, which always counts as
+running. The owner is looked up with `ps`, retried up to three times. `postpack` compares the owner with the one that
+`prepack` recorded in the lock, so a failing `ps` in only one hook does not make a healthy pack fail. `postpack` accepts
+a recorded owner that is alive only when it is the hook's parent, or the grandparent on Linux. If neither hook can tell
+the owner, a replacement lock that also has no owner is still accepted, as before.
+
 **Guarded reads.** Every place that runs a flow reads its file through `readFlowText` in `src/flow/load.ts`, which
 refuses a folder whose generation did not finish (`IncompleteGenerationError`). This covers `loadFlow`, the admin run
 start in `src/server/api-runs.ts`, the architect and the gitflow upgrade of a saved run.
