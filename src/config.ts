@@ -563,8 +563,9 @@ export type ServiceConfig = z.infer<typeof ServiceSchema>;
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 const roleSpec = z.string().trim().min(1).max(200).optional();
+export const API_CODER_REFUSED = "writing code through the API is not supported: use api: for the reviewer only";
 /** The coder writes files, which an `api:` model (a read-only call, #1628) cannot do. */
-const coderSpec = roleSpec.refine((s) => s?.split(":")[0] !== "api", "writing code through the API is not supported: use api: for the reviewer only");
+const coderSpec = roleSpec.refine((s) => s?.split(":")[0] !== "api", API_CODER_REFUSED);
 
 /** Which agent codes and which reviews, as model specs ("sonnet", "codex:gpt-5"); a repository's entry wins, one role at a time. */
 const RolesSchema = z

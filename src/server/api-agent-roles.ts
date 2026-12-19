@@ -7,13 +7,14 @@ import { auditActions } from "../auth/audit.js";
 import { changeDetail, configChanges } from "../auth/audit-changes.js";
 import { githubNameOf } from "../auth/repo-url.js";
 import { getRepo } from "../auth/repos.js";
-import { CONFIG_PATH, configVersion, editConfigText, parseConfigText, readConfigText, STALE_CONFIG, type Config } from "../config.js";
+import { API_CODER_REFUSED, CONFIG_PATH, configVersion, editConfigText, parseConfigText, readConfigText, STALE_CONFIG, type Config } from "../config.js";
 import { writeAtomic } from "../engine/policy-store.js";
+import { CODEX_CONTAINER_DEFAULT_MODEL } from "../agents/codex-model.js";
 import { providerStatuses } from "../agents/health.js";
 import { specReadiness, type ReadinessFacts, type SpecReadiness } from "../agents/readiness.js";
 import { AGENT_ROLES } from "../flow/schema.js";
 import { sharedSetupCheck } from "../setup-check.js";
-import { DEFAULT_ROLE_AGENTS, roleSpecs, specOf, toTarget, type Agent, type AgentRole } from "../agents/targets.js";
+import { apiProviderName, DEFAULT_ROLE_AGENTS, providers, roleSpecs, specOf, toTarget, type Agent, type AgentRole } from "../agents/targets.js";
 import { writeSettingsFile } from "../settings/config-backups.js";
 import { settingsWriteError } from "./api-admin.js";
 import { guardedRepos } from "./api-repos.js";
@@ -28,6 +29,10 @@ export interface RoleChoice extends SpecReadiness {
   /** The model spec; "" is the default (or, for a repository, the Foundry setting). */
   spec: string;
   label: string;
+  /** Set for an API choice: a read-only call through the provider's API, for the reviewer only. */
+  via?: "api";
+  /** What the page says next to an API choice. */
+  note?: string;
 }
 
 export interface RolesView {
@@ -55,6 +60,30 @@ export const sameAgentWarning = (agent: Agent): string => `Coder and reviewer ar
 
 const bad = (msg: string): HttpError => new HttpError(400, msg);
 
+/** The model of an API choice when the provider has no `default_model`. */
+const API_CHOICE_MODELS = { anthropic: "claude-sonnet-5-5", openai: CODEX_CONTAINER_DEFAULT_MODEL };
+
+export const apiChoiceNote = (providerName: string): string =>
+  `API review, no repository search — the diff and requested files are sent to ${apiProviderName(providerName)}`;
+
+function apiExtras(spec: string, config: Config): Pick<RoleChoice, "via" | "note"> {
+  const { via, provider } = specOf(spec, config);
+  return via === "api" ? { via, note: apiChoiceNote(provider ?? "the provider") } : {};
+}
+
+/** One API choice per built-in provider, as long as the provider of that name is still of its own kind. */
+function apiChoiceSpecs(config: Config): string[] {
+  const all = providers(config);
+  return (["anthropic", "openai"] as const).flatMap((name) => {
+    const p = all[name];
+    return p?.kind === name ? [`api:${name}:${p.default_model ?? API_CHOICE_MODELS[name]}`] : [];
+  });
+}
+
+const isApiSpec = (spec: string): boolean => spec.split(":")[0] === "api";
+const apiCoderError = (): HttpError =>
+  new HttpError(400, `coder: ${API_CODER_REFUSED}`, undefined, { issues: [{ path: "coder", message: API_CODER_REFUSED }] });
+
 /** The body of a PUT: `coder` and/or `reviewer`, each a model spec or null (back to the default). A key that is left out is kept. */
 export function parseRolesBody(body: unknown): RolesChange {
   if (typeof body !== "object" || body === null || Array.isArray(body)) throw bad("the body must be an object");
@@ -68,6 +97,7 @@ export function parseRolesBody(body: unknown): RolesChange {
     if (typeof value !== "string") throw bad(`${key} must be a model or null`);
     const spec = value.trim();
     if (!spec || spec.length > MAX_SPEC) throw bad(`${key} must be a model of 1 to ${MAX_SPEC} characters, or null`);
+    if (key === "coder" && isApiSpec(spec)) throw apiCoderError();
     out[key as AgentRole] = spec;
   }
   if (!Object.keys(out).length) throw bad("name coder or reviewer");
@@ -87,6 +117,13 @@ const specToCheck = (role: AgentRole, spec: string | undefined): string | undefi
 
 const nameOfSpec = (spec: string): string => {
   const parts = spec.split(":");
+  if (parts[0] === "api") {
+    const names: Record<string, string> = { anthropic: "Claude API", openai: "OpenAI API" };
+    const provider = parts[1] ?? "";
+    const name = Object.hasOwn(names, provider) ? names[provider]! : `${provider} API`;
+    const model = parts.slice(2).join(":");
+    return `${name}${model ? `: ${model}` : ""} (no command-line tool)`;
+  }
   const codex = parts[0] === "codex";
   const rest = (codex ? parts.slice(1) : parts).join(":");
   if (spec === "sonnet") return "Claude Sonnet";
@@ -98,7 +135,7 @@ const nameOfSpec = (spec: string): string => {
 
 /** The specs the lists offer, each with its readiness. `keep` are current values that must stay listed (marked as set by hand). */
 export function roleChoices(config: Config, facts: ReadinessFacts, keep: readonly string[] = []): RoleChoice[] {
-  const specs = ["sonnet", "opus", "codex"];
+  const specs = ["sonnet", "opus", "codex", ...apiChoiceSpecs(config)];
   for (const p of facts.providers) {
     if (!p.ok || !p.models?.length) continue;
     for (const m of p.models.slice(0, MAX_LOCAL_MODELS)) {
@@ -106,11 +143,12 @@ export function roleChoices(config: Config, facts: ReadinessFacts, keep: readonl
       if (p.agents?.includes("codex")) specs.push(`codex:${p.name}:${m}`);
     }
   }
-  const out: RoleChoice[] = specs.map((spec) => ({ spec, label: nameOfSpec(spec), ...specReadiness(spec, config, facts) }));
+  const choice = (spec: string, label: string): RoleChoice => ({ spec, label, ...specReadiness(spec, config, facts), ...apiExtras(spec, config) });
+  const out = specs.map((spec) => choice(spec, nameOfSpec(spec)));
   for (const spec of keep) {
     if (spec && !specs.includes(spec)) {
       specs.push(spec);
-      out.push({ spec, label: `${nameOfSpec(spec)} (set by hand)`, ...specReadiness(spec, config, facts) });
+      out.push(choice(spec, `${nameOfSpec(spec)} (set by hand)`));
     }
   }
   return out;
@@ -136,7 +174,7 @@ export function rolesView(config: Config, facts: ReadinessFacts, repository?: st
     const check = specToCheck(role, given ?? undefined);
     const base: SpecReadiness = check ? specReadiness(check, config, facts) : { ready: true, state: "ready", detail: "ready" };
     const what = given ? nameOfSpec(given) : role === "reviewer" ? "Codex" : "the flow's own model";
-    defaults[role] = { spec: "", label: key ? `Foundry setting: ${what}` : `Default: ${what}`, ...base };
+    defaults[role] = { spec: "", label: key ? `Foundry setting: ${what}` : `Default: ${what}`, ...base, ...(given ? apiExtras(given, config) : {}) };
   }
   const keep = [...new Set([...Object.values(foundry), ...Object.values(own)].filter((s): s is string => !!s))];
   const view: RolesView = { foundry, effective, defaults, choices: roleChoices(config, facts, keep) };
@@ -170,6 +208,7 @@ export function applyRolesChange(o: { text: string; change: RolesChange; reposit
   } catch (e) {
     throw bad(`invalid config: ${storedConfigProblem(e)}`);
   }
+  if (typeof o.change.coder === "string" && isApiSpec(o.change.coder.trim())) throw apiCoderError();
   const body = structuredClone(before) as Config;
   let target: Partial<Record<AgentRole, string>> = body.roles;
   if (o.repository) target = body.roles.repositories[o.repository] ??= {};

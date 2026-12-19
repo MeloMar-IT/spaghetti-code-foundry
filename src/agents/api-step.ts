@@ -16,7 +16,7 @@ import { estimateTokens, runApi, tooLargeMessage } from "../steps/api.js";
 import { costOf, priceFor } from "../usage/events.js";
 import { accountIdFor } from "./ai-account-env.js";
 import { reviewContext, type ReviewContext } from "./api-context.js";
-import { apiKeyVariable, providers, type Target } from "./targets.js";
+import { apiKeyVariable, apiProviderName, providers, type Target } from "./targets.js";
 
 /** The most estimated tokens of one conversation, context and files read included. */
 export const API_CONTEXT_LIMIT_TOKENS = 150_000;
@@ -24,9 +24,7 @@ export const API_CONTEXT_LIMIT_TOKENS = 150_000;
 const SYSTEM_NOTE = "You have no shell and cannot run commands. The change to review is in the data blocks. Read more of the project only with read_file and list_files.";
 
 export function apiLine(t: Pick<Target, "providerName">): string {
-  const names: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI" };
-  const name = Object.hasOwn(names, t.providerName) ? names[t.providerName] : t.providerName;
-  return `    · API review, no repository search — the diff and the files it asks for go to ${name}`;
+  return `    · API review, no repository search — the diff and the files it asks for go to ${apiProviderName(t.providerName)}`;
 }
 
 export const apiKeyMessage = (variable: string): string => `the API key is missing or was refused: set ${variable} in the server's environment and restart the server`;
