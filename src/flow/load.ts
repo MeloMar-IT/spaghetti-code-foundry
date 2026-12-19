@@ -76,10 +76,16 @@ export function parseFlow(text: string, source = "<flow>"): Flow {
 /** Left by the flow generator (MARKER in scripts/flow-output.mjs) while the flows of a folder are being replaced. */
 export const INCOMPLETE_MARKER = ".generation-incomplete";
 
-function assertComplete(path: string): void {
-  if (existsSync(join(dirname(path), INCOMPLETE_MARKER))) {
-    throw new Error(`${path}: the flows in this folder were not all generated; run "npm run flows" again`);
+/** A flow file in a folder whose generation did not finish. */
+export class IncompleteGenerationError extends Error {
+  constructor(readonly path: string) {
+    super(`${path}: the flows in this folder were not all generated; run "npm run flows" again`);
+    this.name = "IncompleteGenerationError";
   }
+}
+
+function assertComplete(path: string): void {
+  if (existsSync(join(dirname(path), INCOMPLETE_MARKER))) throw new IncompleteGenerationError(path);
 }
 
 /**

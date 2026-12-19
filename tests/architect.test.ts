@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { KEY_MISSING, KEY_UNREADABLE, NEEDS_TOKEN, NO_RUN_OWNER, TOKEN_MISSING, TOKEN_UNREADABLE, addRepo } from "../src/auth/repos.js";
 import { SIGN_IN_SENTENCES, TOKEN_REFUSED_REASON } from "../src/engine/guards.js";
 import type { RunSummary } from "../src/engine/state.js";
@@ -268,6 +268,21 @@ describe("askArchitect", () => {
     expect(() => askArchitect(s.deps, owner, sess.id)).toThrow(/already/);
     expect(getSession(sess.id)!.architect?.runId).toBe("lost");
     expect(s.calls.submitted).toEqual([]);
+  });
+
+  it("refuses while the shipped flows are being written", () => {
+    // Not under `home`: that is the data folder, which holds only what the data catalogue knows.
+    const flowsDir = mkdtempSync(join(tmpdir(), "shipped-flows-"));
+    onTestFinished(() => rmSync(flowsDir, { recursive: true, force: true }));
+    writeFileSync(join(flowsDir, "refine-brief.yaml"), readFileSync("flows/refine-brief.yaml", "utf8"));
+    const s = stub();
+    const deps = { ...s.deps, flowsDir };
+    expect(askArchitect(deps, owner, session().id).runId).toBe("new-1");
+    writeFileSync(join(flowsDir, ".generation-incomplete"), "");
+    const second = session("A second idea");
+    expect(() => askArchitect(deps, owner, second.id)).toThrow(expect.objectContaining({ code: "busy", message: "the server's flows are being written again; try again in a minute" }));
+    expect(s.calls.submitted).toHaveLength(1);
+    expect(getSession(second.id)!.architect).toBeUndefined();
   });
 
   it("starts a new run for the idea, with the session as the source", () => {
