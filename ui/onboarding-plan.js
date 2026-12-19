@@ -34,17 +34,22 @@ export async function ensureWatcher(a, repoId, ask) {
       if (shown === null) return null;
       found = await a.addRepoWatcher(repoId, body, shown);
     } catch (e) {
-      if (e?.status !== 409) throw e;
-      const rows = await a.repoWatchers(repoId); // made meanwhile (another tab), or switched off
+      if (e?.status !== 409 && !e?.late) throw e;
+      let rows;
+      try {
+        rows = await a.repoWatchers(repoId); // made meanwhile (another tab), switched off, or written by a late add
+      } catch (readError) {
+        throw e.late ? e : readError; // "it may have been saved" says more than a failed read
+      }
       const own = (Array.isArray(rows) ? rows : []).find((w) => w?.id === id);
       found = issuesWatcherOf(rows);
-      if (!found && own?.enabled === false) {
+      if (!found && !e.late && own?.enabled === false) { // after a late add nothing more is written
         const change = { enabled: true };
         const shown = await confirmPreview(await a.previewRepoWatcherChange(repoId, id, change), ask, words);
         if (shown === null) return null;
         found = await a.saveRepoWatcher(repoId, id, change, shown);
       }
-      found ??= own;
+      if (!e.late) found ??= own;
       if (!found) throw e;
     }
   }

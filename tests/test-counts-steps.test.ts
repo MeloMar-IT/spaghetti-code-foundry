@@ -96,6 +96,7 @@ describe("the step records", () => {
         shell("broken", 'mkdir "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"'),
     );
     expect(s.testRecording).toBe(1);
+    expect(s.elseRecording).toBe(1);
     expect(s.history.map((h) => [h.testRuns, h.testRunsMissing])).toEqual([[{ full: 1 }, undefined], [{}, undefined], [undefined, true]]);
     for (const d of readdirSync(join(s.runDir, "slot-waits")).slice(0, 2)) expect(existsSync(join(s.runDir, "slot-waits", d, "test-runs"))).toBe(false);
   });

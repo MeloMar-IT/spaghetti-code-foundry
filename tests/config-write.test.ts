@@ -75,31 +75,37 @@ describe("writeConfigFile", () => {
     expect(existsSync(p)).toBe(true);
   });
 
-  it("writes the whole text when each write takes only a few bytes", () => {
+  it("writes every byte when each write takes only a few", () => {
     const p = join(dir, "config.yaml");
-    const text = "name: caf\u00e9\nother: value\n";
-    let calls = 0;
-    writeConfigFile(p, text, {
-      writeChunk: (fd, data, at) => {
-        calls++;
-        return writeSync(fd, data, at, Math.min(3, data.length - at));
-      },
-    });
+    writeFileSync(p, "old\n");
+    chmodSync(p, 0o640);
+    const text = "name: \u00e4\u20ac\nx: 1\n";
+    writeConfigFile(p, text, { write: (fd, data, offset, length) => writeSync(fd, data, offset, Math.min(length, 3)) });
     expect(readFileSync(p, "utf8")).toBe(text);
-    expect(calls).toBeGreaterThan(1);
+    expect(mode(p)).toBe(0o640);
     expect(tmpFiles()).toEqual([]);
   });
 
-  it.each([
-    ["fails", (): number => { throw new Error("disk full"); }, "disk full"],
-    ["writes nothing", (): number => 0, "could not be written completely"],
-  ])("keeps the old content when a later write %s after a part was written", (_name, later, message) => {
+  const notAll = "not written completely";
+  it.each<[string, (length: number) => number, string]>([
+    ["reports nothing", () => 0, notAll],
+    ["reports a negative count", () => -1, notAll],
+    ["reports a fraction", () => 0.5, notAll],
+    ["reports more than asked", (length) => length + 1, notAll],
+    ["finds the disk full", () => { throw new Error("disk full"); }, "disk full"],
+  ])("keeps the old file when a write after a partial one %s", (_name, then, message) => {
     const p = join(dir, "config.yaml");
     writeFileSync(p, "old\n");
+    chmodSync(p, 0o640);
+    let calls = 0;
     expect(() =>
-      writeConfigFile(p, "new content\n", { writeChunk: (fd, data, at) => (at === 0 ? writeSync(fd, data, 0, 3) : later()) }),
+      writeConfigFile(p, "a longer new text\n", {
+        write: (fd, data, offset, length) => (++calls === 1 ? writeSync(fd, data, offset, 3) : then(length)),
+      }),
     ).toThrow(message);
+    expect(calls).toBe(2);
     expect(readFileSync(p, "utf8")).toBe("old\n");
+    expect(mode(p)).toBe(0o640);
     expect(tmpFiles()).toEqual([]);
   });
 

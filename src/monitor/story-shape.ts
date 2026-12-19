@@ -1,4 +1,5 @@
 import { BLOCKED, liveRedactor } from "../credentials/redact.js";
+import { CAUSE_MARKER_LINE } from "./cause.js";
 import { EXTRA_PATHS, LEFTOVER, scanText, type CleanDeps, type Names } from "./clean.js";
 import { episodeOf, type Finding, type FindingInvestigation } from "./findings.js";
 import { fenced, markerFor, plain } from "./story.js";
@@ -159,16 +160,22 @@ export type TextCheck = "ok" | "unsafe" | "unavailable";
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * The last check of the whole text of a bug story before it goes to GitHub. The monitor's own marker (the last line) is
- * the only hidden comment allowed. `unavailable` when the check cannot run; never throws.
+ * The last check of the whole text of a bug story before it goes to GitHub. The only hidden comments allowed are the
+ * monitor's own marker (the last line) and, directly before it, one cause marker (#1407). `unavailable` when the check
+ * cannot run; never throws.
  */
 export async function checkStoryText(story: { title: string; body: string }, fingerprint: string, names: Names, deps: CleanDeps = {}): Promise<TextCheck> {
   try {
     if (!names.complete) return "unavailable";
     const marker = markerFor(fingerprint);
     const lines = story.body.split("\n");
-    while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
+    const dropBlank = () => {
+      while (lines.length && !lines[lines.length - 1]!.trim()) lines.pop();
+    };
+    dropBlank();
     if (lines.pop()?.trim() !== marker) return "unsafe";
+    dropBlank();
+    if (CAUSE_MARKER_LINE.test(lines[lines.length - 1]?.trim() ?? "")) lines.pop();
     const text = `${story.title}\n${lines.join("\n")}`.trimEnd();
     if (text.includes("<!--")) return "unsafe";
     const redactor = (deps.redactor ?? liveRedactor)();

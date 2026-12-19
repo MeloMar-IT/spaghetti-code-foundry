@@ -127,8 +127,10 @@ import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
 import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
-import { runContainersOn } from "../containers/run-steps.js";
+import { runContainersOn, socketClient } from "../containers/run-steps.js";
+import { containerTarget } from "../containers/requests.js";
 import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
+import { DependencyRepair, PERIODS_FILE, containerServiceControl, staleRunContainers, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -200,6 +202,8 @@ export interface ServerOptions {
   freeSpace?: FreeSpace;
   /** How often a new run held for the run container service is looked at again, in ms (default 30000). A test makes it short. */
   containersRecheckMs?: number;
+  /** The self-repair (#1599) with its own service control and waits. Tests only: without it, FACTORY_NO_SELF_REPAIR=1 turns the repair off. */
+  repair?: { service: ServiceControl; waitMs?: number; pollMs?: number };
   /** The clock of the workspace clean-up (default: the real one; the clean-up is off when FACTORY_NO_WORKSPACE_CLEANUP=1 unless a clock is given). A test passes its own. */
   cleanupNow?: () => number;
   /**
@@ -444,9 +448,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const disk = () => diskState(freeSpace, dataDir, effective.limits.min_free_gb);
   // Health of what runs depend on (#1598): new runs wait while the container service or its Docker is down.
   let wake: (() => void) | undefined;
+  // Self-repair and notices (#1599), fed by every health check once it exists.
+  let repairs: DependencyRepair | undefined;
   const health = new DependencyHealth({
     checks: serverDependencyChecks({ home: dataDir, env: process.env, containersOn: () => runContainersOn(effective), disk, claudeBin: opts.claudeBin }),
     onChange: () => wake?.(),
+    onChecked: (entries) => {
+      if (!warming && !retired()) repairs?.observe(entries);
+    },
     log,
   });
   if (!warming) await health.waitForContainers(); // before the queue exists; a warm-up start asks in begin()
@@ -478,7 +487,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
       ctx.feed?.kick();
-      if (s.status === "failed") checkHealth();
+      // while something is down, every finished run is a chance to see it came back
+      if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
       // A run that stopped for a missing skill may be the reason for a skill gap issue.
       if (s.status === "stopped" && s.skillPlan?.action === "stop") gapSweep?.kick();
       // The architect's read for a refinement session: the session takes in the end; no watcher has anything to do with it.
@@ -585,6 +595,30 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     plugins,
     ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
+  if (opts.repair || process.env.FACTORY_NO_SELF_REPAIR !== "1") {
+    repairs = new DependencyRepair({
+      periodsFile: join(dataDir, PERIODS_FILE),
+      runsDir: opts.runsDir,
+      service: opts.repair?.service ?? containerServiceControl({ env: process.env }),
+      ...(opts.repair?.waitMs === undefined ? {} : { waitMs: opts.repair.waitMs }),
+      ...(opts.repair?.pollMs === undefined ? {} : { pollMs: opts.repair.pollMs }),
+      containersOn: () => runContainersOn(effective),
+      recheck: async () => {
+        await health.refreshContainers();
+        return health.entries().find((e) => e.id === "container-service")?.state;
+      },
+      staleRuns: async () => {
+        await runIndex.whenReady();
+        return staleRunContainers(runIndex.entries().map((e) => e.brief), { busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id) });
+      },
+      busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+      client: () => socketClient(containerTarget(dataDir, process.env)),
+      notify: (alerts) => sendAlerts(ctx, alerts),
+      log,
+    });
+    // what the check before the queue found
+    if (!warming && !retired()) repairs.observe(health.entries());
+  }
   ctx.importConfirmed = () => {
     syncStored();
     scheduler.kick();
@@ -1067,6 +1101,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (warming) {
         scheduler.close();
         health.close();
+        repairs?.close();
         runIndex.stop();
         plugins.dispose?.();
         server.close();
@@ -1105,6 +1140,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearTimeout(retryTimer);
       scheduler.close();
       health.close();
+      repairs?.close();
       workspaceCleaner?.stop();
       ctx.queueWatch?.stop();
       runIndex.stop();

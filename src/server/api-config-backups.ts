@@ -1,9 +1,9 @@
 import { configChanges, shownPath, shownValue } from "../auth/audit-changes.js";
 import { ownerNames } from "../auth/run-owner.js";
 import { StoreError } from "../auth/store.js";
-import { configVersion, parseConfigText, readConfigText, type Config } from "../config.js";
+import { configVersion, parseConfigText, readConfigText, storedConfigTree, type Config } from "../config.js";
 import { SettingBackupError } from "../repos/setting-backups.js";
-import { findConfigBackup, listConfigBackups, planConfigUndo, shownConfigBackups, type ConfigBackup, type ConfigChange } from "../settings/config-backups.js";
+import { findConfigBackup, listConfigBackups, planConfigUndo, shownConfigBackups, storedKeysOfUndo, type ConfigBackup, type ConfigChange } from "../settings/config-backups.js";
 import { saveConfigBody } from "./api-admin.js";
 import { backupByName } from "./api-setting-backups.js";
 import { reasonOf } from "./change-reason.js";
@@ -46,10 +46,10 @@ function view(b: ConfigBackup, names: Map<string, string>, why: string | undefin
 }
 
 /** Why the change cannot be undone now; undefined when it can. */
-function refusal(current: Config | undefined, b: ConfigBackup, history: readonly ConfigBackup[]): string | undefined {
+function refusal(current: Config | undefined, b: ConfigBackup, history: readonly ConfigBackup[], storedNow: object): string | undefined {
   if (!current) return "config.yaml is not valid; fix the file first";
   try {
-    planConfigUndo(current, b, history);
+    planConfigUndo(current, b, history, storedNow);
     return undefined;
   } catch (e) {
     if (e instanceof SettingBackupError) return e.message;
@@ -85,10 +85,12 @@ export const configBackupRoutes: Route = async (ctx, req, res, seg, method, user
   if (seg.length === 2 && method === "GET") {
     const limit = limitOf(req);
     const answer = guarded(ctx.diagLog, () => {
-      const current = currentConfig(readConfigText());
+      const text = readConfigText();
+      const current = currentConfig(text);
+      const storedNow = storedConfigTree(text);
       const history = shownConfigBackups();
       const names = ownerNames();
-      return listConfigBackups(limit).map((b) => view(b, names, refusal(current, b, history)));
+      return listConfigBackups(limit).map((b) => view(b, names, refusal(current, b, history, storedNow)));
     });
     return send(res, 200, answer), true;
   }
@@ -102,15 +104,17 @@ export const configBackupRoutes: Route = async (ctx, req, res, seg, method, user
     } catch (e) {
       throw new HttpError(400, `invalid config: ${storedConfigProblem(e)}`);
     }
-    const { id, next } = guarded(ctx.diagLog, () => {
+    const { id, next, keys } = guarded(ctx.diagLog, () => {
       const history = shownConfigBackups();
       const found = findConfigBackup(seg[2]!, history);
-      return { id: found.id, next: planConfigUndo(current, found, history) };
+      return { id: found.id, next: planConfigUndo(current, found, history, storedConfigTree(text)), keys: storedKeysOfUndo(found) };
     });
     // as the Settings page sends it: plugins and services are never part of a save
     delete next.plugins;
     delete next.services;
-    const out = saveConfigBody(ctx, req, user.id, text, next, { action: "undo", reason, undoOf: id });
+    const out = saveConfigBody(ctx, req, user.id, text, next, {
+      action: "undo", reason, undoOf: id, ...(keys.put.length || keys.drop.length ? { storedKeys: keys } : {}),
+    });
     res.setHeader("x-config-version", configVersion(out.text));
     return send(res, 200, { undo: out.backup ? view(out.backup, ownerNames(), undefined) : null, config: configView(out.config) }), true;
   }

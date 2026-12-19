@@ -3,8 +3,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
-import { SEQ_WORK_LIMIT } from "../src/config-edit.js";
-import { configVersion, editConfigText, parseConfigText, resetConfigText, saveConfig, type Config } from "../src/config.js";
+import { SEQ_WORK_LIMIT, setYamlKey } from "../src/config-edit.js";
+import { configVersion, editConfigText, parseConfigText, resetConfigText, saveConfig, storedConfigTree, storedKeysText, type Config } from "../src/config.js";
+
+describe("keys of the file without an effective change", () => {
+  it("sets a key into empty text, a new map and an existing map", () => {
+    expect(setYamlKey("", ["concurrency"], 2)).toBe("concurrency: 2\n");
+    expect(parse(setYamlKey("concurrency: 2\n", ["audit", "retention_days"], 30))).toEqual({ concurrency: 2, audit: { retention_days: 30 } });
+    expect(parse(setYamlKey("audit:\n  retention_days: 30\n", ["concurrency"], 2))).toEqual({ concurrency: 2, audit: { retention_days: 30 } });
+  });
+
+  it("puts a stored default back and drops it again", () => {
+    const put = storedKeysText("audit:\n  retention_days: 30\n", { put: [{ path: ["concurrency"], value: 2 }], drop: [] });
+    expect(put).toContain("concurrency: 2");
+    expect(parseConfigText(put)).toEqual(parseConfigText("audit:\n  retention_days: 30\n"));
+    expect(storedKeysText("concurrency: 2\n", { put: [], drop: [["concurrency"]] })).toBe("");
+  });
+
+  it("refuses a key that would change a setting", () => {
+    expect(() => storedKeysText("", { put: [{ path: ["concurrency"], value: 5 }], drop: [] })).toThrow("cannot be put back");
+  });
+
+  it("reads a text that is no mapping as no keys", () => {
+    expect(["v0\n", "- 1\n", "a: [\n", ""].map((t) => storedConfigTree(t))).toEqual([{}, {}, {}, {}]);
+  });
+});
 
 /** Apply `change` to the parsed text and write the result in place. */
 const edit = (text: string, change: (c: Record<string, any>) => void) => {

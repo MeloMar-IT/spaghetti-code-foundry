@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync } from "node:fs";
+import type { LocalStoryFacts } from "../stories/local-store.js";
 import { join } from "node:path";
 import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
@@ -262,6 +263,9 @@ const FILE_CHECK_MS = 30_000;
 const OVERRULE_GH_MS = 30_000;
 /** The limit of the label write that corrects a finished run's label while another story holds the lock. */
 const LABEL_FIX_MS = 30_000;
+/** What `correctStatusLabel` did; "possible": a dry look found something to correct. */
+export type LabelCorrection = "done" | "not-done" | "unconfirmed" | "not-needed" | "refused" | "possible";
+
 /** Thrown by the guard of a label write when the issue was seen closed while the write waited (#1337); never leaves the watcher. */
 class ClosedMeanwhile extends Error {
   constructor() { super("the issue was closed meanwhile"); }
@@ -1664,7 +1668,11 @@ export class Watcher {
     return true;
   }
 
-  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; skipIf?: () => boolean }) {
+  /**
+   * `skipIf` is asked after the wait for the issue's order and, for a local story, under its lock with the story as it is then.
+   * `fresh` reads the story again after that wait, right before `skipIf` and the write; false writes nothing.
+   */
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; fresh?: () => Promise<boolean>; skipIf?: (story?: LocalStoryFacts) => boolean }) {
     const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
     let givenUp = false;
     let skipped = false;
@@ -1673,14 +1681,15 @@ export class Watcher {
       // before the write: a check given up while it waited for the order or for the lock writes nothing.
       const alive = o?.alive;
       const checked = alive ? () => { try { alive(); } catch (e) { givenUp = true; throw e; } } : undefined;
-      const guard = () => {
+      const guard = (story?: LocalStoryFacts) => {
         checked?.();
-        if (o?.skipIf?.()) throw new ClosedMeanwhile(); // closed while the write waited for the story lock (#1337)
+        if (o?.skipIf?.(story)) throw new ClosedMeanwhile(); // closed or changed while the write waited for the story lock (#1337)
       };
-      await inOrder(this.labelKey(n), () => {
+      await inOrder(this.labelKey(n), async () => {
         checked?.();
-        if (o?.skipIf?.()) { skipped = true; return Promise.resolve(); } // the issue was seen closed while this waited: no write (#1261)
-        return this.store.setLabels(n, label, remove, o?.timeoutMs ?? this.labelFixMs, guard);
+        // the read comes first: what skipIf says must still hold when the write starts
+        if ((o?.fresh && !(await o.fresh())) || o?.skipIf?.()) { skipped = true; return; } // closed or changed while this waited: no write (#1261)
+        await this.store.setLabels(n, label, remove, o?.timeoutMs ?? this.labelFixMs, guard);
       });
     } catch (e) {
       if (e instanceof ClosedMeanwhile) skipped = true;
@@ -1691,6 +1700,76 @@ export class Watcher {
     }
     if (skipped) return; // nothing was written, so nothing is recorded as done
     recordRepair(labelCorrected(repair, "done"));
+  }
+
+  /**
+   * The one label correction self-healing may make (#1603): an open story whose newest run is this failed run, and that
+   * wears exactly the working or the queued label while nothing of it runs or waits, gets the failed label. A story with
+   * no status label is left alone: the next check could start a new run for it. `dryRun` only says whether there is
+   * something to correct. `may` is asked again right before the write.
+   */
+  async correctStatusLabel(issue: number, runId: string, o: { may: () => boolean; dryRun?: boolean }): Promise<LabelCorrection> {
+    if (this.retired || this.cfg.source !== "issues") return "refused";
+    return this.asRepo(async (): Promise<LabelCorrection> => {
+      const mark = closedMark();
+      /** The status labels of the story; undefined when it is not an open story (no epic, no pull request). */
+      const wornNow = async (): Promise<string[] | undefined> => {
+        const got = await this.store.get(issue, this.labelFixMs);
+        if (!got || String(got.state).toLowerCase() !== "open" || (got as { pull_request?: unknown }).pull_request) return undefined;
+        const names = (got.labels ?? []).map((l) => (typeof l === "string" ? l : (l.name ?? "")));
+        if (isTrackingEpic({ number: issue, body: got.body, labels: names })) return undefined;
+        const lower = names.map((n) => n.toLowerCase());
+        return this.allStatus.filter((s) => lower.includes(s.toLowerCase()));
+      };
+      const fits = async (): Promise<boolean> => {
+        const worn = await wornNow();
+        return worn?.length === 1 && isBusyLabel(worn[0], this.L);
+      };
+      /** Synchronous: it also runs right before the write. */
+      const idle = (): boolean => {
+        const newest = this.d.scheduler.briefs().find((b) => b.githubRepo === this.repo && b.issue === String(issue));
+        if (this.retired || seenClosedAfter(this.repo, issue, mark) || newest?.dirName !== runId) return false;
+        let run: RunSummary | undefined;
+        try {
+          run = this.d.scheduler.get(runId);
+        } catch {
+          return false;
+        }
+        return !!run && run.status === "failed" && labelFor(run, this.L) === this.L.failed && !this.issueBusy(issue, run);
+      };
+      /** Exactly one status label, and it is the working or the queued one. */
+      const fitting = (names: readonly string[]): boolean => {
+        const lower = names.map((n) => n.toLowerCase());
+        const worn = this.allStatus.filter((s) => lower.includes(s.toLowerCase()));
+        return worn.length === 1 && isBusyLabel(worn[0], this.L);
+      };
+      if (!idle() || !(await fits())) return "not-needed";
+      if (o.dryRun) return o.may() ? "possible" : "refused";
+      let refused = false;
+      try {
+        // asked again after the wait for the order and, for a local story, under its lock with the labels it has then
+        await this.correctLabel(issue, this.L.failed, runId, this.allStatus, {
+          // GitHub has no story lock: read the story again inside the order; a failed read writes nothing
+          fresh: async () => {
+            const ok = await fits().catch(() => false);
+            refused ||= !ok;
+            return ok;
+          },
+          skipIf: (story) => (refused = !o.may() || !idle() || (!!story && (story.state !== "open" || !fitting(story.labels)))),
+        });
+      } catch {
+        // a write can fail after the label was changed: the story says what happened
+      }
+      if (refused) return "refused";
+      try {
+        const worn = await wornNow();
+        if (worn?.length !== 1 || worn[0] !== this.L.failed) return "not-done";
+      } catch {
+        return "unconfirmed";
+      }
+      this.act(`#${issue} label → ${this.L.failed} (self-healing)`);
+      return "done";
+    });
   }
 
   /** A status label write in the issue's label order, skipped when the issue was seen closed since `mark` (#1261, #1337). True when written. */

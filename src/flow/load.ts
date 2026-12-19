@@ -73,9 +73,30 @@ export function parseFlow(text: string, source = "<flow>"): Flow {
   return res.data;
 }
 
+/** Left by the flow generator (MARKER in scripts/flow-output.mjs) while the flows of a folder are being replaced. */
+export const INCOMPLETE_MARKER = ".generation-incomplete";
+
+function assertComplete(path: string): void {
+  if (existsSync(join(dirname(path), INCOMPLETE_MARKER))) {
+    throw new Error(`${path}: the flows in this folder were not all generated; run "npm run flows" again`);
+  }
+}
+
+/**
+ * The text of one flow file. The folder is checked before and after the read, so a generation that starts during
+ * the read is caught. A generator writes each file by rename, so a read never returns a half-written file.
+ * This narrows the race but does not lock out a generator: readers do not take the generator's lock.
+ */
+export function readFlowText(path: string, read: (p: string) => string = (p) => readFileSync(p, "utf8")): string {
+  assertComplete(path);
+  const text = read(path);
+  assertComplete(path);
+  return text;
+}
+
 export function loadFlow(nameOrPath: string, repo: string): { flow: Flow; path: string } {
   const path = resolveFlowPath(nameOrPath, repo);
-  return { flow: parseFlow(readFileSync(path, "utf8"), path), path };
+  return { flow: parseFlow(readFlowText(path), path), path };
 }
 
 export interface FlowListing {
@@ -105,7 +126,7 @@ export function listFlows(repo: string): FlowListing[] {
       const path = join(dir, file);
       let text: string | undefined;
       try {
-        text = readFileSync(path, "utf8");
+        text = readFlowText(path);
         const hit = listed.get(path);
         let listing: ListingFields;
         if (hit && hit.text === text) listing = hit.listing;

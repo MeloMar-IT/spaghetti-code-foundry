@@ -689,6 +689,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   const earlierByAccount = new Map<string, number>();
   // The switch to the rule's `else` model (#1583), at most once in a visit.
   let switched: StepRecord["switched"];
+  // The switch is already in the record of the try a restart stopped (#1585).
+  let continuesSwitch = false;
   let afterTimeout = false;
   let before: string | undefined;
   // What a restart needs to go on with the same try: the active try, every try so far, the baseline of the work tree (see switchToElse).
@@ -718,6 +720,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     ...(launchedOn ? { aiAccount: launchedOn } : {}),
     ...(blips || models ? { retried: { blips, models } } : {}),
     ...(switched ? { switched } : {}),
+    ...(continuesSwitch ? { continuesSwitch: true as const } : {}),
     ...(toolTimes ? { tools: toolTimes } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(slotWaitMs ? { slotWaitMs } : {}),
@@ -813,6 +816,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   const active = saved?.switched ? resumedTarget(saved, [target, ...(elseRoute ? [elseRoute.to] : []), ...fallbacks]) : undefined;
   if (saved?.switched && active) {
     switched = saved.switched;
+    continuesSwitch = Boolean(saved.recorded);
     fallbackFrom = switched.from;
     target = active;
     for (const label of saved.tried ?? []) tried.add(label);
