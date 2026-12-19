@@ -20,6 +20,7 @@ import type { RunSkillPlan } from "../skills/run-plan.js";
 import type { SessionToolGrant } from "../skills/tool-policy.js";
 import type { PlanPoint } from "./plan-points.js";
 import type { DecidedRound } from "./questions.js";
+import type { RunHealing } from "../monitor/healing.js";
 import type { OutputLabel } from "./untrusted.js";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "cancelled" | "stopped" | "waiting";
@@ -312,6 +313,8 @@ export interface RunSummary {
   archivedBy?: string;
   /** When the clean-up removed the run's `workspace/` folder (the record, logs and evidence stay). A resume clones again and clears it. Absent: not removed. */
   workspaceRemovedAt?: string;
+  /** The failures and problem stops of the run, and who started it again while one was open (#1568, see monitor/healing.ts). Written in the same save as the status. Absent on older runs and runs that never failed. */
+  healing?: RunHealing;
 }
 
 /** An answer a person gave on the run page to the questions a run stopped with. */
@@ -378,6 +381,8 @@ export interface RunBrief {
   localTest?: true;
   /** The workspace stored with the run (#817); absent: "default". */
   workspace?: string;
+  /** `healing` of the run as stored (read it with `healingOf`). */
+  healing?: unknown;
 }
 
 export const TASK_LINE_MAX = 200;
@@ -684,7 +689,7 @@ export function testLeftoversOf(history: StepRecord[] | undefined): RunLeftovers
 
 function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
   const leftovers = testLeftoversOf(s.history);
-  return { ...(leftovers ? { testLeftovers: leftovers } : {}), runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.vars?.repo_id === "string" && !s.vars?.github_repo ? { repoId: s.vars.repo_id } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
+  return { ...(leftovers ? { testLeftovers: leftovers } : {}), runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.vars?.repo_id === "string" && !s.vars?.github_repo ? { repoId: s.vars.repo_id } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(s.healing && typeof s.healing === "object" ? { healing: s.healing } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
 }
 
 export const runFile = (runDir: string) => join(runDir, "run.json");

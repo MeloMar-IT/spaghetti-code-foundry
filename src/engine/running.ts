@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { factoryHome } from "../flow/load.js";
+import { healingOf, noteFailure } from "../monitor/healing.js";
 import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { validKeptStep } from "../containers/kept-steps.js";
@@ -224,6 +225,7 @@ export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bo
     const mtimeMs = lstatSync(runFile(runDir)).mtimeMs;
     if (s.status !== "running" || ownerState(s, mtimeMs, bootMs, o.ownPidDead === true) === "live") return undefined;
     const next: Record<string, unknown> = { ...s, status: "failed", reason: RESTART_INTERRUPTED, finishedAt: s.finishedAt ?? new Date(Math.round(mtimeMs)).toISOString() };
+    next.healing = noteFailure(healingOf(s.healing), { cause: "interrupted", at: String(next.finishedAt), runId: typeof s.runId === "string" ? s.runId : basename(runDir) });
     delete next.stepStartedAt;
     delete next.waiting;
     return next;

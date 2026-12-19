@@ -322,6 +322,29 @@ function detectorsTable(m, reload) {
     rows, { label: "Detectors", class: "compact" });
 }
 
+/** How failed runs, and runs stopped for a problem, ended (#1568). Nothing for an answer without `healing`. */
+function healingSection(m) {
+  const healing = m.healing;
+  if (!healing) return null;
+  const month = healing.windows.find((w) => w.days === 30);
+  const rows = healing.windows.map((w) => h("tr", {},
+    [`last ${w.days} days`, w.failed, w.rule, w.investigator, w.owner, w.open, w.withoutOwnerPercent === undefined ? "—" : `${w.withoutOwnerPercent}%`].map((v) => h("td", {}, String(v)))));
+  const note = (text) => h("p", { class: "muted" }, text);
+  const needed = () => (healing.causes.length ? h("ul", {}, healing.causes.map((c) => h("li", {}, `${c.cause}: ${c.count}`))) : h("p", {}, "Nothing needed you."));
+  return h("section", {},
+    h("h2", {}, "Repaired without you"),
+    note("How failed runs, and runs stopped for a problem, ended. Counted from the first failure."),
+    month?.failed
+      ? table(["Period", "Failed or stopped", "By a fixed rule", "By the investigator", "By you", "Still open", "Without you"], rows, { label: "Repaired without you", class: "compact" })
+      : h("p", {}, "No failed or stopped runs in the last 30 days."),
+    note("The investigator only asks you questions so far: it repairs nothing by itself yet."),
+    month?.afterQuestion ? note(`${month.afterQuestion} of your repairs came after a question from the investigator.`) : null,
+    month?.failed ? h("h3", {}, "What needed you (last 30 days)") : null,
+    month?.failed ? needed() : null,
+    healing.unrecorded ? note(`${healing.unrecorded} failed runs from older versions have no record and are not counted.`) : null,
+    healing.unreadable ? h("p", { class: "status bad" }, `${healing.unreadable} run records cannot be read: the figures are incomplete.`) : null);
+}
+
 // The newest reload wins: an older answer that arrives later is dropped.
 let reloads = 0;
 
@@ -363,6 +386,7 @@ export async function renderProblems(main, { data } = {}) {
     note,
     switchRow(m, reload),
     list,
+    healingSection(m),
     h("details", {}, h("summary", {}, `Mutes (${(m.mutes ?? []).length})`), (m.mutes ?? []).length ? mutesTable(m, reload) : h("p", { class: "muted" }, "No mutes.")),
     monitorSettingsSection(m, reload),
     ...((m.repairs ?? []).length ? [
