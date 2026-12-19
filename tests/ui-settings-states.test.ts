@@ -20,8 +20,10 @@ let sent: { method: string; url: string; body: any }[];
 let configGate: Promise<void> | undefined;
 let saveGate: Promise<void> | undefined;
 let saveError: string | undefined;
+let saveWarning: string | undefined;
 
 beforeEach(() => {
+  saveWarning = undefined;
   sent = [];
   configGate = undefined;
   saveGate = undefined;
@@ -38,7 +40,7 @@ beforeEach(() => {
     sent.push({ method: init.method, url, body: init.body ? JSON.parse(init.body) : undefined });
     if (url === "/api/clean") return reply({ workspaces: [], runs: [], kept: [], freedMb: 0 });
     if (saveGate) await saveGate;
-    return saveError ? reply({ error: saveError }, 400) : reply({});
+    return saveError ? reply({ error: saveError }, 400) : reply(saveWarning ? { save_warning: saveWarning } : {});
   };
 });
 afterEach(() => {
@@ -97,6 +99,15 @@ describe("save", () => {
     expect(status(main).attrs.class).toBe("status ok");
     expect(button(main, "Save").disabled).toBe(false);
     expect(toastText()).toBe("Settings saved");
+  });
+  it("shows the warning of a save that could not be confirmed on disk", async () => {
+    const main = await draw();
+    saveWarning = "it could not be confirmed on disk: after a power cut the old settings may come back";
+    button(main, "Save").click();
+    await flush();
+    expect(status(main).textContent).toContain("Warning: it could not be confirmed on disk");
+    expect(status(main).attrs.class).toBe("status");
+    expect(toastText()).toBe("Settings saved, but it could not be confirmed on disk: after a power cut the old settings may come back");
   });
   it("shows Not saved. next to the button, the server's sentence, the field and an enabled button when the save fails", async () => {
     const main = await draw();

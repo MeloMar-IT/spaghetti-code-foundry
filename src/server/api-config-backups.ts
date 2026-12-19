@@ -116,7 +116,7 @@ export const configBackupRoutes: Route = async (ctx, req, res, seg, method, user
       action: "undo", reason, undoOf: id, ...(keys.put.length || keys.drop.length ? { storedKeys: keys } : {}),
     });
     res.setHeader("x-config-version", configVersion(out.text));
-    return send(res, 200, { undo: out.backup ? view(out.backup, ownerNames(), undefined) : null, config: configView(out.config) }), true;
+    return send(res, 200, { undo: out.backup ? view(out.backup, ownerNames(), undefined) : null, config: configView(out.config), ...(out.warning ? { warning: out.warning } : {}) }), true;
   }
   return false;
 };

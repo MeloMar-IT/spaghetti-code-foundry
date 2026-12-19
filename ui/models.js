@@ -1,6 +1,6 @@
 import { rolesCard } from "./agent-roles.js";
 import { api, configVersion } from "./api.js";
-import { confirmDialog, fieldFor, glyph, h, markInvalid, mount, table as domTable, toast } from "./dom.js";
+import { confirmDialog, fieldFor, glyph, h, markInvalid, mount, table as domTable, toast, unconfirmedWarning } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { pageHeader } from "./kit/product.js";
 import { emptyState, errorState, explainError, loadingState, permissionState } from "./states.js";
@@ -109,6 +109,8 @@ function changeConfig(form, change) {
     const c = await api.config();
     change(c);
     const saved = await api.saveConfig(c, version);
+    const warning = unconfirmedWarning(saved);
+    if (warning) toast(`Saved, but ${warning}`, "error");
     form.version = configVersion(saved) ?? version;
   });
   configLock = run.catch(() => {});

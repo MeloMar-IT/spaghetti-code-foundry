@@ -139,6 +139,16 @@ function closeToast(back = true) {
  * Feedback after an action. `kind` "error" (or `sticky`) stays until the ✕ is pressed; the others go after 3.5 s.
  * `action: { label, run }` draws one button (Undo); it runs once and closes the toast.
  */
+/** The warning of a save that is in the file but may not survive a power cut (`save_warning` of PUT /api/config, `warning` of the others), or undefined. */
+export const unconfirmedWarning = (answer) => answer?.save_warning ?? answer?.warning;
+
+/** Toasts `okMsg`; when the save is not confirmed on disk, the warning as an error after it. */
+export function saveToast(answer, okMsg) {
+  const warning = unconfirmedWarning(answer);
+  if (warning) toast(`${okMsg}, but ${warning}`, "error");
+  else toast(okMsg);
+}
+
 export function toast(msg, kind = "info", { action, sticky = false } = {}) {
   const el = document.getElementById("toast");
   const stays = kind === "error" || sticky;
