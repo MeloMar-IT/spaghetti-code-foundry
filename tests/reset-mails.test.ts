@@ -4,26 +4,21 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
 import { readResetLinks, writeResetLinks } from "../src/auth/reset-links.js";
-import { RESET_MAIL_BOOT, RESET_MAIL_STALE_MS, leftResetMails, readResetMails, resetMailsPath, type ResetMail } from "../src/auth/reset-mails.js";
+import { RESET_MAIL_BOOT, RESET_MAIL_STALE_MS, forgetResetMailStateForTests, leftResetMails, readResetMails, resetMailsPath, type ResetMail } from "../src/auth/reset-mails.js";
 import { sessionId } from "../src/auth/sessions.js";
-import { withAuthLock, writeJsonFile } from "../src/auth/store.js";
-import { createUser, redeemPasswordLink, setStatus } from "../src/auth/users.js";
-import { ConfigSchema } from "../src/config.js";
-import { setSmtpTransportForTests, type TestMailResult } from "../src/mail/settings.js";
-import { MAX_RESET_SENDS, closeResets, deliverPasswordReset, forgotPasswordRoute, resetMailsPending, resetMailsSettled, resumeResetMails, type ResetSender } from "../src/server/forgot-password.js";
+import { withAuthLock } from "../src/auth/store.js";
+import { redeemPasswordLink, setStatus } from "../src/auth/users.js";
+import { setSmtpTransportForTests } from "../src/mail/settings.js";
+import { MAX_RESET_SENDS, closeResets, deliverPasswordReset, forgotPasswordRoute, resetMailsPending, resetMailsSettled, resumeResetMails } from "../src/server/forgot-password.js";
 import type { ApiContext } from "../src/server/server.js";
 import { Throttle } from "../src/server/sign-in-throttle.js";
 import { fakeSmtp } from "./helpers/fake-smtp.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
-import { TEST_PASSWORD } from "./helpers/session.js";
+import { OTHER_BOOT, PUBLIC, account, cfg, fromEarlierProcess, gated, interrupted, recorder, storedTokens as tokensIn } from "./helpers/reset-mails.js";
 
 // test-budget: each case hashes real passwords and one starts a real server; slow only on a busy machine.
-const PUBLIC = "https://foundry.example.invalid";
 const NEW_PASSWORD = "test-other-password-678";
-const cfg = ConfigSchema.parse({ mail: { host: "smtp.example.invalid", from: "foundry@example.invalid" }, server: { public_url: PUBLIC } });
-const DEAD_PID = 2 ** 22 - 1;
-const OTHER_BOOT = "00000000-0000-4000-8000-000000000000";
 
 let tmp: string;
 let home: string;
@@ -48,6 +43,7 @@ afterEach(async () => {
   kc.fail();
   setSmtpTransportForTests(undefined);
   await closeResets(ctx, 0); // stops a resume timer
+  forgetResetMailStateForTests();
 });
 afterAll(() => {
   kc.remove();
@@ -56,40 +52,7 @@ afterAll(() => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-const account = (email = "ann@example.com") => createUser({ name: email, email, password: TEST_PASSWORD, role: "user" });
-const tokenOf = (link: string) => link.split("/").pop()!;
-const storedTokens = () => Object.keys(kc.items()).filter((k) => k.includes("reset-mail-"));
-/** As if another, stopped process had written the records. */
-const fromEarlierProcess = (change: Partial<ResetMail> = {}) =>
-  withAuthLock(() => writeJsonFile(resetMailsPath(), { version: 1, mails: readResetMails().map((m) => ({ ...m, boot: OTHER_BOOT, pid: DEAD_PID, ...change })) }));
-
-function recorder() {
-  const tokens: string[] = [];
-  const send: ResetSender = async (_cfg, to, link) => {
-    tokens.push(tokenOf(link));
-    return { sent: true, to };
-  };
-  return { tokens, send };
-}
-
-/** A send that stays open until its gate is opened. */
-function gated() {
-  const tokens: string[] = [];
-  const gates: ((r: TestMailResult) => void)[] = [];
-  const send: ResetSender = (_cfg, _to, link) => {
-    tokens.push(tokenOf(link));
-    return new Promise<TestMailResult>((done) => gates.push(done));
-  };
-  return { tokens, send, open: () => gates.forEach((g) => g({ sent: true, to: "x" })) };
-}
-
-/** A request whose send never returns: what a process that stops during the send leaves behind. */
-async function interrupted(email = "ann@example.com"): Promise<string> {
-  const stuck = gated();
-  void deliverPasswordReset(cfg, email, { send: stuck.send });
-  await vi.waitFor(() => expect(stuck.tokens).toHaveLength(1));
-  return stuck.tokens[0]!;
-}
+const storedTokens = () => tokensIn(kc);
 
 /** Every file under the data folder. */
 const allText = (dir: string): string =>
