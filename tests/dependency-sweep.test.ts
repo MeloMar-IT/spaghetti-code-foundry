@@ -107,6 +107,56 @@ describe("the dependency sweep", () => {
     expect(logged.filter((l) => l.includes("go on once"))).toEqual(["run container service: 1 failed run(s) go on once"]);
   });
 
+  it("queues the retry again when the first did not start, after a growing wait, at most 4 times", async () => {
+    failed(ID);
+    let t = 0;
+    const { d, submitted, logged } = deps({ now: () => t });
+    const at = async (minutes: number) => {
+      t = minutes * 60_000;
+      return resumeDependencyFailed(d);
+    };
+    // the run file does not change and no job is left: the retry did not start
+    expect(await at(0)).toEqual([ID]);
+    expect(await at(4)).toEqual([]);
+    expect(await at(5)).toEqual([ID]);
+    expect(logged.join("\n")).toContain("try 2 of 4");
+    expect(await at(6)).toEqual([]);
+    expect(await at(20)).toEqual([ID]);
+    expect(await at(65)).toEqual([ID]);
+    expect(await at(1000)).toEqual([]);
+    expect(submitted).toHaveLength(4);
+  });
+
+  it("does not queue it again while the job waits or runs, or once the retry is recorded", async () => {
+    failed(ID);
+    let t = 0;
+    const busy = { queued: false, active: false };
+    const { d, submitted } = deps({ now: () => t });
+    d.scheduler = { ...d.scheduler, isQueued: () => busy.queued, isActive: () => busy.active };
+    expect(await resumeDependencyFailed(d)).toEqual([ID]);
+    t = 3_600_000;
+    busy.queued = true;
+    expect(await resumeDependencyFailed(d)).toEqual([]);
+    Object.assign(busy, { queued: false, active: true });
+    expect(await resumeDependencyFailed(d)).toEqual([]);
+    busy.active = false;
+    failed(ID, { dependencyRetriedAt: "2026-10-07T11:00:00Z" });
+    expect(await resumeDependencyFailed(d)).toEqual([]);
+    expect(submitted).toHaveLength(1);
+  });
+
+  it("starts the count again after the run left the failed state, also when no try was left", async () => {
+    failed(ID);
+    let t = 0;
+    const { d, submitted } = deps({ now: () => t });
+    for (let i = 0; i < 6; i++, t += 7_200_000) await resumeDependencyFailed(d);
+    expect(submitted).toHaveLength(4);
+    failed(ID, { status: "succeeded", reason: undefined });
+    await resumeDependencyFailed(d);
+    failed(ID);
+    expect(await resumeDependencyFailed(d)).toEqual([ID]);
+  });
+
   it("queues nothing when it is off, or stopped while the service is asked", async () => {
     failed(ID);
     const off = deps({ off: () => true });
