@@ -3,7 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { keptStepGone, replayKeptOutput, runStepKeeper, validKeptStep } from "../src/containers/kept-steps.js";
+import { keptPickup, keptStepGone, keptStepUncollected, keptStepWaitsLine, replayKeptOutput, runStepKeeper, validKeptStep } from "../src/containers/kept-steps.js";
+import { makeRedactor } from "../src/credentials/redact.js";
+import { takeKeptStep } from "../src/steps/process.js";
 import type { ContainerClient } from "../src/containers/run-steps.js";
 import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
 import type { KeptContainerStep } from "../src/engine/state.js";
@@ -79,6 +81,61 @@ describe("runStepKeeper", () => {
     other.summary.containerStep = good;
     expect(other.keeper.take()).toBeUndefined();
     expect(other.summary.containerStep).toBeUndefined();
+  });
+});
+
+describe("a kept step that was not picked up (#1618)", () => {
+  const o = { top: true, inContainer: true, aborted: false };
+
+  it("is uncollected only for the top-level step of a container run that the record names, without an abort", () => {
+    const summary = { containerStep: good };
+    expect(keptStepUncollected(summary, "build", o)).toBe(true);
+    expect(keptStepUncollected(summary, "other", o)).toBe(false);
+    expect(keptStepUncollected(summary, null, o)).toBe(false);
+    expect(keptStepUncollected({}, "build", o)).toBe(false);
+    expect(keptStepUncollected(summary, "build", { ...o, top: false })).toBe(false);
+    expect(keptStepUncollected(summary, "build", { ...o, inContainer: false })).toBe(false);
+    expect(keptStepUncollected(summary, "build", { ...o, aborted: true })).toBe(false);
+  });
+
+  it("is a pickup try only with a container, the current step and its record", () => {
+    const engine = { container: {}, keptStepId: "build", summary: { containerStep: good } };
+    expect(keptPickup(engine, "build")).toBe(true);
+    expect(keptPickup({ ...engine, container: undefined }, "build")).toBe(false);
+    expect(keptPickup({ ...engine, keptStepId: undefined }, "build")).toBe(false);
+    expect(keptPickup({ ...engine, summary: {} }, "build")).toBe(false);
+    expect(keptPickup(engine, "other")).toBe(false);
+  });
+
+  it("names the step and only the first line of the reason, cut to 200 characters", () => {
+    const line = keptStepWaitsLine("build", `  ${"x".repeat(300)}\nsecond line`);
+    expect(line).toContain('the step "build"');
+    expect(line).toContain(`(${"x".repeat(200)});`);
+    expect(line).not.toContain("second line");
+  });
+
+  const make = () => {
+    const summary: { containerStep?: KeptContainerStep } = { containerStep: good };
+    const restart = runStepKeeper(summary, { current: () => "build", save: () => undefined, restartReason: RESTART_INTERRUPT });
+    return { summary, container: { restart } as never };
+  };
+  const broken = () => {
+    throw new Error("cannot read the store");
+  };
+
+  it("leaves the record when the redaction read throws, and rethrows", () => {
+    const { summary, container } = make();
+    expect(() => takeKeptStep({ container }, broken)).toThrow("cannot read the store");
+    expect(summary.containerStep).toEqual(good);
+  });
+
+  it("takes the record once the redaction is ready, or the caller brought its own redactor", () => {
+    const ready = make();
+    expect(takeKeptStep({ container: ready.container }, () => undefined)).toEqual(good);
+    expect(ready.summary.containerStep).toBeUndefined();
+    const own = make();
+    expect(takeKeptStep({ container: own.container, redactor: makeRedactor([]) }, broken)).toEqual(good);
+    expect(takeKeptStep({}, broken)).toBeUndefined();
   });
 });
 

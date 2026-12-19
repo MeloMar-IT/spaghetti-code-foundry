@@ -15,6 +15,7 @@ import { type CommitIdentity, ISOLATED_AGENT_ENV, agentNoSignInEnv, heldWorkspac
 import { evaluationLimits } from "../engine/eval-limits.js";
 import { skillDepsInContainer, skillSession } from "../engine/skill-lock.js";
 import { boundContainerGit } from "../containers/run-git.js";
+import { KEPT_SIGN_IN_LINE, keptPickup } from "../containers/kept-steps.js";
 import { readProjectPinsAsync } from "../skills/project-pins.js";
 import { catalogueTaskText, CATALOGUE_ISSUE_STEP, runSkillCatalogue, type RunCatalogue } from "../skills/run-catalogue.js";
 import { liveCanonicalDeps } from "../skills/run-canonical.js";
@@ -144,13 +145,16 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     const account = aiAccountSignIn(engine.summary.aiAccounts, t);
     const conflict = account && !("refused" in account) && t.agent === "claude" && claudeSettingsConflict(engine.summary.workdir!);
     const stopped = account && "refused" in account ? account.refused : conflict ? aiAccountSettingsConflict() : undefined;
-    if (stopped) {
+    // a try that picks up a kept step starts no process: the step runs with the sign-in it started with (#1618)
+    if (stopped && !keptPickup(engine, step.id)) {
       if (!step.skip_if_signed_out) engine.accessFailed = true;
       engine.log(`    ! ${stopped}`);
       return { ok: false, output: stopped, error: stopped, final: true };
     }
-    if (account && "env" in account) {
-      env = { ...env, ...account.env };
+    if (stopped) {
+      engine.log(`    · ${KEPT_SIGN_IN_LINE} (${stopped})`);
+    } else if (account && "env" in account) {
+      env ={ ...env, ...account.env };
       engine.log(`    · signs in with the AI account "${account.name}"`);
     } else {
       // the Claude token of the Keychain (`scf auth set-token`), when the step would get no key variable
@@ -695,7 +699,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   let before: string | undefined;
   // What a restart needs to go on with the same try: the active try, every try so far, the baseline of the work tree (see switchToElse).
   const persist = () => {
-    if (keeps && elseRoute) keepElseTry(engine, { step: step.id, before, switched, afterTimeout, earlier, earlierByAccount: Object.fromEntries(earlierByAccount), active: target.label, tried: [...new Set([...tried, target.label])] });
+    // a continued switch keeps its `recorded` flag: the next resume must not count the switch again (#1618 review)
+    if (keeps && elseRoute) keepElseTry(engine, { step: step.id, before, switched, afterTimeout, earlier, earlierByAccount: Object.fromEntries(earlierByAccount), active: target.label, tried: [...new Set([...tried, target.label])], ...(continuesSwitch ? { recorded: true } : {}) });
   };
   const accountOfTarget = (): string | undefined => {
     const id = accountIdFor(engine.summary.aiAccounts, target);

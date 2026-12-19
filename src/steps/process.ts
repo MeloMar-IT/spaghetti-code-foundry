@@ -306,12 +306,23 @@ export function busyPriority(p: RunPriority | undefined, busy: boolean): RunPrio
   return busy ? "background" : p;
 }
 
+/**
+ * The kept step of an earlier process, if this call picks one up. The record is taken only once its output can be redacted: when the
+ * stored credentials cannot be read this throws, and the record stays for the next resume (#1618).
+ */
+export function takeKeptStep(opts: Pick<ProcessOptions, "container" | "redactor">, ready: () => unknown = requireRedaction): KeptContainerStep | undefined {
+  const restart = opts.container?.restart;
+  if (!restart) return undefined;
+  if (!opts.redactor) ready();
+  return restart.take();
+}
+
 /** Spawn a process, tee stdout/stderr into a log file, and collect output. While busy mode holds, a process with a priority starts at background. */
 export async function runProcess(cmd: string, args: string[], given: ProcessOptions): Promise<ProcessResult> {
   if (given.container) {
     const opts: ProcessOptions = { ...given, priority: undefined, sandboxProfile: undefined };
     // a step that went on through a restart of the server (#1467) is taken here: it already runs and does not wait for a place
-    const kept = opts.container?.restart?.take();
+    const kept = takeKeptStep(opts);
     if (!opts.heavy) return startProcess(cmd, args, opts, undefined, kept);
     return withHeavySlot(
       opts.heavy,
