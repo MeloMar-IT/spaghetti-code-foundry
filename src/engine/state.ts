@@ -203,6 +203,8 @@ export interface RunSummary {
   reason?: string;
   /** When a watcher saw the run's open issue without its trigger label while the run waited for answers or was cancelled while stopped. A resume removes it. */
   parkedAt?: string;
+  /** When the run was resumed once by itself after a dependency it failed on came back (#1600). Never cleared. */
+  dependencyRetriedAt?: string;
   runDir: string;
   /** In memory only: the stored runDir of a run that was read from runs-archive. */
   movedFrom?: string;

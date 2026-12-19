@@ -74,6 +74,8 @@ export interface WatcherManagerOptions {
   ghIdentity?: (repoId: string) => RepoGhIdentity;
   /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
   reliabilityBudget?: (repo: string, signal?: AbortSignal) => Promise<RepoBudget | undefined>;
+  /** Is the run container service answering again (asked fresh)? Passed to every watcher (#1600). */
+  containersUp?: () => Promise<boolean>;
   /** Told of the incidents the monitor recorded in a check, once each: the urgent alerts (#1035). */
   onIncidents?: (fresh: Incident[]) => void;
 }
@@ -237,6 +239,7 @@ export class WatcherManager {
         scheduler: this.o.scheduler,
         runsDir: this.o.runsDir,
         repo: this.o.repo,
+        containersUp: this.o.containersUp,
         dailyBudget: () => (this.o.config().cost_limits ? this.o.config().daily_budget_usd : undefined),
         areaWait: this.o.areaWait,
         log: this.o.log,

@@ -21,7 +21,7 @@ import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from ".
 import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
-import { failedIndex, failureSummary, isBaselineStop } from "../failure.js";
+import { dependencyRetryDue, failedIndex, failureSummary, isBaselineStop } from "../failure.js";
 import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, hasLimitSpentNote, limitSpentComment,limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
@@ -171,6 +171,8 @@ export interface WatcherDeps {
   envBackoffMs?: readonly number[];
   /** Can GitHub be reached? Asked before a restart: when not, the restart waits and no try is used up. Default: a connection to github.com. */
   reachable?: () => Promise<boolean>;
+  /** Is the run container service answering again (asked fresh)? Without it, a run that failed on it is never resumed here. */
+  containersUp?: () => Promise<boolean>;
 }
 
 export interface WatcherStatus {
@@ -343,6 +345,8 @@ export class Watcher {
   private ticking = false;
   /** Refused runs this process resumed after the refusal was lifted (#922). */
   private readonly liftedTried = new Set<string>();
+  /** Runs whose one retry after a container service outage this process queued (the run records it when it starts). */
+  private readonly dependencyTried = new Set<string>();
   private tickToken = 0;
   /** A check that takes longer is given up, so "Check now" and the next check work again (gh has no timeout). */
   checkTimeoutMs = 10 * 60_000;
@@ -1364,12 +1368,12 @@ export class Watcher {
   }
 
   /** Queues the resume. False, and nothing queued, when another process drives the run: it is left to that process. */
-  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false): boolean {
+  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false, dependencyTry = false): boolean {
     if (this.drivenElsewhere(runId)) {
       this.act(`#${issue} run ${runId} is driven by another process → left to it`);
       return false;
     }
-    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}) }, first, asNewRun);
+    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}), ...(dependencyTry ? { dependencyRetry: true as const } : {}) }, first, asNewRun);
     this.act(`#${issue} ${why} → resuming run ${runId}${labelled ? ` · label → ${jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L)}` : ""}`);
     return true;
   }
@@ -1705,6 +1709,13 @@ export class Watcher {
       return false;
     }
     return true;
+  }
+
+  /** `stillResumable`, and the run was not parked, archived or retried since. */
+  private stillRetryable(n: number, was: RunSummary, mark: number): boolean {
+    if (!this.stillResumable(n, was, mark)) return false;
+    const now = this.d.scheduler.get(was.runId);
+    return !!now && dependencyRetryDue(now);
   }
 
   /**
@@ -2849,6 +2860,30 @@ export class Watcher {
             track.runId = runId;
             await this.followJob(n, runId, this.L.queued);
           }
+          started++;
+          if (isFirst) firstStarted++;
+        } else if (run && this.d.containersUp && !this.dependencyTried.has(run.runId) && dependencyRetryDue(run)) {
+          // The container service did not answer (#1600): the story goes on by itself, once, when it answers again.
+          if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
+          if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
+          if (!budgetLeft) { holds.push(this.held("daily_budget", issue, { runId: run.runId })); continue; }
+          if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
+          if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
+          if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          alive();
+          const up = await this.d.containersUp().catch(() => false);
+          alive();
+          if (!up) {
+            holds.push(this.failedHold(issue, run, run.reason));
+            continue;
+          }
+          if (!this.stillRetryable(n, run, closedFrom)) continue;
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
+          // The label write waited: the run is read again before the resume.
+          if (!this.stillRetryable(n, run, closedFrom)) continue;
+          if (!this.resume(n, run.runId, "the run container service answers again: it goes on once", undefined, true, first, undefined, false, false, true)) continue;
+          this.dependencyTried.add(run.runId);
+          await this.followJob(n, run.runId, this.L.queued);
           started++;
           if (isFirst) firstStarted++;
         } else {

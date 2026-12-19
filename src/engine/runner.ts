@@ -44,6 +44,7 @@ import { CODEX_LOGIN_NOT_RETURNED, returnCodexLogin } from "../agents/codex-logi
 import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { fallbackTargets } from "../agents/targets.js";
 import { explainFailure } from "../failure-explain.js";
+import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
@@ -189,6 +190,8 @@ export interface ResumeOptions extends CommonOptions {
   decision?: ApprovalDecision;
   /** A watcher restarts a run that failed because of its environment: the run counts the restart. */
   envRestart?: boolean;
+  /** The one retry after the container service came back (#1600): refused when the run is no longer due for it. */
+  dependencyRetry?: boolean;
 }
 
 export function newRunId(now = new Date()): string {
@@ -465,7 +468,10 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // Records of step visits that the history does not name (a parallel sibling that finished or a step cut short by the stop)
   // are not recovered: the run's test counts are then not known, rather than too low.
   if (summary.testRecording === 1 && unrecordedTestRuns(summary.runDir, (summary.history ?? []).map((h) => h.logFile ?? ""))) summary.testCountsUnknown = true;
-  const from = opts.from ?? summary.state.next;
+  // the automatic retry (#1600) is checked again here, under the driver lock: the run may have changed while it was queued
+  if (opts.dependencyRetry && !dependencyRetryDue(summary)) throw new Error("the run changed meanwhile: it is not retried by itself");
+  // a run that failed on the container service before its first step has no step to go on at: it starts at the first one
+  const from = opts.from ?? summary.state.next ?? (containerServiceFailed(summary) ? dependencyResumePoint(summary) : undefined);
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
   // With no checkout left, the run goes back to the step that clones: later steps need the files. Only for the usual resume.
@@ -490,7 +496,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // a step kept in the run container is picked up only by the resume of a run that a restart interrupted, or that its server stopped
   // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
   if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
-  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
+  Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
   claimRunStart(opts.runsDir, () => saveResumedRun(summary));

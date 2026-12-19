@@ -22,6 +22,7 @@ import { TOKEN_MIN } from "../credentials/store.js";
 import { hideAiAccounts } from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
+import { startDependencySweep } from "./dependency-sweep.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
@@ -450,14 +451,23 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let wake: (() => void) | undefined;
   // Self-repair and notices (#1599), fed by every health check once it exists.
   let repairs: DependencyRepair | undefined;
+  let kickDependencySweep: () => void = () => {};
   const health = new DependencyHealth({
     checks: serverDependencyChecks({ home: dataDir, env: process.env, containersOn: () => runContainersOn(effective), disk, claudeBin: opts.claudeBin }),
-    onChange: () => wake?.(),
+    onChange: (why) => {
+      wake?.();
+      if (!why) kickDependencySweep();
+    },
     onChecked: (entries) => {
       if (!warming && !retired()) repairs?.observe(entries);
     },
     log,
   });
+  /** Asks the container service again: a resume is not held by the queue, so it goes only on a fresh answer (#1600). */
+  const containersUp = async () => {
+    await health.refreshContainers();
+    return health.containersUp();
+  };
   if (!warming) await health.waitForContainers(); // before the queue exists; a warm-up start asks in begin()
   const scheduler = new Scheduler({
     importPaused: queueWaits,
@@ -564,7 +574,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   opts.onStartStage?.("watchers");
   let budgetFor: ReturnType<typeof budgetService> | undefined;
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
+  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
@@ -637,6 +647,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let auditSweep: () => void = () => {};
   let stopProjectSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
+  let stopDependencySweep: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
   };
@@ -676,6 +687,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
       opts.signInSweepMs,
     );
+    // Runs that failed because the run container service did not answer go on once by themselves when it answers again (#1600).
+    const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
+    stopDependencySweep = dependencySweep.stop;
+    kickDependencySweep = () => void dependencySweep.kick();
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
@@ -1114,6 +1129,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(refinementTimer);
       stopProjectSweep();
       stopSignInSweep();
+      stopDependencySweep();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();
