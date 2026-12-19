@@ -240,7 +240,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "help.investigate.max_rounds": G("Most look-ups per question", "After this many look-ups one last model call has to answer."),
   "help.investigate.max_seconds": G("Most time per question (seconds)", "When this time is used up, no more look-ups are made and one last model call has to answer."),
   "help.investigate.max_cost_usd": G("Most cost per question ($)", "When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied."),
-  "help.self_heal.enabled": G("Investigate failed runs by itself", "Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; it changes nothing."),
+  "help.self_heal.enabled": G("Investigate failed runs by itself", "Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself."),
   "help.self_heal.model": G("Self-healing model", "The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model."),
   "help.self_heal.max_rounds": G("Most look-ups per failed run", "After this many look-ups one last model call has to answer."),
   "help.self_heal.max_seconds": G("Most time per failed run (seconds)", "The whole investigation of one failed run is stopped after this time."),

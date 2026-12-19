@@ -8,7 +8,7 @@ import { ACTIONS, LIST_MAX, sameAbout, type ActionDef, type About, type RunAbout
 import { ActionGrants, grantsOf, sameBinding, textDigest,type Grant, type GrantBinding } from "../help/grants.js";
 import { OutcomeSchema, type Outcome, type OutcomeResult, type Seen, SEEN } from "../help/outcome.js";
 import type { Impact } from "../help/plan.js";
-import { HelpError, addOutcome, getConversation } from "../help/store.js";
+import { HelpError, addOutcome, getConversation, isFiled, releaseFiling, reserveFiling, type Conversation } from "../help/store.js";
 import { REFUSAL_WORDS, type Asker, type RefusalCode } from "../help/turn.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { gateRun } from "../run-gate.js";
@@ -37,7 +37,41 @@ export class ActionRefused extends Error {
   }
 }
 
+/**
+ * Where a proposed action comes from and where its outcome goes: the conversations of Ask Foundry, or the one proposal
+ * of self-healing, which has no conversation (`help-self-heal-act.ts`).
+ */
+export interface ProposalSource {
+  action(owner: string, conversation: string, message: string, index: number): ProposedAction;
+  /** The stored draft a filing is built from; nothing when there is none. */
+  draft(owner: string, conversation: string, message: string, draft: number): unknown;
+  addOutcome(owner: string, conversation: string, message: string, outcome: Outcome): void;
+  isFiled(owner: string, conversation: string, message: string, draft: number): boolean;
+  reserveFiling(owner: string, conversation: string, message: string, draft: number): boolean;
+  releaseFiling(owner: string, conversation: string, message: string, draft: number): void;
+  /** The last line of a filed story, instead of Ask Foundry's own. */
+  footer?: string;
+}
+export type ProposedAction = NonNullable<Conversation["messages"][number]["reply"]>["actions"][number];
+
+/** The stored conversations. The store is only called inside the functions: the imports are a cycle. */
+const CONVERSATIONS: ProposalSource = {
+  action: (owner, conversation, message, index) => replyAction(owner, conversation, message, index),
+  draft: (owner, conversation, message, draft) => getConversation(owner, conversation).messages.find((m) => m.id === message)?.reply?.drafts[draft],
+  addOutcome: (owner, conversation, message, outcome) => void addOutcome(owner, conversation, message, outcome),
+  isFiled: (owner, conversation, message, draft) => isFiled(owner, conversation, message, draft),
+  reserveFiling: (owner, conversation, message, draft) => reserveFiling(owner, conversation, message, draft),
+  releaseFiling: (owner, conversation, message, draft) => releaseFiling(owner, conversation, message, draft),
+};
+export const proposalsOf = (deps: ActionDeps): ProposalSource => deps.proposals ?? CONVERSATIONS;
+
 export interface ActionDeps {
+  /** Without it: the stored conversations. */
+  proposals?: ProposalSource;
+  /** The name a hint is signed with, instead of the account's. */
+  signer?: string;
+  /** Asked right before each write of a hint to the story; it throws an `ActionRefused` to write nothing more. */
+  beforeWrite?: () => void;
   /** Whether the account may use Ask Foundry now (`helpAllowed`); passed in, so this file does not import the routes. */
   allow: (a: Asker) => RefusalCode | undefined;
   grants?: ActionGrants;
@@ -333,7 +367,7 @@ export function prepareAction(ctx: ApiContext, user: User, conversation: string,
   if (!parsed.success) throw bad();
   const { message, index, step } = parsed.data;
   if (parsed.data.text !== undefined || parsed.data.shown !== undefined) throw bad(); // no run action here takes a text or a dry check
-  const proposed = replyAction(user.id, conversation, message, index);
+  const proposed = proposalsOf(deps).action(user.id, conversation, message, index);
   const def = defOf(proposed.id);
   if (proposed.about.kind !== "run" || def.about !== "run") throw new ActionRefused("not-found", 404, "no such action in this answer");
   const runId = proposed.about.id;
@@ -482,7 +516,7 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
     const taken = grants.take(token, bind);
     if (!taken.ok) throw new ActionRefused("token", 409, "this confirmation does not work: it was used, has expired or was dropped; ask for a new preview");
     grant = taken.grant;
-    const proposed = replyAction(user.id, conversation, message, index);
+    const proposed = proposalsOf(deps).action(user.id, conversation, message, index);
     if (proposed.id !== grant.action || !sameAbout(proposed.about, grant.about)) throw new ActionRefused("token", 409, "this confirmation does not fit this action; ask for a new preview");
     if (stateVersion(ctx.scheduler, runId) !== grant.version) throw new ActionRefused("stale", 409, "The run changed since the preview. Ask for a new preview.");
     fresh = checkSwitches(ctx, asAsker(user), deps);
@@ -539,7 +573,7 @@ export async function confirmAction(ctx: ApiContext, user: User, conversation: s
   const outcome: Outcome = OutcomeSchema.parse({ action: def.id, about: { ...grant.about }, result, words: w.words(seen, facts.was, grant.step), recovery: w.recovery, seen, at: (deps.now ?? (() => new Date()))().toISOString() });
   let stored = true;
   try {
-    addOutcome(user.id, conversation, grant.message, outcome);
+    proposalsOf(deps).addOutcome(user.id, conversation, grant.message, outcome);
   } catch {
     stored = false;
     ctx.diagLog?.("help: an outcome could not be stored");
