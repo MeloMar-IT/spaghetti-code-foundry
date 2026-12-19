@@ -32,6 +32,10 @@ export const RESTART_STOP_WHAT = "The Foundry stopped the run for an update or a
 
 type Parts = { what: string; why: string; todo: string; startOver?: boolean; limit?: true };
 type Ctx = { step?: string };
+/** The reasons of a run that failed because the run container service did not answer (#1598). */
+const CONTAINER_SERVICE_DOWN_RE = /the run container service did not answer|Cannot reach the container service/;
+export const isContainerServiceDown = (text: string | undefined): boolean => CONTAINER_SERVICE_DOWN_RE.test(text ?? "");
+
 interface Row {
   re: RegExp;
   only?: ErrorAbout;
@@ -104,6 +108,7 @@ const ROWS: Row[] = [
   { re: /^(?:GitHub could not be reached for the app's token|GitHub's request limit is used up, so no app token|the app's token (?:could not be made|ran out during the step)|the deploy key could not be made ready)/, make: (m, s) => ({ what: stepWhat(s), why: "the repository's sign-in was not available for the step", todo: /request limit/.test(m[0]) ? "Wait a while, then resume the run" : "Resume the run to try the step again" }) },
   { re: /^the account that owns this run could not be found/, make: (_m, s) => ({ what: stepWhat(s), why: "the account that owns the run is gone, so its commits have no name", todo: "Ask the administrator to set the bot name and e-mail in Settings, then resume the run" }) },
   { re: /^the sign-in folder of this run could not be removed/, make: (_m, s) => ({ what: stepWhat(s), why: "a folder with the repository's sign-in was left in the run folder", todo: "Ask the administrator to delete the sign-in folder in the run folder, then resume the run" }) },
+  { re: CONTAINER_SERVICE_DOWN_RE, only: "run", user: (_m, s) => ({ what: stepWhat(s), why: "the run container service is not running", todo: ASK }), make: (_m, s) => ({ what: stepWhat(s), why: "the run container service is not running", todo: "Start it: run `scf containers install`, or `scf containers`" }) },
   { re: /^internal error\b/, make: () => ({ what: "The run failed", why: "the Foundry hit an error of its own", todo: RUN_PAGE_LOG }) },
 ];
 

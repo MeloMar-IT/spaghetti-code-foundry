@@ -40,6 +40,10 @@ export interface WordFacts {
   month?: boolean;
   /** `user_limit`: the disk of the data folder is nearly full. */
   disk?: boolean;
+  /** `user_limit`: the run container service does not answer. */
+  containers?: boolean;
+  /** `user_limit`: Docker does not answer the run container service. */
+  docker?: boolean;
   /** `cancelled`: cancelled while stopped, so nothing continues the run. */
   ended?: boolean;
   /** `cancelled`: the Foundry stopped the run for an update or a restart. */
@@ -122,6 +126,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   user_limit: {
     status: (f) => (f.disk
       ? "waiting — the disk is nearly full"
+      : f.containers
+      ? "waiting — the run container service is not running"
+      : f.docker
+      ? "waiting — Docker is not running"
       : f.month
       ? (f.user ? "waiting — the limit for this month is reached" : "waiting — this month's budget")
       : f.workspace
@@ -133,6 +141,12 @@ const GLOSSARY: Record<NextKind, Words> = {
       : (f.budget ? "waiting — the owner's daily budget" : f.perDay ? "waiting — the owner's limit of runs per day" : "waiting — the owner's limit of runs at the same time")),
     help: (f) => (f.disk
       ? "The disk of the data folder has less free space than the limit allows, so no new run starts. Free some disk space — the run then starts by itself."
+      : (f.containers || f.docker) && f.user
+      ? "The Foundry cannot start run containers right now, so no new run starts. Nothing to do — it starts by itself when the service is back."
+      : f.containers
+      ? "The run container service does not answer, so no new run starts. Start it with scf containers install, or scf containers — the run then starts by itself."
+      : f.docker
+      ? "Docker does not answer the run container service, so no new run starts. Start Docker — the run then starts by itself."
       : f.month
       ? (f.user
         ? "The administrator's limit for this month is reached. Nothing to do — it goes on by itself next month."
