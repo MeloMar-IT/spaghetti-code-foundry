@@ -3,9 +3,9 @@ import { mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadUpdateState, rollBack, startGuard, updateState, type GitRun, type UpdateStep } from "../src/self-update-state.js";
+import { git as runGit, loadUpdateState, rollBack, startGuard, updateState, type GitRun, type RollBackOptions, type UpdateState, type UpdateStep } from "../src/self-update-state.js";
 import { supervise } from "../src/supervise.js";
-import { STEPS, fixture, removeFixtures } from "./helpers/self-update.js";
+import { STEPS, fixture, git, removeFixtures } from "./helpers/self-update.js";
 
 // While `fake.on` is set, `spawn` returns a child that exits 0 at once: the unit cases run no build process. Other spawns are real.
 const fake = vi.hoisted(() => ({ on: false }));
@@ -48,7 +48,7 @@ describe("going back when a check of the checkout fails (fake git)", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  type Answer = { ok: boolean; out: string };
+  type Answer = { ok: boolean; out: string; code?: number };
   const yes = (out: string): Answer => ({ ok: true, out });
   const no = (out: string): Answer => ({ ok: false, out });
 
@@ -74,15 +74,17 @@ describe("going back when a check of the checkout fails (fake git)", () => {
     return { run, calls };
   }
 
-  async function goBack(run: GitRun, o: { onLog?: (m: string) => void; stopped?: () => boolean; redact?: (text: string) => string } = {}) {
-    const pending = { from: FROM, to: TO, phase: "apply" as const };
-    updateState((s) => { s.pending = pending; }, file);
+  type GoBack = { onLog?: (m: string) => void; stopped?: () => boolean; redact?: (text: string) => string; why?: RollBackOptions["why"]; lines?: string[]; seed?: UpdateState };
+  /** `seed`: written to the record before the call (default: a cut-off install). `pending` is read from it, as the supervisor does. */
+  async function goBack(run: GitRun, o: GoBack = {}) {
+    updateState((s) => { Object.assign(s, o.seed ?? { pending: { from: FROM, to: TO, phase: "apply" } }); }, file);
+    const pending = loadUpdateState(file).state.pending;
     const logs: string[] = [];
     const log = (m: string) => {
       logs.push(m);
       o.onLog?.(m);
     };
-    const ok = await rollBack({ why: "apply", pending, log, dir, file, steps: [BUILD], stepRetryWaitMs: 0, run, stopped: o.stopped, redact: o.redact });
+    const ok = await rollBack({ why: o.why ?? "apply", lines: o.lines, pending, log, dir, file, steps: [BUILD], stepRetryWaitMs: 0, run, stopped: o.stopped, redact: o.redact });
     return { ok, logs: logs.join("\n"), state: loadUpdateState(file).state };
   }
 
@@ -127,13 +129,81 @@ describe("going back when a check of the checkout fails (fake git)", () => {
 
   it("a detached HEAD at `to` keeps today's reset message and clears the record", async () => {
     // no branch at `to`: the checks before the reset fail on symbolic-ref every try, which is a failed reset, not an unreadable checkout
-    const { run, calls } = fakeGit({ branch: () => no("") });
+    const { run, calls } = fakeGit({ branch: () => ({ ok: false, out: "", code: 1 }) });
     const { ok, logs, state } = await goBack(run);
     expect(ok).toBe(false);
     expect(calls).not.toContain("reset");
     expect(logs).toContain("git could not reset the checkout: git symbolic-ref HEAD failed:");
     expect(state.pending).toBeUndefined();
     expect(state.failed).toMatchObject({ backOk: false, lines: ["git could not reset the checkout: git symbolic-ref HEAD failed:"] });
+  });
+
+  it.each([
+    ["timed out", no("timed out")],
+    ["fatal: unable to read HEAD", { ok: false, out: "fatal: unable to read HEAD", code: 128 }],
+  ])("keeps the recovery when git cannot answer the branch check: %s", async (out, answer) => {
+    const { run, calls } = fakeGit({ branch: () => answer });
+    const { ok, logs, state } = await goBack(run);
+    expect(ok).toBe(false);
+    expect(calls).not.toContain("reset");
+    expect(logs).toContain(`${UNREADABLE}git symbolic-ref HEAD failed: ${out}`);
+    expect(state.pending).toMatchObject({ from: FROM, to: TO, phase: "apply" });
+    expect(state.failed).toBeUndefined();
+  });
+
+  it("resets after a branch check that failed once", async () => {
+    let checks = 0;
+    const { run } = fakeGit({ branch: () => (++checks === 1 ? no("timed out") : undefined) });
+    const { ok, state } = await goBack(run);
+    expect(ok).toBe(true);
+    expect(state.failed).toMatchObject({ backOk: true });
+  });
+
+  /** HEAD is read once; every check after that fails. */
+  const unreadableGit = () => fakeGit({ revParse: (n) => (n === 1 ? undefined : no("fatal: busy")) });
+  const TESTED = { commit: TO, at: "2026-01-01T00:00:00.000Z" };
+
+  it("a timed-out start whose checks cannot read the checkout keeps its cause for the second start", async () => {
+    const seed: UpdateState = { pending: { from: FROM, to: TO, phase: "installed", stamp: 1 }, tested: TESTED };
+    const a = await goBack(unreadableGit().run, { why: "timeout", seed });
+    expect(a.ok).toBe(false);
+    expect(a.state.pending).toMatchObject({ phase: "apply", why: "timeout" });
+    expect(a.state.tested?.commit).toBe(TO);
+    expect(a.state.failed).toBeUndefined();
+
+    const b = await goBack(fakeGit().run, { why: "interrupted", seed: {} });
+    expect(b.ok).toBe(true);
+    expect(b.state.failed).toMatchObject({ commit: TO, stage: "start", startTries: 1, load: true, backOk: true });
+    expect(b.state.tested?.commit).toBe(TO);
+    expect(b.state.later).toBeUndefined();
+    expect(b.state.pending).toBeUndefined();
+    expect(a.logs).toContain("the server did not answer in time");
+    expect(b.logs).toContain("the server did not answer in time");
+  });
+
+  it("stores the output lines cut to the record's limits and brings them back", async () => {
+    const a = await goBack(unreadableGit().run, { lines: ["x".repeat(400), "b"] });
+    const stored = ["x".repeat(300), "b"];
+    expect(loadUpdateState(file).broken).toBe(false);
+    expect(a.state.pending?.lines).toEqual(stored);
+
+    const b = await goBack(fakeGit().run, { why: "interrupted", seed: {} });
+    expect(b.state.failed).toMatchObject({ stage: "apply", lines: stored });
+  });
+
+  it("resumes an older record without a cause as a cut-off install", async () => {
+    const seed: UpdateState = { pending: { from: FROM, to: TO, phase: "apply" }, tested: TESTED };
+    const { state, logs } = await goBack(fakeGit().run, { why: "interrupted", seed });
+    expect(logs).toContain("the install was cut off");
+    expect(state.failed).toMatchObject({ stage: "apply" });
+    expect(state.tested).toBeUndefined();
+  });
+
+  it("an explicit cause wins over the stored one", async () => {
+    const seed: UpdateState = { pending: { from: FROM, to: TO, phase: "apply", why: "timeout", lines: ["old"] } };
+    const { state } = await goBack(fakeGit().run, { why: "apply", seed });
+    expect(state.failed).toMatchObject({ stage: "apply" });
+    expect(state.failed?.lines).toBeUndefined();
   });
 
   it("tries the check after the reset again", async () => {
@@ -197,6 +267,14 @@ describe("going back when a check of the checkout fails (fake git)", () => {
 });
 
 describe("going back across two starts (real git)", () => {
+  it("git exits with code 1 for the branch check of a detached HEAD", async () => {
+    const f = fixture();
+    const branch = () => runGit(f.install, ["symbolic-ref", "--short", "-q", "HEAD"]);
+    expect(await branch()).toEqual({ ok: true, out: "main" });
+    git(f.install, "checkout", "--detach");
+    expect(await branch()).toMatchObject({ ok: false, code: 1 });
+  });
+
   it("finishes at the second start after git could not read the checkout", async () => {
     const f = fixture();
     const v1 = f.head();
