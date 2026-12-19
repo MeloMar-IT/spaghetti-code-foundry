@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -12,8 +13,11 @@ import { authLockHeld, dataHome, readJsonFile, StoreError, writeJsonFile } from 
  * step. At most one record exists: every change replays a leftover one before it saves its own.
  */
 export const aiAccountsPendingPath = () => join(dataHome(), "ai-accounts-pending.json");
-/** A record that was not replayed, because the log already shows another removal of the account. */
-export const aiAccountsSetAsidePath = () => join(dataHome(), "ai-accounts-pending.set-aside.json");
+/**
+ * A record that was not replayed, because the log already shows another removal of the account. Each has its own name,
+ * so a later one never replaces it.
+ */
+export const aiAccountsSetAsidePath = (id: string) => join(dataHome(), `ai-accounts-pending.set-aside.${id}.json`);
 
 /** The audit detail of an assignment that was cleared. */
 export const OWNER_ONLY = "claude: owner, codex: owner";
@@ -88,7 +92,7 @@ export function replayPendingLocked(listed: (account: string) => boolean): { wri
   }
   if (foreign) {
     try {
-      renameSync(aiAccountsPendingPath(), aiAccountsSetAsidePath());
+      renameSync(aiAccountsPendingPath(), aiAccountsSetAsidePath(randomUUID()));
     } catch (e) {
       throw new StoreError("cannot-write", aiAccountsPendingPath(), `cannot be set aside (${(e as NodeJS.ErrnoException).code ?? "error"})`);
     }

@@ -1,11 +1,11 @@
 // The audit lines of an AI account removal that stops partway (#1614): interrupted, then read again from disk.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { addAiAccount, aiAccountsPath, removeAiAccount, resolvePendingAiAudit, setAiAccountOf } from "../src/auth/ai-accounts.js";
-import { aiAccountsPendingPath, aiAccountsSetAsidePath } from "../src/auth/ai-accounts-pending.js";
+import { aiAccountsPendingPath } from "../src/auth/ai-accounts-pending.js";
 import { auditPath, purgeAudit, scanAuditLocked } from "../src/auth/audit.js";
 import { StoreError, withAuthLock } from "../src/auth/store.js";
 import { createUser, usersPath } from "../src/auth/users.js";
@@ -80,6 +80,12 @@ const record = () => JSON.parse(text(aiAccountsPendingPath())) as { time: string
 const removalLines = (id: string) => audit().filter((l) => l.target === id && l.action === "ai-account-remove");
 const cleanupLines = () => audit().filter((l) => l.action === "ai-account-assign" && l.detail === OWNER_ONLY);
 const sorted = (ids: string[]) => [...ids].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+
+/** The contents of the records that were set aside. */
+const setAside = () =>
+  readdirSync(process.env.FACTORY_HOME!)
+    .filter((n) => n.startsWith("ai-accounts-pending.set-aside."))
+    .map((n) => text(join(process.env.FACTORY_HOME!, n)));
 
 /** An account with two assignments of people who are not in users.json. */
 function withGonePeople() {
@@ -185,9 +191,20 @@ describe("a record found on disk", () => {
     const before = [text(auditPath()), text(aiAccountsPendingPath())];
     const log: string[] = [];
     resolvePendingAiAudit((m) => log.push(m));
-    expect([text(auditPath()), text(aiAccountsSetAsidePath())]).toEqual(before);
+    expect([text(auditPath()), ...setAside()]).toEqual(before);
     expect(existsSync(aiAccountsPendingPath())).toBe(false);
     expect(log).toEqual([expect.stringContaining("set aside")]);
+  });
+
+  it("keeps every record that was set aside", () => {
+    writeFileSync(auditPath(), `${removeLine(later)}\n`);
+    const records = [pending(), { ...pending(), cleared: [first] }].map((r) => JSON.stringify(r));
+    for (const content of records) {
+      writeFileSync(aiAccountsPendingPath(), content);
+      resolvePendingAiAudit();
+    }
+    expect(sorted(setAside())).toEqual(sorted(records));
+    expect(existsSync(aiAccountsPendingPath())).toBe(false);
   });
 
   it("is only removed when all its lines are there, also with another removal line", () => {
@@ -196,7 +213,7 @@ describe("a record found on disk", () => {
     const before = text(auditPath());
     resolvePendingAiAudit();
     expect(text(auditPath())).toBe(before);
-    expect([existsSync(aiAccountsPendingPath()), existsSync(aiAccountsSetAsidePath())]).toEqual([false, false]);
+    expect([existsSync(aiAccountsPendingPath()), setAside()]).toEqual([false, []]);
   });
 
   it("has each line once after a clean-up, and the next clean-up removes them", () => {
