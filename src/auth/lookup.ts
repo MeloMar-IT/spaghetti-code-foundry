@@ -30,13 +30,44 @@ export function findPersonId(ref: string, users: readonly { id: string; email: s
   return first;
 }
 
-/** The id of the AI account `ref` names: its id, or its exact name. UUID-shaped text is always read as an id. */
-export function findAiAccountId(ref: string, accounts: readonly { id: string; name: string }[]): string {
+/** Put before an AI account's name, it says the text is a name, also when it looks like an id. */
+export const AI_ACCOUNT_NAME_PREFIX = "name:";
+
+type AiAccountRef = readonly { id: string; name: string }[];
+
+function idsNamed(name: string, accounts: AiAccountRef): string[] {
+  return accounts.filter((a) => a.name === name).map((a) => a.id);
+}
+
+/** The one id of `ids` (the accounts named `name`); none or several are errors. */
+function one(name: string, ids: string[]): string {
+  const first = ids[0];
+  if (first === undefined) throw new LookupError("not-found", `no AI account with the name ${shown(name)}`);
+  if (ids.length > 1) throw new LookupError("ambiguous", `more than one AI account has the name ${shown(name)}: ${ids.join(", ")}; give the id`, ids);
+  return first;
+}
+
+/**
+ * `name:<text>`: the account named `<text>`, never another one (an account literally named `name:<text>` is written
+ * `name:name:<text>`). When both exist, the text is ambiguous and the id is asked for.
+ */
+function byPrefixedName(ref: string, accounts: AiAccountRef): string {
+  const name = ref.slice(AI_ACCOUNT_NAME_PREFIX.length);
+  const named = idsNamed(name, accounts);
+  const literal = idsNamed(ref, accounts);
+  if (named.length > 0 && literal.length > 0) {
+    throw new LookupError("ambiguous", `${shown(ref)} is the name of an AI account, and so is ${shown(name)}; give the id`, [...named, ...literal]);
+  }
+  return one(name, named);
+}
+
+/**
+ * The id of the AI account `ref` names: its id, or its exact name. UUID-shaped text is always read as an id, so that a
+ * retry by id never reaches another account; `name:<name>` is read as a name (see byPrefixedName).
+ */
+export function findAiAccountId(ref: string, accounts: AiAccountRef): string {
+  if (ref.startsWith(AI_ACCOUNT_NAME_PREFIX)) return byPrefixedName(ref, accounts);
   if (accounts.some((a) => a.id === ref)) return ref;
   if (UUID.test(ref)) return ref;
-  const ids = accounts.filter((a) => a.name === ref).map((a) => a.id);
-  const first = ids[0];
-  if (first === undefined) throw new LookupError("not-found", `no AI account with the name ${shown(ref)}`);
-  if (ids.length > 1) throw new LookupError("ambiguous", `more than one AI account has the name ${shown(ref)}: ${ids.join(", ")}; give the id`, ids);
-  return first;
+  return one(ref, idsNamed(ref, accounts));
 }
