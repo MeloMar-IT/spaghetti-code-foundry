@@ -636,6 +636,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     syncStored();
     scheduler.kick();
     void (ctx.services as ServiceSupervisor | undefined)?.update(retired() ? [] : wantedServices);
+    // pending reset mails wait while the install is retired
+    if (!warming && !retired()) void resumeResetMails(ctx, { off: retired });
   };
   const gone = retiredState(process.env.FACTORY_HOME ?? factoryHome());
   if (gone) log(`! this install is ${retiredText(gone)}: nothing starts and the data is read-only (\`scf admin activate\` is the way back)`);
@@ -696,7 +698,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     auditSweep();
     resolveMailIntents(ctx.diagLog);
-    void resumeResetMails(ctx);
+    void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
   else refreshStored(); // only reads

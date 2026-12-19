@@ -91,8 +91,10 @@ answers "If an account exists, a link was sent.", whether or not the address has
 after that answer, so a slow mail server shows nothing. When four reset e-mails are already being sent, or the
 server is stopping, the page answers "Too many password reset requests right now. Try again in a minute." (503, with
 a retry time of 10 seconds) for every address alike. Such a request is not counted against the limit below. An active local account with a password gets a one-time set-password link by e-mail. The e-mail is kept on
-disk until it is sent, so a restart sends it again with the same link; it is retried every minute for up to 24
-hours. The link works once and for 24 hours, like a link from an admin. Until you use it, your current password and your sessions keep
+disk until it is sent, so a restart sends it again with the same link. A mail that fails to send (for example
+when the mail server is down) is tried again after 1 minute, then after 2, 4 and so on, up to every 30 minutes,
+until the link runs out after 24 hours. A mail that may have reached the server is not sent again. While the
+install is retired, no reset mail is sent; the mails wait until it is active again. The link works once and for 24 hours, like a link from an admin. Until you use it, your current password and your sessions keep
 working. Using it sets the new password and signs out every session of the account. A new request replaces the
 link sent before. Accounts of an identity provider, service accounts and blocked accounts get no e-mail. Requests
 are limited per address and per client: after a burst of five, the page says to wait (429). Without e-mail or a

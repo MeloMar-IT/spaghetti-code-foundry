@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { KEYCHAIN_SERVICE, KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, addItem, addKey, deleteItem, deleteKey, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
+import { KEYCHAIN_SERVICE, KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, addItem, addItemAsync, addKey, deleteItem, deleteItemAsync, deleteKey, findItemAsync, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
 import { addCredential, checkKeychain, readSecret, removeCredential } from "../src/credentials/store.js";
 import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
 import { useDefaultKeychain } from "./helpers/default-keychain.js";
@@ -52,6 +52,48 @@ function sequence() {
   deleteKey(ID);
   return [found, findKey(ID)];
 }
+
+describe("the calls that do not block (#1623)", () => {
+  const item = ["example-service", "example-account"] as const;
+  const stored = () => kc!.items()["example-service\0example-account"];
+  const add = () => addItemAsync(...item, "example-value");
+
+  it("store, read and remove an item through the tool, with the value on stdin only", async () => {
+    kc = fakeKeychainTool();
+    await add();
+    expect(stored()).toBe("example-value");
+    expect(await findItemAsync(...item)).toBe("example-value");
+    expect(await deleteItemAsync(...item)).toBe(true);
+    expect(await deleteItemAsync(...item)).toBe(false);
+    expect(await findItemAsync(...item)).toBeUndefined();
+    expect(kc.calls().flat()).not.toContain("example-value");
+  });
+
+  it("report a refused write, and one that could not be read back", async () => {
+    kc = fakeKeychainTool();
+    kc.fail("add");
+    const refused = await add().catch((e: unknown) => e);
+    expect(refused).toBeInstanceOf(KeyError);
+    expect(refused).not.toBeInstanceOf(KeyWriteUnconfirmed);
+    kc.fail("find");
+    await expect(add()).rejects.toBeInstanceOf(KeyWriteUnconfirmed);
+    expect(stored()).toBe("example-value");
+  });
+
+  it("report a write without an exit code as unconfirmed", async () => {
+    kc = fakeKeychain();
+    setKeychainBackendForTests({ bin: process.env.SCF_SECURITY_BIN as string, run: () => ({ status: null, stdout: "" }) });
+    await expect(add()).rejects.toBeInstanceOf(KeyWriteUnconfirmed);
+  });
+
+  it("report a failed removal", async () => {
+    kc = fakeKeychainTool();
+    await add();
+    kc.fail("delete");
+    await expect(deleteItemAsync(...item)).rejects.toBeInstanceOf(KeyError);
+    expect(stored()).toBe("example-value");
+  });
+});
 
 describe("a store that is not confirmed", () => {
   const add = () => addItem("example-service", "example-account", "example-value");

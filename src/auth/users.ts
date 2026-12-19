@@ -14,8 +14,8 @@ import { removeReposLocked, watchersRemovedDetail } from "./repos.js";
 import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
-import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
-import { beginResetMailLocked, dropOtherResetMailsLocked } from "./reset-mails.js";
+import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
+import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
 import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
 
 export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed";
@@ -421,7 +421,13 @@ export interface LinkResult {
   expires: string;
   /** With `mailPending`: false when the token could not be kept for a restart. */
   mailKept?: boolean;
+  /** With `mailPending`: a record that was to be removed is still there. */
+  recordsLeft?: boolean;
 }
+
+/** Errors of `newPasswordLink` after which a record of a reset mail is left for a later pass. */
+const recordLeft = new WeakSet<object>();
+export const leftResetRecord = (e: unknown): boolean => e instanceof Error && recordLeft.has(e);
 
 /** The reset link `linkId` of this account, while it is live: see reset-links.ts (#1374). */
 function liveResetLink(u: User, links: ResetLink[], linkId: string, now: number): ResetLink | undefined {
@@ -479,29 +485,115 @@ function dropResetLinksLocked(userId: string, stored?: ResetLink[]): void {
   }
 }
 
+type LinkOptions = ChangeOptions & {
+  keepPassword?: boolean;
+  expectEmail?: string;
+  /** Keep a record and the token until the mail has an outcome. The caller releases the hold (`releaseResetMail`). */
+  mailPending?: boolean;
+  /** With `mailPending`: an auth lock that cannot be released is told here, and the work goes on. */
+  onUnlockFailed?: (e: StoreError) => void;
+};
+
+/** The account a reset link may be made for. Only inside withAuthLock. */
+function checkResetTarget(id: string, expectEmail: string | undefined): User & { passwordHash: string } {
+  const u = read().users.find((o) => o.id === id);
+  if (!u) throw new UserError("not-found", "no such account");
+  noService(u);
+  noProvider(u);
+  if (u.status !== "active") throw new UserError("blocked", "this account is blocked");
+  const { passwordHash } = u;
+  if (passwordHash === undefined) throw new UserError("no-password", "this account has no password; make a new link instead");
+  if (u.breakGlass) throw new UserError("break-glass", "the break-glass account is reset by an admin or the command line");
+  if (expectEmail !== undefined && u.email !== expectEmail) throw new UserError("changed", "the account changed");
+  return { ...u, passwordHash };
+}
+
+/** Stores the reset link in place of every other link of the account. Only inside withAuthLock. */
+function writeResetLinkLocked(u: User & { passwordHash: string }, link: { id: string; expires: string }, by: string | undefined, written: () => void): void {
+  const now = Date.now();
+  const others = readResetLinks().filter((l) => l.userId !== u.id && Date.parse(l.expires) > now);
+  const entry: ResetLink = { userId: u.id, id: link.id, expires: link.expires, email: u.email, passwordFingerprint: passwordFingerprint(u.passwordHash) };
+  audited(by, { action: "link", userId: u.id }, () => {
+    writeResetLinks([...others, entry]);
+    written();
+  });
+}
+
+/**
+ * A reset link whose mail survives a restart (#1427, #1623). Three steps, so the slow secret store is never called under
+ * the lock: the record, then the token, then the link. A link or a pending mail of the account is only replaced when
+ * the new token is kept.
+ */
+async function newMailedResetLink(id: string, opts: LinkOptions, token: string, link: { id: string; expires: string }): Promise<LinkResult> {
+  const unlockFailed = opts.onUnlockFailed ?? (() => {});
+  holdResetMail(link.id);
+  let recorded = false;
+  let committed = false;
+  let takenByOther = false;
+  let expired: string[] = [];
+  try {
+    withAuthLock(
+      () => {
+        checkResetTarget(id, opts.expectEmail);
+        expired = addResetMailLocked(id, link.id);
+        recorded = true;
+      },
+      undefined,
+      unlockFailed,
+    );
+    const stored = await storeResetMailToken(link.id, token);
+    const done = withAuthLock(
+      () => {
+        const u = checkResetTarget(id, opts.expectEmail);
+        const records = readResetMails();
+        const own = records.find((m) => m.linkId === link.id);
+        takenByOther = own !== undefined && own.boot !== RESET_MAIL_BOOT;
+        const kept = stored && own !== undefined && !takenByOther;
+        if (!kept) {
+          const now = Date.now();
+          const links = readResetLinks();
+          const replaces = links.some((l) => liveResetLink(u, links, l.id, now) !== undefined) || records.some((m) => m.userId === id && m.linkId !== link.id);
+          if (replaces) throw new ResetMailNotKept();
+        }
+        writeResetLinkLocked(u, link, opts.by, () => {
+          committed = true;
+        });
+        let replaced: string[] = [];
+        try {
+          replaced = otherResetMailsLocked(id, link.id);
+        } catch {
+          // a record left behind points at a dead link and is never sent
+        }
+        return { user: publicUser(u), kept, replaced };
+      },
+      undefined,
+      unlockFailed,
+    );
+    let recordsLeft = false;
+    const drop = new Set([...expired, ...done.replaced, ...(done.kept || takenByOther ? [] : [link.id])]);
+    for (const old of drop) if (!(await dropResetMail(old))) recordsLeft = true;
+    return { user: done.user, token, expires: link.expires, mailKept: done.kept, ...(recordsLeft ? { recordsLeft } : {}) };
+  } catch (e) {
+    // once the link is stored, its record and token stay, so the mail can still be sent
+    let left = committed;
+    const unused = [...expired, ...(committed || takenByOther || !recorded ? [] : [link.id])];
+    for (const old of unused) if (!(await dropResetMail(old))) left = true;
+    if (left && e instanceof Error) recordLeft.add(e);
+    releaseResetMail(link.id);
+    throw e;
+  }
+}
+
 /** Replaces the link of an account that has no password. The old link is dead. */
-export async function newPasswordLink(id: string, opts: ChangeOptions & { keepPassword?: boolean; expectEmail?: string; mailPending?: boolean } = {}): Promise<LinkResult> {
+export async function newPasswordLink(id: string, opts: LinkOptions = {}): Promise<LinkResult> {
   const { token, link } = makeLink();
   if (opts.keepPassword) {
     // A reset link (#1374): the password and the sessions stay until the link is used. Every check runs under the lock.
+    if (opts.mailPending) return newMailedResetLink(id, opts, token, link);
     return withAuthLock(() => {
-      const file = read();
-      const u = file.users.find((o) => o.id === id);
-      if (!u) throw new UserError("not-found", "no such account");
-      noService(u);
-      noProvider(u);
-      if (u.status !== "active") throw new UserError("blocked", "this account is blocked");
-      if (u.passwordHash === undefined) throw new UserError("no-password", "this account has no password; make a new link instead");
-      if (u.breakGlass) throw new UserError("break-glass", "the break-glass account is reset by an admin or the command line");
-      if (opts.expectEmail !== undefined && u.email !== opts.expectEmail) throw new UserError("changed", "the account changed");
-      const now = Date.now();
-      const others = readResetLinks().filter((l) => l.userId !== id && Date.parse(l.expires) > now);
-      const entry: ResetLink = { userId: id, id: link.id, expires: link.expires, email: u.email, passwordFingerprint: passwordFingerprint(u.passwordHash) };
-      // Before the link is stored: a stop between the two leaves the older link's record in place (#1427).
-      const mailKept = opts.mailPending ? beginResetMailLocked(id, link.id, token) : undefined;
-      audited(opts.by, { action: "link", userId: id }, () => writeResetLinks([...others, entry]));
-      if (opts.mailPending) dropOtherResetMailsLocked(id, link.id);
-      return { user: publicUser(u), token, expires: link.expires, ...(mailKept === undefined ? {} : { mailKept }) };
+      const u = checkResetTarget(id, opts.expectEmail);
+      writeResetLinkLocked(u, link, opts.by, () => {});
+      return { user: publicUser(u), token, expires: link.expires };
     });
   }
   const user = change(
