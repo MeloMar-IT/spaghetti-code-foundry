@@ -1,7 +1,8 @@
 // The real chain: npm packs a small package that uses scripts/flow-output.mjs, while a real generator process writes it.
 // Each side stops at a gate file, so the two overlap without any fixed wait.
+// test-budget: over 20 s, as every case starts real npm processes (seconds each); the details are in flow-output.test.ts.
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -25,8 +26,8 @@ export function gate(name) {
 const HOLD = `import { gate, held } from "./wait.mjs";
 if (held("pack")) gate("pack");
 `;
-const GENERATE = `import { resolve } from "node:path";
-import { commitOutputs, realIo } from "./scripts/flow-output.mjs";
+const generatorOf = (module: string) => `import { resolve } from "node:path";
+import { commitOutputs, realIo } from "./scripts/${module}";
 import { gate, held } from "./wait.mjs";
 const text = (name) => "name: " + name + "\\nsteps:\\n  - {id: a, type: shell, run: 'true'}\\n# new\\n";
 const outputs = ["a", "b"].map((name) => ({ name, path: resolve("flows", name + ".yaml"), label: name + ".yaml", text: text(name) }));
@@ -71,6 +72,9 @@ function run(args: string[], holds: string[] = []) {
 }
 const pack = (holds: string[] = []) => run([NPM, "pack"], holds);
 const generate = (holds: string[] = []) => run(["generate.mjs"], holds);
+/** A generator of the version before #1613, loaded before the code was updated. */
+const generateOld = () => run(["generate-old.mjs"]);
+const generationLocks = () => readdirSync(join(pkg, "flows")).filter((n) => n.startsWith(".generation-lock-"));
 const tarList = () => tar("-tzf", "pack-probe-1.0.0.tgz");
 const open = (name: string) => writeFileSync(join(pkg, `go-${name}`), "");
 const lock = () => join(pkg, PACK_LOCK);
@@ -88,7 +92,12 @@ beforeEach(() => {
   symlinkSync(resolve("node_modules/yaml"), join(pkg, "node_modules", "yaml"), "junction");
   writeFileSync(join(pkg, "wait.mjs"), WAIT);
   writeFileSync(join(pkg, "hold.mjs"), HOLD);
-  writeFileSync(join(pkg, "generate.mjs"), GENERATE);
+  copyFileSync("tests/fixtures/flow-output-before-1613.mjs", join(pkg, "scripts", "old-flow-output.mjs"));
+  writeFileSync(join(pkg, "generate.mjs"), generatorOf("flow-output.mjs"));
+  writeFileSync(join(pkg, "generate-old.mjs"), generatorOf("old-flow-output.mjs"));
+  // For a hook that has no `ps`, or one that always fails.
+  for (const d of ["no-ps", "bad-ps"]) mkdirSync(join(pkg, d));
+  writeFileSync(join(pkg, "bad-ps", "ps"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   for (const n of ["a", "b"]) writeFileSync(join(pkg, "flows", `${n}.yaml`), flowText(n, "old"));
 });
 afterEach(() => {
@@ -172,5 +181,38 @@ describe.skipIf(process.platform === "win32")("npm pack and a generator", { time
     const next = await pack().done;
     expect(next.code).not.toBe(0);
     expect(next.out).toContain("if none runs, delete");
+  });
+
+  it("locks out a generator of the previous version until the archive is made", async () => {
+    const first = pack(["pack"]);
+    await first.at("pack");
+    const old = await generateOld().done;
+    expect(old.code).not.toBe(0);
+    expect(old.out).toContain(`another run is writing the flows (process ${first.child.pid})`);
+
+    open("pack");
+    expect(await first.done).toMatchObject({ code: 0 });
+    expect(existsSync(lock())).toBe(false);
+    expect(generationLocks()).toEqual([]);
+    expect(flowsInArchive()).toEqual([flowText("a", "old"), flowText("b", "old")]);
+    expect(tarList()).not.toMatch(/generation/);
+    expect(await generateOld().done).toMatchObject({ code: 0 });
+  });
+
+  it.each([
+    ["prepack", "no-ps"],
+    ["postpack", "bad-ps"],
+  ])("stays locked and passes when %s alone has %s", async (hook, path) => {
+    const manifest = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
+    manifest.scripts[hook] = `PATH="$PWD/${path}" "$npm_node_execpath" scripts/flow-output.mjs ${hook}`;
+    writeFileSync(join(pkg, "package.json"), JSON.stringify(manifest));
+    const first = pack(["pack"]);
+    await first.at("pack");
+    expect((await generateOld().done).code).not.toBe(0);
+
+    open("pack");
+    expect(await first.done).toMatchObject({ code: 0 });
+    expect(existsSync(lock())).toBe(false);
+    expect(generationLocks()).toEqual([]);
   });
 });
