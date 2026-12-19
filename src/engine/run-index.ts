@@ -1,8 +1,6 @@
-import { readdir, stat } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { allRunsDirs, dropIndexSlot, indexSlotOf, indexSlots, indexVersion, listAllRunIds, monitorSpentToday, readIndexSlot, readIndexSlotAsync, runFile, type IndexSlot, type RunBrief, type RunIndexEntry } from "./state.js";
-
-const fileThere = (file: string): Promise<boolean> => stat(file).then(() => true, () => false);
 
 export const RUN_INDEX_REFRESH_MS = 5000;
 export const RUN_INDEX_BATCH = 50;
@@ -33,6 +31,7 @@ export class RunIndex {
   private built = false;
   /** Set by the last complete pass: every folder was listed and every listed run.json was read (#1611). */
   private allRead = true;
+  private unread: readonly string[] = [];
   private building?: Promise<void>;
   private running = false;
   private stopped = false;
@@ -53,11 +52,17 @@ export class RunIndex {
   }
 
   /**
-   * True when the last pass read every run it listed. A run.json that could not be read is missing from the entries, so
-   * a list taken then is short: a caller that must see every run (the clean-up of stale containers) waits for this too.
+   * True when the last pass read every run it listed. A run.json that could not be read or used (damaged JSON, no runId
+   * or status) is missing from the entries or out of date, so a list taken then is not complete: a caller that must see
+   * every run (the clean-up of stale containers) waits for this too.
    */
   get readAll(): boolean {
     return !this.live || this.allRead;
+  }
+
+  /** The ids of the run folders whose run.json was there but could not be read or used, at the last complete pass. */
+  get unreadRuns(): readonly string[] {
+    return this.live ? this.unread : [];
   }
 
   /** Resolves when the index is ready (at once in sync mode). Lets request handlers wait without reading the files. */
@@ -128,17 +133,18 @@ export class RunIndex {
       const known = new Set([...this.dirs, ...dirs]);
       const before = new Map<string, IndexSlot>();
       for (const s of indexSlots()) if (known.has(s.runsDir)) before.set(runFile(join(s.runsDir, s.id)), s);
-      let readAll = true;
+      const unread: string[] = [];
       for (let i = 0; i < wanted.length; i += this.batch) {
         if (i > 0) await this.yieldTurn();
         if (this.stopped) return;
         const batch = wanted.slice(i, i + this.batch);
         const got = await Promise.all(batch.map((w) => readIndexSlotAsync(w.dir, w.id)));
-        // no entry while the file is still there: it could not be read (a file that is gone is not a short list)
-        for (const [j, w] of batch.entries()) if (!got[j] && (await fileThere(runFile(join(w.dir, w.id))))) readAll = false;
+        // a file that is gone is not a short list
+        for (const [j, w] of batch.entries()) if (got[j]?.status === "failed") unread.push(w.id);
       }
       if (this.stopped) return;
-      this.allRead = readAll && complete;
+      this.allRead = unread.length === 0 && complete;
+      this.unread = unread;
       // A folder that could not be listed is not treated as empty: its runs stay as they were.
       if (complete) {
         for (const [file, slot] of before) {
