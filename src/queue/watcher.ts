@@ -10,7 +10,8 @@ import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
-import { watcherRef } from "../telemetry/envelope.js";
+import { WATCHER_SOURCES, watcherRef } from "../telemetry/envelope.js";
+import type { Flow } from "../flow/schema.js";
 import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { loadFlow } from "../flow/load.js";
 import { isSkillGapStop } from "../skills/gap-issues.js";
@@ -111,6 +112,17 @@ export function watcherFlowName(cfg: Pick<WatcherConfig, "flow" | "source">): st
   const f = DEFAULT_FLOWS[cfg.source];
   if (!f) throw new Error(`a ${cfg.source} watcher must name its flow (there is no default for it)`);
   return f;
+}
+
+/**
+ * The flow a watcher runs, loaded the way a run loads it ("default" is the flow of its source). Throws when it cannot be loaded.
+ * The source is checked here: the settings checks call this with settings that did not pass the schema.
+ */
+export function loadWatcherFlow(w: { flow: string; source: string }, repo: string): Flow {
+  if (w.flow !== "default") return loadFlow(w.flow, repo).flow;
+  const source = WATCHER_SOURCES.find((s) => s === w.source);
+  if (!source) throw new Error("unknown watcher source: there is no default flow for it");
+  return loadFlow(watcherFlowName({ flow: w.flow, source }), repo).flow;
 }
 
 export { parseInterval } from "./interval.js";

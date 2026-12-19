@@ -40,7 +40,7 @@ import { problemText, validateWatcherSettings } from "./repos/watcher-settings.j
 import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
-import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
+import { DEFAULT_FLOWS, Watcher, loadWatcherFlow } from "./queue/watcher.js";
 import { currentPlatform } from "./platform/index.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
@@ -590,7 +590,7 @@ async function main(argv: string[]): Promise<number> {
       // the preview gives the verdict the save would give, so it applies the rules between settings too (the flow's variables first)
       const rules = values.preview ? await loadSettingsRules((w) => {
         try {
-          return effectiveVars(loadFlow(w.flow, repo).flow, repo);
+          return effectiveVars(loadWatcherFlow(w, repo), repo);
         } catch {
           return undefined;
         }
@@ -611,14 +611,14 @@ async function main(argv: string[]): Promise<number> {
         rules,
         describe: (w) => {
           try {
-            return loadFlow(w.flow, repo).flow.var_info;
+            return loadWatcherFlow(w, repo).var_info;
           } catch {
             return undefined; // the run reports a flow that cannot be loaded, as before
           }
         },
       });
       if (values.preview) {
-        const flow = previewFlowVars(() => effectiveVars(loadFlow(settings.flow, repo).flow, repo));
+        const flow = previewFlowVars(() => effectiveVars(loadWatcherFlow(settings, repo), repo));
         const problems = [...(checked.ok ? [] : checked.problems), ...(flow.problem ? [flow.problem] : [])];
         process.stdout.write(watchPreviewText(settings, flow.vars, problems));
         return problems.length ? 1 : 0;

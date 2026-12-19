@@ -1,6 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, parseConfigText, resetConfigText, saveConfig, writeConfigFile } from "../src/config.js";
 
@@ -105,6 +107,21 @@ describe("writeConfigFile", () => {
     expect(readFileSync(p, "utf8")).toBe("old\n");
     expect(mode(p)).toBe(0o640);
     expect(tmpFiles()).toEqual([]);
+  });
+
+  // A real process that is killed: no catch or finally runs, as after a power cut or `kill -9`. Needs `npm run build`.
+  it("keeps the old content when the process is killed before the rename, and the next save works", () => {
+    const p = join(dir, "config.yaml");
+    writeFileSync(p, "old\n");
+    const script = `
+      const { writeConfigFile } = await import(${JSON.stringify(pathToFileURL(resolve("dist/config.js")).href)});
+      writeConfigFile(${JSON.stringify(p)}, "new", { rename: () => process.kill(process.pid, "SIGKILL") });
+    `;
+    const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 15_000 });
+    expect([r.signal, r.stderr]).toEqual(["SIGKILL", ""]);
+    expect(readFileSync(p, "utf8")).toBe("old\n");
+    writeConfigFile(p, "next\n");
+    expect(readFileSync(p, "utf8")).toBe("next\n");
   });
 });
 
