@@ -10,6 +10,8 @@ import { saveGuard } from "../src/monitor/guard.js";
 import { nextStep } from "../src/next-step.js";
 import { toHold } from "../src/queue/watcher.js";
 import { health, RUN_INDEX_BUILDING } from "../src/server/health.js";
+import { nextFor, runSince } from "../src/server/next.js";
+import { putAside } from "../src/server/your-turn.js";
 import { addSkillPins } from "../src/skills/lock.js";
 import { clearSkillRegistryCache, discoverSkills } from "../src/skills/registry.js";
 import type { ApiContext } from "../src/server/server.js";
@@ -444,6 +446,26 @@ describe("health()", () => {
   });
 
   describe("Foundry failures", () => {
+    afterEach(() => rmSync(join(process.env.FACTORY_HOME!, "your-turn.json"), { force: true }));
+    const putAsideNow = (ctx: ApiContext, r: RunSummary) => putAside(nextFor(ctx, [r])(r), runSince(r), NOW);
+
+    it("leaves out a put-aside failure until it has something new", () => {
+      const r = factoryFailure();
+      const ctx = ctxOf({ runs: [r] });
+      expect(health(ctx, NOW).problems).toHaveLength(1);
+      putAsideNow(ctx, r);
+      expect(health(ctx, NOW)).toMatchObject({ ok: true, problems: [] });
+      const again = { ...r, finishedAt: ago(MIN) };
+      expect(health(ctxOf({ runs: [again] }), NOW).problems.map((p) => p.runId)).toEqual([r.runId]);
+    });
+
+    it("lists the 5 others when the newest of 6 is put aside", () => {
+      const runs = Array.from({ length: 6 }, (_, i) => factoryFailure({ startedAt: ago((i + 1) * MIN), finishedAt: ago(i * MIN + 30_000) }));
+      const ctx = ctxOf({ runs });
+      putAsideNow(ctx, runs[0]!);
+      expect(health(ctx, NOW).problems.map((p) => p.runId)).toEqual(runs.slice(1).map((r) => r.runId));
+    });
+
     it("shows the 5 newest of 7", () => {
       const runs = Array.from({ length: 7 }, (_, i) => factoryFailure({ startedAt: ago((i + 1) * MIN), finishedAt: ago(i * MIN + 30_000) }));
       const h = health(ctxOf({ runs }), NOW);
@@ -582,6 +604,14 @@ describe("health(): a late schedule run", () => {
   const sched = (over: Record<string, unknown> = {}) => wcfg("rel", "acme/app", { source: "schedule", flow: "release-daily", at: "10:00", timezone: "UTC", task: "release", ...over });
   const status = wstatus("rel", { lastTick: ago(2 * MIN), lastOk: ago(2 * MIN), startedAt: ago(3 * DAY) });
   const choreJob = { runId: "q1", kind: "run", source: "watcher rel schedule", enqueuedAt: "2026-10-01T10:00:00Z", choreDay: "2026-10-01" };
+
+  it("a run that waits for a working schedule run is no problem for 6 hours", () => {
+    const ctx = ctxOf({ watchers: [{ cfg: sched(), status }] });
+    (ctx.scheduler as unknown as { queue: () => unknown }).queue = () => ({ active: [{ runId: "a1", source: "watcher other schedule" }], pending: [choreJob], concurrency: 2 });
+    expect(health(ctx, NOW)).toMatchObject({ ok: true, summary: "All good", problems: [] });
+    // six hours later the watcher's last check is old too: only the late run matters here
+    expect(kinds(health(ctx, new Date("2026-10-01T16:01:00Z")))).toContain("chore_late");
+  });
 
   it("a queued run that is an hour late is a problem", () => {
     const ctx = ctxOf({ watchers: [{ cfg: sched(), status }] });

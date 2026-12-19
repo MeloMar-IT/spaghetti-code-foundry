@@ -23,7 +23,8 @@ import { pluginProblems, readFilePlugins, type PluginProblem } from "../plugins/
 import type { ServiceView } from "../services/supervisor.js";
 import type { SupervisorView } from "../supervise.js";
 import { send } from "./http.js";
-import { nextFor, watcherProblem } from "./next.js";
+import { nextFor, runSince, watcherProblem } from "./next.js";
+import { asideCheck, withNotNow } from "./your-turn.js";
 import { lateChores } from "./late-chores.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -195,12 +196,15 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   }
 
   const next = nextFor(ctx, runs);
+  // A failed run that was put aside is left out until it has something new, as on the owner's list. Read only when needed.
+  let check: ReturnType<typeof asideCheck> | undefined;
+  const aside = () => (check ??= asideCheck());
   problems.push(...runs
     .filter((r) => r.status === "failed" && runOrigin(r.source) !== "refinement" && !replaced.has(r.runId) && t - ended(r) <= FAILURE_SHOWN_MS)
-    .map(next)
-    .filter((n) => n.kind === "failed" && n.cause === "factory")
+    .map((r) => ({ r, n: next(r) }))
+    .filter(({ r, n }) => n.kind === "failed" && n.cause === "factory" && !withNotNow(n, runSince(r), aside()).notNow)
     .slice(0, MAX_FAILURES)
-    .map(briefFailure));
+    .map(({ n }) => briefFailure(n)));
 
   const lastOk = new Map<string, string | undefined>();
   for (const w of ctx.watchers.statuses()) {

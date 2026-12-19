@@ -896,6 +896,17 @@ export class Scheduler {
     // #1453: the computer's budget counts every active job, so a pending job of any kind waits while it is full
     const hostFull = budget !== undefined && this.active.size >= budget;
     const bugsFull = this.bugShareFull(Math.min(concurrency, cap));
+    const choreRun = [...this.active.values()].find((a) => isChoreRun(a.queued.source))?.queued.runId;
+    // Asked for schedule runs only, at the time of the call. An account that cannot be read holds, as in pump().
+    const accountHeld = (q: QueuedJob): boolean => {
+      const id = queuerOf(q);
+      if (id === undefined || !this.o.accountActive) return false;
+      try {
+        return !this.o.accountActive(id);
+      } catch {
+        return true;
+      }
+    };
     return {
       pending: this.pending.map(({ runId, lockKey, repoLock, source, enqueuedAt, job, priority, asNewRun }, i) => {
         const limit = this.limited.get(runId);
@@ -903,6 +914,8 @@ export class Scheduler {
         // The lock owner: an active job, else an earlier job in the queue that holds the same lock.
         const blocker = [...this.active.values()].find((a) => same(a.queued))?.queued ?? this.pending.slice(0, i).find(same);
         const vars = job.kind === "run" ? job.vars : undefined;
+        // a cap of 0, the computer's budget or the account holds a schedule run even while it waits for a lock (no `capped` or `limit` says so)
+        const choreHeld = isChoreRun(source) && (zero || hostFull || accountHeld(this.pending[i]!));
         return {
           runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
           ...(this.paused ? { draining: true as const } : {}),
@@ -910,6 +923,9 @@ export class Scheduler {
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
           ...((capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) || hostFull) && !blocker && !limit ? { capped: true as const } : {}),
+          // one schedule run at a time on the machine: this one waits for the one that is working (not while something else holds it too)
+          ...(choreRun && isChoreRun(source) && !blocker && !choreHeld ? { afterChore: choreRun } : {}),
+          ...(choreHeld ? { choreHeld: true as const } : {}),
           ...(!priority && !limit && this.priorityAhead(i, bugsFull) ? { behindPriority: true as const } : {}),
           // the queue's watchdog saw that it does not start, and no reason is known (#913)
           ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
@@ -1626,7 +1642,8 @@ export class Scheduler {
       const acc = accountOf(q);
       if (acc && this.o.userLimits) {
         const l = limitsOf(acc);
-        if (valid(l.maxConcurrent) && activeOf(acc) >= l.maxConcurrent) return "concurrent";
+        // a schedule run is not held by the account's runs at once (the chore lane starts it anyway): reporting it would hide the real hold
+        if (!isChoreRun(q.source) && valid(l.maxConcurrent) && activeOf(acc) >= l.maxConcurrent) return "concurrent";
         if (countable(q) && valid(l.maxRunsPerDay) && todayCount(acc) >= l.maxRunsPerDay) return "per_day";
         const cap = this.userDailyBudget(acc);
         if (cap !== undefined && spent(acc) >= cap) return "budget";
