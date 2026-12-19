@@ -13,7 +13,7 @@ import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
 import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenRemovalUnconfirmed, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
-import { CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
+import { CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, storedKeysText, type Config, type StoredKeyOps } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
 import { listEvalReports } from "../evals.js";
@@ -61,6 +61,8 @@ export interface SaveBackup {
   action: ConfigBackup["action"];
   reason?: string;
   undoOf?: string;
+  /** For an undo: keys put back or removed whose effective value stays. */
+  storedKeys?: StoredKeyOps;
 }
 
 /** The answer for a settings write that failed because of its backup or because the file moved; undefined for any other error. */
@@ -188,7 +190,7 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
       }
     }
     const edited = editConfigText(text, toWrite);
-    out = edited;
+    out = backup.storedKeys ? { text: storedKeysText(edited.text, backup.storedKeys) } : edited;
     saved = edited.config;
   } catch (e) {
     if (e instanceof WatcherSettingsIssue) {
@@ -205,7 +207,11 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
   const written = out.text !== text
     ? writeConfig(ctx, by, { text, nextText: out.text, before, after: saved, changes, backup })
     : { details: changes.map((c) => changeDetail(c)), backup: undefined };
-  auditActions(ctx.diagLog, by, "settings-change", "config.yaml", written.details);
+  // an undo of a stored default changes no effective value, so the change of the file itself is logged
+  const stored = backup.storedKeys && !changes.length && out.text !== text
+    ? [...backup.storedKeys.put.map((p) => `undo: ${p.path.join(".")}: put back into config.yaml`), ...backup.storedKeys.drop.map((p) => `undo: ${p.join(".")}: removed from config.yaml`)]
+    : [];
+  auditActions(ctx.diagLog, by, "settings-change", "config.yaml", [...written.details, ...stored]);
   ctx.reloadConfig();
   ctx.watchers.sync();
   return { text: out.text, config: saved, backup: written.backup };

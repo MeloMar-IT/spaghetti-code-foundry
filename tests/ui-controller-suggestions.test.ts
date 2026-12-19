@@ -131,6 +131,30 @@ describe("suggestions card", () => {
     expect(toastText()).toContain("Approved and saved");
   });
 
+  it("approves, then loads the list again so the approved card goes away", async () => {
+    const box = await draw();
+    answers = [true];
+    list = [];
+    button(box, "Approve")!.click();
+    await ui.settled();
+    expect(calls.list).toHaveLength(2);
+    expect(button(box, "Approve")).toBeUndefined();
+    expect(approved).toBe(1);
+    expect(toastText()).toContain("Approved and saved");
+  });
+
+  it("after an approval, a failed list reload shows the error state, not the approved card", async () => {
+    const box = await draw();
+    answers = [true];
+    listError = new Error("down");
+    button(box, "Approve")!.click();
+    await ui.settled();
+    expect(box.textContent).toContain("Could not load the suggestions.");
+    expect(button(box, "Retry")).toBeDefined();
+    expect(button(box, "Approve")).toBeUndefined();
+    expect(approved).toBe(1);
+  });
+
   it("shows the warning of an approval that was saved with one", async () => {
     const box = await draw();
     approveWarning = "the change is saved, but its audit lines could not be written";

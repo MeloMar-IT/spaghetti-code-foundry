@@ -94,6 +94,18 @@ describe("settings backups over the API", () => {
     expect((await list())[0]).toMatchObject({ action: "reset", reason: "default" });
   });
 
+  it("keeps a reset of a stored default, and its undo puts the line back once", async () => {
+    writeFileSync(CONFIG_PATH(), "concurrency: 2\n");
+    expect((await call("POST", "/api/settings/reset", { key: "concurrency" })).status).toBe(200);
+    expect(yaml()).not.toContain("concurrency");
+    const [entry] = await list();
+    expect(entry).toMatchObject({ action: "reset", canUndo: true, changes: [{ path: "concurrency", old: "2", new: "(not set)" }] });
+    expect((await undo(entry!.id)).status).toBe(200);
+    expect(yaml()).toContain("concurrency: 2");
+    const again = await undo(entry!.id);
+    expect([again.status, again.error()]).toEqual([409, "this change was undone already"]);
+  });
+
   it("removes an added price entry as a whole on undo", async () => {
     const c = await config();
     const price = { input_per_mtok: 1, cached_input_per_mtok: 1, output_per_mtok: 2 };

@@ -1,6 +1,8 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { changedFiles } from "../src/monitor/attempts.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { RunBrief } from "../src/engine/state.js";
 import type { Names } from "../src/monitor/clean.js";
@@ -21,6 +23,8 @@ const iso = (h: number) => at(h).toISOString();
 const TARGET = "acme/app";
 const SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
+
+// test-budget: over 20 s alone because most cases drive the Monitor and Reporter against the fake gh, one process per call.
 
 // ── pure ──
 
@@ -323,13 +327,54 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     expect(bodies[1]!.body).toContain("#101");
     expect(stored().earlier).toEqual([{
       repo: TARGET, issue: 101, url: `https://github.com/${TARGET}/issues/101`, closedAt: iso(-4),
-      attempt: { title: expect.any(String) }, changed: ["src/a.ts", "src/b.ts"], seenAfter: iso(32), clockAt: iso(0), clockWhy: "update",
+      attempt: { title: expect.any(String) }, fixCommit: SHA, changed: ["src/a.ts", "src/b.ts"], seenAfter: iso(32), clockAt: iso(0), clockWhy: "update",
     }]);
     // The second story says what the first one tried, with the monitor's own facts (#1360).
     expect(bodies[1]!.body).toContain("## Tried before");
     expect(bodies[1]!.body).toContain("Story #101");
     expect(bodies[1]!.body).toContain("`src/a.ts`, `src/b.ts`");
     expect(bodies[1]!.body).toContain("take a different line");
+  });
+
+  it("reads the files of a replaced story's fix commit after the newer story is made, also after a restart (#1430)", async () => {
+    // A real repository with a rename-only fix, moved away at first so that every read of it fails.
+    const dir = join(gh.tmp, "checkout");
+    const away = join(gh.tmp, "checkout-away");
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid", GIT_CONFIG_GLOBAL: "/dev/null" };
+    const git = (...args: string[]) => execFileSync("git", ["-C", away, ...args], { env, encoding: "utf8" }).trim();
+    mkdirSync(away);
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(away, "old.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "one");
+    git("mv", "old.ts", "new.ts");
+    git("commit", "-q", "-m", "two");
+    const fix = git("rev-parse", "HEAD");
+    let reads = 0;
+    changedFor = (c) => ((reads++), changedFiles(c, dir));
+    selfRepo = TARGET;
+    restart(0);
+    storyRun("r1", `MAIN: ${fix}`, 0);
+    await closedStory();
+    contains = true;
+    for (const h of [32, 33]) {
+      found = [fi("a", { evidence: { counts: { runs: 2 }, times: [iso(h)] } })];
+      await check(h);
+    }
+    expect(gh.createdBodies()).toHaveLength(2);
+    expect(stored().earlier![0]).toMatchObject({ issue: 101, fixCommit: fix });
+    expect(stored().earlier![0]).not.toHaveProperty("changed");
+    // Moving the commit into the history does not start its count of failed reads again.
+    for (const h of [34, 35, 36, 37, 38]) await check(h);
+    expect(reads).toBe(4);
+    renameSync(away, dir);
+    await check(39);
+    expect(reads).toBe(4);
+    restart(40);
+    await check(40);
+    expect(reads).toBe(5);
+    expect(stored().earlier![0]).toMatchObject({ issue: 101, fixCommit: fix });
+    expect(stored().earlier![0]!.changed?.sort((a, b) => a.localeCompare(b))).toEqual(["new.ts", "old.ts"]);
   });
 
   it("reads the files of a fix commit when the clock has already started: more than 5 pending, a failed read is retried, then given up (#1360)", async () => {
