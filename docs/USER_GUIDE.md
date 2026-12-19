@@ -2313,6 +2313,8 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting — a bug story goes first | A story with a bug label is repaired before other work. Nothing to do — it goes on by itself after that. |
 | waiting — reliability work goes first | A reliability target has used its error budget, so bug stories and stories of a reliability epic are built before feature stories. Nothing to do — it starts by itself when the target is back within budget, or when an admin sets an override. |
 | waiting — fewer runs at once for now | A helper lowered the number of runs at the same time for a while, because the machine is busy or a usage limit is near, or this computer has room for fewer run containers. Nothing to do — it starts by itself when there is room. |
+| waiting — the run container service is not running | The run container service does not answer, so no new run starts. Start it with `scf containers install`, or `scf containers` — the run then starts by itself. A user sees: nothing to do, it starts by itself when the service is back. |
+| waiting — Docker is not running | Docker does not answer the run container service, so no new run starts. Start Docker — the run then starts by itself. |
 | waits for your decision | Autonomy or a policy refused an action, and the next run would be refused the same way. Make the change shown on Your turn, or archive the refused runs, and the work goes on by itself. |
 | held, reason unknown | The Foundry keeps it back, but no known reason applies: no bug story, lock, limit, cap or restart. The monitor reports it — look at the queue on the Runs page. |
 | waiting — the base branch has failing tests | The tests on the base branch fail, so this story waits. Nothing to do — it starts by itself when a new commit lands. |
@@ -4781,7 +4783,7 @@ watcher says so (see [Why is nothing happening?](#why-is-nothing-happening)) and
 whether to cancel the run. A GitHub label command that does not answer is stopped after 30 seconds: the check's log shows it as failed, and the next label change for that issue goes ahead. Every label change is in the card's **Recent activity**. Next to the
 repository the card shows **last successful check …**, also when the newest check failed.
 
-The labels follow the end of a run whoever drives it: the service, the interface, or `scf resume` in a terminal. When such a run ends, the next check sets the label of its outcome: `factory:done` for a run that succeeded, which also removes the working and trigger labels (the labels in `remove_on_done`), and `factory:failed` for a run that failed. While another process drives a run, the issue shows `factory:working`; the watcher does not resume that run or start a second one beside it. An issue that is closed on GitHub gets the same outcome label when its run succeeded or failed (a split gets none); a stopped or cancelled run only loses its status labels.
+The labels follow the end of a run whoever drives it: the service, the interface, or `scf resume` in a terminal. When such a run ends, the next check sets the label of its outcome: `factory:done` for a run that succeeded, which also removes the working and trigger labels (the labels in `remove_on_done`), and `factory:failed` for a run that failed. While another process drives a run, the issue shows `factory:working`; the watcher does not resume that run or start a second one beside it. An issue that is closed on GitHub gets the same outcome label when its run succeeded or failed (a split gets none); a stopped or cancelled run only loses its status labels. If GitHub does not take a label write (for example, `gh` does not answer in time), the watcher logs the failure on its own line, and the run's finished line says `label → … not written`; the next check sets the label.
 
 The needs-info and waiting labels stay only while the Foundry really waits for you. Once you have
 answered the questions and the issue waits for something else (another story, the release pull
@@ -6531,6 +6533,7 @@ To turn it on:
 
 What happens then:
 
+- **A new run waits while the service is down (#1598).** With `containers.runs: on`, the server checks the run container service and Docker at start, after a failed run and every 30 seconds while a run waits. While the service or Docker does not answer, no new run starts: it waits with "waiting — the run container service is not running" (or "waiting — Docker is not running") and starts by itself when the service answers again. A run that is resumed or already working is not held. A run that fails because the service did not answer says so, with the fix `scf containers install`, or `scf containers`. The check is read-only and calls no model.
 - Before the first step, the server asks the service to start the run's container; after the run ends (done, failed, stopped or waiting), it stops the container. A run that waits for you has no container while it waits; when you resume it, it gets a new container with the same workspace.
 - **A restart keeps the step.** When the server restarts, a step that is running in the container keeps running there, and the container stays. When the run resumes, the log continues from where it stopped (no line is repeated), and the step ends with its real exit code. If the step finished while the server was down, its result is kept. If the container or the step is gone by then, the step runs again in a new container, and the run log says why. A run that the restart interrupts keeps its container until it resumes or its time limit (`containers.max_minutes`) ends, whichever comes first. Restarting `scf containers` alone also keeps the step running.
 - The time to start the container is shown on the run page ("run container started in N ms"), with the image the run uses.
@@ -11286,6 +11289,7 @@ you can do first. Find yours in the table:
 | The step … failed: a person rejected it | Read the note of the person and change the work as asked |
 | The step … failed: Codex is not installed on this computer | Install Codex on the computer that runs the Foundry |
 | The step … failed: Codex is not logged in | Log in to Codex on the computer that runs the Foundry |
+| The step … failed: the run container service is not running | Start it: run `scf containers install`, or `scf containers` |
 | The run failed: the Foundry hit an error of its own | Look at the steps and the log on the run page |
 | The run failed: no reason was saved | Look at the steps and the log on the run page |
 | The run failed: the error is not one the Foundry can explain | Look at Details on the run page |

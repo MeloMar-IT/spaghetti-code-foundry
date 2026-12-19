@@ -1,4 +1,4 @@
-import { explainError, isTimedOut, matchesRule } from "./errors.js";
+import { explainError, isContainerServiceDown, isTimedOut, matchesRule } from "./errors.js";
 import { OWNER_FIX_STEP, type RunSummary, type StepRecord } from "./engine/state.js";
 
 /** Why a run did not finish: the code, the Foundry (or its environment), a limit, or a person's decision. */
@@ -348,6 +348,7 @@ function rulesFailure(run: Pick<RunSummary, "status" | "reason" | "history">): F
     if (history && history[failedIndex(history)]?.error === "rejected") return { cause: "decision" };
     return (history && hint(history)) || { cause: "code" };
   }
+  if (isContainerServiceDown(reason)) return factory("the run container service is not running", "start it: run `scf containers install`, or `scf containers`");
   if (/^internal error:/.test(reason) || /^unknown step "/.test(reason)) return factory(oneLine(reason), "restart or update the Foundry");
   if (reason && !reason.startsWith('step "')) {
     const fix = /^bot\.gh_token_env/.test(reason) ? "set that environment variable or change bot.gh_token_env in the config"

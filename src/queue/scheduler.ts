@@ -133,6 +133,8 @@ export type HoldReason = "lock" | "limit" | "cap" | "account" | "none";
 /** How often the queue looks again while a missing AI sign-in holds jobs back: a token set by another process sends no event. */
 const SIGN_IN_RECHECK_MS = 30_000;
 const DISK_RECHECK_MS = 60_000;
+/** How often a new run held for the container service is looked at again (#1598). */
+const CONTAINERS_RECHECK_MS = 30_000;
 
 export interface SchedulerOptions {
   runsDir: string;
@@ -187,6 +189,14 @@ export interface SchedulerOptions {
   lowDisk?: () => string | undefined;
   /** Test hook: milliseconds between two looks while a low disk holds new runs back. */
   diskRecheckMs?: number;
+  /**
+   * The run container service and Docker (#1598): while `down()` gives a reason, new runs wait; a resume and a run that
+   * works go on. `stale()`: the cached answer is too old, so a new run waits until `recheck()` has asked again. `down`
+   * and `stale` must not block. Without it (CLI, evals), nothing is held.
+   */
+  containerService?: { down: () => string | undefined; dockerDown?: () => boolean; stale?: () => boolean; recheck: () => Promise<unknown> };
+  /** Test hook: milliseconds between two looks while the container service holds new runs back. */
+  containersRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
@@ -1270,6 +1280,12 @@ export class Scheduler {
   private diskTimer?: NodeJS.Timeout;
   /** The last reason a low disk held new runs, so the server log says it once per change. */
   private diskSaid?: string;
+  private containersTimer?: NodeJS.Timeout;
+  private containersSaid?: string;
+  /** A check of the container service that new runs wait for is out. */
+  private containersAsking = false;
+  /** Set for the pump right after that check: its answer is used, however slow the computer is, so the queue moves. */
+  private containersChecked = false;
 
   /** The server shuts down: nothing starts from now on, and no timer is left. Active jobs and the queue file are not touched. */
   close(): void {
@@ -1284,6 +1300,8 @@ export class Scheduler {
     this.stopSignInTimer();
     if (this.diskTimer) clearTimeout(this.diskTimer);
     this.diskTimer = undefined;
+    if (this.containersTimer) clearTimeout(this.containersTimer);
+    this.containersTimer = undefined;
   }
 
   private stopSignInTimer(): void {
@@ -1570,8 +1588,30 @@ export class Scheduler {
       return diskWhy;
     };
     const diskHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!lowDisk();
+    // The run container service or Docker is down: a new run would fail. Asked once per pump.
+    let containersWhy: string | undefined | null = null;
+    const containersDown = (): string | undefined => {
+      if (containersWhy !== null) return containersWhy;
+      try {
+        containersWhy = this.o.localTest ? undefined : this.o.containerService?.down();
+      } catch {
+        containersWhy = undefined;
+      }
+      return containersWhy;
+    };
+    const containersHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!containersDown();
+    // The last answer is too old to start on: new runs wait, without a named limit, for the check asked here.
+    let stale = false;
+    try {
+      stale = !this.o.localTest && !this.containersChecked && !!this.o.containerService?.stale?.();
+    } catch {
+      stale = false;
+    }
+    const checkWait = (q: QueuedJob): boolean => stale && q.job.kind === "run" && !containersDown();
+    if (this.pending.some(checkWait)) this.askContainers();
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
       if (diskHold(q)) return "disk";
+      if (containersHold(q)) return this.o.containerService?.dockerDown?.() ? "docker" : "containers";
       if (signInHold(q)) return "sign_in";
       const acc = accountOf(q);
       if (acc && this.o.userLimits) {
@@ -1604,7 +1644,7 @@ export class Scheduler {
     // Architect runs first: they take no slot (see slotsInUse), only their lock, the account's state and its limits hold them
     // (and a cap of 0, for a new one).
     for (const q of this.pending.filter((p) => isRefinementRun(p.source))) {
-      if (!safely(q, () => !(locked(q) || held(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run") || hostFull()) continue;
+      if (!safely(q, () => !(locked(q) || held(q) || checkWait(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run") || hostFull()) continue;
       const account = accountOf(q);
       const group = account ?? "";
       this.pending.splice(this.pending.indexOf(q), 1);
@@ -1616,7 +1656,7 @@ export class Scheduler {
     // takes no story slot and does not wait for stories or a helper's cap; only its lock, the account's state and the
     // account's daily budget hold it. A concurrency of 0 (nothing starts) holds it too, and so does a cap of 0 for a new one.
     if (limit >= 1 && !hostFull() && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
-      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !diskHold(p) && !wsHold(p) && !installOver() && !projectOver(p)));
+      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !diskHold(p) && !containersHold(p) && !checkWait(p) && !wsHold(p) && !installOver() && !projectOver(p)));
       if (q) {
         const account = accountOf(q);
         this.pending.splice(this.pending.indexOf(q), 1);
@@ -1627,7 +1667,7 @@ export class Scheduler {
 
     while (this.slotsInUse() < limit && !hostFull()) {
       const full = this.slotsInUse() >= capped;
-      const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !limitOf(q)));
+      const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !checkWait(q) && !limitOf(q)));
       if (!ready.length) break;
       // Bug stories that have their share leave the slot to other work. With nothing else ready, a bug takes it.
       const others = this.bugShareFull(Math.min(limit, capped)) ? ready.filter((q) => !newBug(q)) : [];
@@ -1672,7 +1712,7 @@ export class Scheduler {
       }
     }
     this.limited = new Map();
-    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || (this.pending.length > 0 && !!lowDisk()) || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
+    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || (this.pending.length > 0 && (!!lowDisk() || !!containersDown())) || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
       for (const q of this.pending) {
         const l = safely(q, () => (held(q) ? undefined : limitOf(q)), undefined);
         if (l) this.limited.set(q.runId, l);
@@ -1754,8 +1794,47 @@ export class Scheduler {
       clearTimeout(this.diskTimer);
       this.diskTimer = undefined;
     }
+    // The container service comes back without an event of the queue: ask it again from time to time.
+    const down = this.pending.length ? containersDown() : undefined;
+    if (down !== this.containersSaid) {
+      this.containersSaid = down;
+      if (down) (this.o.onProblem ?? ((l) => console.error(l)))(`✘ no new run starts: ${down}`);
+    }
+    if ([...this.limited.values()].some((l) => l === "containers" || l === "docker")) {
+      if (!this.containersTimer) {
+        this.containersTimer = setTimeout(() => {
+          this.containersTimer = undefined;
+          this.askContainers();
+        }, this.o.containersRecheckMs ?? CONTAINERS_RECHECK_MS);
+        this.containersTimer.unref();
+      }
+    } else if (this.containersTimer) {
+      clearTimeout(this.containersTimer);
+      this.containersTimer = undefined;
+    }
     this.pumpedAt = new Date().toISOString();
     this.persist();
+  }
+
+  /** Asks the container service again, then looks at the queue. One question at a time. */
+  private askContainers(): void {
+    const service = this.o.containerService;
+    if (!service || this.containersAsking) return;
+    this.containersAsking = true;
+    const again = () => {
+      this.containersAsking = false;
+      this.containersChecked = true;
+      try {
+        this.pump();
+      } catch {
+        // the next queue change writes the file again
+      } finally {
+        this.containersChecked = false;
+      }
+    };
+    void Promise.resolve()
+      .then(() => service.recheck())
+      .then(again, again);
   }
 
   /** The daily budget of an account, or undefined: no limits source, cost limits off, no valid value. Never throws. */

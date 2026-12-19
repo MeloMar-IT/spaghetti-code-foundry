@@ -280,6 +280,13 @@ export function labelNote(label: string | undefined, set: boolean): string {
   return `label → ${label ?? "none"}${set ? "" : " not written (the next check tries again)"}`;
 }
 
+/** Why a label write failed, in one line. A `gh` that was stopped at its time limit says so. */
+export function labelWriteError(e: unknown, timeoutMs: number | undefined): string {
+  const err = typeof e === "object" && e !== null ? (e as { killed?: unknown; message?: unknown }) : undefined;
+  if (err?.killed === true && timeoutMs !== undefined) return `gh did not answer within ${Math.max(1, Math.round(timeoutMs / 1000))} s`;
+  return errorLine(typeof err?.message === "string" ? err.message : String(e));
+}
+
 /** The watcher's log line for a run that ended. `why`: the explained reason, when one is shown. */
 export function finishedLine(issue: number, run: Pick<RunSummary, "status" | "reason" | "totalCostUsd">, label: string | undefined, why?: string, labelSet = true): string {
   const end = `$${run.totalCostUsd.toFixed(3)} · ${labelNote(label, labelSet)}`;
@@ -1190,8 +1197,7 @@ export class Watcher {
       await this.labelInOrder(issue, label, remove);
       return true;
     } catch (e) {
-      const why = errorLine(e instanceof Error ? e.message : String(e));
-      this.d.log(`[${this.cfg.id}] ! #${issue} ${labelNote(label, true)}: ${why}; the next check corrects it`);
+      this.d.log(`[${this.cfg.id}] ! #${issue} ${labelNote(label, true)}: ${labelWriteError(e, this.labelFixMs)}; the next check corrects it`);
       return false;
     }
   }
