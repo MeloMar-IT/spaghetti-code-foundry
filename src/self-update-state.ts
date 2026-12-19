@@ -38,7 +38,12 @@ export type RetryStage = (typeof RETRY_STAGES)[number];
 
 const StateSchema = z.object({
   /** An install that is not confirmed yet. */
-  pending: z.object({ from: Sha, to: Sha, phase: z.enum(["apply", "installed"]), stamp: z.number().optional() }).optional(),
+  pending: z.object({
+    from: Sha, to: Sha, phase: z.enum(["apply", "installed"]), stamp: z.number().optional(),
+    /** Going back was put off: its cause and output, so the next start goes back with them. Absent in older records. */
+    why: z.enum(["exit", "timeout", "interrupted", "apply"]).optional(),
+    lines: z.array(z.string().max(300)).max(5).optional(),
+  }).optional(),
   /** The commit of main that built and passed its tests in the stage folder. */
   tested: z.object({ commit: Sha, at: z.string() }).optional(),
   /**
@@ -158,16 +163,19 @@ export function addReport(s: UpdateState, f: UpdateState["failed"]): void {
 
 const GIT_ENV = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
 
+/** `code`: git's exit code when it failed. Absent when it was killed (a timeout) or could not start. */
+type GitResult = { ok: boolean; out: string; code?: number };
+
 /** Runs git in `dir`. Never throws; `out` is stdout (or the error text when it failed). */
-export function git(dir: string, args: string[], timeoutMs = 120_000): Promise<{ ok: boolean; out: string }> {
+export function git(dir: string, args: string[], timeoutMs = 120_000): Promise<GitResult> {
   return new Promise((done) => {
     execFile("git", args, { cwd: dir, env: GIT_ENV, timeout: timeoutMs, maxBuffer: 8_000_000 }, (err, stdout, stderr) =>
-      done(err ? { ok: false, out: `${stderr || err.message}`.trim() } : { ok: true, out: stdout.trim() }));
+      done(err ? { ok: false, out: `${stderr || err.message}`.trim(), ...(typeof err.code === "number" ? { code: err.code } : {}) } : { ok: true, out: stdout.trim() }));
   });
 }
 
 /** Runs one git command; `git` itself is the real one. Tests pass a fake. */
-export type GitRun = (dir: string, args: string[]) => Promise<{ ok: boolean; out: string }>;
+export type GitRun = (dir: string, args: string[]) => Promise<GitResult>;
 
 const GIT_ERROR_CHARS = 200;
 
@@ -210,8 +218,11 @@ function withoutDir(text: string, dir: string): string {
   return text.replaceAll(real, "…").replaceAll(dir, "…");
 }
 
-/** `failed`: the first check that failed, as the git command and git's raw error text (clean it before it is shown). */
-export type CheckoutState = { state: "same" | "changed" } | { state: "unknown"; failed: string };
+/**
+ * `failed`: the first check that failed, as the git command and git's raw error text (clean it before it is shown).
+ * `detached`: that check is the branch one, and git confirmed that HEAD is detached.
+ */
+export type CheckoutState = { state: "same" | "changed" } | { state: "unknown"; failed: string; detached?: true };
 
 /**
  * Is HEAD `head`, the branch main and the tree clean? "changed": a probe that worked shows something else. "unknown": a probe
@@ -223,7 +234,8 @@ export async function checkoutState(dir: string, head: string, run: GitRun = git
   const s = await run(dir, ["--no-optional-locks", "status", "--porcelain"]);
   if ((h.ok && h.out !== head) || (b.ok && b.out !== "main") || (s.ok && s.out !== "")) return { state: "changed" };
   if (!h.ok) return { state: "unknown", failed: `git rev-parse HEAD failed: ${h.out}` };
-  if (!b.ok) return { state: "unknown", failed: `git symbolic-ref HEAD failed: ${b.out}` };
+  // with -q, exit code 1 means "not a symbolic ref"; anything else (a timeout, a fatal error) says nothing about HEAD
+  if (!b.ok) return { state: "unknown", failed: `git symbolic-ref HEAD failed: ${b.out}`, ...(b.code === 1 ? { detached: true as const } : {}) };
   if (!s.ok) return { state: "unknown", failed: `git status --porcelain failed: ${s.out}` };
   return { state: "same" };
 }
@@ -545,7 +557,8 @@ const stepOf = (steps: UpdateStep[], name: UpdateStep["name"]) => steps.find((s)
 /**
  * Puts the previous version back after an install that failed, was cut off or did not start healthy. Never throws.
  * False: it did not go back (or there was nothing to go back from). With `pending` kept, going back is left for the next start:
- * it was stopped, or the checkout could not be read. Logs and stores fixed words and short SHAs, and, when git could not read or
+ * it was stopped, or the checkout could not be read. The next start, which calls this as "interrupted", goes back with the cause
+ * and output lines kept in `pending`. Logs and stores fixed words and short SHAs, and, when git could not read or
  * reset the checkout, the git command and git's error (redacted, one line, at most 200 characters; an unreadable checkout is
  * only logged).
  */
@@ -560,13 +573,19 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     p = o.pending ?? loaded.state.pending;
     if (!p) return false;
     const { from, to } = p;
+    // a go-back that was put off keeps its first cause: "interrupted" only says that this is a later start
+    const stored = loaded.state.pending;
+    const resumed = o.why === "interrupted" && stored?.from === from && stored.to === to ? stored : undefined;
+    const why = resumed?.why ?? o.why;
+    // each line is cut to the record's limit; how many are kept is decided where they are written
+    const recoveryLines = (o.lines ?? resumed?.lines)?.map((l) => l.slice(0, 300));
     // a cut-off go-back is finished at the next start
     try {
-      updateState((s) => { s.pending = { ...(s.pending ?? p!), from, to, phase: "apply" }; }, file);
+      updateState((s) => { s.pending = { ...(s.pending ?? p!), from, to, phase: "apply", why, lines: recoveryLines?.slice(0, 5) }; }, file);
     } catch {
       o.log("the self-update record could not be written"); // going back matters more
     }
-    o.log(`${CAUSE[o.why]}; going back to ${short(from)}`);
+    o.log(`${CAUSE[why]}; going back to ${short(from)}`);
 
     let refused: string | undefined;
     let detail: string | undefined; // why the reset failed, for the record
@@ -585,7 +604,7 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     if (!head.ok) return unreadable(head.failed);
     if (head.head === to) {
       let moved = false;
-      // the last probe that could not read HEAD, or the tree (a detached HEAD is no reason to keep the record: see below)
+      // the last probe that could not read HEAD, the branch or the tree (only a confirmed detached HEAD ends the recovery: see below)
       let unreadableProbe: string | undefined;
       const reset = await runWithTries(async () => {
         // the checkout may have changed during the wait: look again before every try
@@ -596,7 +615,7 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
         }
         if (probe.state === "unknown") {
           // a failed try: it is tried again within the limit
-          unreadableProbe = probe.failed.startsWith("git symbolic-ref") ? undefined : probe.failed;
+          unreadableProbe = probe.detached ? undefined : probe.failed;
           return { ok: false, output: probe.failed };
         }
         unreadableProbe = undefined;
@@ -631,17 +650,17 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     const backOk = !refused;
     try {
       updateState((s) => {
-        const stage: FailStage = o.why === "apply" || o.why === "interrupted" ? "apply" : "start";
+        const stage: FailStage = why === "apply" || why === "interrupted" ? "apply" : "start";
         const before = s.failed?.commit === to && s.failed.stage === "start" ? (s.failed.startTries ?? 1) : 0;
         const startTries = stage === "start" ? before + 1 : undefined;
         // after a first failed start the build stays tested: it is installed again once the machine is calm
         if (!(startTries !== undefined && startTries < START_TRIES && backOk && s.tested?.commit === to)) s.tested = undefined;
         s.pending = undefined;
         // the reset line stays next to the cause: the record holds at most 5 lines
-        const lines = detail ? [...(o.lines ?? []).slice(-4), detail] : o.lines?.slice(0, 5);
+        const failureLines = detail ? [...(recoveryLines ?? []).slice(-4), detail] : recoveryLines?.slice(0, 5);
         if (s.updated?.to === to) s.updated = undefined;
         // only a start that ran out of time looks like load; a first failed start leaves the schedule as it is
-        const load = stage === "start" && o.why === "timeout";
+        const load = stage === "start" && why === "timeout";
         if (stage !== "start" || (startTries ?? 0) >= START_TRIES) s.later = scheduleLater(s.later, to, load, Date.now());
         s.failed = {
           commit: to,
@@ -650,7 +669,7 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
           ...(load ? { load: true as const } : {}),
           back: from,
           backOk,
-          ...(lines?.length ? { lines } : {}),
+          ...(failureLines?.length ? { lines: failureLines } : {}),
           at: new Date().toISOString(),
         };
       }, file);
