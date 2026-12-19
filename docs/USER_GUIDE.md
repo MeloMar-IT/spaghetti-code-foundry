@@ -4376,6 +4376,8 @@ finds a red `develop` or `main` whose latest attempt to make or start its fix st
 its summary gives the stored reason, for example that a person closed the bug story while GitHub CI
 is still red. It is kept in the same cases as `branch-red`. Once the reason is gone, the finding ends.
 
+If the red base state file (`red-base.json` in the data folder) exists but cannot be read, or is damaged, the Foundry does not write over it and does not check that red branch until it can be read again. Repair or restore the file and keep its entries. Do not delete it: its entries stop the Foundry from making a second fix story for the same red branch.
+
 The `red-fix-failed` finding also does not wait for the half hour. It is made at the first check that
 finds a red `develop` or `main` whose fix story (or CI bug story) has a newest run that failed. Its
 summary names the story, the failed step and the first line of its error. No finding is made while a
