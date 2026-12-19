@@ -1,13 +1,9 @@
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-// git is faked in-process: the clean-up's execFileSync calls are spied on, and pass through to the real function by default.
-vi.mock("node:child_process", async (importOriginal) => {
-  const real = await importOriginal<typeof import("node:child_process")>();
-  return { ...real, execFileSync: vi.fn(real.execFileSync) };
-});
 import { DRIVER_LOCK_FILE, RunHeldError, takeRunDriver } from "../src/engine/run-driver.js";
 import { acquireLock, releaseLock } from "../src/home-migrate.js";
 import { cleanWorkspaces, keepDays, WORKSPACE_REMOVING_DIR, WorkspaceCleaner, type WorkspaceCleanerOptions, type WorkspaceCleanupOptions } from "../src/engine/workspace-cleanup.js";
@@ -26,7 +22,10 @@ beforeEach(() => {
   runsDir = join(tmp, "runs");
   mkdirSync(runsDir);
 });
-afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+afterEach(() => {
+  vi.useRealTimers();
+  rmSync(tmp, { recursive: true, force: true });
+});
 
 /** A run on disk with a workspace folder that holds a file. */
 function makeRun(status: RunStatus, endedDaysAgo: number, over: Partial<RunSummary> = {}, withWorkspace = true): RunSummary {
@@ -49,11 +48,48 @@ function makeRun(status: RunStatus, endedDaysAgo: number, over: Partial<RunSumma
 const opts = (over: Partial<WorkspaceCleanupOptions> = {}): WorkspaceCleanupOptions => ({
   runsDir, days: () => 3, now: () => NOW, isBusy: () => false, isScheduled: () => false, holders: () => new Set(), yieldTurn: async () => {},
   candidates: (match) => listRunBriefs(runsDir).filter(match),
+  // in this process: only the cases about the delete itself start the default child process
+  remove: (dir) => rm(dir, { recursive: true, force: true }),
   ...over,
 });
 const hasWorkspace = (s: RunSummary) => existsSync(join(s.runDir, "workspace"));
 const hasLeftover = (s: RunSummary) => existsSync(join(s.runDir, WORKSPACE_REMOVING_DIR));
 const hasDriverLock = (s: RunSummary) => existsSync(join(s.runDir, DRIVER_LOCK_FILE));
+const alive = (pid: number) => {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+};
+/** A shell script in the temporary folder that stands in for a program. */
+function script(name: string, body: string): string {
+  const file = join(tmp, name);
+  writeFileSync(file, `#!/bin/sh\n${body}`);
+  chmodSync(file, 0o755);
+  return file;
+}
+/**
+ * Runs `work` on fake timers: each deadline that is set fires at once, so no real time passes. Only setTimeout and
+ * clearTimeout are faked; the file system keeps its real turns, and the loop waits for them with setImmediate.
+ */
+async function withFiredDeadlines<T>(work: () => Promise<T>): Promise<T> {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let settled = false;
+  const run = work().finally(() => (settled = true));
+  for (let turns = 0; !settled; turns++) {
+    if (turns > 10_000) throw new Error("the clean-up did not settle");
+    if (vi.getTimerCount() > 0) vi.advanceTimersByTime(60_000);
+    else await new Promise((done) => setImmediate(done));
+  }
+  return run;
+}
+
+const readPid = (file: string): number => (existsSync(file) ? Number(readFileSync(file, "utf8").trim()) : 0);
+function killLeft(pidFile: string): void {
+  const pid = readPid(pidFile);
+  if (pid && alive(pid)) process.kill(pid, "SIGKILL");
+}
 function makeLeftover(s: RunSummary): void {
   mkdirSync(join(s.runDir, WORKSPACE_REMOVING_DIR));
   writeFileSync(join(s.runDir, WORKSPACE_REMOVING_DIR, "old.txt"), "old");
@@ -263,22 +299,81 @@ describe("cleanWorkspaces while the disk is nearly full", () => {
   });
 });
 
-describe("cleanWorkspaces with a git command that takes too long", () => {
-  it("passes a time limit and a kill signal to git, says so, and still removes the workspace", async () => {
-    const s = makeRun("failed", 5, { branch: "feature/x", repo: tmp });
-    const timeout = Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" });
-    vi.mocked(execFileSync).mockClear();
-    // The git call fails as a timed-out call does; after it, the real function is used again.
-    vi.mocked(execFileSync).mockImplementationOnce(() => { throw timeout; });
+describe("cleanWorkspaces with a delete that stalls", () => {
+  it("kills the delete process after the time limit, keeps the folder, cleans the other runs and tries again", async () => {
+    const a = makeRun("failed", 10);
+    const b = makeRun("failed", 10);
+    const pidFile = join(tmp, "pid");
+    // stands in for node: it stalls for run a only
+    const removeBin = script("node", `case "$FACTORY_REMOVE_DIR" in *${a.runId}*) echo $$ > '${pidFile}'; exec sleep 30;; esac\nexec '${process.execPath}' "$@"\n`);
+    const candidates: WorkspaceCleanupOptions["candidates"] = (m) => listRunBriefs(runsDir).filter(m).sort((x, y) => (x.runId < y.runId ? -1 : 1));
     const lines: string[] = [];
-    const r = await cleanWorkspaces(opts({ gitTimeoutMs: 100, log: (l) => lines.push(l) }));
-    expect(r.removed).toEqual([s.runId]);
-    expect(hasWorkspace(s)).toBe(false);
-    const calls = vi.mocked(execFileSync).mock.calls;
-    expect(calls.map((c) => c[1])).toEqual([["-C", tmp, "worktree", "prune"]]);
-    expect(calls[0]![2]).toMatchObject({ timeout: 100, killSignal: "SIGKILL" });
-    expect(lines.filter((l) => l.includes("took too long"))).toEqual([`✘ git worktree prune for run ${s.runId} took too long and was stopped`]);
+    try {
+      const r = await cleanWorkspaces(opts({ candidates, remove: undefined, removeBin, removeTimeoutMs: 3_000, log: (l) => lines.push(l) }));
+      expect(r.removed).toEqual([a.runId, b.runId]);
+      expect(r.leftovers).toEqual([a.runId]);
+      expect([hasLeftover(a), hasWorkspace(b), hasLeftover(b)]).toEqual([true, false, false]);
+      expect(readPid(pidFile)).toBeGreaterThan(0);
+      expect(alive(readPid(pidFile))).toBe(false);
+      expect(lines).toContain(`✘ the old workspace of run ${a.runId} could not be deleted: it took too long and was stopped; the next clean-up tries again`);
+      expect((await cleanWorkspaces(opts({ remove: undefined }))).leftovers).toEqual([]);
+      expect(hasLeftover(a)).toBe(false);
+    } finally {
+      killLeft(pidFile);
+    }
+  }, 30_000);
+
+  it("removes a real folder with the default delete", async () => {
+    const s = makeRun("failed", 10);
+    const r = await cleanWorkspaces(opts({ remove: undefined }));
+    expect([r.removed, r.leftovers]).toEqual([[s.runId], []]);
+    expect([hasWorkspace(s), hasLeftover(s)]).toEqual([false, false]);
   });
+
+  it("logs a rejection that is not an Error", async () => {
+    const s = makeRun("failed", 10);
+    const lines: string[] = [];
+    const r = await cleanWorkspaces(opts({ remove: () => Promise.reject("plain words"), log: (l) => lines.push(l) }));
+    expect(r.leftovers).toEqual([s.runId]);
+    expect(lines.join("\n")).toContain("could not be deleted: plain words;");
+  });
+
+  it("takes a rejection that comes after the time limit", async () => {
+    const s = makeRun("failed", 10);
+    let fail!: (e: Error) => void;
+    const late = new Promise<void>((_, reject) => (fail = reject));
+    const r = await withFiredDeadlines(() => cleanWorkspaces(opts({ remove: () => late, removeTimeoutMs: 10 })));
+    expect(r.leftovers).toEqual([s.runId]);
+    fail(new Error("too late")); // vitest fails the run when nothing handles this
+    await new Promise((done) => setImmediate(done));
+    expect(hasLeftover(s)).toBe(true);
+  });
+});
+
+describe("cleanWorkspaces with a git command that takes too long", () => {
+  it("answers meanwhile, holds the driver lock until the record is written, and still removes the workspace", async () => {
+    const s = makeRun("failed", 5, { branch: "feature/x", repo: tmp });
+    const pidFile = join(tmp, "pid");
+    const gitBin = script("git", `echo $$ > '${pidFile}'\nexec sleep 30\n`);
+    const lines: string[] = [];
+    try {
+      let settled = false;
+      const cleaning = cleanWorkspaces(opts({ gitBin, gitTimeoutMs: 3_000, log: (l) => lines.push(l) })).finally(() => (settled = true));
+      await vi.waitFor(() => expect(readPid(pidFile)).toBeGreaterThan(0), { timeout: 2_500, interval: 10 });
+      await new Promise((done) => setTimeout(done, 0));
+      expect(settled).toBe(false);
+      expect(() => takeRunDriver(s.runDir, 0)).toThrow(RunHeldError);
+      expect(loadRun(runsDir, s.runId)!.workspaceRemovedAt).toBeUndefined();
+      expect(hasWorkspace(s)).toBe(false);
+      expect((await cleaning).removed).toEqual([s.runId]);
+      expect(lines.filter((l) => l.includes("took too long"))).toEqual([`✘ git worktree prune for run ${s.runId} took too long and was stopped`]);
+      expect(alive(readPid(pidFile))).toBe(false);
+      expect(hasDriverLock(s)).toBe(false);
+      expect(loadRun(runsDir, s.runId)!.workspaceRemovedAt).toBe(new Date(NOW).toISOString());
+    } finally {
+      killLeft(pidFile);
+    }
+  }, 30_000);
 });
 
 describe("cleanWorkspaces and the driver lock", () => {
@@ -428,14 +523,7 @@ describe("cleanWorkspaces with a git process that hangs", () => {
     writeFileSync(join(bin, "git"), '#!/bin/sh\necho $$ >> "$FAKE_GIT_PIDS"\nexec sleep 30\n', { mode: 0o755 });
     const pidFile = join(tmp, "pids");
     const pids = (): number[] => (existsSync(pidFile) ? readFileSync(pidFile, "utf8").trim().split("\n").map(Number) : []);
-    const alive = (pid: number) => {
-      try {
-        return process.kill(pid, 0);
-      } catch {
-        return false;
-      }
-    };
-    // In its own process: execFileSync blocks, so only a parent can put an outer limit on the case.
+    // In its own process, with git found on PATH and every default, under an outer time limit.
     const child = spawn(process.execPath, ["--import", "tsx", resolve("tests/fixtures/hung-git-cleanup.ts"), runsDir, String(NOW), "1000"], {
       env: { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, FAKE_GIT_PIDS: pidFile }, stdio: ["ignore", "pipe", "inherit"],
     });
@@ -506,6 +594,40 @@ describe("WorkspaceCleaner", () => {
     await c.tick();
     expect(hasLeftover(s)).toBe(true);
     fail = false;
+    clock.t += 2 * 3_600_000;
+    await c.tick();
+    expect(hasLeftover(s)).toBe(false);
+    c.stop();
+  });
+
+  const never = () => new Promise<void>(() => {});
+
+  it("finishes when the delete of a leftover stalls at the first sweep, and deletes it at a later tick", async () => {
+    const clock = { t: NOW };
+    const x = makeRun("failed", 0.1, {}, false);
+    makeLeftover(x);
+    const y = makeRun("failed", 10);
+    let stall = true;
+    const remove = (dir: string) => (stall && dir.includes(x.runId) ? never() : rm(dir, { recursive: true, force: true }));
+    const c = cleaner(clock, [], { remove, removeTimeoutMs: 50 });
+    expect((await withFiredDeadlines(() => c.tick()))?.removed).toEqual([y.runId]);
+    expect(hasLeftover(x)).toBe(true);
+    stall = false;
+    clock.t += 2 * 3_600_000;
+    await c.tick();
+    expect(hasLeftover(x)).toBe(false);
+    c.stop();
+  });
+
+  it("finishes when the delete of a moved workspace stalls, and deletes it at a later tick", async () => {
+    const clock = { t: NOW };
+    const s = makeRun("failed", 10);
+    let stall = true;
+    const remove = (dir: string) => (stall ? never() : rm(dir, { recursive: true, force: true }));
+    const c = cleaner(clock, [], { remove, removeTimeoutMs: 50 });
+    expect((await withFiredDeadlines(() => c.tick()))?.leftovers).toEqual([s.runId]);
+    expect(hasLeftover(s)).toBe(true);
+    stall = false;
     clock.t += 2 * 3_600_000;
     await c.tick();
     expect(hasLeftover(s)).toBe(false);

@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { lstatSync, renameSync, statSync } from "node:fs";
-import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { cleanEnv } from "./diff.js";
 import { RunHeldError, RunStateBusyError, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { loadRun, loadRunAsync, rewriteRunMark, runDirOf, runFile, type RunBrief, type RunSummary } from "./state.js";
 
@@ -12,6 +12,13 @@ export const LOW_DISK_KEEP_DAYS = 1;
 /** A workspace is renamed to this folder of its run first and then deleted, so `workspace/` is never half deleted. */
 export const WORKSPACE_REMOVING_DIR = "workspace.removing";
 const GIT_TIMEOUT_MS = 30_000;
+/** The longest the delete of one folder may take. What is deleted stays deleted, so the next try goes on from there. */
+const REMOVE_TIMEOUT_MS = 300_000;
+/** How much longer than its time limit the clean-up waits for a child: the kill of the child comes first. */
+const KILL_GRACE_MS = 1_000;
+const TOOK_TOO_LONG = "it took too long and was stopped";
+/** What the child process of a delete runs. The folder comes in the environment, never in the code. */
+const REMOVE_SCRIPT = 'try { require("node:fs").rmSync(process.env.FACTORY_REMOVE_DIR, { recursive: true, force: true }); } catch (e) { process.stderr.write(String(e.message)); process.exitCode = 1; }';
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const ENDED = new Set<string>(["succeeded", "failed", "cancelled", "stopped"]);
@@ -29,6 +36,8 @@ export interface WorkspaceCleanupOptions {
   diskLow?: () => boolean;
   /** The longest one git command of the clean-up may take (default 30 seconds). */
   gitTimeoutMs?: number;
+  /** The git program; tests put a script here. */
+  gitBin?: string;
   /**
    * The briefs that match, newest first, from the run index. No run.json is read for this: the clean-up reads one
    * run.json at a time, and only for a run whose `workspace/` folder exists.
@@ -44,8 +53,12 @@ export interface WorkspaceCleanupOptions {
   log?: (line: string) => void;
   /** Gives the event loop a turn between two runs (default: setImmediate). */
   yieldTurn?: () => Promise<void>;
-  /** Removes a folder (default: fs/promises, so the server keeps answering). */
+  /** Removes a folder (default: in a child process, which is stopped after `removeTimeoutMs`). */
   remove?: (dir: string) => Promise<void>;
+  /** The node program of the default delete; tests put a script here. */
+  removeBin?: string;
+  /** The longest the delete of one folder may take (default 5 minutes). */
+  removeTimeoutMs?: number;
 }
 
 export interface WorkspaceCleanupResult {
@@ -57,7 +70,30 @@ export interface WorkspaceCleanupResult {
 }
 
 const defaultYield = (): Promise<void> => new Promise((r) => setImmediate(r));
-const removeFolder = (dir: string): Promise<void> => rm(dir, { recursive: true, force: true });
+const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** `work`, or `late` when it has not settled after `ms`. `work` must not reject. */
+function withDeadline<T>(work: Promise<T>, ms: number, late: T): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<T>((done) => {
+    timer = setTimeout(done, ms, late);
+  });
+  return Promise.race([work, deadline]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Removes a folder in a process of its own. A delete that stalls can then be killed, and it holds no thread of this
+ * server's file system pool.
+ */
+function removeInChild(dir: string, ms: number, bin: string): Promise<void> {
+  return new Promise((done, fail) => {
+    execFile(bin, ["-e", REMOVE_SCRIPT], { env: cleanEnv({ FACTORY_REMOVE_DIR: dir }), timeout: ms, killSignal: "SIGKILL", windowsHide: true }, (err, _stdout, stderr) => {
+      if (!err) done();
+      else if (err.killed || err.signal === "SIGKILL") fail(new Error(TOOK_TOO_LONG));
+      else fail(new Error(stderr.trim() || err.message));
+    });
+  });
+}
 
 /** The `workspace/` folder of a run, when it is a real folder (a link is never followed). */
 function ownWorkspace(runDir: string): string | undefined {
@@ -93,27 +129,34 @@ function readDiskLow(o: WorkspaceCleanupOptions): boolean {
   }
 }
 
-/** `git worktree prune` in the repository of a run, with a time limit. Never throws. */
-function pruneWorktrees(o: WorkspaceCleanupOptions, runName: string, repo: string): void {
-  try {
-    execFileSync("git", ["-C", repo, "worktree", "prune"], { stdio: "ignore", timeout: o.gitTimeoutMs ?? GIT_TIMEOUT_MS, killSignal: "SIGKILL" });
-  } catch (e) {
-    // Other failures need no word: the repository is gone.
-    if ((e as NodeJS.ErrnoException).code === "ETIMEDOUT") o.log?.(`✘ git worktree prune for run ${runName} took too long and was stopped`);
-  }
+/** `git worktree prune` in the repository of a run, with a time limit; the server goes on meanwhile. Never rejects. */
+async function pruneWorktrees(o: WorkspaceCleanupOptions, runName: string, repo: string): Promise<void> {
+  const ms = o.gitTimeoutMs ?? GIT_TIMEOUT_MS;
+  const stopped = new Promise<boolean>((done) => {
+    execFile(o.gitBin ?? "git", ["-C", repo, "worktree", "prune"], { timeout: ms, killSignal: "SIGKILL", windowsHide: true }, (err) => {
+      // Other failures need no word: the repository is gone.
+      done(!!err && (err.killed === true || err.signal === "SIGKILL"));
+    });
+  }).catch(() => false); // git could not be started at all
+  if (await withDeadline(stopped, ms + KILL_GRACE_MS, true)) o.log?.(`✘ git worktree prune for run ${runName} took too long and was stopped`);
 }
 
 const notDeleted = (runName: string, why: string): string => `✘ the old workspace of run ${runName} could not be deleted: ${why}; the next clean-up tries again`;
 
-/** Deletes a moved workspace. False when it is still there: the failure is logged. Never throws. */
+/** Deletes a moved workspace, with a time limit. False when it is still there: the failure is logged. Never throws. */
 async function deleteMoved(o: WorkspaceCleanupOptions, runName: string, dir: string): Promise<boolean> {
-  try {
-    await (o.remove ?? removeFolder)(dir);
-    if (!isThere(dir)) return true;
-    o.log?.(notDeleted(runName, "it is still there"));
-  } catch (e) {
-    o.log?.(notDeleted(runName, (e as Error).message));
-  }
+  const ms = o.removeTimeoutMs ?? REMOVE_TIMEOUT_MS;
+  const remove = async (): Promise<string | undefined> => {
+    try {
+      await (o.remove ? o.remove(dir) : removeInChild(dir, ms, o.removeBin ?? process.execPath));
+      return isThere(dir) ? "it is still there" : undefined;
+    } catch (e) {
+      return reason(e);
+    }
+  };
+  const why = await withDeadline<string | undefined>(remove(), ms + KILL_GRACE_MS, TOOK_TOO_LONG);
+  if (why === undefined) return true;
+  o.log?.(notDeleted(runName, why));
   return false;
 }
 
@@ -125,10 +168,11 @@ function endedAt(runDir: string, s: RunSummary): number {
 type Moved = { trash: string } | { why: string };
 
 /**
- * Takes the run's driver lock (the one a resume takes), checks the run again and renames its workspace aside. Nothing
- * here waits or awaits: a resume sees the workspace either whole or gone, and a held lock keeps the workspace.
+ * Takes the run's driver lock (the one a resume takes), checks the run again and renames its workspace aside, without
+ * waiting in between: a resume sees the workspace either whole or gone, and a held lock keeps the workspace. The lock
+ * stays held while git prunes the worktree (the server goes on meanwhile) and until the record is updated.
  */
-function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cutoff: number): Moved {
+async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cutoff: number): Promise<Moved> {
   let driver: RunDriver;
   try {
     driver = takeRunDriver(runDir, 0);
@@ -149,7 +193,7 @@ function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cuto
     const trash = join(runDir, WORKSPACE_REMOVING_DIR);
     renameSync(ws, trash);
     // The branch stays: the worktree's folder is gone now, so prune only unregisters it.
-    if (s.branch && s.repo) pruneWorktrees(o, b.dirName, s.repo);
+    if (s.branch && s.repo) await pruneWorktrees(o, b.dirName, s.repo);
     const at = new Date((o.now ?? Date.now)()).toISOString();
     // The time of run.json is kept, so the run does not move in the list; a failed write only loses the note.
     if (!rewriteRunMark(runDir, (r) => (typeof r.workspaceRemovedAt === "string" ? undefined : { ...r, workspaceRemovedAt: at }))) {
@@ -272,7 +316,7 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
         continue;
       }
       if (o.isBusy(b.runId) || o.isBusy(b.dirName)) continue; // a resume was queued while we read
-      const moved = moveAside(o, runDir, b, isEarly ? cutoff : dueCutoff);
+      const moved = await moveAside(o, runDir, b, isEarly ? cutoff : dueCutoff);
       if ("why" in moved) {
         keep(moved.why);
         continue;

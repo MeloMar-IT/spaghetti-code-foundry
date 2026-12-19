@@ -46,7 +46,7 @@ describe("tools/story sends the gh call of the old shell line", () => {
     [["pr-find", "feat"], "gh pr view feat --repo o/r --json url -q .url"],
     [["pr-find", ""], "gh pr view  --repo o/r --json url -q .url"],
     [["pr-review-decision", "feat"], "gh pr view feat --repo o/r --json reviewDecision -q .reviewDecision"],
-    [["pr-list", "--head", "dev", "--base", "main"], "gh pr list --repo o/r --head dev --base main --state open --json number,headRefName,state"],
+    [["pr-list", "--head", "dev", "--base", "main"], "gh pr list --repo o/r --head dev --base main --state open --json number,headRefName,state,isDraft"],
     [["pr-ready", "5"], "gh pr ready 5 --repo o/r"],
     [["pr-ready", "5", "--undo"], "gh pr ready 5 --repo o/r --undo"],
     [["pr-comment", "5"], "gh pr comment 5 --repo o/r --body-file -"],

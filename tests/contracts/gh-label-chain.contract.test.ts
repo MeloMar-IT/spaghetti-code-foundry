@@ -18,6 +18,8 @@ const REPO = "acme/app";
 const ISSUE = 6;
 const LABELS = { working: "Factory_working", done: "Factory_done", needs_info: "Factory_needs_info", waiting: "Factory_waiting", failed: "Factory_ERROR" };
 const DONE_LINE = "#6 → succeeded · $0.000 · label";
+/** The finished line of a run whose label was written: nothing follows the label. */
+const SET = /#6 → succeeded · \$0\.000 · label → Factory_done$/m;
 const WAIT = { timeout: 30_000 };
 
 interface World {
@@ -136,16 +138,16 @@ describe(`gh label chain, ${side} side`, () => {
 
       world.stall();
       endRun();
-      await vi.waitFor(() => expect(actions()).toContain(`${DONE_LINE} not set (wanted Factory_done`), WAIT);
-      expect(lines.join("\n")).toContain("! #6 label write failed (wanted Factory_done): gh did not answer within");
-      expect(actions()).not.toContain("label → Factory_done");
+      await vi.waitFor(() => expect(actions()).toContain(`${DONE_LINE} → Factory_done not written`), WAIT);
+      expect(lines.join("\n")).toContain("! #6 label → Factory_done: gh did not answer within");
+      expect(actions()).not.toMatch(SET);
       const { terminated } = world;
       if (terminated) await vi.waitFor(() => expect(terminated()).toBe(true), WAIT);
       await expect(labelOrder()).resolves.toBe("next");
 
       world.answer();
       endRun();
-      await vi.waitFor(() => expect(actions()).toContain(`${DONE_LINE} → Factory_done`), WAIT);
+      await vi.waitFor(() => expect(actions()).toMatch(SET), WAIT);
       expect(world.added()).toContain("Factory_done");
       expect(world.problems?.() ?? []).toEqual([]);
     } finally {

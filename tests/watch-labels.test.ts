@@ -1,4 +1,4 @@
-// test-budget: this file runs a watcher check through the fake gh in each test (about 1 s each, 5 s for the slowest); its 46 tests take about 48 s alone. The #1591 tests add about 3 s of that, each waiting for a real label write or a timed-out one.
+// test-budget: most cases run a watcher check against the fake gh process (a real child per gh call, about 48 s in all); the label-write logging cases after a run are units in tests/watch-label-after-run.test.ts (#1577), and the #1591 cases here add about 3 s for the real write and timeout wiring. Splitting this file is a separate change.
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -406,7 +406,7 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
   const watcher = (extra: Record<string, unknown> = {}) => new Watcher(WatcherSchema.parse({
     id: "go", github_repo: REPO, label: "Factory_go", flow: "issue-deliver", status_labels: LABELS, remove_on_done: ["Factory_go"], ...extra,
   }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: (m: string) => lines.push(m) });
-  const failures = () => lines.filter((l) => l.includes("label write failed"));
+  const failures = () => lines.filter((l) => l.includes("! #6 label → "));
   const actions = (w: Watcher) => w.status.lastActions.join("\n");
   /** Run r6 of issue 6 ends as succeeded, and the watcher sets the label. */
   const endRun = (w: Watcher) => {
@@ -590,9 +590,9 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
       endRun(w);
       await vi.waitFor(() => expect(gh.ghLog()).toContain("issue edit 6"), { timeout: 20_000 });
       await expect(inOrder(`labels:${REPO}#6`, async () => "next")).resolves.toBe("next");
-      await vi.waitFor(() => expect(actions(w)).toContain("#6 → succeeded · $0.000 · label not set (wanted Factory_done; the next check sets it)"), { timeout: 20_000 });
-      expect(failures()).toEqual(["[go] ! #6 label write failed (wanted Factory_done): gh did not answer within 1 s; the next check corrects it"]);
-      expect(actions(w)).not.toContain("label → Factory_done");
+      await vi.waitFor(() => expect(actions(w)).toContain("#6 → succeeded · $0.000 · label → Factory_done not written (the next check tries again)"), { timeout: 20_000 });
+      expect(failures()).toEqual(["[go] ! #6 label → Factory_done: gh did not answer within 1 s; the next check corrects it"]);
+      expect(actions(w)).not.toMatch(/label → Factory_done$/m);
     } finally {
       release();
     }
@@ -603,11 +603,11 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
     const w = watcher();
     process.env.FAKE_GH_FAIL = "issue edit";
     endRun(w);
-    await vi.waitFor(() => expect(actions(w)).toContain("label not set (wanted Factory_done"), { timeout: 20_000 });
+    await vi.waitFor(() => expect(actions(w)).toContain("label → Factory_done not written"), { timeout: 20_000 });
     expect(failures()).toHaveLength(1);
-    expect(failures()[0]).toContain("! #6 label write failed (wanted Factory_done)");
+    expect(failures()[0]).toContain("! #6 label → Factory_done: ");
     expect(failures()[0]).not.toContain("did not answer");
-    expect(actions(w)).not.toContain("label → Factory_done");
+    expect(actions(w)).not.toMatch(/label → Factory_done$/m);
     vi.restoreAllMocks();
     delete process.env.FAKE_GH_FAIL;
     const mark = edits().length;
@@ -620,7 +620,7 @@ describe("a wrong status label the watcher corrects (#1255)", () => {
     plant([LABELS.working], "succeeded");
     const w = watcher();
     endRun(w);
-    await vi.waitFor(() => expect(actions(w)).toContain("#6 → succeeded · $0.000 · label → Factory_done"), { timeout: 20_000 });
+    await vi.waitFor(() => expect(actions(w)).toMatch(/#6 → succeeded · \$0\.000 · label → Factory_done$/m), { timeout: 20_000 });
     expect(failures()).toEqual([]);
   });
 

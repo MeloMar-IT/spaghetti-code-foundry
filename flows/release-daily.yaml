@@ -17,6 +17,7 @@
 #                                    → on the Foundry's own repository only: Claude chooses the typescript or nodejs skill for each new rule (or none), Codex checks, and one line per rule goes into the skill on its own branch sonar-skill/<run> with a pull request to develop
 #                                    → a kept fix is delivered to develop like a story's change: merge turn, merge, risky gate, tests, push; on any failure develop stays as it was and the PR says why
 #                                    → contract check against the real tools (repositories with release tools; never holds the release)
+#                                    → SonarQube release hold (switch on: a new Blocker or High finding keeps the PR a draft)
 #                                    → open / update the PR develop → main
 #                                    (lists and closes the merged issues; draft while red or not finished in time) → comment the checks
 #                                    → handoff (check the contract, then ready or draft)
@@ -166,11 +167,14 @@ steps:
       list=$(git ls-remote origin 'refs/heads/sonar-skill/*' 2>/dev/null) || no "the remote could not be asked"
       list=$(printf '%s\n' "$list" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\(sonar-skill/[A-Za-z0-9._-]\{1,60\}\)$#\1#p' | grep -v '\.\.' | grep -vxF "sonar-skill/$FACTORY_RUN_ID" | LC_ALL=C sort)
       [ -n "$list" ] || no "no branch waits for a pull request"
+      if order=$(printf '%s\n' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi
+      [ -n "$list" ] || no "no branch waits for a pull request"
       git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"
-      set -- $list; opened=0
+      set -- $list; opened=0; b=""
       while [ "$#" -gt 0 ]; do
         if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi
-        b=$1; shift
+        prev=$b; b=$1; shift
+        node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"
         git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }
         v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }
         case "$v" in "SKILL BRANCH: ok "*) ;; *) echo "SONAR SKILL: pending — $b: $(printf '%s\n' "$v" | head -1)"; continue ;; esac
@@ -179,7 +183,8 @@ steps:
           0) echo "SONAR SKILL: pull request — $sp_url"; opened=$((opened + 1)) ;;
           3) echo "SONAR SKILL: pending — $b has a pull request — $sp_url" ;;
           1) echo "SONAR SKILL: pending — $b: the pull request was not opened; the next daily run tries again" ;;
-          *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits="" ;;
+          *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits=""
+            if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;
         esac
       done
   - id: changes
@@ -402,7 +407,11 @@ steps:
     timeout_sec: 3600
     on_failure: contracts
     run: |-
-      [ ! -f "{{run.dir}}/sonar-delivered" ] || { echo "SonarQube: develop is not scanned again after the delivery of the fixes; the report is of develop before them"; exit 0; }
+      if [ -f "{{run.dir}}/sonar-delivered" ]; then
+        d="{{run.dir}}/sonar-hold-scan"; rm -rf "$d"
+        if [ "$FOUNDRY_SONAR" = on ] && mkdir -p "$d"; then FACTORY_SONAR_RULES=no node "$FACTORY_TOOLS/sonar-scan" "$d" || echo "sonar: the scan tool stopped with an error"; fi
+        echo "SonarQube: develop is not scanned again for the report after the delivery of the fixes; the report is of develop before them"; exit 0
+      fi
       case "$FOUNDRY_SONAR" in on|fail) : > "{{run.dir}}/sonar.on"; rm -f "{{run.dir}}/sonar.md" ;; *) rm -f "{{run.dir}}/sonar.on" "{{run.dir}}/sonar.md" ;; esac
       node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"
   - id: sonar_fix_start
@@ -1199,15 +1208,21 @@ steps:
     type: shell
     description: Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code
     timeout_sec: 5400
-    on_failure: release_pr
+    on_failure: sonar_draft
     run: node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"
   - id: contracts_file
     type: shell
     repo_access: true
     description: File one story per fake that differs and keep one line about it for the release comment
     timeout_sec: 600
-    on_failure: release_pr
+    on_failure: sonar_draft
     run: node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"
+  - id: sonar_draft
+    type: shell
+    description: Hold the release pull request as a draft on new Blocker or High SonarQube findings (when switched on); keep the scan record
+    timeout_sec: 600
+    on_failure: release_pr
+    run: node "$FACTORY_TOOLS/sonar-hold" "{{run.dir}}"
   - id: release_pr
     on_failure: fail
     type: shell
@@ -1224,6 +1239,7 @@ steps:
         if [ -e "{{run.dir}}/sonar.on" ]; then
           if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf '%s\n' "### SonarQube on \`$dev\`" "" "**Not scanned** — the scan did not produce a report."; fi
           echo
+          if [ -s "{{run.dir}}/sonar-hold.md" ]; then cat "{{run.dir}}/sonar-hold.md"; echo; fi
         fi
         echo "### Issues"
         for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \([A-Za-z ]*\), tests passing\..*/\1/p" | head -1)
@@ -1231,7 +1247,8 @@ steps:
         echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"
       title="Release $day: $(for n in $nums; do printf '#%s ' "$n"; done | sed 's/ $//; s/ /, /g')"
       if printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi
-      created=""; draft=""; if [ "$ok" = no ]; then draft=--draft; fi
+      held=no; if printf '%s\n' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi
+      created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi
       pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
         | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev")
       if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null
@@ -1260,6 +1277,7 @@ steps:
         if [ -e "{{run.dir}}/sonar.on" ]; then
           if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf '%s\n' "### SonarQube on \`$dev\`" "" "**Not scanned** — the scan did not produce a report."; fi
           echo
+          if [ -s "{{run.dir}}/sonar-hold.md" ]; then cat "{{run.dir}}/sonar-hold.md"; echo; fi
         fi
         if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \
         | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null
@@ -1283,7 +1301,19 @@ steps:
         exit 1
       fi
       drafted=$(printf '%s\n' "$FACTORY_OUT_RELEASE_PR" | sed -n 's/^DRAFT: //p' | tail -1)
-      if printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then
+      is_draft() { node "$FACTORY_TOOLS/story" pr-list --head "$FACTORY_VAR_DEVELOP_BRANCH" --base "$FACTORY_VAR_MAIN_BRANCH" \
+        | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>String(x.number)===process.argv[1]);process.exit(p&&p.isDraft===true?0:1)})' "$pr"; }
+      if printf '%s\n' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then
+        if [ "$drafted" != yes ]; then
+          set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}
+          while :; do
+            draft; if is_draft; then break; fi
+            if [ "$#" -eq 0 ]; then echo "new Blocker or High SonarQube findings — PR #$pr could not be made a draft. Do not merge it; resume the run from handoff."; exit 1; fi
+            sleep "$1"; shift
+          done
+        fi
+        echo "new Blocker or High SonarQube findings — PR #$pr is a draft"
+      elif printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then
         if [ "$drafted" = yes ] || draft; then echo "checks failed — PR #$pr is a draft"; else echo "checks failed — could not mark PR #$pr as a draft"; fi
       elif node "$FACTORY_TOOLS/story" pr-ready "$pr" >/dev/null 2>&1; then echo "checks passed — PR #$pr ($title) is ready to merge"
       else echo "checks passed — PR #$pr could not be marked ready"; exit 1; fi
@@ -1326,6 +1356,7 @@ steps:
         [ -n "$t" ] || t=$(git log --format=%s "origin/$main..$sha" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")
         printf '%s\n' "- #$n $t"
       done
+      if [ -s "{{run.dir}}/sonar-hold.md" ]; then echo; cat "{{run.dir}}/sonar-hold.md"; fi
     on_success: make_final
   - id: make_final
     type: approval

@@ -535,7 +535,16 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
                  # "--body-file -" stores the new title (--title, else the old one) and body of the PR in $FAKE_GH_LOG.bodies.json.
                  case "$*" in *"--body-file -"*) title=""; prev=""; for a in "$@"; do [ "$prev" = "--title" ] && title="$a"; prev="$a"; done
                    node -e 'const f=process.argv[1],fs=require("fs");const m=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):{};const u=process.argv[2];const old=m[u]||{title:""};m[u]={title:process.argv[3]||old.title,body:fs.readFileSync(process.argv[4],"utf8")};fs.writeFileSync(f,JSON.stringify(m))' "$FAKE_GH_LOG.bodies.json" "$3" "$title" "$FAKE_GH_LOG.lastbody" ;; esac ;;
-  "pr ready")    if [ -n "$FAKE_GH_FAIL_PR_READY" ]; then echo "boom" >&2; exit 1; fi ;;
+  "pr ready")    if [ -n "$FAKE_GH_FAIL_PR_READY" ]; then echo "boom" >&2; exit 1; fi
+                 # $FAKE_GH_PR_READY_FAILS=<n>: the first n calls fail. A call that works sets isDraft on that PR of $FAKE_GH_LOG.prs.json.
+                 if [ -n "$FAKE_GH_PR_READY_FAILS" ]; then
+                   echo x >> "$FAKE_GH_LOG.readies"
+                   if [ "$(wc -l < "$FAKE_GH_LOG.readies")" -le "$FAKE_GH_PR_READY_FAILS" ]; then echo "boom" >&2; exit 1; fi
+                 fi
+                 if [ -f "$FAKE_GH_LOG.prs.json" ]; then
+                   draft=false; case "$*" in *--undo*) draft=true ;; esac
+                   node -e 'const fs=require("fs"),[f,n,d]=process.argv.slice(1);const l=JSON.parse(fs.readFileSync(f,"utf8"));for(const p of l)if(String(p.number)===n)p.isDraft=d==="true";fs.writeFileSync(f,JSON.stringify(l))' "$FAKE_GH_LOG.prs.json" "$3" "$draft"
+                 fi ;;
   "repo create") rc_name="$3"; case "$rc_name" in */*) ;; *) rc_name="${FAKE_GH_LOGIN:-foundry-owner}/$rc_name" ;; esac
                  echo "--- repo create $rc_name $4" >> "$FAKE_GH_LOG"
                  if [ "$FAKE_GH_REPO_EXISTS" = 1 ] || grep -qxF "$rc_name" "$FAKE_GH_LOG.repos" 2>/dev/null; then

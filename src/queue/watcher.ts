@@ -271,9 +271,9 @@ const PARK_RECHECK_MS = 10 * 60_000;
 /** How long an issue whose comment read timed out is listed from its label before it is read again. */
 const SLOW_READ_MS = 10 * 60_000;
 
-/** What a log line says of a status label write: the label, or that it was not set. */
-export function labelNote(label: string | undefined, written = true): string {
-  return written ? `label → ${label ?? "none"}` : `label not set (wanted ${label ?? "none"}; the next check sets it)`;
+/** The label part of an activity line: it says the label was set only when the write worked. */
+export function labelNote(label: string | undefined, set: boolean): string {
+  return `label → ${label ?? "none"}${set ? "" : " not written (the next check tries again)"}`;
 }
 
 /** Why a label write failed, in one line. A `gh` that was stopped at its time limit says so. */
@@ -283,9 +283,9 @@ export function labelWriteError(e: unknown, timeoutMs: number | undefined): stri
   return errorLine(typeof err?.message === "string" ? err.message : String(e));
 }
 
-/** The watcher's log line for a run that ended. `why`: the explained reason, when one is shown. `written`: did the label write work? */
-export function finishedLine(issue: number, run: Pick<RunSummary, "status" | "reason" | "totalCostUsd">, label: string | undefined, why?: string, written = true): string {
-  const end = `$${run.totalCostUsd.toFixed(3)} · ${labelNote(label, written)}`;
+/** The watcher's log line for a run that ended. `why`: the explained reason, when one is shown. */
+export function finishedLine(issue: number, run: Pick<RunSummary, "status" | "reason" | "totalCostUsd">, label: string | undefined, why?: string, labelSet = true): string {
+  const end = `$${run.totalCostUsd.toFixed(3)} · ${labelNote(label, labelSet)}`;
   if (run.status === "cancelled" && isRestartStop(run.reason)) return `#${issue} → stopped for an update or a restart; it goes on after the restart · ${end}`;
   return `#${issue} → ${run.status}${why ? ` (${why})` : ""} · ${end}`;
 }
@@ -1139,16 +1139,6 @@ export class Watcher {
     if (this.waitingFor.has(runId)) return;
     this.waitingFor.add(runId);
     const unwatch = this.d.scheduler.isActive(runId) ? undefined : this.labelWhenStarted(issue, runId);
-    // A failed write gets its own line, and the label is reported as set only when it was (#1591).
-    const write = async (label: string | undefined, remove: string[]): Promise<boolean> => {
-      try {
-        await this.labelInOrder(issue, label, remove);
-        return true;
-      } catch (e) {
-        this.d.log(`[${this.cfg.id}] ! #${issue} label write failed (wanted ${label ?? "none"}): ${labelWriteError(e, this.labelFixMs)}; the next check corrects it`);
-        return false;
-      }
-    };
     void this.d.scheduler.wait(runId).then(async (s) => {
       this.waitingFor.delete(runId);
       unwatch?.();
@@ -1157,8 +1147,8 @@ export class Watcher {
         // Cancelled while the issue is closed: clear the labels, no failure comment.
         if (s.status === "cancelled" && (await this.issueClosed(issue))) {
           noteSeenClosed(this.repo, issue); // before the label write, which may wait in the label order (#1261)
-          const written = await write(undefined, this.allStatus);
-          this.act(`#${issue} (closed) → cancelled · ${labelNote(undefined, written)}`);
+          const set = await this.labelAfterRun(issue, undefined, this.allStatus);
+          this.act(`#${issue} (closed) → cancelled · ${labelNote(undefined, set)}`);
           return;
         }
         // A split original was closed in favour of its parts: clear its labels, don't mark it done.
@@ -1177,24 +1167,35 @@ export class Watcher {
           }).catch(() => {});
           // After the last new try the story keeps its failed label: it waits for a person, not for the next commit.
           const spent = this.baselineSpent(issue);
-          const written = await write(spent ? this.L.failed : undefined, this.allStatus);
+          const set = await this.labelAfterRun(issue, spent ? this.L.failed : undefined, this.allStatus);
           if (this.cfg.comment_on_failure) await this.store.comment(issue, `${redComment(s.runId, red)}${spent ? `\n\n${baselineSpentSentence()}` : ""}`).catch(() => {});
-          this.act(spent ? `#${issue} tests were red ${ENV_RESTART_MAX + 1} times → ${labelNote(this.L.failed, written)}` : `#${issue} waits: ${redLine(red)}`);
+          this.act(spent ? `#${issue} tests were red ${ENV_RESTART_MAX + 1} times → ${labelNote(this.L.failed, set)}` : `#${issue} waits: ${redLine(red)}`);
           this.kick();
           return;
         }
         const label = split ? undefined : labelFor(s, this.L);
         const remove = s.status === "succeeded" ? [...this.allStatus, ...this.cfg.remove_on_done] : this.allStatus;
-        const written = await write(label, remove);
+        const set = await this.labelAfterRun(issue, label, remove);
         // A run that is restarted by itself after a network failure is not reported yet: the comment comes after the last try.
         const restarts = label === this.L.failed && ["wait", "due"].includes(this.envPlan(s).kind);
         if (restarts) this.act(`#${issue} failed because of the environment → it is restarted by itself`);
         if (label === this.L.failed && this.cfg.comment_on_failure && !restarts) await this.commentFailure(issue, s).catch(() => {});
         const asks = s.status === "stopped" && asksQuestions(s);
         const why = !asks && s.reason && !isTimeLimitStop(s.reason) ? explainError(s.reason) : undefined;
-        this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined, written));
+        this.act(finishedLine(issue, s, label, asks ? "asks questions" : why ? `${why.what}: ${why.why}` : undefined, set));
       });
     }).catch(() => {}); // prepare() can reject (no sign-in); the next check reconciles the labels
+  }
+
+  /** The status label write after a run ends. A failure is logged and does not stop the caller; false says it was not written. */
+  private async labelAfterRun(issue: number, label: string | undefined, remove: string[]): Promise<boolean> {
+    try {
+      await this.labelInOrder(issue, label, remove);
+      return true;
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! #${issue} ${labelNote(label, true)}: ${labelWriteError(e, this.labelFixMs)}; the next check corrects it`);
+      return false;
+    }
   }
 
   /** A status label write in the issue's label order; bounded, so a hung gh cannot hold the order (#1384). */

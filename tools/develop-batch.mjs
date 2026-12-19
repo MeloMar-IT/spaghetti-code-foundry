@@ -5,7 +5,7 @@
 // is found. Nothing here marks code as tested: only test_develop does, so whatever goes wrong here, develop never gets
 // a commit that did not pass the full tests.
 //
-//   develop-batch.mjs offer <run-dir>     merge_develop, before it waits: "this story may be tested with the one ahead"
+//   develop-batch.mjs offer <run-dir>     merge_develop, before the run waits:"this story may be tested with the one ahead"
 //   develop-batch.mjs withdraw <run-dir>  merge_develop, as soon as it has the turn
 //   develop-batch.mjs landed <run-dir>    exit 0: this story is in develop already, tested in a batch (workspace moved there)
 //   develop-batch.mjs plan <run-dir>      after the own merge: stack the waiting stories on it (<run-dir>/batch.json)
@@ -102,6 +102,7 @@ function featureBranch() {
 }
 
 function offer() {
+  const before = read(file("offer", runId));
   remove(file("offer", runId));
   if (whyNot()) return;
   const branch = featureBranch();
@@ -112,7 +113,9 @@ function offer() {
   if (failedBefore(runId, tip)) return;
   const title = spawnSync("node", [join(tools, "story"), "title"], { encoding: "utf8" }).stdout?.trim() ?? "";
   const issue = /^[1-9]\d{0,9}$/.test(env.FACTORY_VAR_ISSUE ?? "") ? env.FACTORY_VAR_ISSUE : "";
-  write(file("offer", runId), { runId, issue, title: title.slice(0, 300), branch, tip, dev, testCmd: env.FACTORY_VAR_TEST_CMD ?? "", at: new Date().toISOString() });
+  // The same work offered again (merge_develop sent the run back to its wait) keeps its place: `at` orders the candidates.
+  const at = before?.branch === branch && before.tip === tip && typeof before.at === "string" ? before.at : new Date().toISOString();
+  write(file("offer", runId), { runId, issue, title: title.slice(0, 300), branch, tip, dev, testCmd: env.FACTORY_VAR_TEST_CMD ?? "", at });
 }
 
 /** Says in this run's report and status that a batch failed with this story, so it was merged on its own. */
