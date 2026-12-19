@@ -181,6 +181,8 @@ describe("tools/create-split", () => {
     const fake = join(home, "gh-family");
     writeFileSync(fake, `#!/bin/sh\necho "$*" >> "${join(home, "gh.log")}"\ncase "$*" in\n  *"issue view 5"*"title,body,labels,comments"*) printf '%s' '${parentJson()}' ;;\n  *"issue list"*"author"*) echo '[]' ;;\n  *"issue list"*) exec sleep 30 ;;\n  *) echo '{}' ;;\nesac\n`);
     chmodSync(fake, 0o755);
+    // the first start of a new script can take longer than the limit below (macOS checks it): pay that before the limit counts
+    spawnSync(fake, ["warm-up"]);
     const r = run([PARENT], { FACTORY_GH_TIMEOUT_MS: "200", FACTORY_SPLIT_CONFIRMED: "" }, PLAN, fake);
     expect(r.status).toBe(1);
     expect(r.err).toContain("could not check");
