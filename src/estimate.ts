@@ -21,9 +21,9 @@ export interface FlowHistory {
   built: number[];
   /** Time of one visit of a step ("id#visit"). */
   ms: Record<string, number[]>;
-  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses, per full test run (see perRunWorkMs). Without short visits that only reused a test pass (see skippedAsReused). */
+  /** Time of one visit of a step ("id#visit") without the wait for a test slot and overload pauses; per full test run, an agent step over its whole visit (see judgedWorkMs). Without short visits that only reused a test pass (see skippedAsReused). */
   work: Record<string, number[]>;
-  /** How many samples of `work` ("id#visit") were divided by more than one full test run. Those samples are per run, not whole-visit times. */
+  /** How many samples of `work` ("id#visit") were divided by more than one full test run. Those samples are per run, not whole-visit times. Never an agent step. */
   scaled: Record<string, number>;
   /** Time from the start of a step visit ("id#visit") to the end of the run. */
   left: Record<string, number[]>;
@@ -53,6 +53,15 @@ function fullRuns(r: Pick<StepRecord, "testRuns" | "testRunsMissing">): number {
 /** False when the test counts of a visit are incomplete: its time cannot be put on a per-run scale, so it is neither a sample nor judged. */
 const hasKnownRuns = (r: Pick<StepRecord, "testRunsMissing">): boolean => !r.testRunsMissing;
 
+/** An agent's time is its own work, not a number of test runs: the full suites it starts on its own do not divide it (#1592). */
+const isAgentStep = (r: Pick<StepRecord, "type">): boolean => r.type === "claude";
+
+/** What the slow-step comparison divides a visit's time by. */
+const judgedRuns = (r: Pick<StepRecord, "type" | "testRuns" | "testRunsMissing">): number => (isAgentStep(r) ? 1 : fullRuns(r));
+
+/** False when a visit's time cannot be put on the scale of its step. An agent step is not scaled, so its counts do not matter. */
+const knownScale = (r: Pick<StepRecord, "type" | "testRunsMissing">): boolean => isAgentStep(r) || hasKnownRuns(r);
+
 const count = (n: unknown): number => (typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : 0);
 
 /**
@@ -71,6 +80,11 @@ export function skippedAsReused(r: Pick<StepRecord, "durationMs" | "slotWaitMs" 
  */
 export function perRunWorkMs(r: Pick<StepRecord, "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): number {
   return workMs(r) / fullRuns(r);
+}
+
+/** The figure slow-step compares: an agent step's whole working time, any other step's time per full test run. */
+export function judgedWorkMs(r: Pick<StepRecord, "type" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): number {
+  return workMs(r) / judgedRuns(r);
 }
 
 function keyOf(run: RunSummary): string | undefined {
@@ -125,9 +139,9 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     for (const r of recs) {
       const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
       push(h.ms, `${r.id}#${visit}`, r.durationMs);
-      if (hasKnownRuns(r) && !skippedAsReused(r)) {
-        push(h.work, `${r.id}#${visit}`, perRunWorkMs(r));
-        if (fullRuns(r) > 1) h.scaled[`${r.id}#${visit}`] = (h.scaled[`${r.id}#${visit}`] ?? 0) + 1;
+      if (knownScale(r) && !skippedAsReused(r)) {
+        push(h.work, `${r.id}#${visit}`, judgedWorkMs(r));
+        if (judgedRuns(r) > 1) h.scaled[`${r.id}#${visit}`] = (h.scaled[`${r.id}#${visit}`] ?? 0) + 1;
       }
       push(h.left, `${r.id}#${visit}`, total - done);
       done += r.durationMs;
@@ -236,7 +250,7 @@ export interface StepVisit extends SlowVisit {
   slow: boolean;
   /** Share (0–1) of the usual times of this visit that were slow by the same rule. */
   usualSlowShare: number;
-  /** The working time per full test run (see perRunWorkMs), the figure the slow rule compares. */
+  /** The figure the slow rule compares (see judgedWorkMs): per full test run, or the whole working time of an agent step. */
   perRunMs: number;
 }
 
@@ -253,12 +267,12 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
   for (const r of counted(run)) {
     const visit = (seen[r.id] = (seen[r.id] ?? 0) + 1);
     const ms = h.work[`${r.id}#${visit}`];
-    if (!ms || ms.length < minSamples || !validMs(r.durationMs) || !hasKnownRuns(r) || skippedAsReused(r)) continue;
+    if (!ms || ms.length < minSamples || !validMs(r.durationMs) || !knownScale(r) || skippedAsReused(r)) continue;
     // A run from before the test counts were recorded (or whose counts are unknown) has whole-visit times only.
     // Against a per-run baseline they would look several times slower, so such a visit is not judged.
     if (h.scaled[`${r.id}#${visit}`] && (run.testRecording !== 1 || run.testCountsUnknown)) continue;
     const took = workMs(r);
-    const perRun = perRunWorkMs(r);
+    const perRun = judgedWorkMs(r);
     const started = Date.parse(r.startedAt);
     if (!Number.isFinite(started)) continue;
     const usualMs = quantile(ms, 0.5);

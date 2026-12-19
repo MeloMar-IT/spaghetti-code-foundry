@@ -1279,8 +1279,8 @@ describe("waiting for develop", () => {
   const wait = { runId: "r2", areas: "@develop", issue: 7, since };
   const at = (next: string, over: Partial<RunSummary> = {}) => run({ status: "running", state: { next, steps: {}, visits: {} }, ...over } as Partial<RunSummary>);
 
-  it("a run at merge_develop or merge_back that waits for develop is an area_lock with the holder named", () => {
-    for (const step of ["merge_develop", "merge_back"]) {
+  it("a run in a merge step or its wait that waits for develop is an area_lock with the holder named", () => {
+    for (const step of ["merge_develop", "wait_develop", "merge_back", "wait_back"]) {
       const n = runNextStep(at(step), { areaWait: wait, timeZone: "UTC" });
       expect(n.kind).toBe("area_lock");
       expect(n.status).toBe("waiting for develop");
@@ -1319,6 +1319,8 @@ describe("developWait", () => {
     write(file);
     expect(developWait(r("merge_develop"))).toEqual({ runId: "r2", areas: "@develop", issue: 7, since: file.since });
     expect(developWait(r("merge_back"))?.runId).toBe("r2");
+    expect(developWait(r("wait_develop"))?.runId).toBe("r2");
+    expect(developWait(r("wait_back"))?.runId).toBe("r2");
   });
 
   it("is nothing for a stale file, another step, another status, a bad id, other areas or junk", () => {

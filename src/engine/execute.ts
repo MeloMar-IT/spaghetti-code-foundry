@@ -6,7 +6,7 @@ import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
-import { heavySteps } from "../containers/heavy-steps.js";
+import { heavySteps, markPlaceWait, withHeavySlot } from "../containers/heavy-steps.js";
 import { recordWorkspace } from "../containers/workspace-record.js";
 import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
@@ -572,8 +572,24 @@ async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean)
   return out;
 }
 
-/** Execute a claude, shell, parallel or flow step (approvals are handled by the loop). */
-export async function executeStep(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter): Promise<StepResult> {
+const heavyLimit = (engine: Engine) => ({ slots: heavySteps, limit: engine.config.containers.heavy_steps });
+
+/** The built-in steps that only wait for the merge turn (#1590). */
+const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back"]);
+
+/**
+ * A step that only waits for the merge turn takes no place for heavy steps: the run that holds the turn may need that very
+ * place to test and push, and neither would ever go on.
+ */
+export function waitsForTurn(step: Pick<Step, "id">, scope: Pick<Scope, "depth" | "flow">): boolean {
+  return scope.depth === 0 && scope.flow.name === "issue-gitflow" && TURN_WAITS.has(step.id);
+}
+
+/**
+ * Execute a claude, shell, parallel or flow step (approvals are handled by the loop). `placed`: the step already holds its
+ * place for heavy steps (only this function passes it).
+ */
+export async function executeStep(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter, placed = false): Promise<StepResult> {
   const d = scope.flow.defaults;
   const timeoutSec = step.timeout_sec ?? d.timeout_sec;
   const timeoutMs = timeoutSec ? timeoutSec * 1000 : undefined;
@@ -585,7 +601,28 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       return runAgentStep(step, scope, engine, logFile, timeoutMs, meter);
 
     case "shell": {
-      if (step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
+      // First, before this step takes a place for heavy steps: the helper is a step of its own that needs one too.
+      if (!placed && step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
+      // The App's token lives one hour from when it is made: a step that gets one waits for its place for heavy steps first.
+      if (!placed && engine.container && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
+        // While it waits, the run is not held by a restart (safe-restart reads isPlaceWaiting); once the place is granted the step is held again.
+        const runId = engine.summary.runId;
+        const cancelled = (): StepResult => ({ ok: false, output: "", error: "cancelled" });
+        markPlaceWait(runId, true);
+        try {
+          return await withHeavySlot(
+            heavyLimit(engine),
+            { logFile, signal: engine.signal },
+            () => {
+              markPlaceWait(runId, false);
+              return executeStep(step, scope, engine, logFile, meter, true);
+            },
+            cancelled,
+          );
+        } finally {
+          markPlaceWait(runId, false);
+        }
+      }
       // a step with its own Docker image needs the host's Docker, which a run container does not have: it fails at once
       const own = containerStepRefusal({ type: step.type, sandbox: step.sandbox }, shellImage(scope, engine), Boolean(engine.container));
       if (own) return { ok: false, output: own, error: own };
@@ -753,7 +790,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
           container: engine.container,
-          heavy: engine.container ? { slots: heavySteps, limit: engine.config.containers.heavy_steps } : undefined,
+          heavy: engine.container && !placed && !waitsForTurn(step, scope) ? heavyLimit(engine) : undefined,
           dockerEnv,
           dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs

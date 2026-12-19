@@ -1,8 +1,8 @@
 import { readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { auditAction } from "./auth/audit.js";
-import { dataHome, withAuthLock, writeJsonFile } from "./auth/store.js";
-import { addItem, deleteItem, findItemAsync, hasItem, KeyError, KeyWriteUnconfirmed, type SecurityOptions } from "./credentials/keychain.js";
+import { dataHome, type StoreError, withAuthLock, writeJsonFile } from "./auth/store.js";
+import { addItem, deleteItem, findItemAsync, hasItem, KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, type SecurityOptions } from "./credentials/keychain.js";
 import "./credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "./credentials/redact.js";
 import { TOKEN_MIN } from "./credentials/store.js";
@@ -26,6 +26,17 @@ export class SonarTokenUnconfirmed extends Error {
     this.name = "SonarTokenUnconfirmed";
   }
 }
+
+/** The Keychain may have removed the token, but that could not be confirmed. */
+export class SonarTokenRemovalUnconfirmed extends Error {
+  constructor() {
+    super("the Keychain may have removed the token but could not confirm it");
+    this.name = "SonarTokenRemovalUnconfirmed";
+  }
+}
+
+/** A lock that stays after the change: one fixed line, so the outcome of the change is still reported. */
+const unlockFailed = (log?: Log) => (e: StoreError) => log?.(`sonar: ${basename(e.file)} not released`);
 
 /** The values this process has read or is about to store. Add-only until restart, so a replaced or removed token stays hidden. */
 const seen = new Set<string>();
@@ -155,7 +166,7 @@ export function setSonarToken(value: unknown, by = "cli", log?: Log): void {
       log?.(removeSetTime() ? "sonar: time file not saved" : "sonar: time file not saved, old time file not removed");
     }
     return true;
-  });
+  }, undefined, unlockFailed(log));
   auditAction(log, by, "sonar-token-set", SONAR_TOKEN_ACCOUNT, confirmed ? undefined : "unconfirmed");
   if (!confirmed) throw new SonarTokenUnconfirmed();
 }
@@ -169,19 +180,28 @@ function restoreSetTime(setAt: string): void {
   }
 }
 
-/** Removes the token. Returns false when there was none. Running it again finishes a clean-up that failed. */
+/**
+ * Removes the token. Returns false when there was none. Running it again finishes a clean-up that failed. Throws
+ * `SonarTokenRemovalUnconfirmed` when the token may have been removed but that is not known.
+ */
 export function clearSonarToken(by = "cli", log?: Log): boolean {
-  const removed = withAuthLock(() => {
+  const removed = withAuthLock((): boolean | "unknown" => {
     let gone: boolean;
     try {
       gone = deleteItem(SONAR_TOKEN_SERVICE, SONAR_TOKEN_ACCOUNT);
     } catch (e) {
+      // the time file stays: the token may still be there
+      if (e instanceof KeyRemoveUnconfirmed) return "unknown";
       if (e instanceof KeyError && e.code === "unsupported") return false;
       throw e;
     }
     if (!removeSetTime()) log?.("sonar: time file not removed");
     return gone;
-  });
+  }, undefined, unlockFailed(log));
+  if (removed === "unknown") {
+    auditAction(log, by, "sonar-token-clear", SONAR_TOKEN_ACCOUNT, "unconfirmed");
+    throw new SonarTokenRemovalUnconfirmed();
+  }
   if (removed) auditAction(log, by, "sonar-token-clear", SONAR_TOKEN_ACCOUNT);
   return removed;
 }

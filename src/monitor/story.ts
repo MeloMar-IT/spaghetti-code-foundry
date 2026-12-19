@@ -430,6 +430,13 @@ export function fenced(lines: string[]): string {
   return ["````", ...safe, "````"].join("\n");
 }
 
+/** What each measure of `monitor-blind` counts, by the second part of its fingerprint. */
+const BLIND_MEASURES: ReadonlyMap<string, string> = new Map([
+  ["runs-started", "runs started (jobs could start and a slot is free)"],
+  ["watcher-checks", "watcher checks"],
+  ["log-lines", "lines in the server log"],
+]);
+
 /**
  * The text of a bug story, from a fixed template per detector. Values of the finding are checked one by one
  * (a name, a count, a time) and left out when they are not what they should be; the raw summary and fingerprint never appear.
@@ -452,6 +459,8 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
 
   const budget = budgetTargetOf(f);
   const evidence: string[] = budget ? [budget.evidence] : [];
+  const measure = f.detector === "monitor-blind" ? BLIND_MEASURES.get(f.fingerprint.split("|")[1] ?? "") : undefined;
+  if (measure) evidence.push(`Measure: ${measure}`);
   if (flowName) evidence.push(`Flow: ${flowName}`);
   if (stepText) evidence.push(`Step: ${stepText}`);
   evidence.push(...counts);

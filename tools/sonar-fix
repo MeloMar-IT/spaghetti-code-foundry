@@ -70,6 +70,19 @@ const read = (file) => {
     return "";
   }
 };
+/** The text of a file, "" when it is not there; undefined when it cannot be read (#1504). */
+const readIfThere = (file) => {
+  try {
+    return readFileSync(file, "utf8");
+  } catch (e) {
+    return e?.code === "ENOENT" ? "" : undefined;
+  }
+};
+/** The saved progress of the learning. A file that cannot be read is broken, not "no progress": it would start again at batch 1 (#1504). */
+const savedProgress = (good) => {
+  const text = readIfThere(progressFile);
+  return text === undefined ? "broken" : learnMod.parseProgress(text, good);
+};
 
 /**
  * Writes the file whole or not at all. The temporary file has a random name and is created exclusively, so a link that the checkout
@@ -540,7 +553,7 @@ function learnWork() {
   const fixed = mod.fixReport(state, { branch: at.branch, base: at.base, head: at.good }).fixed;
   const known = section.state === "ok" ? section.rules : [];
   const plan = learnMod.rulesToLearn(fixed, known, descriptions);
-  const saved = plan.candidates.length === 0 ? "none" : learnMod.parseProgress(read(progressFile), at.good);
+  const saved = plan.candidates.length === 0 ? "none" : savedProgress(at.good);
   if (saved === "broken") return { nothing: "the progress of the learning could not be read; nothing is learned" };
   const progress = saved === "none" ? { good: at.good, learnRan: 0, tried: [], accepted: [], notes: [] } : saved;
   const batch = learnMod.learnBatch(plan.candidates, new Set(progress.tried));

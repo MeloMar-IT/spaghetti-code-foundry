@@ -12,6 +12,7 @@ import {
   clearSonarToken,
   hasSonarToken,
   readSonarToken,
+  SonarTokenRemovalUnconfirmed,
   SonarTokenUnconfirmed,
   setSonarToken,
   sonarTokenPath,
@@ -54,6 +55,28 @@ const onAdd = (hook: (run: () => ReturnType<typeof fakeSecurity>) => ReturnType<
       return args[0] === "add-generic-password" ? hook(run) : run();
     },
   });
+/** The same store, but the answer of the first delete is lost after it has run. */
+const loseDelete = (lost: () => ReturnType<typeof fakeSecurity>) => {
+  let first = true;
+  setKeychainBackendForTests({
+    bin: process.env.SCF_SECURITY_BIN as string,
+    run: (args, input) => {
+      const result = fakeSecurity(args, input ?? "");
+      if (args[0] !== "delete-generic-password" || !first) return result;
+      first = false;
+      return lost();
+    },
+  });
+};
+/** Runs `fn`, which may leave the data folder read-only so `auth.lock` cannot be released, and cleans up. */
+const withStuckLock = <T>(fn: () => T): T => {
+  try {
+    return fn();
+  } finally {
+    chmodSync(home, 0o700);
+    rmSync(join(home, "auth.lock"), { recursive: true, force: true });
+  }
+};
 const thrown = (fn: () => unknown): unknown => {
   try {
     fn();
@@ -245,6 +268,71 @@ describe("the SonarQube token", () => {
     setSonarToken(A);
     kc.fail("delete");
     expect(() => clearSonarToken()).toThrow();
+  });
+
+  it.each([
+    ["ends without an exit code", () => ({ status: null, stdout: "", stderr: "" }) as unknown as ReturnType<typeof fakeSecurity>],
+    [
+      "times out",
+      (): ReturnType<typeof fakeSecurity> => {
+        throw new KeyError("failed", "the Keychain tool could not run (ETIMEDOUT)");
+      },
+    ],
+  ])("reports a removal as unconfirmed when the tool %s", (_name, lost) => {
+    setSonarToken(A);
+    loseDelete(lost);
+    const error = thrown(() => clearSonarToken(ANN));
+    expect(error).toBeInstanceOf(SonarTokenRemovalUnconfirmed);
+    expect((error as Error).message).not.toContain(A);
+    expect(stored()).toBeUndefined();
+    expect(auditLines().filter((l) => l.action === "sonar-token-clear").at(-1)).toMatchObject({ by: ANN, detail: "unconfirmed" });
+    expect(existsSync(sonarTokenPath())).toBe(true);
+    expect(clearSonarToken(ANN)).toBe(false);
+    expect(existsSync(sonarTokenPath())).toBe(false);
+  });
+
+  // a read-only folder does not stop root
+  describe.skipIf(process.getuid?.() === 0)("when the lock cannot be released", () => {
+    const logs: string[] = [];
+    const log = (m: string) => void logs.push(m);
+    beforeEach(() => void (logs.length = 0));
+
+    it("keeps a confirmed store", () => {
+      onAdd((run) => {
+        const result = run();
+        chmodSync(home, 0o500);
+        return result;
+      });
+      withStuckLock(() => setSonarToken(B, ANN, log));
+      expect(stored()).toBe(B);
+      expect(logs).toContain("sonar: auth.lock not released");
+    });
+
+    it("keeps an unconfirmed store", () => {
+      onAdd((run) => {
+        run();
+        chmodSync(home, 0o500);
+        throw new KeyError("failed", "the Keychain tool could not run (ETIMEDOUT)");
+      });
+      const error = withStuckLock(() => thrown(() => setSonarToken(B, ANN, log)));
+      expect(error).toBeInstanceOf(SonarTokenUnconfirmed);
+      expect(logs).toContain("sonar: auth.lock not released");
+    });
+
+    it("keeps a removal", () => {
+      setSonarToken(A);
+      setKeychainBackendForTests({
+        bin: process.env.SCF_SECURITY_BIN as string,
+        run: (args, input) => {
+          const result = fakeSecurity(args, input ?? "");
+          if (args[0] === "delete-generic-password") chmodSync(home, 0o500);
+          return result;
+        },
+      });
+      expect(withStuckLock(() => clearSonarToken(ANN, log))).toBe(true);
+      expect(stored()).toBeUndefined();
+      expect(logs).toContain("sonar: auth.lock not released");
+    });
   });
 
   it("works without a Keychain: no token, and a fixed-word error on set", async () => {

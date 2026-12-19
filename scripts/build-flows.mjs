@@ -2621,15 +2621,21 @@ const STORY_DEVELOP = {};
     type: "shell",
     repo_access: true,
     jump_only: true,
-    max_visits: 4,
-    timeout_sec: 7200,
+    // Each wait for the merge turn (wait_back) costs one more visit.
+    max_visits: 8,
+    timeout_sec: 3600,
     description: "Hotfix: merge main into develop (one merge at a time); conflicts go to an agent",
     run: [
       HOT_ONLY,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
       'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested" "{{run.dir}}/merge-conflicts"',
-      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"',
+      '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_back does.',
+      'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
+      'if [ "$code" -ne 0 ]; then',
+      '  printf \'%s\\n\' "$out"; printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" || behind "could not take the merge turn of $dev"',
+      '  echo "WAIT_DEVELOP"; exit 0',
+      'fi',
       'git merge --abort >/dev/null 2>&1 || true',
       'git fetch -q origin || behind "cannot fetch from GitHub"',
       'git rev-parse -q --verify "origin/$dev" >/dev/null || behind "there is no $dev branch"',
@@ -2642,11 +2648,31 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $main into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     routes: [
+      { if: "^WAIT_DEVELOP\\s*$", goto: "wait_back" },
       { if: "^CONFLICTS\\s*$", goto: "resolve_back" },
       { if: "^UP_TO_DATE:", goto: "hotfix_done" },
       { if: "^DEVELOP_BEHIND:", goto: "hotfix_done" },
     ],
     on_success: "test_back",
+  };
+  // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
+  const waitBack = {
+    id: "wait_back", on_failure: "fail",
+    type: "shell",
+    jump_only: true,
+    max_visits: 20,
+    timeout_sec: 7200,
+    description: "Hotfix: wait for the merge turn of develop; a restart may stop this step, and the run waits again after it",
+    run: [
+      HOT_ONLY,
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
+      'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
+      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000; code=$?',
+      '[ "$code" -ne 1 ] || behind "$dev stayed locked too long"',
+      '[ "$code" -eq 0 ] || behind "could not take the merge turn of $dev"',
+    ].join("\n"),
+    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
+    on_success: "merge_back",
   };
   // The unmerged-path check and the marker scan of finish_merge / finish_back (the text of both steps must not change).
   const UNMERGED = 'left=$(git diff --name-only --diff-filter=U)';
@@ -2936,17 +2962,22 @@ const STORY_DEVELOP = {};
     id: "merge_develop", on_failure: "fail",
     type: "shell",
     repo_access: true,
-    // 1 merge, 2 tests again, 2 fixes, and some re-merges because develop moved.
-    max_visits: 10,
-    timeout_sec: 28800,
+    // 1 merge, 2 tests again, 2 fixes, some re-merges because develop moved, and one more visit for each wait (wait_develop).
+    max_visits: 20,
+    timeout_sec: 3600,
     description: "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
       'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge"',
-      '# While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).',
-      'node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true',
-      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000 >/dev/null || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
+      '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.',
+      'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
+      'if [ "$code" -ne 0 ]; then',
+      '  printf \'%s\\n\' "$out"; printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" || { echo "could not take the merge turn of develop"; exit 1; }',
+      '  # While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).',
+      '  node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true',
+      '  echo "WAIT_DEVELOP"; exit 0',
+      'fi',
       'node "$FACTORY_TOOLS/develop-batch.mjs" withdraw "{{run.dir}}" || true',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")',
       'echo "$f" > "{{run.dir}}/feature-branch"',
@@ -2973,8 +3004,24 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     // Conflicts go to the agent; any other problem stops the run with the real message.
-    routes: [{ if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
+    routes: [{ if: "^WAIT_DEVELOP\\s*$", goto: "wait_develop" }, { if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
     on_success: "test_develop",
+  };
+  // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
+  // The batch offer of merge_develop stays until merge_develop has the turn, so a cut here loses nothing.
+  const waitDevelop = {
+    id: "wait_develop", on_failure: "fail",
+    type: "shell",
+    jump_only: true,
+    max_visits: 100,
+    timeout_sec: 28800,
+    description: "Wait for the merge turn of develop (one merge at a time); a restart may stop this step, and the run waits again after it",
+    run: [
+      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000; code=$?',
+      '[ "$code" -ne 1 ] || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
+      '[ "$code" -eq 0 ] || { echo "could not take the merge turn of develop"; exit 1; }',
+    ].join("\n"),
+    on_success: "merge_develop",
   };
   const resolveConflicts = {
     id: "resolve_conflicts",
@@ -3633,6 +3680,7 @@ const STORY_DEVELOP = {};
     pretestMerge,
     pretestTests,
     mergeDevelop,
+    waitDevelop,
     resolveConflicts,
     finishMerge,
     checkMerge,
@@ -3645,7 +3693,7 @@ const STORY_DEVELOP = {};
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
+    mergeBack, waitBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
     gitflowReport,
     byId("baseline_failed"),
   ];
@@ -4375,9 +4423,10 @@ const SONAR_DELIVER_STEPS = (() => {
 
 // A skill branch that was pushed without a pull request (#1498) gets one in a later run. It runs first, before the run can end because
 // develop has nothing new, and never stops the release. The branch is the only record: its content is checked (tools/sonar-skill
-// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. Every branch is checked in each
-// run, oldest first, so an old delivery is reached before newer closed or refused ones; at most 5 pull requests are opened.
-// A closed or refused branch costs one check, so a run that runs out of time leaves only the newest branches unchecked.
+// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. A run has a time budget and opens
+// at most 5 pull requests, so it starts after the branch the run before checked last and wraps to the oldest (#1505): closed or
+// refused branches cannot keep newer ones from being reached. Each branch is recorded before its check, so one that hangs the step
+// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run.
 const SONAR_SKILL_PENDING = {
   id: "sonar_skill_pending",
   type: "shell",
@@ -4400,11 +4449,15 @@ const SONAR_SKILL_PENDING = {
     'list=$(git ls-remote origin \'refs/heads/sonar-skill/*\' 2>/dev/null) || no "the remote could not be asked"',
     "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
     '[ -n "$list" ] || no "no branch waits for a pull request"',
+    'if order=$(printf \'%s\\n\' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi',
+    // names that are not skill branches are dropped by scan-order
+    '[ -n "$list" ] || no "no branch waits for a pull request"',
     'git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"',
-    "set -- $list; opened=0",
+    'set -- $list; opened=0; b=""',
     'while [ "$#" -gt 0 ]; do',
     '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi',
-    "  b=$1; shift",
+    "  prev=$b; b=$1; shift",
+    '  node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"',
     '  git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }',
     '  v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }',
     '  case "$v" in "SKILL BRANCH: ok "*) ;; *) echo "SONAR SKILL: pending — $b: $(printf \'%s\\n\' "$v" | head -1)"; continue ;; esac',
@@ -4414,7 +4467,9 @@ const SONAR_SKILL_PENDING = {
     '    3) echo "SONAR SKILL: pending — $b has a pull request — $sp_url" ;;',
     '    1) echo "SONAR SKILL: pending — $b: the pull request was not opened; the next daily run tries again" ;;',
     // no more waits after a failure that lasts: the other branches still get one try each, so one branch cannot hold them back
-    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits="" ;;',
+    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits=""',
+    // the time is up: the next run starts with this branch. Not for the first branch of a run, so none can hold the place.
+    '      if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;',
     "  esac",
     "done",
   ].join("\n"),
