@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Finding, FindingInput } from "./findings.js";
 import { triesOf } from "./fix.js";
 
@@ -22,6 +23,30 @@ export function causeOf(f: Pick<FindingInput, "detector" | "evidence" | "repo">)
   const line = typeof first === "string" ? first.replace(/\s+/g, " ").trim() : "";
   if (!flow || !step || !line) return undefined;
   return `${(f.repo ?? f.evidence.repos?.[0] ?? "").toLowerCase()}|${flow}|${step}|${line}`;
+}
+
+/** The short hash of a cause: the story text is public, so it carries this and never the cause itself (#1407). */
+export const causeHash = (cause: string): string => createHash("sha256").update(cause).digest("hex").slice(0, 16);
+
+/** The hidden line of a bug story that keeps its cause, for when the local save of the story is lost (#1407). */
+export const causeMarkerFor = (cause: string): string => `<!-- claude-factory monitor-cause=${causeHash(cause)} -->`;
+
+/** A whole line that is a well-formed cause marker (#1407). */
+export const CAUSE_MARKER_LINE = /^<!-- claude-factory monitor-cause=[0-9a-f]{16} -->$/;
+
+/** The cause hash a story text carries (#1407). */
+export const causeHashIn = (body: string | null | undefined): string | undefined => /<!-- claude-factory monitor-cause=([0-9a-f]{16}) -->/.exec(body ?? "")?.[1];
+
+/**
+ * The cause of a story taken up from GitHub, only when it is proven to be the one the story was made for; else unknown
+ * (#1407). A story without the hidden line keeps a cause only for `unexplained-failure`, whose line cannot change.
+ */
+export function recoveredCause(f: Pick<FindingInput, "detector" | "evidence" | "repo">, body: string | null | undefined): string | undefined {
+  const now = causeOf(f);
+  if (!now) return undefined;
+  const kept = causeHashIn(body);
+  if (kept) return kept === causeHash(now) ? now : undefined;
+  return f.detector === "unexplained-failure" ? now : undefined;
 }
 
 /**

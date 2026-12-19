@@ -4524,7 +4524,7 @@ monitor:
   line can be cleaned, the story says the log lines are left out.
 - **Only once.** A hidden marker in the story tells the monitor it exists. While it is open, a
   comment "Seen again: N times since …" is added at most every 6 hours.
-- **One story per cause.** Findings from the detectors `unexplained-failure` and `same-step-failing` that have the same cause (same repository, flow, step and first error line) share one story. A finding that is waiting joins an open story with its cause, once GitHub confirms that the story is still open, and it does not count toward the day or check limits. Each finding is still marked *fixed* on its own. The "Seen again" comment is written once per shared story, and "Not seen since the fix." is not written when a finding of the story came back. A `same-step-failing` story made before this change has no recorded cause, so no finding joins it. The log line is `story-shared`.
+- **One story per cause.** Findings from the detectors `unexplained-failure` and `same-step-failing` that have the same cause (same repository, flow, step and first error line) share one story. A finding that is waiting joins an open story with its cause, once GitHub confirms that the story is still open, and it does not count toward the day or check limits. Each finding is still marked *fixed* on its own. The "Seen again" comment is written once per shared story, and "Not seen since the fix." is not written when a finding of the story came back. A `same-step-failing` story made before this change has no recorded cause, so no finding joins it. When the monitor takes up a story again after its local record was lost, the story keeps a cause only if its text proves it (the hidden cause line below matches the finding's current cause). Otherwise the cause stays unknown, and a finding of a later, different error does not join it. The log line is `story-shared`.
 - **Only once, for a test file.** Before a `slow-test-file` story is made, the monitor searches the
   open `enhancement` issues for the marker: up to 3 pages of 100 in a check, and up to 10 pages for
   **Make a story now**. If it cannot read all of them, it makes no story and says so (in
@@ -12073,7 +12073,10 @@ the earlier fix tried and how the new fix takes a different line; without that l
 to a person.
 
 - **Hidden marker.** A comment line `<!-- claude-factory monitor=… -->` tells the monitor that the
-  story exists, so it is made only once, also when the findings file is lost.
+  story exists, so it is made only once, also when the findings file is lost. Above it, a second
+  hidden line `<!-- claude-factory monitor-cause=… -->` holds a short hash of the finding's cause
+  (never the cause itself). It lets the monitor tell which error a story was made for, when it
+  takes the story up again.
 - **Cleaning.** Other repositories, people, e-mail addresses, folders, links and keys are removed.
   Log lines are left out unless every word is on a fixed list.
 - **When.** Critical and major problems: after 2 checks in a row. Minor: after 3 different days.
