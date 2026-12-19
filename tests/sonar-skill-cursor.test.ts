@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { SCAN_ORDER_MAX } from "../src/sonar-skill.js";
 
 // The scan cursor commands of tools/sonar-skill alone (#1505): the file work, without a git repository. The order itself is tested in
 // tests/sonar-skill.test.ts, the step that uses the commands in tests/sonar-skill-pending.test.ts.
@@ -61,5 +62,24 @@ describe("sonar-skill: scan cursor file", () => {
     expect(order()).toBe(oldestFirst);
     expect(() => tool(["scan-mark", tmp, numbered(2)])).toThrow();
     expect(JSON.parse(readFileSync(join(inside, "cursor.json"), "utf8"))).toEqual({ last: numbered(1) });
+  });
+});
+
+describe("sonar-skill: scan-order above 1,000,000 characters (#1605)", () => {
+  const names = Array.from({ length: 15_000 }, (_, i) => `sonar-skill/${String(i).padStart(6, "0")}-${"a".repeat(50)}`);
+  // newest first: the order of the input does not matter
+  const input = `${[...names].reverse().join("\n")}\n`;
+  const afterMarking = (i: number) => {
+    tool(["scan-mark", tmp, names[i] ?? ""]);
+    return tool(["scan-order", tmp], input).trimEnd().split("\n");
+  };
+
+  it("goes on after the last branch over repeated runs and wraps", () => {
+    expect(input.length).toBeGreaterThan(1_000_000);
+    const first = afterMarking(11_999);
+    expect(first).toHaveLength(SCAN_ORDER_MAX);
+    expect(first).toEqual([...names.slice(12_000), ...names.slice(0, 2000)]);
+    expect(afterMarking(names.indexOf(first.at(-1) ?? ""))[0]).toBe(names[2000]);
+    expect(afterMarking(14_999)[0]).toBe(names[0]);
   });
 });

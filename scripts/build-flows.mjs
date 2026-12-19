@@ -4430,7 +4430,8 @@ const SONAR_DELIVER_STEPS = (() => {
 // verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. A run has a time budget and opens
 // at most 5 pull requests, so it starts after the branch the run before checked last and wraps to the oldest (#1505): closed or
 // refused branches cannot keep newer ones from being reached. Each branch is recorded before its check, so one that hangs the step
-// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run.
+// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run. A long list is read in
+// parts and at most 5000 names are printed (#1605): the step counts all branches itself, and the cursor carries the place to the next run.
 const SONAR_SKILL_PENDING = {
   id: "sonar_skill_pending",
   type: "shell",
@@ -4451,16 +4452,18 @@ const SONAR_SKILL_PENDING = {
     // a transfer that stalls for a minute is given up
     "export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60",
     'list=$(git ls-remote origin \'refs/heads/sonar-skill/*\' 2>/dev/null) || no "the remote could not be asked"',
-    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
+    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -v '^sonar-skill/[._-]' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
     '[ -n "$list" ] || no "no branch waits for a pull request"',
+    // counted before scan-order, which prints only a part of a very long list
+    "total=$(printf '%s\\n' \"$list\" | grep -c ''); checked=0",
     'if order=$(printf \'%s\\n\' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi',
     // names that are not skill branches are dropped by scan-order
     '[ -n "$list" ] || no "no branch waits for a pull request"',
     'git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"',
     'set -- $list; opened=0; b=""',
     'while [ "$#" -gt 0 ]; do',
-    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi',
-    "  prev=$b; b=$1; shift",
+    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$((total - checked)) more branches are not checked in this run; the next daily run goes on"; fi',
+    "  prev=$b; b=$1; shift; checked=$((checked + 1))",
     '  node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"',
     '  git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }',
     '  v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }',
@@ -4476,6 +4479,7 @@ const SONAR_SKILL_PENDING = {
     '      if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;',
     "  esac",
     "done",
+    '[ "$checked" -ge "$total" ] || no "$((total - checked)) more branches are not checked in this run; the next daily run goes on"',
   ].join("\n"),
 };
 
