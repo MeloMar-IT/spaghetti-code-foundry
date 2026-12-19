@@ -2,7 +2,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AI_ACCOUNTS_MAX, AI_ACCOUNTS_OWNER, AiAccountError, addAiAccount, aiAccountFor, aiAccountIdsOf, aiAccountsPath, readAiAccount, listAiAccounts, removeAiAccount, setAiAccountOf,
@@ -367,5 +367,18 @@ describe("the accounts of a run (#1378)", () => {
     expect(code(() => readAiAccount(o.id, "claude"))).toBe("unreadable");
     removeCredential(AI_ACCOUNTS_OWNER, o.id);
     expect(code(() => readAiAccount(o.id, "codex"))).toBe("unreadable");
+  });
+
+  it("readAiAccount says busy, without the secret, while another process holds the auth lock", () => {
+    const secret = fakeToken("Lk2");
+    const c = claude("Locked", secret);
+    const lock = join(dirname(aiAccountsPath()), "auth.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "1");
+    try {
+      expect(() => readAiAccount(c.id, "claude")).toThrow(expect.objectContaining({ code: "busy", message: expect.not.stringContaining(secret) }));
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
   });
 });

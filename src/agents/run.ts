@@ -30,7 +30,7 @@ import { openStepSandbox, removedLine, runSandbox, sandboxHomeEnv, stepProfile, 
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
-import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, aiAccountSignIn, claudeSettingsConflict } from "./ai-account-env.js";
+import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, claudeSettingsConflict, stepAccountSignIn } from "./ai-account-env.js";
 import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
@@ -66,8 +66,8 @@ export { codexSandbox, claudeIsolated, isolationSkills };
 
 type Iso = { who: CommitIdentity };
 
-/** A step result; `final` is a refusal that no other try can change (no key for a boxed step, no private Codex folder). `lostSession`: the session it asked to continue is gone. Neither is stored. */
-type Ran = StepResult & { final?: boolean; lostSession?: boolean; noResult?: boolean };
+/** A step result; `final` is a refusal that no other try can change (no key for a boxed step, no private Codex folder). `lostSession`: the session it asked to continue is gone. `busy`: the credential store could not be read just now. None is stored. */
+type Ran = StepResult & { final?: boolean; lostSession?: boolean; noResult?: boolean; busy?: true };
 
 type Records = Record<string, Record<string, unknown>>;
 
@@ -141,7 +141,12 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     else if (engine.container) env = containerSignInEnv(env, { agent: t.agent, kind: t.provider.kind });
     if (t.agent === "claude") env = { ...env, ...claudeProviderEnv(t, tokenVarNames(engine.config)) };
     // the owner's shared AI account (#1378) replaces every other sign-in; a broken one stops the step, with no fallback
-    const account = aiAccountSignIn(engine.summary.aiAccounts, t);
+    const account = stepAccountSignIn(engine.summary.aiAccounts, t);
+    // the credential store is busy: a brief outage, retried by the caller
+    if (account && "busy" in account) {
+      engine.log(`    ! ${account.busy}`);
+      return { ok: false, output: account.busy, error: account.busy, busy: true };
+    }
     const conflict = account && !("refused" in account) && t.agent === "claude" && claudeSettingsConflict(engine.summary.workdir!);
     const stopped = account && "refused" in account ? account.refused : conflict ? aiAccountSettingsConflict() : undefined;
     if (stopped) {
@@ -899,7 +904,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     const tryStarted = Date.now();
     // a new model after a time-out is told so too (runWith adds the note itself on the step's next visit)
     const sent = afterTimeout && !stepTimedOut(records, step.id) ? { ...classified, prompt: `${TIMED_OUT_NOTE}\n\n${classified.prompt}` } : classified;
-    const { final, lostSession, noResult, ...ran } = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+    const { final, lostSession, noResult, busy, ...ran } = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
     let r: StepResult = ran;
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
@@ -945,6 +950,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       engine.evidence?.stepRetried(identity, "outage");
       continue;
     }
+    // Still busy after the retries: pause. No other model, which could sign in with other credentials.
+    if (busy) return { ...r, ...tries(), limited: true, unreachable: true, error: `usage limit reached: ${r.output}` };
     // The rule's model cannot do this step: one try on the rule's `else` model (#1583).
     const why = canSwitch() ? failedWhy({ error: r.error, output: r.output, noResult }) : undefined;
     if (why) {
