@@ -103,12 +103,30 @@ export const REVIEW_TIMEOUT_MS = 150000;
 /** The words when a save's answer is late: the save may have been written, so the watcher is looked at again. */
 export const SAVE_LATE_TEXT = "The save did not finish in time. It may have been saved: look at the watcher, then save again.";
 
-/** A save with a time limit. A late answer says so, because the server may have written the change anyway. */
+/**
+ * True when the time limit `limit` has passed and the call failed because of it. A limit that passes after the headers
+ * came makes the body read fail with an AbortError, so the limit's own state decides, not the error name alone.
+ */
+const timedOut = (e, limit) => limit.aborted && (e?.name === "TimeoutError" || e?.name === "AbortError");
+
+/** A save with a time limit. A late answer says so (`late: true`), because the server may have written the change anyway. */
 async function watcherSave(method, url, body, shown) {
+  const limit = AbortSignal.timeout(SAVE_TIMEOUT_MS);
   try {
-    return await req(method, url, body, false, false, previewHeader(shown), AbortSignal.timeout(SAVE_TIMEOUT_MS));
+    return await req(method, url, body, false, false, previewHeader(shown), limit);
   } catch (e) {
-    if (e?.name === "TimeoutError") throw new Error(SAVE_LATE_TEXT);
+    if (timedOut(e, limit)) throw Object.assign(new Error(SAVE_LATE_TEXT), { late: true });
+    throw e;
+  }
+}
+
+/** Reads a repository's watchers with a time limit: the guide reads them again after a late add, and must not wait for ever. */
+async function watcherRead(url) {
+  const limit = AbortSignal.timeout(SAVE_TIMEOUT_MS);
+  try {
+    return await req("GET", url, undefined, false, false, undefined, limit);
+  } catch (e) {
+    if (timedOut(e, limit)) throw new Error("The watchers did not load in time. Try again.");
     throw e;
   }
 }
@@ -330,7 +348,7 @@ export const api = {
   askUnderstand: (id, words) => req("POST", `/api/refinement/${enc(id)}/understand`, words ? { words } : {}),
   // The guide's own session (Get started, step 6): made once per account from the saved answers.
   guideSession: () => req("POST", "/api/refinement", { guide: true }, true),
-  repoWatchers: (repoId) => req("GET", `/api/admin/repos/${enc(repoId)}/watchers`),
+  repoWatchers: (repoId) => watcherRead(`/api/admin/repos/${enc(repoId)}/watchers`),
   askRound: (id) => req("POST", `/api/refinement/${enc(id)}/round`, {}),
   askOwnQuestion: (id, question) => req("POST", `/api/refinement/${enc(id)}/ask`, { question }),
   answerQuestion: (id, qid, body) => req("POST", `/api/refinement/${enc(id)}/questions/${enc(qid)}/answer`, body),

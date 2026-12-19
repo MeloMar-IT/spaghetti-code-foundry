@@ -27,7 +27,7 @@ export async function applyFix(a, repoId, w, finding, ask = confirmDialog) {
 
 /**
  * Draws the "Check my setup" button into `box`. Returns `{ settled() }`: a promise for the latest check or fix, for tests.
- * `onFixed()` runs after a fix was saved. `a` is the API, `ask` the confirm dialog.
+ * `onFixed()` runs after a fix was saved, or after a late one that may have been saved. `a` is the API, `ask` the confirm dialog.
  */
 export function renderSetupReview(box, { a = api, repoId, watcher, onFixed, ask } = {}) {
   let inflight = Promise.resolve();
@@ -51,6 +51,7 @@ export function renderSetupReview(box, { a = api, repoId, watcher, onFixed, ask 
       }
     } catch (e) {
       toast(e.message, "error");
+      if (e?.late) onFixed?.();
     } finally {
       busy = false;
       fixButton.disabled = false;

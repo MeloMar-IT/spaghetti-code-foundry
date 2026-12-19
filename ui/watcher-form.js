@@ -108,11 +108,15 @@ function guarded(state, button, send, close, mark) {
   };
 }
 
-/** Add (existing = null) or edit a watcher of a repository. Resolves true when saved. */
+/**
+ * Add (existing = null) or edit a watcher of a repository. Resolves true when saved, and also when a save was late
+ * (it may have been saved), so the caller reads the watchers again.
+ */
 export function repoWatcherDialog({ repos, flows, existing }) {
   const w = existing ?? { id: "", source: "issues", flow: "issue-gitflow", label: "claude-factory", every: "5m", max_per_tick: 1, enabled: true, vars: {} };
   const { available, unavailable } = repoChoices(repos ?? []);
   const state = { busy: false };
+  let late = false; // a save did not answer in time
   return modal(existing ? `Edit watcher ${w.id}` : "Add a watcher", (close) => {
     const id = input(w.id, { class: "mono", placeholder: "my-repo", disabled: !!existing });
     const repo = h("select", { name: "repo", onChange: () => showFor() }, available.map((r) => h("option", { value: r.id }, `${r.url} — ${r.account?.email ?? "unknown owner"}`)));
@@ -289,7 +293,14 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       // first the preview; a form that changed since then gets a new one
       if (pending?.json !== JSON.stringify([repoId, body])) return preview(body, repoId);
       const confirmed = pending.shown;
-      const send = () => (existing ? api.saveRepoWatcher(repoId, existing.id, body, confirmed, why.value()) : api.addRepoWatcher(repoId, body, confirmed, why.value()));
+      const send = async () => {
+        try {
+          return await (existing ? api.saveRepoWatcher(repoId, existing.id, body, confirmed, why.value()) : api.addRepoWatcher(repoId, body, confirmed, why.value()));
+        } catch (e) {
+          if (e?.late) late = true;
+          throw e;
+        }
+      };
       return guarded(state, save, send, close, markStale)();
     } }, "Save watcher");
     const labelPart = f("Trigger label", label);
@@ -350,7 +361,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       releaseField,
       advanced,
       enabled.row, why.node, previewBox, err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
-  }, { busy: () => state.busy });
+  }, { busy: () => state.busy }).then((v) => v ?? (late ? true : v));
 }
 
 /** Add or edit the monitor: id, interval, enabled. `save({ id, every, enabled })` may throw; its message shows in the dialog. */
