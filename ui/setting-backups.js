@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { confirmDialog, h, mount, table, timeAgo, toast } from "./dom.js";
+import { confirmDialog, h, mount, saveToast, table, timeAgo, toast } from "./dom.js";
 import { errorState, explainError, loadingState } from "./states.js";
 
 // "Recent changes" of watchers and of the settings: who changed what and why, with an Undo for each change that can be undone.
@@ -66,9 +66,9 @@ async function recentChanges(box, { list, send, what, undoBody, readOnly, onUndo
     busy = true;
     let done = false;
     try {
-      await send(b.id, why.value());
+      const answer = await send(b.id, why.value());
       done = true;
-      toast("Undone");
+      saveToast(answer, "Undone");
     } catch (e) {
       toast(e?.name === "TimeoutError" ? "The undo did not finish in time. It may have been done: look at the list." : e.message, "error");
     } finally {

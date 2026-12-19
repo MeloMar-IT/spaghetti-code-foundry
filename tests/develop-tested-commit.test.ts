@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { stringify } from "yaml";
 import { DEVELOP_WAIT_GITFLOW_DIGEST, gitflowRefusal, HISTORICAL_GITFLOW_DIGEST, HOTFIX_WAIT_GITFLOW_DIGEST,PREVIOUS_GITFLOW_DIGEST, upgradeGitflowSteps } from "../src/engine/gitflow-upgrade.js";
-import { parseFlow } from "../src/flow/load.js";
+import { INCOMPLETE_MARKER, parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 
@@ -260,6 +260,20 @@ describe("test_develop and push_develop: only the tested commit is pushed", () =
       }
       expect(saved.steps.map((s) => s.id)).toEqual(flow.steps.map((s) => s.id));
       expect(gitflowRefusal(saved)).toBeUndefined();
+    });
+
+    it("is left as it is while the shipped flows are being generated", () => {
+      const dir = mkdtempSync(join(tmpdir(), "half-gen-"));
+      try {
+        writeFileSync(join(dir, "issue-gitflow.yaml"), readFileSync("flows/issue-gitflow.yaml", "utf8"));
+        writeFileSync(join(dir, INCOMPLETE_MARKER), "");
+        const saved = withScripts(flow, historical);
+        const before = structuredClone(saved);
+        expect(upgradeGitflowSteps(saved, dir)).toBe(false);
+        expect(saved).toEqual(before);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     // As a flow saved before the quiet wait: no such step, and MOVED goes straight back to merge_develop.

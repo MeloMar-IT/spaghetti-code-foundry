@@ -84,6 +84,28 @@ describe("at most once for each incident", () => {
     expect(Object.keys(readAlerts(file).sent)).toHaveLength(300);
   });
 
+  const alert = (key: string) => ({ key, kind: "dependency" as const, title: "t", text: "x" });
+  const newer = (file: string, at: Date) => claimAlerts(file, Array.from({ length: 305 }, (_, i) => alert(`k${i}`)), at);
+  const later = (ms: number) => new Date(NOW.getTime() + ms);
+
+  it("never drops the key of a dependency for being old", () => {
+    const file = alertsFile(dir);
+    const docker = alert("dependency|docker|2026-12-01T00:00:00.000Z");
+    claimAlerts(file, [docker], NOW);
+    newer(file, later(60_000));
+    expect(Object.keys(readAlerts(file).sent)).toHaveLength(301);
+    expect(claimAlerts(file, [docker], later(120_000))).toEqual([]);
+  });
+
+  it("drops the key of a dependency only for a newer period of it, also after the clock was set back", () => {
+    const file = alertsFile(dir);
+    claimAlerts(file, [alert("dependency|docker|old"), alert("dependency|disk|one")], NOW);
+    claimAlerts(file, [alert("dependency|docker|new")], later(-3_600_000));
+    newer(file, NOW);
+    const keys = Object.keys(readAlerts(file).sent).filter((k) => k.startsWith("dependency|"));
+    expect(keys.sort((a, b) => a.localeCompare(b))).toEqual(["dependency|disk|one", "dependency|docker|new"]);
+  });
+
   it("the monitor check tells of each new incident once", async () => {
     const budget = join(dir, "reliability-budget.json");
     settleBudget(budget, "acme/app", [target(10, 5)], NOW);

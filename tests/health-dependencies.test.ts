@@ -158,6 +158,23 @@ describe("DependencyHealth", () => {
     expect(h.containersStale()).toBe(false);
   });
 
+  it("says the containers are up only when both the service and Docker answered well", async () => {
+    let on = true;
+    let answer = () => unreachable() as Promise<ContainerResponse>;
+    const h = new DependencyHealth({ checks: checks({ containersOn: () => on, askContainers: () => answer() }) });
+    const ask = async () => (await h.refreshContainers(), h.containersUp());
+    expect(h.containersUp()).toBe(false);
+    expect(await ask()).toBe(false);
+    answer = async () => ({ ok: false, error: "something unexpected" });
+    expect(await ask()).toBe(false);
+    answer = async () => ({ ok: false, error: "docker failed: no daemon" });
+    expect(await ask()).toBe(false);
+    answer = async () => UP;
+    expect(await ask()).toBe(true);
+    on = false;
+    expect(h.containersUp()).toBe(false);
+  });
+
   it("is stale before the first answer and after the cache lifetime", async () => {
     let time = 1000;
     let on = false;

@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+// test-budget: the tests themselves take about 2 s; the rest of the 20 s budget goes to transforming and importing the
+// state and scheduler modules on this machine (92% of the run), which the file cannot shorten.
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -141,6 +143,38 @@ describe("RunIndex writes by another process", () => {
     expect(ids(idx)).toEqual(["bad"]);
   });
 
+  it("counts a broken or unusable run file as not read until it is fixed", async () => {
+    mk(runs, "ok");
+    raw(runs, "bad", "{");
+    raw(runs, "empty", "{}");
+    writeFileSync(join(runs, "stray-file"), "not a run");
+    const idx = new RunIndex(runs);
+    await idx.build();
+    expect(idx.readAll).toBe(false);
+    expect([...idx.unreadRuns].sort((a, b) => a.localeCompare(b))).toEqual(["bad", "empty"]);
+    await idx.refresh(); // an unchanged broken file still counts
+    expect(idx.readAll).toBe(false);
+    for (const id of ["bad", "empty"]) raw(runs, id, JSON.stringify({ runId: id, flow: "f", status: "failed", startedAt: "2026-10-01T10:00:00Z", totalCostUsd: 0 }));
+    await idx.refresh();
+    expect([idx.readAll, idx.unreadRuns]).toEqual([true, []]);
+  });
+
+  it("counts a file that can no longer be read, keeps its cached entry, and recovers", async () => {
+    mk(runs, "a", { status: "running" });
+    const idx = new RunIndex(runs);
+    await idx.build();
+    const file = join(runs, "a", "run.json");
+    const text = readFileSync(file, "utf8");
+    rmSync(file);
+    mkdirSync(file); // a folder where the file goes: it cannot be read
+    await idx.refresh();
+    expect([idx.readAll, idx.unreadRuns, ids(idx)]).toEqual([false, ["a"], ["a"]]);
+    rmSync(file, { recursive: true });
+    writeFileSync(file, text);
+    await idx.refresh();
+    expect([idx.readAll, idx.unreadRuns]).toEqual([true, []]);
+  });
+
   it("drops a deleted run", async () => {
     mk(runs, "a");
     mk(ws, "b");
@@ -150,6 +184,7 @@ describe("RunIndex writes by another process", () => {
     rmSync(join(runs, "a"), { recursive: true });
     await idx.refresh();
     expect(ids(idx)).toEqual(["b"]);
+    expect(idx.readAll).toBe(true);
   });
 
   it("never runs two passes together", async () => {
@@ -170,6 +205,8 @@ describe("RunIndex in sync mode", () => {
     expect(idx.ready).toBe(true);
     raw(runs, "x", JSON.stringify({ runId: "x", flow: "f", status: "failed", startedAt: "2026-10-01T10:00:00Z", totalCostUsd: 0 }));
     expect(ids(idx)).toEqual(["x"]);
+    raw(runs, "bad", "{");
+    expect([idx.readAll, idx.unreadRuns]).toEqual([true, []]);
   });
 
   it("entryOf finds a run saved in a workspace runs folder", () => {

@@ -9,6 +9,7 @@ import {
   adapterFit, codexShellFilesystem, declaredToolProfile, mapSessionSettings, mappedExcess, toolSession,
   type AdapterFit, type FitGap, type SessionMapping, type ToolSession,
 } from "../tool-profile/session.js";
+import { ALL_TARGETS, type ToolProfile } from "../tool-profile/schema.js";
 import { ToolProfileSchemaError } from "../tool-profile/version.js";
 import { codexMustIsolate, codexPushAllowed } from "./codex-home.js";
 import type { Target } from "./targets.js";
@@ -170,8 +171,46 @@ export interface GateOptions {
   repo?: string;
 }
 
+type GateResult = { event: StepProfiledFields; line: string; refused?: string; mapping: SessionMapping };
+
+/**
+ * What the API runner cannot hold of a profile. It offers one thing, reading the listed files; other kinds are never
+ * offered, so forbidding them is held.
+ */
+function apiGaps(profile: ToolProfile): FitGap[] {
+  const reads = profile.grants.filter((g) => g.kind === "files" && (g.operations as readonly string[]).includes("read"));
+  if (!reads.length) return [{ kind: "files", restriction: "limit-operations" }];
+  const wrong: FitGap["restriction"][] = [];
+  if (reads.some((g) => !g.targets.includes("*") && !g.targets.includes(ALL_TARGETS.files))) wrong.push("limit-targets");
+  if (reads.some((g) => g.approval === "required")) wrong.push("require-approval");
+  if (reads.some((g) => g.timeoutMs !== null)) wrong.push("timeout");
+  if (reads.some((g) => g.maxConcurrent !== null)) wrong.push("concurrency");
+  if (reads.some((g) => g.outputCapBytes !== null)) wrong.push("output-cap");
+  return wrong.map((restriction) => ({ kind: "files", restriction }));
+}
+
+function gateApi({ session, mapping }: StepProfile): GateResult {
+  const gaps = apiGaps(session.profile);
+  const declared = session.source === "declared";
+  const more = mappedExcess(session, mapping).filter((x) => !session.excess.some((y) => y.kind === x.kind && y.operation === x.operation && y.field === x.field));
+  const excess = [...session.excess, ...more];
+  const refused = declared && (gaps.length > 0 || excess.length > 0 || session.unmappedRules > 0 || session.dataClassGaps.length > 0);
+  const partial = !declared && gaps.length > 0;
+  const clean = partial ? "partial" : "enforced";
+  const fit: AdapterFit = { outcome: refused ? "refused" : clean, unsupported: [...gaps, ...session.dataClassGaps], held: [], excess, dataClassGaps: session.dataClassGaps, unmappedRules: session.unmappedRules, personalSetup: false };
+  const event = fields(session, fit);
+  if (refused) {
+    const cannot = gaps.length ? `, which cannot hold ${listed(gaps.map(gapText))}` : "";
+    const line = `${refusalText(session, fit)} (on the API runner${cannot})`;
+    return { event, line, refused: line, mapping };
+  }
+  const note = partial ? ` — it cannot hold ${listed(gaps.map(gapText))} (recorded only)` : "";
+  return { event, line: `tools: ${session.source} profile ${shaOf(session)} on the API runner: ${fit.outcome}${note}`, mapping };
+}
+
 /** How well the agent of one try holds the profile of the step; the evidence fields, the log line and, when refused, the refusal. */
-export function gateTarget(t: Pick<Target, "agent">, p: StepProfile, o: GateOptions): { event: StepProfiledFields; line: string; refused?: string; mapping: SessionMapping } {
+export function gateTarget(t: Pick<Target, "agent" | "via">, p: StepProfile, o: GateOptions): GateResult {
+  if (t.via) return gateApi(p);
   const { session, mapping } = p;
   const name = AGENT_NAMES[t.agent];
   let fit: AdapterFit;

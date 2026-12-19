@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ContainerRequest, ContainerResponse } from "../src/containers/requests.js";
+import { hasRunContainerFolder, removeRunContainerFolder } from "../src/containers/run-steps.js";
 import { RunHeldError, takeRunDriver } from "../src/engine/run-driver.js";
+import { RunIndex } from "../src/engine/run-index.js";
 import { loadRun, saveRun, type RunStatus, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { DependencyHealth, type DependencyEntry, type DependencyId, type DependencyState } from "../src/health/dependencies.js";
 import {
-  containerServiceControl, DependencyRepair, PERIODS_FILE, staleRunContainers, type RepairOptions, type ServiceControl, type StaleRun,
+  CLEANUP_RETRY_MS, LIST_WAIT_MS, containerServiceControl, DependencyRepair, indexedStaleRuns, PERIODS_FILE, staleRunContainers, type RepairOptions, type ServiceControl, type StaleRun,
 } from "../src/health/repair.js";
 import type { SystemdHost } from "../src/platform/linux-services.js";
 import { alertsFile, claimAlerts, dependencyAlert, type Alert } from "../src/reliability/alerts.js";
@@ -249,6 +251,7 @@ describe("one notice for each down period", () => {
     await look(r, serviceDown());
     await look(r, [...serviceDown(), entry("disk", "down")]);
     expect(r.sent).toEqual([]);
+    expect(r.starts()).toBe(0); // no start before the clean-up is saved
     rmSync(blocked);
     await look(r, [...serviceDown(), entry("disk", "down")]);
     expect(r.sent).toHaveLength(2);
@@ -365,11 +368,408 @@ describe("the clean-up of stale run containers", () => {
     expect(r.requests).toHaveLength(20);
   });
 
-  it("lists only ended runs that are not busy and still have a folder", () => {
+  it("finds and cleans a run that only has its GitHub exchange folder left", async () => {
+    const run = seedRun("gh-left");
+    rmSync(join(run.runDir, "container"), { recursive: true });
+    mkdirSync(join(run.runDir, "container-github"));
+    const brief = { runId: run.runId, dirName: run.dirName, runDir: run.runDir, status: "succeeded" as const, flow: "f", startedAt: "", updatedAt: "" };
+    expect(staleRunContainers([brief], {}).map((x) => x.runId)).toEqual(["gh-left"]);
+    const r = await cleanUp([run]);
+    expect(r.requests).toEqual([{ op: "stop", runId: "gh-left" }]);
+    expect(hasRunContainerFolder(run.runDir)).toBe(false);
+  });
+
+  it.each([[[]], [["container"]], [["container-github"]], [["container", "container-github"]]])(
+    "sees either exchange folder and removes both: %j",
+    (names) => {
+      const runDir = join(dir, "boxes");
+      mkdirSync(runDir);
+      for (const n of names) mkdirSync(join(runDir, n));
+      expect(hasRunContainerFolder(runDir)).toBe(names.length > 0);
+      removeRunContainerFolder(runDir);
+      expect(hasRunContainerFolder(runDir)).toBe(false);
+    },
+  );
+
+  it("lists only ended runs that still have a folder and are not skipped", () => {
     const brief = (runId: string, status: RunStatus) => ({ runId, dirName: runId, runDir: join(dir, runId), status, flow: "f", startedAt: "", updatedAt: "" });
     const briefs = [brief("a", "succeeded"), brief("b", "stopped"), brief("c", "waiting"), brief("d", "failed"), brief("e", "cancelled"), brief("f", "failed")];
-    const found = staleRunContainers(briefs, { busy: (id) => id === "d", hasFolder: (p) => !p.endsWith("f") });
-    expect(found.map((x) => x.runId)).toEqual(["a", "e"]);
+    const hasFolder = (p: string) => !p.endsWith("f");
+    expect(staleRunContainers(briefs, { hasFolder }).map((x) => x.runId)).toEqual(["a", "d", "e"]);
+    expect(staleRunContainers(briefs, { hasFolder, skip: new Set(["a"]) }).map((x) => x.runId)).toEqual(["d", "e"]);
+  });
+});
+
+describe("a clean-up that is not done", () => {
+  const folder = (run: StaleRun) => existsSync(join(run.runDir, "container"));
+  const saved = (): unknown => JSON.parse(readFileSync(join(dir, PERIODS_FILE), "utf8"));
+  /** The file as an earlier server left it: a clean-up to do. */
+  const marked = { version: 1, open: {}, cleanup: true };
+  const done = { version: 1, open: {} };
+  const seed = (n: number) => Array.from({ length: n }, (_, i) => seedRun(`run-${String(i).padStart(2, "0")}`));
+  /** The real run index and listing over the runs folder. */
+  const indexed = () => {
+    const index = new RunIndex(runsDir, { live: false });
+    return (skip: ReadonlySet<string>) => indexedStaleRuns(index, skip);
+  };
+  /** A container client that refuses the stop of the runs `refused` says. */
+  const refusing = (ids: string[], refused: (id: string) => boolean): RepairOptions["client"] => () => ({
+    request: async (r) => {
+      const id = "runId" in r ? r.runId : "";
+      ids.push(id);
+      return refused(id) ? { ok: false, error: "no" } : { ok: true, state: "absent" };
+    },
+  });
+  /** A rig whose service is back after the repair, with a clock the test can move. */
+  const cleaning = (over: Partial<RepairOptions> = {}) => {
+    const moved = { ms: 0 };
+    const clock = fakeClock();
+    const r = rig({ recheck: async () => "ok", staleRuns: indexed(), sleep: clock.sleep, now: () => new Date(clock.now().getTime() + moved.ms), ...over });
+    return { ...r, clock, moved };
+  };
+
+  it("goes on in batches of 20 at later checks, and then stops asking", async () => {
+    const runs = seed(22);
+    const r = cleaning();
+    await look(r, serviceDown());
+    expect(r.requests).toHaveLength(20);
+    expect(saved()).toMatchObject({ cleanup: true });
+    expect(r.repair.hasOpen()).toBe(true);
+    await look(r, serviceUp());
+    expect(r.requests).toHaveLength(22);
+    expect(saved()).toEqual(done);
+    expect(runs.some(folder)).toBe(false);
+    expect(r.repair.hasOpen()).toBe(false);
+    await look(r, serviceUp());
+    expect(r.requests).toHaveLength(22);
+    expect(r.logs.join("\n")).toContain("the clean-up of stale run containers is done");
+  });
+
+  it("does not let 20 refused stops block the others, and tries them again after the wait", async () => {
+    const runs = seed(22);
+    const ids: string[] = [];
+    let first: Set<string> | undefined;
+    let works = false;
+    const r = cleaning({ client: refusing(ids, (id) => !works && (!first || first.has(id))) });
+    await look(r, serviceDown());
+    first = new Set(ids);
+    expect(first.size).toBe(20);
+    await look(r, serviceUp());
+    expect(ids).toHaveLength(22);
+    expect(runs.filter(folder)).toHaveLength(20);
+    expect(saved()).toMatchObject({ cleanup: true });
+    works = true;
+    await look(r, serviceUp());
+    expect(ids).toHaveLength(22);
+    r.moved.ms = CLEANUP_RETRY_MS;
+    await look(r, serviceUp());
+    await look(r, serviceUp());
+    expect(ids).toHaveLength(42);
+    expect(runs.some(folder)).toBe(false);
+    expect(saved()).toEqual(done);
+  });
+
+  it("keeps the mark while the run is refused or busy, and stops it once it is free", async () => {
+    const run = seedRun("run-real");
+    const ids: string[] = [];
+    let busy = false;
+    let works = false;
+    const r = cleaning({ busy: () => busy, client: refusing(ids, () => !works) });
+    await look(r, serviceDown());
+    expect(saved()).toMatchObject({ cleanup: true });
+    works = true;
+    busy = true;
+    r.moved.ms = CLEANUP_RETRY_MS;
+    await look(r, serviceUp());
+    expect([ids.length, folder(run)]).toEqual([1, true]);
+    expect(saved()).toMatchObject({ cleanup: true });
+    busy = false;
+    r.moved.ms = 2 * CLEANUP_RETRY_MS;
+    await look(r, serviceUp());
+    expect([ids.length, folder(run)]).toEqual([2, false]);
+    expect(saved()).toEqual(done);
+    takeRunDriver(run.runDir, 0).release();
+  });
+
+  it("does not wait out a clock that was set back", async () => {
+    seedRun("run-back");
+    const ids: string[] = [];
+    const r = cleaning({ client: refusing(ids, () => true) });
+    await look(r, serviceDown());
+    r.moved.ms = -3_600_000;
+    await look(r, serviceUp());
+    expect(ids).toHaveLength(2);
+  });
+
+  it("is finished by the next server after a close during a stop request", async () => {
+    const runs = [seedRun("one"), seedRun("two")];
+    let requests = 0;
+    const first = cleaning({
+      client: () => ({
+        request: (_req, o) => {
+          requests++;
+          return new Promise((_done, fail) => o?.signal?.addEventListener("abort", () => fail(new Error("cancelled"))));
+        },
+      }),
+    });
+    first.repair.observe(serviceDown());
+    await first.clock.run((async () => {
+      while (!requests) await tick();
+    })());
+    first.repair.close();
+    await first.repair.idle();
+    expect(saved()).toMatchObject({ cleanup: true });
+    const second = cleaning();
+    await look(second, serviceUp());
+    expect(second.requests).toHaveLength(2);
+    expect(runs.some(folder)).toBe(false);
+    expect(saved()).toEqual(done);
+    expect(second.starts()).toBe(0);
+  });
+
+  it("waits while the service is down or run containers are off", async () => {
+    seedRun("waiting-run");
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    let on = false;
+    const r = cleaning({ containersOn: () => on, service: { remote: true, installed: () => false, start: async () => "" } });
+    await look(r, serviceUp());
+    on = true;
+    await look(r, serviceDown());
+    await look(r, [entry("disk", "ok")]);
+    expect(r.requests).toEqual([]);
+    await look(r, serviceUp());
+    expect(r.requests).toHaveLength(1);
+  });
+
+  it("stops nothing while the mark cannot be saved", async () => {
+    seedRun("unsaved-run");
+    const blocked = join(dir, "blocked");
+    writeFileSync(blocked, "a file where the folder should be");
+    const r = cleaning({ periodsFile: join(blocked, PERIODS_FILE) });
+    await look(r, serviceDown());
+    await look(r, serviceUp());
+    expect([r.starts(), r.requests]).toEqual([0, []]);
+    rmSync(blocked);
+    await look(r, serviceDown());
+    expect([r.starts(), r.requests.length]).toEqual([1, 1]);
+  });
+
+  it("counts an index that is not complete as a failed listing", async () => {
+    const index = { ready: false, readAll: true, unreadRuns: [], whenReady: async () => {}, briefs: () => [] };
+    await expect(indexedStaleRuns(index, new Set())).rejects.toThrow("not complete");
+    const r = cleaning({ staleRuns: (skip) => indexedStaleRuns(index, skip) });
+    await look(r, serviceDown());
+    expect(saved()).toMatchObject({ cleanup: true });
+    expect(r.logs.join("\n")).toContain("could not be listed");
+  });
+
+  it("does not list a run again that is no longer stale", async () => {
+    const kept = seedRun("kept", "failed", { containerStep: { requestId: "0".repeat(32), stepId: "a", stdoutBytes: 0, stderrBytes: 0 } });
+    const many = seed(19);
+    const skips: ReadonlySet<string>[] = [];
+    const r = cleaning({ staleRuns: async (skip) => (skips.push(skip), [kept, ...many].filter((x) => !skip.has(x.runId) && folder(x))) });
+    await look(r, serviceDown());
+    await look(r, serviceUp());
+    expect(skips[1]?.has("kept")).toBe(true);
+    expect(saved()).toEqual(done);
+  });
+
+  it("keeps the mark while a run file cannot be read, on the live index, and finishes once it can", async () => {
+    const run = seedRun("readable");
+    const broken = join(runsDir, "broken");
+    mkdirSync(join(broken, "run.json"), { recursive: true }); // a folder where the file goes: it cannot be read
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    const index = new RunIndex(runsDir);
+    const ids: string[] = [];
+    let nowMs = Date.parse("2026-12-19T08:00:00.000Z");
+    const r = rig({ staleRuns: (skip) => indexedStaleRuns(index, skip), client: refusing(ids, () => false), now: () => new Date(nowMs) });
+    // a live index reads with real files: the repair is driven by its own events, not by the fake clock
+    r.repair.observe(serviceUp());
+    await r.repair.idle();
+    expect([ids, folder(run)]).toEqual([[], true]);
+    expect(saved()).toMatchObject({ cleanup: true });
+    expect(r.logs.join("\n")).toContain("could not be listed");
+    rmSync(broken, { recursive: true });
+    await index.refresh();
+    nowMs += CLEANUP_RETRY_MS;
+    r.repair.observe(serviceUp());
+    await r.repair.idle();
+    expect([ids, folder(run)]).toEqual([["readable"], false]);
+    expect(saved()).toEqual(done);
+  });
+
+  it.each([
+    [
+      "is interrupted after the first folder",
+      (runDir: string) => {
+        rmSync(join(runDir, "container-github"), { recursive: true });
+        throw new Error("interrupted");
+      },
+      "interrupted",
+    ],
+    ["leaves a folder behind", (runDir: string) => rmSync(join(runDir, "container-github"), { recursive: true }), "are still there"],
+  ])("keeps the mark when the removal %s, and the next server finishes", async (_name, removeFolders, words) => {
+    const run = seedRun("half");
+    mkdirSync(join(run.runDir, "container-github"));
+    const first = cleaning({ removeFolders });
+    await look(first, serviceDown());
+    expect([existsSync(join(run.runDir, "container-github")), folder(run)]).toEqual([false, true]);
+    expect(saved()).toMatchObject({ cleanup: true });
+    expect(first.logs.join("\n")).toContain(words);
+    expect(first.logs.join("\n")).not.toContain("removed the stale");
+    first.repair.close();
+    const second = cleaning();
+    await look(second, serviceUp());
+    expect(second.requests).toEqual([{ op: "stop", runId: "half" }]);
+    expect(folder(run)).toBe(false);
+    expect(saved()).toEqual(done);
+  });
+
+  it("keeps the mark while a run file has damaged JSON, names the run, and stops its container once it is mended", async () => {
+    const run = seedRun("mended");
+    const file = join(run.runDir, "run.json");
+    const text = readFileSync(file, "utf8");
+    writeFileSync(file, "{ not json");
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    const index = new RunIndex(runsDir);
+    const ids: string[] = [];
+    let nowMs = Date.parse("2026-12-19T08:00:00.000Z");
+    const r = rig({ staleRuns: (skip) => indexedStaleRuns(index, skip), client: refusing(ids, () => false), now: () => new Date(nowMs) });
+    r.repair.observe(serviceUp());
+    await r.repair.idle();
+    expect([ids, folder(run)]).toEqual([[], true]);
+    expect(saved()).toMatchObject({ cleanup: true });
+    expect(r.logs.join("\n")).toContain("could not be listed: the run file of run mended");
+    writeFileSync(file, text);
+    await index.refresh();
+    nowMs += CLEANUP_RETRY_MS;
+    r.repair.observe(serviceUp());
+    await r.repair.idle();
+    expect([ids, folder(run)]).toEqual([["mended"], false]);
+    expect(saved()).toEqual(done);
+  });
+
+  it("gives up waiting for a list that does not come, keeps the mark, and lists again after the wait", async () => {
+    seedRun("late-run");
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    const list = indexed();
+    let calls = 0;
+    const r = cleaning({ staleRuns: (skip) => (++calls === 1 ? new Promise<StaleRun[]>(() => {}) : list(skip)) });
+    await look(r, serviceUp());
+    expect([calls, r.requests]).toEqual([1, []]);
+    expect(saved()).toMatchObject({ cleanup: true });
+    expect(r.logs.join("\n")).toContain("were not listed in 30 s");
+    r.moved.ms = LIST_WAIT_MS + CLEANUP_RETRY_MS;
+    await look(r, serviceUp());
+    expect(r.requests).toHaveLength(1);
+    expect(saved()).toEqual(done);
+  });
+
+  it("stops waiting for a list when the repair closes, and leaves the mark", async () => {
+    seedRun("closed-run");
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    let calls = 0;
+    const r = rig({ recheck: async () => "ok", staleRuns: () => (calls++, new Promise<StaleRun[]>(() => {})) });
+    r.repair.observe(serviceUp());
+    await tick();
+    r.repair.close();
+    await r.clock.run(r.repair.idle());
+    r.repair.observe(serviceUp());
+    expect([calls, r.requests]).toEqual([1, []]);
+    expect(saved()).toMatchObject({ cleanup: true });
+  });
+});
+
+describe("the clean-up mark while the service is started", () => {
+  const saved = (): { cleanup?: boolean } => JSON.parse(readFileSync(join(dir, PERIODS_FILE), "utf8")) as { cleanup?: boolean };
+  const marked = { version: 1, open: {}, cleanup: true };
+  const control = (start: () => Promise<string>): ServiceControl => ({ remote: false, installed: () => true, start });
+
+  it("is saved before the service is started", async () => {
+    let atStart: boolean | undefined;
+    const r = rig({ service: control(async () => ((atStart = saved().cleanup), "started")), recheck: async () => "ok" });
+    await look(r, serviceDown());
+    expect(atStart).toBe(true);
+    expect(saved().cleanup).toBeUndefined();
+  });
+
+  it("survives a restart before the answer, and the next server cleans up", async () => {
+    const run = seedRun("left");
+    const first = rig({ recheck: () => new Promise<DependencyState>(() => {}) });
+    first.repair.observe(serviceDown());
+    await first.clock.run((async () => {
+      while (!first.starts()) await tick();
+    })());
+    first.repair.close();
+    await first.clock.run(first.repair.idle());
+    expect(saved().cleanup).toBe(true);
+    const second = rig({ staleRuns: async () => (existsSync(join(run.runDir, "container")) ? [run] : []) });
+    await look(second, serviceUp());
+    expect(second.requests).toEqual([{ op: "stop", runId: "left" }]);
+    expect(existsSync(join(run.runDir, "container"))).toBe(false);
+    expect(saved().cleanup).toBeUndefined();
+    expect(second.starts()).toBe(0);
+  });
+
+  it("is dropped when the service stays down, and one that was there stays", async () => {
+    await look(rig(), serviceDown());
+    expect(saved()).not.toHaveProperty("cleanup");
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    const r = rig();
+    await look(r, serviceDown());
+    expect(r.starts()).toBe(1);
+    expect(saved().cleanup).toBe(true);
+  });
+
+  it("stays while a second start is still running", async () => {
+    const starts = [deferred<string>(), deferred<string>()];
+    let n = 0;
+    let ms = Date.parse("2026-12-19T08:00:00.000Z");
+    const r = rig({ service: control(() => starts[n++]!.promise), now: () => new Date(ms) });
+    r.repair.observe(serviceDown());
+    await tick();
+    r.repair.observe(serviceUp());
+    ms += 60_000;
+    r.repair.observe(serviceDown());
+    await tick();
+    expect(n).toBe(2);
+    starts[0]!.reject(new Error("first"));
+    await tick();
+    expect(saved().cleanup).toBe(true);
+    starts[1]!.reject(new Error("second"));
+    await r.clock.run(r.repair.idle());
+    expect(saved().cleanup).toBeUndefined();
+  });
+
+  it("stays when an earlier clean-up ends during the start", async () => {
+    writeFileSync(join(dir, PERIODS_FILE), JSON.stringify(marked));
+    const list = deferred<StaleRun[]>();
+    const start = deferred<string>();
+    const r = rig({ service: control(() => start.promise), staleRuns: () => list.promise });
+    r.repair.observe(serviceUp());
+    await tick();
+    r.repair.observe(serviceDown());
+    await tick();
+    list.resolve([]);
+    await tick();
+    expect(r.logs.join("\n")).toContain("the clean-up of stale run containers is done");
+    expect(saved().cleanup).toBe(true);
+    start.reject(new Error("no"));
+    await r.clock.run(r.repair.idle());
+    expect(saved().cleanup).toBeUndefined();
+  });
+});
+
+describe("an outage that lasts", () => {
+  it("is told once, also after more than 300 newer alerts and a restart", async () => {
+    const first = rig();
+    await look(first, [entry("disk", "down")]);
+    expect(first.sent).toHaveLength(1);
+    const many = Array.from({ length: 305 }, (_, i) => ({ key: `k${i}`, kind: "rollback" as const, title: "t", text: "x" }));
+    claimAlerts(alertsFile(dir), many, new Date(first.clock.now().getTime() + 60_000));
+    const second = rig();
+    await look(second, [entry("disk", "down")]);
+    expect(second.sent).toEqual([]);
   });
 });
 

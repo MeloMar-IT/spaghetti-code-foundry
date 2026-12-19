@@ -11,7 +11,10 @@ export const alertsFile = (dir: string): string => join(dir, ALERTS_FILE);
 /** A target is far out of budget when it used at least this many times what its objective allows (and at least 2 bad events). */
 export const FAR_FACTOR = 2;
 export const FAR_MIN_USED = 2;
-/** The newest alerts that are remembered; an incident older than that is long over. */
+/**
+ * The newest alerts that are remembered; an incident older than that is long over. Dependency keys do not count and are never
+ * dropped for being old (#1611): an outage can stay open for any time. A newer period of the same dependency replaces its key.
+ */
 export const MAX_REMEMBERED = 300;
 
 export type AlertKind = "rollback" | "no-answer" | "red-main" | "budget" | "dependency";
@@ -111,12 +114,17 @@ export function readAlerts(file: string): AlertRecord {
   }
 }
 
+/** `dependency|<id>|` for the key of a dependency alert: what the keys of all its down periods start with. */
+const dependencyGroup = (key: string): string | undefined => (key.startsWith("dependency|") ? key.slice(0, key.lastIndexOf("|") + 1) : undefined);
+
 function saveAlerts(file: string, rec: AlertRecord): void {
-  const newest = Object.entries(rec.sent).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, MAX_REMEMBERED);
+  const entries = Object.entries(rec.sent);
+  const others = entries.filter(([k]) => !dependencyGroup(k)).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, MAX_REMEMBERED);
+  const kept = [...entries.filter(([k]) => dependencyGroup(k)), ...others];
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify({ version: 1, sent: Object.fromEntries(newest) }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ version: 1, sent: Object.fromEntries(kept) }), { mode: 0o600 });
     renameSync(tmp, file);
   } catch (e) {
     rmSync(tmp, { force: true });
@@ -137,7 +145,12 @@ export function claimAlerts(file: string, alerts: readonly Alert[], now: Date): 
       fresh.push(a);
     }
     if (!fresh.length) return [];
-    for (const a of fresh) rec.sent[a.key] = now.toISOString();
+    for (const a of fresh) {
+      // the period that ended is never claimed again: its key can go. Not by time, which a changed clock would get wrong.
+      const group = dependencyGroup(a.key);
+      if (group) for (const k of Object.keys(rec.sent)) if (k.startsWith(group)) delete rec.sent[k];
+      rec.sent[a.key] = now.toISOString();
+    }
     saveAlerts(file, rec);
     return fresh;
   } catch {

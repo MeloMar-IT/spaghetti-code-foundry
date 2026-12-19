@@ -3,12 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { attemptLine, attemptsFile, attemptsOf, changedFiles, fixCommitsOf, triedBeforeLines, withChanged, type Attempt } from "../src/monitor/attempts.js";
+import { attemptLine, attemptsFile, attemptsOf, changedFiles, fixCommitsOf, lostFixCommits, recoverEarlierCommits, triedBeforeLines, withChanged, withEarlierCommits, type Attempt } from "../src/monitor/attempts.js";
 import { keepEarlier } from "../src/monitor/breaker.js";
 import { joinStory } from "../src/monitor/cause.js";
 import type { Names } from "../src/monitor/clean.js";
 import { forgetFix } from "../src/monitor/fix.js";
-import { loadFindings, saveFindings, type Finding } from "../src/monitor/findings.js";
+import { loadFindings, saveFindings, type EarlierStory, type Finding } from "../src/monitor/findings.js";
 
 const TARGET = "acme/app";
 const SHA = "a".repeat(40);
@@ -164,6 +164,79 @@ describe("the fix commits of a finding (#1430)", () => {
     expect(x!.earlier![1]).toBe(hit.earlier![1]);
     expect(x!.earlier![2]).toBe(hit.earlier![2]);
     expect(y).toBe(miss);
+  });
+});
+
+describe("lost fix commits of earlier stories (#1616)", () => {
+  const earlier = (issue: number, over: Partial<EarlierStory> = {}): EarlierStory => ({
+    repo: TARGET, issue, url: `https://github.com/${TARGET}/issues/${issue}`, closedAt: "2026-12-02T00:00:00.000Z", ...over,
+  });
+  const finding = (list: EarlierStory[]): Finding => ({
+    detector: "restart-loop", fingerprint: "restart-loop|a", severity: "critical", summary: "s", about: "foundry",
+    evidence: { counts: { runs: 2 } }, firstSeen: "2026-12-01T00:00:00.000Z", lastSeen: "2026-12-01T00:00:00.000Z",
+    count: 1, gone: false, streak: 1, earlier: list,
+  });
+  const other = "b".repeat(40);
+
+  it("lists only closed stories of the target with neither a commit nor files", () => {
+    const list = [
+      earlier(1), earlier(2, { repo: "other/app" }), earlier(3, { closedAt: undefined }),
+      earlier(4, { fixCommit: SHA }), earlier(5, { changed: [] }), earlier(6, { repo: TARGET.toUpperCase() }),
+    ];
+    expect(lostFixCommits(list, TARGET).map((e) => e.issue)).toEqual([1, 6]);
+    expect(lostFixCommits([], TARGET)).toEqual([]);
+  });
+
+  it("sets the recovered commit and keeps every other entry as it is", () => {
+    const f = finding([earlier(1), earlier(2, { fixCommit: SHA }), earlier(1, { repo: "other/app" }), earlier(3, { changed: ["src/a.ts"] })]);
+    const out = withEarlierCommits(f, new Map([[1, other], [2, other], [3, other]]), TARGET);
+    expect(out.earlier![0]).toMatchObject({ issue: 1, fixCommit: other });
+    for (const i of [1, 2, 3]) expect(out.earlier![i]).toBe(f.earlier![i]);
+  });
+
+  it("gives the same finding when there is nothing to set, also for a text that is no commit", () => {
+    const f = finding([earlier(1)]);
+    expect(withEarlierCommits(f, new Map(), TARGET)).toBe(f);
+    expect(withEarlierCommits(f, new Map([[2, SHA]]), TARGET)).toBe(f);
+    expect(withEarlierCommits(f, new Map([[1, "main"]]), TARGET)).toBe(f);
+  });
+
+  describe("recoverEarlierCommits", () => {
+    /** A fake loader: every run gives `commit` unless the run is in `none`. Records the runs it was asked for. */
+    const fake = (commit: string | undefined) => {
+      const loaded: string[] = [];
+      const load = (dir: string) => {
+        loaded.push(dir);
+        return commit;
+      };
+      return { loaded, load };
+    };
+    const opts = (limit = 10) => ({ limit, yieldEvery: 25, pause: async () => undefined });
+    const runsOf = (e: EarlierStory) => [`run-${e.issue}-new`, `run-${e.issue}-old`];
+
+    it("reads one run per story, once when findings share it, and sets the commit on both", async () => {
+      const { loaded, load } = fake(other);
+      const out = await recoverEarlierCommits([finding([earlier(101)]), finding([earlier(101)])], TARGET, runsOf, load, opts());
+      expect(loaded).toEqual(["run-101-new"]);
+      expect(out.map((f) => f.earlier![0])).toEqual([{ ...earlier(101), fixCommit: other }, { ...earlier(101), fixCommit: other }]);
+    });
+
+    it("reads at most the limit of runs per call, and skips a story without a run", async () => {
+      const { loaded, load } = fake(undefined);
+      const list = Array.from({ length: 12 }, (_, i) => earlier(401 + i));
+      const noRun = (e: EarlierStory) => (e.issue === 401 ? [] : runsOf(e));
+      await recoverEarlierCommits([finding(list)], TARGET, noRun, load, opts(10));
+      expect(loaded).toHaveLength(10);
+      expect(loaded).not.toContain("run-401-new");
+    });
+
+    it("returns the same findings when nothing is recovered, and never reads a story that has its commit", async () => {
+      const { loaded, load } = fake(undefined);
+      const f = finding([earlier(1), earlier(2, { fixCommit: SHA })]);
+      const out = await recoverEarlierCommits([f], TARGET, runsOf, load, opts());
+      expect(out[0]).toBe(f);
+      expect(loaded).toEqual(["run-1-new"]);
+    });
   });
 });
 

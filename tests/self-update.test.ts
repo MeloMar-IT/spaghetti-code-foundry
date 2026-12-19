@@ -299,20 +299,22 @@ describe("self-update: going back", () => {
     writeFileSync(join(f.root, "child.mjs"), `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(marker)}, "x"); setInterval(() => {}, 1000);\n`);
     const p = { from: "a".repeat(40), to: "b".repeat(40), phase: "installed" as const };
     let cleared = false;
-    const t0 = Date.now();
     const calls: string[] = [];
+    const starts = () => (existsSync(marker) ? readFileSync(marker, "utf8").length : 0);
     const g: StartGuard = {
-      pending: () => {
-        const r = cleared ? undefined : p;
-        if (Date.now() >= t0 + 150) cleared = true; // answers on the deciding tick, gone right after
-        return r;
+      pending: () => (cleared ? undefined : p),
+      // asked on the deciding tick: the record is gone right after. No verdict before the server has started (a busy machine).
+      claimTimeout: () => {
+        if (starts() === 0) return false;
+        cleared = true;
+        return true;
       },
       rollBack: async (why) => { calls.push(why); return true; },
       healthMs: 150, pollMs: 20,
     };
     let settled = false;
     const done = supervise(join(f.root, "child.mjs"), [], () => {}, g).then((c) => { settled = true; return c; });
-    await until(() => calls.length === 1 && existsSync(marker) && readFileSync(marker, "utf8").length === 2);
+    await until(() => calls.length === 1 && starts() === 2, 30_000);
     await sleep(200);
     expect(calls).toEqual(["timeout"]);
     expect(settled).toBe(false);

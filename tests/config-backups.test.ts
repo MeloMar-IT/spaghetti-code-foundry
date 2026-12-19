@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CONFIG_PATH, readConfigText } from "../src/config.js";
+import { CONFIG_PATH, readConfigText, writeConfigFile } from "../src/config.js";
 import type { Redactor } from "../src/credentials/redact.js";
 import {
   CONFIG_BACKUPS_MAX, ConfigMovedError, configBackupsPath, configChangesToKeep, isConfigBackupError, listConfigBackups, planConfigUndo, shownConfigBackups, storedKeysOfUndo,
@@ -65,6 +65,24 @@ describe("configChangesToKeep", () => {
 });
 
 describe("writing with a backup", () => {
+  it("keeps the backup of a change that replaced the file but could not be confirmed on disk", () => {
+    let durable: boolean | undefined;
+    const syncDir = () => {
+      throw Object.assign(new Error("io"), { code: "EIO" });
+    };
+    change({ concurrency: 1 }, { concurrency: 2 }, {
+      nextText: "after\n",
+      write: () => {
+        durable = writeConfigFile(CONFIG_PATH(), "after\n", { syncDir });
+      },
+    });
+    expect(durable).toBe(false);
+    expect(readFileSync(CONFIG_PATH(), "utf8")).toBe("after\n");
+    const [b] = listConfigBackups();
+    expect(b).toMatchObject({ changes: [{ path: ["concurrency"], before: 1, after: 2 }] });
+    expect(b!.pending).toBeUndefined();
+  });
+
   it("keeps who, why and the values, in a file of mode 0600", () => {
     change({ concurrency: 1 }, { concurrency: 2 }, { meta: { by: "u1", reason: "  slower\nfake-stored-value ", redactor } });
     const [b] = listConfigBackups();

@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { namedWordIn, type Names } from "./clean.js";
-import type { Finding, StoryAttempt } from "./findings.js";
+import type { EarlierStory, Finding, StoryAttempt } from "./findings.js";
 import { MAX_TRIES } from "./fix.js";
 import { plain } from "./story.js";
 
@@ -102,6 +102,66 @@ export function withChanged(findings: Finding[], files: ReadonlyMap<string, stri
     if (report === f.report && sameEarlier) return f;
     return { ...f, ...(report ? { report } : {}), ...(earlier ? { earlier } : {}) };
   });
+}
+
+/**
+ * The closed earlier stories in the target with neither a fix commit nor the changed files (#1616): an older version dropped
+ * `fixCommit` when it saved the findings before the files were read.
+ */
+export function lostFixCommits(earlier: readonly EarlierStory[], target: string): EarlierStory[] {
+  return earlier.filter((e) => same(e.repo, target) && !!e.closedAt && !e.fixCommit && e.changed === undefined);
+}
+
+/** Options of recoverEarlierCommits: the read cap per check, and how often to yield to other work. */
+export interface RecoverOptions {
+  limit: number;
+  yieldEvery: number;
+  pause: () => Promise<void>;
+}
+
+/**
+ * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616). For each lost story, the first of its
+ * candidate run folders (newest first, already without "none") is read with `load`; a story shared by findings is read once.
+ * At most `limit` runs are read per call. Returns the findings with the recovered commits set.
+ */
+export async function recoverEarlierCommits(
+  findings: Finding[],
+  target: string,
+  candidates: (e: EarlierStory) => readonly string[],
+  load: (dirName: string) => string | undefined,
+  opts: RecoverOptions,
+): Promise<Finding[]> {
+  const commits = new Map<number, string>();
+  const seen = new Set<number>();
+  let loads = 0;
+  for (const e of findings.flatMap((f) => lostFixCommits(f.earlier ?? [], target))) {
+    if (loads >= opts.limit) break;
+    if (seen.has(e.issue)) continue;
+    seen.add(e.issue);
+    const dirName = candidates(e)[0];
+    if (dirName === undefined) continue;
+    if (loads > 0 && loads % opts.yieldEvery === 0) await opts.pause();
+    loads++;
+    const commit = load(dirName);
+    if (commit) commits.set(e.issue, commit);
+  }
+  return commits.size ? findings.map((f) => withEarlierCommits(f, commits, target)) : findings;
+}
+
+/**
+ * Sets the recovered fix commit (by issue number) on the earlier stories that lost it. A finding with nothing to set is the
+ * same object, and so is an earlier story that did not change.
+ */
+export function withEarlierCommits(f: Finding, commits: ReadonlyMap<number, string>, target: string): Finding {
+  const lost = new Set(lostFixCommits(f.earlier ?? [], target));
+  let changed = false;
+  const earlier = f.earlier?.map((e) => {
+    const commit = lost.has(e) ? commits.get(e.issue) : undefined;
+    if (!commit || !COMMIT.test(commit)) return e;
+    changed = true;
+    return { ...e, fixCommit: commit };
+  });
+  return changed ? { ...f, earlier } : f;
 }
 
 const CLOCK_TEXT: Record<string, string> = {

@@ -1,11 +1,13 @@
 // What the Foundry repairs by itself when a dependency of runs is down (#1599), and the one notice for each time one goes
 // down. The repair list is fixed: start the installed container service, wait a bounded time and check again, then stop the
 // Foundry's own stale run containers. Docker is never started. Nothing here throws into the health check.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+// The clean-up is saved as unfinished (#1611): later checks go on with it in batches, also after a restart.
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { containersDaemonInstalled, startContainersDaemon } from "../containers/daemon.js";
-import { removeRunContainerFolder, type ContainerClient } from "../containers/run-steps.js";
+import { hasRunContainerFolder, removeRunContainerFolder, type ContainerClient } from "../containers/run-steps.js";
 import { RunHeldError, RunStateBusyError, takeRunDriver, type RunDriver } from "../engine/run-driver.js";
+import type { RunIndex } from "../engine/run-index.js";
 import { loadRun, type RunBrief, type RunStatus } from "../engine/state.js";
 import { dependencyAlert, type Alert, type RepairOutcome } from "../reliability/alerts.js";
 import { macHost, replaceFile, type ServiceHost } from "../service.js";
@@ -14,8 +16,12 @@ import type { DependencyEntry, DependencyId, DependencyState } from "./dependenc
 /** The longest the repair waits for a started service, in elapsed time: longer than one health request (35 s). */
 export const REPAIR_WAIT_MS = 40_000;
 export const REPAIR_POLL_MS = 2_000;
-/** The most stale run containers one repair stops. */
+/** The most stale run containers one batch of the clean-up stops. */
 export const STALE_MAX = 20;
+/** The longest the clean-up waits for the list of stale runs; a longer wait is tried again later (#1611). */
+export const LIST_WAIT_MS = 30_000;
+/** The least wait before the clean-up tries again what it had to leave, or a failed listing. */
+export const CLEANUP_RETRY_MS = 5 * 60_000;
 export const PERIODS_FILE = "dependency-notices.json";
 
 /** `stopped` and `waiting` runs may hold a kept step (#1467): they are never stale. */
@@ -45,9 +51,12 @@ export interface RepairOptions {
   containersOn: () => boolean;
   /** Asks the container service again; its state now. */
   recheck: () => Promise<DependencyState | undefined>;
-  staleRuns: () => Promise<StaleRun[]>;
+  /** The next stale runs, without those in `skip`. Rejects when the list would not be complete. */
+  staleRuns: (skip: ReadonlySet<string>) => Promise<StaleRun[]>;
   busy: (runId: string) => boolean;
   client: () => ContainerClient;
+  /** Removes the exchange folders of a run; only tests change it. */
+  removeFolders?: (runDir: string) => void;
   notify: (alerts: Alert[]) => Promise<unknown>;
   log: (line: string) => void;
   now?: () => Date;
@@ -66,18 +75,27 @@ export function containerServiceControl(o: { env: NodeJS.ProcessEnv; host?: Serv
   };
 }
 
-const hasContainerFolder = (runDir: string): boolean => existsSync(join(runDir, "container"));
-
-/** Runs that are over, are not active and still have a container folder. */
-export function staleRunContainers(briefs: readonly RunBrief[], o: { busy: (runId: string) => boolean; hasFolder?: (runDir: string) => boolean; max?: number }): StaleRun[] {
-  const hasFolder = o.hasFolder ?? hasContainerFolder;
+/** Runs that are over and still have a container folder (`container` or `container-github`). A busy one is listed too: the clean-up leaves it for later. */
+export function staleRunContainers(briefs: readonly RunBrief[], o: { skip?: ReadonlySet<string>; hasFolder?: (runDir: string) => boolean; max?: number }): StaleRun[] {
+  const hasFolder = o.hasFolder ?? hasRunContainerFolder;
   const found: StaleRun[] = [];
   for (const b of briefs) {
     if (found.length >= (o.max ?? STALE_MAX)) break;
-    if (!STALE_STATUS.has(b.status) || o.busy(b.runId) || !hasFolder(b.runDir)) continue;
+    if (!STALE_STATUS.has(b.status) || o.skip?.has(b.runId) || !hasFolder(b.runDir)) continue;
     found.push({ runId: b.runId, dirName: b.dirName, runDir: b.runDir });
   }
   return found;
+}
+
+/** The stale runs of the run index. An index that is not complete rejects: a short list would end the clean-up too early. */
+export async function indexedStaleRuns(index: Pick<RunIndex, "whenReady" | "ready" | "readAll" | "unreadRuns" | "briefs">, skip: ReadonlySet<string>): Promise<StaleRun[]> {
+  await index.whenReady();
+  if (!index.ready) throw new Error("the run index is not complete yet");
+  if (!index.readAll) {
+    const first = index.unreadRuns[0];
+    throw new Error(`${first ? `the run file of run ${first}` : "a run file"} could not be read, so the list is not complete`);
+  }
+  return staleRunContainers(index.briefs(), { skip });
 }
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e)).split("\n")[0] ?? "";
@@ -97,7 +115,12 @@ const pause = (ms: number, signal: AbortSignal): Promise<void> =>
 /** What the repair of one down period came to; `did` is unset while it runs and when the service came back. */
 interface Attempt {
   did?: RepairOutcome;
+  /** This attempt counts in `starting`. */
+  marked?: boolean;
 }
+
+/** `gone`: not stale any more. `later`: still to do. */
+type CleanResult = "stopped" | "gone" | "later";
 
 export class DependencyRepair {
   /** Since when each dependency is down. Loaded at the first look. */
@@ -109,6 +132,17 @@ export class DependencyRepair {
   private readonly closing = new AbortController();
   /** The newest entry of each dependency: a full check and a container check each bring only some of them. */
   private readonly last = new Map<DependencyId, DependencyEntry>();
+  /** A repair brought the service back and stale run containers may be left. Saved with the periods. */
+  private cleanupPending = false;
+  /** Starts of the service without a result yet: the clean-up is saved for them too, so a restart keeps it (#1624). */
+  private starting = 0;
+  /** Runs found to be no longer stale. */
+  private readonly settled = new Set<string>();
+  /** Runs left for the next round: each round tries every stale run once, so one that stays cannot block the others. */
+  private readonly deferred = new Set<string>();
+  /** The batch that runs now. */
+  private cleaning?: Promise<void>;
+  private cleanupAfter = 0;
 
   constructor(private readonly o: RepairOptions) {}
 
@@ -125,14 +159,15 @@ export class DependencyRepair {
         if (e.id === "container-service") this.repairOrTell(e, since);
         else this.tell(e, since);
       }
+      this.resumeCleanup(entries);
     } catch (e) {
       this.line(`✘ the self-repair could not look at the health check: ${message(e)}`);
     }
   }
 
-  /** A down period is open: a check is worth making to see it end. */
+  /** A down period or a clean-up is open: a check is worth making to see it end. */
   hasOpen(): boolean {
-    return (this.periods?.size ?? 0) > 0;
+    return (this.periods?.size ?? 0) > 0 || this.cleanupPending;
   }
 
   /** Waits for the repairs that are running. */
@@ -163,6 +198,7 @@ export class DependencyRepair {
     try {
       const j: unknown = JSON.parse(readFileSync(this.o.periodsFile, "utf8"));
       const open = typeof j === "object" && j !== null && "version" in j && j.version === 1 && "open" in j ? j.open : undefined;
+      this.cleanupPending = open !== undefined && typeof j === "object" && j !== null && "cleanup" in j && j.cleanup === true;
       if (typeof open === "object" && open !== null) {
         for (const [k, v] of Object.entries(open)) {
           const id = IDS.find((i) => i === k);
@@ -195,11 +231,11 @@ export class DependencyRepair {
   private save(periods: ReadonlyMap<DependencyId, string>): void {
     try {
       mkdirSync(dirname(this.o.periodsFile), { recursive: true });
-      replaceFile(this.o.periodsFile, JSON.stringify({ version: 1, open: Object.fromEntries(periods) }));
+      replaceFile(this.o.periodsFile, JSON.stringify({ version: 1, open: Object.fromEntries(periods), ...(this.cleanupPending || this.starting > 0 ? { cleanup: true } : {}) }));
       this.unsaved = false;
     } catch (e) {
       this.unsaved = true;
-      this.line(`✘ ${PERIODS_FILE} could not be written, so no notice is sent yet: ${message(e)}`);
+      this.line(`✘ ${PERIODS_FILE} could not be written, so no notice is sent, no service started and no run container stopped yet: ${message(e)}`);
     }
   }
 
@@ -229,7 +265,11 @@ export class DependencyRepair {
     }
     const attempt: Attempt = {};
     this.attempts.set(since, attempt);
-    const run = this.repair(since, attempt);
+    this.keep(this.repair(since, attempt));
+  }
+
+  /** Lets idle() wait for it. */
+  private keep(run: Promise<void>): void {
     this.running.add(run);
     void run.finally(() => this.running.delete(run));
   }
@@ -239,23 +279,46 @@ export class DependencyRepair {
     try {
       // the caller of observe goes on first
       await Promise.resolve();
-      const did = await this.startAndWait();
+      const did = await this.startAndWait(attempt);
+      // closed: the saved mark stays for the next server
       if (this.closing.signal.aborted) return;
-      if (did === "back") {
-        this.line("✔ the run container service answers again");
-        await this.cleanStale();
+      if (did === "unsaved") {
+        // nothing was started: the next check tries again
+        this.attempts.delete(since);
         return;
       }
+      if (did === "back") {
+        this.line("✔ the run container service answers again");
+        this.cleanupPending = true;
+        this.deferred.clear();
+        this.cleanupAfter = 0;
+        this.unmark(attempt);
+        this.save(this.load());
+        await this.clean();
+        return;
+      }
+      if (this.unmark(attempt)) this.save(this.load());
       attempt.did = did;
       const entry = this.last.get("container-service");
       // a period that ended meanwhile is not told any more
       if (entry && this.periods?.get("container-service") === since) this.tell(entry, since, did);
     } catch (e) {
       this.line(`✘ the repair of the run container service failed: ${message(e)}`);
+    } finally {
+      // in memory only: after a close the file keeps the mark
+      this.unmark(attempt);
     }
   }
 
-  private async startAndWait(): Promise<RepairOutcome | "back"> {
+  private unmark(attempt: Attempt): boolean {
+    if (!attempt.marked) return false;
+    attempt.marked = false;
+    this.starting--;
+    return true;
+  }
+
+  /** `unsaved`: the clean-up could not be saved, so the service was not started. */
+  private async startAndWait(attempt: Attempt): Promise<RepairOutcome | "back" | "unsaved"> {
     const { service } = this.o;
     const { signal } = this.closing;
     if (service.remote) {
@@ -267,6 +330,13 @@ export class DependencyRepair {
       return "not-installed";
     }
     if (signal.aborted) return "start-failed";
+    this.starting++;
+    attempt.marked = true;
+    this.save(this.load());
+    if (this.unsaved) {
+      this.line("the run container service is not started before the clean-up is saved");
+      return "unsaved";
+    }
     this.line("starting the installed run container service");
     try {
       this.line(`ran: ${await service.start(signal)}`);
@@ -313,42 +383,115 @@ export class DependencyRepair {
     }
   }
 
-  private async cleanStale(): Promise<void> {
-    const runs = await this.o.staleRuns();
-    for (const run of runs.slice(0, STALE_MAX)) {
-      if (this.closing.signal.aborted) return;
+  /** Goes on with a clean-up that is not done, also one saved before a restart. */
+  private resumeCleanup(entries: readonly DependencyEntry[]): void {
+    if (!this.cleanupPending || this.unsaved || this.cleaning || this.closing.signal.aborted) return;
+    if (!this.o.containersOn() || !entries.some((e) => e.id === "container-service" && e.state === "ok")) return;
+    // a wait longer than the retry wait means the clock was set back: do not wait that out
+    const wait = this.cleanupAfter - this.now().getTime();
+    if (wait > 0 && wait <= CLEANUP_RETRY_MS) return;
+    this.keep(this.clean());
+  }
+
+  /** One batch at a time. */
+  private clean(): Promise<void> {
+    this.cleaning ??= this.cleanBatch().finally(() => {
+      this.cleaning = undefined;
+    });
+    return this.cleaning;
+  }
+
+  /** Stops at most STALE_MAX stale run containers; ends the clean-up when a round leaves none. Never rejects. */
+  private async cleanBatch(): Promise<void> {
+    // the caller goes on first
+    await Promise.resolve();
+    const { signal } = this.closing;
+    // without the saved mark a restart would forget what is left
+    if (signal.aborted || this.unsaved) return;
+    let listed: StaleRun[] | undefined;
+    try {
+      listed = await this.listWithin(new Set([...this.settled, ...this.deferred]));
+    } catch (e) {
+      this.line(`✘ the stale run containers could not be listed: ${message(e)}`);
+      this.cleanupAfter = this.now().getTime() + CLEANUP_RETRY_MS;
+      return;
+    }
+    if (signal.aborted) return;
+    if (!listed) {
+      this.line(`✘ the stale run containers were not listed in ${LIST_WAIT_MS / 1000} s`);
+      this.cleanupAfter = this.now().getTime() + CLEANUP_RETRY_MS;
+      return;
+    }
+    const open = listed.filter((run) => !this.settled.has(run.runId) && !this.deferred.has(run.runId));
+    for (const run of open.slice(0, STALE_MAX)) {
+      if (signal.aborted) return;
+      let result: CleanResult = "later";
       try {
-        await this.cleanOne(run);
+        result = await this.cleanOne(run);
       } catch (e) {
         this.line(`✘ the run container of run ${run.dirName} could not be cleaned up: ${message(e)}`);
       }
+      if (result === "later") this.deferred.add(run.runId);
+      else if (result === "gone") this.settled.add(run.runId);
+    }
+    // a full batch: there may be more, for the next check
+    if (signal.aborted || open.length >= STALE_MAX) return;
+    if (this.deferred.size) {
+      this.deferred.clear();
+      this.cleanupAfter = this.now().getTime() + CLEANUP_RETRY_MS;
+      return;
+    }
+    this.cleanupPending = false;
+    this.settled.clear();
+    this.save(this.load());
+    this.line("✔ the clean-up of stale run containers is done");
+  }
+
+  /** The stale runs, or undefined when the list is not there in time or the repair closes first. Never waits longer. */
+  private async listWithin(skip: ReadonlySet<string>): Promise<StaleRun[] | undefined> {
+    const { signal } = this.closing;
+    // ends the limit's timer: on an answer and on close (the same way as recheckWithin)
+    const done = new AbortController();
+    const end = (): void => done.abort();
+    signal.addEventListener("abort", end, { once: true });
+    const limit = (this.o.sleep ?? pause)(LIST_WAIT_MS, done.signal).then(() => undefined);
+    try {
+      return await Promise.race([this.o.staleRuns(skip), limit]);
+    } finally {
+      signal.removeEventListener("abort", end);
+      end();
     }
   }
 
   /** Stops the container of one ended run while holding its driver lock, so no resume starts in between. */
-  private async cleanOne(run: StaleRun): Promise<void> {
-    if (this.o.busy(run.runId)) return;
+  private async cleanOne(run: StaleRun): Promise<CleanResult> {
+    if (this.o.busy(run.runId)) return "later";
     let driver: RunDriver;
     try {
       driver = takeRunDriver(run.runDir, 0);
     } catch (e) {
       if (!(e instanceof RunHeldError || e instanceof RunStateBusyError)) throw e;
       this.line(`the run container of run ${run.dirName} is left: ${message(e)}`);
-      return;
+      return "later";
     }
     try {
-      if (this.o.busy(run.runId)) return;
+      if (this.o.busy(run.runId)) return "later";
       const s = loadRun(this.o.runsDir, run.dirName);
-      if (!s || !STALE_STATUS.has(s.status) || s.containerStep || !hasContainerFolder(run.runDir)) return;
+      if (!s || !STALE_STATUS.has(s.status) || s.containerStep || !hasRunContainerFolder(run.runDir)) return "gone";
       const { signal } = this.closing;
       const r = await this.o.client().request({ op: "stop", runId: run.runId }, { signal });
-      if (signal.aborted) return;
+      if (signal.aborted) return "later";
       if (!r.ok) {
         this.line(`✘ the stale run container of run ${run.dirName} could not be stopped: ${r.error}`);
-        return;
+        return "later";
       }
-      removeRunContainerFolder(run.runDir);
+      (this.o.removeFolders ?? removeRunContainerFolder)(run.runDir);
+      if (hasRunContainerFolder(run.runDir)) {
+        this.line(`✘ the container folders of run ${run.dirName} are still there`);
+        return "later";
+      }
       this.line(`removed the stale run container of run ${run.dirName}`);
+      return "stopped";
     } finally {
       driver.release(0);
     }

@@ -185,6 +185,12 @@ export class DependencyHealth {
     return isOn(this.o.checks) ? this.why : undefined;
   }
 
+  /** Run containers are on and the last answer said that both the container service and Docker are ok. */
+  containersUp(): boolean {
+    const ok = (id: DependencyId) => this.containers.some((e) => e.id === id && e.state === "ok");
+    return isOn(this.o.checks) && ok("container-service") && ok("docker");
+  }
+
   /** The reason is Docker: the container service itself answers. */
   dockerDown(): boolean {
     return !!this.containersDown() && this.containers.some((e) => e.id === "docker" && e.state === "down");

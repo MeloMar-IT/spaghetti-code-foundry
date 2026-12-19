@@ -15,6 +15,7 @@ import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
+import { beginResetMailLocked, dropOtherResetMailsLocked } from "./reset-mails.js";
 import { passwordFingerprint, readResetLinks, writeResetLinks, type ResetLink } from "./reset-links.js";
 
 export type UserErrorCode = "bad-name" | "bad-email" | "bad-password" | "email-taken" | "admin-exists" | "not-found" | "last-admin" | "bad-role" | "has-password" | "wrong-password" | "no-password" | "bad-limits" | "provider-account" | "service-account" | "name-taken" | "bad-answer" | "blocked" | "break-glass" | "changed";
@@ -418,6 +419,23 @@ export interface LinkResult {
   token: string;
   /** When the link ends (ISO time). */
   expires: string;
+  /** With `mailPending`: false when the token could not be kept for a restart. */
+  mailKept?: boolean;
+}
+
+/** The reset link `linkId` of this account, while it is live: see reset-links.ts (#1374). */
+function liveResetLink(u: User, links: ResetLink[], linkId: string, now: number): ResetLink | undefined {
+  if (u.passwordHash === undefined || u.breakGlass === true || u.status !== "active") return undefined;
+  const fingerprint = passwordFingerprint(u.passwordHash);
+  return links.find((l) => l.userId === u.id && l.id === linkId && Date.parse(l.expires) > now && l.email === u.email && l.passwordFingerprint === fingerprint);
+}
+
+/** The address a reset link may still be mailed to; undefined when the link is no longer live. Takes no lock. */
+export function liveResetEmail(userId: string, linkId: string, now = Date.now()): string | undefined {
+  const u = read().users.find((o) => o.id === userId);
+  // only a local account of a person gets reset mail
+  if (!u || u.kind === "service" || u.source === "provider") return undefined;
+  return liveResetLink(u, readResetLinks(), linkId, now)?.email;
 }
 
 function makeLink(now = Date.now()): { token: string; link: { id: string; expires: string } } {
@@ -462,7 +480,7 @@ function dropResetLinksLocked(userId: string, stored?: ResetLink[]): void {
 }
 
 /** Replaces the link of an account that has no password. The old link is dead. */
-export async function newPasswordLink(id: string, opts: ChangeOptions & { keepPassword?: boolean; expectEmail?: string } = {}): Promise<LinkResult> {
+export async function newPasswordLink(id: string, opts: ChangeOptions & { keepPassword?: boolean; expectEmail?: string; mailPending?: boolean } = {}): Promise<LinkResult> {
   const { token, link } = makeLink();
   if (opts.keepPassword) {
     // A reset link (#1374): the password and the sessions stay until the link is used. Every check runs under the lock.
@@ -479,8 +497,11 @@ export async function newPasswordLink(id: string, opts: ChangeOptions & { keepPa
       const now = Date.now();
       const others = readResetLinks().filter((l) => l.userId !== id && Date.parse(l.expires) > now);
       const entry: ResetLink = { userId: id, id: link.id, expires: link.expires, email: u.email, passwordFingerprint: passwordFingerprint(u.passwordHash) };
+      // Before the link is stored: a stop between the two leaves the older link's record in place (#1427).
+      const mailKept = opts.mailPending ? beginResetMailLocked(id, link.id, token) : undefined;
       audited(opts.by, { action: "link", userId: id }, () => writeResetLinks([...others, entry]));
-      return { user: publicUser(u), token, expires: link.expires };
+      if (opts.mailPending) dropOtherResetMailsLocked(id, link.id);
+      return { user: publicUser(u), token, expires: link.expires, ...(mailKept === undefined ? {} : { mailKept }) };
     });
   }
   const user = change(
@@ -527,11 +548,7 @@ export async function redeemPasswordLink(token: string, password: string, now = 
   const linkId = sessionId(token);
   const invite = (u: User) => u.passwordLink?.id === linkId && Date.parse(u.passwordLink.expires) > now && u.status === "active";
   // A reset link (#1374) is live only for the account it was mailed for, unchanged since: see reset-links.ts.
-  const resetOf = (u: User, links: ResetLink[]): ResetLink | undefined => {
-    if (u.passwordHash === undefined || u.breakGlass === true || u.status !== "active") return undefined;
-    const fingerprint = passwordFingerprint(u.passwordHash);
-    return links.find((l) => l.userId === u.id && l.id === linkId && Date.parse(l.expires) > now && l.email === u.email && l.passwordFingerprint === fingerprint);
-  };
+  const resetOf = (u: User, links: ResetLink[]) => liveResetLink(u, links, linkId, now);
   const listed = listUsers();
   const pending = readResetLinks();
   if (!listed.some(invite) && !listed.some((u) => resetOf(u, pending) !== undefined)) return undefined;

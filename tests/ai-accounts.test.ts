@@ -2,7 +2,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AI_ACCOUNTS_MAX, AI_ACCOUNTS_OWNER, AiAccountError, addAiAccount, aiAccountFor, aiAccountIdsOf, aiAccountsPath, readAiAccount, listAiAccounts, removeAiAccount, setAiAccountOf,
@@ -83,6 +83,14 @@ const code = (fn: () => unknown) => {
     return e instanceof AiAccountError ? e.code : `other:${(e as Error).name}`;
   }
   return "none";
+};
+const thrown = (fn: () => unknown): unknown => {
+  try {
+    fn();
+  } catch (e) {
+    return e;
+  }
+  return undefined;
 };
 const text = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
 const audit = () =>
@@ -221,12 +229,40 @@ describe("removing", () => {
     expect(removeAiAccount(c.id).oldKeysLeft).toBeGreaterThan(0);
     kc.fail();
     failWrite.on = true;
-    expect(code(() => removeAiAccount(c.id))).toBe("not-audited");
+    expect(thrown(() => removeAiAccount(c.id))).toMatchObject({ code: "not-audited", oldKeysLeft: 0 });
     failWrite.on = false;
     // the change itself was made: the old key is gone, and a further call finds nothing to do
     expect(oldKeysLeft()).toBe(0);
     expect(code(() => removeAiAccount(c.id))).toBe("not-found");
     expect(audit().filter((l) => l.action === "ai-account-remove" && l.result === "ok")).toHaveLength(1);
+  });
+
+  it("keeps the old keys left when the removal is not in the audit log", () => {
+    const c = claude();
+    kc.fail("delete");
+    failWrite.on = true;
+    const error = thrown(() => removeAiAccount(c.id)) as AiAccountError;
+    expect(error).toBeInstanceOf(AiAccountError);
+    expect(error.code).toBe("not-audited");
+    expect(error.oldKeysLeft).toBeGreaterThan(0);
+    expect(listAiAccounts()).toEqual([]);
+    failWrite.on = false;
+    kc.fail();
+    expect(removeAiAccount(c.id)).toEqual({ oldKeysLeft: 0 });
+    expect(kc.items()).toEqual({});
+    expect(code(() => removeAiAccount(c.id))).toBe("not-found");
+  });
+
+  it("keeps the old keys left when a retry is not in the audit log", () => {
+    const c = claude();
+    // the record is gone, its secret is still stored
+    writeFileSync(aiAccountsPath(), JSON.stringify({ version: 1, accounts: [], assignments: {} }));
+    kc.fail("delete");
+    failWrite.on = true;
+    const error = thrown(() => removeAiAccount(c.id)) as AiAccountError;
+    expect(error.code).toBe("not-audited");
+    expect(error.oldKeysLeft).toBeGreaterThan(0);
+    expect(listCredentials(AI_ACCOUNTS_OWNER)).toEqual([]);
   });
 
   it("does not clean an old key when the log cannot be opened", () => {
@@ -353,7 +389,8 @@ describe("the audit log", () => {
 
   it("says that a change was made when its line cannot be written", () => {
     failWrite.on = true;
-    expect(code(() => claude())).toBe("not-audited");
+    const error = thrown(() => claude()) as AiAccountError;
+    expect([error.code, error.oldKeysLeft]).toEqual(["not-audited", undefined]);
     expect(listAiAccounts()).toMatchObject([{ name: "Team Claude", ready: true }]);
   });
 });
@@ -491,5 +528,18 @@ describe("the accounts of a run (#1378)", () => {
     expect(code(() => readAiAccount(o.id, "claude"))).toBe("unreadable");
     removeCredential(AI_ACCOUNTS_OWNER, o.id);
     expect(code(() => readAiAccount(o.id, "codex"))).toBe("unreadable");
+  });
+
+  it("readAiAccount says busy, without the secret, while another process holds the auth lock", () => {
+    const secret = fakeToken("Lk2");
+    const c = claude("Locked", secret);
+    const lock = join(dirname(aiAccountsPath()), "auth.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "1");
+    try {
+      expect(() => readAiAccount(c.id, "claude")).toThrow(expect.objectContaining({ code: "busy", message: expect.not.stringContaining(secret) }));
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
   });
 });

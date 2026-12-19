@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { isIP } from "node:net";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname,isAbsolute, join, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
@@ -563,16 +563,18 @@ export type ServiceConfig = z.infer<typeof ServiceSchema>;
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
 const roleSpec = z.string().trim().min(1).max(200).optional();
+/** The coder writes files, which an `api:` model (a read-only call, #1628) cannot do. */
+const coderSpec = roleSpec.refine((s) => s?.split(":")[0] !== "api", "writing code through the API is not supported: use api: for the reviewer only");
 
 /** Which agent codes and which reviews, as model specs ("sonnet", "codex:gpt-5"); a repository's entry wins, one role at a time. */
 const RolesSchema = z
   .object({
-    coder: roleSpec,
+    coder: coderSpec,
     reviewer: roleSpec,
     repositories: z
       .record(
         z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case'),
-        z.object({ coder: roleSpec, reviewer: roleSpec }).strict(),
+        z.object({ coder: coderSpec, reviewer: roleSpec }).strict(),
       )
       .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
       .default({}),
@@ -1363,11 +1365,12 @@ export function storedKeysText(text: string, ops: StoredKeyOps, path = CONFIG_PA
   return out;
 }
 
-export function saveConfig(config: unknown, path = CONFIG_PATH()): Config {
+/** `unconfirmed` runs when the change is in the file but may not survive a power cut (see writeConfigFile). */
+export function saveConfig(config: unknown, path = CONFIG_PATH(), unconfirmed?: () => void, io?: ConfigWriteIo): Config {
   const text = readConfigText(path);
   const out = editConfigText(text, config, path);
   if (out.text !== text) {
-    writeConfigFile(path, out.text);
+    if (!writeConfigFile(path, out.text, io)) unconfirmed?.();
   }
   return out.config;
 }
@@ -1377,6 +1380,55 @@ export interface ConfigWriteIo {
   rename?: (from: string, to: string) => void;
   /** As fs.writeSync: writes some of the bytes and returns how many. */
   write?: (fd: number, data: Buffer, offset: number, length: number) => number;
+  lstat?: (path: string) => { isSymbolicLink(): boolean };
+  /** As syncFolder: makes the rename durable. A throw means it is not confirmed. */
+  syncDir?: (dir: string) => void;
+}
+
+/** What a caller shows when the new config.yaml is in place but its folder could not be flushed. */
+export const CONFIG_NOT_DURABLE = "it could not be confirmed on disk: after a power cut the old settings may come back";
+
+/** The file system calls of syncFolder, for its tests. */
+export interface SyncFolderIo {
+  platform: NodeJS.Platform;
+  open: (path: string, flags: "r") => number;
+  fsync: (fd: number) => void;
+  close: (fd: number) => void;
+}
+
+const REAL_FOLDER_IO: SyncFolderIo = { platform: process.platform, open: openSync, fsync: fsyncSync, close: closeSync };
+
+/** Flushes a folder, so that a rename or a new name in it is on disk. Windows cannot open a folder for that. */
+export function syncFolder(dir: string, io: SyncFolderIo = REAL_FOLDER_IO): void {
+  if (io.platform === "win32") return;
+  const fd = io.open(dir, "r");
+  try {
+    io.fsync(fd);
+  } finally {
+    io.close(fd);
+  }
+}
+
+/** `dir`, and when `created` (the first folder mkdir made) is set, each parent up to the one that holds `created`. */
+function foldersToSync(dir: string, created: string | undefined): string[] {
+  const out = [dir];
+  if (created === undefined) return out;
+  const last = dirname(resolve(created));
+  for (let d = resolve(dir); d !== last && dirname(d) !== d; ) {
+    d = dirname(d);
+    out.push(d);
+  }
+  return out;
+}
+
+/** False only for a missing path; any other failure to inspect it is thrown, because a link may be there. */
+function isLink(path: string, lstat: NonNullable<ConfigWriteIo["lstat"]>): boolean {
+  try {
+    return lstat(path).isSymbolicLink();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw e;
+  }
 }
 
 /** Writes every byte: one writeSync may write only a part (a nearly full disk). No progress is a failure, so it cannot hang. */
@@ -1390,11 +1442,15 @@ function writeAll(fd: number, data: Buffer, write: NonNullable<ConfigWriteIo["wr
 }
 
 /**
- * Replaces a config file in one step: a temporary file next to it, flushed, then renamed over it. On any failure the old
- * file stays as it was and the temporary file this call made is removed. An existing file keeps its mode (a new one gets
- * 0600, it can hold secrets); a link stays a link and its target gets the text.
+ * Replaces a config file in one step: a temporary file next to it, flushed, then renamed over it, then its folder is
+ * flushed (not on Windows). A throw means the old file stays as it was; the temporary file this call made is removed. An
+ * existing file keeps its mode (a new one gets 0600, it can hold secrets); a link stays a link and its target gets the
+ * text; a link to a missing file is refused and left as it is.
+ *
+ * Returns false when the new file is in place but a folder flush failed, so it may not survive a power cut. That is not a
+ * throw: callers take a throw to mean that nothing changed.
  */
-export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo): void {
+export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo): boolean {
   let target = path;
   let mode: number | undefined;
   try {
@@ -1402,9 +1458,12 @@ export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo):
     mode = statSync(target).mode & 0o777;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    if (isLink(path, io?.lstat ?? lstatSync)) {
+      throw new Error(`${basename(path)} is a link to a file that does not exist; fix the link or remove it`, { cause: e });
+    }
     target = path; // a missing file is a new one
   }
-  mkdirSync(dirname(target), { recursive: true });
+  const created = mkdirSync(dirname(target), { recursive: true });
   const tmp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
   const fd = openSync(tmp, "wx", 0o600); // fails when the name exists: that file is not ours and stays
   try {
@@ -1420,6 +1479,15 @@ export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo):
     rmSync(tmp, { force: true });
     throw e;
   }
+  let durable = true;
+  for (const dir of foldersToSync(dirname(target), created)) {
+    try {
+      (io?.syncDir ?? syncFolder)(dir);
+    } catch {
+      durable = false; // the file is replaced already; the other folders are still flushed
+    }
+  }
+  return durable;
 }
 
 /** Per-repo settings in <repo>/.claude-factory/config.yaml (e.g. test_cmd). */

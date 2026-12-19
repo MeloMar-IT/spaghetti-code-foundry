@@ -1,5 +1,5 @@
 import { api, configVersion } from "./api.js";
-import { confirmDialog, fieldFor, h, markInvalid, mount, toast } from "./dom.js";
+import { confirmDialog, fieldFor, h, markInvalid, mount, saveToast, unconfirmedWarning, toast } from "./dom.js";
 import { describedSections, generatedSection, hintFor, hinted, startupSection } from "./admin-sections.js";
 import { skillsSection } from "./settings-skills.js";
 import { check, field as f, input, lockReadOnly } from "./fields.js";
@@ -316,9 +316,10 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       pluginCards.restore();
       void mail.refresh(); // on or off follows the saved mail server
       void refreshSharing(); // the Account settings button and the Today item follow the new value
-      saveNote.setAttribute("class", "status ok");
-      mount(saveNote, `Saved at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
-      toast("Settings saved");
+      const unsure = unconfirmedWarning(saved);
+      saveNote.setAttribute("class", unsure ? "status" : "status ok");
+      mount(saveNote, `Saved at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}${unsure ? `. Warning: ${unsure}` : ""}`);
+      saveToast(saved, "Settings saved");
     } catch (e) {
       skills.busy(false);
       const issues = Array.isArray(e.data?.issues) ? e.data.issues : [];

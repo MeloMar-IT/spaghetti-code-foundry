@@ -62,6 +62,25 @@ export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { c
   };
 }
 
+/** Whether this try of `stepId` picks up the step that went on through a restart: it starts no process (#1618). */
+export function keptPickup(engine: { container?: unknown; keptStepId?: string; summary: Pick<RunSummary, "containerStep"> }, stepId: string): boolean {
+  return Boolean(engine.container) && engine.keptStepId === stepId && engine.summary.containerStep?.stepId === stepId;
+}
+
+/** Whether a top-level step ended while the record still names it: the step goes on in the container and nobody collected it (#1618). */
+export function keptStepUncollected(summary: Pick<RunSummary, "containerStep">, stepId: string | null, o: { top: boolean; inContainer: boolean; aborted: boolean }): boolean {
+  return o.top && o.inContainer && !o.aborted && stepId !== null && summary.containerStep?.stepId === stepId;
+}
+
+const MAX_WHY = 200;
+
+export function keptStepWaitsLine(stepId: string, why: string): string {
+  const short = (why.trim().split("\n")[0] ?? "").trim().slice(0, MAX_WHY);
+  return `the step "${stepId}" that went on through the restart could not be picked up (${short}); the run container and the step are kept, resume the run to pick it up`;
+}
+
+export const KEPT_SIGN_IN_LINE = "the step that went on through the restart is picked up with the sign-in it started with";
+
 const REPLAY_CHUNK = 64 * 1024;
 
 /**

@@ -16,7 +16,8 @@ import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
-import { isRefinementRun } from "../auth/run-owner.js";
+import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
+import { aiAccountIdsOf, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { projectDailyBudget as storedProjectBudget } from "../auth/repos.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -43,7 +44,7 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true };
 
 export interface QueuedJob {
   runId: string;
@@ -199,6 +200,8 @@ export interface SchedulerOptions {
   containersRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
+  /** Test hook: the AI accounts of a person (default: aiAccountIdsOf). Must not block. */
+  aiAccountsOf?: (owner: string | undefined) => RunAiAccounts | undefined;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
   /** Called once the finished run has left the active list (after onFinished); errors are ignored. */
   onSettled?: (summary: RunSummary, job: QueuedJob) => void;
@@ -1564,10 +1567,15 @@ export class Scheduler {
       let needs = claudeJobs.get(q.runId);
       if (needs === undefined) {
         try {
-          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
-          else {
+          // Claude steps with a shared AI account (#1378) do not use the Foundry's own sign-in
+          if (q.job.kind === "run") {
+            // the owner as runFlow picks it
+            const owner = q.owner ?? (isRefinementRun(q.source) ? undefined : defaultOwner());
+            needs = !(this.o.aiAccountsOf ?? aiAccountIdsOf)(owner)?.claude
+              && needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
+          } else {
             const run = loadRun(this.o.runsDir, q.runId);
-            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
+            needs = !!run?.flowDef && !run.aiAccounts?.claude && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
           }
         } catch {
           needs = false;
@@ -1599,7 +1607,9 @@ export class Scheduler {
       }
       return containersWhy;
     };
-    const containersHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!containersDown();
+    // The one retry after an outage (#1600) is held like a new run: started during another outage, it would be used up.
+    const needsService = (q: QueuedJob): boolean => q.job.kind === "run" || !!q.job.dependencyRetry;
+    const containersHold = (q: QueuedJob): boolean => needsService(q) && !!containersDown();
     // The last answer is too old to start on: new runs wait, without a named limit, for the check asked here.
     let stale = false;
     try {
@@ -1607,7 +1617,7 @@ export class Scheduler {
     } catch {
       stale = false;
     }
-    const checkWait = (q: QueuedJob): boolean => stale && q.job.kind === "run" && !containersDown();
+    const checkWait = (q: QueuedJob): boolean => stale && needsService(q) && !containersDown();
     if (this.pending.some(checkWait)) this.askContainers();
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
       if (diskHold(q)) return "disk";
@@ -2006,7 +2016,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}) });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.dependencyRetry ? { dependencyRetry: true } : {}) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {

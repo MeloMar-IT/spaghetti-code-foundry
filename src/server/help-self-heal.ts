@@ -11,7 +11,7 @@ import { markLogged, owedRepairs, readActs, recoverActs } from "../help/self-hea
 import { HEAL_WORDS, claimHeal, finishHeal, healAttemptId, healKey, healSpentToday, isKnown, markAuditedLocked, noteHealSpend, readStore, setSince, settleRunning, type HealEntry, type HealOutcome } from "../help/self-heal.js";
 import { spentToday } from "../help/store.js";
 import type { ToolResult, ToolRunner } from "../help/tools.js";
-import { FLOOR_USD, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, questionCostInFlight, type Asker } from "../help/turn.js";
+import { FLOOR_USD, SPEND_NOT_STORED, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, questionCostInFlight, retryQuestionUsage, type Asker } from "../help/turn.js";
 import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "../monitor/detectors.js";
 import { recordRepair, repairRecorded, type RepairInput } from "../monitor/repair-log.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../steps/claude.js";
@@ -219,8 +219,9 @@ export class SelfHeal {
   private async tick(): Promise<void> {
     // first: a result that could not be stored must not be taken for an entry that was left behind
     this.save();
+    retryQuestionUsage();
     // only one investigation runs at a time, so an entry that still says "running" was left behind
-    if (readStore().entries.some((e) => e.result === "running")) settleRunning();
+    if (readStore().entries.some((e) => e.result === "running")) settleRunning(this.now, this.ctx.config().help.self_heal.max_seconds * 1000);
     // the same for an action that was started: it is not known what came of it, and it is never repeated
     this.deliverRepairs(true);
     await this.deliver();
@@ -269,7 +270,7 @@ export class SelfHeal {
       const { per_run_usd: perRunUsd, per_day_usd: perDayUsd } = config.help.self_heal;
       const daily = config.cost_limits && !found.target.free ? config.help.daily_budget_usd : undefined;
       // questions that run now leave nothing: the failure waits for a later look
-      const held = questionCostInFlight();
+      const held = questionCostInFlight(this.now);
       if (daily !== undefined && held > 0 && daily - spentToday({ now: () => this.now }) - healSpentToday(readStore().entries, this.now) - held < FLOOR_USD) return;
       const claim = claimHeal(
         { run: run.runId, step: failure.step, fingerprint: unexplainedFingerprint(run.flow, failure) },
@@ -295,7 +296,8 @@ export class SelfHeal {
     timer.unref();
     let spent = 0;
     let unknown = false;
-    let outcome: Omit<HealOutcome, "costUsd"> = { result: "failed" };
+    let spentAt: string | undefined;
+    let outcome: Omit<HealOutcome, "costUsd" | "spentAt"> = { result: "failed" };
     let answer: CleanAnswer | undefined;
     try {
       const guard: GuardOptions = { patterns: config.help.sensitive_patterns ?? [] };
@@ -329,18 +331,20 @@ export class SelfHeal {
           // what the call may cost is stored before it is made: questions see it, and no call is made unrecorded
           if (!target.free) {
             try {
-              noteHealSpend(key, spent + (caps.maxBudgetUsd ?? 0));
+              noteHealSpend(key, spent + (caps.maxBudgetUsd ?? 0), this.now);
             } catch {
               this.log("the spending of an investigation could not be stored");
-              return { ok: false, output: "", error: "the spending could not be stored" };
+              return { ok: false, output: "", error: SPEND_NOT_STORED };
             }
           }
           const r = await helpModelCall({ config, target, prompt, caps, signal: abort.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
           if (!target.free) {
+            const ended = this.now;
+            spentAt = ended.toISOString();
             if (typeof r.costUsd === "number" && Number.isFinite(r.costUsd)) spent += Math.max(0, r.costUsd);
             else unknown = true;
             try {
-              noteHealSpend(key, unknown ? Math.max(limits.per_run_usd, spent) : spent);
+              noteHealSpend(key, unknown ? Math.max(limits.per_run_usd, spent) : spent, ended);
             } catch {
               // what is stored stays the higher amount of before the call
               this.log("the spending of an investigation could not be stored");
@@ -353,7 +357,7 @@ export class SelfHeal {
           // a cost that is not known may be all of it
           if (unknown) return 0;
           const others = healSpentToday(readStore().entries, this.now, key);
-          const shared = callCap(config, target, { unrecorded: questionCostInFlight(), heal: others + spent }, { now: () => this.now });
+          const shared = callCap(config, target, { unrecorded: 0, heal: others + spent }, { now: () => this.now });
           return Math.min(shared ?? Infinity, limits.per_run_usd - spent);
         },
         tools,
@@ -380,7 +384,7 @@ export class SelfHeal {
       const question = !acted || acted.result === "refused" ? healQuestion(failure.step, answer) : undefined;
       outcome = { result: question ? "asked" : "nothing-found", cause: answer.cause, confirmed: answer.confirmed, ...(question ? { question } : {}) };
     }
-    this.unsaved.set(key, { ...outcome, costUsd });
+    this.unsaved.set(key, { ...outcome, costUsd, ...(spentAt ? { spentAt } : {}) });
     this.save();
     this.deliverRepairs();
     await this.deliver();
