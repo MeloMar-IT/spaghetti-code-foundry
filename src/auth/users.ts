@@ -739,7 +739,11 @@ export interface DeletedUser {
   email: string;
   credentials: number;
   oldKeysLeft: number;
+  /** The AI account assignment was removed, but its audit line could not be written. */
+  aiAssignmentNotAudited?: true;
 }
+
+export const AI_ASSIGNMENT_NOT_AUDITED = "the removal of its AI account assignment is not in the audit log";
 
 /**
  * Deletes an account. Order: limits override, repositories (with their watchers, one audit line each), refinement sessions and Ask Foundry conversations, sessions, then credentials (with a new key), then users.json, then the AI account assignment, so every partial state is
@@ -770,14 +774,24 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
       const wiped = removeCredentialsLocked(id);
       writeJsonFile(usersPath(), { ...file, users: file.users.filter((u) => u.id !== id) });
       // Last, once the account is gone: a delete that stops earlier must not move the person's runs to the owner's setup.
+      let removed = false;
       try {
-        if (removeAiAssignmentLocked(id) && opts.by !== undefined) {
-          appendAuditLocked(opts.by, { action: "ai-account-assign", result: "ok", userId: id, detail: "claude: owner, codex: owner" });
-        }
+        removed = removeAiAssignmentLocked(id);
       } catch {
-        // the account is deleted; a leftover assignment blocks nothing and goes when its AI account is removed
+        // the account is deleted; a leftover assignment blocks nothing and is cleared, with an audit line, when an AI account is removed
       }
-      return { email: user.email, credentials: wiped.removed, oldKeysLeft: wiped.oldKeysLeft };
+      let notAudited = false;
+      if (removed && opts.by !== undefined) {
+        try {
+          appendAuditLocked(opts.by, { action: "ai-account-assign", result: "ok", userId: id, detail: "claude: owner, codex: owner" });
+        } catch {
+          notAudited = true; // the account is deleted: the caller says that the line is missing
+        }
+      }
+      return {
+        email: user.email, credentials: wiped.removed, oldKeysLeft: wiped.oldKeysLeft,
+        ...(notAudited ? { aiAssignmentNotAudited: true as const } : {}),
+      };
     });
   });
 }
