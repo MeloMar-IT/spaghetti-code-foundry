@@ -5193,6 +5193,8 @@ Anyone who can put the build label on an issue can add this heading, the same as
 
 **What happens when the tests fail before any change** (the tests are run once more first, as before):
 
+- **GitHub says the tests failed:** the run runs the tests on this computer as well, because GitHub's answer does not name the failing tests. The run log says `github tests: failed on GitHub before any change — running the tests here`, and the local result is the one that counts (#1650).
+
 - **Every failing test is named:** the run goes on. The run log says `BASELINE: going on`, and the
   report on the issue has a **Tests before the change** section with the failing tests.
 - **A failing test is not named:** the run stops at `baseline_failed`. The failure summary says that
