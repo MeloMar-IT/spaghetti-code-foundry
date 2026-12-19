@@ -460,8 +460,16 @@ export function homeMoved(): string | undefined {
 /**
  * Wraps a write into the data folder: processes on the old folder take the move lock for a moment, and refuse once
  * the folder moved. `fail` builds the error for "busy" (detail: the lock) and "moved" (detail: the new folder).
+ * A failed release of the move lock never hides an error of `write`. After a successful `write` it is thrown, or, with
+ * `onReleaseFailed`, goes to that callback instead: the work is done and its outcome must not be lost.
  */
-export function claimHomeWrite(path: string, write: () => void, waitMs: number, fail: (kind: "busy" | "moved", detail: string) => Error): void {
+export function claimHomeWrite(
+  path: string,
+  write: () => void,
+  waitMs: number,
+  fail: (kind: "busy" | "moved", detail: string) => Error,
+  onReleaseFailed?: (e: unknown, lock: string) => void,
+): void {
   const { oldHome, lock } = homePaths();
   if (explicitHome(process.env) || activeHome !== oldHome || !(resolve(path) + sep).startsWith(oldHome + sep)) return write();
   if (!acquireLock(lock, waitMs)) throw fail("busy", lock);
@@ -469,8 +477,23 @@ export function claimHomeWrite(path: string, write: () => void, waitMs: number, 
     const moved = homeMoved();
     if (moved) throw fail("moved", moved);
     write();
-  } finally {
+  } catch (e) {
+    try {
+      releaseLock(lock);
+    } catch {
+      // a failed release must not hide the error of the write
+    }
+    throw e;
+  }
+  try {
     releaseLock(lock);
+  } catch (e) {
+    if (!onReleaseFailed) throw e;
+    try {
+      onReleaseFailed(e, lock);
+    } catch {
+      // the callback must not replace the outcome of the write
+    }
   }
 }
 

@@ -199,14 +199,15 @@ export async function securityAsync(args: string[], opts: SecurityOptions = {}):
 
 /**
  * Runs the tool. `detached` gives it no controlling terminal, so a password prompt reads stdin.
- * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set.
+ * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set. After the
+ * time limit the tool is killed (SIGKILL), so one that ignores SIGTERM cannot hang the call.
  */
 export function security(args: string[], input?: string, opts: SecurityOptions = {}): SecurityResult {
   const { bin, full } = prepareCall(args);
   if (testBackend?.bin === bin) return testBackend.run(full, input);
   spawnObserver?.(bin);
   // `detached` is honoured by spawnSync but missing from its type
-  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
+  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, killSignal: "SIGKILL", ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
   const r = spawnSync(bin, full, options);
   if (r.error) throw cannotRun((r.error as NodeJS.ErrnoException).code ?? "error");
   return r;

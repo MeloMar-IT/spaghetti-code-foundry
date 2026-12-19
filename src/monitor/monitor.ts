@@ -243,6 +243,8 @@ export class Monitor {
   private fixRuns = new Map<string, "none" | number>();
   /** Failed story runs already read: whether they were no real try at a fix, by the time they were last written. */
   private notFixRuns = new Map<string, { updatedAt: string; notFix: boolean }>();
+  /** Failed story runs that could not be read and were logged once. */
+  private unreadFixRuns = new Set<string>();
   /** Area lock key → when the monitor first saw it without a running owner. */
   private orphans = new Map<string, string>();
   /** Repositories whose locks the server freed since the last saved check, with the number of the latest notice for each. */
@@ -612,7 +614,8 @@ export class Monitor {
 
   /**
    * The folder names of failed story runs that were no real try at a fix (see `notAFixOf`). One run file is read per failed
-   * run and only again when the run changed; a file that cannot be read counts as a real failure. Yields while it reads.
+   * run and only again when the run changed. A run that cannot be read for now is in the set too (it neither counts nor
+   * resets) and is read again at the next check. Yields while it reads.
    */
   private async notFixes(storyRuns: RunBrief[]): Promise<Set<string>> {
     const out = new Set<string>();
@@ -629,15 +632,20 @@ export class Monitor {
         try {
           const run = this.d.scheduler.get(b.dirName);
           notFix = !!run && notAFixOf(run) !== undefined;
-        } catch {
-          notFix = false;
+        } catch (e) {
+          if (!this.unreadFixRuns.has(b.dirName)) this.d.log(`[${this.cfg.id}] run ${b.dirName} cannot be read for now: ${e instanceof Error ? e.message : String(e)}; it is counted once it can be read`);
+          this.unreadFixRuns.add(b.dirName);
+          out.add(b.dirName);
+          continue;
         }
+        this.unreadFixRuns.delete(b.dirName);
         hit = { updatedAt: b.updatedAt, notFix };
         this.notFixRuns.set(b.dirName, hit);
       }
       if (hit.notFix) out.add(b.dirName);
     }
     for (const k of [...this.notFixRuns.keys()]) if (!seen.has(k)) this.notFixRuns.delete(k);
+    for (const k of [...this.unreadFixRuns]) if (!seen.has(k)) this.unreadFixRuns.delete(k);
     return out;
   }
 
