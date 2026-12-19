@@ -249,6 +249,37 @@ export async function mergeInPlace(o: { dir: string; from: string; commit: strin
   return { ok: r.ok, moved, output: r.output };
 }
 
+type TryOptions = { what: string; log: (m: string) => void; waitMs?: number; stopped?: () => boolean };
+
+/** HEAD of `dir`, read with tries: the commit, or `failed` (the git command and git's raw error) when no try read it. */
+async function headWithTries(dir: string, run: GitRun, o: TryOptions): Promise<{ ok: true; head: string } | { ok: false; failed: string }> {
+  const r = await runWithTries(async () => {
+    const h = await run(dir, ["rev-parse", "HEAD"]);
+    if (h.ok && /^[0-9a-f]{40}$/.test(h.out)) return { ok: true, output: h.out };
+    return { ok: false, output: `git rev-parse HEAD failed: ${h.ok ? "not a commit" : h.out}` };
+  }, o);
+  return r.ok ? { ok: true, head: r.output } : { ok: false, failed: r.output || "the check was not made" };
+}
+
+/** Is HEAD `head` and the tree clean? With tries: a failed probe is tried again, a change ends the tries at once. The branch is not checked. */
+async function stateAfterReset(dir: string, head: string, run: GitRun, o: TryOptions): Promise<CheckoutState> {
+  let changed = false;
+  const r = await runWithTries(async () => {
+    const h = await run(dir, ["rev-parse", "HEAD"]);
+    const s = await run(dir, ["--no-optional-locks", "status", "--porcelain"]);
+    if ((h.ok && h.out !== head) || (s.ok && s.out !== "")) {
+      changed = true;
+      return { ok: false, output: "", killed: true };
+    }
+    if (!h.ok) return { ok: false, output: `git rev-parse HEAD failed: ${h.out}` };
+    if (!s.ok) return { ok: false, output: `git status --porcelain failed: ${s.out}` };
+    return { ok: true, output: "" };
+  }, o);
+  if (changed) return { state: "changed" };
+  if (r.ok) return { state: "same" };
+  return { state: "unknown", failed: r.output || "the check was not made" };
+}
+
 export const headOf = async (dir: string): Promise<string | undefined> => {
   const r = await git(dir, ["rev-parse", "HEAD"]);
   return r.ok && /^[0-9a-f]{40}$/.test(r.out) ? r.out : undefined;
@@ -497,7 +528,7 @@ export interface RollBackOptions {
   stopped?: () => boolean;
   /** Redacts git's error text before it is logged or stored (the server passes its redactor). */
   redact?: (text: string) => string;
-  /** For tests: git for the checks and the reset that are tried again. */
+  /** For tests: git for the checks, the reset and the diff. */
   run?: GitRun;
 }
 
@@ -513,8 +544,10 @@ const stepOf = (steps: UpdateStep[], name: UpdateStep["name"]) => steps.find((s)
 
 /**
  * Puts the previous version back after an install that failed, was cut off or did not start healthy. Never throws.
- * False: it did not go back (or there was nothing to go back from). Logs and stores fixed words and short SHAs, and, when git
- * could not reset the checkout, the git command and git's error (redacted, one line, at most 200 characters).
+ * False: it did not go back (or there was nothing to go back from). With `pending` kept, going back is left for the next start:
+ * it was stopped, or the checkout could not be read. Logs and stores fixed words and short SHAs, and, when git could not read or
+ * reset the checkout, the git command and git's error (redacted, one line, at most 200 characters; an unreadable checkout is
+ * only logged).
  */
 export async function rollBack(o: RollBackOptions): Promise<boolean> {
   const dir = o.dir ?? foundryDir();
@@ -538,11 +571,22 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
     let refused: string | undefined;
     let detail: string | undefined; // why the reset failed, for the record
     const run = o.run ?? git;
+    const hidden = (text: string) => withoutDir(o.redact ? o.redact(text) : text, dir);
+    const tries = { log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped };
+    // an unconfirmed reading is no change: the record stays, and the next start finishes going back
+    const unreadable = (failed: string): false => {
+      o.log(`the checkout could not be read, so going back is left for the next start: ${gitErrorLine(failed, hidden)}`);
+      return false;
+    };
     // HEAD is `to`: the checks (HEAD, main, clean) run before every try of the reset, so a failed check is reported like a failed
-    // reset. Another HEAD, or one that cannot be read (not a checkout), is checked after this block without tries.
-    const head = await run(dir, ["rev-parse", "HEAD"]);
-    if (head.ok && head.out === to) {
+    // reset. Another HEAD gets no reset: the check after this block decides.
+    const head = await headWithTries(dir, run, { what: "the check of the checkout", ...tries });
+    if (o.stopped?.()) return false;
+    if (!head.ok) return unreadable(head.failed);
+    if (head.head === to) {
       let moved = false;
+      // the last probe that could not read HEAD, or the tree (a detached HEAD is no reason to keep the record: see below)
+      let unreadableProbe: string | undefined;
       const reset = await runWithTries(async () => {
         // the checkout may have changed during the wait: look again before every try
         const probe = await checkoutState(dir, to, run);
@@ -550,18 +594,29 @@ export async function rollBack(o: RollBackOptions): Promise<boolean> {
           moved = true;
           return { ok: false, output: "", killed: true };
         }
-        if (probe.state === "unknown") return { ok: false, output: probe.failed }; // a failed try: it is tried again within the limit
+        if (probe.state === "unknown") {
+          // a failed try: it is tried again within the limit
+          unreadableProbe = probe.failed.startsWith("git symbolic-ref") ? undefined : probe.failed;
+          return { ok: false, output: probe.failed };
+        }
+        unreadableProbe = undefined;
         const r = await run(dir, ["reset", "--hard", "--quiet", from]);
         return { ok: r.ok, output: r.ok ? r.out : `git reset --hard failed: ${r.out}` };
       }, { what: `the reset to ${short(from)}`, log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped });
       if (!reset.ok && o.stopped?.()) return false; // stopped while trying: `pending.phase` stays "apply"; the next start goes back
-      const hidden = (text: string) => withoutDir(o.redact ? o.redact(text) : text, dir);
+      // every try of the checks failed to read the checkout: no change is confirmed, so the record stays
+      if (!reset.ok && !moved && unreadableProbe !== undefined) return unreadable(unreadableProbe);
       if (!reset.ok && !moved) detail = `git could not reset the checkout${reset.output ? `: ${gitErrorLine(reset.output, hidden)}` : ""}`;
       if (!reset.ok) refused = moved ? CHANGED : detail;
     }
-    if (!refused && ((await headOf(dir)) !== from || !(await isClean(dir)))) refused = CHANGED;
     if (!refused) {
-      const differs = !(await git(dir, ["diff", "--quiet", from, to, "--", "package.json", "package-lock.json"])).ok;
+      const now = await stateAfterReset(dir, from, run, { what: `the check of ${short(from)}`, ...tries });
+      if (o.stopped?.()) return false; // `pending.phase` stays "apply"; the next start finishes going back
+      if (now.state === "unknown") return unreadable(now.failed);
+      if (now.state === "changed") refused = CHANGED;
+    }
+    if (!refused) {
+      const differs = !(await run(dir, ["diff", "--quiet", from, to, "--", "package.json", "package-lock.json"])).ok;
       const install = stepOf(steps, "install");
       const build = stepOf(steps, "build");
       const tried = (step: UpdateStep, what: string) => runWithTries(() => runStep(step, dir), { what: `the ${what} of the previous version`, log: o.log, waitMs: o.stepRetryWaitMs, stopped: o.stopped });
