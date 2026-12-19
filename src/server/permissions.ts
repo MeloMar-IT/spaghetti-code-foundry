@@ -153,7 +153,7 @@ export const RULES: Rule[] = [
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
   r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
-  r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
+  r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),

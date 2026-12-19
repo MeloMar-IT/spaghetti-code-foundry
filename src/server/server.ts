@@ -36,7 +36,7 @@ import { reportDockerApi } from "../test-env-report.js";
 import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
-import { RESET_DRAIN_MS, closeResets } from "./forgot-password.js";
+import { RESET_DRAIN_MS, closeResets, resumeResetMails } from "./forgot-password.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
@@ -684,6 +684,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     auditSweep();
     resolveMailIntents(ctx.diagLog);
+    void resumeResetMails(ctx);
   };
   if (!warming) writeAfterQueue();
   else refreshStored(); // only reads
