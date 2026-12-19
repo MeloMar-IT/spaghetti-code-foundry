@@ -38,10 +38,14 @@ const lockHeldByUs = (lock: string) => {
   }
 };
 
+const cannotUnlock = (lock: string, e: unknown) =>
+  new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+
 /**
  * Runs `fn` with `<home>/auth.lock` held. Creates a missing data folder (mode 0700); waits at most `waitMs`.
  * A lock that cannot be released after `fn` returned is a `StoreError`. With `onUnlockFailed`, that error goes to the
- * callback instead and the value of `fn` is returned: the work is done and its outcome must not be lost.
+ * callback instead and the value of `fn` is returned: the work is done and its outcome must not be lost. This callback
+ * also gets the move lock of the old data folder when it cannot be released.
  */
 export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: (e: StoreError) => void): T {
   if (held) throw new Error("withAuthLock is not re-entrant");
@@ -82,7 +86,7 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: 
       try {
         release();
       } catch (e) {
-        const failed = new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+        const failed = cannotUnlock(lock, e);
         if (!onUnlockFailed) throw failed;
         try {
           onUnlockFailed(failed);
@@ -96,6 +100,7 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: 
       kind === "busy"
         ? new StoreError("locked", detail, "is held by another scf process; try again in a moment")
         : new StoreError("cannot-write", home, `cannot be changed: the data folder moved to ${detail}; restart scf`),
+    onUnlockFailed && ((e, moveLock) => onUnlockFailed(cannotUnlock(moveLock, e))),
   );
   return result.value;
 }

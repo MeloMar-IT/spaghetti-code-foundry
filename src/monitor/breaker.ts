@@ -90,16 +90,28 @@ const failedRun = (b: RunBrief): b is RunBrief & { finishedAt: string } => b.sta
 
 export interface FixFailure { finding: Finding; repo?: string; issue: number; count: number }
 
-/** A failed run of a bug story counts as "the fix failed" for its finding: each failed finish counts once. */
+/**
+ * A failed run of a bug story counts as "the fix failed" for its finding: each failed finish counts once. The counted
+ * finishes are kept by name, not only as a time: a run that cannot be read for a while is missing from `storyRuns` (or is
+ * in `notFix`), and still counts once it can be read, also when newer runs were counted meanwhile.
+ */
 export function failedFixes(findings: Finding[], storyRuns: RunBrief[], notFix: ReadonlySet<string> = new Set()): { findings: Finding[]; failed: FixFailure[] } {
   const failed: FixFailure[] = [];
   const out = findings.map((f) => {
     const mine = new Set([...(f.report ? [key(f.report.repo, f.report.issue)] : []), ...(f.earlier ?? []).map((e) => key(e.repo, e.issue))]);
-    const since = f.fixFailed ? Date.parse(f.fixFailed.at) : -Infinity;
-    const runs = storyRuns.filter((b) => failedRun(b) && !notFix.has(b.dirName) && isStoryRun(b, mine) && Date.parse(b.finishedAt) > since);
+    const was = f.fixFailed;
+    const from = was?.from ?? (was && !was.runs ? was.at : undefined);
+    const since = from ? Date.parse(from) : -Infinity;
+    const counted = new Set((was?.runs ?? []).map((r) => `${r.run}|${r.at}`));
+    const runs = storyRuns
+      .filter(failedRun)
+      .filter((b) => !notFix.has(b.dirName) && isStoryRun(b, mine) && Date.parse(b.finishedAt) > since && !counted.has(`${b.dirName}|${b.finishedAt}`));
     if (!runs.length) return f;
-    const newest = runs.reduce((a, b) => (Date.parse(b.finishedAt!) > Date.parse(a.finishedAt!) ? b : a), runs[0]!);
-    const next = { ...f, fixFailed: { count: (f.fixFailed?.count ?? 0) + runs.length, at: newest.finishedAt! } };
+    const newest = runs.reduce((a, b) => (Date.parse(b.finishedAt) > Date.parse(a.finishedAt) ? b : a), runs[0]!);
+    const at = was && Date.parse(was.at) > Date.parse(newest.finishedAt) ? was.at : newest.finishedAt;
+    // Every counted finish is kept by name: trimming the list would move `from` past a run that is still unreadable.
+    const all = [...(was?.runs ?? []), ...runs.map((b) => ({ run: b.dirName, at: b.finishedAt }))].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    const next = { ...f, fixFailed: { count: (was?.count ?? 0) + runs.length, at, ...(from ? { from } : {}), runs: all } };
     failed.push({ finding: next, repo: newest.githubRepo, issue: Number(newest.issue), count: next.fixFailed.count });
     return next;
   });

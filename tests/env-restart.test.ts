@@ -1,11 +1,11 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { vi, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { isEnvironmentFailure } from "../src/failure.js";
 import { runNextStep } from "../src/next-step.js";
-import { ENV_BACKOFF_MS, envRestart, envSpentSentence, restartCause, restartWhy } from "../src/queue/env-restart.js";
+import { ENV_BACKOFF_MS, envRestart, envSpentSentence, hasLimitSpentNote, limitSpentComment, limitSpentMarker, restartCause, restartWhy } from "../src/queue/env-restart.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
@@ -103,12 +103,12 @@ describe("a watcher restarts a run that failed because of the environment", () =
   };
   const settle = async () => { await scheduler.idle(); await new Promise((r) => setTimeout(r, 300)); };
   const runsOf = () => scheduler.list().filter((s) => s.vars.issue === "8");
-  const watcher = (now: () => number, over: Record<string, unknown> = {}, reachable: () => Promise<boolean> = async () => true) => {
+  const watcher = (now: () => number, over: Record<string, unknown> = {}, reachable: () => Promise<boolean> = async () => true, log: (m: string) => void = () => {}) => {
     const dir = join(gh.tmp, ".claude-factory", "flows");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "quick.yaml"), "name: quick\nworkspace: inplace\nsteps:\n  - {id: work, type: shell, run: 'true'}\n");
     return new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "quick", ...over }), {
-      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log: () => {}, now, envBackoffMs: ENV_BACKOFF_MS, reachable,
+      scheduler, runsDir: join(gh.tmp, "runs"), repo: gh.tmp, log, now, envBackoffMs: ENV_BACKOFF_MS, reachable,
     });
   };
   /** The story ran once, and then failed because of the network at `END`. */
@@ -263,6 +263,84 @@ describe("a watcher restarts a run that failed because of the environment", () =
     await w.tick();
     await settle();
     expect(runsOf()[0]).toMatchObject({ status: "failed" });
+  });
+
+  /** A run that stopped on a usage limit with every retry used, written straight into the runs folder (no flow runs here). */
+  const seedSpent = () => {
+    const runId = "20291231-235959-spnt";
+    const runDir = join(gh.tmp, "runs", runId);
+    mkdirSync(runDir, { recursive: true });
+    saveRun({
+      runId, flow: "quick", task: "t", status: "stopped", reason: "usage limit reached", startedAt: END, finishedAt: END, envRestarts: 3,
+      vars: { trigger_label: "claude-factory", github_repo: "acme/app", issue: "8" }, runDir, history: [rec({ id: "implement", limited: true })],
+      totalCostUsd: 0, state: { next: "implement", steps: {}, visits: {} },
+    } as unknown as RunSummary);
+    return { runId };
+  };
+  const limitNotes = () => gh.comments().filter((c) => c.body.includes("limit-spent"));
+  const later = () => endMs + 999 * MIN;
+
+  it("the comment after the last usage-limit retry comes on a later check when its post failed, and only once", async () => {
+    const log: string[] = [];
+    const w = watcher(later, {}, undefined, (m) => log.push(m));
+    const run = seedSpent();
+    Object.assign(process.env, { FAKE_GH_FAIL: "issue comment", FAKE_GH_FAIL_TIMES: "1", FAKE_GH_COMMENTS_FROM_LOG: "1" });
+    issues("factory:working");
+    await w.tick();
+    await settle();
+    expect(gh.ghLog()).toContain("factory:failed");
+    expect(limitNotes()).toHaveLength(0);
+    expect(log.filter((m) => m.includes("comment on the used up usage limit retries"))).toHaveLength(1);
+    issues("factory:failed");
+    const before = gh.ghLog().length;
+    await w.tick();
+    expect(limitNotes()).toHaveLength(1);
+    expect(limitNotes()[0]!.body).toContain(limitSpentMarker(run.runId));
+    await w.tick();
+    await watcher(later).tick(); // after a restart
+    expect(limitNotes()).toHaveLength(1);
+    // the failed label stays: the story is not moved back to the queued label
+    expect(gh.ghLog().slice(before)).not.toContain("--add-label factory:waiting");
+  });
+
+  it("a working label that is listed again does not repeat the comment, also after a restart", async () => {
+    const w = watcher(later);
+    seedSpent();
+    process.env.FAKE_GH_COMMENTS_FROM_LOG = "1";
+    issues("factory:working");
+    await w.tick();
+    await w.tick();
+    await watcher(later).tick();
+    expect(limitNotes()).toHaveLength(1);
+  });
+
+  it("a write that does not answer is stopped, and a later check posts the comment", async () => {
+    const log: string[] = [];
+    const w = watcher(later, {}, undefined, (m) => log.push(m));
+    w.noteWriteMs = 300;
+    seedSpent();
+    const hold = join(gh.tmp, "hold");
+    writeFileSync(hold, "");
+    Object.assign(process.env, { FAKE_GH_HOLD: hold, FAKE_GH_HOLD_ON: "issue comment", FAKE_GH_COMMENTS_FROM_LOG: "1" });
+    issues("factory:failed");
+    await w.tick();
+    expect(limitNotes()).toHaveLength(0);
+    expect(log.some((m) => m.includes("comment on the used up usage limit retries"))).toBe(true);
+    rmSync(hold);
+    w.noteWriteMs = 30_000;
+    await w.tick();
+    expect(limitNotes()).toHaveLength(1);
+  });
+
+  it("a failed issue that shows the note already, also in the old form, gets none; nor with comment_on_failure off", async () => {
+    const w = watcher(later);
+    const run = seedSpent();
+    issues("factory:failed");
+    await watcher(later, { comment_on_failure: false }).tick();
+    expect(limitNotes()).toHaveLength(0);
+    process.env.FAKE_GH_COMMENTS = JSON.stringify({ comments: [{ author: { login: "bot" }, body: `${envSpentSentence("limit")}\n\n<!-- claude-factory run=${run.runId} -->` }] });
+    await w.tick();
+    expect(limitNotes()).toHaveLength(0);
   });
 
   it("the setting turns it off", async () => {

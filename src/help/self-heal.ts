@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { z } from "zod";
-import { dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
+import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "../auth/store.js";
 import type { RunSummary } from "../engine/state.js";
 
 /**
@@ -79,21 +79,37 @@ export function readHeal(): HealEntry[] {
 
 /** Reads, changes and writes under one lock. `fn` returns the new file (or nothing) and the answer. Throws when it cannot. */
 function mutate<T>(fn: (file: HealFile) => [HealFile | undefined, T]): T {
-  return withAuthLock(() => {
-    const [next, out] = fn(readStore());
-    if (next) writeJsonFile(healPath(), next);
-    return out;
-  });
+  return withAuthLock(() => mutateLocked(fn));
+}
+
+/** `mutate` for a caller that already holds the lock. */
+function mutateLocked<T>(fn: (file: HealFile) => [HealFile | undefined, T]): T {
+  const [next, out] = fn(readStore());
+  if (next) writeJsonFile(healPath(), next);
+  return out;
 }
 
 const dayOf = (iso: string): string => iso.slice(0, 10);
 
-/** What self-healing spent on the day of `now`; a running investigation counts its reservation. */
+/** The id of the one try of a failure in its audit line: the same for the same entry, also after a restart. */
+export const healAttemptId = (e: Pick<HealEntry, "key" | "at">): string => createHash("sha256").update(`${e.key}|${e.at}`).digest("hex").slice(0, 16);
+
+/**
+ * What self-healing has spent on the day of `now`, for people's questions: the cost of finished entries and, of a running
+ * investigation, what it has spent and what its model call in progress may cost. A reservation not yet used does not
+ * count: questions go first.
+ */
+export function healCostToday(entries: readonly HealEntry[], now: Date): number {
+  const day = dayOf(now.toISOString());
+  return entries.filter((e) => dayOf(e.at) === day).reduce((n, e) => n + e.costUsd, 0);
+}
+
+/** What self-healing holds of the day of `now`; a running investigation counts its reservation, or its cost when higher. */
 export function healSpentToday(entries: readonly HealEntry[], now: Date, exceptKey?: string): number {
   const day = dayOf(now.toISOString());
   return entries
     .filter((e) => dayOf(e.at) === day && e.key !== exceptKey)
-    .reduce((n, e) => n + (e.result === "running" ? (e.reservedUsd ?? 0) : e.costUsd), 0);
+    .reduce((n, e) => n + (e.result === "running" ? Math.max(e.reservedUsd ?? 0, e.costUsd) : e.costUsd), 0);
 }
 
 export interface HealCandidate {
@@ -166,21 +182,40 @@ export function finishHeal(key: string, outcome: HealOutcome): void {
   });
 }
 
-/** Entries a stopped server left as running: failed, and the reservation is taken as their cost. */
+/**
+ * Stores the cost so far of a running investigation, with what a call in progress may cost, so questions see it.
+ * Throws when it cannot be written.
+ */
+export function noteHealSpend(key: string, spentUsd: number): void {
+  if (!Number.isFinite(spentUsd) || spentUsd < 0) return;
+  mutate((file) => {
+    if (!file.entries.some((e) => e.key === key && e.result === "running")) return [undefined, undefined];
+    const entries = file.entries.map((e) => (e.key === key && e.result === "running" ? { ...e, costUsd: spentUsd } : e));
+    return [{ ...file, entries }, undefined];
+  });
+}
+
+/** Entries a stopped server left as running: failed, and the reservation (or a higher stored cost) is taken as their cost. */
 export function settleRunning(): void {
   mutate((file) => {
     if (!file.entries.some((e) => e.result === "running")) return [undefined, undefined];
     const entries = file.entries.map((e) => {
       if (e.result !== "running") return e;
       const { reservedUsd, ...rest } = e;
-      return { ...rest, result: "failed" as const, costUsd: reservedUsd ?? 0 };
+      return { ...rest, result: "failed" as const, costUsd: Math.max(reservedUsd ?? 0, rest.costUsd) };
     });
     return [{ ...file, entries }, undefined];
   });
 }
 
-export function markAudited(key: string): void {
-  mutate((file) => [{ ...file, entries: file.entries.map((e) => (e.key === key ? { ...e, audited: true } : e)) }, undefined]);
+/** Marks the audit lines of these entries as written, in one write. Only inside withAuthLock. */
+export function markAuditedLocked(keys: readonly string[]): void {
+  if (!authLockHeld()) throw new Error("markAuditedLocked must run inside withAuthLock");
+  mutateLocked((file) => {
+    const due = (e: HealEntry) => keys.includes(e.key) && !e.audited;
+    if (!file.entries.some(due)) return [undefined, undefined];
+    return [{ ...file, entries: file.entries.map((e) => (due(e) ? { ...e, audited: true } : e)) }, undefined];
+  });
 }
 
 export function setSince(since: string | undefined): void {
