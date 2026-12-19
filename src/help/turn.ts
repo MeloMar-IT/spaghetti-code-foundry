@@ -32,9 +32,13 @@ import {
   QUESTION_MAX,
   addUsage,
   cancelTurn,
+  dayOf,
   failTurn,
   finishTurn,
+  holdSpend,
+  readHolds,
   retryTurn,
+  settleSpend,
   spentToday,
   usageToday,
 } from "./store.js";
@@ -279,29 +283,71 @@ export interface HelpDeps {
 
 /**
  * The most the next model call may cost: the limit per call, cut to what is left of the daily budget of Ask Foundry
- * and, when given, of the account's own daily budget. `unrecorded` is what was spent but could not be stored.
+ * and, when given, of the account's own daily budget. `unrecorded` is what the account spent today that could not be
+ * stored; it counts for the account only. `held` is what questions hold of the day (`questionCostInFlight` when not
+ * given): it counts for the Foundry's budget. There must be no `await` between this and the hold of the call.
  * `heal` is what self-healing holds of the day; not given, it is what self-healing has spent today (it counts for the
  * Foundry's budget, never for an account). Throws when the record of self-healing cannot be read: unknown is not zero.
  * Undefined when no cost limit applies (`cost_limits: false`, or a model without a price).
  */
-export function callCap(config: Config, target: Pick<Target, "free">, spend: { unrecorded: number; heal?: number; account?: { budget: number | undefined; spent: number } }, opts: StoreOptions = {}): number | undefined {
+export function callCap(config: Config, target: Pick<Target, "free">, spend: { unrecorded: number; heal?: number; held?: number; account?: { budget: number | undefined; spent: number } }, opts: StoreOptions = {}): number | undefined {
   if (!config.cost_limits || target.free) return undefined;
   let daily = Infinity;
   if (config.help.daily_budget_usd !== undefined) {
-    const heal = spend.heal ?? healCostToday(readHealStore().entries, opts.now?.() ?? new Date());
-    daily = config.help.daily_budget_usd - spentToday(opts) - heal - spend.unrecorded;
+    const now = opts.now?.() ?? new Date();
+    const heal = spend.heal ?? healCostToday(readHealStore().entries, now);
+    daily = config.help.daily_budget_usd - spentToday(opts) - heal - (spend.held ?? questionCostInFlight(now));
   }
   const own = spend.account?.budget !== undefined ? spend.account.budget - spend.account.spent - spend.unrecorded : Infinity;
   return Math.min(config.help.max_cost_usd_per_turn, daily, own);
 }
 
+/** The calls whose usage could not be stored, by the id of their hold: tried again until it works. */
+const unsettled = new Map<string, { owner: string; message: string; add: { costUsd: number; inputTokens?: number; outputTokens?: number }; at: Date }>();
+
 /**
- * What questions may still spend, as self-healing must see it: the cap of each call that runs now, until its usage is
- * stored, and the real cost of a call whose usage could not be stored (kept until the server restarts, so it is never
- * taken as unspent).
+ * What questions hold of the day of `now`, on top of the stored usage: the stored holds of calls that run (or that a
+ * stopped server left), and the real cost of a call of that day whose usage could not be stored. Throws when the file
+ * cannot be read: unknown is not zero.
  */
-const questionSpend = new Set<{ usd: number }>();
-export const questionCostInFlight = (): number => [...questionSpend].reduce((n, c) => n + c.usd, 0);
+export function questionCostInFlight(now: Date = new Date()): number {
+  const day = dayOf(now);
+  return readHolds().reduce((n, h) => {
+    const done = unsettled.get(h.id);
+    if (!done) return n + h.usd;
+    return dayOf(done.at) === day ? n + done.add.costUsd : n;
+  }, 0);
+}
+
+/** What an account spent on the day of `now` that is not in its usage yet, because it could not be stored. */
+function unstoredCost(owner: string, now: Date): number {
+  const day = dayOf(now);
+  return readHolds().reduce((n, h) => {
+    const done = unsettled.get(h.id);
+    return done?.owner === owner && dayOf(done.at) === day ? n + done.add.costUsd : n;
+  }, 0);
+}
+
+/** Stores the usage that could not be stored, each on the day of its call. Never throws; what fails is tried again. */
+export function retryQuestionUsage(): void {
+  for (const [hold, e] of unsettled) {
+    try {
+      settleSpend(hold, e.owner, e.add, { now: () => e.at });
+      unsettled.delete(hold);
+    } catch {
+      // stays for the next try
+    }
+  }
+}
+
+export const CALL_NOT_STARTED = "the model call could not be started";
+export const SPEND_NOT_STORED = "the spending could not be stored";
+
+/** What a paid call counts as: its cost when known, nothing when it never started, else all that was held for it. */
+export function callCost(r: Pick<ClaudeRunResult, "costUsd" | "error">, heldUsd: number): number {
+  if (typeof r.costUsd === "number" && Number.isFinite(r.costUsd)) return Math.max(0, r.costUsd);
+  return r.error === CALL_NOT_STARTED || /CLI not found/.test(r.error ?? "") ? 0 : heldUsd;
+}
 
 /** The target a help turn runs on, or why there is none. Only Claude Code can run with no tools at all. */
 export function helpTarget(config: Config): { target: Target } | { problem: string } {
@@ -348,7 +394,7 @@ export async function helpModelCall(o: {
       env: { ...claudeProviderEnv(o.target, tokenVarNames(o.config)), ...Object.fromEntries(tokenVarNames(o.config).map((n) => [n, undefined])) },
     });
   } catch {
-    return { ok: false, output: "", error: "the model call could not be started" };
+    return { ok: false, output: "", error: CALL_NOT_STARTED };
   } finally {
     // the log of the call holds the question and the answer: it never outlives the call
     if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -359,6 +405,7 @@ export async function helpModelCall(o: {
 export function classifyFailure(r: Pick<ClaudeRunResult, "error" | "output">): FailureCode {
   const error = r.error ?? "";
   if (error === "timed out") return "timeout";
+  if (error === SPEND_NOT_STORED) return "setup";
   if (/^claude result: error_max_budget_usd\b/.test(error)) return "limit";
   if (/CLI not found/.test(error) || isAuthError(error, r.output)) return "setup";
   if (isQuotaError(error, r.output)) return "quota";
@@ -532,6 +579,11 @@ export class HelpTurns {
   /** How many turns run and wait now. */
   status(): { running: number; queued: number } {
     return { running: this.running.size, queued: this.queue.length };
+  }
+
+  /** The replies whose turn or unstored usage this server still has: recovery must leave them alone. */
+  live(): Set<string> {
+    return new Set([...this.jobs().map((j) => j.ref.message), ...[...unsettled.values()].map((e) => e.message)]);
   }
 
   /** Whether the answer of this conversation may still be followed by an action without a press: the page reads it again. */
@@ -730,24 +782,30 @@ export class HelpTurns {
     }
   }
 
-  /** One model call of a turn; its usage is counted. `unrecorded` is a cost that could not be stored. */
-  private async callModel(job: Job, target: Target, config: Config, prompt: string, caps: CallCaps): Promise<{ result: ClaudeRunResult; unrecorded: number }> {
-    const held = { usd: target.free ? 0 : (caps.maxBudgetUsd ?? 0) };
-    questionSpend.add(held);
+  /**
+   * One model call of a turn. What it may cost is stored first (no call without it), then its usage replaces that hold.
+   * A usage that cannot be stored is kept and written again later.
+   */
+  private async callModel(job: Job, target: Target, config: Config, prompt: string, caps: CallCaps): Promise<ClaudeRunResult> {
+    retryQuestionUsage();
+    const heldUsd = target.free ? 0 : (caps.maxBudgetUsd ?? 0);
+    let hold: string;
+    try {
+      hold = holdSpend(job.owner, job.ref.message, heldUsd, this.opts);
+    } catch {
+      this.deps.log?.("help: the spending of a turn could not be stored");
+      return { ok: false, output: "", error: SPEND_NOT_STORED };
+    }
     const r = await helpModelCall({ config, target, prompt, caps, signal: job.stop.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
 
-    // the hold is released only once the usage is stored: until then the money counts for self-healing
-    const costUsd = target.free ? 0 : r.costUsd;
+    const add = { costUsd: target.free ? 0 : callCost(r, heldUsd), inputTokens: r.inputTokens, outputTokens: r.outputTokens };
     try {
-      addUsage(job.owner, { costUsd, inputTokens: r.inputTokens, outputTokens: r.outputTokens }, this.opts);
-      questionSpend.delete(held);
+      settleSpend(hold, job.owner, add, this.opts);
     } catch {
       this.deps.log?.("help: the usage of a turn could not be stored");
-      const spent = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
-      held.usd = spent;
-      return { result: r, unrecorded: spent };
+      unsettled.set(hold, { owner: job.owner, message: job.ref.message, add, at: new Date(this.nowMs()) });
     }
-    return { result: r, unrecorded: 0 };
+    return r;
   }
 
   private async run(job: Job): Promise<void> {
@@ -763,6 +821,7 @@ export class HelpTurns {
     // a turn that looks things up works its cap out before every call, not here
     let cap: number | undefined;
     try {
+      retryQuestionUsage();
       cap = loops ? undefined : callCap(config, target, { unrecorded: 0 }, this.opts);
     } catch {
       this.deps.log?.("help: the daily budget could not be checked");
@@ -799,7 +858,6 @@ export class HelpTurns {
     const prompt = (p: Prepared, lookups?: PromptTools) => turnPrompt(p.input, p.offered, p.excerpts, p.context, { actions: config.help.actions === true && !simple, ...(job.mayAct ? { alone: true } : {}), ...(simple ? { simple: { projects } } : {}), ...(lookups ? { tools: lookups } : {}) });
 
     if (investigating(config, tools)) {
-      let unrecorded = 0;
       const end = await investigate({
         config,
         target,
@@ -809,12 +867,13 @@ export class HelpTurns {
         floorUsd: FLOOR_USD,
         prepare: (list) => prepareTurn(job.input, list, guard, resolved),
         prompt,
-        call: async (text, caps) => {
-          const made = await this.callModel(job, target, config, text, caps);
-          unrecorded += made.unrecorded;
-          return made.result;
+        call: (text, caps) => this.callModel(job, target, config, text, caps),
+        cap: () => {
+          // first: what is stored now must not count a second time as unstored
+          retryQuestionUsage();
+          const account = { budget: this.deps.accountBudget?.(job.owner), spent: usageToday(job.owner, this.opts).costUsd };
+          return callCap(config, target, { unrecorded: unstoredCost(job.owner, new Date(this.nowMs())), account }, this.opts);
         },
-        cap: () => callCap(config, target, { unrecorded, account: { budget: this.deps.accountBudget?.(job.owner), spent: usageToday(job.owner, this.opts).costUsd } }, this.opts),
         tools,
         jsonOf,
         classify: classifyFailure,
@@ -830,7 +889,7 @@ export class HelpTurns {
       return;
     }
 
-    const { result: r } = await this.callModel(job, target, config, prompt(ready), { maxBudgetUsd: cap, timeoutMs: config.help.timeout_seconds * 1000 });
+    const r = await this.callModel(job, target, config, prompt(ready), { maxBudgetUsd: cap, timeoutMs: config.help.timeout_seconds * 1000 });
     // stopped by the owner, deleted, or the server stops: the store already says so, or will at the next start
     if (job.stop.signal.aborted || r.error === "cancelled") return;
     if (!r.ok) return this.fail(job, classifyFailure(r));

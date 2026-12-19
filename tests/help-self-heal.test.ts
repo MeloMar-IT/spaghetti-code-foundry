@@ -193,6 +193,10 @@ describe("the record", () => {
     const limits = { perRunUsd: 2, perDayUsd: 5 };
     expect([claim("r1", NOW, "1", limits), claim("r2", NOW, "2", limits), claim("r3", NOW, "3", limits)]).toEqual(["go", "go", "daily-limit"]);
     expect(healSpentToday(entries(), NOW)).toBe(4);
+    // while they run they count for every day; finished, for the day of their spending
+    expect(healSpentToday(entries(), days(1))).toBe(4);
+    finishHeal(healKey("r1", "a"), { result: "asked", costUsd: 2 });
+    finishHeal(healKey("r2", "a"), { result: "asked", costUsd: 2 });
     expect(claim("r4", days(1), "4", limits)).toBe("go");
     expect(claim("r5", days(1), "5", { ...limits, helpLeftUsd: 3 })).toBe("daily-limit");
   });

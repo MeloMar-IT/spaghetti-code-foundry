@@ -691,7 +691,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
     stopDependencySweep = dependencySweep.stop;
     kickDependencySweep = () => void dependencySweep.kick();
-    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days));
+    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     auditSweep();
