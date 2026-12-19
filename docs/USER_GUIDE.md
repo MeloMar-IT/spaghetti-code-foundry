@@ -12912,8 +12912,15 @@ changes without you. It does one of these, and no more than one per failure:
   "daily limit reached". Each model call is also held to `help.max_cost_usd_per_turn` (default $0.10), so one
   investigation can cost less than its reservation. `help.self_heal.model` sets another model; without it the
   Ask Foundry model is used.
+  The investigations and the questions share `help.daily_budget_usd`. Before each model call, an investigation
+  stores what that call may cost, and a question counts what the investigations spent today and what they hold
+  in a call in progress. Questions go first: an investigation's reservation that is not used yet does not hold
+  back a question. While questions still running may use the rest of the budget, a new failure waits for a later
+  look. If the record of
+  self-healing cannot be read while that budget is set, questions are refused instead of counted as free.
 - **Record.** Each attempt writes one audit line (`help-ask`, detail `self-heal`) with the result: `asked`,
-  `nothing-found`, `daily-limit`, `looked-into-before` or `failed`, and the cost.
+  `nothing-found`, `daily-limit`, `looked-into-before` or `failed`, and the cost. The line ends with
+  `attempt <id>`, the same id for the same attempt, so a restart does not write it a second time.
 
 - **You gave a plain order.** Your whole message is a short order, for example "resume it", "please restart
   #12" or "retry the run and watch it". A question mark ("can you resume it?"), quoted text, other words
