@@ -617,15 +617,29 @@ export function readIndexSlot(runsDir: string, id: string): IndexSlot | undefine
 }
 
 /**
+ * What a read of one run.json came to. `failed`: the file is there but could not be read or used (#1624); `slot` may
+ * still hold the entry of an earlier read.
+ */
+export interface IndexRead {
+  slot?: IndexSlot;
+  status: "ok" | "missing" | "failed";
+}
+
+function readOfSlot(slot: IndexSlot | undefined): IndexRead {
+  if (!slot) return { status: "missing" };
+  return { slot, status: slot.entry ? "ok" : "failed" };
+}
+
+/**
  * Like readIndexSlot, with fs/promises. Never throws. A write by this process that lands while the file is read wins
  * (the slot changed), and a missing file removes the slot only when nothing wrote it meanwhile.
  */
-export async function readIndexSlotAsync(runsDir: string, id: string): Promise<IndexSlot | undefined> {
+export async function readIndexSlotAsync(runsDir: string, id: string): Promise<IndexRead> {
   const file = runFile(join(runsDir, id));
   const before = store.get(file);
   try {
     const st = await stat(file);
-    if (before && before.mtimeMs === st.mtimeMs && before.size === st.size) return before;
+    if (before && before.mtimeMs === st.mtimeMs && before.size === st.size) return readOfSlot(before);
     const text = await readFile(file, "utf8");
     let entry: RunIndexEntry | undefined;
     try {
@@ -634,11 +648,15 @@ export async function readIndexSlotAsync(runsDir: string, id: string): Promise<I
       entry = undefined;
     }
     const now = store.get(file);
-    if (now !== before) return now; // written (or removed) by this process while we read
-    return setSlot(file, { runsDir, id, mtimeMs: st.mtimeMs, size: st.size, ...(entry ? { entry } : {}) });
+    if (now !== before) return readOfSlot(now); // written (or removed) by this process while we read
+    return readOfSlot(setSlot(file, { runsDir, id, mtimeMs: st.mtimeMs, size: st.size, ...(entry ? { entry } : {}) }));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT" && store.get(file) === before) dropIndexSlot(file);
-    return store.get(file);
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" && store.get(file) === before) dropIndexSlot(file);
+    const slot = store.get(file);
+    // ENOTDIR: a stray file in the runs folder, not a run
+    if (slot !== before || code === "ENOENT" || code === "ENOTDIR") return readOfSlot(slot);
+    return { ...(slot ? { slot } : {}), status: "failed" };
   }
 }
 
