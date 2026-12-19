@@ -1,4 +1,4 @@
-// test-budget: about 12 s on a quiet machine: the rollback cases start tools/repo-mirror (and the version before #1394) as real processes, one pair per case; the git repositories are built once per file and copied per case
+// test-budget: about 15 s on a quiet machine: the rollback cases start tools/repo-mirror (and the version before #1394) as real processes, one pair per case; the git repositories are built once per file and copied per case
 // A cleanup of a cut-off mirror clone that stops halfway (#1456): the decisions in process, and tools/repo-mirror (also the
 // version from before #1394, after a rollback) run on hand-built folders. A stop is a folder that cannot be written.
 import { execFileSync, spawnSync } from "node:child_process";
@@ -6,7 +6,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { CUT_OFF_FILE, CUT_OFF_MARK, cleanupStarted, cleanupVerdict, emptyFolder, markCleanup, readRecord, recordOf, writeCleanupRecord } from "../tools/repo-mirror-names.mjs";
+import { CUT_OFF_FILE, CUT_OFF_MARK, cleanupStarted, cleanupVerdict, emptyFolder, emptyUnrecorded, markCleanup, sameVolume, readRecord, recordOf, writeCleanupRecord } from "../tools/repo-mirror-names.mjs";
 
 const TOOL = resolve("tools/repo-mirror");
 const OLD_TOOL = resolve("tests/fixtures/repo-mirror-before-1394/repo-mirror");
@@ -118,6 +118,85 @@ describe("emptyFolder", () => {
   });
 });
 
+describe("sameVolume", () => {
+  // a fake lstat: the volume of each path
+  const volumes = (devs: Record<string, number>) => (p: string) => ({ dev: devs[p] }) as unknown as ReturnType<typeof lstatSync>;
+
+  it("is false when the folder is on another volume than its parent (a rename cannot cross it)", () => {
+    expect(sameVolume("/mnt/ws", "/mnt", volumes({ "/mnt/ws": 2, "/mnt": 1 }))).toBe(false);
+  });
+
+  it("is true when both are on the same volume", () => {
+    expect(sameVolume("/a/ws", "/a", volumes({ "/a/ws": 1, "/a": 1 }))).toBe(true);
+  });
+});
+
+describe("emptyUnrecorded", () => {
+  const fill = (...more: string[]) => {
+    for (const f of [".git/config", ".git/HEAD", `.git/${CUT_OFF_MARK}`, ...more]) put(join(ws, f));
+  };
+  const gitKept = () => {
+    for (const f of ["config", "HEAD", CUT_OFF_MARK]) expect(existsSync(join(ws, ".git", f)), f).toBe(true);
+  };
+
+  it("removes everything, .git included, and leaves nothing new next to the folder", () => {
+    fill(CUT_OFF_FILE, "a.txt", "sub/f");
+    emptyUnrecorded(ws);
+    expect(list(ws)).toEqual([]);
+    expect(list(tmp)).toEqual(["ws"]);
+  });
+
+  it("leaves what was next to the folder alone, also with a similar name", () => {
+    fill();
+    const target = outside();
+    put(join(tmp, "ws.scf-cut-off-git", "keep"), "keep");
+    put(join(tmp, "ws.scf-cut-off-x"), "keep");
+    symlinkSync(target, join(tmp, "ws.scf-cut-off-link"));
+    const before = list(tmp);
+    emptyUnrecorded(ws);
+    expect(list(ws)).toEqual([]);
+    expect(list(tmp)).toEqual(before);
+    for (const f of ["ws.scf-cut-off-git/keep", "ws.scf-cut-off-x", "ws.scf-cut-off-link"]) expect(readFileSync(join(tmp, f), "utf8")).toBe("keep");
+    expect(isLink(join(tmp, "ws.scf-cut-off-link"))).toBe(true);
+  });
+
+  it.each<[string, () => void]>([
+    ["only the outer marker", () => put(join(ws, CUT_OFF_FILE))],
+    ["an empty .git", () => mkdirSync(join(ws, ".git"))],
+    ["a .git file", () => put(join(ws, ".git"))],
+  ])("empties a folder with %s", (_name, make) => {
+    make();
+    emptyUnrecorded(ws);
+    expect(list(ws)).toEqual([]);
+    expect(list(tmp)).toEqual(["ws"]);
+  });
+
+  it("removes a .git that is a link as a link", () => {
+    const other = join(tmp, "other");
+    put(join(other, "config"), "keep");
+    symlinkSync(other, join(ws, ".git"));
+    emptyUnrecorded(ws);
+    expect(list(ws)).toEqual([]);
+    expect(list(other)).toEqual(["config"]);
+  });
+
+  it("keeps .git whole when a working file cannot be removed", () => {
+    fill(CUT_OFF_FILE, "sub/f");
+    lock(join(ws, "sub"));
+    emptyUnrecorded(ws);
+    gitKept();
+    expect(list(tmp)).toEqual(["ws"]);
+  });
+
+  it("keeps .git whole when the parent folder cannot be written", () => {
+    fill(CUT_OFF_FILE, "a.txt");
+    lock(tmp);
+    emptyUnrecorded(ws);
+    gitKept();
+    expect(list(ws)).toEqual([".git", CUT_OFF_FILE]);
+  });
+});
+
 describe("cleanupStarted", () => {
   it.each<[string, () => void]>([
     ["only the marker", () => put(join(ws, CUT_OFF_FILE), "")],
@@ -215,6 +294,7 @@ describe("repo-mirror recover without a mirror id", () => {
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain(REMOVED);
     expect(list(ws)).toEqual([]);
+    expect(list(tmp)).toEqual(["ws"]);
   });
 
   it("leaves other files next to the marker alone", () => {
@@ -281,6 +361,56 @@ describe("repo-mirror recover without a mirror id", () => {
     expect(second.stdout).toContain(REMOVED);
     expect(list(ws)).toEqual([]);
   });
+
+  // ── a rollback to the version before #1394 after a cleanup that did not end (#1594) ──
+  /** What the old flow does with a .git that is there: the old tool changes nothing, and git works. */
+  const oldVersionGoesOn = () => {
+    const before = list(ws);
+    const old = recover("", OLD_TOOL);
+    expect(old.status, old.stdout + old.stderr).toBe(0);
+    expect(list(ws)).toEqual(before);
+    gitIn(ws, "reset", "-q", "--hard");
+    expect(existsSync(join(ws, "a.txt"))).toBe(true);
+  };
+
+  it.each<[string, () => string]>([
+    ["stopped in the working files", () => {
+      put(join(ws, ".git", CUT_OFF_MARK));
+      put(join(ws, "sub", "f"));
+      return join(ws, "sub");
+    }],
+    ["that cannot write the parent folder", () => tmp],
+  ])("leaves a working .git after a rollback from a cleanup %s", (_name, prepare) => {
+    checkout();
+    const blocked = prepare();
+    lock(blocked);
+    const first = recover("");
+    expect(first.status, first.stdout + first.stderr).toBe(1);
+    expect(first.stdout).toContain("could not be emptied");
+    expect(gitIn(ws, "config", "remote.origin.url").trim()).toBe(join(idDir(), "repo.git"));
+    oldVersionGoesOn();
+    unlock(blocked);
+    const second = recover("");
+    expect(second.status, second.stdout + second.stderr).toBe(0);
+    expect(list(ws)).toEqual([]);
+  });
+
+  it("leaves an empty folder when the moved .git cannot be deleted", () => {
+    checkout();
+    lock(join(ws, ".git", "objects"));
+    const first = recover("");
+    const moved = list(tmp).filter((f) => f.startsWith("ws.scf-cut-off-"));
+    for (const f of moved) locked.push(join(tmp, f, "git", "objects")); // afterEach gives it back
+    expect(first.status, first.stdout + first.stderr).toBe(0);
+    expect(moved).toHaveLength(1);
+    expect(first.stdout).toContain(`a copy of .git could not be deleted; remove it by hand: ${join(tmp, moved[0])}`);
+    expect(list(ws)).toEqual([]);
+    for (const tool of [TOOL, OLD_TOOL]) {
+      const again = recover("", tool);
+      expect(again.status, again.stdout + again.stderr).toBe(0);
+      expect(list(ws)).toEqual([]);
+    }
+  });
 });
 
 describe("repo-mirror recover with a mirror id", () => {
@@ -300,6 +430,19 @@ describe("repo-mirror recover with a mirror id", () => {
   it("empties the folder and leaves no record", () => {
     mkdirSync(idDir(), { recursive: true });
     checkout();
+    const r = recover(ID);
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain(REMOVED);
+    expect(list(ws)).toEqual([]);
+    expect(records()).toEqual([]);
+  });
+
+  it.each<[string, () => void]>([
+    ["only the outer marker", () => put(join(ws, CUT_OFF_FILE), "")],
+    ["a checkout of that mirror", () => checkout()],
+  ])("recovers with a mirror id that was never used: %s", (_name, make) => {
+    make();
+    expect(existsSync(idDir())).toBe(false);
     const r = recover(ID);
     expect(r.status, r.stdout + r.stderr).toBe(0);
     expect(r.stdout).toContain(REMOVED);
