@@ -480,7 +480,11 @@ is how untrusted text travels: as environment variables, never pasted into a com
 
 **Shipped flows are generated.** `scripts/build-flows.mjs` builds `flows/*.yaml` from shared
 pieces (plan phase, test-and-fix loop, review loop, merge). The YAML files are never edited by
-hand.
+hand. The generator makes and checks every flow before it writes any file, then renames each
+file into place from a temporary file in the same folder. A `.generation-incomplete` marker in
+the folder covers the time between the first and the last rename; the flow loader refuses the
+folder while it is there, and a second `npm run flows` finishes the job. `scripts/flow-output.mjs`
+holds this logic and the lock that keeps two generators from running at once.
 
 ### Run containers (#1451)
 
