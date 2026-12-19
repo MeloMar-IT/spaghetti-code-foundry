@@ -2,7 +2,7 @@
 // sees it answer again, and the sweep or the issues watcher resumes the run through the real scheduler and engine.
 // Only the service's answer and GitHub are fakes. One fake GitHub repository serves the whole file; each test has its own
 // run folder.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server } from "node:net";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -11,10 +11,27 @@ import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadRun } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { DependencyHealth, serverDependencyChecks } from "../src/health/dependencies.js";
+import { dependencyTriesFor } from "../src/queue/dependency-tries.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { resumeDependencyFailed } from "../src/server/dependency-sweep.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
+
+// The next write of this run's run.json fails like on a full disk; every other write is real.
+const disk = vi.hoisted(() => ({ fullFor: "" }));
+vi.mock("node:fs", async (orig) => {
+  const real = await orig<typeof import("node:fs")>();
+  return {
+    ...real,
+    writeFileSync: ((path: string, data: string, opts?: unknown) => {
+      if (disk.fullFor && String(path).startsWith(disk.fullFor)) {
+        disk.fullFor = "";
+        throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      }
+      return real.writeFileSync(path, data, opts as never);
+    }) as typeof real.writeFileSync,
+  };
+});
 
 // test-budget: about 20 s — real runs of the engine and scheduler; one fake repository is made for the whole file.
 const FLOW = "name: quick\nworkspace: empty\nsteps:\n  - {id: work, type: shell, run: 'true'}\n";
@@ -166,5 +183,39 @@ describe("the one retry after a container service outage", () => {
     expect(done.status).toBe("succeeded");
     expect(done.dependencyRetriedAt).toBeDefined();
     expect(done.envRestarts).toBeUndefined();
+  });
+
+  it("lets the watcher queue the retry again after a wait when the run could not be saved", async () => {
+    const { containersUp, scheduler } = parts();
+    const run = await runFlow(parseFlow(FLOW), { runsDir, repo: gh.tmp, task: "t", config: contained, source: "watcher w issue #8", vars: { github_repo: "acme/app", issue: "8" } });
+    const file = join(runsDir, run.runId, "run.json");
+    const before = readFileSync(file, "utf8");
+    let clock = Date.now();
+    const logged: string[] = [];
+    const w = new Watcher(WatcherSchema.parse({ id: "w", github_repo: "acme/app", flow: "quick" }), { scheduler, runsDir, repo: gh.tmp, log: (m) => logged.push(m), containersUp, now: () => clock });
+    const submit = vi.spyOn(scheduler, "submit");
+    const check = async () => {
+      process.env.FAKE_GH_ISSUES = JSON.stringify([{ number: 8, title: "issue 8", labels: [{ name: "claude-factory" }, { name: "factory:failed" }] }]);
+      await w.tick();
+      await scheduler.idle();
+    };
+    await listen(Number(new URL(env.SCF_CONTAINERS_URL!).port));
+    disk.fullFor = `${file}.`; // the temporary file the run is saved through
+    await check();
+    expect(disk.fullFor).toBe(""); // the write was tried and failed
+    expect(readFileSync(file, "utf8")).toBe(before);
+    expect(scheduler.isQueued(run.runId) || scheduler.isActive(run.runId)).toBe(false);
+    await check();
+    expect(submit).toHaveBeenCalledTimes(1);
+    clock += 5 * 60_000;
+    await check();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(logged.join("\n")).toContain("try 2 of 4");
+    const done = loadRun(runsDir, run.runId)!;
+    expect(done.status).toBe("succeeded");
+    expect(done.dependencyRetriedAt).toBeDefined();
+    expect(done.envRestarts).toBeUndefined();
+    await check(); // the next check forgets the count of a run that no longer waits
+    expect(dependencyTriesFor(scheduler).mayTry(run.runId, clock)).toBe(true);
   });
 });

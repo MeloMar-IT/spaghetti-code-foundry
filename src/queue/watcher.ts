@@ -21,6 +21,7 @@ import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from ".
 import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
+import { dependencyTriesFor } from "./dependency-tries.js";
 import { dependencyRetryDue, failedIndex, failureSummary, isBaselineStop } from "../failure.js";
 import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, hasLimitSpentNote, limitSpentComment,limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
@@ -345,8 +346,6 @@ export class Watcher {
   private ticking = false;
   /** Refused runs this process resumed after the refusal was lifted (#922). */
   private readonly liftedTried = new Set<string>();
-  /** Runs whose one retry after a container service outage this process queued (the run records it when it starts). */
-  private readonly dependencyTried = new Set<string>();
   private tickToken = 0;
   /** A check that takes longer is given up, so "Check now" and the next check work again (gh has no timeout). */
   checkTimeoutMs = 10 * 60_000;
@@ -1711,6 +1710,12 @@ export class Watcher {
     return true;
   }
 
+  /** No job of the run waits or runs, and the wait after an earlier try of its retry has passed (#1630). */
+  private mayQueueDependencyRetry(runId: string): boolean {
+    const { scheduler, now = Date.now } = this.d;
+    return !scheduler.isActive(runId) && !scheduler.isQueued(runId) && dependencyTriesFor(scheduler).mayTry(runId, now());
+  }
+
   /** `stillResumable`, and the run was not parked, archived or retried since. */
   private stillRetryable(n: number, was: RunSummary, mark: number): boolean {
     if (!this.stillResumable(n, was, mark)) return false;
@@ -2012,6 +2017,7 @@ export class Watcher {
     // A queued resume of a run that ended in another process (e.g. `scf resume` in a terminal) is not needed any more.
     for (const b of this.d.scheduler.dropEndedResumes((x) => x.githubRepo === this.repo && !!x.issue)) this.act(`#${b.issue} run ${b.runId} ended (${b.status}) outside this server → its queued resume is dropped`);
     const runs = this.latestRuns("issue");
+    dependencyTriesFor(this.d.scheduler).prune(this.d.runsDir);
     const redFlow = this.redFlow();
     if (redFlow) {
       const own = [...(this.cfg.exclude_labels ?? [])];
@@ -2862,7 +2868,7 @@ export class Watcher {
           }
           started++;
           if (isFirst) firstStarted++;
-        } else if (run && this.d.containersUp && !this.dependencyTried.has(run.runId) && dependencyRetryDue(run)) {
+        } else if (run && this.d.containersUp && this.mayQueueDependencyRetry(run.runId) && dependencyRetryDue(run)) {
           // The container service did not answer (#1600): the story goes on by itself, once, when it answers again.
           if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
           if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
@@ -2882,7 +2888,9 @@ export class Watcher {
           // The label write waited: the run is read again before the resume.
           if (!this.stillRetryable(n, run, closedFrom)) continue;
           if (!this.resume(n, run.runId, "the run container service answers again: it goes on once", undefined, true, first, undefined, false, false, true)) continue;
-          this.dependencyTried.add(run.runId);
+          const tries = dependencyTriesFor(this.d.scheduler);
+          const tryNo = tries.queued(run.runId, (this.d.now ?? Date.now)());
+          if (tryNo > 1) this.act(`#${n} the retry of run ${run.runId} did not start: queued again (try ${tryNo} of ${tries.max})`);
           await this.followJob(n, run.runId, this.L.queued);
           started++;
           if (isFirst) firstStarted++;

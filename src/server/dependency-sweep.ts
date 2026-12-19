@@ -2,6 +2,7 @@ import type { WatcherConfig } from "../config.js";
 import { listRunBriefs, loadRun, type RunBrief, type RunSummary } from "../engine/state.js";
 import { dependencyRetryDue } from "../failure.js";
 import { trackingWatcher } from "../next-step.js";
+import { dependencyTriesFor } from "../queue/dependency-tries.js";
 import type { Scheduler } from "../queue/scheduler.js";
 import { hiddenRuns } from "../release/superseded.js";
 import { runOrigin } from "../your-turn.js";
@@ -18,18 +19,16 @@ export interface DependencySweepDeps {
   log: (msg: string) => void;
   /** True: do nothing (a retired install, #1044, or a stopped sweep). */
   off?: () => boolean;
-  /**
-   * Runs this process already queued. A run records its retry only when it starts; until then the queue holds the job.
-   * This keeps a resume that cannot start from being queued on every tick.
-   */
-  tried?: Set<string>;
+  /** The clock of the waits between two tries of one run (#1630). */
+  now?: () => number;
   /** Failed runs found not due, with the time of their run file then: they are not read again on every tick. */
   notDue?: Map<string, string>;
 }
 
 /** The run, when the sweep may retry it now. A run that cannot be read is none. */
 function candidate(deps: DependencySweepDeps, { runId, updatedAt }: Pick<RunBrief, "runId" | "updatedAt">): RunSummary | undefined {
-  if (deps.tried?.has(runId) || deps.notDue?.get(runId) === updatedAt || deps.scheduler.isActive(runId) || deps.scheduler.isQueued(runId)) return undefined;
+  // a run records its retry only when it starts: one that could not start is queued again only after a wait
+  if (!dependencyTriesFor(deps.scheduler).mayTry(runId, (deps.now ?? Date.now)()) || deps.notDue?.get(runId) === updatedAt || deps.scheduler.isActive(runId) || deps.scheduler.isQueued(runId)) return undefined;
   try {
     const run = loadRun(deps.runsDir, runId);
     if (!run || run.movedFrom || !dependencyRetryDue(run)) {
@@ -51,6 +50,8 @@ function candidate(deps: DependencySweepDeps, { runId, updatedAt }: Pick<RunBrie
  * handles, once the service answers again. Returns the ids it queued. The service is asked only when a run waits for it.
  */
 export async function resumeDependencyFailed(deps: DependencySweepDeps): Promise<string[]> {
+  const tries = dependencyTriesFor(deps.scheduler);
+  tries.prune(deps.runsDir);
   const briefs = listRunBriefs(deps.runsDir);
   const failed = briefs.filter((b) => b.status === "failed" && !b.archived);
   if (!failed.some((b) => candidate(deps, b))) return [];
@@ -63,7 +64,8 @@ export async function resumeDependencyFailed(deps: DependencySweepDeps): Promise
     if (!run) continue;
     try {
       deps.scheduler.submit({ kind: "resume", runId: b.runId, dependencyRetry: true }, { source: run.source, owner: run.owner });
-      deps.tried?.add(b.runId);
+      const n = tries.queued(b.runId, (deps.now ?? Date.now)());
+      if (n > 1) deps.log(`run container service: run ${b.runId} did not start its retry: queued again (try ${n} of ${tries.max})`);
       queued.push(b.runId);
     } catch (e) {
       // the retry is not used up: the next look tries again
@@ -82,7 +84,7 @@ export function startDependencySweep(deps: DependencySweepDeps, everyMs = DEPEND
   let told = false;
   let running: Promise<void> | undefined;
   const off = () => stopped || !!deps.off?.();
-  const mine: DependencySweepDeps = { ...deps, tried: deps.tried ?? new Set(), notDue: deps.notDue ?? new Map(), off };
+  const mine: DependencySweepDeps = { ...deps, notDue: deps.notDue ?? new Map(), off };
   const look = async () => {
     try {
       const queued = await resumeDependencyFailed(mine);
