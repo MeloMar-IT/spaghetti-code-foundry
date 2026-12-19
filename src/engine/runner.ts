@@ -68,7 +68,7 @@ function waitForDockerBeforeRetry(box: StepContainer, engine: { log: (line: stri
 import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
-import { runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
+import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
 import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
@@ -588,10 +588,19 @@ async function drive(
   hideKeyVars(providerKeyVars(config));
   hideAiToken();
   hideAiAccounts();
+  // A credential read that fails before a kept step is picked up interrupts the run again: the next resume finds the step (#1618).
+  const startRefused = (e: unknown): Promise<RunSummary> => {
+    let reason = (e as Error).message;
+    if (summary.containerStep) {
+      log(`! ${keptStepWaitsLine(summary.containerStep.stepId, reason)}`);
+      reason = RESTART_INTERRUPTED;
+    }
+    return finish(summary, opts, config, { outcome: "failed", reason, next: summary.state.next, lastOutput: "" });
+  };
   try {
     requireRedaction();
   } catch (e) {
-    return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
+    return startRefused(e);
   }
   const save = () => {
     if (lost()) return;
@@ -638,7 +647,7 @@ async function drive(
     // with that login is denied, and no token is fetched at all
     if (!stepIsolated(summary.owner, summary.vars.github_repo, summary.workspace) && !policy.mandatoryUnusable && flowUsesBot(summary.flowDef)) await botEnv();
   } catch (e) {
-    return finish(summary, opts, config, { outcome: "failed", reason: (e as Error).message, next: summary.state.next, lastOutput: "" });
+    return startRefused(e);
   }
 
   const runCap = config.cost_limits ? summary.flowDef.limits.max_cost_usd : undefined;
@@ -854,12 +863,28 @@ async function drive(
       save();
     }
     result = await loop(engine, scope, resume?.startAt ?? null, opts.runsDir, userLeft, projectLeft);
+    // #1618: a gate (a stop before the step, a budget, a plugin check) ended the run at the kept step before it was picked up. Its
+    // container and record would be removed as for any other end, so the run is interrupted instead, as for a failed pickup.
+    const pending = summary.containerStep;
+    if (pending && result.outcome !== "succeeded" && result.next === pending.stepId && !opts.signal?.aborted && !lost()) {
+      engine.keptUncollected = pending.stepId;
+      log(`! ${keptStepWaitsLine(pending.stepId, result.reason ?? "no result")}`);
+      result = { outcome: "failed", reason: RESTART_INTERRUPTED, next: pending.stepId, lastOutput: result.lastOutput };
+    }
   } catch (e) {
-    result = { outcome: "failed", reason: `internal error: ${(e as Error).message}`, next: summary.state.next, lastOutput: "" };
+    const next = summary.state.next;
+    let reason = `internal error: ${(e as Error).message}`;
+    if (next !== null && keptStepUncollected(summary, next, { top: true, inContainer: Boolean(box), aborted: Boolean(opts.signal?.aborted) })) {
+      engine.keptUncollected = next;
+      log(`! ${keptStepWaitsLine(next, reason)}`);
+      reason = RESTART_INTERRUPTED;
+    }
+    result = { outcome: "failed", reason, next, lastOutput: "" };
   } finally {
     // the container goes before the run is marked as no longer running; a run another process took over keeps its container
     // a restart of the server leaves the step that was kept running in the container; every other end removes it (#1467)
-    const keptStep = opts.signal?.reason === RESTART_INTERRUPT ? summary.containerStep : undefined;
+    const uncollected = engine.keptUncollected !== undefined && engine.keptUncollected === summary.containerStep?.stepId;
+    const keptStep = opts.signal?.reason === RESTART_INTERRUPT || uncollected ? summary.containerStep : undefined;
     if (box && !lost()) {
       if (keptStep) log(`· the run container keeps running: step "${keptStep.stepId}" goes on in it and is picked up when the run resumes`);
       else {
@@ -981,7 +1006,8 @@ async function finish(summary: RunSummary, opts: CommonOptions, config: Config, 
   const back = codexLoginReturnLine(returnCodexLogin(summary.runDir));
   if (back) appendLiveLog(summary.runDir, back);
   summary.status = r.outcome;
-  summary.reason = r.reason === undefined ? undefined : redactText(r.reason);
+  // the fixed interruption text holds no secret, and an unreadable credential store would replace it (#1618)
+  summary.reason = r.reason === undefined || r.reason === RESTART_INTERRUPTED ? r.reason : redactText(r.reason);
   summary.state.next = r.next;
   if (r.outcome !== "waiting") summary.waiting = undefined;
   summary.stepStartedAt = undefined;
@@ -1220,8 +1246,17 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         }
       }
     }
+    // #1618: whatever ended the step (a refusal, a failed credential read, an error), a kept step that was not picked up has no
+    // result: nothing is recorded, `on_failure` is not followed, and the run is interrupted again
+    if (keptStepUncollected(summary, step.id, { top, inContainer: Boolean(engine.container), aborted: Boolean(engine.signal?.aborted) })) {
+      engine.keptUncollected = step.id;
+      engine.log(`! ${keptStepWaitsLine(step.id, res.error || res.output || "no result")}`);
+      visits[step.id] = visit - 1;
+      setNext(step.id);
+      return { outcome: "failed", reason: RESTART_INTERRUPTED, next: step.id, lastOutput };
+    }
     if (top) summary.stepStartedAt = undefined; // recordStep saves it
-    res = { ...res, output: redactText(res.output), ...(res.error === undefined ? {} : { error: redactText(res.error) }) };
+    res ={ ...res, output: redactText(res.output), ...(res.error === undefined ? {} : { error: redactText(res.error) }) };
     const paths = await stepAfterPaths(engine);
     // looked at after the last wait before the record: the step may have run for hours
     if (engine.lost?.()) return lostResult();

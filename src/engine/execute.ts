@@ -164,6 +164,8 @@ export interface Engine {
   depsFailed?: string;
   /** The top-level claude or shell step that runs now and may go on in the run container through a restart of the server (#1467). */
   keptStepId?: string;
+  /** #1618: the step that went on through a restart and could not be picked up: its container and record stay. */
+  keptUncollected?: string;
 }
 
 export interface ApprovalDecision {
