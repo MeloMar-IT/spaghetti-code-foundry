@@ -234,6 +234,76 @@ export function scanOrder(branches: readonly string[], last: string | undefined)
   return [...sorted.filter((b) => b > last), ...sorted.filter((b) => b <= last)];
 }
 
+/** The most branch names one run gets to check (#1605). The cursor carries the place to the next run. */
+export const SCAN_ORDER_MAX = 5000;
+/** A longer line of the branch list is dropped, never kept whole (#1605); a skill branch name is much shorter. */
+export const SCAN_LINE_MAX = 256;
+
+/**
+ * `scanOrder(lines, last).slice(0, keep)` for a list of any length, read in parts that may cut a line anywhere (#1605).
+ * Each side of `last` is cut to its `keep` smallest names when it grows, so the memory used does not grow with the list.
+ */
+export class ScanOrderSelector {
+  private readonly last: string | undefined;
+  private readonly keep: number;
+  private readonly after: string[] = [];
+  private readonly upTo: string[] = [];
+  private partial = "";
+  private overlong = false;
+
+  constructor(last: string | undefined, keep: number = SCAN_ORDER_MAX) {
+    this.last = last;
+    this.keep = Math.max(1, Math.trunc(keep));
+  }
+
+  /** The names held now, for tests of the bound. */
+  get held(): number {
+    return this.after.length + this.upTo.length;
+  }
+
+  /** The next part of the list. */
+  push(text: string): void {
+    let start = 0;
+    for (let end = text.indexOf("\n"); end !== -1; end = text.indexOf("\n", start)) {
+      this.extend(text.slice(start, end));
+      this.finishLine();
+      start = end + 1;
+    }
+    this.extend(text.slice(start));
+  }
+
+  /** Reads the last unfinished line and returns the names in the order to check them. */
+  end(): string[] {
+    this.finishLine();
+    this.trim(this.after);
+    this.trim(this.upTo);
+    return [...this.after, ...this.upTo].slice(0, this.keep);
+  }
+
+  private extend(piece: string): void {
+    if (this.overlong) return;
+    this.overlong = this.partial.length + piece.length > SCAN_LINE_MAX;
+    this.partial = this.overlong ? "" : this.partial + piece;
+  }
+
+  private finishLine(): void {
+    const name = this.partial;
+    this.partial = "";
+    this.overlong = false;
+    if (runOfSkillBranch(name) === undefined) return;
+    const side = this.last !== undefined && name > this.last ? this.after : this.upTo;
+    side.push(name);
+    if (side.length > 2 * this.keep) this.trim(side);
+  }
+
+  /** Sorted, each name once, cut to the `keep` smallest. */
+  private trim(list: string[]): void {
+    const kept = [...new Set(list)].sort(compareCodeUnits).slice(0, this.keep);
+    list.length = 0;
+    for (const name of kept) list.push(name);
+  }
+}
+
 export interface SkillChange {
   skill: SkillId;
   from: string;

@@ -1,5 +1,6 @@
+// test-budget: the file runs a real server with signed-in users (about 36 s) and hashes passwords for the account tests (about 2 s each), as it did before the move-lock cases were added; those cases take about 20 ms together.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -12,6 +13,7 @@ import {
 import { acquireLock, lockHolder, lockPath, releaseLock } from "../src/home-migrate.js";
 import { StoreError, withAuthLock, writeJsonFile } from "../src/auth/store.js";
 import { createUser, setStatus } from "../src/auth/users.js";
+import { SonarTokenUnconfirmed } from "../src/sonar.js";
 import { RESTART_CODE } from "../src/supervise.js";
 import { signInAs } from "./helpers/session.js";
 
@@ -145,6 +147,94 @@ describe("claimRunStart", () => {
     mkdirSync(newHome);
     await expect(runFlow(flow, { task: "t", repo: tmp, runsDir: join(oldHome, "runs"), runId: "refused" })).rejects.toThrow(/moved to/);
     expect(existsSync(join(oldHome, "runs", "refused"))).toBe(false);
+  });
+});
+
+// a read-only folder does not stop root
+describe.skipIf(process.getuid?.() === 0)("when the move lock cannot be released", () => {
+  const runsDir = () => join(oldHome, "runs");
+  /** Makes the folder that holds the move lock read-only. The auth lock is in `oldHome`, which stays writable. */
+  const stick = () => chmodSync(tmp, 0o500);
+  beforeEach(() => setFactoryHome(oldHome));
+  afterEach(() => {
+    chmodSync(tmp, 0o700);
+    rmSync(lockPath(newHome), { recursive: true, force: true });
+  });
+  const thrown = (fn: () => unknown): unknown => {
+    try {
+      fn();
+    } catch (e) {
+      return e;
+    }
+    return undefined;
+  };
+
+  it("still throws after a successful write when there is no callback", () => {
+    let n = 0;
+    const error = thrown(() =>
+      claimRunStart(runsDir(), () => {
+        n++;
+        stick();
+      }),
+    );
+    expect(error).toMatchObject({ code: expect.stringMatching(/^E(?:ACCES|PERM)$/) });
+    expect(n).toBe(1);
+  });
+
+  it("keeps the error of the write", () => {
+    const failure = new Error("the write failed");
+    const error = thrown(() =>
+      claimRunStart(runsDir(), () => {
+        stick();
+        throw failure;
+      }),
+    );
+    expect(error).toBe(failure);
+  });
+
+  it.each([true, false])("keeps the outcome %s of a token operation", (outcome) => {
+    const seen: StoreError[] = [];
+    const result = withAuthLock(
+      () => {
+        stick();
+        return outcome;
+      },
+      undefined,
+      (e) => seen.push(e),
+    );
+    expect(result).toBe(outcome);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeInstanceOf(StoreError);
+    expect(seen[0]?.file).toBe(lockPath(newHome));
+  });
+
+  it("keeps the error of a token operation", () => {
+    const failure = new SonarTokenUnconfirmed();
+    const error = thrown(() =>
+      withAuthLock(
+        () => {
+          stick();
+          throw failure;
+        },
+        undefined,
+        () => {},
+      ),
+    );
+    expect(error).toBe(failure);
+  });
+
+  it("ignores a callback that throws", () => {
+    const result = withAuthLock(
+      () => {
+        stick();
+        return 1;
+      },
+      undefined,
+      () => {
+        throw new Error("callback broke");
+      },
+    );
+    expect(result).toBe(1);
   });
 });
 

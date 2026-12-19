@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
-import { getUser, listUsers, setStatus, setView, usersPath } from "../src/auth/users.js";
+import { AI_ASSIGNMENT_NOT_AUDITED, getUser, listUsers, setStatus, setView, usersPath } from "../src/auth/users.js";
+import { deletedButText } from "../src/server/api-users.js";
 import type { ServerOptions, startServer } from "../src/server/server.js";
 import { fakeKeychain, fakeToken, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -59,6 +60,21 @@ interface Srv {
   ctx: Awaited<ReturnType<typeof startServer>>["ctx"];
   close: () => void;
 }
+
+describe("deletedButText", () => {
+  it("is nothing for a complete delete", () => {
+    expect(deletedButText({ oldKeysLeft: 0 })).toBeUndefined();
+  });
+
+  it("keeps the old-key text as it was", () => {
+    expect(deletedButText({ oldKeysLeft: 1 })).toBe(`the account was deleted, but ${OLD_KEY}`);
+  });
+
+  it("names the missing audit line, alone or with the old key", () => {
+    expect(deletedButText({ oldKeysLeft: 0, aiAssignmentNotAudited: true })).toBe(`the account was deleted, but ${AI_ASSIGNMENT_NOT_AUDITED}`);
+    expect(deletedButText({ oldKeysLeft: 1, aiAssignmentNotAudited: true })).toBe(`the account was deleted, but ${OLD_KEY}; also, ${AI_ASSIGNMENT_NOT_AUDITED}`);
+  });
+});
 
 describe("users API", () => {
   const open: Srv[] = [];

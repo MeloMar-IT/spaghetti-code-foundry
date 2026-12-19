@@ -1,4 +1,5 @@
-import { MONITOR_ACTOR, writeAudit } from "../auth/audit.js";
+import { MONITOR_ACTOR, appendAuditLocked, snapshotAudit, tailAuditLocked, writeAudit, type ActionAuditEvent, type AuditRecord, type AuditSnapshot } from "../auth/audit.js";
+import { withAuthLock } from "../auth/store.js";
 import { firstAdmin, getUser, type User } from "../auth/users.js";
 import type { Target } from "../agents/targets.js";
 import type { Config } from "../config.js";
@@ -7,10 +8,10 @@ import { guardedLine, type GuardOptions } from "../help/guard.js";
 import { investigate } from "../help/investigate.js";
 import { cleanAnswer, healPrompt, healQuestion, type CleanAnswer } from "../help/self-heal-answer.js";
 import { markLogged, owedRepairs, readActs, recoverActs } from "../help/self-heal-acts.js";
-import { HEAL_WORDS, claimHeal, finishHeal, healKey, healSpentToday, isKnown, markAudited, readStore, setSince, settleRunning, type HealEntry, type HealOutcome } from "../help/self-heal.js";
+import { HEAL_WORDS, claimHeal, finishHeal, healAttemptId, healKey, healSpentToday, isKnown, markAuditedLocked, noteHealSpend, readStore, setSince, settleRunning, type HealEntry, type HealOutcome } from "../help/self-heal.js";
 import { spentToday } from "../help/store.js";
 import type { ToolResult, ToolRunner } from "../help/tools.js";
-import { FLOOR_USD, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, type Asker } from "../help/turn.js";
+import { FLOOR_USD, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, questionCostInFlight, type Asker } from "../help/turn.js";
 import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "../monitor/detectors.js";
 import { recordRepair, repairRecorded, type RepairInput } from "../monitor/repair-log.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../steps/claude.js";
@@ -84,6 +85,8 @@ export interface SelfHealDeps {
   /** Which runs are story work; tests replace it. */
   flows?: (run: RunSummary) => boolean;
   audit?: typeof writeAudit;
+  /** Writes the audit line of an investigation, inside the lock; tests replace it. */
+  auditLocked?: typeof appendAuditLocked;
   /** Parts of the action checks tests replace. */
   actions?: HealActDeps["actions"];
 }
@@ -94,6 +97,38 @@ function adminFor(ctx: ApiContext, runId: string): Asker | undefined {
   const owner = ctx.scheduler.ownerOf(runId);
   const user = active(owner ? getUser(owner) : undefined) ?? active(firstAdmin());
   return user ? { id: user.id, role: "admin" } : undefined;
+}
+
+type FinishedEntry = HealEntry & { result: Exclude<HealEntry["result"], "running"> };
+
+const owedEntries = (): FinishedEntry[] => readStore().entries.filter((e): e is FinishedEntry => e.result !== "running" && !e.audited);
+
+/** The audit line of a finished entry, without its attempt id. */
+function auditEvent(e: FinishedEntry, acts: ReturnType<typeof readActs>): ActionAuditEvent & { detail: string } {
+  const result = e.result === "failed" || e.result === "daily-limit" ? "failed" : "ok";
+  const act = acts.find((a) => a.key === e.key && a.result !== "started");
+  const acted = act ? `; acted alone; ${act.name} ${act.result}` : "";
+  return { action: "help-ask", result, target: `run ${e.run}`, detail: `self-heal; ${HEAL_WORDS[e.result]}${acted}; cost $${e.costUsd.toFixed(3)}` };
+}
+
+const withAttempt = (e: FinishedEntry, detail: string): string => `${detail}; attempt ${healAttemptId(e)}`;
+
+/**
+ * The keys of the entries whose line is already in audit.jsonl. A line without an attempt id (written by an older
+ * version) counts when it says the same and is not older than the entry; one line counts for one entry.
+ */
+function linesWritten(owed: readonly FinishedEntry[], acts: ReturnType<typeof readActs>, lines: readonly AuditRecord[]): string[] {
+  const records: (AuditRecord | undefined)[] = [...lines];
+  return owed
+    .filter((e) => {
+      const event = auditEvent(e, acts);
+      const full = withAttempt(e, event.detail);
+      const at = records.findIndex((r) => r !== undefined && r.target === event.target && (r.detail === full || (r.detail === event.detail && r.time >= e.at)));
+      if (at < 0) return false;
+      records[at] = undefined;
+      return true;
+    })
+    .map((e) => e.key);
 }
 
 export class SelfHeal {
@@ -112,6 +147,14 @@ export class SelfHeal {
   private readonly unsaved = new Map<string, HealOutcome>();
   /** What came of actions and is not stored yet. */
   private readonly unsettled = new Set<HealActed>();
+  /** The server start, or the last look that saw the switch off: where the first `since` begins. */
+  private watchFrom?: Date;
+  /** audit.jsonl as read before the lock, to be reconciled under it before the first append (and after a failed one). */
+  private scan?: AuditSnapshot;
+  /** Whether the lines of owed entries must be looked for before anything is appended. */
+  private scanOwed = true;
+  /** Entries whose audit line is written and that are not yet marked. */
+  private readonly written = new Set<string>();
 
   constructor(
     private readonly ctx: ApiContext,
@@ -121,6 +164,7 @@ export class SelfHeal {
   start(everyMs = HEAL_EVERY_MS, off: () => boolean = () => false): void {
     if (this.timer) return;
     this.stopped = false;
+    this.watchFrom ??= this.now;
     this.timer = setInterval(() => {
       if (!off()) void this.check();
     }, everyMs);
@@ -179,17 +223,18 @@ export class SelfHeal {
     if (readStore().entries.some((e) => e.result === "running")) settleRunning();
     // the same for an action that was started: it is not known what came of it, and it is never repeated
     this.deliverRepairs(true);
-    this.deliver();
+    await this.deliver();
     const config = this.ctx.config();
     const since = readStore().since;
     if (!config.help.self_heal.enabled) {
+      this.watchFrom = this.now;
       if (since !== undefined) setSince(undefined);
       this.seen.clear();
       this.later.clear();
       return;
     }
-    // one look early, so a run that ended just before this first look counts
-    const from = since ?? new Date(this.now.getTime() - HEAL_EVERY_MS).toISOString();
+    // a late first look loses nothing; with neither a start nor an off seen, one look early
+    const from = since ?? (this.watchFrom ?? new Date(this.now.getTime() - HEAL_EVERY_MS)).toISOString();
     if (since === undefined) setSince(from);
     if (!selfHealOn(config)) return;
     const found = healTarget(config);
@@ -223,6 +268,9 @@ export class SelfHeal {
       if (!asker) return this.log("self-healing has no active administrator to look things up as");
       const { per_run_usd: perRunUsd, per_day_usd: perDayUsd } = config.help.self_heal;
       const daily = config.cost_limits && !found.target.free ? config.help.daily_budget_usd : undefined;
+      // questions that run now leave nothing: the failure waits for a later look
+      const held = questionCostInFlight();
+      if (daily !== undefined && held > 0 && daily - spentToday({ now: () => this.now }) - healSpentToday(readStore().entries, this.now) - held < FLOOR_USD) return;
       const claim = claimHeal(
         { run: run.runId, step: failure.step, fingerprint: unexplainedFingerprint(run.flow, failure) },
         { perRunUsd, perDayUsd, ...(daily !== undefined ? { helpLeftUsd: daily - spentToday({ now: () => this.now }) } : {}) },
@@ -234,7 +282,7 @@ export class SelfHeal {
         await this.investigateOne(run, failure, asker, found.target, config);
         return;
       }
-      this.deliver();
+      await this.deliver();
     }
   }
 
@@ -278,10 +326,25 @@ export class SelfHeal {
         prepare: (sources) => prepareTurn({ owner: asker.id, role: "admin", question: "Why did this run fail?", history: [] }, sources, guard, null),
         prompt: (ready, lookups) => healPrompt(data, ready, lookups, healActOn(this.ctx.config())),
         call: async (prompt, caps) => {
+          // what the call may cost is stored before it is made: questions see it, and no call is made unrecorded
+          if (!target.free) {
+            try {
+              noteHealSpend(key, spent + (caps.maxBudgetUsd ?? 0));
+            } catch {
+              this.log("the spending of an investigation could not be stored");
+              return { ok: false, output: "", error: "the spending could not be stored" };
+            }
+          }
           const r = await helpModelCall({ config, target, prompt, caps, signal: abort.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
           if (!target.free) {
             if (typeof r.costUsd === "number" && Number.isFinite(r.costUsd)) spent += Math.max(0, r.costUsd);
             else unknown = true;
+            try {
+              noteHealSpend(key, unknown ? Math.max(limits.per_run_usd, spent) : spent);
+            } catch {
+              // what is stored stays the higher amount of before the call
+              this.log("the spending of an investigation could not be stored");
+            }
           }
           return r;
         },
@@ -290,7 +353,7 @@ export class SelfHeal {
           // a cost that is not known may be all of it
           if (unknown) return 0;
           const others = healSpentToday(readStore().entries, this.now, key);
-          const shared = callCap(config, target, { unrecorded: others + spent }, { now: () => this.now });
+          const shared = callCap(config, target, { unrecorded: questionCostInFlight(), heal: others + spent }, { now: () => this.now });
           return Math.min(shared ?? Infinity, limits.per_run_usd - spent);
         },
         tools,
@@ -320,7 +383,7 @@ export class SelfHeal {
     this.unsaved.set(key, { ...outcome, costUsd });
     this.save();
     this.deliverRepairs();
-    this.deliver();
+    await this.deliver();
   }
 
   /**
@@ -349,20 +412,61 @@ export class SelfHeal {
     }
   }
 
-  /** Writes the audit lines that are still owed. One that cannot be written is tried again at a later look. */
-  private deliver(): void {
-    const owed = readStore().entries.filter((e): e is HealEntry & { result: Exclude<HealEntry["result"], "running"> } => e.result !== "running" && !e.audited);
-    const acts = owed.length ? readActs() : [];
-    for (const e of owed) {
+  /**
+   * Writes the audit lines that are still owed, each once: the line and its mark are written under one lock, and a line
+   * that is already there is only marked. One that cannot be written is tried again at a later look.
+   */
+  private async deliver(): Promise<void> {
+    if (!owedEntries().length) return;
+    // the log is read before the lock is taken: a large file must not hold the lock or the event loop
+    if (this.scanOwed && !this.scan) {
       try {
-        const result = e.result === "failed" || e.result === "daily-limit" ? "failed" : "ok";
-        const act = acts.find((a) => a.key === e.key && a.result !== "started");
-        const acted = act ? `; acted alone; ${act.name} ${act.result}` : "";
-        (this.deps.audit ?? writeAudit)(MONITOR_ACTOR, { action: "help-ask", result, target: `run ${e.run}`, detail: `self-heal; ${HEAL_WORDS[e.result]}${acted}; cost $${e.costUsd.toFixed(3)}` }, 0);
+        this.scan = await snapshotAudit((r) => r.by === MONITOR_ACTOR && r.action === "help-ask");
       } catch {
         return this.log("audit.jsonl not written (help-ask)");
       }
-      markAudited(e.key);
     }
+    let appendFailed = false;
+    let markFailed = false;
+    try {
+      withAuthLock(() => {
+        const owed = owedEntries();
+        if (!owed.length) return;
+        const acts = readActs();
+        if (this.scanOwed) {
+          // the lines written since the snapshot are read under the lock; a log that changed meanwhile is read again later
+          const snap = this.scan;
+          this.scan = undefined;
+          const tail = snap && tailAuditLocked(snap, (r) => r.by === MONITOR_ACTOR && r.action === "help-ask");
+          if (!snap || !tail) return;
+          for (const key of linesWritten(owed, acts, [...snap.records, ...tail])) this.written.add(key);
+          this.scanOwed = false;
+        }
+        for (const e of owed) {
+          if (this.written.has(e.key)) continue;
+          const event = auditEvent(e, acts);
+          try {
+            (this.deps.auditLocked ?? appendAuditLocked)(MONITOR_ACTOR, { ...event, detail: withAttempt(e, event.detail) });
+          } catch {
+            // the line may be in the file all the same: it is looked for again, before the next append
+            this.scanOwed = true;
+            appendFailed = true;
+            break;
+          }
+          this.written.add(e.key);
+        }
+        const marked = owed.map((e) => e.key).filter((k) => this.written.has(k));
+        try {
+          markAuditedLocked(marked);
+          for (const key of marked) this.written.delete(key);
+        } catch {
+          markFailed = true;
+        }
+      }, 0);
+    } catch {
+      appendFailed = true;
+    }
+    if (appendFailed) this.log("audit.jsonl not written (help-ask)");
+    if (markFailed) this.log("the record of self-healing cannot be written");
   }
 }

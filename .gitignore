@@ -1,6 +1,8 @@
 node_modules
 # The lock of a running `npm run flows` (scripts/flow-output.mjs)
 .generation-lock-*
+# The lock of a running `npm pack` (scripts/flow-output.mjs)
+/.flow-pack-lock
 # macOS writes these into every folder it shows; a tracked one blocks the self-update.
 .DS_Store
 dist/

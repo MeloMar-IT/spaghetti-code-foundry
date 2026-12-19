@@ -1,14 +1,15 @@
 // The shared AI accounts (#1376): the store functions on the real files, with a fake Keychain or the encrypted secret file.
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AI_ACCOUNTS_MAX, AI_ACCOUNTS_OWNER, AiAccountError, addAiAccount, aiAccountFor, aiAccountIdsOf, aiAccountsPath, readAiAccount, listAiAccounts, removeAiAccount, setAiAccountOf,
 } from "../src/auth/ai-accounts.js";
 import { auditPath } from "../src/auth/audit.js";
-import { createUser, deleteUser, listUsers, usersPath } from "../src/auth/users.js";
+import { userCommand, type UserIo } from "../src/auth/cli.js";
+import { AI_ASSIGNMENT_NOT_AUDITED, createUser, deleteUser, listUsers, usersPath } from "../src/auth/users.js";
 import { redactText } from "../src/credentials/redact.js";
 import { credentialsPath, listCredentials, oldKeysLeft, removeCredential } from "../src/credentials/store.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -17,14 +18,26 @@ import { TEST_PASSWORD } from "./helpers/session.js";
 /** A printable placeholder that is not shaped like any real token. */
 const fakeToken = (tag = "Zx9") => `placeholder-${tag}-not-a-real-value`;
 
-const failWrite = vi.hoisted(() => ({ on: false }));
+/** `on`: every prepared line fails; `action`: the lines of that action fail, prepared or appended. */
+const failWrite = vi.hoisted(() => ({ on: false, action: undefined as string | undefined }));
+const failing = (action: string) => failWrite.on || failWrite.action === action;
 vi.mock("../src/auth/audit.js", async (original) => {
   const real = await original<typeof import("../src/auth/audit.js")>();
   return {
     ...real,
     prepareAuditLocked: (by: string, event: Parameters<typeof real.prepareAuditLocked>[1]) => {
       const log = real.prepareAuditLocked(by, event);
-      return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
+      return failing(event.action) ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
+    },
+    // the failing lines are left out of the real batch; the batch then reports the miss, as a real one would
+    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1]) => {
+      const kept = events.filter((e) => !failing(e.action));
+      const log = real.prepareAuditBatchLocked(by, kept);
+      return kept.length === events.length ? log : { write: () => { log.write(); throw new Error("no space"); }, close: () => log.close() };
+    },
+    appendAuditLocked: (by: string, event: Parameters<typeof real.appendAuditLocked>[1]) => {
+      if (failWrite.action === event.action) throw new Error("no space");
+      real.appendAuditLocked(by, event);
     },
   };
 });
@@ -52,6 +65,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   failWrite.on = false;
+  failWrite.action = undefined;
   kc.remove();
 });
 afterAll(() => {
@@ -265,6 +279,90 @@ describe("removing", () => {
   });
 });
 
+describe("removing, with assignments left by deleted people", () => {
+  const OWNER_ONLY = "claude: owner, codex: owner";
+  /** Takes people out of users.json only, as an older version's delete could leave things. */
+  const dropUsers = (...ids: string[]) => {
+    const file = JSON.parse(text(usersPath())) as { users: { id: string }[] };
+    writeFileSync(usersPath(), JSON.stringify({ ...file, users: file.users.filter((u) => !ids.includes(u.id)) }));
+  };
+  const assignments = () => (JSON.parse(text(aiAccountsPath())) as { assignments: unknown }).assignments;
+  /** A third person, copied from Bob: no password hashing needed. */
+  const addPerson = () => {
+    const file = JSON.parse(text(usersPath())) as { users: { id: string; email: string }[] };
+    const id = randomUUID();
+    const like = file.users.find((u) => u.id === bob)!;
+    writeFileSync(usersPath(), JSON.stringify({ ...file, users: [...file.users, { ...like, id, email: "cat@example.com" }] }));
+    return id;
+  };
+
+  it("clears them for every account, with a line each, before the removal line", () => {
+    const c = claude();
+    const d = openai();
+    const cat = addPerson();
+    setAiAccountOf(bob, { claude: c.id });
+    setAiAccountOf(cat, { codex: d.id });
+    setAiAccountOf(ann, { codex: d.id });
+    dropUsers(bob, cat);
+    const before = audit().length;
+    expect(removeAiAccount(c.id, ann)).toEqual({ oldKeysLeft: 0 });
+    expect(assignments()).toEqual({ [ann]: { codex: d.id } });
+    const lines = audit().slice(before).map((l) => [l.action, l.result, l.userId ?? l.target, l.detail]);
+    expect(lines).toHaveLength(3);
+    expect(lines.slice(0, 2)).toEqual(expect.arrayContaining([
+      ["ai-account-assign", "ok", bob, OWNER_ONLY],
+      ["ai-account-assign", "ok", cat, OWNER_ONLY],
+    ]));
+    expect(lines[2]).toEqual(["ai-account-remove", "ok", c.id, "claude-oauth-token"]);
+  });
+
+  it("is still refused for a living person and clears nothing", () => {
+    const c = claude();
+    setAiAccountOf(bob, { claude: c.id });
+    setAiAccountOf(ann, { claude: c.id });
+    dropUsers(bob);
+    const before = [...state(), text(auditPath())];
+    expect(code(() => removeAiAccount(c.id, ann))).toBe("in-use");
+    expect([...state(), text(auditPath())]).toEqual(before);
+  });
+
+  it("changes nothing when users.json is broken, also for an unused account", () => {
+    const c = claude();
+    const d = openai();
+    setAiAccountOf(bob, { codex: d.id });
+    writeFileSync(usersPath(), "{");
+    const before = [...state(), text(auditPath())];
+    expect(() => removeAiAccount(c.id, ann)).toThrow("is not valid JSON");
+    expect([...state(), text(auditPath())]).toEqual(before);
+  });
+
+  it("uses one open file for any number of cleared people", () => {
+    const c = claude();
+    const fds = () => readdirSync(process.platform === "linux" ? "/proc/self/fd" : "/dev/fd").length;
+    const file = JSON.parse(text(aiAccountsPath())) as { assignments: Record<string, { claude: string }> };
+    // more entries than a process may have open files; none of these people is in users.json
+    for (let i = 0; i < 400; i++) file.assignments[randomUUID()] = { claude: c.id };
+    writeFileSync(aiAccountsPath(), JSON.stringify(file));
+    const openBefore = fds();
+    expect(removeAiAccount(c.id, ann)).toEqual({ oldKeysLeft: 0 });
+    expect(fds()).toBe(openBefore);
+    expect(assignments()).toEqual({});
+    expect(audit().filter((l) => l.action === "ai-account-assign" && l.detail === OWNER_ONLY)).toHaveLength(400);
+    expect(audit().at(-1)).toMatchObject({ action: "ai-account-remove", result: "ok", target: c.id });
+  });
+
+  it("says not-audited when a cleanup line cannot be written, and still writes the removal line", () => {
+    const c = claude();
+    setAiAccountOf(bob, { claude: c.id });
+    dropUsers(bob);
+    failWrite.action = "ai-account-assign";
+    expect(code(() => removeAiAccount(c.id, ann))).toBe("not-audited");
+    expect(listAiAccounts()).toEqual([]);
+    expect(assignments()).toEqual({});
+    expect(audit().at(-1)).toMatchObject({ action: "ai-account-remove", result: "ok", target: c.id });
+  });
+});
+
 describe("the audit log", () => {
   it("has one line per change, with ids and kinds only", () => {
     const secret = fakeToken();
@@ -301,9 +399,31 @@ describe("deleting a person", () => {
   it("removes the assignment", () => {
     const c = claude();
     setAiAccountOf(bob, { claude: c.id });
-    deleteUser(bob, { by: ann });
+    expect(deleteUser(bob, { by: ann }).aiAssignmentNotAudited).toBeUndefined();
     expect(listAiAccounts()[0]!.assigned).toEqual([]);
     expect(audit().filter((l) => l.action === "ai-account-assign").at(-1)).toMatchObject({ userId: bob, detail: "claude: owner, codex: owner" });
+  });
+
+  it("reports an assignment audit failure when the delete line is written", () => {
+    const c = claude();
+    setAiAccountOf(bob, { claude: c.id });
+    const before = audit().length;
+    failWrite.action = "ai-account-assign";
+    expect(deleteUser(bob, { by: ann })).toEqual({ email: "bob@example.com", credentials: 0, oldKeysLeft: 0, aiAssignmentNotAudited: true });
+    expect(listUsers().some((u) => u.id === bob)).toBe(false);
+    expect(listAiAccounts()[0]!.assigned).toEqual([]);
+    expect(audit().at(-1)).toMatchObject({ action: "delete", userId: bob });
+    expect(audit().slice(before).filter((l) => l.action === "ai-account-assign")).toEqual([]);
+  });
+
+  it("makes scf user delete say so and exit 1", async () => {
+    const c = claude();
+    setAiAccountOf(bob, { claude: c.id });
+    failWrite.action = "ai-account-assign";
+    const out: string[] = [];
+    const io: UserIo = { isTTY: false, ask: async () => "", askHidden: async () => "", readStdinLine: async () => undefined, out: (line) => void out.push(line) };
+    await expect(userCommand({ positionals: ["delete", "bob@example.com"], values: {} }, io)).resolves.toBe(1);
+    expect(out).toContain(`the account was deleted, but ${AI_ASSIGNMENT_NOT_AUDITED}`);
   });
 
   it("keeps the assignment when the delete stops before the account is gone, and a second run finishes it", () => {
@@ -323,13 +443,17 @@ describe("deleting a person", () => {
     const c = claude();
     setAiAccountOf(bob, { claude: c.id });
     mkdirSync(`${aiAccountsPath()}.tmp`);
-    deleteUser(bob, { by: ann });
+    expect(deleteUser(bob, { by: ann })).not.toHaveProperty("aiAssignmentNotAudited");
     rmSync(`${aiAccountsPath()}.tmp`, { recursive: true });
     expect(listUsers().some((u) => u.id === bob)).toBe(false);
     expect(listAiAccounts()[0]!.assigned).toEqual([{ userId: bob, agent: "claude" }]);
     expect(audit().at(-1)).toMatchObject({ action: "delete", userId: bob });
     expect(removeAiAccount(c.id, ann)).toEqual({ oldKeysLeft: 0 });
     expect(JSON.parse(text(aiAccountsPath()))).toEqual({ version: 1, accounts: [], assignments: {} });
+    expect(audit().slice(-2)).toMatchObject([
+      { action: "ai-account-assign", result: "ok", userId: bob, detail: "claude: owner, codex: owner" },
+      { action: "ai-account-remove", result: "ok", target: c.id },
+    ]);
   });
 
   it("stops before anything changes when ai-accounts.json is broken", () => {
@@ -404,5 +528,18 @@ describe("the accounts of a run (#1378)", () => {
     expect(code(() => readAiAccount(o.id, "claude"))).toBe("unreadable");
     removeCredential(AI_ACCOUNTS_OWNER, o.id);
     expect(code(() => readAiAccount(o.id, "codex"))).toBe("unreadable");
+  });
+
+  it("readAiAccount says busy, without the secret, while another process holds the auth lock", () => {
+    const secret = fakeToken("Lk2");
+    const c = claude("Locked", secret);
+    const lock = join(dirname(aiAccountsPath()), "auth.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "1");
+    try {
+      expect(() => readAiAccount(c.id, "claude")).toThrow(expect.objectContaining({ code: "busy", message: expect.not.stringContaining(secret) }));
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
   });
 });

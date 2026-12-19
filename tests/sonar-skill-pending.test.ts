@@ -307,6 +307,32 @@ describe("sonar_skill_pending: only the Foundry's own repository", () => {
   });
 });
 
+describe("sonar_skill_pending: a list that scan-order prints only in part (#1605)", () => {
+  /** A stand-in for tools/sonar-skill: scan-order prints the first two names, and each check refuses the branch. */
+  function partTools() {
+    const dir = join(tmp, "part-tools");
+    mkdirSync(dir);
+    const script = [
+      "const c = process.argv[2];",
+      'if (c === "pending") console.log("SKILL PENDING: go");',
+      'if (c === "scan-order") console.log(require("node:fs").readFileSync(0, "utf8").split("\\n").slice(0, 2).join("\\n"));',
+      'if (c === "verify-pending") console.log("SKILL BRANCH: refused — no");',
+    ];
+    writeFileSync(join(dir, "sonar-skill"), script.join("\n"));
+    return dir;
+  }
+
+  it.each([
+    ["all printed names are used up", "600", 3],
+    ["the time is up before the first one", "0", 5],
+  ])("counts every branch that is left when %s", async (_when, budget, left) => {
+    for (const n of [1, 2, 3, 4, 5]) git(other, "push", "-q", "origin", `HEAD:refs/heads/${numbered(n)}`);
+    const r = await run({ FACTORY_SKILL_PR_BUDGET_SEC: budget, FACTORY_TOOLS: partTools() });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain(`${left} more branches are not checked in this run`);
+  });
+});
+
 describe("sonar_skill_pending: scan cursor (#1505)", () => {
   it("gets past refused branches and invalid names to the newest one over short runs", async () => {
     for (const n of [1, 2, 3, 4]) pushBranch(numbered(n), () => addRule(), "something else");
@@ -314,7 +340,9 @@ describe("sonar_skill_pending: scan cursor (#1505)", () => {
     for (const name of ["-old", "-older"]) git(other, "push", "-q", "origin", `HEAD:refs/heads/sonar-skill/${name}`);
     const short = fakeClock();
     const checked = (output: string) => [...output.matchAll(/(sonar-skill\/\S+): SKILL BRANCH: refused/g)].map((m) => m[1]);
-    expect(checked((await short()).output)).toEqual([numbered(1), numbered(2)]);
+    const first = (await short()).output;
+    expect(checked(first)).toEqual([numbered(1), numbered(2)]);
+    expect(first).toContain("3 more branches are not checked in this run");
     expect(checked((await short()).output)).toEqual([numbered(3), numbered(4)]);
     expect(creates()).toHaveLength(0);
     expect((await short()).output).toMatch(/SONAR SKILL: pull request — https:/);

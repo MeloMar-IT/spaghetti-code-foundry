@@ -486,6 +486,18 @@ the folder covers the time between the first and the last rename; the flow loade
 folder while it is there, and a second `npm run flows` finishes the job. `scripts/flow-output.mjs`
 holds this logic and the lock that keeps two generators from running at once.
 
+**Packing waits for generation, and the reverse.** `npm pack` runs `prepack` (`scripts/flow-output.mjs prepack`),
+which creates `.flow-pack-lock` in the repository root with `wx`, so only one pack can hold it. The file names the npm
+process that made it. Inside that window a generator refuses to write, and `prepack` refuses when a generator is
+running or a generation is unfinished. `postpack` checks that the lock is still its own, that no generation was
+interrupted during the pack, and removes the lock. The lock has no time limit: it holds while the npm process that
+made it runs. A generator ignores it only when that process is gone, and on Windows, where the owner cannot be told,
+a leftover lock stays until someone deletes it.
+
+**Guarded reads.** Every place that runs a flow reads its file through `readFlowText` in `src/flow/load.ts`, which
+refuses a folder whose generation did not finish (`IncompleteGenerationError`). This covers `loadFlow`, the admin run
+start in `src/server/api-runs.ts`, the architect and the gitflow upgrade of a saved run.
+
 ### Run containers (#1451)
 
 With `containers.runs: on` every step of a run runs in one container made for that run. The steps of the run do not

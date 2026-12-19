@@ -1,11 +1,17 @@
+// test-budget: end-to-end runs of the container chain; the busy-store cases (#1428) each wait out the real 2 s auth lock.
 // Run containers 2 (#1451): every step of a run goes through the run container. The container service is the real one (handleRequest) over
 // an in-memory docker whose `run` starts the step runner in this process; the agents are the fake claude and codex.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { addAiAccount, aiAccountsPath, setAiAccountOf } from "../src/auth/ai-accounts.js";
+import { resetRedactCache } from "../src/credentials/redact.js";
+import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { fakeKeychain } from "./helpers/keychain.js";
 import { addRepo } from "../src/auth/repos.js";
+import { dataHome } from "../src/auth/store.js";
 import { createUser } from "../src/auth/users.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -480,6 +486,93 @@ describe("the credentials of a run container (#1452)", () => {
     expect(run).toContain("scf.role=run");
     expect(mem.networks.has(network)).toBe(false); // gone with the container
     expect(mem.boxes.size).toBe(0);
+  });
+
+  it("pauses a fresh run before any container when the store stays busy for the run's AI account (#1428)", async () => {
+    resetSandboxCache(false);
+    const lock = join(dataHome(), "auth.lock");
+    vi.stubEnv("FACTORY_TRANSIENT_RETRY_MS", "0");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      rmSync(lock, { recursive: true, force: true });
+      rmSync(aiAccountsPath(), { force: true });
+    });
+    // written by hand: the busy store is met before any secret is read, so no Keychain is needed
+    const owner = randomUUID();
+    const id = randomUUID();
+    const account = { id, name: "Busy", kind: "claude-oauth-token", created: new Date().toISOString(), fingerprint: "0".repeat(16) };
+    writeFileSync(aiAccountsPath(), JSON.stringify({ version: 1, accounts: [account], assignments: { [owner]: { claude: id } } }));
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "1");
+    const s = await go(CLAUDE_ONLY, startService(), { owner });
+    expect(s.status, s.reason).toBe("stopped");
+    expect(s.reason).toMatch(/^usage limit reached: .*credential store is temporarily unavailable/);
+    expect(dockerOps()).toEqual([]);
+  });
+
+  it.each(["a restart of the server", "the end of the process"])("leaves a run that can be resumed after %s while it waits for a busy store (#1428)", async (how) => {
+    resetSandboxCache(false);
+    // a data folder and Keychain of its own: the secret is really read on the resume
+    vi.stubEnv("FACTORY_HOME", join(tmp, "account-home"));
+    mkdirSync(join(tmp, "account-home"));
+    const kc = fakeKeychain();
+    vi.stubEnv("FACTORY_TRANSIENT_RETRY_MS", "600000");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      kc.remove();
+      resetRedactCache();
+    });
+    const user = await createUser({ name: "Busy Store", email: "busy@example.com", password: TEST_PASSWORD, role: "admin" });
+    const account = addAiAccount({ name: "Busy", kind: "claude-oauth-token", secret: "fake-account-sign-in-0001" });
+    setAiAccountOf(user.id, { claude: account.id });
+    const lock = join(dataHome(), "auth.lock");
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "1");
+
+    const stop = new AbortController();
+    let duringWait = "";
+    const log = (line: string) => {
+      if (!line.includes("credential store is busy")) return;
+      duringWait = readFileSync(join(runsDir, "rc1", "run.json"), "utf8");
+      stop.abort(RESTART_INTERRUPT);
+    };
+    const client = startService();
+    const s = await go(CLAUDE_ONLY, client, { owner: user.id, signal: stop.signal, log });
+    expect(s.reason).toBe(RESTART_INTERRUPTED);
+    expect(JSON.parse(duringWait)).toMatchObject({ status: "running", state: { next: "say" } });
+    if (how === "the end of the process") {
+      // the run.json a killed process leaves, then what the next server start does with it
+      writeFileSync(join(runsDir, "rc1", "run.json"), duringWait);
+      expect(markRunInterrupted(join(runsDir, "rc1"), { ownPidDead: true })).toBe(true);
+    }
+    expect(runJson()).toMatchObject({ reason: RESTART_INTERRUPTED, state: { next: "say" } });
+
+    rmSync(lock, { recursive: true, force: true });
+    const done = await resumeRun({ runId: "rc1", runsDir, claudeBin, codexBin, config: conf(), containerClient: client, containerStart: start });
+    expect(done.status, done.reason).toBe("succeeded");
+    expect(requests.find((r) => r.op === "start")).toMatchObject({ credentials: [{ id: "claude" }] });
+  });
+
+  it("starts a shell-only run although an assigned account's store is busy: an unused account never delays the start (#1428)", async () => {
+    resetSandboxCache(false);
+    const lock = join(dataHome(), "auth.lock");
+    vi.stubEnv("FACTORY_TRANSIENT_RETRY_MS", "0");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+      rmSync(lock, { recursive: true, force: true });
+      rmSync(aiAccountsPath(), { force: true });
+    });
+    const owner = randomUUID();
+    const id = randomUUID();
+    const account = { id, name: "Unused", kind: "claude-oauth-token", created: new Date().toISOString(), fingerprint: "0".repeat(16) };
+    writeFileSync(aiAccountsPath(), JSON.stringify({ version: 1, accounts: [account], assignments: { [owner]: { claude: id } } }));
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), "1");
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: shell, run: "echo hi"}\n`, startService(), { owner });
+    // the start was not held or stopped by the busy store of the unused account (the run may still end for other reasons, e.g. the commit name)
+    expect(s.reason ?? "").not.toMatch(/credential store|usage limit reached/);
+    expect(requests.find((r) => r.op === "start")).toBeDefined();
+    expect(readFileSync(join(runsDir, "rc1", "live.log"), "utf8")).not.toContain("credential store is busy");
   });
 
   it("still starts when the credentials cannot be written, and fails the run with a fixed text and no value", async () => {

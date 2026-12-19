@@ -1,10 +1,11 @@
 import { isUtf8 } from "node:buffer";
 import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import { basename, join } from "node:path";
 import { z } from "zod";
 import { clientOf } from "./audit-client.js";
-import { dataHome, openAppendLocked, replaceFileLocked, StoreError, withAuthLock } from "./store.js";
+import { authLockHeld, dataHome, openAppendLocked, replaceFileLocked, StoreError, withAuthLock } from "./store.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
 /**
@@ -147,7 +148,50 @@ export interface PreparedAudit {
  * Only inside withAuthLock. Nothing is written until `write()`.
  */
 export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit {
+  const entry = entryOf(by, event, new Date().toISOString());
+  const file = openAppendLocked(auditPath());
+  return {
+    write() {
+      try {
+        file.append(JSON.stringify(entry));
+      } catch (e) {
+        if (e instanceof StoreError) {
+          throw new StoreError(e.kind, auditPath(), "could not be written; the account change was made but is not in the audit log");
+        }
+        throw e;
+      }
+    },
+    close: () => file.close(),
+  };
+}
+
+/**
+ * Like prepareAuditLocked for several lines: every entry is checked and the log is opened before anything changes, and
+ * write() adds the lines through that one handle, in order. It tries every line, then throws when one could not be
+ * written. Only inside withAuthLock.
+ */
+export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[]): PreparedAudit {
   const time = new Date().toISOString();
+  const entries = events.map((event) => entryOf(by, event, time));
+  const file = openAppendLocked(auditPath());
+  return {
+    write() {
+      let missed = false;
+      for (const entry of entries) {
+        try {
+          file.append(JSON.stringify(entry));
+        } catch {
+          missed = true; // a cut-off line is ended before the next one, so the lines after it stay whole
+        }
+      }
+      if (missed) throw new StoreError("cannot-write", auditPath(), "could not be written; the account change was made but is not in the audit log");
+    },
+    close: () => file.close(),
+  };
+}
+
+/** The entry of one line, checked against the schema. */
+function entryOf(by: string, event: AuditEvent, time: string) {
   const entry =
     "result" in event
       ? {
@@ -168,20 +212,7 @@ export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit
           ...("oldRole" in event ? { oldRole: event.oldRole, newRole: event.newRole } : {}),
         };
   if (!AuditEntrySchema.safeParse(entry).success) throw new Error("audit: the entry is not valid");
-  const file = openAppendLocked(auditPath());
-  return {
-    write() {
-      try {
-        file.append(JSON.stringify(entry));
-      } catch (e) {
-        if (e instanceof StoreError) {
-          throw new StoreError(e.kind, auditPath(), "could not be written; the account change was made but is not in the audit log");
-        }
-        throw e;
-      }
-    },
-    close: () => file.close(),
-  };
+  return entry;
 }
 
 /** Adds one line now. Only inside withAuthLock. Throws when the entry is not valid or the file cannot be written. */
@@ -309,24 +340,13 @@ export function auditRecord(e: AuditEntry): AuditRecord {
 
 const MAX_LINE = 64 * 1024;
 
-/** The lines of audit.jsonl, read in chunks. A missing file has none; anything else that cannot be read is a StoreError. */
-async function* auditLines(): AsyncGenerator<string> {
-  const file = auditPath();
-  const unreadable = () => new StoreError("unreadable", file, "cannot be read");
-  let regular: boolean;
-  try {
-    regular = lstatSync(file).isFile();
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw unreadable();
-  }
-  if (!regular) throw unreadable();
-  const stream = createReadStream(file);
+/** Cuts chunks into the lines a reader reads: a line over MAX_LINE is skipped as a whole. */
+function lineCutter() {
   let parts: Buffer[] = [];
   let size = 0;
   let skipping = false;
-  try {
-    for await (const chunk of stream as AsyncIterable<Buffer>) {
+  return {
+    *push(chunk: Buffer): Generator<string> {
       let start = 0;
       for (;;) {
         const nl = chunk.indexOf(10, start);
@@ -345,29 +365,165 @@ async function* auditLines(): AsyncGenerator<string> {
         skipping = false;
         start = nl + 1;
       }
-    }
+    },
+    /** The last line, when it has no newline. */
+    *end(): Generator<string> {
+      if (!skipping && size > 0) yield Buffer.concat(parts).toString("utf8");
+    },
+  };
+}
+
+/** The lines of audit.jsonl, read in chunks. A missing file has none; anything else that cannot be read is a StoreError. */
+async function* auditLines(): AsyncGenerator<string> {
+  const file = auditPath();
+  const unreadable = () => new StoreError("unreadable", file, "cannot be read");
+  let regular: boolean;
+  try {
+    regular = lstatSync(file).isFile();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw unreadable();
+  }
+  if (!regular) throw unreadable();
+  const stream = createReadStream(file);
+  const cutter = lineCutter();
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer>) yield* cutter.push(chunk);
   } catch (e) {
     if (e instanceof StoreError) throw e;
     throw unreadable();
   } finally {
     stream.destroy();
   }
-  if (!skipping && size > 0) yield Buffer.concat(parts).toString("utf8");
+  yield* cutter.end();
+}
+
+/** The record of one line; undefined for a line that does not parse. */
+function recordOf(line: string): AuditRecord | undefined {
+  if (!line.trim()) return undefined;
+  let json: unknown;
+  try {
+    json = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  const parsed = AuditEntrySchema.safeParse(json);
+  return parsed.success ? auditRecord(parsed.data) : undefined;
+}
+
+/**
+ * The lines of the log read before the lock is taken: `records` are the kept lines that end before byte `at`, and `ino`
+ * is the file they were read from. The log is only appended to, so these lines do not change; a replaced file (another
+ * inode, as a clean-up makes) does not match and the snapshot is taken again.
+ */
+export interface AuditSnapshot {
+  ino: number;
+  at: number;
+  records: AuditRecord[];
+}
+
+/**
+ * Reads the log without the lock, in chunks, so the event loop is not held by a large file. Only the whole lines are
+ * kept: `at` is the end of the last one, and a line still being written is left for `tailAuditLocked`. A missing file
+ * is an empty snapshot; one that cannot be read is a StoreError. `chunk` is for tests.
+ */
+export async function snapshotAudit(keep: (r: AuditRecord) => boolean, chunk = 64 * 1024): Promise<AuditSnapshot> {
+  const file = auditPath();
+  const unreadable = () => new StoreError("unreadable", file, "cannot be read");
+  // lstat: a dangling symlink is an unreadable entry, not a missing file
+  let st: Awaited<ReturnType<typeof lstat>>;
+  try {
+    st = await lstat(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { ino: 0, at: 0, records: [] };
+    throw unreadable();
+  }
+  if (!st.isFile()) throw unreadable();
+  const records: AuditRecord[] = [];
+  let at = 0;
+  if (st.size > 0) {
+    const cutter = lineCutter();
+    const stream = createReadStream(file, { start: 0, end: st.size - 1, highWaterMark: chunk });
+    let pos = 0;
+    try {
+      for await (const data of stream as AsyncIterable<Buffer>) {
+        const nl = data.lastIndexOf(10);
+        if (nl !== -1) at = pos + nl + 1;
+        for (const line of cutter.push(data)) {
+          const r = recordOf(line);
+          if (r && keep(r)) records.push(r);
+        }
+        pos += data.length;
+      }
+    } catch {
+      throw unreadable();
+    } finally {
+      stream.destroy();
+    }
+  }
+  return { ino: st.ino, at, records };
+}
+
+/** The most a tail may hold; a log that grew more is snapshotted again, so the lock is held only briefly. */
+const TAIL_MAX = 8 * 1024 * 1024;
+
+/**
+ * The kept lines written after `snap`, read under the lock: only the bytes after the snapshot. Undefined when the file was
+ * replaced or cut below the snapshot, or grew by more than TAIL_MAX: the caller takes a new snapshot. Only inside
+ * withAuthLock. `chunk` is for tests.
+ */
+export function tailAuditLocked(snap: AuditSnapshot, keep: (r: AuditRecord) => boolean, chunk = 64 * 1024): AuditRecord[] | undefined {
+  if (!authLockHeld()) throw new Error("tailAuditLocked must run inside withAuthLock");
+  const file = auditPath();
+  let size: number;
+  let ino: number;
+  try {
+    const st = lstatSync(file);
+    if (!st.isFile()) return undefined;
+    size = st.size;
+    ino = st.ino;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return snap.at === 0 ? [] : undefined;
+    throw new StoreError("unreadable", file, "cannot be read");
+  }
+  if (ino !== snap.ino || size < snap.at || size - snap.at > TAIL_MAX) return undefined;
+  const found: AuditRecord[] = [];
+  const take = (lines: Iterable<string>) => {
+    for (const line of lines) {
+      const r = recordOf(line);
+      if (r && keep(r)) found.push(r);
+    }
+  };
+  if (size === snap.at) return found;
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const cutter = lineCutter();
+    let pos = snap.at;
+    let left = size - snap.at;
+    while (left > 0) {
+      const buf = Buffer.allocUnsafe(Math.min(chunk, left)); // a new one each time: the cutter keeps views of it
+      const n = readSync(fd, buf, 0, buf.length, pos);
+      if (n === 0) break;
+      take(cutter.push(buf.subarray(0, n)));
+      pos += n;
+      left -= n;
+    }
+    take(cutter.end());
+  } catch (e) {
+    if (e instanceof StoreError) throw e;
+    throw new StoreError("unreadable", file, "cannot be read");
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  return found;
 }
 
 /** The matching records in file order (oldest first). Lines that do not parse are skipped. Throws a StoreError. */
 export async function* scanAudit(filter: AuditFilter = {}): AsyncGenerator<AuditRecord> {
   for await (const line of auditLines()) {
-    if (!line.trim()) continue;
-    let json: unknown;
-    try {
-      json = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    const parsed = AuditEntrySchema.safeParse(json);
-    if (!parsed.success) continue;
-    const r = auditRecord(parsed.data);
+    const r = recordOf(line);
+    if (!r) continue;
     if (filter.user !== undefined && r.by !== filter.user && r.userId !== filter.user) continue;
     if (filter.action !== undefined && r.action !== filter.action) continue;
     if (filter.actionPrefix !== undefined && !r.action.startsWith(filter.actionPrefix)) continue;

@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { flowDir, parseFlow } from "../flow/load.js";
+import { flowDir, parseFlow, readFlowText } from "../flow/load.js";
 import type { Flow } from "../flow/schema.js";
 
 // A run resumes the flow it was saved with, not the file on disk. A run saved from an earlier shipped issue-gitflow would
@@ -57,7 +56,7 @@ export function upgradeGitflowSteps(flow: Flow, builtinDir: string = flowDir("bu
   if (due.length === 0) return false;
   let current: Flow;
   try {
-    current = parseFlow(readFileSync(join(builtinDir, "issue-gitflow.yaml"), "utf8"));
+    current = parseFlow(readFlowText(join(builtinDir, "issue-gitflow.yaml")));
   } catch {
     return false; // the shipped file cannot be read: leave the run as it is
   }

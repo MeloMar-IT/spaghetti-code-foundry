@@ -1,4 +1,5 @@
 // The AI account routes (#1376): one server for all cases; no answer, log line or audit line may hold a secret.
+// test-budget: about 30 s alone, mostly the one-time transform of the server code it starts; the cases themselves take a few seconds.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +20,10 @@ vi.mock("../src/auth/audit.js", async (original) => {
     ...real,
     prepareAuditLocked: (by: string, event: Parameters<typeof real.prepareAuditLocked>[1]) => {
       const log = real.prepareAuditLocked(by, event);
+      return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
+    },
+    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1]) => {
+      const log = real.prepareAuditBatchLocked(by, events);
       return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
     },
   };

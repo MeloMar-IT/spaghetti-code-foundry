@@ -2,8 +2,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { commitOutputs, leftoverTemps, MARKER, packProblem, realIo, tempPathOf, unfinished, type FlowOutput, type OutputIo } from "../scripts/flow-output.mjs";
-import { INCOMPLETE_MARKER, listFlows, loadFlow, readFlowText } from "../src/flow/load.js";
+import { commitOutputs as commitWithLock, endPack,leftoverTemps, MARKER, PACK_LOCK, packOwner, packProblem, realIo, startPack, tempPathOf, unfinished, type FlowOutput, type OutputIo } from "../scripts/flow-output.mjs";
+import { IncompleteGenerationError, INCOMPLETE_MARKER,listFlows, loadFlow, readFlowText } from "../src/flow/load.js";
 
 const PID = 4242;
 const text = (name: string, extra = "") => `name: ${name}\nsteps:\n  - {id: a, type: shell, run: 'true'}\n${extra}`;
@@ -16,6 +16,9 @@ const read = (o: FlowOutput) => readFileSync(o.path, "utf8");
 const names = () => dirs.flatMap((d) => readdirSync(d)).sort();
 const fill = () => outputs.forEach((o) => writeFileSync(o.path, text(o.name, "# old\n")));
 const oldFlows = () => outputs.filter((o) => read(o).endsWith("# old\n")).map((o) => o.name);
+/** The pack lock of the temp folder: no test looks at the one of this checkout. */
+const lockPath = () => join(tmp, PACK_LOCK);
+const commitOutputs = (o: readonly FlowOutput[], io?: OutputIo, pid?: number) => commitWithLock(o, io, pid, lockPath());
 /** A real file system whose nth call of one operation fails. */
 const failing = (op: "writeFile" | "rename", nth: number, code: string): OutputIo => {
   let calls = 0;
@@ -138,6 +141,7 @@ describe("an unfinished generation", () => {
     expect(loadFlow("half", repo).flow.name).toBe("half");
     writeFileSync(join(own, MARKER), "");
     expect(() => loadFlow("half", repo)).toThrow("were not all generated");
+    expect(() => readFlowText(join(own, "half.yaml"))).toThrow(IncompleteGenerationError);
     expect(listFlows(repo).find((f) => f.name === "half")?.error).toContain("were not all generated");
   });
 
@@ -197,7 +201,9 @@ describe("an unfinished generation", () => {
     expect(packProblem(tmp)).toBeUndefined();
     writeFileSync(join(dirs[0]!, MARKER), "");
     expect(packProblem(tmp)).toContain(MARKER);
-    expect(JSON.parse(readFileSync("package.json", "utf8")).scripts.prepack).toBe("node scripts/flow-output.mjs");
+    const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
+    expect(scripts.prepack).toBe("node scripts/flow-output.mjs prepack");
+    expect(scripts.postpack).toBe("node scripts/flow-output.mjs postpack");
   });
 
   it("is not left in this repository (run `npm run flows`)", () => {
@@ -208,5 +214,92 @@ describe("an unfinished generation", () => {
     const source = readFileSync("scripts/build-flows.mjs", "utf8");
     expect(source).not.toContain("writeFileSync");
     expect(source).toContain("commitOutputs(outputs)");
+  });
+});
+
+describe("the pack lock", () => {
+  const OWNER = 111;
+  const held = (owner: number) => writeFileSync(lockPath(), JSON.stringify({ owner, at: new Date().toISOString() }));
+  const alive: OutputIo = { ...realIo, alive: () => true };
+
+  it("is held from the start of a pack to its end, and only by one pack", () => {
+    expect(startPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(startPack(tmp, realIo, OWNER + 1)).toContain("another package");
+    expect(JSON.parse(readFileSync(lockPath(), "utf8")).owner).toBe(OWNER);
+    expect(endPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+  });
+
+  it("stops a generation, which changes nothing", () => {
+    held(OWNER);
+    fill();
+    expect(() => commitOutputs(outputs, alive, PID)).toThrow(/a package is being made .*no flow was changed/);
+    expect(oldFlows()).toEqual(["a", "b", "c"]);
+    expect(names()).toEqual(["a.yaml", "b.yaml", "c.yaml"]);
+    expect(readdirSync(tmp)).toContain(PACK_LOCK);
+  });
+
+  it.each([
+    ["is very old but its process runs", JSON.stringify({ owner: OWNER, at: "2000-01-01T00:00:00.000Z" })],
+    ["is empty, as between its creation and its first write", ""],
+    ["is half written", "{\"own"],
+    ["holds a time only", "2000-01-01T00:00:00.000Z"],
+    ["names no process", "{}"],
+  ])("holds when it %s", (_, content) => {
+    writeFileSync(lockPath(), content);
+    expect(() => commitOutputs(outputs, alive, PID)).toThrow("a package is being made");
+  });
+
+  it("is ignored by a generator, but not removed, when its process is gone", () => {
+    held(OWNER);
+    expect(commitOutputs(outputs, { ...realIo, alive: () => false }, PID).written).toHaveLength(3);
+    expect(readdirSync(tmp)).toContain(PACK_LOCK);
+    expect(startPack(tmp, realIo, OWNER + 1)).toContain("if none runs, delete");
+  });
+
+  it("is removed again when it cannot be written", () => {
+    const full: OutputIo = { ...realIo, writeFile: () => { throw Object.assign(new Error("simulated"), { code: "ENOSPC" }); } };
+    expect(startPack(tmp, full, OWNER)).toContain("could not take the pack lock (ENOSPC)");
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+  });
+
+  it.each([
+    ["an unfinished generation", MARKER, MARKER],
+    ["a running generator", ".generation-lock-7", "npm run flows is writing"],
+  ])("is not kept when a pack finds %s", (_, file, problem) => {
+    writeFileSync(join(dirs[0]!, file), "");
+    expect(startPack(tmp, alive, OWNER)).toContain(problem);
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+  });
+
+  it("fails the end of a pack that left an unfinished generation", () => {
+    startPack(tmp, realIo, OWNER);
+    writeFileSync(join(dirs[0]!, MARKER), "");
+    expect(endPack(tmp, realIo, OWNER)).toContain(MARKER);
+  });
+
+  it("fails the end of a pack whose lock was removed or replaced, and keeps the other pack's lock", () => {
+    expect(endPack(tmp, realIo, OWNER)).toContain("make it again");
+    held(OWNER + 1);
+    expect(endPack(tmp, realIo, OWNER)).toContain("belongs to another package");
+    expect(readdirSync(tmp)).toContain(PACK_LOCK);
+  });
+});
+
+describe("packOwner", () => {
+  const tree = (procs: Record<number, [number, string]>) => (pid: number) => {
+    const found = procs[pid];
+    if (!found) throw new Error("no such process");
+    return { ppid: found[0], command: found[1] };
+  };
+
+  it("is npm, also when its shell stays in between", () => {
+    expect(packOwner(10, tree({ 10: [1, "npm pack"] }))).toBe(10);
+    expect(packOwner(20, tree({ 20: [10, "sh -c node x.mjs"], 10: [1, "npm publish"] }))).toBe(10);
+  });
+
+  it("is unknown without npm or without an answer from the system", () => {
+    expect(packOwner(20, tree({ 20: [10, "sh -c x"], 10: [1, "zsh"] }))).toBeUndefined();
+    expect(packOwner(99, tree({}))).toBeUndefined();
   });
 });

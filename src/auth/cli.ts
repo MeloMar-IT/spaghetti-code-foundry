@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { listServiceAccounts, tokenState } from "./service-accounts.js";
-import { checkEmail, checkName, checkPassword, createUser, deleteUser, findUserByEmail, hasAdmin, listUsers, setBreakGlass, setPassword, setStatus, updateUser, type User } from "./users.js";
+import { AI_ASSIGNMENT_NOT_AUDITED, checkEmail, checkName, checkPassword, createUser, deleteUser, findUserByEmail, hasAdmin, listUsers, setBreakGlass, setPassword, setStatus, updateUser, type User } from "./users.js";
 
 /** Everything the commands need from the terminal; tests pass a fake. */
 export interface UserIo {
@@ -224,11 +224,9 @@ export async function userCommand(args: { positionals: string[]; values: Record<
       const u = accountByEmail(operands[0]!);
       const r = deleteUser(u.id, BY);
       io.out(`deleted ${r.email} (${r.credentials} credential(s) wiped)`);
-      if (r.oldKeysLeft) {
-        io.out(`an old credential key is still in the Keychain; run: scf credential rotate-key`);
-        return 1;
-      }
-      return 0;
+      if (r.oldKeysLeft) io.out(`an old credential key is still in the Keychain; run: scf credential rotate-key`);
+      if (r.aiAssignmentNotAudited) io.out(`the account was deleted, but ${AI_ASSIGNMENT_NOT_AUDITED}`);
+      return r.oldKeysLeft || r.aiAssignmentNotAudited ? 1 : 0;
     }
     default:
       throw new Error(USER_USAGE);

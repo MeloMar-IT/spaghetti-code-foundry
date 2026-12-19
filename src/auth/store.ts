@@ -38,10 +38,14 @@ const lockHeldByUs = (lock: string) => {
   }
 };
 
+const cannotUnlock = (lock: string, e: unknown) =>
+  new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+
 /**
  * Runs `fn` with `<home>/auth.lock` held. Creates a missing data folder (mode 0700); waits at most `waitMs`.
  * A lock that cannot be released after `fn` returned is a `StoreError`. With `onUnlockFailed`, that error goes to the
- * callback instead and the value of `fn` is returned: the work is done and its outcome must not be lost.
+ * callback instead and the value of `fn` is returned: the work is done and its outcome must not be lost. This callback
+ * also gets the move lock of the old data folder when it cannot be released.
  */
 export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: (e: StoreError) => void): T {
   if (held) throw new Error("withAuthLock is not re-entrant");
@@ -82,7 +86,7 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: 
       try {
         release();
       } catch (e) {
-        const failed = new StoreError("cannot-write", lock, `cannot be unlocked (${(e as NodeJS.ErrnoException).code ?? "error"})`);
+        const failed = cannotUnlock(lock, e);
         if (!onUnlockFailed) throw failed;
         try {
           onUnlockFailed(failed);
@@ -96,6 +100,7 @@ export function withAuthLock<T>(fn: () => T, waitMs = WAIT_MS, onUnlockFailed?: 
       kind === "busy"
         ? new StoreError("locked", detail, "is held by another scf process; try again in a moment")
         : new StoreError("cannot-write", home, `cannot be changed: the data folder moved to ${detail}; restart scf`),
+    onUnlockFailed && ((e, moveLock) => onUnlockFailed(cannotUnlock(moveLock, e))),
   );
   return result.value;
 }
@@ -212,7 +217,6 @@ export function openAppendLocked(path: string): AppendFile {
   const fail = (e: unknown) => new StoreError("cannot-write", path, `cannot be written (${(e as NodeJS.ErrnoException).code ?? "error"})`);
   const notFile = () => Object.assign(new Error("not a regular file"), { code: "ENOTSUP" });
   let fd: number | undefined;
-  let needsBreak = false;
   try {
     try {
       if (!lstatSync(path).isFile()) throw notFile();
@@ -222,12 +226,6 @@ export function openAppendLocked(path: string): AppendFile {
     fd = openSync(path, "a+", 0o600);
     if (!fstatSync(fd).isFile()) throw notFile();
     fchmodSync(fd, 0o600);
-    const size = fstatSync(fd).size;
-    if (size > 0) {
-      const last = Buffer.alloc(1);
-      readSync(fd, last, 0, 1, size - 1);
-      needsBreak = last[0] !== 0x0a;
-    }
     if (!lockHeldByUs(held)) throw new StoreError("locked", held, "was taken over while writing; try again");
   } catch (e) {
     if (fd !== undefined) closeSync(fd);
@@ -240,14 +238,21 @@ export function openAppendLocked(path: string): AppendFile {
     append(line) {
       if (closed) throw fail({ code: "EBADF" });
       if (line.includes("\n")) throw new Error("append: a line must not hold a newline");
-      const buf = Buffer.from((needsBreak ? "\n" : "") + line + "\n", "utf8");
       try {
+        // looked at for every line: another handle may have left a cut-off line since this one was opened
+        let needsBreak = false;
+        const size = fstatSync(open).size;
+        if (size > 0) {
+          const last = Buffer.alloc(1);
+          readSync(open, last, 0, 1, size - 1);
+          needsBreak = last[0] !== 0x0a;
+        }
+        const buf = Buffer.from((needsBreak ? "\n" : "") + line + "\n", "utf8");
         let off = 0;
         while (off < buf.length) off += writeSync(open, buf, off, buf.length - off);
       } catch (e) {
         throw fail(e);
       }
-      needsBreak = false;
     },
     close() {
       if (closed) return;

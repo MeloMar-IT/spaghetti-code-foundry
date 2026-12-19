@@ -15,7 +15,7 @@ const STATUS: Record<AiAccountErrorCode, number> = {
   "bad-name": 400, "bad-kind": 400, "bad-secret": 400, "bad-agent": 400,
   duplicate: 409, "too-many": 409, "in-use": 409, incomplete: 409,
   "not-found": 404, "no-user": 404,
-  "not-audited": 500, unreadable: 500,
+  "not-audited": 500, unreadable: 500, busy: 503,
 };
 
 const retryOf = (id: string): string => `scf admin ai-account-remove ${id}`;

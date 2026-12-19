@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { auditPath, writeAudit } from "../src/auth/audit.js";
+import { appendAuditLocked, auditPath, writeAudit } from "../src/auth/audit.js";
 import { ConfigSchema } from "../src/config.js";
 import { loadRun, type RunSummary } from "../src/engine/state.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
@@ -81,6 +81,7 @@ function healer(over: SelfHealDeps = {}) {
     flows: () => true,
     tools: NOTHING,
     audit: (_by, e) => void audit.push(e),
+    auditLocked: (_by, e) => void audit.push(e),
     ...over,
     run,
   });
@@ -240,7 +241,7 @@ describe("an investigation", () => {
     await h.heal.check();
     expect(h.run).toHaveBeenCalledTimes(1);
     expect(entries()).toEqual([expect.objectContaining({ run: "inv-1", result: "asked", costUsd: 0.5, cause: "The setting is missing.", audited: true })]);
-    expect(h.audit).toEqual([{ action: "help-ask", result: "ok", target: "run inv-1", detail: "self-heal; asked the owner; cost $0.500" }]);
+    expect(h.audit).toEqual([{ action: "help-ask", result: "ok", target: "run inv-1", detail: expect.stringMatching(/^self-heal; asked the owner; cost \$0\.500; attempt [0-9a-f]{16}$/) }]);
     expect(loadRun(env.runsDir, "inv-1")).toEqual(before);
     expect(env.scheduler.queue().pending).toEqual([]);
     expect(h.run.mock.calls[0]![0]).toMatchObject({ noTools: true, noMcp: true, isolated: true, maxBudgetUsd: 0.1 });
@@ -263,7 +264,7 @@ describe("an investigation", () => {
     await h.heal.check();
     expect(entries().map((e) => e.result)).toEqual(["asked", "daily-limit"]);
     expect(h.run).toHaveBeenCalledTimes(1);
-    expect(h.audit[1]).toMatchObject({ result: "failed", detail: "self-heal; daily limit reached; cost $0.000" });
+    expect(h.audit[1]).toMatchObject({ result: "failed", detail: expect.stringMatching(/^self-heal; daily limit reached; cost \$0\.000; attempt [0-9a-f]{16}$/) });
   });
 
   it("counts people's spend against the help daily budget", async () => {
@@ -279,9 +280,9 @@ describe("an investigation", () => {
   it("writes an audit line that was owed at a later look, with the real writer", async () => {
     failed("aud-1");
     let broken = true;
-    const h = healer({ audit: (by, e, wait) => {
+    const h = healer({ auditLocked: (by, e) => {
       if (broken) throw new Error("disk full");
-      writeAudit(by, e, wait);
+      appendAuditLocked(by, e);
     } });
     await h.heal.check();
     expect(entries()[0]?.audited).toBeUndefined();

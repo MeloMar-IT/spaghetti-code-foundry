@@ -1,9 +1,9 @@
 // The names and folders of tools/repo-mirror: where the mirror of a repository is, which addresses it fetches, and the record of
 // a clone into a destination folder.
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** The data folder, found like tools/area-lock does; undefined when it was moved and is missing. */
 function dataHome() {
@@ -195,6 +195,62 @@ export function emptyFolder(dest) {
     rm(join(dest, CUT_OFF_FILE));
   } catch {
     // the caller sees a folder that is not empty and clones again, which fails clearly
+  }
+}
+
+/**
+ * Whether `path` is on the same volume as `parent`: a rename cannot cross one. `stat` is lstat unless a test passes a fake.
+ */
+export function sameVolume(path, parent, stat = lstatSync) {
+  return stat(path).dev === stat(parent).dev;
+}
+
+/**
+ * Empties a cut-off clone when no clone record can be written (no mirror id, #1594). After a rollback, the old flow goes on
+ * with a .git that works or with no .git at all, so a .git that holds anything is never removed piece by piece. Order: the
+ * working files; a new private folder next to `dest` (a real path); the outer marker (a stop never leaves only that); one
+ * rename of .git into the new folder; then that folder is deleted. When the folder cannot be made or the rename fails, .git
+ * stays. When .git would have to cross a volume, nothing is removed at all. Outside `dest` only the folder made by this call
+ * is deleted. Returns "" when done, or the path of a moved .git that could not be deleted. Never throws.
+ */
+export function emptyUnrecorded(dest) {
+  try {
+    const git = join(dest, ".git");
+    const found = entry(git);
+    const moves = !!found?.isDirectory() && readdirSync(git).length > 0;
+    if (moves && !sameVolume(dest, dirname(dest))) return ""; // checked first: a stop here changes nothing
+    for (const f of readdirSync(dest)) if (f !== ".git" && f !== CUT_OFF_FILE) rmSync(join(dest, f), { recursive: true, force: true });
+    if (readdirSync(dest).some((f) => f !== ".git" && f !== CUT_OFF_FILE)) return "";
+    const marker = join(dest, CUT_OFF_FILE);
+    if (moves) return moveOut(git, marker, join(dirname(dest), `${basename(dest)}.scf-cut-off-`));
+    rmSync(marker, { recursive: true, force: true });
+    // an empty folder, or a link or a file: one step each, and the target of a link is not touched
+    if (found?.isDirectory()) rmdirSync(git);
+    else if (found) unlinkSync(git);
+    return "";
+  } catch {
+    return ""; // the caller sees a folder that is not empty
+  }
+}
+
+/**
+ * Moves `git` into a new folder named after `prefix` with one rename, then deletes that folder. Returns "" or the path of
+ * the folder when it could not be deleted. Throws when it cannot move (the folder made for it is removed again).
+ */
+function moveOut(git, marker, prefix) {
+  const trash = mkdtempSync(prefix);
+  try {
+    rmSync(marker, { recursive: true, force: true });
+    renameSync(git, join(trash, "git"));
+  } catch (e) {
+    rmdirSync(trash); // still empty
+    throw e;
+  }
+  try {
+    rmSync(trash, { recursive: true, force: true });
+    return "";
+  } catch {
+    return trash; // outside the workspace: it costs disk space only, and the caller names it
   }
 }
 
