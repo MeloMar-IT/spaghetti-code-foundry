@@ -1368,12 +1368,12 @@ export class Watcher {
   }
 
   /** Queues the resume. False, and nothing queued, when another process drives the run: it is left to that process. */
-  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false, dependencyTry = false): boolean {
+  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false, byPerson = false, dependencyTry = false): boolean {
     if (this.drivenElsewhere(runId)) {
       this.act(`#${issue} run ${runId} is driven by another process → left to it`);
       return false;
     }
-    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}), ...(dependencyTry ? { dependencyRetry: true as const } : {}) }, first, asNewRun);
+    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}), ...(dependencyTry ? { dependencyRetry: true as const } : {}), ...(byPerson ? { healer: "owner" as const } : {}) }, first, asNewRun);
     this.act(`#${issue} ${why} → resuming run ${runId}${labelled ? ` · label → ${jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L)}` : ""}`);
     return true;
   }
@@ -2366,7 +2366,7 @@ export class Watcher {
                 track.runId = runId;
                 await this.followJob(n, runId, this.L.queued);
               } else {
-                if (!this.resume(n, run.runId, `overruled by @${by}`, undefined, true, first, action.replan)) continue;
+                if (!this.resume(n, run.runId, `overruled by @${by}`, undefined, true, first, action.replan, false, false, true)) continue;
                 this.plannedAgain(n, run.runId, accepted);
                 await this.followJob(n, run.runId, this.L.queued);
               }
@@ -2698,7 +2698,7 @@ export class Watcher {
           if (overLimit(isFirst)) holds.push(limited(issue, run.runId));
           else {
             if (!this.stillResumable(n, run, closedFrom)) continue;
-            if (!this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first)) continue;
+            if (!this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first, undefined, false, false, true)) continue;
             await this.followJob(n, run.runId, status);
             started++;
             if (isFirst) firstStarted++;
@@ -2757,7 +2757,7 @@ export class Watcher {
           if (!this.stillResumable(n, run, closedFrom)) continue;
           await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first)) continue;
+          if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first, undefined, false, false, !!owner || answers.length > 0)) continue;
           await this.followJob(n, run.runId, this.L.queued);
           // Written only after the resume went out: a failed resume must not use up the note limit.
           if (owner) {
@@ -2819,7 +2819,7 @@ export class Watcher {
           const from = refusalOf(run)?.step?.split("/")[0];
           // Refused before its first step, or its workspace is gone: a new run.
           if (from && run.workdir && existsSync(run.workdir)) {
-            if (!this.resume(n, run.runId, "the refusal is lifted", undefined, true, first, from)) continue;
+            if (!this.resume(n, run.runId, "the refusal is lifted", undefined, true, first, from, false, false, true)) continue;
             await this.followJob(n, run.runId, this.L.queued);
           } else {
             const runId = this.startNew(issue, first);
@@ -2881,7 +2881,7 @@ export class Watcher {
           await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           // The label write waited: the run is read again before the resume.
           if (!this.stillRetryable(n, run, closedFrom)) continue;
-          if (!this.resume(n, run.runId, "the run container service answers again: it goes on once", undefined, true, first, undefined, false, false, true)) continue;
+          if (!this.resume(n, run.runId, "the run container service answers again: it goes on once", undefined, true, first, undefined, false, false, false, true)) continue;
           this.dependencyTried.add(run.runId);
           await this.followJob(n, run.runId, this.L.queued);
           started++;

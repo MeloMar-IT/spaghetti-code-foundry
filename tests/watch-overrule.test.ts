@@ -16,7 +16,8 @@ describe("the watcher acts on /overrule", () => {
     expect(log()).toContain("**Overrule accepted** for Q1.");
     expect(ackedAtSubmit).toBe(true);
     expect(t.submit).toHaveBeenCalledTimes(1);
-    expect(t.submit.mock.calls[0]![0]).toMatchObject({ kind: "resume", runId: "r1", from: "pull_ticket" });
+    // a person caused this resume (#1568)
+    expect(t.submit.mock.calls[0]![0]).toMatchObject({ kind: "resume", runId: "r1", from: "pull_ticket", healer: "owner" });
     expect(log()).toContain("--add-label factory:waiting");
     expect(runLog()).toContain("overrule 901 planned again");
     expect(acts(w)).toContain("overruled by @marcel");

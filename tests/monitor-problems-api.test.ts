@@ -130,6 +130,12 @@ describe("GET /api/monitor for the Problems page", () => {
     expect(typeof m.lastCheck).toBe("string");
   });
 
+  it("gives the repair figures of 7 and 30 days", async () => {
+    const { healing } = await get();
+    expect(healing.windows.map((w: { days: number }) => w.days)).toEqual([7, 30]);
+    expect(healing.windows[1].investigator).toBe(0);
+  });
+
   it("madeToday follows the log", async () => {
     const line = JSON.stringify({ at: iso(), event: "story-made", fingerprint: "x" });
     writeFileSync(join(home(), "monitor-log.jsonl"), `${line}\n${line}\n`);

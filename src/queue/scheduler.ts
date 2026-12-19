@@ -37,6 +37,7 @@ import { stepIs, type QueueLimit } from "../next-step.js";
 import { needsClaudeSignIn, roleSpecs, runRoles } from "../agents/targets.js";
 import type { Actor } from "../evidence/identity.js";
 import { actorOf } from "../evidence/record.js";
+import { healerOfQueued, type HealedBy } from "../monitor/healing.js";
 
 const MAX_LOG_LINES = 5000;
 /** How often the queue looks again while a helper's cap holds new runs back: a cap ends without any event. */
@@ -44,7 +45,13 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner" };
+
+/** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
+function healerOption(jobHealer: "owner" | undefined, source: string | undefined): { healer?: HealedBy } {
+  const healer = healerOfQueued(jobHealer, actorOf(source).kind === "watcher");
+  return healer ? { healer } : {};
+}
 
 export interface QueuedJob {
   runId: string;
@@ -2016,7 +2023,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.dependencyRetry ? { dependencyRetry: true } : {}) });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.dependencyRetry ? { dependencyRetry: true } : {}), ...healerOption(j.healer, q.source) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {

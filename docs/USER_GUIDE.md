@@ -4741,6 +4741,22 @@ sidebar, then **Problems** under **Operations**.
 | muted | muted by an admin (with the reason), or the story was closed as not planned |
 | gone | gone: not seen for 24 hours |
 
+- **Repaired without you.** After the findings, a table with one row for the last 7 days and one for the last 30 days.
+  **Failed or stopped** counts the runs whose first failure falls in the window. A run counts as failed when a step fails,
+  a refused command stops it, it runs out of time, a step runs too often (the loop limit), its skills are missing, or it was
+  interrupted. A stop that a flow plans (for example `on_success: stop`) does not count. Each failed run ends in one outcome:
+  **By a fixed rule** (the Foundry restarted it by its own rules: after an environment failure, a retry after a time limit,
+  or a watcher's resume that no person caused), **By you** (a start or approval by a signed-in account or the CLI, or a
+  watcher's resume that followed your answer, an overrule or a lifted refusal), **By the investigator**, or **Still open**.
+  A run started again as a new run of the same story carries its open failure over, so its approval counts against
+  that failure. **Without you** is the share of the repairs made by a fixed rule (rule ÷ (rule + you)); it shows "—" when
+  nothing was repaired yet. **By the investigator** stays at 0 until an investigator records its repairs: the investigator
+  only asks you questions so far and starts no run. Below the table, **What needed you (last 30 days)** lists the causes of
+  the repairs that were yours, with counts, or says "Nothing needed you." A note under the table says "after a question
+  from the investigator" for your repairs that came after one. If the record starts less than 30 days ago, the page says
+  when it starts; older runs are not counted. The record is the `healing` field of each run's `run.json`: there is no
+  separate file. A run record from an older version has no such field and is not counted, and a run record that cannot
+  be read marks the figures as incomplete.
 - **Actions.** **Switch bug-fix changes off** / **Switch bug-fix changes on** (the same as on the Watchers page; while bug-fix
   changes are off the monitor still records problems, but makes no bug story and writes no comment). **Turn the monitor off** /
   **Turn the monitor on** switch the whole monitor (`monitor.enabled`; a confirmation asks first when you turn it off). **Mute** and
@@ -6542,6 +6558,13 @@ each automatic repair of the last 24 hours, newest first, with what it did, wher
 The lines come from `monitor-repairs.jsonl` in the data folder (at most 256 KB, then the older half
 is kept as `monitor-repairs.1.jsonl`); a damaged or missing file gives an empty section. It is
 `digest/report.md`, and one file per day, named by the local date; a desktop notification gives the counts.
+
+The digest also has a **Repaired without you** section (left out when nothing failed in the last 30 days and every run
+record could be read). It has one line for the last 7 days and one for the last 30 days, with the same counts as the
+[Problems page](#the-problems-page) (by a fixed rule, by the investigator, by you, still open, and the share without you),
+then the causes that needed you: at most 5, then "and N more causes". It also says when some run records cannot be read,
+or come from an older version and are not counted, so the figures are then incomplete. The figures come from the run
+records (`run.json`), not from the lines of the other repair logs.
 
 #### Self-update
 

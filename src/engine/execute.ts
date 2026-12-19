@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "no
 import { inGithubContainer, safeGitEnv } from "../containers/github-box.js";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
+import type { HealingProblem } from "../monitor/healing.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
@@ -90,6 +91,8 @@ export interface LoopResult {
   failedStep?: StepIdentity;
   /** The loop ended at a step whose test environment could not be used (see StepRecord.envFailed). */
   envFailed?: boolean;
+  /** The problem that stopped or ended the loop, for the run's healing record (#1568). Absent: a planned stop, or no problem. */
+  problem?: HealingProblem;
 }
 
 export interface Engine {
@@ -125,6 +128,8 @@ export interface Engine {
   stepGate?: (step: Pick<Step, "id" | "type">, scope: Scope, visit: number) => Promise<string | undefined>;
   /** A stop inside a parallel step or a sub-flow: the loop above ends the run with this reason and does not follow `on_failure`. */
   nestedStop?: string;
+  /** The problem behind `nestedStop`, when it is one (#1568). */
+  nestedProblem?: HealingProblem;
   /** The plugin check lines that were written for this run start already (an allow is logged once). */
   pluginSeen?: Set<string>;
   /** Set once a budget is used up and a free fallback exists: all agent steps run there. */
@@ -901,7 +906,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           if (engine.container && sub.type !== "approval") await recordWorkspace(engine, scope.prefix + id);
           res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
           // a step that still needs a refused command stops the run, not only this branch
-          if (res.refusedCommand) engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);
+          if (res.refusedCommand) {
+            if (engine.nestedStop === undefined) engine.nestedProblem = { cause: "refused-command", step: scope.prefix + sub.id };
+            engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);
+          }
           return { id, res };
         }),
         oneByOne,

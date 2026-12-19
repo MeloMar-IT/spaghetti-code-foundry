@@ -109,6 +109,32 @@ const rowOf = (main: FakeElement, text: string) => main.all("tr").find((r) => r.
 const labels = (row: FakeElement) => row.all("button").map((b) => b.textContent);
 const disabled = (b: FakeElement | undefined) => b?.attrs.disabled !== undefined;
 
+describe("Repaired without you", () => {
+  const week = { days: 7, failed: 2, rule: 1, investigator: 0, owner: 1, open: 0, withoutOwnerPercent: 50, afterQuestion: 0 };
+  const healing = (month: Record<string, unknown> = {}) => ({
+    windows: [week, { ...week, days: 30, failed: 4, open: 2, afterQuestion: 1, ...month }],
+    causes: [{ cause: "A problem in the code (step run_tests)", count: 1 }], unrecorded: 3, unreadable: 0,
+  });
+
+  it("shows the table of both periods, the investigator sentence and what needed you", async () => {
+    state.healing = healing();
+    const main = await draw();
+    expect(rowOf(main, "last 7 days").all("td").map((c) => c.textContent)).toEqual(["last 7 days", "2", "1", "0", "1", "0", "50%"]);
+    expect(rowOf(main, "last 30 days").all("td").map((c) => c.textContent)).toEqual(["last 30 days", "4", "1", "0", "1", "2", "50%"]);
+    expect(main.textContent).toContain("The investigator only asks you questions so far");
+    expect(main.textContent).toContain("1 of your repairs came after a question from the investigator.");
+    expect(main.textContent).toContain("A problem in the code (step run_tests): 1");
+    expect(main.textContent).toContain("3 failed runs from older versions");
+  });
+
+  it("says when nothing failed, and draws nothing without figures", async () => {
+    state.healing = healing({ failed: 0, afterQuestion: 0 });
+    expect((await draw()).textContent).toContain("No failed or stopped runs in the last 30 days.");
+    delete state.healing;
+    expect((await draw()).textContent).not.toContain("Repaired without you");
+  });
+});
+
 describe("the switch for the whole monitor (monitor.enabled)", () => {
   const enabled = (value: boolean) => S("monitor.enabled", "Monitor on", { kind: "boolean", default: true, value, stored: !value });
 
