@@ -88,8 +88,11 @@ reachable, provider or not.
 **Forgot password.** When e-mail is set up (see **E-mail (SMTP)** below) and **Public address** is set, the
 sign-in page has a **Forgot password** button. Type your e-mail address and press **Send link**. The page always
 answers "If an account exists, a link was sent.", whether or not the address has an account. The e-mail is sent
-after that answer, so a slow mail server shows nothing. An active local account with a password gets a one-time set-password link by e-mail. It works
-once and for 24 hours, like a link from an admin. Until you use it, your current password and your sessions keep
+after that answer, so a slow mail server shows nothing. When four reset e-mails are already being sent, or the
+server is stopping, the page answers "Too many password reset requests right now. Try again in a minute." (503, with
+a retry time of 10 seconds) for every address alike. Such a request is not counted against the limit below. An active local account with a password gets a one-time set-password link by e-mail. The e-mail is kept on
+disk until it is sent, so a restart sends it again with the same link; it is retried every minute for up to 24
+hours. The link works once and for 24 hours, like a link from an admin. Until you use it, your current password and your sessions keep
 working. Using it sets the new password and signs out every session of the account. A new request replaces the
 link sent before. Accounts of an identity provider, service accounts and blocked accounts get no e-mail. Requests
 are limited per address and per client: after a burst of five, the page says to wait (429). Without e-mail or a
@@ -7625,7 +7628,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
 | `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
-| `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 404 when e-mail or the public address is not set up; a service token is refused |
+| `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |

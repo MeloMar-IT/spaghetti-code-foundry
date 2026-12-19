@@ -12,7 +12,7 @@ import { readSessions, sessionId } from "../src/auth/sessions.js";
 import { checkSignIn, createUser, createUserWithLink, getUser, redeemPasswordLink, setStatus, setBreakGlass } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
 import { setSmtpTransportForTests, type TestMailResult } from "../src/mail/settings.js";
-import { FORGOT_ANSWER, MAX_RESET_SENDS, RESET_OFF, canReset, closeResets, deliverPasswordReset, forgotPasswordRoute, resetMailReady, resetMailsPending, resetMailsSettled, type ResetSender, type ResetThrottles } from "../src/server/forgot-password.js";
+import { FORGOT_ANSWER, MAX_RESET_SENDS, RESET_BUSY, RESET_OFF, canReset, closeResets, deliverPasswordReset, forgotPasswordRoute, resetMailReady, resetMailsPending, resetMailsSettled, type ResetSender, type ResetThrottles } from "../src/server/forgot-password.js";
 import { fakeSmtp } from "./helpers/fake-smtp.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -250,7 +250,9 @@ describe("the route", () => {
     now += 31 * 60 * 1000;
     const later = smtp();
     const late = await ask("eve@example.com");
-    expect(await late.json()).toEqual({ message: FORGOT_ANSWER });
+    expect(late.status).toBe(503);
+    expect(late.headers.get("retry-after")).toBe("10");
+    expect(await late.json()).toEqual({ error: RESET_BUSY });
     await resetMailsSettled(ctx);
     expect(later.targets).toEqual([]); // closing: no new work
   });
@@ -286,7 +288,7 @@ const throttles = (): ResetThrottles => {
 const quietSender = (): ResetSender => async () => ({ sent: true, to: "x" });
 
 describe("the route, called directly", () => {
-  it("accepts at most MAX_RESET_SENDS mails at once: a fifth starts no work until a slot is free", async () => {
+  it("answers 503 with retry-after when MAX_RESET_SENDS mails are running, without using up a try", async () => {
     const ctx = newCtx();
     const t = throttles();
     for (let i = 0; i <= MAX_RESET_SENDS; i++) {
@@ -298,29 +300,32 @@ describe("the route, called directly", () => {
       calls.push(to);
       return new Promise<TestMailResult>((resolve) => gates.push(resolve));
     };
-    const post = (i: number) => forgotPasswordRoute(ctx, fakeReq(`cap${i}@example.com`), new FakeRes() as unknown as ServerResponse, t, `client-${i}`, sender);
-    for (let i = 0; i < MAX_RESET_SENDS; i++) await post(i);
+    const post = (email: string, client: string) => forgotPasswordRoute(ctx, fakeReq(email), new FakeRes() as unknown as ServerResponse, t, client, sender);
+    for (let i = 0; i < MAX_RESET_SENDS; i++) await post(`cap${i}@example.com`, `client-${i}`);
     await vi.waitFor(() => expect(calls).toHaveLength(MAX_RESET_SENDS));
-    // the fifth is answered, but no slot is free: nothing is scheduled for it
-    await post(MAX_RESET_SENDS);
+    const busy = { status: 503, message: RESET_BUSY, headers: { "retry-after": "10" } };
+    // the same answer for a known and an unknown address, more often than the throttle allows tries
+    for (let i = 0; i < 6; i++) await expect(post(`cap${MAX_RESET_SENDS}@example.com`, "waiting")).rejects.toMatchObject(busy);
+    await expect(post("nobody@example.com", "waiting")).rejects.toMatchObject(busy);
     expect(resetMailsPending(ctx)).toBe(MAX_RESET_SENDS);
-    await new Promise((r) => setImmediate(r));
-    await new Promise((r) => setImmediate(r));
-    expect(calls).toHaveLength(MAX_RESET_SENDS);
-    // one slot is freed: the next request is accepted and its mail starts
+    // one place is freed: the next request is accepted and its mail starts
     gates[0]!({ sent: true, to: "x" });
     await vi.waitFor(() => expect(resetMailsPending(ctx)).toBe(MAX_RESET_SENDS - 1));
-    await post(0);
+    await post(`cap${MAX_RESET_SENDS}@example.com`, "waiting");
     await vi.waitFor(() => expect(calls).toHaveLength(MAX_RESET_SENDS + 1));
-    expect(calls.at(-1)).toBe("cap0@example.com");
     gates.forEach((g) => g({ sent: true, to: "x" }));
     await resetMailsSettled(ctx);
+    await closeResets(ctx, 20);
+    await expect(post("nobody@example.com", "other")).rejects.toMatchObject(busy);
   });
 
   it("answers 429 with retry-after after 5 tries for one address, from any client", async () => {
     const ctx = newCtx();
     const t = throttles();
-    for (let i = 0; i < 5; i++) await forgotPasswordRoute(ctx, fakeReq("same@example.com"), new FakeRes() as unknown as ServerResponse, t, `c${i}`, quietSender());
+    for (let i = 0; i < 5; i++) {
+      await forgotPasswordRoute(ctx, fakeReq("same@example.com"), new FakeRes() as unknown as ServerResponse, t, `c${i}`, quietSender());
+      await resetMailsSettled(ctx); // so no request meets a full house (503)
+    }
     const sixth = forgotPasswordRoute(ctx, fakeReq("same@example.com"), new FakeRes() as unknown as ServerResponse, t, "c5", quietSender());
     await expect(sixth).rejects.toMatchObject({ status: 429, headers: { "retry-after": expect.stringMatching(/^[1-9]\d*$/) } });
     await resetMailsSettled(ctx);
@@ -329,7 +334,10 @@ describe("the route, called directly", () => {
   it("answers 429 after 5 tries from one client, for any addresses", async () => {
     const ctx = newCtx();
     const t = throttles();
-    for (let i = 0; i < 5; i++) await forgotPasswordRoute(ctx, fakeReq(`free${i}@example.com`), new FakeRes() as unknown as ServerResponse, t, "one-client", quietSender());
+    for (let i = 0; i < 5; i++) {
+      await forgotPasswordRoute(ctx, fakeReq(`free${i}@example.com`), new FakeRes() as unknown as ServerResponse, t, "one-client", quietSender());
+      await resetMailsSettled(ctx);
+    }
     const sixth = forgotPasswordRoute(ctx, fakeReq("free5@example.com"), new FakeRes() as unknown as ServerResponse, t, "one-client", quietSender());
     await expect(sixth).rejects.toMatchObject({ status: 429 });
     await resetMailsSettled(ctx);
