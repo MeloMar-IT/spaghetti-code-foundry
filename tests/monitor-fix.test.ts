@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { changedFiles } from "../src/monitor/attempts.js";
@@ -12,7 +12,7 @@ import { logFile, type LogEntry, type Mute, type Verdict } from "../src/monitor/
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
 import { FIXED_MARKER, markerFor } from "../src/monitor/story.js";
-import type { Scheduler } from "../src/queue/scheduler.js";
+import { Scheduler } from "../src/queue/scheduler.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 
 const HOUR = 3_600_000;
@@ -207,6 +207,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
   let runs: Record<string, unknown>;
   let getLog: string[];
   let failGets: number;
+  let logged: string[];
   let failChecks = false;
   let contains: boolean;
   let selfRepo: string | undefined;
@@ -245,9 +246,9 @@ describe("did the fix work? (Monitor and Reporter)", () => {
       config: cfg, buildLabel: () => "go", names: () => NAMES, builtinSteps: () => ({ "issue-gitflow": ["claim_areas"] }),
       guard: () => verdict, mutes: () => mutes, record: (e) => void recorded.push(e),
     });
-  const newMonitor = (startedAt: Date) =>
+  const newMonitor = (startedAt: Date, runSource: Scheduler = scheduler()) =>
     new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "1h" }), {
-      scheduler: scheduler(), watchers: () => [], thresholds: cfg, log: () => {}, file, now: () => clock, reporter: newReporter(), detectors: [{ name: "t", description: "test", run: () => found }],
+      scheduler: runSource, watchers: () => [], thresholds: cfg, log: (l) => void logged.push(l), file, now: () => clock, reporter: newReporter(), detectors: [{ name: "t", description: "test", run: () => found }],
       guard: { startedAt }, ...(selfRepo ? { self: { repo: selfRepo, contains: () => contains, changed: (c: string) => changedFor(c) } } : {}),
     });
   const restart = (h: number) => (monitor = newMonitor(at(h)));
@@ -287,6 +288,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     runs = {};
     getLog = [];
     failGets = 0;
+    logged = [];
     failChecks = false;
     contains = false;
     selfRepo = undefined;
@@ -521,13 +523,50 @@ describe("did the fix work? (Monitor and Reporter)", () => {
       expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA });
     });
 
-    it("gives up a run that cannot be read three times", async () => {
+    it("reads a run that cannot be read three times again after the cooldown, and logs it once", async () => {
       setup([rolledBack("a", [101], 102)]);
       storyRun("r1", `MAIN: ${SHA}`, 0, "101");
       failGets = 3;
-      for (const h of [2, 3, 4, 5]) await check(h);
+      for (const h of [2, 3, 4]) await check(h);
+      expect(loads("r1")).toBe(3);
+      for (const h of [5, 6, 7, 8, 9]) await check(h);
       expect(loads("r1")).toBe(3);
       expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+      await check(10);
+      expect(loads("r1")).toBe(4);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA });
+      expect(logged.filter((l) => l.includes("r1") && l.includes("3 tries"))).toHaveLength(1);
+    });
+
+    it("gets commit and files back through the real scheduler once the run.json can be read again (#1625)", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      const runsDir = join(gh.tmp, "runs");
+      const runDir = join(runsDir, "r1");
+      const runJson = join(runDir, "run.json");
+      const good = JSON.stringify({
+        runId: "r1", flow: "issue-gitflow", status: "succeeded", startedAt: iso(-30), finishedAt: iso(-29), runDir,
+        vars: { github_repo: TARGET, issue: "101" }, history: [{ id: "hotfix_done", type: "shell", visit: 1, ok: true, output: `MAIN: ${SHA}` }],
+      });
+      // The run list keeps what it read while time and size stay the same: the run is listed, but reading it fails.
+      const written = new Date("2026-01-01T00:00:00Z");
+      const write = (text: string) => {
+        writeFileSync(runJson, text);
+        utimesSync(runJson, written, written);
+      };
+      mkdirSync(runDir, { recursive: true });
+      write(good);
+      const real = new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) });
+      expect(real.briefs().map((b) => b.dirName)).toEqual(["r1"]);
+      write("#".repeat(good.length));
+      monitor = newMonitor(at(0), real);
+      for (const h of [2, 3, 4, 5]) await check(h);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+      expect(logged.filter((l) => l.includes("r1") && l.includes("3 tries"))).toHaveLength(1);
+      write(good);
+      await check(10);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts"] });
+      saveFindings(loadFindings(file).findings, file);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts"] });
     });
   });
 
