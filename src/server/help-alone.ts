@@ -140,15 +140,20 @@ const read = (ctx: ApiContext, id: string): RunSummary | undefined => {
 const runKey = (id: string): string => `run:${id}`;
 const storyKey = (repo: string, issue: string | number): string => `story:${repo.toLowerCase()}#${issue}`;
 
+/** What a change to a run counts against without a press: the run and, for a story run, its story. */
+export function aloneKeys(run: Pick<RunSummary, "runId" | "vars">): string[] {
+  const { github_repo: repo, issue } = run.vars ?? {};
+  return [runKey(run.runId), ...(repo && issue ? [storyKey(repo, issue)] : [])];
+}
+
 /** What the action counts against when it may be done without a press; undefined when it keeps the button. A watch changes nothing and counts against nothing. */
-async function countsFor(ctx: ApiContext, account: User, action: AloneAction, about: About, deps: AloneDeps): Promise<string[] | undefined> {
+export async function countsFor(ctx: ApiContext, account: User, action: AloneAction, about: About, deps: AloneDeps): Promise<string[] | undefined> {
   if (action === "watch-run") return [];
   const config = ctx.config();
   if (action === "resume-run") {
     const run = read(ctx, (about as RunAbout).id);
     if (!runMayGoAlone(run, config, deps.flows)) return undefined;
-    const { github_repo: repo, issue } = run!.vars ?? {};
-    return [runKey(run!.runId), ...(repo && issue ? [storyKey(repo, issue)] : [])];
+    return aloneKeys(run!);
   }
   const story = about as StoryAbout;
   const { cfg, facts } = await lookAtStory(ctx, account, story);

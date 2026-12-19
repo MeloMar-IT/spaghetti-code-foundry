@@ -87,6 +87,12 @@ export function generateFlows(dir: string, read: (generated: string, names: stri
     try {
       for (const d of ["scripts", "flows", "node_modules", join("tests", "fixtures", "flows")]) mkdirSync(join(tmp, d), { recursive: true });
       cpSync(join(dir, "scripts", "build-flows.mjs"), join(tmp, "scripts", "build-flows.mjs"), { dereference: true });
+      // What the generator imports and reads besides the blocks; an older checkout may not have these.
+      for (const f of [join("scripts", "flow-output.mjs"), join("skills", "reliability-checklist", "REVIEW.md")]) {
+        if (!existsSync(join(dir, f))) continue;
+        mkdirSync(join(tmp, dirname(f)), { recursive: true });
+        cpSync(join(dir, f), join(tmp, f), { dereference: true });
+      }
       cpSync(join(dir, "blocks"), join(tmp, "blocks"), { recursive: true });
       symlinkSync(dirname(createRequire(import.meta.url).resolve("yaml/package.json")), join(tmp, "node_modules", "yaml"), "dir");
       execFileSync(process.execPath, [join(tmp, "scripts", "build-flows.mjs")], { cwd: tmp, timeout: GENERATE_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] });

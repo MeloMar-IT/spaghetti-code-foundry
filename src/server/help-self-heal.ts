@@ -5,14 +5,17 @@ import type { Config } from "../config.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { guardedLine, type GuardOptions } from "../help/guard.js";
 import { investigate } from "../help/investigate.js";
-import { cleanAnswer, healPrompt, healQuestion } from "../help/self-heal-answer.js";
+import { cleanAnswer, healPrompt, healQuestion, type CleanAnswer } from "../help/self-heal-answer.js";
+import { markLogged, owedRepairs, readActs, recoverActs } from "../help/self-heal-acts.js";
 import { HEAL_WORDS, claimHeal, finishHeal, healKey, healSpentToday, isKnown, markAudited, readStore, setSince, settleRunning, type HealEntry, type HealOutcome } from "../help/self-heal.js";
 import { spentToday } from "../help/store.js";
 import type { ToolResult, ToolRunner } from "../help/tools.js";
 import { FLOOR_USD, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, type Asker } from "../help/turn.js";
 import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "../monitor/detectors.js";
+import { recordRepair, repairRecorded, type RepairInput } from "../monitor/repair-log.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../steps/claude.js";
 import { ALONE_FLOWS, runMayGoAlone } from "./help-alone.js";
+import { actOnHeal, healActOn, type HealActDeps, type HealActed } from "./help-self-heal-act.js";
 import { helpTools } from "./help-tools.js";
 import type { ApiContext } from "./server.js";
 import { hidePaths } from "./user-view.js";
@@ -20,7 +23,8 @@ import { hidePaths } from "./user-view.js";
 /**
  * Looks into failed story runs that no rule explains, by itself (`help.self_heal`): once per failure, within limits of
  * one run and of one day, with Ask Foundry's read-only loop and an administrator's permission checks, fenced to the run
- * and its story. It only asks the owner a question (the status comment and the run's record); nothing is changed.
+ * and its story. It asks the owner a question (the status comment and the run's record), or, with acting alone on,
+ * carries out one safe repair (`help-self-heal-act.ts`).
  */
 
 /** How often the server looks for a failure to investigate, in ms. */
@@ -80,6 +84,8 @@ export interface SelfHealDeps {
   /** Which runs are story work; tests replace it. */
   flows?: (run: RunSummary) => boolean;
   audit?: typeof writeAudit;
+  /** Parts of the action checks tests replace. */
+  actions?: HealActDeps["actions"];
 }
 
 /** The account whose permission checks the look-ups use: the run's owner when an active administrator, else the first one. */
@@ -104,6 +110,8 @@ export class SelfHeal {
   private problem = false;
   /** Finished investigations whose result is not stored yet, by key: written again at every look until it works. */
   private readonly unsaved = new Map<string, HealOutcome>();
+  /** What came of actions and is not stored yet. */
+  private readonly unsettled = new Set<HealActed>();
 
   constructor(
     private readonly ctx: ApiContext,
@@ -154,6 +162,10 @@ export class SelfHeal {
 
   /** Stores the finished results. Throws when the file cannot be written; what is left is tried again later. */
   private save(): void {
+    for (const acted of this.unsettled) {
+      acted.settle();
+      this.unsettled.delete(acted);
+    }
     for (const [key, outcome] of this.unsaved) {
       finishHeal(key, outcome);
       this.unsaved.delete(key);
@@ -165,6 +177,8 @@ export class SelfHeal {
     this.save();
     // only one investigation runs at a time, so an entry that still says "running" was left behind
     if (readStore().entries.some((e) => e.result === "running")) settleRunning();
+    // the same for an action that was started: it is not known what came of it, and it is never repeated
+    this.deliverRepairs(true);
     this.deliver();
     const config = this.ctx.config();
     const since = readStore().since;
@@ -234,6 +248,7 @@ export class SelfHeal {
     let spent = 0;
     let unknown = false;
     let outcome: Omit<HealOutcome, "costUsd"> = { result: "failed" };
+    let answer: CleanAnswer | undefined;
     try {
       const guard: GuardOptions = { patterns: config.help.sensitive_patterns ?? [] };
       const scoped = scopedTools(run, this.deps.tools ?? helpTools(this.ctx));
@@ -261,7 +276,7 @@ export class SelfHeal {
         guard,
         floorUsd: FLOOR_USD,
         prepare: (sources) => prepareTurn({ owner: asker.id, role: "admin", question: "Why did this run fail?", history: [] }, sources, guard, null),
-        prompt: (ready, lookups) => healPrompt(data, ready, lookups),
+        prompt: (ready, lookups) => healPrompt(data, ready, lookups, healActOn(this.ctx.config())),
         call: async (prompt, caps) => {
           const r = await helpModelCall({ config, target, prompt, caps, signal: abort.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
           if (!target.free) {
@@ -286,11 +301,7 @@ export class SelfHeal {
         paused: () => !selfHealOn(this.ctx.config()),
         log: (m) => this.ctx.diagLog?.(m),
       });
-      const answer = end.kind === "reply" ? cleanAnswer(end.raw, guard, (t) => hidePaths(t, run)) : undefined;
-      if (answer) {
-        const question = healQuestion(failure.step, answer);
-        outcome = { result: question ? "asked" : "nothing-found", cause: answer.cause, confirmed: answer.confirmed, ...(question ? { question } : {}) };
-      }
+      answer = end.kind === "reply" ? cleanAnswer(end.raw, guard, (t) => hidePaths(t, run)) : undefined;
     } catch {
       this.log("an investigation of a failed run could not be done");
     } finally {
@@ -298,18 +309,56 @@ export class SelfHeal {
       this.abort = undefined;
     }
     const costUsd = target.free ? 0 : unknown || abort.signal.aborted ? Math.max(limits.per_run_usd, spent) : spent;
+    if (answer) {
+      const { now, flows, audit, actions } = this.deps;
+      const acted = this.stopped ? undefined : await actOnHeal(this.ctx, { run, key, answer, account: asker }, { now, flows, audit, actions });
+      if (acted) this.unsettled.add(acted);
+      // an action that may have changed something is told by its own record; otherwise the owner is asked
+      const question = !acted || acted.result === "refused" ? healQuestion(failure.step, answer) : undefined;
+      outcome = { result: question ? "asked" : "nothing-found", cause: answer.cause, confirmed: answer.confirmed, ...(question ? { question } : {}) };
+    }
     this.unsaved.set(key, { ...outcome, costUsd });
     this.save();
+    this.deliverRepairs();
     this.deliver();
+  }
+
+  /**
+   * Writes the repair lines that are still owed, after closing actions a stopped server left open (`recover`). A problem
+   * here is logged and never keeps failures from being looked into: without the record of actions nothing is done.
+   */
+  private deliverRepairs(recover = false): void {
+    try {
+      if (recover) recoverActs();
+      for (const act of owedRepairs()) {
+        const line: RepairInput = {
+          repair: "self-heal-action",
+          what: act.repair.what,
+          where: act.repair.where,
+          result: act.result === "done" || act.result === "queued" ? "done" : "failed",
+          key: `self-heal|${act.key}`,
+          subject: act.repair.subject,
+        };
+        const now = this.now;
+        recordRepair(line, { now });
+        if (!repairRecorded(line)) return this.log("monitor-repairs.jsonl not written (self-heal-action)");
+        markLogged(act.key);
+      }
+    } catch {
+      this.log("the record of actions of self-healing cannot be read or written");
+    }
   }
 
   /** Writes the audit lines that are still owed. One that cannot be written is tried again at a later look. */
   private deliver(): void {
     const owed = readStore().entries.filter((e): e is HealEntry & { result: Exclude<HealEntry["result"], "running"> } => e.result !== "running" && !e.audited);
+    const acts = owed.length ? readActs() : [];
     for (const e of owed) {
       try {
         const result = e.result === "failed" || e.result === "daily-limit" ? "failed" : "ok";
-        (this.deps.audit ?? writeAudit)(MONITOR_ACTOR, { action: "help-ask", result, target: `run ${e.run}`, detail: `self-heal; ${HEAL_WORDS[e.result]}; cost $${e.costUsd.toFixed(3)}` }, 0);
+        const act = acts.find((a) => a.key === e.key && a.result !== "started");
+        const acted = act ? `; acted alone; ${act.name} ${act.result}` : "";
+        (this.deps.audit ?? writeAudit)(MONITOR_ACTOR, { action: "help-ask", result, target: `run ${e.run}`, detail: `self-heal; ${HEAL_WORDS[e.result]}${acted}; cost $${e.costUsd.toFixed(3)}` }, 0);
       } catch {
         return this.log("audit.jsonl not written (help-ask)");
       }

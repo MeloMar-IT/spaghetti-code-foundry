@@ -1,8 +1,9 @@
 // test-budget: the file takes about 30 s alone, and about 85% of that is loading its module graph (transform); its tests take about 2.5 s.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { githubKey } from "../src/auth/repo-url.js";
 import { resetRedactCache } from "../src/credentials/redact.js";
 import { addCredential } from "../src/credentials/store.js";
 import { fakeKeychain, fakeToken } from "./helpers/keychain.js";
@@ -10,9 +11,28 @@ import type { RunSummary } from "../src/engine/state.js";
 import type { RestIssue } from "../src/github.js";
 import { inOrder } from "../src/queue/release-trigger.js";
 import {
-  NO_STORY_AUTONOMY, advance, checkRed, fixStory, greenOf, judgeStops, labelNames, namesAll, newEvidence, readBaseStop, readRed, redBaseEnv, redBaseFacts,
+  NO_STORY_AUTONOMY, advance, checkRed, fixStory, greenOf, judgeStops, labelNames, liveReds, namesAll, newEvidence, readBaseStop, readRed, redBaseEnv, redBaseFacts,
   redComment, redFile, redLine, redUnsure, stoppedOnRed, storyHeld, writeRed, type BaseStop, type RedCheck, type RedState,
 } from "../src/red-base.js";
+
+// Faults of a full disk for the state file's temporary file; off unless a test sets one.
+const fault = vi.hoisted(() => ({ at: "" as "" | "write" | "rename" }));
+vi.mock("node:fs", async (original) => {
+  const real = await original<typeof import("node:fs")>();
+  const full = () => Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  return {
+    ...real,
+    writeFileSync: (...a: Parameters<typeof real.writeFileSync>) => {
+      if (fault.at !== "write" || !String(a[0]).endsWith(".tmp")) return real.writeFileSync(...a);
+      real.writeFileSync(a[0], "{half");
+      throw full();
+    },
+    renameSync: (...a: Parameters<typeof real.renameSync>) => {
+      if (fault.at === "rename" && String(a[0]).endsWith(".tmp")) throw full();
+      real.renameSync(...a);
+    },
+  };
+});
 
 const C1 = "1".repeat(40);
 const C2 = "2".repeat(40);
@@ -24,7 +44,7 @@ const state = (over: Partial<RedState> = {}): RedState => ({ branch: "develop", 
 
 let tmp: string;
 beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), "red-base-")); });
-afterEach(() => { vi.useRealTimers(); rmSync(tmp, { recursive: true, force: true }); });
+afterEach(() => { fault.at = ""; vi.useRealTimers();rmSync(tmp, { recursive: true, force: true }); });
 
 describe("redUnsure", () => {
   it("a listed red state is sure, a damaged entry is in doubt, and a cleared or missing one is not", () => {
@@ -161,14 +181,66 @@ describe("fixStory and words", () => {
 
 describe("files and runs", () => {
   const runWith = (dir: string, history: unknown[], vars = { issue: "3" }): RunSummary => ({ runId: "r", runDir: dir, status: "failed", history, vars } as unknown as RunSummary);
-  it("readRed survives a broken file and writeRed keeps other repositories", () => {
+  const leftovers = (file: string) => readdirSync(dirname(file)).filter((n) => n.endsWith(".tmp"));
+  it("readRed survives a broken file, and writeRed never writes over it", () => {
     const file = redFile(join(tmp, "runs"));
     writeFileSync(file, "{broken");
     expect(readRed(file, "o/r", "develop")).toBeUndefined();
-    writeRed(file, "o/r", "develop", state());
+    expect(redUnsure(file, "o/r", "develop")).toBe(false);
+    expect(() => liveReds(file)).toThrow("red-base.json is not valid JSON");
+    expect(() => writeRed(file, "o/r", "develop", state())).toThrow("red-base.json is not valid JSON");
+    expect(readFileSync(file, "utf8")).toBe("{broken");
+    expect(leftovers(file)).toEqual([]);
+  });
+  it("writeRed throws for another version or shape, and the file stays", () => {
+    const file = redFile(join(tmp, "runs"));
+    for (const content of ['{"version":2,"repos":{}}', "null", '{"version":1}', '{"version":1,"repos":"x"}', '{"version":1,"repos":[]}']) {
+      writeFileSync(file, content);
+      expect(() => writeRed(file, "o/r", "develop", state()), content).toThrow("version 1");
+      expect(readFileSync(file, "utf8"), content).toBe(content);
+    }
+  });
+  it("a repository entry that is not a map stops the write and the check, and the file stays", async () => {
+    const file = redFile(join(tmp, "runs"));
+    const content = JSON.stringify({ version: 1, repos: { [githubKey("o/r")]: [] } });
+    writeFileSync(file, content);
+    expect(() => writeRed(file, "o/r", "develop", state()), "write").toThrow("version 1");
+    expect(readFileSync(file, "utf8"), "write keeps the file").toBe(content);
+    expect(() => liveReds(file), "liveReds").toThrow("version 1");
+    const creates: string[] = [];
+    const check: RedCheck = {
+      repo: "o/r", branch: "develop", label: "go", file, stops: [stop(1), stop(2)], listed: new Map(), greens: () => [],
+      head: async () => C1, commits: async () => ({ lines: [], total: 0 }),
+      store: { create: async (o) => { creates.push(o.title); throw new Error("must not create"); }, get: async () => undefined, listAll: async () => ({ issues: [], cut: false }) },
+      noStory: () => undefined, alive: () => {}, log: () => {}, now: () => T1, eligible: () => true,
+    };
+    await expect(checkRed(check), "check").rejects.toThrow("version 1");
+    expect(creates, "no story").toEqual([]);
+    expect(readFileSync(file, "utf8"), "check keeps the file").toBe(content);
+  });
+  it("writeRed throws for a read error other than a missing file", () => {
+    const file = redFile(join(tmp, "runs"));
+    mkdirSync(file);
+    expect(() => writeRed(file, "o/r", "develop", state())).toThrow("EISDIR");
+  });
+  it("writeRed creates a missing file and keeps other repositories and their pending entry", () => {
+    const file = redFile(join(tmp, "runs"));
+    const pending = { marker: "m", at: T1, label: "go" };
+    writeRed(file, "o/r", "develop", state({ pending }));
     writeRed(file, "o/other", "develop", state({ commit: C2 }));
-    expect(readRed(file, "o/r", "develop")?.commit).toBe(C1);
+    expect(readRed(file, "o/r", "develop")?.pending).toEqual(pending);
     expect(readRed(file, "o/other", "develop")?.commit).toBe(C2);
+  });
+  it("a failed write or rename keeps the old file and leaves no temporary file", () => {
+    const file = redFile(join(tmp, "runs"));
+    writeRed(file, "o/r", "develop", state({ pending: { marker: "m", at: T1, label: "go" } }));
+    const before = readFileSync(file, "utf8");
+    for (const at of ["write", "rename"] as const) {
+      fault.at = at;
+      expect(() => writeRed(file, "o/other", "develop", state()), at).toThrow("no space left");
+      expect(readFileSync(file, "utf8"), at).toBe(before);
+      expect(leftovers(file), at).toEqual([]);
+    }
   });
   it("readBaseStop needs a baseline stop and a good file", () => {
     const history = [{ id: "baseline_failed", ok: false, type: "shell", visit: 1, output: "" }];
@@ -324,6 +396,34 @@ describe("checkRed", () => {
     await vi.advanceTimersByTimeAsync(26_000);
     expect((await done)?.state.problem).toBeDefined();
     expect(creates).toHaveLength(0);
+  });
+  it("a damaged state file stops the check: no head read, no story, the file stays", async () => {
+    writeFileSync(file, "{broken");
+    await expect(checkRed(make())).rejects.toThrow("not valid JSON");
+    expect(heads).toBe(0);
+    expect(creates).toHaveLength(0);
+    expect(readFileSync(file, "utf8")).toBe("{broken");
+  });
+  it("a state file damaged while the check waits stops it at the next save, and no story is made", async () => {
+    const damage = () => writeFileSync(file, "{broken");
+    // during the head read (before the first save), and during the story search (before `pending` is saved)
+    const during: Partial<RedCheck>[] = [
+      { head: async () => { damage(); return C1; } },
+      { store: { create: async (o) => { creates.push(o); return issue(1); }, get: async () => undefined, listAll: async () => { damage(); return { issues: [], cut: false }; } } },
+    ];
+    for (const over of during) {
+      rmSync(file, { force: true });
+      await expect(checkRed(make(over))).rejects.toThrow("not valid JSON");
+      expect(creates).toHaveLength(0);
+      expect(readFileSync(file, "utf8")).toBe("{broken");
+    }
+  });
+  it("saving its own state keeps another repository's pending entry", async () => {
+    const pending = { marker: "m", at: T1, label: "go" };
+    writeRed(file, "o/other", "develop", state({ pending }));
+    await checkRed(make());
+    expect(readRed(file, "o/other", "develop")?.pending).toEqual(pending);
+    expect(readRed(file, "o/r", "develop")?.fix?.issue).toBe(51);
   });
   it("a given-up check creates and writes nothing", async () => {
     let calls = 0;
