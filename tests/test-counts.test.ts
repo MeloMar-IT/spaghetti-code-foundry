@@ -35,6 +35,9 @@ describe("tools/test-slot: the record of test runs (test-runs)", () => {
     [{ FACTORY_TEST_SLOT_AGENT: "full" }, "full\n"],
     [{ FACTORY_TEST_SLOT_AGENT: "narrow" }, undefined],
     [{ FACTORY_TEST_SLOT_KIND: "full", FACTORY_IN_TEST_SLOT: "1" }, undefined],
+    [{ FACTORY_TEST_SLOT_KIND: "alone" }, "alone\n"],
+    [{ FACTORY_TEST_SLOT_KIND: "alone", FACTORY_IN_TEST_SLOT: "1" }, undefined],
+    [{ FACTORY_TEST_SLOT_KIND: "alone", FACTORY_TEST_SLOT_AGENT: "narrow" }, undefined],
   ] as [Record<string, string>, string | undefined][])("%j records %j", (extra, text) => {
     expect(go(extra)).toMatchObject({ status: 0, text });
   });
@@ -126,6 +129,12 @@ describe("the record of the test runs of a step", () => {
     expect(readTestRuns(d)).toEqual({});
     writeFileSync(join(d, "test-runs"), "full\nbelow\nfull\nreused\nfull \njunk\n");
     expect(readTestRuns(d)).toEqual({ full: 2, below: 1, reused: 1 });
+  });
+
+  it("counts the test files a step ran alone (#1659)", () => {
+    const d = folder();
+    writeFileSync(join(d, "test-runs"), "full\nalone\nalone\nbelow\n");
+    expect(readTestRuns(d)).toEqual({ full: 1, below: 1, alone: 2 });
   });
 
   it("is not known (never zero) without a folder, for a link, a big file or a line that could not be written", () => {

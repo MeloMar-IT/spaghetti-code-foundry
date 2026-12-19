@@ -36,8 +36,9 @@
 //      FACTORY_TEST_SLOT_WAIT_DIR (a folder of the step: each wait for a slot is recorded there as <startMs>-<pid>.wait, touched
 //        at least every 5 s while it lasts and renamed to .done when it ends, so the step's time limit can leave the wait out;
 //        a folder that cannot be written changes nothing),
-//      FACTORY_TEST_SLOT_KIND (set by a test step: "full" or "below"; the command does not get the variable). When the command
-//        starts, one line "full" or "below" ("full" for an agent's full run) is added to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
+//      FACTORY_TEST_SLOT_KIND (set by a test step: "full", "below" or "alone" (one test file, by the time budget); the command
+//        does not get the variable). When the command starts, one line with that word ("full" for an agent's full run) is added
+//        to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
 //        nothing for a command that cannot start, a narrow agent run or a test-slot inside another one. When the line cannot
 //        be added, test-runs.missing is made instead),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
@@ -122,7 +123,7 @@ if (waitDir) {
 // What goes into <waitDir>/test-runs when the command starts: an agent's full run, or what the test step says it runs.
 // A test-slot inside another one records nothing: that run is counted already.
 const asks = agentMode || process.env.FACTORY_TEST_SLOT_KIND;
-const kind = !process.env.FACTORY_IN_TEST_SLOT && (asks === "full" || (!agentMode && asks === "below")) ? asks : "";
+const kind = !process.env.FACTORY_IN_TEST_SLOT && (asks === "full" || (!agentMode && (asks === "below" || asks === "alone"))) ? asks : "";
 
 // The record of one wait or one pause (see the header): `<startMs>-<pid><suffix>.wait`, renamed to .done at the end.
 // Every function swallows its errors: recording must never stop a story.

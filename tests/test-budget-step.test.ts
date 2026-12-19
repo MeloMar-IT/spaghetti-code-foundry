@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { readTestRuns } from "../src/steps/slot-waits.js";
 
 // The generated budget step, run through the step harness with a fake `vitest` that reports a 30 s file without waiting.
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
@@ -16,10 +17,10 @@ echo "{\\"testResults\\":[{\\"name\\":\\"$PWD/$2\\",\\"startTime\\":1000,\\"endT
 describe("the time budget step", () => {
   let tmp: string, work: string, fake: string, runDir: string, start: string;
   const git = (...a: string[]) => spawnSync("git", a, { cwd: work, encoding: "utf8" }).stdout.trim();
-  const step = async (vars: Record<string, string> = {}) => {
+  const step = async (vars: Record<string, string> = {}, env?: Record<string, string>) => {
     rmSync(join(fake, "calls.log"), { force: true });
     const r = await runShellStepAlone({
-      flow, stepId: "test_budget_1", workspace: work, runDir, fakeTools: join(fake, "bin"),
+      flow, stepId: "test_budget_1", workspace: work, runDir, fakeTools: join(fake, "bin"), env,
       vars: { test_cmd: "vitest run", test_slots: "0", test_file_budget_sec: "20", propose_testing_doc: "yes", github_repo: "o/r", develop_branch: "develop", ...vars },
     });
     expect(r.exitCode, r.output).toBe(0);
@@ -62,6 +63,18 @@ describe("the time budget step", () => {
     expect(await step()).toContain("OVER  tests/slow.test.ts  30 s (budget 20 s) — no test-budget: reason in the file");
     expect(calls()).toEqual(["run tests/slow.test.ts"]);
     expect(readFileSync(join(runDir, "test-times.json"), "utf8")).toBe("full run");
+  });
+
+  it("records each file it runs alone, for the slow-step check (#1659)", async () => {
+    const record = async () => {
+      const records = mkdtempSync(join(tmp, "records-"));
+      await step({}, { FACTORY_TEST_SLOT_WAIT_DIR: records });
+      return readTestRuns(records);
+    };
+    for (let i = 0; i < 3; i++) add(`tests/f${i}.test.ts`);
+    expect(await record()).toEqual({ alone: 3 });
+    git("clean", "-qfd");
+    expect(await record()).toEqual({});
   });
 
   it("shows the reason in the file", async () => {
