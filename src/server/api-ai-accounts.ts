@@ -42,6 +42,16 @@ function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
   }
 }
 
+/** A removal whose audit line could not be written still happened: keep how many old keys are left, and the message. */
+function removeKeepingResult(id: string, by: string): { oldKeysLeft: number; notAudited?: string } {
+  try {
+    return removeAiAccount(id, by);
+  } catch (e) {
+    if (e instanceof AiAccountError && e.code === "not-audited") return { oldKeysLeft: e.oldKeysLeft ?? 0, notAudited: e.message };
+    throw e;
+  }
+}
+
 function list() {
   const names = ownerNames();
   return listAiAccounts().map((a) => ({ ...a, assigned: a.assigned.map((u) => ({ ...u, userName: names.get(u.userId) ?? "deleted account" })) }));
@@ -77,11 +87,14 @@ export const aiAccountRoutes: Route = async (ctx, req, res, seg, method, user) =
   if (seg.length === 3 && method === "DELETE") {
     refuseSlashInPath(req);
     const id = guarded(log, () => findAiAccountId(seg[2]!, aiAccountRefs()));
-    const { oldKeysLeft } = guarded(log, () => removeAiAccount(id, user.id));
+    const { oldKeysLeft, notAudited } = guarded(log, () => removeKeepingResult(id, user.id));
+    if (notAudited) log?.("ai accounts: a removal was made but is not in the audit log");
     if (oldKeysLeft) {
       log?.(`ai accounts: ${oldKeysLeft} old key(s) still in the Keychain; run scf credential rotate-key`);
-      throw new HttpError(500, oldKeyLeftAfterRemove(id), undefined, { id, retry: retryOf(id) });
+      const message = notAudited ? `${oldKeyLeftAfterRemove(id)}; ${notAudited}` : oldKeyLeftAfterRemove(id);
+      throw new HttpError(500, message, undefined, { id, retry: retryOf(id) });
     }
+    if (notAudited) throw new HttpError(500, notAudited, undefined, { id });
     send(res, 200, { ok: true });
     return true;
   }

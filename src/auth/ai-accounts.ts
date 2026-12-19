@@ -40,6 +40,8 @@ export class AiAccountError extends Error {
   constructor(
     public code: AiAccountErrorCode,
     message: string,
+    /** Set on a `not-audited` removal: old keys that could not be deleted. */
+    public oldKeysLeft?: number,
   ) {
     super(message);
     this.name = "AiAccountError";
@@ -194,7 +196,7 @@ const NOT_AUDITED = "the AI account change was made but is not in the audit log"
  * One change with its audit line. The log is opened first, so a log that cannot be opened stops the change. Only inside
  * withAuthLock.
  */
-function auditedLocked<T>(by: string, event: AuditEvent, change: () => T): T {
+function auditedLocked<T>(by: string, event: AuditEvent, change: () => T, keysLeft?: (result: T) => number): T {
   const audit = prepareAuditLocked(by, event);
   try {
     let result: T;
@@ -211,7 +213,7 @@ function auditedLocked<T>(by: string, event: AuditEvent, change: () => T): T {
     try {
       audit.write();
     } catch {
-      throw new AiAccountError("not-audited", NOT_AUDITED);
+      throw new AiAccountError("not-audited", NOT_AUDITED, keysLeft?.(result));
     }
     return result;
   } finally {
@@ -276,7 +278,8 @@ function withoutAccount(assignments: AiFile["assignments"], id: string): AiFile[
 
 /**
  * Removes an AI account that nobody is assigned to: the secret first, then the record. `oldKeysLeft`: old keys that could
- * not be deleted; running it again tries them again.
+ * not be deleted; running it again tries them again. A `not-audited` error still carries `oldKeysLeft`: the account
+ * is removed.
  */
 export function removeAiAccount(id: string, by = "cli"): { oldKeysLeft: number } {
   return withAuthLock(() => {
@@ -295,7 +298,7 @@ export function removeAiAccount(id: string, by = "cli"): { oldKeysLeft: number }
       const { oldKeysLeft } = removeCredentialsLocked(AI_ACCOUNTS_OWNER, id);
       write({ ...file, accounts: file.accounts.filter((a) => a.id !== id), assignments: withoutAccount(file.assignments, id) });
       return { oldKeysLeft };
-    });
+    }, (r) => r.oldKeysLeft);
   });
 }
 
@@ -327,7 +330,7 @@ function removeLeftoversLocked(id: string, by: string): { oldKeysLeft: number } 
     try {
       audit.write();
     } catch {
-      throw new AiAccountError("not-audited", NOT_AUDITED);
+      throw new AiAccountError("not-audited", NOT_AUDITED, r.oldKeysLeft);
     }
     return { oldKeysLeft: r.oldKeysLeft };
   } finally {

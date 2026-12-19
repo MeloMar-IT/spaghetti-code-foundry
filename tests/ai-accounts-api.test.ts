@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AI_ACCOUNTS_OWNER } from "../src/auth/ai-accounts.js";
 import { auditPath } from "../src/auth/audit.js";
+import { oldKeysLeft } from "../src/credentials/store.js";
 import { neverGranted } from "../src/server/permissions.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -190,6 +191,41 @@ describe("the AI account routes", () => {
     } finally {
       failWrite.on = false;
     }
+  });
+
+  it("keeps the old-key warning and the id when the removal is not in the audit log (#1597)", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Unlogged Leftover", kind: "claude-oauth-token", secret })).body.id as string;
+    const retry = `scf admin ai-account-remove ${id}`;
+    const byName = "/api/admin/ai-accounts/Unlogged%20Leftover";
+    kc.fail("delete");
+    failWrite.on = true;
+    try {
+      const r = await call(admin, "DELETE", byName);
+      expect(r).toEqual({ status: 500, body: { id, retry, error: expect.stringContaining(retry) } });
+      expect(r.body.error).toContain("is not in the audit log");
+      expect(await call(admin, "DELETE", byName)).toEqual({ status: 404, body: { error: 'no AI account with the name "Unlogged Leftover"' } });
+    } finally {
+      kc.fail();
+      failWrite.on = false;
+    }
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).toEqual({ status: 200, body: { ok: true } });
+    // other accounts of this file still exist, so the current key stays; no old key does
+    expect(oldKeysLeft()).toBe(0);
+    expect(Object.keys(kc.items())).toHaveLength(1);
+    const lines = readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines).toContainEqual(expect.objectContaining({ action: "ai-account-remove", result: "ok", target: id }));
+  });
+
+  it("gives the id when a removal without leftovers is not in the audit log (#1597)", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Unlogged Remove", kind: "claude-oauth-token", secret })).body.id as string;
+    failWrite.on = true;
+    try {
+      const r = await call(admin, "DELETE", "/api/admin/ai-accounts/Unlogged%20Remove");
+      expect(r).toEqual({ status: 500, body: { error: "the AI account change was made but is not in the audit log", id } });
+    } finally {
+      failWrite.on = false;
+    }
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body.map((a: { id: string }) => a.id)).not.toContain(id);
   });
 
   it("is never granted to a service account", () => {
