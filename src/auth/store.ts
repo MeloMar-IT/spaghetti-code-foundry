@@ -212,7 +212,6 @@ export function openAppendLocked(path: string): AppendFile {
   const fail = (e: unknown) => new StoreError("cannot-write", path, `cannot be written (${(e as NodeJS.ErrnoException).code ?? "error"})`);
   const notFile = () => Object.assign(new Error("not a regular file"), { code: "ENOTSUP" });
   let fd: number | undefined;
-  let needsBreak = false;
   try {
     try {
       if (!lstatSync(path).isFile()) throw notFile();
@@ -222,12 +221,6 @@ export function openAppendLocked(path: string): AppendFile {
     fd = openSync(path, "a+", 0o600);
     if (!fstatSync(fd).isFile()) throw notFile();
     fchmodSync(fd, 0o600);
-    const size = fstatSync(fd).size;
-    if (size > 0) {
-      const last = Buffer.alloc(1);
-      readSync(fd, last, 0, 1, size - 1);
-      needsBreak = last[0] !== 0x0a;
-    }
     if (!lockHeldByUs(held)) throw new StoreError("locked", held, "was taken over while writing; try again");
   } catch (e) {
     if (fd !== undefined) closeSync(fd);
@@ -240,14 +233,21 @@ export function openAppendLocked(path: string): AppendFile {
     append(line) {
       if (closed) throw fail({ code: "EBADF" });
       if (line.includes("\n")) throw new Error("append: a line must not hold a newline");
-      const buf = Buffer.from((needsBreak ? "\n" : "") + line + "\n", "utf8");
       try {
+        // looked at for every line: another handle may have left a cut-off line since this one was opened
+        let needsBreak = false;
+        const size = fstatSync(open).size;
+        if (size > 0) {
+          const last = Buffer.alloc(1);
+          readSync(open, last, 0, 1, size - 1);
+          needsBreak = last[0] !== 0x0a;
+        }
+        const buf = Buffer.from((needsBreak ? "\n" : "") + line + "\n", "utf8");
         let off = 0;
         while (off < buf.length) off += writeSync(open, buf, off, buf.length - off);
       } catch (e) {
         throw fail(e);
       }
-      needsBreak = false;
     },
     close() {
       if (closed) return;

@@ -147,7 +147,50 @@ export interface PreparedAudit {
  * Only inside withAuthLock. Nothing is written until `write()`.
  */
 export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit {
+  const entry = entryOf(by, event, new Date().toISOString());
+  const file = openAppendLocked(auditPath());
+  return {
+    write() {
+      try {
+        file.append(JSON.stringify(entry));
+      } catch (e) {
+        if (e instanceof StoreError) {
+          throw new StoreError(e.kind, auditPath(), "could not be written; the account change was made but is not in the audit log");
+        }
+        throw e;
+      }
+    },
+    close: () => file.close(),
+  };
+}
+
+/**
+ * Like prepareAuditLocked for several lines: every entry is checked and the log is opened before anything changes, and
+ * write() adds the lines through that one handle, in order. It tries every line, then throws when one could not be
+ * written. Only inside withAuthLock.
+ */
+export function prepareAuditBatchLocked(by: string, events: readonly AuditEvent[]): PreparedAudit {
   const time = new Date().toISOString();
+  const entries = events.map((event) => entryOf(by, event, time));
+  const file = openAppendLocked(auditPath());
+  return {
+    write() {
+      let missed = false;
+      for (const entry of entries) {
+        try {
+          file.append(JSON.stringify(entry));
+        } catch {
+          missed = true; // a cut-off line is ended before the next one, so the lines after it stay whole
+        }
+      }
+      if (missed) throw new StoreError("cannot-write", auditPath(), "could not be written; the account change was made but is not in the audit log");
+    },
+    close: () => file.close(),
+  };
+}
+
+/** The entry of one line, checked against the schema. */
+function entryOf(by: string, event: AuditEvent, time: string) {
   const entry =
     "result" in event
       ? {
@@ -168,20 +211,7 @@ export function prepareAuditLocked(by: string, event: AuditEvent): PreparedAudit
           ...("oldRole" in event ? { oldRole: event.oldRole, newRole: event.newRole } : {}),
         };
   if (!AuditEntrySchema.safeParse(entry).success) throw new Error("audit: the entry is not valid");
-  const file = openAppendLocked(auditPath());
-  return {
-    write() {
-      try {
-        file.append(JSON.stringify(entry));
-      } catch (e) {
-        if (e instanceof StoreError) {
-          throw new StoreError(e.kind, auditPath(), "could not be written; the account change was made but is not in the audit log");
-        }
-        throw e;
-      }
-    },
-    close: () => file.close(),
-  };
+  return entry;
 }
 
 /** Adds one line now. Only inside withAuthLock. Throws when the entry is not valid or the file cannot be written. */
