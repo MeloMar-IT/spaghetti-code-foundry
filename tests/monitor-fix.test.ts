@@ -370,6 +370,9 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     renameSync(away, dir);
     await check(39);
     expect(reads).toBe(4);
+    // A rollback: an older version saves the findings without the commit of an earlier story (#1616).
+    saveFindings(loadFindings(file).findings.map((f) => ({ ...f, earlier: f.earlier?.map(({ fixCommit, ...e }) => e) })), file);
+    expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
     restart(40);
     await check(40);
     expect(reads).toBe(5);
@@ -459,6 +462,73 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     reads = [];
     await check(4);
     expect(reads).toEqual([]);
+  });
+
+  describe("fix commits of earlier stories that an older version dropped (#1616)", () => {
+    const url = (n: number) => `https://github.com/${TARGET}/issues/${n}`;
+    /** What an older version leaves: the current story is complete, the earlier ones have no commit. */
+    const rolledBack = (id: string, earlier: number[], current: number, changed: Record<number, string[]> = {}): Finding => ({
+      ...finding({ fingerprint: `restart-loop|${id}`, count: 1, streak: 0 }),
+      report: { repo: TARGET, issue: current, url: url(current), at: iso(-20), seen: 1, closedAt: iso(-4), clockAt: iso(-2), clockWhy: "update", fixCommit: OTHER_SHA, changed: [] },
+      earlier: earlier.map((n) => ({ repo: TARGET, issue: n, url: url(n), closedAt: iso(-10), ...(changed[n] ? { changed: changed[n] } : {}) })),
+    });
+    const setup = (findings: Finding[]) => {
+      selfRepo = TARGET;
+      contains = true;
+      changedFor = async (c) => (c === SHA ? ["src/a.ts"] : undefined);
+      restart(0);
+      saveFindings(findings, file);
+      gh.setBugIssues(findings.map((f) => ({
+        number: f.report!.issue, state: "closed", state_reason: "completed", title: "A closed story", body: "x", labels: [{ name: "bug" }],
+        html_url: f.report!.url, created_at: iso(-20), closed_at: iso(-4),
+      }) as FakeIssue));
+      found = [];
+    };
+    const loads = (id: string) => getLog.filter((d) => d === id).length;
+
+    it("recovers commit and files from the succeeded run, and both survive a reload", async () => {
+      setup([rolledBack("a", [100, 101], 102, { 100: ["src/kept.ts"] })]);
+      storyRun("r1", `MAIN: ${SHA}`, 0, "101");
+      storyRun("r0", `MAIN: ${SHA}`, 0, "100");
+      await check(2);
+      await check(3);
+      expect(stored().earlier).toMatchObject([{ issue: 100, changed: ["src/kept.ts"] }, { issue: 101, fixCommit: SHA, changed: ["src/a.ts"] }]);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+      expect([loads("r0"), loads("r1")]).toEqual([0, 1]);
+      saveFindings(loadFindings(file).findings, file);
+      expect(stored().earlier![1]).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts"] });
+    });
+
+    it("falls back to an older run after a newer one without a commit, one run per check", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      storyRun("old", `MAIN: ${SHA}`, 1, "101");
+      storyRun("new", "no commit here", 2, "101");
+      await check(2);
+      expect(getLog).toEqual(["new"]);
+      await check(3);
+      await check(4);
+      expect(getLog).toEqual(["new", "old"]);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA });
+    });
+
+    it("tries a run that cannot be read again", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      storyRun("r1", `MAIN: ${SHA}`, 0, "101");
+      failGets = 1;
+      await check(2);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+      await check(3);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA });
+    });
+
+    it("gives up a run that cannot be read three times", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      storyRun("r1", `MAIN: ${SHA}`, 0, "101");
+      failGets = 3;
+      for (const h of [2, 3, 4, 5]) await check(h);
+      expect(loads("r1")).toBe(3);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+    });
   });
 
   it("starts the clock at the first server start after the close for an install without git", async () => {

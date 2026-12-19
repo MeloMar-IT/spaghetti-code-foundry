@@ -22,8 +22,8 @@ import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type Detec
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
-import { fixCommitsOf, withChanged } from "./attempts.js";
-import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns, type FixFailure } from "./breaker.js";
+import { fixCommitsOf, recoverEarlierCommits, withChanged } from "./attempts.js";
+import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys,withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
@@ -99,6 +99,8 @@ const YIELD_EVERY = 25;
 const READ_TRIES = 3;
 /** Most fix commits whose changed files are read in one check (#1360). */
 const CHANGED_READS = 5;
+/** Most story runs loaded in one check to recover the lost fix commits of earlier stories (#1616). */
+const EARLIER_COMMIT_READS = 10;
 /** Failed reads of one fix commit's changed files before it is given up (per process). */
 const CHANGED_TRIES = 4;
 const HOUR = 3_600_000;
@@ -668,27 +670,52 @@ export class Monitor {
       if (!first) continue;
       if (loads > 0 && loads % YIELD_EVERY === 0) await new Promise<void>((r) => setImmediate(r));
       loads++;
-      let commit: string | undefined;
-      let read = false;
-      try {
-        const run = this.d.scheduler.get(first.dirName);
-        if (run) {
-          read = true;
-          commit = fixCommitOf(run);
-        }
-      } catch {
-        // counted below
-      }
+      const commit = this.loadFixCommit(first.dirName);
       if (commit) {
         out[out.length - 1] = { ...f, report: { ...m, fixCommit: commit } };
         continue;
       }
-      const before = this.fixRuns.get(first.dirName);
-      const failedReads = (typeof before === "number" ? before : 0) + 1;
-      this.fixRuns.set(first.dirName, read || failedReads >= READ_TRIES ? "none" : failedReads);
       if (left.some((b) => this.fixRuns.get(b.dirName) !== "none")) pending.add(f.fingerprint);
     }
-    return { findings: await this.withChangedFiles(out, target, now.getTime()), pending };
+    const recovered = await this.earlierCommits(out, storyRuns, target);
+    return { findings: await this.withChangedFiles(recovered, target, now.getTime()), pending };
+  }
+
+  /**
+   * The fix commit a story run printed, if any. A run without one is not loaded again in this process; a run that cannot be
+   * read is given up after READ_TRIES.
+   */
+  private loadFixCommit(dirName: string): string | undefined {
+    let commit: string | undefined;
+    let read = false;
+    try {
+      const run = this.d.scheduler.get(dirName);
+      if (run) {
+        read = true;
+        commit = fixCommitOf(run);
+      }
+    } catch {
+      // counted below
+    }
+    if (commit) return commit;
+    const before = this.fixRuns.get(dirName);
+    const failedReads = (typeof before === "number" ? before : 0) + 1;
+    this.fixRuns.set(dirName, read || failedReads >= READ_TRIES ? "none" : failedReads);
+    return undefined;
+  }
+
+  /**
+   * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616) from the runs that built them. One run per
+   * story and check, also when findings share the story, and at most EARLIER_COMMIT_READS runs per check.
+   */
+  private earlierCommits(findings: Finding[], storyRuns: RunBrief[], target: string): Promise<Finding[]> {
+    return recoverEarlierCommits(
+      findings,
+      target,
+      (e) => fixRunsOf(e, storyRuns).filter((b) => this.fixRuns.get(b.dirName) !== "none").map((b) => b.dirName),
+      (dirName) => this.loadFixCommit(dirName),
+      { limit: EARLIER_COMMIT_READS, yieldEvery: YIELD_EVERY, pause: () => new Promise<void>((r) => setImmediate(r)) },
+    );
   }
 
   /** Failed reads of the changed files, by commit, in this process: how many, and when the last one was (see withChangedFiles). */
