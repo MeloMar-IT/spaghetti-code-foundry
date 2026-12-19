@@ -38,16 +38,23 @@ export function readSonarHold(): Set<string> {
   return new Set(readJsonFile(sonarHoldPath(), HoldSchema, { version: 1 as const, on: [] }).on);
 }
 
+/** The ids, or undefined when the file is unreadable. */
+export function tryReadSonarHold(): Set<string> | undefined {
+  try {
+    return readSonarHold();
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Writes the ids, only when they differ from the file's. Only inside withAuthLock. A broken file never stops a change of the
  * records: it is left as it is until a switch is turned on, which replaces it.
  */
 export function writeSonarHoldLocked(ids: Iterable<string>): void {
   const next = new Set(ids);
-  let now: Set<string> | undefined;
-  try {
-    now = readSonarHold();
-  } catch {
+  const now = tryReadSonarHold();
+  if (!now) {
     if (!next.size) return;
     console.error("sonar: sonar-hold.json was unreadable and is written again");
   }
