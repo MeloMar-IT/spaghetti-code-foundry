@@ -24,6 +24,12 @@ describe("queuedNext", () => {
     expect(queuedNext({ limit: "concurrent", capped: true, behindPriority: true }).kind).toBe("user_limit");
     expect(queuedNext({ capped: true, behindPriority: true }).kind).toBe("capped");
   });
+  it("names the working schedule run, after a lock and a limit, before the cap", () => {
+    expect(queuedNext({ afterChore: "a1" })).toEqual({ kind: "one_at_a_time", data: { blockingRun: "a1" } });
+    expect(queuedNext({ waitingFor: "r0", afterChore: "a1" }).data).toEqual({ blockingRun: "r0" });
+    expect(queuedNext({ limit: "budget", afterChore: "a1" }).kind).toBe("user_limit");
+    expect(queuedNext({ afterChore: "a1", capped: true }).kind).toBe("one_at_a_time");
+  });
   it("words the drain without a new version, and links the blocking run", () => {
     const d = queuedNext({ draining: true });
     const n = nextStep(d.kind, base, d.data);
