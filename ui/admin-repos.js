@@ -34,6 +34,8 @@ export function settingsBody(values = {}) {
     ...(values.botPrs === "close" || values.botPrs === "keep" ? { bot_prs: values.botPrs } : {}),
     // only "off" is stored (no SonarQube project); a missing value means on
     ...(values.sonar === false ? { sonar: "off" } : {}),
+    // only "on" is stored; a missing value means off
+    ...(values.sonarDraft === true ? { sonar_draft: "on" } : {}),
   };
 }
 
@@ -73,9 +75,9 @@ function sendFrom({ button, err, send, done, close, state, mark }) {
 }
 
 const formShape = (s = {}) => ({
-  ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none", botPrs: s.bot_prs ?? "ask", sonar: s.sonar !== "off",
+  ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none", botPrs: s.bot_prs ?? "ask", sonar: s.sonar !== "off", sonarDraft: s.sonar_draft === "on",
 });
-const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone", "sonar"]);
+const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone", "sonar", "sonarDraft"]);
 
 /**
  * Edits the settings of one repository. Resolves with the server's row once the dialog is closed after a save (else undefined).
@@ -100,11 +102,13 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       pushRemote: h("input", { type: "checkbox", name: "pushRemote" }),
       servicesNone: h("input", { type: "checkbox", name: "servicesNone" }),
       sonar: h("input", { type: "checkbox", name: "sonar" }),
+      sonarDraft: h("input", { type: "checkbox", name: "sonarDraft" }),
       botPrs: h("select", { name: "botPrs" }, h("option", { value: "ask" }, "Ask me once (default)"), h("option", { value: "close" }, "Close them"), h("option", { value: "keep" }, "Keep them")),
     };
     all.botPrs.value = s.bot_prs ?? "ask";
     all.servicesNone.checked = s.services === "none";
     all.sonar.checked = s.sonar !== "off";
+    all.sonarDraft.checked = s.sonar_draft === "on";
     // the push setting is only for a local repository that has a git remote
     if (!(repo.method === "local" && repo.hasRemote === true)) delete all.pushRemote;
     else all.pushRemote.checked = s.pushRemote === true;
@@ -123,6 +127,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       pushRemote: ["Also push to the remote", "After each merge into develop, the Foundry pushes develop to your folder's remote with plain git. A failed push is reported; the merge stays."],
       servicesNone: ["Closed to service accounts", "No program with a service token can read or change anything about this repository."],
       sonar: ["Scan with SonarQube", "On: the Foundry makes a private project for this repository on the SonarQube server of Settings. Off: no project and no scan. A project already made is not deleted."],
+      sonarDraft: ["Keep the release a draft on new serious findings","On: the daily release pull request stays a draft when develop has a Blocker or High SonarQube finding that was not open at the scan of the last commit that reached main. You can still mark it ready. Off by default."],
       botPrs: ["Bot pull requests", "Open pull requests of dependency-update bots (Dependabot, Renovate and the like) on GitHub. Close them also deletes their branches."],
     };
     const err = h("p", { class: "status bad flush", role: "alert" });
@@ -139,6 +144,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       [/^pushRemote/, "pushRemote"],
       [/^services/, "servicesNone"],
       [/^bot_prs/, "botPrs"],
+      [/^sonar_draft/, "sonarDraft"],
       [/^sonar/, "sonar"],
     ];
     const mark = (m) => showError(err, m, { fields: Object.values(els), field: els[fieldFor(m, pairs)] });
