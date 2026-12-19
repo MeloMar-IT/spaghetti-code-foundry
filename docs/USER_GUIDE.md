@@ -3979,8 +3979,11 @@ run. When its agent is signed out, the plan review fails with the reason, the fl
 path, and the plan is posted with a note that it was not checked against the code. A usage limit pauses
 plan review too.
 
-**Going back to an older version.** An older version of the Foundry does not know `roles`, and it would
-review a run that started on the new version with Claude. Before you go back, finish or cancel the runs
+**Going back to an older version.** An older version of the Foundry does not know `roles`. A run saved
+by this version keeps the agent or model of each role step in its `run.json` (the field `rolePins` lists
+them), so the older version runs those steps on the same agent, for example Codex for an unfinished review.
+A run that stopped before this version and has not been saved since has no such fields, and the older
+version would run its role steps on the inherited agent. Before you go back, finish or cancel the runs
 that are waiting or stopped.
 
 ### Model specs
