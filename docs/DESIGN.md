@@ -3343,6 +3343,15 @@ refinement flows and `src/server/generate.ts`: no flow, no run folder, no schedu
   tokens. A file without `usage` (the first version) reads as none. The per-turn cap and
   `help.daily_budget_usd` use these rows, not the run budget. `GET /api/help/usage` is the
   administrators' view; `forRole` and `hideNames` keep model, provider, cost and tokens from users.
+- **Holds (#1619).** Before a question's model call, `holdSpend` writes its reservation as an optional `held` list of
+  `help.json`; when the call ends, `settleSpend` adds its cost to the usage row of the day of the end and removes the
+  hold in one write. A hold that is gone is not added again, so a repeated settle is harmless. At start-up,
+  `settleInterrupted` charges the leftover holds to their owner on the day of the recovery. `questionCostInFlight` sums the
+  holds of the day (and the cost of a usage write that failed, kept in memory and tried again by
+  `retryQuestionUsage`); `callCap` subtracts it from the Foundry's daily budget, so parallel questions see each
+  other. An investigation's entry in `help-self-heal.json` has an optional `spentAt`: the day it counts on is that of
+  its last model call. Older versions reject a `help.json` with `held` and a self-heal file with `spentAt`.
+  Tests: `tests/help-question-spend.test.ts`.
 
 Tests: `tests/help-turn.test.ts` (the service with a replaced model call, and the fake agent for
 the arguments) and `tests/help-turn-api.test.ts` (the routes with the fake agent).

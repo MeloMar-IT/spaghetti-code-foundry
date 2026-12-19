@@ -12346,7 +12346,10 @@ The answer stops looking things up after the limits of `help.investigate` (defau
 - **`enabled`** (on): off means one model call per answer, as before.
 
 The per-call cost and time limits (`timeout_seconds`, `max_cost_usd_per_turn`) and the daily budget
-(`daily_budget_usd`) apply to every model call of an answer, and they are checked again before each one. When the
+(`daily_budget_usd`) apply to every model call of an answer, and they are checked again before each one. Questions
+that run at the same time share the daily budget: each one's cap leaves out what the others hold for their calls. A
+call that a restart interrupts is charged its reserved amount on the day of the restart, unless it never started; a
+call whose cost cannot be stored is tried to store again. When the
 daily budget is used up, the question ends with the message that the budget for Ask Foundry is used up; no further call is made. A pause or a
 stop ends the answer at once, and nothing that is still being looked up is accepted.
 
@@ -12933,7 +12936,8 @@ changes without you. It does one of these, and no more than one per failure:
   Ask Foundry model is used.
   The investigations and the questions share `help.daily_budget_usd`. Before each model call, an investigation
   stores what that call may cost, and a question counts what the investigations spent today and what they hold
-  in a call in progress. Questions go first: an investigation's reservation that is not used yet does not hold
+  in a call in progress. An investigation's spending counts on the day of its last model call; a running
+  investigation counts for today. Questions go first: an investigation's reservation that is not used yet does not hold
   back a question. While questions still running may use the rest of the budget, a new failure waits for a later
   look. If the record of
   self-healing cannot be read while that budget is set, questions are refused instead of counted as free.

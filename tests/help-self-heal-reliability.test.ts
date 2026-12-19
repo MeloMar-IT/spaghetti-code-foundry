@@ -7,10 +7,10 @@ import { withAuthLock } from "../src/auth/store.js";
 import type { RunSummary } from "../src/engine/state.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
 import { parseFlow } from "../src/flow/load.js";
-import { claimHeal, finishHeal, healAttemptId, healKey, healPath, healSpentToday, noteHealSpend, readStore, settleRunning, type HealEntry } from "../src/help/self-heal.js";
+import { claimHeal, finishHeal, healAttemptId, healCostToday, healKey, healPath, healSpentToday, noteHealSpend, readStore, settleRunning, type HealEntry } from "../src/help/self-heal.js";
 import { addUsage, readUsage } from "../src/help/store.js";
 import type { ToolRunner } from "../src/help/tools.js";
-import { HelpTurns, callCap, questionCostInFlight } from "../src/help/turn.js";
+import { HelpTurns, callCap, questionCostInFlight, retryQuestionUsage } from "../src/help/turn.js";
 import { SelfHeal, type SelfHealDeps } from "../src/server/help-self-heal.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../src/steps/claude.js";
 import { makeEnv, makeUsers, plantRun, waitFor, type Env, type Users } from "./helpers/help-actions.js";
@@ -287,7 +287,7 @@ describe("the shared daily budget", () => {
   it("overlaps with a question: each sees what the other's running call may cost", async () => {
     budget(3);
     failed("overlap-1");
-    const baseline = questionCostInFlight();
+    const baseline = questionCostInFlight(NOW);
     const offered: number[] = [];
     let release!: (r: ClaudeRunResult) => void;
     const turns = new HelpTurns({
@@ -310,19 +310,19 @@ describe("the shared daily budget", () => {
     }).check();
     expect(committed).toBeGreaterThan(0);
     expect(offered[0]).toBeCloseTo(3 - committed);
-    expect(questionCostInFlight() - baseline).toBeCloseTo(offered[0]!);
+    expect(questionCostInFlight(NOW) - baseline).toBeCloseTo(offered[0]!);
     // the running question holds the rest: a new failure waits, unclaimed
     budget(0.5 + offered[0]!, { per_run_usd: 0.1 });
     failed("overlap-2", at(1));
     await healer({ run: async () => (healCalls++, answered()) }).check();
     expect([healCalls, runs()]).toEqual([1, ["overlap-1"]]);
     release(answered(0));
-    await waitFor(() => Math.abs(questionCostInFlight() - baseline) < 1e-9);
+    await waitFor(() => Math.abs(questionCostInFlight(NOW) - baseline) < 1e-9);
   });
 
   it("keeps a question's real cost counted when its usage cannot be stored", async () => {
     budget(3);
-    const baseline = questionCostInFlight();
+    const baseline = questionCostInFlight(NOW);
     const usageStore = join(home, "help.json.tmp");
     const turns = new HelpTurns({
       config: () => env.config,
@@ -335,9 +335,55 @@ describe("the shared daily budget", () => {
       },
     });
     turns.ask({ id: env.ann.id, role: "user" }, { question: "What happened?" });
-    await waitFor(() => Math.abs(questionCostInFlight() - baseline - 0.3) < 1e-9);
+    await waitFor(() => Math.abs(questionCostInFlight(NOW) - baseline - 0.3) < 1e-9);
     rmSync(usageStore, { recursive: true, force: true });
-    expect(questionCostInFlight() - baseline).toBeCloseTo(0.3);
+    expect(questionCostInFlight(NOW) - baseline).toBeCloseTo(0.3);
+    retryQuestionUsage();
+    expect(readUsage()[0]?.costUsd).toBeCloseTo(0.3);
+    expect(questionCostInFlight(NOW)).toBe(baseline);
+  });
+
+  const late = new Date("2026-03-01T23:59:00.000Z");
+  const next = new Date("2026-03-02T00:01:00.000Z");
+  const capAt = (now: Date) => callCap(env.config, { free: false }, { unrecorded: 0 }, { now: () => now });
+
+  it("counts an investigation on the day of its last call, also while it runs", () => {
+    budget(3);
+    claim("night", late);
+    noteHealSpend(healKey("night", "a"), 1, next);
+    expect(capAt(next)).toBe(2);
+    expect(healSpentToday(entries(), next)).toBe(2);
+    finishHeal(healKey("night", "a"), { result: "asked", costUsd: 1, spentAt: next.toISOString() });
+    expect(healCostToday(entries(), next)).toBe(1);
+    expect(healCostToday(entries(), late)).toBe(0);
+  });
+
+  it("counts a call a restart cut off past midnight on the new day", () => {
+    budget(3);
+    claim("cut", late);
+    noteHealSpend(healKey("cut", "a"), 2, late);
+    settleRunning(next, 600_000);
+    expect(entries()[0]).toMatchObject({ result: "failed", costUsd: 2, spentAt: next.toISOString() });
+    expect(capAt(next)).toBe(1);
+  });
+
+  it("does not move an old cut-off investigation to the day of a late restart", () => {
+    claim("old", new Date("2026-02-20T10:00:00.000Z"));
+    settleRunning(next, 600_000);
+    expect(healCostToday(entries(), next)).toBe(0);
+  });
+
+  it("dates an investigation whose call ends after midnight", async () => {
+    clock.t = late.getTime();
+    failed("midnight-1", late.toISOString());
+    await healer({
+      run: async () => {
+        clock.t = next.getTime();
+        return answered();
+      },
+    }).check();
+    expect(entries()[0]).toMatchObject({ costUsd: 0.5, spentAt: next.toISOString() });
+    expect(healCostToday(entries(), next)).toBe(0.5);
   });
 });
 
