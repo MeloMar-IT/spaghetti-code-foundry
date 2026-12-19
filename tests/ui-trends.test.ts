@@ -39,6 +39,28 @@ const draw = async (d: object, opts: Record<string, unknown> = {}, over: Record<
   return { main, f };
 };
 const button = (el: FakeElement, text: string) => el.all("button").find((b) => b.textContent === text);
+const deferred = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const flush = () => new Promise((r) => setImmediate(r));
+// The API of one approval: the suggestion is in the first list only. `secondList` holds the second answer back.
+const approval = (monitorTrends: (d: number) => Promise<unknown>, secondList?: Promise<void>) => {
+  let lists = 0;
+  return {
+    controllerSuggestions: async () => {
+      lists++;
+      if (lists === 1) return [suggestion];
+      if (lists === 2) await secondList;
+      return [];
+    },
+    previewControllerSuggestion: async () => ({ shown: "x", lines: [], problems: [] }),
+    approveControllerSuggestion: async () => ({ outcome: { status: "applied" } }),
+    monitorTrends,
+  };
+};
+const approveOpts = { ask: async () => true };
 
 describe("words", () => {
   it("trendWords", () => {
@@ -138,6 +160,59 @@ describe("Trends page", () => {
     expect(ro.main.textContent).toContain("every");
     expect(button(ro.main, "Approve")).toBeUndefined();
     expect(button(ro.main, "Dismiss")).toBeUndefined();
+  });
+
+  it("keeps a warning with Retry when the trends cannot be refreshed after an approval", async () => {
+    const requested = deferred();
+    const { main } = await draw(data(), approveOpts, approval(async () => { requested.resolve(); throw new Error("down"); }));
+    button(main, "Approve")!.click();
+    await requested.promise;
+    await flush();
+    expect(main.textContent).toContain("Approved and saved, but the page could not be refreshed");
+    expect(main.textContent).toContain("down");
+    expect(button(main, "Retry")).toBeDefined();
+    expect(button(main, "Approve")).toBeUndefined();
+  });
+
+  it("Retry on that warning redraws the page and the warning goes away", async () => {
+    const failed = deferred();
+    const retried = deferred();
+    let trends = 0;
+    const { main } = await draw(data(), approveOpts, approval(async () => {
+      if (++trends === 1) { failed.resolve(); throw new Error("down"); }
+      retried.resolve();
+      return data();
+    }));
+    button(main, "Approve")!.click();
+    await failed.promise;
+    await flush();
+    button(main, "Retry")!.click();
+    await retried.promise;
+    await flush();
+    expect(main.textContent).not.toContain("could not be refreshed");
+    expect(main.textContent).toContain("Waiting for you");
+  });
+
+  it("keeps a newer period when the list reload after an approval is still running", async () => {
+    const list = deferred();
+    const first = deferred();
+    const newer = deferred();
+    const asked: number[] = [];
+    const { main } = await draw(data(), approveOpts, approval(async (d) => {
+      asked.push(d);
+      (d === 7 ? first : newer).resolve();
+      return data({ days: d });
+    }, list.promise));
+    button(main, "Approve")!.click();
+    await first.promise; // the refresh does not wait for the list
+    await flush();
+    main.all("select")[0]!.fire("change", { target: { value: "30" } });
+    await newer.promise;
+    await flush();
+    list.resolve();
+    await flush();
+    expect(asked).toEqual([7, 30]);
+    expect(main.textContent).toContain("The last 30 days against");
   });
 
   it("shows the error state with Retry when the trends cannot be loaded", async () => {

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -11,6 +11,7 @@ import type { RunSummary } from "../src/engine/state.js";
 // Stories tested together before the develop merge (#1001): the flow's own merge_develop, test_develop and push_develop
 // against a local bare remote, with a plain shell command as the test runner. Run r1 leads; the other runs "wait" for the
 // merge turn (their offer, and the waiter file tools/area-lock writes while it waits).
+// test-budget: more than 20 s — the batch cases run real flow steps, and the offer cases need a real clone and remote.
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const TOOL = resolve("tools/develop-batch.mjs");
 
@@ -44,11 +45,30 @@ describe("stories tested together before the develop merge", () => {
     git(run, "add", "."); git(run, "commit", "-qm", `implement ${run}`); git(run, "push", "-q", "origin", `feature/${run}`);
     writeFileSync(join(dir(run), "feature-branch"), `feature/${run}\n`);
   };
-  /** What a run does while it waits in merge_develop: its offer, and the waiter file of area-lock. */
-  const wait = (run: string, extra: Record<string, string> = {}) => {
+  const offerNow = (run: string, extra: Record<string, string> = {}, processEnv: Record<string, string> = {}) => {
     const env: Record<string, string> = { ...process.env as Record<string, string>, PATH: `${fake}${delimiter}${process.env.PATH}`, FACTORY_RUN_ID: run, FACTORY_TOOLS: resolve("tools"), FACTORY_LOCK_DIR: lockDir };
     for (const [k, v] of Object.entries(vars(run.slice(1), extra))) env[`FACTORY_VAR_${k.toUpperCase()}`] = v;
-    const r = spawnSync("node", [TOOL, "offer", dir(run)], { cwd: work(run), env, encoding: "utf8" });
+    return spawnSync("node", [TOOL, "offer", dir(run)], { cwd: work(run), env: { ...env, ...processEnv }, encoding: "utf8" });
+  };
+  const offerDir = () => join(lockDir, "acme_app", ".batch", "offer");
+  const offerFile = (run: string) => join(offerDir(), `${run}.json`);
+  const offerOf = (run: string) => (existsSync(offerFile(run)) ? (JSON.parse(readFileSync(offerFile(run), "utf8")) as { tip: string; at: string }) : undefined);
+  /** An offered story whose saved place is old, so a renewed time shows. */
+  const offered = (run: string) => {
+    story(run, "two");
+    wait(run);
+    const saved = { ...offerOf(run)!, at: "2000-01-01T00:00:00.000Z" };
+    writeFileSync(offerFile(run), JSON.stringify(saved));
+    return saved;
+  };
+  const loseRemote = (run: string) => git(run, "remote", "set-url", "origin", join(tmp, "gone.git"));
+  const commit = (run: string) => {
+    appendFileSync(join(work(run), "two"), "more\n");
+    git(run, "commit", "-qam", "more");
+  };
+  /** What a run does while it waits in merge_develop: its offer, and the waiter file of area-lock. */
+  const wait = (run: string, extra: Record<string, string> = {}) => {
+    const r = offerNow(run, extra);
     expect(r.status, r.stderr).toBe(0);
     const waiting = join(lockDir, "acme_app", ".waiting");
     mkdirSync(waiting, { recursive: true });
@@ -182,6 +202,111 @@ describe("stories tested together before the develop merge", () => {
       wait(run);
       expect(existsSync(join(lockDir, "acme_app", ".batch", "offer", `${run}.json`)), run).toBe(false);
     }
+  });
+
+  it("keeps the offer, and its place, when the remote cannot be reached", () => {
+    const saved = offered("r2");
+    const url = git("r2", "remote", "get-url", "origin");
+    loseRemote("r2");
+    const r = offerNow("r2");
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stdout).toMatch(/saved offer stays/);
+    expect(offerOf("r2")).toEqual(saved);
+    git("r2", "remote", "set-url", "origin", url);
+    expect(offerNow("r2").status).toBe(0);
+    expect(offerOf("r2")).toEqual(saved);
+  });
+
+  it("stops waiting for a remote that does not answer, and keeps the offer", () => {
+    const saved = offered("r2");
+    // A git whose ls-remote never answers; every other command goes to the real one.
+    const pid = join(tmp, "slow-git.pid");
+    writeFileSync(join(fake, "git"), `#!/bin/sh\n[ "$1" = ls-remote ] && { echo $$ > "${pid}"; exec sleep 60; }\nPATH="\${PATH#*:}" exec git "$@"\n`, { mode: 0o755 });
+    try {
+      const started = Date.now();
+      const r = offerNow("r2", {}, { FACTORY_BATCH_REMOTE_TIMEOUT_SEC: "2" });
+      expect(Date.now() - started).toBeLessThan(30_000);
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stdout).toMatch(/ETIMEDOUT.*saved offer stays/);
+      expect(offerOf("r2")).toEqual(saved);
+    } finally {
+      if (existsSync(pid)) spawnSync("kill", [readFileSync(pid, "utf8").trim()]);
+      rmSync(join(fake, "git"));
+    }
+  });
+
+  it("keeps the offer when git cannot inspect the working tree", () => {
+    const saved = offered("r2");
+    const index = join(work("r2"), ".git", "index");
+    const good = readFileSync(index);
+    writeFileSync(index, "not an index");
+    const r = offerNow("r2");
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stdout).toMatch(/git status failed.*saved offer stays/);
+    expect(offerOf("r2")).toEqual(saved);
+    writeFileSync(index, good);
+    expect(offerNow("r2").status).toBe(0);
+    expect(offerOf("r2")).toEqual(saved);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("keeps the offer when its replacement cannot be written", () => {
+    const saved = offered("r2");
+    chmodSync(offerDir(), 0o500);
+    try {
+      const r = offerNow("r2");
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stdout).toMatch(/saved offer stays/);
+      expect(offerOf("r2")).toEqual(saved);
+    } finally {
+      chmodSync(offerDir(), 0o755);
+    }
+    expect(offerNow("r2").status).toBe(0);
+    expect(offerOf("r2")).toEqual(saved);
+  });
+
+  it("keeps the offer when the feature-branch record cannot be read", () => {
+    const saved = offered("r2");
+    git("r2", "checkout", "-q", "--detach");
+    rmSync(join(dir("r2"), "feature-branch"));
+    mkdirSync(join(dir("r2"), "feature-branch"));
+    try {
+      const r = offerNow("r2");
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stdout).toMatch(/feature-branch record cannot be read.*saved offer stays/);
+      expect(offerOf("r2")).toEqual(saved);
+    } finally {
+      rmSync(join(dir("r2"), "feature-branch"), { recursive: true });
+      writeFileSync(join(dir("r2"), "feature-branch"), "feature/r2\n");
+      git("r2", "checkout", "-q", "feature/r2");
+    }
+    expect(offerNow("r2").status).toBe(0);
+    expect(offerOf("r2")).toEqual(saved);
+  });
+
+  it("withdraws an offer for older work when the remote cannot be reached", () => {
+    offered("r2");
+    commit("r2");
+    loseRemote("r2");
+    const r = offerNow("r2");
+    expect(r.status, r.stderr).toBe(1);
+    expect(r.stdout).toMatch(/withdrawn/);
+    expect(offerOf("r2")).toBeUndefined();
+  });
+
+  it("withdraws the offer when the story is no longer eligible", () => {
+    offered("r2");
+    writeFileSync(join(dir("r2"), "hotfix"), "");
+    expect(offerNow("r2").status).toBe(0);
+    expect(offerOf("r2")).toBeUndefined();
+  });
+
+  it("replaces the offer, with a new time, for a newly pushed commit", () => {
+    offered("r2");
+    commit("r2");
+    git("r2", "push", "-q", "origin", "feature/r2");
+    expect(offerNow("r2").status).toBe(0);
+    expect(offerOf("r2")?.tip).toBe(git("r2", "rev-parse", "HEAD"));
+    expect(offerOf("r2")?.at).not.toMatch(/^2000-/);
   });
 
   it("does not push a story that stopped waiting: merges again without it", async () => {

@@ -33,7 +33,7 @@ import { StatusComments, statusFile } from "./status-comment.js";
 import { ensureInstall } from "../data/install.js";
 import { factoryHome } from "../flow/load.js";
 import type { DiskInput } from "../disk.js";
-import { Watcher, type WatcherStatus } from "./watcher.js";
+import { Watcher, type LabelCorrection, type WatcherStatus } from "./watcher.js";
 import { investigateFinding } from "../monitor/investigate.js";
 
 /** The monitor waits at most this long for the budget of one repository. */
@@ -511,6 +511,12 @@ export class WatcherManager {
     }, delayMs);
     t.unref?.();
     this.kickTimers.set(githubRepo, t);
+  }
+
+  /** The label correction of self-healing, by the running watcher `id` (see `Watcher.correctStatusLabel`). */
+  async correctStatusLabel(id: string, issue: number, runId: string, o: { may: () => boolean; dryRun?: boolean }): Promise<LabelCorrection> {
+    const r = this.running.get(id);
+    return r ? r.watcher.correctStatusLabel(issue, runId, o) : "refused";
   }
 
   async runNow(id: string) {

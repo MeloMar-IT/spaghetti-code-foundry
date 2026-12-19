@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BLOCKED, makeRedactor } from "../src/credentials/redact.js";
+import { causeMarkerFor, causeOf } from "../src/monitor/cause.js";
 import { namedWordIn, type Names } from "../src/monitor/clean.js";
 import type { Finding } from "../src/monitor/findings.js";
 import { buildStory, hashIn, markerFor, markerHash } from "../src/monitor/story.js";
@@ -245,5 +246,30 @@ describe("a story that follows an earlier one (#1360)", () => {
   it("a story without earlier ones has no Tried before", () => {
     expect(buildStory(finding(), { lines: [], builtinSteps: steps, buildable: PARTS, names: NAMES }).body).not.toContain("Tried before");
     expect(buildStory(finding(), { lines: [], builtinSteps: steps, attempts: [] }).body).not.toContain("Tried before");
+  });
+});
+
+describe("the cause line of a story (#1407)", () => {
+  const f = finding({ detector: "same-step-failing", fingerprint: "same-step-failing|x", repo: "acme/app", evidence: { flows: ["issue-gitflow"], steps: ["build"], lines: ["AssertionError: boom"], repos: ["acme/app"] } });
+  const causeLine = causeMarkerFor(causeOf(f)!);
+  const marker = markerFor(f.fingerprint);
+  const make = (buildable?: BuildableParts) => buildStory(f, { lines: undefined, builtinSteps: steps, ...(buildable ? { buildable } : {}) });
+
+  it.each([["template", undefined], ["buildable", PARTS]])("stands directly before the last line of a %s story, which passes the check", async (_name, parts) => {
+    const out = make(parts);
+    expect(out.body.split("\n").slice(-2)).toEqual([causeLine, marker]);
+    expect(await checkStoryText(out, f.fingerprint, NAMES, CLEAN)).toBe("ok");
+  });
+
+  it("is not there for a finding without a cause", () => {
+    expect(buildStory(finding(), { lines: undefined, builtinSteps: steps }).body).not.toContain("monitor-cause=");
+  });
+
+  it.each([
+    ["moved to the top", `${causeLine}\n\ntext\n\n${marker}`],
+    ["there twice", `text\n\n${causeLine}\n${causeLine}\n${marker}`],
+    ["malformed", `text\n\n<!-- claude-factory monitor-cause=xyz -->\n${marker}`],
+  ])("is refused when %s", async (_name, body) => {
+    expect(await checkStoryText({ title: "A title", body }, f.fingerprint, NAMES, CLEAN)).toBe("unsafe");
   });
 });

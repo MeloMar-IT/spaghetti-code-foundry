@@ -480,7 +480,11 @@ is how untrusted text travels: as environment variables, never pasted into a com
 
 **Shipped flows are generated.** `scripts/build-flows.mjs` builds `flows/*.yaml` from shared
 pieces (plan phase, test-and-fix loop, review loop, merge). The YAML files are never edited by
-hand.
+hand. The generator makes and checks every flow before it writes any file, then renames each
+file into place from a temporary file in the same folder. A `.generation-incomplete` marker in
+the folder covers the time between the first and the last rename; the flow loader refuses the
+folder while it is there, and a second `npm run flows` finishes the job. `scripts/flow-output.mjs`
+holds this logic and the lock that keeps two generators from running at once.
 
 ### Run containers (#1451)
 
@@ -2732,7 +2736,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help.json` | The Ask Foundry conversations of every account (mode 0600) |
 | `help-stats.json` | The Ask Foundry quality numbers: one row per UTC day of counts and latency buckets, no account or text (`src/help/telemetry.ts`) |
 | `telemetry/` | `events-YYYY-MM-DD.jsonl`, one value-free lifecycle event per line per UTC day (0700 folder, 0600 files); old days are removed after `telemetry.keep_days` (`src/telemetry/`) |
-| `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
+| `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept. Only a missing file is no state: a file that cannot be read, parsed or checked (version, shape, a repository entry that is not a map) stops the check and the write, and is left as it is. The readers that never throw (`readRed`, `redBranchOf`, `redUnsure`) read it as no state (`src/red-base.ts`) |
 | `ci-watch.json` | The GitHub CI state (`version: 1`), keyed by repository: per workflow the red branches, the streak's first run, the branches a story names, the story (or a `pending` create or a `closing` entry), the time of the last read and any problem. Written in one synchronous step with a temporary file and a rename, so another repository's entry is kept; a file that cannot be read stops the check and is never overwritten (`src/ci-watch.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |

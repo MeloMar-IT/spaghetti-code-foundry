@@ -10,7 +10,8 @@ const lineList = (lines) => h("ul", { class: "flush" }, lines.map((x) => h("li",
 
 /**
  * Draws the pending suggestions of one watcher into `box` (nothing when there are none). Returns `{ settled() }`: a promise for the
- * latest load, approval or dismissal, for tests. `onApproved()` runs after a change was saved. `a` is the API, `ask` the confirm dialog.
+ * latest load, approval or dismissal, for tests. After an approval the list is loaded again. `onApproved()` runs after a change was saved,
+ * without waiting for that list. `a` is the API, `ask` the confirm dialog.
  * Errors are shown as toasts here, so the caller needs no `.catch`.
  */
 export function renderSuggestions(box, { a = api, repoId, watcher, onApproved, ask = confirmDialog, readOnly = false, empty } = {}) {
@@ -49,7 +50,10 @@ export function renderSuggestions(box, { a = api, repoId, watcher, onApproved, a
     const warning = done?.outcome?.warning;
     if (warning) toast(`Approved and saved, with a warning: ${warning}`, "error");
     else toast("Approved and saved");
+    // Start both before waiting: a slow list must not delay onApproved past what the person does next on the page.
+    const loaded = load();
     onApproved?.();
+    await loaded;
   });
 
   const dismiss = (s) => guarded(async () => {

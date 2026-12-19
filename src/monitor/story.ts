@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
 import { budgetTargetOf } from "./budget-story.js";
+import { causeMarkerFor, causeOf } from "./cause.js";
 import { namedWordIn, type Names } from "./clean.js";
 import { buildableSections, triedBeforeSection, type BuildableParts } from "./story-shape.js";
 import { triedBeforeLines, type Attempt } from "./attempts.js";
@@ -503,10 +504,13 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const watches = flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [];
   const lookAt = [...(budget ? [budget.where] : []), ...t.where].map((w) => `Look at ${w}.`);
   const tried = triedBeforeLines(o.attempts ?? [], o.names);
+  // The hidden lines at the end, with no blank line between them: the cause (when there is one), then the story's marker.
+  const cause = causeOf(f);
+  const markers = [...(cause ? [causeMarkerFor(cause)] : []), markerFor(f.fingerprint)].join("\n");
   if (o.buildable) {
     const observed = [...(o.previous !== undefined ? [`An earlier story, #${o.previous}, was closed, and the problem occurs again.`] : []), t.happened, ...(since ? [since] : [])];
     const text = buildableSections(o.buildable, { observed, evidence: evidenceText, scope: [...watches, ...lookAt], steps: t.reproduce, ...(tried.length ? { tried } : {}) });
-    return { title: plain(o.buildable.title), body: markRefusedLines([text, markerFor(f.fingerprint)].join("\n\n")).text };
+    return { title: plain(o.buildable.title), body: markRefusedLines([text, markers].join("\n\n")).text };
   }
   const where = watches.concat(lookAt);
   const steps = t.reproduce;
@@ -530,7 +534,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
-    markerFor(f.fingerprint),
+    markers,
   ].join("\n\n");
   // A criterion that asks for a refused action gets the person mark (#1087).
   body = markRefusedLines(body).text;

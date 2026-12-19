@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import type { RunSummary } from "../src/engine/state.js";
-import { causeOf } from "../src/monitor/cause.js";
+import { causeMarkerFor, causeOf } from "../src/monitor/cause.js";
 import type { Names } from "../src/monitor/clean.js";
 import { DETECTORS, type DetectorInput } from "../src/monitor/detectors.js";
 import { loadFindings, mergeFindings, saveFindings, type Finding, type StoryRef } from "../src/monitor/findings.js";
@@ -74,6 +74,22 @@ describe("one bug story for one cause", () => {
     const r = await check([lead(), other()]);
     expect(gh.createdBodies()).toHaveLength(1);
     expect(r.findings[1]!.report).toMatchObject({ issue: 101, shares: lead().fingerprint });
+  });
+
+  it("does not let a story whose error changed before recovery take findings of the new error", async () => {
+    limits = { per_check: 2, per_day: 5 };
+    await reporter().report([lead()], T0, () => {});
+    // The error changes before the next check (a new reporter, as after a restart) recovers the story.
+    const moved = (f: Finding): Finding => ({ ...f, evidence: { ...f.evidence, lines: ["TypeError: other"] } });
+    const r = await check([moved(lead()), moved(other())]);
+    expect(r.findings[0]!.report).toMatchObject({ issue: 101 });
+    expect(r.findings[0]!.report!.cause).toBeUndefined();
+    expect(r.findings[1]!.report!.shares).toBeUndefined();
+    expect(r.findings[1]!.report!.issue).not.toBe(101);
+    const made = gh.createdBodies();
+    expect(made).toHaveLength(2);
+    expect(made[0]!.body).toContain(causeMarkerFor(cause));
+    expect(made[0]!.body).not.toContain(cause);
   });
 
   it("makes one story for two findings of the same cause, in one check", async () => {

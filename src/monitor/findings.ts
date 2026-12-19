@@ -67,6 +67,8 @@ export interface EarlierStory {
   url?: string;
   closedAt?: string;
   attempt?: StoryAttempt;
+  /** The commit that fixed it (40 hex digits), kept so its changed files can still be read (#1430). */
+  fixCommit?: string;
   /** Bare paths of the files its fix commit changed (at most 10). */
   changed?: string[];
   seenAfter?: string;
@@ -380,6 +382,7 @@ function tidyEarlier(e: EarlierStory): EarlierStory {
     ...(typeof e.url === "string" ? { url: e.url } : {}),
     ...(isTime(e.closedAt) ? { closedAt: e.closedAt } : {}),
     ...(attempt ? { attempt } : {}),
+    ...(typeof e.fixCommit === "string" && /^[0-9a-f]{40}$/.test(e.fixCommit) ? { fixCommit: e.fixCommit } : {}),
     ...(changed ? { changed } : {}),
     ...(isTime(e.seenAfter) ? { seenAfter: e.seenAfter } : {}),
     ...(isTime(e.clockAt) ? { clockAt: e.clockAt } : {}),

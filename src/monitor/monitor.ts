@@ -22,6 +22,7 @@ import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type Detec
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
+import { fixCommitsOf, withChanged } from "./attempts.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixCommitOf, fixRunsOf, type FixEvent } from "./fix.js";
 import { findingsFile, loadFindings, readFindings, type Finding, saveFindings } from "./findings.js";
@@ -686,7 +687,7 @@ export class Monitor {
   private changedTries = new Map<string, { n: number; at: number }>();
 
   /**
-   * Sets `changed` (the files of the fix commit) on the stories that have a commit but not the files yet. It does not wait for
+   * Sets `changed` (the files of the fix commit) on the stories, also the earlier ones, that have a commit but not the files yet. It does not wait for
    * the clock: the clock may start before the read works. A commit shared by findings is read once per check; at most
    * CHANGED_READS per check, the commits tried longest ago (or never) first, so none starves. A commit whose read failed
    * CHANGED_TRIES times in this process is no longer asked about.
@@ -697,10 +698,9 @@ export class Monitor {
     const held = new Set<string>();
     const wanted = new Set<string>();
     for (const f of findings) {
-      const m = f.report;
-      if (!m?.fixCommit) continue;
-      held.add(m.fixCommit);
-      if (!m.changed && !m.muted && m.repo.toLowerCase() === target.toLowerCase() && (this.changedTries.get(m.fixCommit)?.n ?? 0) < CHANGED_TRIES) wanted.add(m.fixCommit);
+      const commits = fixCommitsOf(f, target);
+      for (const c of commits.held) held.add(c);
+      for (const c of commits.unread) if ((this.changedTries.get(c)?.n ?? 0) < CHANGED_TRIES) wanted.add(c);
     }
     // Commits that no finding holds any more are not remembered.
     for (const commit of [...this.changedTries.keys()]) if (!held.has(commit)) this.changedTries.delete(commit);
@@ -719,11 +719,7 @@ export class Monitor {
         // counted above: tried again at a later check, until CHANGED_TRIES
       }
     }
-    if (!files.size) return findings;
-    return findings.map((f) => {
-      const list = f.report?.fixCommit ? files.get(f.report.fixCommit) : undefined;
-      return list && f.report && !f.report.changed ? { ...f, report: { ...f.report, changed: list } } : f;
-    });
+    return files.size ? withChanged(findings, files, target) : findings;
   }
 
   /** Open issues with a waiting label that Needs you does not list (see unlisted.ts). Never throws. */

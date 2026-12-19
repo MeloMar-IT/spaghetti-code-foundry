@@ -43,6 +43,21 @@ describe("scf watch --preview", () => {
     }
   });
 
+  it('checks the variables of "default" against the flow the run uses', () => {
+    const home = mkdtempSync(join(tmpdir(), "scf-preview-default-"));
+    try {
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(FACTORY_|SCF_)/.test(k)));
+      const r = spawnSync(process.execPath, [resolve("dist/cli.js"), "watch", "default", "--var", "github_repo=acme/app", "--var", "risk_threshold=abc", "--preview"], {
+        encoding: "utf8", timeout: 15_000, cwd: home, env: { ...env, HOME: home },
+      });
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain("vars.risk_threshold");
+      expect(r.stdout).not.toContain("the flow cannot be loaded");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("a flow that does not exist is a problem and exits 1", () => {
     const home = mkdtempSync(join(tmpdir(), "scf-preview-flow-"));
     try {

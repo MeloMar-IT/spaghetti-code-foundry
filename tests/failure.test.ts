@@ -4,6 +4,7 @@ import {
   APP_BROKEN_RUN, APP_FAILED_RUN, APP_NOT_INSTALLED_RUN, APP_NOT_SET_UP_RUN, APP_RATE_LIMIT_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, APP_UNREACHABLE_RUN,
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
+import { RUN_CONTAINER_HINT } from "../src/containers/run-steps.js";
 import type { RunSummary, StepRecord } from "../src/engine/state.js";
 import { classifyFailure, failureSummary, notAFixOf, shortDenied, type FailureCause, type NotAFix } from "../src/failure.js";
 
@@ -15,7 +16,12 @@ const failedStep = (output: string, id = "s") => [rec({ id, output })];
 const FAILED = 'step "s" failed: exit code 1';
 
 describe("a run container service that does not answer (#1598)", () => {
-  it.each(["the run container service did not answer: x", 'step "a" failed: Cannot reach the container service: x'])("is a problem of the environment: %s", (reason) => {
+  it.each([
+    "the run container service did not answer: x",
+    'step "a" failed: Cannot reach the container service: x',
+    `the run container could not be started: The container service did not answer in time.; ${RUN_CONTAINER_HINT}`,
+    `the run container could not be started: The container service closed the connection.; ${RUN_CONTAINER_HINT}`,
+  ])("is a problem of the environment: %s", (reason) => {
     const failed = run("failed", reason);
     expect(classifyFailure(failed)).toMatchObject({ cause: "factory", what: "the run container service is not running" });
     const why = failureSummary(failed as RunSummary).why;

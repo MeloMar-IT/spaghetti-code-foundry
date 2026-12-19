@@ -1,18 +1,9 @@
 import type { Config, ProviderConfig } from "../config.js";
 import { loadFlow } from "../flow/load.js";
 import { AGENTS, AGENT_ROLES, type ClaudeStep, type Flow } from "../flow/schema.js";
+import { roleOverride, type Agent, type RoleSpecs } from "./role-target.js";
 
-export type Agent = (typeof AGENTS)[number];
-export type AgentRole = (typeof AGENT_ROLES)[number];
-
-/** The model specs set for the roles (`roles` in config.yaml). A role that is not set has no entry. */
-export interface RoleSpecs {
-  coder?: string;
-  reviewer?: string;
-}
-
-/** The agent of a role that is not set; a role without one follows the flow. */
-export const DEFAULT_ROLE_AGENTS: Readonly<Partial<Record<AgentRole, Agent>>> = { reviewer: "codex" };
+export { DEFAULT_ROLE_AGENTS, type Agent, type AgentRole, type RoleSpecs } from "./role-target.js";
 
 /** The roles that apply to a repository: its own entry, then the Foundry setting, one role at a time. */
 export function roleSpecs(config: Pick<Config, "roles">, githubRepo?: string): RoleSpecs {
@@ -213,15 +204,11 @@ export function resolveTarget(step: ClaudeStep, flow: Flow, config: Config, visi
 
 /** The target of a step without the router: step.model → flow defaults.model → config.default_model, with explicit agent/provider fields (step, then flow) on top. */
 export function ownTarget(step: ClaudeStep, flow: Flow, config: Config, roles: RoleSpecs = roleSpecs(config)): Target {
+  // The role as the explicit field a saved run holds (#1422), so both give the same target. A role that is not set
+  // becomes the default agent, so a `default_model` of that agent keeps counting.
+  const pin = roleOverride(step, flow.defaults, roles);
+  if (pin) return ownTarget({ ...step, ...pin, provider: step.provider || undefined }, flow, config, roles);
   const d = flow.defaults;
-  const role = step.agent_role ?? d.agent_role;
-  if (role && !step.model && !step.agent && !d.agent && !d.provider && !specOf(d.model, config).agent) {
-    const spec = roles[role];
-    if (spec && !step.provider) return toTarget(specOf(spec, config), config);
-    // not set: as a step that names the default agent, so a `default_model` of that agent keeps counting
-    const agent = DEFAULT_ROLE_AGENTS[role];
-    if (agent) return ownTarget({ ...step, agent }, flow, config, roles);
-  }
   if (step.model) {
     const spec = specOf(step.model, config);
     return toTarget(spec, config, { agent: step.agent ?? (spec.agent ? undefined : d.agent), provider: step.provider });
