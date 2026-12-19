@@ -1,5 +1,7 @@
+// test-budget: about 24 s alone on a busy machine, most of it loading the sources (the tests take about 8 s, mostly real git).
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, renameSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync,renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -53,10 +55,11 @@ describe("going back when a check of the checkout fails (fake git)", () => {
   const no = (out: string): Answer => ({ ok: false, out });
 
   /** Git as a script: HEAD is `to` on main with a clean tree until `reset` moves it to `from`. A hook answers in place of the default. */
-  function fakeGit(o: { head?: string; revParse?: (n: number) => Answer | undefined; status?: (wasReset: boolean) => Answer | undefined; branch?: (wasReset: boolean) => Answer | undefined } = {}) {
+  function fakeGit(o: { head?: string; revParse?: (n: number) => Answer | undefined; status?: (wasReset: boolean) => Answer | undefined; branch?: (wasReset: boolean) => Answer | undefined; reset?: (n: number) => (Answer & { stays?: boolean }) | undefined } = {}) {
     const calls: string[] = [];
     let head = o.head ?? TO;
     let revs = 0;
+    let resets = 0;
     let wasReset = false;
     const run: GitRun = async (_dir, args) => {
       calls.push(args[0] ?? "");
@@ -64,9 +67,12 @@ describe("going back when a check of the checkout fails (fake git)", () => {
       if (args[0] === "symbolic-ref") return o.branch?.(wasReset) ?? yes("main");
       if (args[0] === "--no-optional-locks") return o.status?.(wasReset) ?? yes("");
       if (args[0] === "reset") {
-        head = FROM;
-        wasReset = true;
-        return yes("");
+        const answer = o.reset?.(++resets);
+        if (!answer?.stays) {
+          head = FROM;
+          wasReset = true;
+        }
+        return answer ?? yes("");
       }
       if (args[0] === "diff") return yes("");
       throw new Error(`unexpected git call: ${args.join(" ")}`);
@@ -254,6 +260,74 @@ describe("going back when a check of the checkout fails (fake git)", () => {
     expect(state.failed).toMatchObject({ backOk: false });
   });
 
+  const LANDED = "reported a failure, but the checkout is at";
+  const resetsIn = (calls: string[]) => calls.filter((c) => c === "reset").length;
+
+  it("goes on when the reset moved HEAD but reported a failure", async () => {
+    const { run, calls } = fakeGit({ reset: () => no("timed out") });
+    const { ok, logs, state } = await goBack(run);
+    expect(ok).toBe(true);
+    expect(resetsIn(calls)).toBe(1);
+    expect(logs).toContain(`${LANDED} ${FROM.slice(0, 7)}, so going back goes on: git reset --hard failed: timed out`);
+    expect(logs).toContain(`went back to ${FROM.slice(0, 7)}`);
+    expect(logs).not.toContain(CHANGED);
+    expect(state.failed).toMatchObject({ backOk: true });
+    expect(state.failed?.lines).toBeUndefined();
+    expect(state.pending).toBeUndefined();
+  });
+
+  it("sees a moved checkout on a later try when the reads after the reset failed twice", async () => {
+    let reads = 0;
+    const { run, calls } = fakeGit({ reset: () => no("timed out"), status: (wasReset) => (wasReset && ++reads <= 2 ? no("fatal: locked") : undefined) });
+    const { ok, logs, state } = await goBack(run);
+    expect(ok).toBe(true);
+    expect(resetsIn(calls)).toBe(1);
+    expect(logs).not.toContain(CHANGED);
+    expect(state.failed).toMatchObject({ backOk: true });
+  });
+
+  it("keeps the recovery when the checkout cannot be read after a failed reset", async () => {
+    const first = fakeGit({ reset: () => no("timed out"), status: (wasReset) => (wasReset ? no("fatal: locked") : undefined) });
+    const a = await goBack(first.run);
+    expect(a.ok).toBe(false);
+    expect(resetsIn(first.calls)).toBe(1);
+    expect(a.logs).toContain(`${UNREADABLE}git status --porcelain failed: fatal: locked`);
+    expect(a.logs).not.toContain(CHANGED);
+    expect(a.state.pending).toMatchObject({ phase: "apply" });
+    expect(a.state.failed).toBeUndefined();
+
+    const second = fakeGit({ head: FROM });
+    const b = await goBack(second.run, { why: "interrupted", seed: {} });
+    expect(b.ok).toBe(true);
+    expect(second.calls).not.toContain("reset");
+    expect(b.state.failed).toMatchObject({ backOk: true });
+  });
+
+  it("keeps the recovery when only the last reset took effect and the reads then fail", async () => {
+    const { run, calls } = fakeGit({
+      reset: (n) => ({ ...no("timed out"), stays: n < 3 }),
+      status: (wasReset) => (wasReset ? no("fatal: locked") : undefined),
+    });
+    const { ok, logs, state } = await goBack(run);
+    expect(ok).toBe(false);
+    expect(resetsIn(calls)).toBe(3);
+    expect(logs).toContain(UNREADABLE);
+    expect(logs).not.toContain(CHANGED);
+    expect(state.pending).toMatchObject({ phase: "apply" });
+    expect(state.failed).toBeUndefined();
+  });
+
+  it("leaves a dirty tree after a failed reset that moved HEAD", async () => {
+    const { run, calls } = fakeGit({ reset: () => no("timed out"), status: (wasReset) => (wasReset ? yes(" M app.txt") : undefined) });
+    const { ok, logs, state } = await goBack(run);
+    expect(ok).toBe(false);
+    expect(resetsIn(calls)).toBe(1);
+    expect(logs).toContain(CHANGED);
+    expect(logs).not.toContain(LANDED);
+    expect(state.pending).toBeUndefined();
+    expect(state.failed).toMatchObject({ backOk: false });
+  });
+
   it("stops during the tries of the first HEAD read", async () => {
     let stop = false;
     const { run } = fakeGit({ revParse: () => no("fatal: busy") });
@@ -301,5 +375,37 @@ describe("going back across two starts (real git)", () => {
     expect(f.head()).toBe(v1);
     expect(f.state().pending).toBeUndefined();
     expect(f.state().failed).toMatchObject({ commit: v2, back: v1, backOk: true });
+  });
+});
+
+describe("going back when the reset reports a failure after it moved the checkout (real git)", () => {
+  it("installs and builds the previous version", async () => {
+    const f = fixture();
+    const v1 = f.head();
+    const v2 = f.publish({ "app.txt": "v2\n", "package.json": "{}\n" });
+    f.takeIn(v2);
+    execFileSync("sh", ["build.sh"], { cwd: f.install });
+    expect(f.dist()).toBe("v2");
+    updateState((s) => { s.pending = { from: v1, to: v2, phase: "apply" }; }, f.file);
+    let resets = 0;
+    const run: GitRun = async (dir, args) => {
+      const answer = await runGit(dir, args);
+      if (args[0] !== "reset") return answer;
+      resets++;
+      return { ok: false, out: "timed out" };
+    };
+    // the marker is an ignored file, so the checkout stays clean
+    const install: UpdateStep = { name: "install", cmd: "sh", args: ["-c", "echo ran >> break-installed"] };
+    const steps = [install, ...STEPS.filter((s) => s.name === "build")];
+
+    const ok = await rollBack({ why: "apply", log: () => {}, dir: f.install, file: f.file, steps, stepRetryWaitMs: 0, run });
+
+    expect(ok).toBe(true);
+    expect(resets).toBe(1);
+    expect(f.head()).toBe(v1);
+    expect(existsSync(join(f.install, "break-installed"))).toBe(true);
+    expect(f.dist()).toBe("v1");
+    expect(f.state().failed).toMatchObject({ commit: v2, back: v1, backOk: true });
+    expect(f.state().pending).toBeUndefined();
   });
 });
