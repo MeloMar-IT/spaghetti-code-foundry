@@ -1,4 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+// test-budget: imports the monitor, scheduler and server code, so compiling it alone can pass 20 s on a busy machine.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
@@ -140,6 +142,50 @@ describe("failedFixes", () => {
     const back = failedFixes(first.findings, [brief("old", "failed", 5), ...newer]);
     expect(back.findings[0]!.fixFailed).toMatchObject({ count: 1002, at: iso(1010) });
     expect(failedFixes(back.findings, [brief("old", "failed", 5), ...newer]).failed).toEqual([]);
+  });
+
+  describe("after a save and a load", () => {
+    let dir: string;
+    let file: string;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "breaker-"));
+      file = join(dir, "findings.json");
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+    const reload = (list: Finding[]) => {
+      saveFindings(list, file);
+      return loadFindings(file).findings;
+    };
+    const newer = Array.from({ length: 1001 }, (_, i) => brief(`n${i}`, "failed", i + 10));
+
+    it("an older run recovered with more than a thousand counted runs still counts once", () => {
+      const loaded = reload(failedFixes([f], newer).findings);
+      expect(loaded[0]!.fixFailed!.runs).toHaveLength(1001);
+      expect(loaded[0]!.fixFailed!.from).toBeUndefined();
+      const all = [brief("old", "failed", 5), ...newer];
+      const back = failedFixes(loaded, all);
+      expect(back.failed).toHaveLength(1);
+      expect(back.findings[0]!.fixFailed!.count).toBe(1002);
+      expect(failedFixes(reload(back.findings), all).failed).toEqual([]);
+    });
+
+    it("a record with from does not count its runs again with more than a thousand counted runs", () => {
+      const old = finding("a", { report: story(12), fixFailed: { count: 1, at: iso(5) } });
+      const first = failedFixes([old], newer);
+      expect(first.findings[0]!.fixFailed).toMatchObject({ count: 1002, from: iso(5) });
+      const again = failedFixes(reload(first.findings), newer);
+      expect(again.failed).toEqual([]);
+      expect(again.findings[0]!.fixFailed!.count).toBe(1002);
+    });
+
+    it("a malformed list does not count runs up to `at` again", () => {
+      const fixFailed = { count: 2, at: iso(20), from: iso(0), runs: [{ run: "r1", at: iso(10) }, { run: 7 }] };
+      writeFileSync(file, JSON.stringify({ version: 1, findings: [{ ...f, fixFailed }] }));
+      const loaded = loadFindings(file).findings;
+      const seen = [brief("r1", "failed", 10), brief("r2", "failed", 20)];
+      expect(failedFixes(loaded, seen).failed).toEqual([]);
+      expect(failedFixes(loaded, [...seen, brief("r3", "failed", 30)]).findings[0]!.fixFailed!.count).toBe(3);
+    });
   });
 
   it("does not count other statuses, interrupted runs or runs of another story", () => {

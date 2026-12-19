@@ -197,6 +197,39 @@ describe("bug story state in findings", () => {
     }
   });
 
+  it("keeps more than 1,000 counted runs of fixFailed over a save and a load, with and without from", () => {
+    const runs = Array.from({ length: 1001 }, (_, i) => ({ run: `r${i}`, at: at(i * 1000).toISOString() }));
+    const last = runs[1000]!.at;
+    const list = [
+      { ...base()[0]!, fixFailed: { count: 1001, at: last, runs } },
+      { ...base()[0]!, fingerprint: "m", fixFailed: { count: 1001, at: last, from: T0.toISOString(), runs } },
+    ];
+    const dir = mkdtempSync(join(tmpdir(), "monitor-findings-"));
+    try {
+      const file = join(dir, "f.json");
+      saveFindings(list, file);
+      const loaded = loadFindings(file).findings;
+      expect(loaded.map((f) => f.fixFailed)).toEqual(list.map((f) => f.fixFailed));
+      expect(loaded.map((f) => f.fixFailed!.runs!.length)).toEqual([1001, 1001]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("a malformed counted list drops its from too", () => {
+    const at0 = T0.toISOString();
+    const dir = mkdtempSync(join(tmpdir(), "monitor-findings-"));
+    try {
+      const file = join(dir, "f.json");
+      const good = base()[0]!;
+      const findings = [[{ run: "r1", at: at0 }, { run: 5 }], "no"].map((runs, i) => ({ ...good, fingerprint: `b${i}`, fixFailed: { count: 2, at: at0, from: at0, runs } }));
+      writeFileSync(file, JSON.stringify({ version: 1, findings }));
+      expect(loadFindings(file).findings.map((f) => f.fixFailed)).toEqual([{ count: 2, at: at0 }, { count: 2, at: at0 }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a stored finding with a report that is not seen gets missedAt; one without is unchanged", () => {
     const withReport = { ...base()[0]!, report };
     const plain = { ...mergeFindings([], [input("y")], T0).findings[0]! };
