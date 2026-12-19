@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CONFIG_PATH, readConfigText } from "../src/config.js";
 import type { Redactor } from "../src/credentials/redact.js";
 import {
-  CONFIG_BACKUPS_MAX, ConfigMovedError, configBackupsPath, configChangesToKeep, isConfigBackupError, listConfigBackups, planConfigUndo, shownConfigBackups,
+  CONFIG_BACKUPS_MAX, ConfigMovedError, configBackupsPath, configChangesToKeep, isConfigBackupError, listConfigBackups, planConfigUndo, shownConfigBackups, storedKeysOfUndo,
   writeSettingsFile, type ConfigBackup, type SettingsWrite,
 } from "../src/settings/config-backups.js";
 
@@ -180,19 +180,65 @@ describe("planConfigUndo", () => {
   const now = { usage: { prices: { m: { in: 1 }, later: { in: 2 } } }, n: {}, c: 2 };
 
   it("sets the values back, removes what was added and keeps later additions", () => {
-    expect(planConfigUndo(now, added, [added])).toEqual({ usage: { prices: { later: { in: 2 } } }, n: { v: 5 }, c: 1 });
+    expect(planConfigUndo(now, added, [added], {})).toEqual({ usage: { prices: { later: { in: 2 } } }, n: { v: 5 }, c: 1 });
     expect(now.c).toBe(2);
   });
 
   it("removes an added empty mapping", () => {
-    expect(planConfigUndo({ e: {}, k: 1 }, backup({ changes: [{ path: ["e"], after: {} }] }), [])).toEqual({ k: 1 });
+    expect(planConfigUndo({ e: {}, k: 1 }, backup({ changes: [{ path: ["e"], after: {} }] }), [], {})).toEqual({ k: 1 });
   });
 
   it("refuses a withheld, an undone and a stale change", () => {
-    expect(() => planConfigUndo(now, backup({ withheld: true }), [])).toThrow("looks like a secret");
+    expect(() => planConfigUndo(now, backup({ withheld: true }), [], {})).toThrow("looks like a secret");
     const b = backup({ changes: [{ path: ["c"], before: 1, after: 2 }] });
     const undo = backup({ id: "u", action: "undo", undoOf: "b1", changes: [{ path: ["c"], before: 2, after: 1 }] });
-    expect(() => planConfigUndo({ c: 1 }, b, [b, undo])).toThrow("this change was undone already");
-    expect(() => planConfigUndo({ c: 3 }, b, [b])).toThrow("undo the newer change first");
+    expect(() => planConfigUndo({ c: 1 }, b, [b, undo], {})).toThrow("this change was undone already");
+    expect(() => planConfigUndo({ c: 3 }, b, [b], {})).toThrow("undo the newer change first");
+  });
+});
+
+describe("keys removed from or added to the file", () => {
+  /** A save that changes the text of the file from `from` to `to`. */
+  const rewrite = (from: string, to: string, before: object, after: object = before) => {
+    writeFileSync(CONFIG_PATH(), from);
+    change(before, after, { action: "reset", nextText: to });
+    return listConfigBackups()[0]!;
+  };
+
+  it("keeps a removed and an added key whose value stays", () => {
+    expect(rewrite("concurrency: 2\nname: x\n", "name: x\n", { concurrency: 2 }).changes).toEqual([{ path: ["concurrency"], before: 2, stored: "removed" }]);
+    expect(rewrite("", "c: 2\n", { c: 2 }).changes).toEqual([{ path: ["c"], after: 2, stored: "added" }]);
+  });
+
+  it("leaves out what an effective change covers", () => {
+    expect(rewrite("a: 1\n", "", { a: 1 }, {}).changes).toEqual([{ path: ["a"], before: 1 }]);
+    expect(rewrite("m:\n  h: x\n  p: 25\n", "", { m: { h: "x", p: 25 } }, { m: { p: 25 } }).changes).toEqual([
+      { path: ["m", "h"], before: "x" },
+      { path: ["m", "p"], before: 25, stored: "removed" },
+    ]);
+  });
+
+  it("keeps no secret of a removed key", () => {
+    const b = rewrite("name: fake-stored-value\n", "", { name: "fake-stored-value" });
+    expect(b).toMatchObject({ withheld: true, changes: [{ path: ["name"], withheld: true, stored: "removed" }] });
+    expect(file()).not.toContain("fake-stored-value");
+  });
+
+  it("writes only fields an older version reads, and keeps them through the next save", () => {
+    rewrite("concurrency: 2\n", "", { concurrency: 2 });
+    change({ a: 1 }, { a: 2 });
+    const onDisk = JSON.parse(file()).backups as { changes: object[] }[];
+    expect(onDisk[0]!.changes).toEqual([{ path: ["(stored-removed)", "concurrency"], before: 2 }]);
+    expect(listConfigBackups()[1]!.changes).toEqual([{ path: ["concurrency"], before: 2, stored: "removed" }]);
+  });
+
+  it("plans the undo from the keys of the file", () => {
+    const removed = backup({ changes: [{ path: ["c"], before: 2, stored: "removed" }] });
+    const undone = backup({ id: "u", action: "undo", undoOf: "b1", changes: [{ path: ["c"], after: 2, stored: "added" }] });
+    expect(planConfigUndo({ c: 2 }, removed, [removed], {})).toEqual({ c: 2 });
+    expect(() => planConfigUndo({ c: 2 }, removed, [removed, undone], { c: 2 })).toThrow("this change was undone already");
+    expect(() => planConfigUndo({ c: 2 }, removed, [removed], { c: 3 })).toThrow("undo the newer change first");
+    expect(storedKeysOfUndo(removed)).toEqual({ put: [{ path: ["c"], value: 2 }], drop: [] });
+    expect(storedKeysOfUndo(undone)).toEqual({ put: [], drop: [["c"]] });
   });
 });

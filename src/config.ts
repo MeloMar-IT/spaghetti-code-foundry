@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { z } from "zod";
-import { editYamlText, removeYamlKey } from "./config-edit.js";
+import { editYamlText, removeYamlKey, setYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { factoryHome } from "./flow/load.js";
@@ -1334,6 +1334,35 @@ export function resetConfigText(text: string, key: string, path = CONFIG_PATH())
   return { text: out, config: again.data };
 }
 
+/** The mapping of the file as it is written, without defaults; {} when the text is not a YAML mapping. */
+export function storedConfigTree(text: string): Record<string, unknown> {
+  try {
+    const doc: unknown = parse(text);
+    return typeof doc === "object" && doc !== null && !Array.isArray(doc) ? (doc as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/** Keys to put into config.yaml or to drop from it, without a change of any effective setting. */
+export interface StoredKeyOps {
+  put: { path: string[]; value: unknown }[];
+  drop: string[][];
+}
+
+/** `text` with `ops` applied. Throws for unreadable or invalid text, or when an effective setting would change. */
+export function storedKeysText(text: string, ops: StoredKeyOps, path = CONFIG_PATH()): string {
+  const before = parseConfigText(text, path);
+  let out = text;
+  for (const p of ops.drop) out = removeYamlKey(out, p);
+  for (const { path: p, value } of ops.put) out = setYamlKey(out, p, value);
+  const again = ConfigSchema.safeParse(parse(out) ?? {});
+  if (!again.success || !isDeepStrictEqual(round(again.data), round(before))) {
+    throw new Error("this setting cannot be put back into config.yaml without changing other settings; edit the file by hand");
+  }
+  return out;
+}
+
 export function saveConfig(config: unknown, path = CONFIG_PATH()): Config {
   const text = readConfigText(path);
   const out = editConfigText(text, config, path);
@@ -1346,7 +1375,18 @@ export function saveConfig(config: unknown, path = CONFIG_PATH()): Config {
 /** Test hooks of writeConfigFile. */
 export interface ConfigWriteIo {
   rename?: (from: string, to: string) => void;
-  write?: (fd: number, text: string) => void;
+  /** As fs.writeSync: writes some of the bytes and returns how many. */
+  write?: (fd: number, data: Buffer, offset: number, length: number) => number;
+}
+
+/** Writes every byte: one writeSync may write only a part (a nearly full disk). No progress is a failure, so it cannot hang. */
+function writeAll(fd: number, data: Buffer, write: NonNullable<ConfigWriteIo["write"]>): void {
+  let done = 0;
+  while (done < data.length) {
+    const n = write(fd, data, done, data.length - done);
+    if (!Number.isInteger(n) || n <= 0 || n > data.length - done) throw new Error("config.yaml was not written completely");
+    done += n;
+  }
 }
 
 /**
@@ -1369,8 +1409,7 @@ export function writeConfigFile(path: string, text: string, io?: ConfigWriteIo):
   const fd = openSync(tmp, "wx", 0o600); // fails when the name exists: that file is not ours and stays
   try {
     try {
-      if (io?.write) io.write(fd, text);
-      else writeSync(fd, text);
+      writeAll(fd, Buffer.from(text, "utf8"), io?.write ?? writeSync);
       fsyncSync(fd);
       chmodSync(tmp, mode ?? 0o600);
     } finally {
