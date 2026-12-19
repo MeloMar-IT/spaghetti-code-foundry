@@ -508,7 +508,8 @@ describe("the reset's detail (fake git, no commits)", () => {
   async function reset(run: GitRun, lines?: string[], redact?: (text: string) => string) {
     const logs: string[] = [];
     const ok = await rollBack({ why: "apply", pending: { from: FROM, to: TO, phase: "apply" }, log: (m) => logs.push(m), dir, file, steps: [], stepRetryWaitMs: 0, run, lines, redact });
-    return { ok, logs: logs.join("\n"), failed: loadUpdateState(file).state.failed };
+    const state = loadUpdateState(file).state;
+    return { ok, logs: logs.join("\n"), failed: state.failed, pending: state.pending };
   }
 
   it("keeps 5 lines in the record: the last 4 causes and the reset line", async () => {
@@ -527,15 +528,17 @@ describe("the reset's detail (fake git, no commits)", () => {
     expect(failed?.lines?.join("\n")).not.toContain("hidden-part");
   });
 
-  it("names the last failed check, and no reset runs", async () => {
+  it("names the last unreadable check, keeps the record, and no reset runs", async () => {
     // the first rev-parse finds HEAD on `to`; every check of the three tries then fails
     const { run, calls } = fakeGit("unused", (n) => (n === 1 ? { ok: true, out: TO } : { ok: false, out: `fatal: broken ${n}` }));
-    const { ok, logs, failed } = await reset(run);
+    const { ok, logs, failed, pending } = await reset(run);
     // the tries make the rev-parse calls 2, 3 and 4; the third try reports "broken 4"
-    const line = "git could not reset the checkout: git rev-parse HEAD failed: fatal: broken 4";
+    const line = "the checkout could not be read, so going back is left for the next start: git rev-parse HEAD failed: fatal: broken 4";
     expect(ok).toBe(false);
     expect(logs).toContain(line);
-    expect(failed).toMatchObject({ backOk: false, lines: [line] });
+    expect(logs).not.toContain("the checkout changed");
+    expect(pending).toMatchObject({ from: FROM, to: TO, phase: "apply" });
+    expect(failed).toBeUndefined();
     expect(calls).not.toContain("reset");
   });
 });
