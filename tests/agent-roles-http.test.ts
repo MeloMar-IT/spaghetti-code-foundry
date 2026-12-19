@@ -101,7 +101,7 @@ describe("the Foundry setting", () => {
     const again = await call(admin, "PUT", "/api/agent-roles", { coder: "sonnet", reviewer: "opus" });
     expect(again.status).toBe(200);
     expect(text()).toBe(after);
-    expect(reloaded).toBe(1);
+    expect(reloaded).toBe(2);
     const read = await call(admin, "GET", "/api/agent-roles");
     expect(read.body.foundry).toEqual({ coder: "sonnet", reviewer: "opus" });
     expect(read.version).toBe(first.version);
@@ -141,14 +141,30 @@ describe("the Foundry setting", () => {
     expect(view.body.choices.find((c: any) => c.spec === "codex")).toMatchObject({ ready: false, state: "signed-out" });
   });
 
-  it("keeps the change on disk and says so when the running server cannot take it up", async () => {
+  it("keeps the change on disk and says so when the running server cannot take it up, also on a retry", async () => {
+    const working = ctx.reloadConfig;
+    let failed = 0;
     ctx.reloadConfig = () => {
+      failed++;
       throw new Error("no");
     };
     const r = await call(admin, "PUT", "/api/agent-roles", { coder: "opus" });
     expect(r.status).toBe(500);
     expect(r.body.error).toContain("saved to config.yaml");
     expect(text()).toMatch(/coder: opus/);
+    const after = text();
+    // the same save again writes nothing, but must not answer 200 while loading still fails
+    const retry = await call(admin, "PUT", "/api/agent-roles", { coder: "opus" });
+    expect(retry.status).toBe(500);
+    expect(retry.body.error).toContain("saved to config.yaml");
+    expect(failed).toBe(2);
+    expect(text()).toBe(after);
+    ctx.reloadConfig = working;
+    const recovered = await call(admin, "PUT", "/api/agent-roles", { coder: "opus" });
+    expect(recovered.status).toBe(200);
+    expect(reloaded).toBe(1);
+    expect(text()).toBe(after);
+    expect(ctx.config().roles.coder).toBe("opus");
   });
 
   it("refuses a save when config.yaml changed while the probes ran, and keeps the other change", async () => {

@@ -256,11 +256,12 @@ export const agentRoleRoutes: Route = async (ctx, req, res, seg, method, user) =
       throw settingsWriteError(ctx.diagLog, e) ?? e;
     }
     auditActions(ctx.diagLog, user.id, "settings-change", "config.yaml", configChanges(applied.before, applied.config).map((c) => changeDetail(c)));
-    try {
-      ctx.reloadConfig();
-    } catch {
-      throw new HttpError(500, "saved to config.yaml, but the running server could not take it up: restart the server");
-    }
+  }
+  // Also on an unchanged save: a retry after a failed load must load it again (#1432).
+  try {
+    ctx.reloadConfig();
+  } catch {
+    throw new HttpError(500, "saved to config.yaml, but the running server could not take it up: restart the server");
   }
   res.setHeader("x-config-version", configVersion(applied.text));
   return send(res, 200, rolesView(applied.config, facts, repository)), true;
