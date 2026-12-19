@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The step sonar_hold of release-daily (#1536): holds the release pull request on new Blocker or High SonarQube findings (when the
+// The step sonar_draft of release-daily (#1536): holds the release pull request on new Blocker or High SonarQube findings (when the
 // repository's switch is on) and leaves the scan record for the engine to keep. Usage, in the checkout: sonar-hold <run-dir>
 // It never fails the release: every problem is a fixed line and exit 0, and nothing is held. The decisions are in dist/sonar-hold.js.
 // Env: FACTORY_OUT_VERIFY, FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_DEVELOP_BRANCH, FACTORY_VAR_MAIN_BRANCH.

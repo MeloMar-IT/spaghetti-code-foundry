@@ -54,9 +54,9 @@ const setup = ({ hold = true, records, list }: Setup = {}) => {
 };
 const run = (stepId: string, outputs: Array<[string, string]> = [], vars: Record<string, string> = {}) =>
   runShellStepAlone({ flow, stepId, workspace: work, runDir, fakeTools: bin, vars: { github_repo: "acme/app", ...vars }, outputs: [["verify", `CHECKS: yes\nTESTED: ${onDevelop}`], ...outputs], timeoutMs: 20_000 });
-const hold = async () => (await run("sonar_hold")).output;
+const hold = async () => (await run("sonar_draft")).output;
 
-describe("the step sonar_hold", () => {
+describe("the step sonar_draft", () => {
   it("holds on a High that was not open at the scan of the released commit, and keeps the record", async () => {
     setup();
     expect(await hold()).toContain("SONAR HOLD: held — 1 new Blocker or High findings");
@@ -116,7 +116,7 @@ describe("the baseline and the failed post-delivery scan", () => {
   it("keeps no record when the commits of main cannot be checked, so the protected baseline is not dropped", async () => {
     // a missing main branch makes git fail (not "not an ancestor"): as after five unmerged scans, the baseline is never reached
     setup({ records: [record(onMain, 1, "H1"), record(onDevelop, 2), record(onDevelop, 3), record(onDevelop, 4), record(onDevelop, 5), record(onDevelop, 6)] });
-    const r = await run("sonar_hold", [], { main_branch: "no-such-branch" });
+    const r = await run("sonar_draft", [], { main_branch: "no-such-branch" });
     expect(r.output).toContain("SONAR HOLD: not held — not checked: the commits of no-such-branch could not be checked");
     expect(r.output).toContain("sonar: no scan record — the commits of no-such-branch could not be checked");
     expect(read("sonar-record.json")).toBeUndefined();
@@ -154,7 +154,7 @@ describe("the steps that act on it", () => {
   };
   const releasePr = async (output: string) => {
     fakeNode();
-    return run("release_pr", [["sonar_hold", output]]);
+    return run("release_pr", [["sonar_draft", output]]);
   };
 
   it("release_pr opens a held release as a draft, with the section in the body", async () => {
@@ -175,10 +175,10 @@ describe("the steps that act on it", () => {
   it("handoff keeps a held release a draft, and marks it ready otherwise", async () => {
     fakeNode();
     const pr: [string, string] = ["release_pr", "PR: 7\nTITLE: Release"];
-    const kept = await run("handoff", [pr, ["sonar_hold", HELD]]);
+    const kept = await run("handoff", [pr, ["sonar_draft", HELD]]);
     expect(kept.output).toContain("PR #7 is a draft");
     expect(read("calls")).toContain("pr-ready 7 --undo");
-    const ready = await run("handoff", [pr, ["sonar_hold", "SONAR HOLD: not held — no new Blocker or High finding"]]);
+    const ready = await run("handoff", [pr, ["sonar_draft","SONAR HOLD: not held — no new Blocker or High finding"]]);
     expect(ready.output).toContain("ready to merge");
   });
 

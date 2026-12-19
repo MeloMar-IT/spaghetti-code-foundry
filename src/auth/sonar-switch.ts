@@ -27,7 +27,7 @@ export function writeSonarOffLocked(ids: Iterable<string>): void {
 }
 
 /**
- * The repositories whose daily release is held on new serious findings (#1536): `settings.sonar_hold: "on"`. Kept beside
+ * The repositories whose daily release is held on new serious findings (#1536): `settings.sonar_draft: "on"`. Kept beside
  * `repos.json` for the same reason as the switch above.
  */
 export const sonarHoldPath = (): string => join(dataHome(), "sonar-hold.json");

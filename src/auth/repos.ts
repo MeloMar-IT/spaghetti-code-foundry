@@ -157,7 +157,7 @@ function read(): RepoFile {
     ...file,
     repos: file.repos.map((r) => {
       if (!off.has(r.id) && !hold.has(r.id)) return r;
-      return { ...r, settings: { ...r.settings, ...(off.has(r.id) ? { sonar: "off" as const } : {}), ...(hold.has(r.id) ? { sonar_hold: "on" as const } : {}) } };
+      return { ...r, settings: { ...r.settings, ...(off.has(r.id) ? { sonar: "off" as const } : {}), ...(hold.has(r.id) ? { sonar_draft: "on" as const } : {}) } };
     }),
   };
 }
@@ -174,8 +174,8 @@ function holdIds(): Set<string> {
 
 /** The record as `repos.json` holds it: without the hold switch, which an older version does not know. */
 function withoutHold(r: RepoRecord): RepoRecord {
-  if (r.settings?.sonar_hold === undefined) return r;
-  const { sonar_hold: _hold, ...rest } = r.settings;
+  if (r.settings?.sonar_draft === undefined) return r;
+  const { sonar_draft: _hold, ...rest } = r.settings;
   const { settings: _settings, ...record } = r;
   // the stored settings are never empty
   return Object.keys(rest).length ? { ...record, settings: rest } : record;
@@ -217,7 +217,7 @@ function save(repos: RepoRecord[]): void {
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
-  writeSonarHoldLocked(repos.filter((r) => r.settings?.sonar_hold === "on").map((r) => r.id));
+  writeSonarHoldLocked(repos.filter((r) => r.settings?.sonar_draft === "on").map((r) => r.id));
   writeJsonFile(reposPath(), { version: 2, repos: repos.map(withoutHold) });
   try {
     writeSonarOffLocked(off);

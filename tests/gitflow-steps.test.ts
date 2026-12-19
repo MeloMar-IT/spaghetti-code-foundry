@@ -320,7 +320,7 @@ describe("handoff of release-daily", () => {
     return runShellStepAlone({
       flow: flowOf("release-daily"), stepId: "handoff", workspace: work, runDir, runId: "r1",
       vars: { github_repo: "acme/app", release_pr_waits: "0 0" },
-      outputs: [["verify", "CHECKS: yes"], ["release_pr", "PR: 99\nTITLE: Release"], ["sonar_hold", "SONAR HOLD: held — 1 new Blocker or High findings"]],
+      outputs: [["verify", "CHECKS: yes"], ["release_pr", "PR: 99\nTITLE: Release"], ["sonar_draft", "SONAR HOLD: held — 1 new Blocker or High findings"]],
     });
   };
   const isDraft = () => (JSON.parse(readFileSync(`${process.env.FAKE_GH_LOG}.prs.json`, "utf8")) as Array<{ isDraft: boolean }>)[0].isDraft;

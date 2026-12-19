@@ -109,10 +109,10 @@ export async function sonarStepEnv(
 }
 
 // ── The release hold (#1536) ──
-// The step sonar_hold of the unchanged built-in release-daily cannot reach the data folder. The engine gives it the
+// The step sonar_draft of the unchanged built-in release-daily cannot reach the data folder. The engine gives it the
 // repository's switch and earlier scan records as a file of the run folder, and keeps the record the step leaves there.
 
-export const SONAR_HOLD_STEP = "sonar_hold";
+export const SONAR_HOLD_STEP = "sonar_draft";
 export const sonarRecordsPath = (): string => join(dataHome(), "sonar-records.json");
 const MAX_RECORD_BYTES = 4 * 1024 * 1024;
 
@@ -193,7 +193,7 @@ export function sonarHoldBefore(
     const file = join(runDir, RECORDS_IN);
     const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
     try {
-      writeFileSync(tmp, holdInputContent(rec.settings?.sonar_hold === "on", records), { mode: 0o600, flag: "wx" });
+      writeFileSync(tmp, holdInputContent(rec.settings?.sonar_draft === "on", records), { mode: 0o600, flag: "wx" });
       renameSync(tmp, file);
     } finally {
       rmSync(tmp, { force: true });

@@ -3939,7 +3939,7 @@ const SONAR_INSERT = [
   '  if [ -e "{{run.dir}}/sonar.on" ]; then',
   '    if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf \'%s\\n\' "### SonarQube on \\`$dev\\`" "" "**Not scanned** — the scan did not produce a report."; fi',
   "    echo",
-  // what the release hold found (#1536): written by the step sonar_hold, only when the repository's switch is on
+  // what the release hold found (#1536): written by the step sonar_draft, only when the repository's switch is on
   '    if [ -s "{{run.dir}}/sonar-hold.md" ]; then cat "{{run.dir}}/sonar-hold.md"; echo; fi',
   "  fi",
 ].join("\n");
@@ -4720,7 +4720,7 @@ write("release-daily", {
       type: "shell",
       description: "Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code",
       timeout_sec: 5400, // as check_contracts of contracts-nightly
-      on_failure: "sonar_hold",
+      on_failure: "sonar_draft",
       run: 'node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"',
     },
     {
@@ -4729,13 +4729,13 @@ write("release-daily", {
       repo_access: true,
       description: "File one story per fake that differs and keep one line about it for the release comment",
       timeout_sec: 600,
-      on_failure: "sonar_hold",
+      on_failure: "sonar_draft",
       run: 'node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"',
     },
     {
       // The release hold (#1536). The step cannot reach the data folder: the engine gives it the repository's switch and scan
       // records, and keeps the record it leaves. The tool never fails the release; when it is cut off, nothing is held.
-      id: "sonar_hold",
+      id: "sonar_draft",
       type: "shell",
       description: "Hold the release pull request as a draft on new Blocker or High SonarQube findings (when switched on); keep the scan record",
       timeout_sec: 600,
@@ -4761,7 +4761,7 @@ write("release-daily", {
         '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"',
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
-        'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_HOLD" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
+        'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
         OPEN_RELEASE_PR,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
@@ -4805,7 +4805,7 @@ write("release-daily", {
         // A held release must not stay ready to merge: the switch to a draft is tried again and checked, or the step fails (#1536).
         'is_draft() { node "$FACTORY_TOOLS/story" pr-list --head "$FACTORY_VAR_DEVELOP_BRANCH" --base "$FACTORY_VAR_MAIN_BRANCH" \\',
         '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>String(x.number)===process.argv[1]);process.exit(p&&p.isDraft===true?0:1)})\' "$pr"; }',
-        'if printf \'%s\\n\' "$FACTORY_OUT_SONAR_HOLD" | grep -q "^SONAR HOLD: held"; then',
+        'if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then',
         '  if [ "$drafted" != yes ]; then',
         '    set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}',
         '    while :; do',

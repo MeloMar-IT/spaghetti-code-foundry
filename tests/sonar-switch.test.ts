@@ -209,22 +209,22 @@ describe("the release hold switch (#1536)", () => {
   const holdIds = () => (JSON.parse(readFileSync(sonarHoldPath(), "utf8")) as { on: string[] }).on;
 
   it("stores only on, off clears it, and anything else is refused", () => {
-    expect(checkRepoSettings({ sonar_hold: "on" })).toEqual({ sonar_hold: "on" });
-    expect(Object.keys(checkRepoSettings({ sonar_hold: "off" }))).toEqual([]);
-    expect(() => checkRepoSettings({ sonar_hold: "yes" })).toThrow('sonar_hold must be "on" or "off"');
+    expect(checkRepoSettings({ sonar_draft: "on" })).toEqual({ sonar_draft: "on" });
+    expect(Object.keys(checkRepoSettings({ sonar_draft: "off" }))).toEqual([]);
+    expect(() => checkRepoSettings({ sonar_draft: "yes" })).toThrow('sonar_draft must be "on" or "off"');
   });
 
   it("is kept in sonar-hold.json and never in repos.json, which an older version reads", () => {
     const id = add();
-    setRepoSettings(id, { sonar_hold: "on" });
+    setRepoSettings(id, { sonar_draft: "on" });
     expect(holdIds()).toEqual([id]);
     expect(rawRecord(id)?.settings).toBeUndefined();
-    expect(getRepo(id)?.settings).toEqual({ sonar_hold: "on" });
-    setRepoSettings(id, { sonar_hold: "on", mainBranch: "main" });
+    expect(getRepo(id)?.settings).toEqual({ sonar_draft: "on" });
+    setRepoSettings(id, { sonar_draft: "on", mainBranch: "main" });
     setRepoBudget(id, 5);
     expect(rawRecord(id)?.settings).toEqual({ mainBranch: "main" });
-    expect(raw()).not.toContain("sonar_hold");
-    expect(setRepoSettings(id, {}).changed).toContain("sonar_hold");
+    expect(raw()).not.toContain("sonar_draft");
+    expect(setRepoSettings(id, {}).changed).toContain("sonar_draft");
     expect(holdIds()).toEqual([]);
     expect(getRepo(id)?.settings).toBeUndefined();
   });
@@ -237,7 +237,7 @@ describe("the release hold switch (#1536)", () => {
     expect(listAllRepos().map((r) => r.settings)).toEqual([undefined]);
     setRepoBudget(id, 5);
     expect(readFileSync(sonarHoldPath(), "utf8")).toBe(broken);
-    setRepoSettings(id, { sonar_hold: "on" });
+    setRepoSettings(id, { sonar_draft: "on" });
     expect(holdIds()).toEqual([id]);
   });
 
@@ -245,7 +245,7 @@ describe("the release hold switch (#1536)", () => {
     const id = add();
     const before = raw();
     blockWrite(sonarHoldPath());
-    expect(() => setRepoSettings(id, { sonar_hold: "on" })).toThrow(StoreError);
+    expect(() => setRepoSettings(id, { sonar_draft: "on" })).toThrow(StoreError);
     expect(raw()).toBe(before);
     expect(getRepo(id)?.settings).toBeUndefined();
   });

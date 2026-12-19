@@ -357,21 +357,21 @@ describe("Branches and Run settings", () => {
   it("Run settings keeps the release hold ticked when the dialog is opened and saved again (#1536)", async () => {
     const r = rec();
     await show(r);
-    expect(section("run-settings").textContent).toContain("Hold on new SonarQube findingsOff");
+    expect(section("run-settings").textContent).toContain("Draft on new SonarQube findingsOff");
     press(action("run-settings"));
     await flush();
-    field(root(), "sonarHold")!.checked = true;
+    field(root(), "sonarDraft")!.checked = true;
     press(button(root(), "Save"));
     await settle();
-    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, sonar_hold: "on" });
-    expect(section("run-settings").textContent).toContain("Hold on new SonarQube findingsOn");
+    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, sonar_draft: "on" });
+    expect(section("run-settings").textContent).toContain("Draft on new SonarQube findingsOn");
     sent.length = 0;
     press(action("run-settings"));
     await flush();
-    expect(field(root(), "sonarHold")!.checked).toBe(true);
+    expect(field(root(), "sonarDraft")!.checked).toBe(true);
     press(button(root(), "Save"));
     await settle();
-    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, sonar_hold: "on" });
+    expect(sent.find((s) => s.method === "PUT")!.body).toEqual({ ...S, ...ON, sonar_draft: "on" });
   });
 
   it("Run settings has the Bot pull requests choice; Close is sent and kept by a Branches save (#1100)", async () => {

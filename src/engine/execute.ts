@@ -674,7 +674,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // The SonarQube grant (#1224): only the step sonar_scan of the unchanged built-in release-daily, at the top level.
       const sonar = await sonarStepEnv(step, scope.depth, scope.flow, engine.summary, engine.config, engine.log);
       if (sonar) Object.assign(env, sonar);
-      // The release hold (#1536): the built-in step sonar_hold gets the switch and the scan records as a file of the run folder.
+      // The release hold (#1536): the built-in step sonar_draft gets the switch and the scan records as a file of the run folder.
       const hold = sonarHoldBefore(step, scope.depth, scope.flow, engine.summary, engine.config, engine.summary.runDir, engine.log);
       // The GitHub App: a new token limited to this repository, for this step only (never stored).
       let tokenAccess = access?.kind === "token" ? access : undefined;

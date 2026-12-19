@@ -50,7 +50,7 @@ vi.mock("../src/auth/repos.js", async (original) => ({
 }));
 
 const config = (url?: string): Config => ConfigSchema.parse({ protected_branches: [], sonar: url ? { url } : {} });
-const rec = (settings?: { sonar?: "on" | "off"; sonar_hold?: "on" }) => ({ id: "r1", url: "https://github.com/acme/app", method: "github-token", owner: "u1", settings }) as unknown as RepoRecord;
+const rec = (settings?: { sonar?: "on" | "off"; sonar_draft?: "on" }) => ({ id: "r1", url: "https://github.com/acme/app", method: "github-token", owner: "u1", settings }) as unknown as RepoRecord;
 const created: SonarProjectView = { state: "created", key: "scf-repo-r1", at: "2026-01-01T00:00:00.000Z" };
 const shipped = (): Flow => loadFlow("release-daily", mkdtempSync(join(tmpdir(), "scf-sonar-flow-"))).flow;
 
@@ -311,7 +311,7 @@ describe("the engine, the real tool and a fake scanner", () => {
 // ── The release hold (#1536) ──
 const sha = (c: string) => c.repeat(40);
 const hashes = ["0123456789abcdef"];
-const holdStep = { id: "sonar_hold", type: "shell" } as const;
+const holdStep = { id: "sonar_draft", type: "shell" } as const;
 const releaseFlow = { name: "release-daily" } as Flow;
 const sonarConfig = () => config("https://sonar.example.invalid");
 
@@ -325,7 +325,7 @@ describe("sonarHoldBefore and sonarHoldAfter", () => {
   const stored = { commit: sha("a"), at: "2026-01-01T00:00:00.000Z", keys: hashes };
   const holdDeps = (over: SonarHoldDeps = {}): SonarHoldDeps => ({
     isShipped: () => true,
-    record: () => rec({ sonar_hold: "on" }),
+    record: () => rec({ sonar_draft: "on" }),
     identity: () => "project-1",
     readRecords: () => [stored],
     ...over,
@@ -429,7 +429,7 @@ describe("the engine, the real hold tool and the stored records", () => {
   });
   afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
-  /** Stands in for verify and sonar_scan, then runs the real tool as the step sonar_hold. */
+  /** Stands in for verify and sonar_scan, then runs the real tool as the step sonar_draft. */
   const release = async (...keys: string[]) => {
     const findings = JSON.stringify(keys.map((key) => ({ key, severity: "High", rule: "ts:S1", path: "a.ts", line: 1, message: `finding ${key}` })));
     const scan = [
@@ -446,18 +446,18 @@ describe("the engine, the real hold tool and the stored records", () => {
         vars: { main_branch: "main", develop_branch: "develop" },
         steps: [
           { id: "verify", type: "shell", run: scan },
-          { id: "sonar_hold", type: "shell", run: 'node "$FACTORY_TOOLS/sonar-hold" "{{run.dir}}"' },
+          { id: "sonar_draft", type: "shell", run: 'node "$FACTORY_TOOLS/sonar-hold" "{{run.dir}}"' },
         ],
       }),
     );
     const s = await runFlow(flow, { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), vars: { github_repo: "acme/app" }, config: sonarConfig() });
     expect(s.status).toBe("succeeded");
-    return s.history.find((h) => h.id === "sonar_hold")?.output ?? "";
+    return s.history.find((h) => h.id === "sonar_draft")?.output ?? "";
   };
 
   it("keeps the first scan's record, and holds a later release on what is new against it", async () => {
     mocks.shipped = true;
-    mocks.rec = rec({ sonar_hold: "on" });
+    mocks.rec = rec({ sonar_draft: "on" });
     expect(await release("K1")).toContain("SONAR HOLD: not held — no earlier record");
     // the release reaches main, and develop goes on
     git("branch", "-f", "main", "develop");
