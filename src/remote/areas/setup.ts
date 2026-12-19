@@ -75,6 +75,8 @@ const REPOS: Cmd[] = [
 
 // ---- settings and providers ------------------------------------------------------------------------
 
+const WHY: Flag = { type: "string", to: "query", help: "why the settings are changed (at most 200 characters)" };
+
 const SETTINGS: Cmd[] = [
   { area: "settings", action: "show", method: "GET", path: "config", help: "the settings as they are in the configuration file", show: (d) => JSON.stringify(d, null, 2) },
   // PUT /api/config takes the whole configuration: a setting left out goes back to its default (the server writes only the difference to the file)
@@ -82,7 +84,16 @@ const SETTINGS: Cmd[] = [
   { area: "settings", action: "set", method: "PUT", path: "config", needsData: true,
     help: "REPLACE all settings with --data '{…}' or --data @file; what you leave out goes back to its default, except the Slack webhook: it is kept unless notify.slack_webhook is given (null removes it). Start from: scf settings show --json",
     confirm: "The whole configuration is replaced by what you give with --data; except for the Slack webhook, every setting you leave out goes back to its default.",
+    flags: { reason: WHY },
     show: (d) => `saved\n${JSON.stringify(d, null, 2)}` },
+  { area: "settings", action: "history", method: "GET", path: "settings/backups", flags: { limit: { type: "string", as: "number", help: "how many changes (1 to 200; 50 by default)" } }, help: "the recent changes of the settings: who, when, why and whether each can be undone",
+    show: (d) => table(rows(d).map((b) => ({
+      id: b.id, at: b.at, who: pick(b, "by.name"), action: b.action, source: b.source,
+      settings: rows(b, "changes").map((c) => (c.old === undefined ? `${c.path}: changed` : `${c.path}: ${c.old} → ${c.new}`)).join("; "),
+      reason: b.reason ?? "", undo: b.canUndo ? "yes" : b.cannotUndo,
+    })), [...cols("id", "at", "who", "action", "source"), { key: "settings", max: 100 }, { key: "reason", max: 60 }, { key: "undo", max: 80 }], "no changes kept yet") },
+  { area: "settings", action: "undo", method: "POST", path: "settings/backups/:id/undo", args: ["id"], flags: { reason: WHY }, confirm: "The settings of this change go back to their earlier values.", help: "undo one change of the settings (the id is in: scf settings history)",
+    show: () => "undone" },
 ];
 
 const PROVIDERS: Cmd[] = [

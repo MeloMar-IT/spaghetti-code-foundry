@@ -99,12 +99,13 @@ describe("the red CI chain, from two failed runs on develop to the end of the in
     const w = watcher();
     await w.tick();
     expect(w.status.lastError, "step 1: the watcher check ends without an error").toBeUndefined();
-    expect(ciReds(ciWatchFile(runsDir())), "step 1: ci-watch.json holds the red develop").toEqual([{ repo: REPO, workflow: 7, name: "Build", branch: "develop", since: iso(t0), runId: 2 }]);
+    expect(ciReds(ciWatchFile(runsDir())), "step 1: ci-watch.json holds the red develop").toEqual([{ repo: REPO, workflow: 7, name: "Build", branch: "develop", since: iso(t0), runId: 2, story: expect.any(Number) }]);
     const made = gh.createdBodies().filter((b) => b.title === "GitHub CI fails: Build on develop");
     expect(made, "step 1: one CI story is created").toHaveLength(1);
     expect(made[0]?.body, "step 1: it carries the ci-watch marker").toContain("claude-factory ci-watch=");
     const story = gh.bugIssues()[0];
     expect(story?.state, "step 1: the story is open").toBe("open");
+    expect(ciReds(ciWatchFile(runsDir()))[0]?.story, "step 1: the red develop names its story").toBe(story?.number);
     expect(queued(), "step 1: the story is queued").toContain(String(story?.number));
 
     await check(at(t0, 30));

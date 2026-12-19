@@ -24,6 +24,7 @@ let review: any;
 let previewAnswer: any;
 let reviewError: Error | undefined;
 let fixed: number;
+let saveError: Error | undefined;
 let ui: { settled: () => Promise<void> };
 const a = () => ({
   reviewRepoWatcher: async (...args: unknown[]) => {
@@ -37,6 +38,7 @@ const a = () => ({
   },
   saveRepoWatcher: async (...args: unknown[]) => {
     calls.save.push(args);
+    if (saveError) throw saveError;
     return {};
   },
 });
@@ -59,6 +61,7 @@ beforeEach(() => {
   review = { findings: [finding()], by: "rules", costUsd: 0 };
   previewAnswer = preview();
   reviewError = undefined;
+  saveError = undefined;
   fixed = 0;
   root().replaceChildren();
   (document as any).getElementById("toast").textContent = "";
@@ -107,6 +110,21 @@ describe("Check my setup", () => {
     button(root(), "Apply fix")!.click();
     await ui.settled();
     expect((calls.save[0] as unknown[])[4]).toBe("quick tests broke");
+  });
+
+  it.each([
+    ["a late save, which may have been written, reloads", { late: true }, 1],
+    ["a refused save does not reload", { status: 400 }, 0],
+  ])("%s", async (_name, props, reloads) => {
+    saveError = Object.assign(new Error("save failed"), props);
+    const box = draw();
+    await check(box);
+    button(box, "Preview fix")!.click();
+    await dialog();
+    button(root(), "Apply fix")!.click();
+    await ui.settled();
+    expect(fixed).toBe(reloads);
+    expect(toastText()).toBe("save failed");
   });
 
   it("saves nothing when the person cancels", async () => {

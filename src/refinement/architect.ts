@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { KEY_MISSING, KEY_UNREADABLE, NEEDS_TOKEN, NO_RUN_OWNER, TOKEN_MISSING, TOKEN_UNREADABLE, ownsProject } from "../auth/repos.js";
 import { REFINEMENT_SOURCE } from "../auth/run-owner.js";
@@ -7,7 +7,7 @@ import { SIGN_IN_SENTENCES, TOKEN_REFUSED_REASON } from "../engine/guards.js";
 import { isStoppedCancel, isUserBudgetStop, saveRun, type RunSummary } from "../engine/state.js";
 import { INPUT_FILES_MISSING, removeRunPictureCopies } from "../engine/workspace.js";
 import { pictureFiles, picturesText } from "./pictures.js";
-import { flowDir, parseFlow } from "../flow/load.js";
+import { flowDir, IncompleteGenerationError, parseFlow, readFlowText } from "../flow/load.js";
 import { z } from "zod";
 import { REFINE_BRIEF_FLOW, REFINE_ROUND_FLOW } from "../flow/usage.js";
 import type { Scheduler } from "../queue/scheduler.js";
@@ -59,6 +59,20 @@ export interface ArchitectDeps {
   repo: string;
   /** For problems the code built itself from fixed words. */
   log?: (msg: string) => void;
+  /** The folder of the shipped flows; tests set it (default: the built-in flows). */
+  flowsDir?: string;
+}
+
+const FLOWS_BEING_WRITTEN = "the server's flows are being written again; try again in a minute";
+
+/** A shipped flow of the architect. While its folder is being generated the person is asked to try again. */
+function shippedFlow(deps: ArchitectDeps, name: string): ReturnType<typeof parseFlow> {
+  try {
+    return parseFlow(readFlowText(join(deps.flowsDir ?? flowDir("builtin", ""), `${name}.yaml`)));
+  } catch (e) {
+    if (e instanceof IncompleteGenerationError) throw new RefinementError("busy", FLOWS_BEING_WRITTEN); // its message holds a file path
+    throw e;
+  }
 }
 
 export type ArchitectState = "idle" | "queued" | "running" | "paused" | "failed";
@@ -546,7 +560,7 @@ export function askArchitect(deps: ArchitectDeps, actor: Actor, id: string, ask:
   }
 
   if (s.log.length + architectLogRoom(kind) > LOG_LIMIT - 1) throw new RefinementError("limit", "the log of this session is full; it can only be dropped");
-  const parsed = parseFlow(readFileSync(join(flowDir("builtin", ""), `${kind === "brief" ? REFINE_BRIEF_FLOW : REFINE_ROUND_FLOW}.yaml`), "utf8"));
+  const parsed = shippedFlow(deps, kind === "brief" ? REFINE_BRIEF_FLOW : REFINE_ROUND_FLOW);
   const flow = kind === "suggest" || kind === "review" || kind === "ready" || kind === "split" || kind === "understand" ? { ...parsed, limits: { ...parsed.limits, max_cost_usd: SUGGEST_MAX_COST_USD } } : parsed;
   let task: string;
   if (kind === "brief") task = s.idea;

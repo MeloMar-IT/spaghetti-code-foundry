@@ -1,7 +1,7 @@
 // A red base branch: found once from the stopped runs, fixed by one story, and the other stories wait for a new commit.
 // The state is kept by the server in <data>/red-base.json (see docs/DESIGN.md). Pure decisions first, then the check.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { githubKey } from "./auth/repo-url.js";
 import { redactText } from "./credentials/redact.js";
@@ -52,59 +52,84 @@ const MAX_STOP_FILE = 5 * 1024 * 1024;
 export const redFile = (runsDir: string): string => join(dirname(runsDir), "red-base.json");
 
 interface RedFile { version: 1; repos: Record<string, Record<string, RedState>> }
-function readFile(file: string): RedFile {
+const emptyFile = (): RedFile => ({ version: 1, repos: {} });
+
+/** Only a missing file is empty. A read error, broken JSON or another shape or version throws, so nothing is written over it. */
+function readStateFile(file: string): RedFile {
+  let text: string;
   try {
-    const j = JSON.parse(readFileSync(file, "utf8")) as RedFile;
-    if (j && j.version === 1 && j.repos && typeof j.repos === "object") return j;
-  } catch {
-    // a missing or broken file is no state
+    text = readFileSync(file, "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return emptyFile();
+    throw e;
   }
-  return { version: 1, repos: {} };
+  let j: RedFile | null;
+  try {
+    j = JSON.parse(text) as RedFile | null;
+  } catch {
+    // the parser's message quotes the file, so it is not passed on
+    throw new Error("red-base.json is not valid JSON");
+  }
+  const isMap = (x: unknown): boolean => typeof x === "object" && x !== null && !Array.isArray(x);
+  // every repository entry must be a map: an array would take the branch property in memory and lose it when saved
+  if (!j || j.version !== 1 || !isMap(j.repos) || !Object.values(j.repos).every(isMap)) throw new Error("red-base.json is not a state file of version 1");
+  return j;
 }
 
-export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string }
+/** For the readers that never throw: an unreadable file is no state. */
+function readFileOrNone(file: string): RedFile {
+  try {
+    return readStateFile(file);
+  } catch {
+    return emptyFile();
+  }
+}
+
+export interface LiveRed { repo: string; branch: string; commit: string; since: string; problem?: string; fix?: number }
 
 /** A state that `liveReds` lists: not cleared, with a commit, a list of failing tests and a valid time. */
 const isLive = (s: RedState | null | undefined): s is RedState => !!s && !s.cleared && typeof s.commit === "string" && Array.isArray(s.failing) && !Number.isNaN(Date.parse(s.since));
 
 /** Every stored state that is red now (not cleared). A missing file has none; a file that cannot be read throws: then nothing is known. */
 export function liveReds(file: string): LiveRed[] {
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw e;
-  }
-  const j = JSON.parse(text) as RedFile;
-  if (!j || j.version !== 1 || !j.repos || typeof j.repos !== "object") throw new Error("red-base.json is not a state file of version 1");
+  const j = readStateFile(file);
   return Object.entries(j.repos).flatMap(([repo, branches]) => Object.entries(branches ?? {}).flatMap(([branch, s]) =>
-    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}) }] : []));
+    isLive(s) ? [{ repo: repo.split("/").slice(-2).join("/"), branch, commit: s.commit, since: s.since, ...(typeof s.problem === "string" && s.problem ? { problem: s.problem } : {}), ...(s.fix && Number.isInteger(s.fix.issue) && s.fix.issue > 0 ? { fix: s.fix.issue } : {}) }] : []));
 }
 
 /** A stored state that is not cleared and that `liveReds` does not list (a damaged entry) cannot say the branch is green. A valid red state can. */
 export function redUnsure(file: string, repo: string, branch: string): boolean {
-  const s: RedState | null | undefined = readFile(file).repos[githubKey(repo)]?.[branch];
+  const s: RedState | null | undefined = readFileOrNone(file).repos[githubKey(repo)]?.[branch];
   return s !== undefined && !s?.cleared && !isLive(s);
 }
 
 /** The base branch the state of a repository is kept for, red or not. */
-export const redBranchOf = (file: string, repo: string): string | undefined => Object.keys(readFile(file).repos[githubKey(repo)] ?? {})[0];
+export const redBranchOf = (file: string, repo: string): string | undefined => Object.keys(readFileOrNone(file).repos[githubKey(repo)] ?? {})[0];
 
-/** The stored state of one repository and branch; never throws. */
-export function readRed(file: string, repo: string, branch: string): RedState | undefined {
-  const s = readFile(file).repos[githubKey(repo)]?.[branch];
+function entryOf(f: RedFile, repo: string, branch: string): RedState | undefined {
+  const s = f.repos[githubKey(repo)]?.[branch];
   return s && typeof s === "object" && typeof s.commit === "string" && Array.isArray(s.failing) ? s : undefined;
 }
 
-/** Reads, changes and renames in one synchronous block, so two repositories cannot lose each other's update. */
+/** The stored state of one repository and branch; never throws. */
+export const readRed = (file: string, repo: string, branch: string): RedState | undefined => entryOf(readFileOrNone(file), repo, branch);
+
+/**
+ * Reads, changes and renames in one synchronous block, so two repositories cannot lose each other's update.
+ * A file that exists but cannot be read throws, and nothing is written.
+ */
 export function writeRed(file: string, repo: string, branch: string, s: RedState): void {
-  const f = readFile(file);
+  const f = readStateFile(file);
   const key = githubKey(repo);
   (f.repos[key] ??= {})[branch] = s;
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(f), { mode: 0o600 });
-  renameSync(tmp, file);
+  try {
+    writeFileSync(tmp, JSON.stringify(f), { mode: 0o600 });
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 // ---- reading runs
@@ -323,11 +348,14 @@ function limit<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, timer]).finally(() => clearTimeout(t));
 }
 
-/** Runs in one chain per repository and branch (see inOrder). Makes no GitHub call without new evidence or a live state. */
+/**
+ * Runs in one chain per repository and branch (see inOrder). Makes no GitHub call without new evidence or a live state.
+ * A state file that cannot be read stops the check (it rejects).
+ */
 export async function checkRed(o: RedCheck): Promise<RedResult | undefined> {
   const now = o.now ?? (() => new Date().toISOString());
   o.alive();
-  let cur = readRed(o.file, o.repo, o.branch);
+  let cur = entryOf(readStateFile(o.file), o.repo, o.branch);
   const live = !!cur && !cur.cleared;
   if (!live && !newEvidence(cur, o.stops).length) return cur ? { state: cur, held: false } : undefined;
   let head: string;

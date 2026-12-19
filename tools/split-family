@@ -34,7 +34,19 @@ const repo = process.env.FACTORY_VAR_GITHUB_REPO;
 const issueArg = process.env.FACTORY_VAR_ISSUE;
 // The open list carries whole bodies: 1000 issues can be far past Node's default 1 MiB buffer, so it is raised.
 const MAX_BUFFER = 256 * 1024 * 1024;
-const gh = (args, input) => execFileSync(process.env.FACTORY_GH_BIN || "gh", args, { encoding: "utf8", input, maxBuffer: MAX_BUFFER, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] }).trim();
+// Every gh call has a time limit (FACTORY_GH_TIMEOUT_MS, 1 ms to 1 hour, default 120 s); a call that does not answer is killed.
+const GH_TIMEOUT_MS = (() => {
+  const v = Number(process.env.FACTORY_GH_TIMEOUT_MS);
+  return Number.isInteger(v) && v > 0 && v <= 3_600_000 ? v : 120_000;
+})();
+const gh = (args, input) => {
+  try {
+    return execFileSync(process.env.FACTORY_GH_BIN || "gh", args, { encoding: "utf8", input, maxBuffer: MAX_BUFFER, timeout: GH_TIMEOUT_MS, killSignal: "SIGKILL", stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] }).trim();
+  } catch (e) {
+    if (e?.code === "ETIMEDOUT") throw new Error(`gh ${args.slice(0, 2).join(" ")} did not answer within ${GH_TIMEOUT_MS / 1000} s`, { cause: e });
+    throw e;
+  }
+};
 // Every story call goes through the story store (dist/stories/store.js), on this runner and its limits.
 let storeForTool;
 let isStoryRepoName;

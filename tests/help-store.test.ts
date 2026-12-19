@@ -37,7 +37,11 @@ import {
   listConversations,
   restoreConversation,
   retryTurn,
+  holdSpend,
+  readHolds,
+  readUsage,
   settleInterrupted,
+  settleSpend,
   sweepHelp,
   isFiled,
   releaseFiling,
@@ -45,6 +49,10 @@ import {
   type Turn,
 } from "../src/help/store.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+
+// test-budget: run alone on a loaded machine (load average 30-70) the file takes about 37 s, of which about 20 s are the tests
+// (each test writes and locks real files in a temporary folder) and the rest is transforming the imports. Splitting it would
+// repeat the same setup in each part, so the file keeps its size and the budget is exceeded.
 
 const ANN = "11111111-1111-4111-8111-111111111111";
 const BOB = "22222222-2222-4222-8222-222222222222";
@@ -303,6 +311,25 @@ describe("a turn that fails or is interrupted", () => {
     expect(raw()).toBe(before);
     expect(settleInterrupted(new Set(), at)).toBe(1);
     expect(retryTurn(ANN, one.conversation.id, at).conversation.messages).toHaveLength(2);
+  });
+
+  it("charges a hold left behind on the day of the recovery, also across midnight, and keeps a live one", () => {
+    const left = "33333333-3333-4333-8333-333333333333";
+    const live = "44444444-4444-4444-8444-444444444444";
+    // started yesterday, recovered today: its call may have spent after midnight
+    holdSpend(ANN, left, 0.5, { now: () => new Date(t - DAY) });
+    holdSpend(BOB, live, 0.25, at);
+    expect(settleInterrupted(new Set([live]), at)).toBe(0);
+    expect(readUsage()).toMatchObject([{ day: new Date(t).toISOString().slice(0, 10), owner: ANN, costUsd: 0.5 }]);
+    expect(readHolds()).toMatchObject([{ owner: BOB, message: live, usd: 0.25 }]);
+  });
+
+  it("adds the usage of a hold once, also when it is settled again", () => {
+    const hold = holdSpend(ANN, "33333333-3333-4333-8333-333333333333", 0.5, at);
+    settleSpend(hold, ANN, { costUsd: 0.2, inputTokens: 7 }, at);
+    settleSpend(hold, ANN, { costUsd: 0.2, inputTokens: 7 }, at);
+    expect(readUsage()).toMatchObject([{ costUsd: 0.2, inputTokens: 7 }]);
+    expect(readHolds()).toEqual([]);
   });
 
   it("goes on with a new question after a failure, and has a plain sentence for every reason", () => {

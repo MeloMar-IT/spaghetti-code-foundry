@@ -3,6 +3,7 @@ import type { ServerResponse } from "node:http";
 import { join } from "node:path";
 import { stepLogFile } from "../engine/execute.js";
 import { isCantReachGitHub } from "../errors.js";
+import { askedFor, readHeal, type HealEntry } from "../help/self-heal.js";
 import { buildHistory, runProgress, runTiming, withWaitLeft, type DurationHistory } from "../estimate.js";
 import { answerRoom, isUserBudgetStop, type RunSummary } from "../engine/state.js";
 import { issueRank, issueRecord } from "../issue-record.js";
@@ -46,7 +47,7 @@ export function areaWait(run: RunSummary): { runId: string; areas: string } | un
 const DEVELOP_WAIT_FRESH_MS = 90_000;
 
 /**
- * The run waits in merge_develop / merge_back for the `@develop` lock: area-lock writes <run dir>/area-wait.json
+ * The run waits in wait_develop / wait_back (older runs: merge_develop / merge_back) for the `@develop` lock: area-lock writes <run dir>/area-wait.json
  * while it waits (who holds it, that run's issue, since when). Never throws.
  */
 export function developWait(run: RunSummary, now = Date.now()): AreaWait | undefined {
@@ -195,6 +196,8 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
   const waitLeft = waitLeftFor(ctx);
   const isRetired = retiredCheck();
   const budgetOf = (id?: string) => (id ? ctx.scheduler.userDailyBudget(id) : undefined);
+  /** The record of self-healing, read once, and only when a failed run asks for it. */
+  let healed: HealEntry[] | undefined;
   return (run) => {
     const v = run.vars ?? {};
     const queued = pending.find((p) => p.runId === run.runId);
@@ -229,6 +232,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
       areaWait: areaWait(run) ?? developWait(run),
       forUser,
       retired: isRetired(run),
+      asked: run.status === "failed" ? askedFor((healed ??= readHeal()), run) : undefined,
     });
     // A closed issue whose run is still busy: the watcher's record says so.
     if (queued || run.status === "running" || run.status === "waiting") {
@@ -254,7 +258,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
     let picked = hold?.next ?? rec;
     // The run's own facts about a failure stay when a watcher hold is shown instead.
     if (picked !== rec && picked.kind === "failed" && rec.kind === "failed") {
-      picked = { ...picked, ...(rec.issueClosed ? { issueClosed: true as const } : {}), ...(rec.splitMade ? { splitMade: rec.splitMade } : {}) };
+      picked = { ...picked, ...(rec.issueClosed ? { issueClosed: true as const } : {}), ...(rec.splitMade ? { splitMade: rec.splitMade } : {}), ...(rec.asked ? { asked: rec.asked } : {}) };
     }
     const out = waitLeft(rec.retired && !picked.retired ? (RETIRED_REPLACES.has(picked.kind) && RETIRED_REPLACES.has(rec.kind) ? rec : { ...picked, retired: true as const }) : picked);
     if (out.kind === "done" || out.kind === "superseded") return out;

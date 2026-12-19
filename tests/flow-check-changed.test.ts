@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { changedFiles, flowFilesToCheck, MAX_SHOWN, runFlowCheck } from "../src/flow/check-changed.js";
+import { changedFiles, flowFilesToCheck, generateFlows, MAX_SHOWN, runFlowCheck } from "../src/flow/check-changed.js";
 
 const ENV = { FACTORY_VAR_DEVELOP_BRANCH: "develop" };
 const flow = (extra: string[] = []) =>
@@ -195,5 +195,16 @@ describe("runFlowCheck", () => {
       expect(r.lines).toContain(`  flows/demo.yaml: nothing reaches step "lost", so it never runs`);
       expect(r.lines.some((l) => l.startsWith("  flows/broken.yaml: not a valid flow"))).toBe(true);
     });
+  });
+
+});
+
+describe("generateFlows", () => {
+  it("runs this checkout's own generator with everything it needs", () => {
+    let generated: string[] = [];
+    generateFlows(process.cwd(), (_, names) => {
+      generated = names;
+    });
+    expect(generated).toContain("issue-gitflow.yaml");
   });
 });

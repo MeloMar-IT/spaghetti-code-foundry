@@ -26,6 +26,7 @@ import {
   type ContainerClient,
   type StepContainer,
 } from "../src/containers/run-steps.js";
+import { explainError, matchesRule } from "../src/errors.js";
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), "scf-steps-")));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -304,7 +305,7 @@ describe("containerRunRefusal", () => {
 });
 
 /** A container service of one run, answered from memory. */
-function fakeService(over: { state?: "absent" | "running"; startFails?: boolean | string; startLosesAnswer?: boolean; ready?: string | null; readyLateMs?: number; stopFails?: boolean; statusThrows?: boolean; onStart?: () => Promise<void> } = {}) {
+function fakeService(over: { state?: "absent" | "running"; startFails?: boolean | string; startLosesAnswer?: boolean | string; ready?: string | null; readyLateMs?: number; stopFails?: boolean; statusThrows?: boolean; onStart?: () => Promise<void> } = {}) {
   const calls: string[] = [];
   const requests: ContainerRequest[] = [];
   const runDirRef: { dir?: string } = {};
@@ -327,7 +328,7 @@ function fakeService(over: { state?: "absent" | "running"; startFails?: boolean 
         if (over.onStart) await over.onStart();
         if (o?.signal?.aborted) throw new Error("The request to the container service was cancelled.");
         if (over.startFails) return { ok: false, error: typeof over.startFails === "string" ? over.startFails : "docker failed: no image" };
-        if (over.startLosesAnswer) throw new Error("The container service did not answer in time.");
+        if (over.startLosesAnswer) throw new Error(typeof over.startLosesAnswer === "string" ? over.startLosesAnswer : "The container service did not answer in time.");
         // the runner writes `ready` when it starts: `readyLateMs` puts that after the answer of the start, as a real container does
         const write = (): void => {
           if (over.ready !== null && runDirRef.dir) writeFileSync(join(runDirRef.dir, "container", "results", "ready"), over.ready ?? '{"protocol":3}');
@@ -466,6 +467,16 @@ describe("startRunContainer", () => {
     const { runDir } = makeRun();
     const svc = fakeService({ startLosesAnswer: true });
     await expect(start(runDir, svc).done).rejects.toThrow(/did not answer in time/);
+    expect(svc.isPresent()).toBe(false);
+  });
+
+  it.each(["The container service did not answer in time.", "The container service closed the connection."])("explains a start that lost its connection as the service not running (#1610): %s", async (text) => {
+    const { runDir } = makeRun();
+    const svc = fakeService({ startLosesAnswer: text });
+    const reason = await start(runDir, svc).done.then(() => "", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+    expect(reason).toContain(`the run container could not be started: ${text}`);
+    expect(explainError(reason).why).toBe("the run container service is not running");
+    expect(matchesRule(reason)).toBe(true);
     expect(svc.isPresent()).toBe(false);
   });
 

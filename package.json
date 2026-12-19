@@ -28,6 +28,7 @@
   "files": [
     "dist",
     "flows",
+    "!flows/.generation-lock-*",
     "ui",
     "blocks",
     "skills",
@@ -42,6 +43,8 @@
   ],
   "scripts": {
     "flows": "node scripts/build-flows.mjs",
+    "prepack": "node scripts/flow-output.mjs prepack",
+    "postpack": "node scripts/flow-output.mjs postpack",
     "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js dist/factory.js tools/agent-bin/security",
     "dev": "tsx src/cli.ts",
     "typecheck": "tsc --noEmit -p tsconfig.build.json",

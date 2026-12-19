@@ -1,13 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { listRunIds, loadRun, type RunSummary } from "../engine/state.js";
+import { listAllRunIds, listRunIds, loadRun, runsArchiveIn, type RunSummary } from "../engine/state.js";
 import { factoryHome } from "../flow/load.js";
 import { jobState, installJob as installTimer, uninstallJob as uninstallTimer } from "../platform/linux-services.js";
 import { hasPart, requirePart, setupName, setupOf } from "../platform/setup.js";
 import { loadAgent, macHost, sleepSync, unloadAgent, type ServiceHost } from "../service.js";
 import { advise, type Advice } from "./advise.js";
 import { collect } from "./collect.js";
+import { compareModels, comparisonLines, parseSince } from "./compare.js";
 import { askClaude, isStale, loadReference, modelOf, refresh, saveReference, type Ask } from "./reference.js";
 import { loadOverrides, overridesPath, saveOverrides } from "./overrides.js";
 import { report } from "./report.js";
@@ -20,6 +21,7 @@ const JOB = { name: "analyst", everySec: EVERY_HOURS * 3600 };
 
 export const ANALYST_USAGE = `usage: scf analyst run [--no-web]   Write a new report now (--no-web: do not look up published figures)
        scf analyst report            Print the last report
+       scf analyst compare [--since YYYY-MM-DD] [--json]   Compare how steps did per model (numbers only)
        scf analyst install           Run it every ${EVERY_HOURS} hours as its own macOS login agent or systemd timer
        scf analyst uninstall         Remove it
        scf analyst status            Say whether it is installed and when the last report was written
@@ -130,14 +132,48 @@ function loadRuns(): RunSummary[] {
   });
 }
 
+/** Every run there is, for reading only: the main and workspace runs folders, then runs-archive. */
+function loadAllRuns(runsDir: string): { runs: RunSummary[]; unreadable: number } {
+  const archive = runsArchiveIn(runsDir);
+  const ids = new Set([...listAllRunIds(runsDir).map((e) => e.id), ...(archive ? listRunIds(archive) : [])]);
+  const runs: RunSummary[] = [];
+  let unreadable = 0;
+  for (const id of ids) {
+    try {
+      const r: unknown = loadRun(runsDir, id);
+      if (typeof r === "object" && r !== null) runs.push(r as RunSummary);
+      else if (r !== undefined) unreadable++;
+    } catch {
+      unreadable++; // broken, or being written
+    }
+  }
+  return { runs, unreadable };
+}
+
+function compare(o: { since?: string; json?: boolean }, out: (line: string) => void): number {
+  const now = new Date();
+  let since: string;
+  try {
+    since = parseSince(o.since, now);
+  } catch (e) {
+    throw new Error(`${(e as Error).message}\n${ANALYST_USAGE}`, { cause: e });
+  }
+  const { runs, unreadable } = loadAllRuns(join(dataDir(), "runs"));
+  const comparison = compareModels(runs, { since, now, unreadable });
+  if (o.json) out(JSON.stringify(comparison, null, 2));
+  else for (const line of comparisonLines(comparison)) out(line);
+  return 0;
+}
+
 /**
  * `scf analyst …`. Reads run files and writes only in <data folder>/analyst; it changes no flow file and
  * no setting. With self-tuning on, what it writes there (`overrides.json`) changes the model or effort
  * agent steps run on: the engine reads that file at the start of every agent step.
  */
-export async function analystCommand(positionals: string[], o: { cliPath: string; noWeb?: boolean }, out: (line: string) => void): Promise<number> {
+export async function analystCommand(positionals: string[], o: { cliPath: string; noWeb?: boolean; since?: string; json?: boolean }, out: (line: string) => void): Promise<number> {
   const [sub = "status", ...rest] = positionals;
   const tuningFile = join(analystDir(), "tuning.json");
+  if (sub !== "compare" && (o.since !== undefined || o.json)) throw new Error(ANALYST_USAGE);
   if (sub === "auto" && rest.length === 1 && (rest[0] === "on" || rest[0] === "off")) {
     saveTuning(tuningFile, { ...loadTuning(tuningFile), auto: rest[0] === "on" });
     out(rest[0] === "on" ? "self-tuning is on: the analyst changes models and efforts by itself, one trial per flow at a time" : "self-tuning is off: the analyst only advises; what it set stays until `scf analyst reset`");
@@ -158,6 +194,8 @@ export async function analystCommand(positionals: string[], o: { cliPath: string
       if (!existsSync(reportFile)) throw new Error("no report yet; run `scf analyst run`");
       out(readFileSync(reportFile, "utf8"));
       return 0;
+    case "compare":
+      return compare(o, out);
     case "install":
       out(installAnalyst(o.cliPath));
       return 0;

@@ -225,8 +225,33 @@ describe("readAllSonarFindings", () => {
     if (!r.ok) return;
     expect(r.findings[0]).toEqual({ key: both.key, severity: "Blocker", rule: "ts:S1", path: "proj:src/a.ts", line: 3, message: "a message", security: false });
     expect(r.findings.map((f) => f.key)).toEqual([both, ...high, ...later, ...medium, ...low].map((i) => i.key));
-    expect(searched()).toEqual([listUrl(1), listUrl(2), listUrl(3)]);
+    // then the keys of the Info findings, for the release hold (#1536): they are not listed
+    expect(searched()).toEqual([listUrl(1), listUrl(2), listUrl(3), listUrl(1, "impactSeverities=INFO")]);
     expect(fake.requests.every((q) => q.method === "GET")).toBe(true);
+    expect(r.infoKeys).toBeUndefined();
+  });
+  it("gives the keys of the Info findings beside the list, so a later High with the same key is not new (#1536)", async () => {
+    const info = issue("INFO");
+    fake.findings.INFO = { issues: [info] };
+    fake.findings.HIGH = { issues: [issue("HIGH")] };
+    const r = await read();
+    expect(r.ok && r.findings.map((f) => f.severity)).toEqual(["High"]);
+    expect(r.ok && r.infoKeys).toEqual([info.key]);
+  });
+  it("keeps the list when the Info keys cannot be read, and says they are missing (#1536)", async () => {
+    fake.set(listUrl(1, "impactSeverities=INFO"), { status: 500 });
+    fake.findings.HIGH = { issues: [issue("HIGH")] };
+    const r = await read();
+    expect(r.ok && r.findings).toHaveLength(1);
+    expect(r.ok && r.infoMissing).toBe(true);
+  });
+  it("says the Info keys are missing when their total changes between pages (#1536)", async () => {
+    const first = many(500, "INFO");
+    fake.set(listUrl(1, "impactSeverities=INFO"), answer(501, first));
+    fake.set(listUrl(2, "impactSeverities=INFO"), answer(500, first.slice(0, 1)));
+    const r = await read();
+    expect(r.ok && r.infoMissing).toBe(true);
+    expect(r.ok && r.infoKeys).toBeUndefined();
   });
   it("marks a finding of type VULNERABILITY or SECURITY_HOTSPOT, or with a security impact, as a security finding", async () => {
     const vuln = issue("HIGH", { type: "VULNERABILITY" });
@@ -251,7 +276,7 @@ describe("readAllSonarFindings", () => {
     fake.findings.HIGH = { issues: [issue("x", { impacts: undefined, severity: "CRITICAL" })] };
     const r = await read();
     expect(r.ok && r.findings.map((f) => f.severity)).toEqual(["High"]);
-    expect(searched()).toEqual([listUrl(1), listUrl(1, "severities=BLOCKER,CRITICAL,MAJOR,MINOR")]);
+    expect(searched()).toEqual([listUrl(1), listUrl(1, "severities=BLOCKER,CRITICAL,MAJOR,MINOR"), listUrl(1, "severities=INFO")]);
   });
   it("lists a key that is on two pages once, and counts it toward the total once", async () => {
     const first = many(500, "HIGH");

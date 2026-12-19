@@ -3,9 +3,9 @@ import { appendFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { setupOf } from "../platform/setup.js";
-import { KeyError, KeyWriteUnconfirmed, type KeyErrorCode } from "./key-error.js";
+import { KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, type KeyErrorCode } from "./key-error.js";
 
-export { KeyError, KeyWriteUnconfirmed, type KeyErrorCode };
+export { KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, type KeyErrorCode };
 
 /**
  * The encrypted file backend (secret-file.ts). It registers itself when that module is loaded, so this module does not
@@ -199,14 +199,15 @@ export async function securityAsync(args: string[], opts: SecurityOptions = {}):
 
 /**
  * Runs the tool. `detached` gives it no controlling terminal, so a password prompt reads stdin.
- * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set.
+ * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set. After the
+ * time limit the tool is killed (SIGKILL), so one that ignores SIGTERM cannot hang the call.
  */
 export function security(args: string[], input?: string, opts: SecurityOptions = {}): SecurityResult {
   const { bin, full } = prepareCall(args);
   if (testBackend?.bin === bin) return testBackend.run(full, input);
   spawnObserver?.(bin);
   // `detached` is honoured by spawnSync but missing from its type
-  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
+  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, killSignal: "SIGKILL", ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
   const r = spawnSync(bin, full, options);
   if (r.error) throw cannotRun((r.error as NodeJS.ErrnoException).code ?? "error");
   return r;
@@ -261,10 +262,22 @@ function writeItem(service: string, account: string, value: string, problem: str
   if (r.status !== 0) throw new KeyError("failed", problem);
 }
 
-/** True when an item was removed, false when there was none. */
+/**
+ * True when an item was removed, false when there was none.
+ * Throws `KeyRemoveUnconfirmed` when the item may be gone but the tool did not say so.
+ */
 function removeItem(service: string, account: string, problem: string): boolean {
   if (secretBackend() === "file") return fileBackend().remove(service, account);
-  const r = security(["delete-generic-password", "-s", service, "-a", account]);
+  let r: SecurityResult;
+  try {
+    r = security(["delete-generic-password", "-s", service, "-a", account]);
+  } catch (e) {
+    // the tool did not finish (for example a timeout): the item may be gone
+    if (e instanceof KeyError && e.code === "failed") throw new KeyRemoveUnconfirmed(e.message);
+    throw e;
+  }
+  // no exit code (the tool was ended by a signal) may mean the item was removed: unconfirmed, not refused
+  if (r.status === null) throw new KeyRemoveUnconfirmed(problem);
   if (r.status === NOT_FOUND) return false;
   if (r.status !== 0) throw new KeyError("failed", problem);
   return true;

@@ -4,15 +4,16 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { ciReds as readCiReds, type CiRed } from "../src/ci-watch.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
-import { branchRed, keepUnknownReds, knownReds, mergeKeepingUnknown, RED_SOON_MS, redFixBlocked } from "../src/monitor/branch-red.js";
+import { branchRed, keepUnknownReds, knownReds, mergeKeepingUnknown, RED_SOON_MS, redFixBlocked, type RedUnsure } from "../src/monitor/branch-red.js";
 import { mergeFindings } from "../src/monitor/findings.js";
 import { checkFixes } from "../src/monitor/fix.js";
 import type { DetectorInput } from "../src/monitor/detectors.js";
+import { redBranchSources } from "../src/monitor/incident-check.js";
 import { RED_FOR_MS } from "../src/monitor/incidents.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { buildStory } from "../src/monitor/story.js";
 import type { Finding } from "../src/monitor/findings.js";
-import { liveReds, NO_STORY_AUTONOMY, writeRed, type LiveRed, type RedState } from "../src/red-base.js";
+import { liveReds, NO_STORY_AUTONOMY, redFile, writeRed, type LiveRed, type RedState } from "../src/red-base.js";
 
 const NOW = new Date("2026-10-01T12:00:00Z");
 const MIN = 60_000;
@@ -283,6 +284,26 @@ describe("red-fix-blocked", () => {
     const merged = mergeKeepingUnknown(stored, blocked(retried), retried, later);
     expect([...merged.unknown]).toEqual([]);
     expect(checkFixes(merged.findings, { target: "acme/app", now: later, waitDays: 7, worked: 60 * MIN, unknown: merged.unknown }).events).toMatchObject([{ event: "fixed" }]);
+
+    // The same with the production readers and `unsure` callback over a real state file.
+    const dir = mkdtempSync(join(tmpdir(), "rfu-"));
+    try {
+      const runsDir = join(dir, "runs");
+      const sources = redBranchSources(runsDir, () => new Set(["acme/app"]));
+      const state: RedState = { branch: "develop", commit: SHA, failing: ["a"], assertions: [], since: ago(45), held: true };
+      const check = () => {
+        const real = { baseReds: sources.baseReds!(), ciReds: [], unsure: (...a: Parameters<RedUnsure>) => sources.redUnsure!(...a, later) };
+        const next = mergeKeepingUnknown(stored, blocked(real), real, later);
+        const events = checkFixes(next.findings, { target: "acme/app", now: later, waitDays: 7, worked: 60 * MIN, unknown: next.unknown }).events;
+        return { unknown: [...next.unknown], events };
+      };
+      writeRed(redFile(runsDir), "acme/app", "develop", state);
+      expect(check()).toMatchObject({ unknown: [], events: [{ event: "fixed" }] });
+      writeRed(redFile(runsDir), "acme/app", "develop", { ...state, failing: "a" as never });
+      expect(check()).toEqual({ unknown: ["red-fix-blocked|acme/app|develop"], events: [] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("has a story template", () => {

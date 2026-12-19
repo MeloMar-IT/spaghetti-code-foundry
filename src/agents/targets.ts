@@ -1,18 +1,9 @@
 import type { Config, ProviderConfig } from "../config.js";
 import { loadFlow } from "../flow/load.js";
 import { AGENTS, AGENT_ROLES, type ClaudeStep, type Flow } from "../flow/schema.js";
+import { roleOverride, type Agent, type RoleSpecs } from "./role-target.js";
 
-export type Agent = (typeof AGENTS)[number];
-export type AgentRole = (typeof AGENT_ROLES)[number];
-
-/** The model specs set for the roles (`roles` in config.yaml). A role that is not set has no entry. */
-export interface RoleSpecs {
-  coder?: string;
-  reviewer?: string;
-}
-
-/** The agent of a role that is not set; a role without one follows the flow. */
-export const DEFAULT_ROLE_AGENTS: Readonly<Partial<Record<AgentRole, Agent>>> = { reviewer: "codex" };
+export { DEFAULT_ROLE_AGENTS, type Agent, type AgentRole, type RoleSpecs } from "./role-target.js";
 
 /** The roles that apply to a repository: its own entry, then the Foundry setting, one role at a time. */
 export function roleSpecs(config: Pick<Config, "roles">, githubRepo?: string): RoleSpecs {
@@ -60,10 +51,12 @@ export interface ModelSpec {
   agent?: Agent;
   provider?: string;
   model?: string;
+  /** A read-only call through the provider's API, without an agent program (#1628). */
+  via?: "api";
 }
 
 /**
- * "sonnet" · "codex" · "codex:gpt-5" · "ollama:qwen3-coder:30b" · "codex:ollama:gpt-oss:20b".
+ * "sonnet" · "codex" · "codex:gpt-5" · "ollama:qwen3-coder:30b" · "codex:ollama:gpt-oss:20b" · "api:openai:gpt-5".
  * Leading tokens that name an agent, then a provider, are peeled off; the rest is the model
  * (local model names may contain colons).
  */
@@ -71,7 +64,10 @@ export function parseSpec(spec: string | undefined, providerNames: string[]): Mo
   if (!spec?.trim()) return {};
   const parts = spec.trim().split(":");
   const out: ModelSpec = {};
-  if ((AGENTS as readonly string[]).includes(parts[0]!)) out.agent = parts.shift() as Agent;
+  if (parts[0] === "api") {
+    out.via = "api";
+    parts.shift();
+  } else if ((AGENTS as readonly string[]).includes(parts[0]!)) out.agent = parts.shift() as Agent;
   if (parts.length && providerNames.includes(parts[0]!)) out.provider = parts.shift();
   if (parts.length && parts.join(":")) out.model = parts.join(":");
   return out;
@@ -90,10 +86,38 @@ export interface Target {
   free: boolean;
   /** Human-readable, e.g. "codex:openai:gpt-5". */
   label: string;
+  /** Set for an `api:` target: no Claude Code or Codex runs. `agent` then only names the provider's family. */
+  via?: "api";
+}
+
+/** The `api:` target of a spec: only the anthropic and openai kinds, always with a model. The step's agent and provider do not apply. */
+function apiTarget(spec: ModelSpec, config: Config): Target {
+  const all = providers(config);
+  const name = spec.provider;
+  const provider = name ? all[name] : undefined;
+  if (!name || !provider) throw new Error(`an api: model needs a known provider, e.g. api:anthropic:<model> or api:openai:<model> (known: ${Object.keys(all).join(", ")})`);
+  if (provider.kind !== "anthropic" && provider.kind !== "openai") throw new Error(`the API can only be used with an anthropic or openai provider, not ${name} (${provider.kind})`);
+  const model = spec.model ?? provider.default_model;
+  if (!model) throw new Error(`api:${name} has no default_model: name a model, e.g. api:${name}:<model>`);
+  const agent: Agent = provider.kind === "openai" ? "codex" : "claude";
+  return { agent, providerName: name, provider, model, free: false, label: `api:${name}:${model}`, via: "api" };
+}
+
+const API_PROVIDER_NAMES: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI" };
+
+/** The name of a provider as a person reads it: "Anthropic", "OpenAI", else the name in config.yaml. */
+export function apiProviderName(providerName: string): string {
+  return Object.hasOwn(API_PROVIDER_NAMES, providerName) ? API_PROVIDER_NAMES[providerName]! : providerName;
+}
+
+/** The variable of the server's environment that holds the key of an `api:` target. */
+export function apiKeyVariable(t: Pick<Target, "provider">): string {
+  return t.provider.api_key_env ?? (t.provider.kind === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY");
 }
 
 /** Turn a spec into a runnable target, filling in the agent's default provider. */
 export function toTarget(spec: ModelSpec, config: Config, overrides: { agent?: Agent; provider?: string } = {}): Target {
+  if (spec.via === "api") return apiTarget(spec, config);
   const all = providers(config);
   const agent = overrides.agent ?? spec.agent ?? "claude";
   const providerName = overrides.provider ?? spec.provider ?? (agent === "codex" ? "openai" : "anthropic");
@@ -160,7 +184,8 @@ export function stepRule(step: ClaudeStep, flow: Flow, config: Config, visit: nu
   const agentOf = () => {
     if (own === null) {
       try {
-        own = ownTarget(step, flow, config, roles).agent;
+        const t = ownTarget(step, flow, config, roles);
+        own = t.via ? undefined : t.agent; // a rule for an agent does not reroute an API call
       } catch {
         own = undefined; // the step's own error is reported when it runs
       }
@@ -213,15 +238,11 @@ export function resolveTarget(step: ClaudeStep, flow: Flow, config: Config, visi
 
 /** The target of a step without the router: step.model → flow defaults.model → config.default_model, with explicit agent/provider fields (step, then flow) on top. */
 export function ownTarget(step: ClaudeStep, flow: Flow, config: Config, roles: RoleSpecs = roleSpecs(config)): Target {
+  // The role as the explicit field a saved run holds (#1422), so both give the same target. A role that is not set
+  // becomes the default agent, so a `default_model` of that agent keeps counting.
+  const pin = roleOverride(step, flow.defaults, roles);
+  if (pin) return ownTarget({ ...step, ...pin, provider: step.provider || undefined }, flow, config, roles);
   const d = flow.defaults;
-  const role = step.agent_role ?? d.agent_role;
-  if (role && !step.model && !step.agent && !d.agent && !d.provider && !specOf(d.model, config).agent) {
-    const spec = roles[role];
-    if (spec && !step.provider) return toTarget(specOf(spec, config), config);
-    // not set: as a step that names the default agent, so a `default_model` of that agent keeps counting
-    const agent = DEFAULT_ROLE_AGENTS[role];
-    if (agent) return ownTarget({ ...step, agent }, flow, config, roles);
-  }
   if (step.model) {
     const spec = specOf(step.model, config);
     return toTarget(spec, config, { agent: step.agent ?? (spec.agent ? undefined : d.agent), provider: step.provider });
@@ -304,7 +325,7 @@ export function needsClaudeSignIn(flow: Flow, config: Config, repo: string, load
           routerRisks(config).some((risk) => {
             try {
               const t = resolveTarget(step, flow, config, visit, roles, risk);
-              return t.agent === "claude" && t.provider.kind === "anthropic";
+              return !t.via && t.agent === "claude" && t.provider.kind === "anthropic";
             } catch {
               return false; // a broken spec of one rule must not hide another target
             }

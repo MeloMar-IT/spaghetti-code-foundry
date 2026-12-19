@@ -1,5 +1,5 @@
 import { api, configVersion } from "./api.js";
-import { confirmDialog, fieldFor, h, markInvalid, mount, toast } from "./dom.js";
+import { confirmDialog, fieldFor, h, markInvalid, mount, saveToast, unconfirmedWarning, toast } from "./dom.js";
 import { describedSections, generatedSection, hintFor, hinted, startupSection } from "./admin-sections.js";
 import { skillsSection } from "./settings-skills.js";
 import { check, field as f, input, lockReadOnly } from "./fields.js";
@@ -12,7 +12,8 @@ import { mailPanel } from "./mail-panel.js";
 import { sonarPanel } from "./sonar-panel.js";
 import { pluginsPanel } from "./admin-plugins.js";
 import { pluginSettingCards } from "./plugins.js";
-import { loadingState } from "./states.js";
+import { errorState, explainError, loadingState } from "./states.js";
+import { reasonField, renderConfigChanges } from "./setting-backups.js";
 import { refreshSharing } from "./metrics-sharing.js";
 import { settingsPage } from "./templates.js";
 
@@ -156,6 +157,22 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   // Only a server that has the restart route gets the poller: the box follows the runs, another admin and the restart itself.
   if (restart && Array.isArray(restart.needed)) poll = poller({ load: () => api.restartState().catch(() => null), draw: drawRestart, every: 5000 });
   const saveNote = h("span", { class: "status", role: "status" });
+  const why = reasonField();
+  const changesBox = h("div", { class: "card mb-14" });
+  // after an undo the whole page is drawn again, so it shows the values that are back
+  let left = false;
+  let redrawn;
+  const redraw = async () => {
+    if (left) return;
+    poll?.stop();
+    try {
+      redrawn = await renderSettings(main, { readOnly });
+      if (left) redrawn();
+    } catch (e) {
+      mount(main, errorState(explainError(e, { what: "Could not load the settings." })));
+    }
+  };
+  const drawChanges = () => void renderConfigChanges(changesBox, { readOnly, onUndone: redraw });
   const saveBtn = h("button", { class: "primary", onClick: () => save() }, "Save");
   // the controls a server sentence can name, by the key of the setting
   const fields = {
@@ -263,7 +280,9 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     mount(saveNote, "Saving…");
     skills.busy(true);
     try {
-      const saved = await api.saveConfig(next, version);
+      const saved = await api.saveConfig(next, version, why.value());
+      why.clear();
+      drawChanges();
       skills.busy(false);
       skills.showIssues([]);
       version = configVersion(saved) ?? version;
@@ -300,9 +319,10 @@ export async function renderSettings(main, { readOnly = false } = {}) {
       pluginCards.restore();
       void mail.refresh(); // on or off follows the saved mail server
       void refreshSharing(); // the Account settings button and the Today item follow the new value
-      saveNote.setAttribute("class", "status ok");
-      mount(saveNote, `Saved at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
-      toast("Settings saved");
+      const unsure = unconfirmedWarning(saved);
+      saveNote.setAttribute("class", unsure ? "status" : "status ok");
+      mount(saveNote, `Saved at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}${unsure ? `. Warning: ${unsure}` : ""}`);
+      saveToast(saved, "Settings saved");
     } catch (e) {
       skills.busy(false);
       const issues = Array.isArray(e.data?.issues) ? e.data.issues : [];
@@ -347,7 +367,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
   mount(main, settingsPage({
     title: "Settings",
     status: h("span", { class: "muted" }, SETTINGS_LINE),
-    actions: [h("span", { class: "muted mono" }, info.configPath), ...(readOnly ? [] : [h("span", { class: "spacer" }), saveNote, saveBtn])],
+    actions: [h("span", { class: "muted mono" }, info.configPath), ...(readOnly ? [] : [h("span", { class: "spacer" }), why.node, saveNote, saveBtn])],
     notices: [err, restartSlot],
     sections: [
     section("Budget & capacity",
@@ -440,8 +460,14 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     dataSelectionPanel({ readOnly }),
     pluginsPanel(),
     ...(startup.length ? [startupSection(startup, section)] : []),
+    changesBox,
     ],
   }));
   if (readOnly) lockReadOnly(main);
-  return () => poll?.stop();
+  drawChanges();
+  return () => {
+    left = true;
+    poll?.stop();
+    redrawn?.();
+  };
 }

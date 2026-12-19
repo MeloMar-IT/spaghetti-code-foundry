@@ -15,6 +15,7 @@ import { type CommitIdentity, ISOLATED_AGENT_ENV, agentNoSignInEnv, heldWorkspac
 import { evaluationLimits } from "../engine/eval-limits.js";
 import { skillDepsInContainer, skillSession } from "../engine/skill-lock.js";
 import { boundContainerGit } from "../containers/run-git.js";
+import { KEPT_SIGN_IN_LINE, keptPickup } from "../containers/kept-steps.js";
 import { readProjectPinsAsync } from "../skills/project-pins.js";
 import { catalogueTaskText, CATALOGUE_ISSUE_STEP, runSkillCatalogue, type RunCatalogue } from "../skills/run-catalogue.js";
 import { liveCanonicalDeps } from "../skills/run-canonical.js";
@@ -30,8 +31,9 @@ import { openStepSandbox, removedLine, runSandbox, sandboxHomeEnv, stepProfile, 
 import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress.js";
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
-import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, aiAccountSignIn, claudeSettingsConflict } from "./ai-account-env.js";
-import { type StepCommands, gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
+import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, claudeSettingsConflict, stepAccountSignIn } from "./ai-account-env.js";
+import { shellNote } from "./shell-note.js";
+import { type StepCommands,gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
 import { giveContextFiles } from "../containers/context-files.js";
@@ -47,6 +49,7 @@ import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKe
 import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, riskRuleLine, runRoles, stepRoute, stepRule, type RoleSpecs, type Target } from "./targets.js";
 import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
+import { evidenceTarget, prepareApiStep, quarantinedContext, runApiStep, type ApiPrepared } from "./api-step.js";
 import { MODEL_WAIT_CANCELLED, releaseReservedPlace, waitForModel } from "./model-places.js";
 import { codingStep, elseRouteOf, failedWhy, handoffText, HANDOFF_END, keepElseTry, resumedTarget, settleElseTry, switchLine, unusableWhy, type ElseRoute, type SwitchWhy } from "./else-switch.js";
 import { workState } from "../engine/diff.js";
@@ -67,8 +70,8 @@ export { codexSandbox, claudeIsolated, isolationSkills };
 
 type Iso = { who: CommitIdentity };
 
-/** A step result; `final` is a refusal that no other try can change (no key for a boxed step, no private Codex folder). `lostSession`: the session it asked to continue is gone. Neither is stored. */
-type Ran = StepResult & { final?: boolean; lostSession?: boolean; noResult?: boolean };
+/** A step result; `final` is a refusal that no other try can change (no key for a boxed step, no private Codex folder). `lostSession`: the session it asked to continue is gone. `busy`: the credential store could not be read just now. None is stored. */
+type Ran = StepResult & { final?: boolean; lostSession?: boolean; noResult?: boolean; busy?: true };
 
 type Records = Record<string, Record<string, unknown>>;
 
@@ -142,16 +145,24 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     else if (engine.container) env = containerSignInEnv(env, { agent: t.agent, kind: t.provider.kind });
     if (t.agent === "claude") env = { ...env, ...claudeProviderEnv(t, tokenVarNames(engine.config)) };
     // the owner's shared AI account (#1378) replaces every other sign-in; a broken one stops the step, with no fallback
-    const account = aiAccountSignIn(engine.summary.aiAccounts, t);
+    const account = stepAccountSignIn(engine.summary.aiAccounts, t);
+    // the credential store is busy: a brief outage, retried by the caller
+    if (account && "busy" in account) {
+      engine.log(`    ! ${account.busy}`);
+      return { ok: false, output: account.busy, error: account.busy, busy: true };
+    }
     const conflict = account && !("refused" in account) && t.agent === "claude" && claudeSettingsConflict(engine.summary.workdir!);
     const stopped = account && "refused" in account ? account.refused : conflict ? aiAccountSettingsConflict() : undefined;
-    if (stopped) {
+    // a try that picks up a kept step starts no process: the step runs with the sign-in it started with (#1618)
+    if (stopped && !keptPickup(engine, step.id)) {
       if (!step.skip_if_signed_out) engine.accessFailed = true;
       engine.log(`    ! ${stopped}`);
       return { ok: false, output: stopped, error: stopped, final: true };
     }
-    if (account && "env" in account) {
-      env = { ...env, ...account.env };
+    if (stopped) {
+      engine.log(`    · ${KEPT_SIGN_IN_LINE} (${stopped})`);
+    } else if (account && "env" in account) {
+      env ={ ...env, ...account.env };
       engine.log(`    · signs in with the AI account "${account.name}"`);
     } else {
       // the Claude token of the Keychain (`scf auth set-token`), when the step would get no key variable
@@ -381,6 +392,7 @@ export function analystSet(step: ClaudeStep, flow: Flow, config: Config, visit: 
   } catch {
     return {}; // the step's own target is the error to report, not the override
   }
+  if (own.via) return {}; // the analyst only knows the models of Claude Code
   if (o.from && (o.from.model !== modelOf(own.label) || o.from.effort !== (step.effort ?? flow.defaults.effort ?? ""))) return {};
   const model = own.agent === "claude" && o.model !== own.model ? o.model : undefined;
   return {
@@ -580,7 +592,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
-    systemPrompt: [o.bounded.system, readOnlyNote(step, d, allowRules)].filter(Boolean).join("\n\n") || undefined,
+    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools })].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
@@ -674,7 +686,10 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   } catch (e) {
     return { ok: false, output: "", error: (e as Error).message };
   }
-  const fallbacks = config.router.fallback_on.includes("rate_limit") ? fallbackTargets(config) : [];
+  // a writing step cannot run through the API, so such a fallback is left out for it
+  const fallbacks = config.router.fallback_on.includes("rate_limit") ? fallbackTargets(config, (t) => !t.via || readOnlyStep(step, scope.flow.defaults)) : [];
+  // the context of an API review, collected once for all tries of this step
+  let apiContext: ApiPrepared["context"] | undefined;
   const tried = new Set<string>();
   let blips = 0;
   // the retries of a brief outage start again for the `else` model
@@ -693,11 +708,14 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   const earlierByAccount = new Map<string, number>();
   // The switch to the rule's `else` model (#1583), at most once in a visit.
   let switched: StepRecord["switched"];
+  // The switch is already in the record of the try a restart stopped (#1585).
+  let continuesSwitch = false;
   let afterTimeout = false;
   let before: string | undefined;
   // What a restart needs to go on with the same try: the active try, every try so far, the baseline of the work tree (see switchToElse).
   const persist = () => {
-    if (keeps && elseRoute) keepElseTry(engine, { step: step.id, before, switched, afterTimeout, earlier, earlierByAccount: Object.fromEntries(earlierByAccount), active: target.label, tried: [...new Set([...tried, target.label])] });
+    // a continued switch keeps its `recorded` flag: the next resume must not count the switch again (#1618 review)
+    if (keeps && elseRoute) keepElseTry(engine, { step: step.id, before, switched, afterTimeout, earlier, earlierByAccount: Object.fromEntries(earlierByAccount), active: target.label, tried: [...new Set([...tried, target.label])], ...(continuesSwitch ? { recorded: true } : {}) });
   };
   const accountOfTarget = (): string | undefined => {
     const id = accountIdFor(engine.summary.aiAccounts, target);
@@ -722,6 +740,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     ...(launchedOn ? { aiAccount: launchedOn } : {}),
     ...(blips || models ? { retried: { blips, models } } : {}),
     ...(switched ? { switched } : {}),
+    ...(continuesSwitch ? { continuesSwitch: true as const } : {}),
     ...(toolTimes ? { tools: toolTimes } : {}),
     ...(contextTokens !== undefined ? { contextTokens } : {}),
     ...(slotWaitMs ? { slotWaitMs } : {}),
@@ -817,6 +836,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   const active = saved?.switched ? resumedTarget(saved, [target, ...(elseRoute ? [elseRoute.to] : []), ...fallbacks]) : undefined;
   if (saved?.switched && active) {
     switched = saved.switched;
+    continuesSwitch = Boolean(saved.recorded);
     fallbackFrom = switched.from;
     target = active;
     for (const label of saved.tried ?? []) tried.add(label);
@@ -859,7 +879,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       meter.slotWaitMs = undefined;
     }
     // Before every session of the agent, retries and fallbacks included: the skills this run locked must still be what they were.
-    const session = skillSession(engine, await skillDepsInContainer(engine), step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" ? tools : undefined);
+    const session = skillSession(engine, await skillDepsInContainer(engine), step.skill_role ?? "coder", step.skills !== "off" && step.skills !== "catalog", target.agent === "claude" && !target.via ? tools : undefined);
     if ("refused" in session) {
       engine.log(`    ! skill context: rejected (${session.refused})`);
       engine.accessFailed = true;
@@ -874,7 +894,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       const write = engine.policy?.at("agent.write", { repository, step: step.id, isolated: iso !== undefined, sandboxed }, identity);
       if (write?.denied) return { ...refuseByPolicy(engine, identity, write.denied), ...tries() };
     }
-    if (!tried.has(target.label)) engine.evidence?.stepRouted(identity, target.label, stepOverride(scope.flow.name, step.id).effort ?? step.effort ?? scope.flow.defaults.effort, fallbackFrom);
+    if (!tried.has(target.label)) engine.evidence?.stepRouted(identity, evidenceTarget(target.label, config), stepOverride(scope.flow.name, step.id).effort ?? step.effort ?? scope.flow.defaults.effort, fallbackFrom && evidenceTarget(fallbackFrom, config));
     tried.add(target.label);
     // Every try records how well this agent holds the profile; a declared profile it cannot hold is refused here, with no retry or fallback.
     const gated = gateTarget(target, resolved, { step, engine, boxed, isolated: iso !== undefined, skills: session.payload, check: session.tools, draft: Boolean(session.draft), repo: scope.ctx.vars.github_repo });
@@ -885,7 +905,18 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       return { ok: false, output: gated.refused, error: gated.refused, ...tries() };
     }
     // After every deterministic denial: the optional classifier, then the hold for a person's approval.
-    const asks = handoffBound && needsHandoff(own, records, target.agent) ? handoffBound : bounded;
+    // an API call has no session to continue, so it always needs the earlier answer
+    let asks = handoffBound && (target.via || needsHandoff(own, records, target.agent)) ? handoffBound : bounded;
+    let api: ApiPrepared | undefined;
+    if (target.via) {
+      const made = await prepareApiStep({ target, step, scope, engine, known: apiContext });
+      if ("refused" in made) return { ...made.refused, ...tries() };
+      const bound = made.bind(asks);
+      if ("refused" in bound) return { ...bound.refused, ...tries() };
+      api = made;
+      apiContext = made.context;
+      asks = bound;
+    }
     const classified = await classifyBound(asks, { classifier: engine.classifier, approved: engine.summary.approvedContent, heldFor, stepId: step.id, memo });
     if (classified.items.length) engine.log(`    · ${classified.items.length} data block${classified.items.length === 1 ? "" : "s"}, highest risk ${classified.labels.reduce((m, l) => (l.risk === "high" || (l.risk === "elevated" && m === "low") ? l.risk : m), "low" as OutputLabel["risk"])}, ${classified.quarantined.size} quarantined`);
     if (classified.held) {
@@ -897,6 +928,12 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       }
       return { ok: false, output: reason, error: reason, held: classified.held.sha256, ...tries() };
     }
+    const quarantined = api && quarantinedContext(classified);
+    if (quarantined) {
+      engine.accessFailed = true;
+      engine.log(`    ! ${quarantined}`);
+      return { ok: false, output: quarantined, error: quarantined, ...tries() };
+    }
     // A local model runs a limited number of steps at once (#1584): wait here, before the process and its time limit start.
     const wait = await waitForModel(engine, { target, stepId: scope.prefix + step.id, logFile, canGiveUp: canSwitch(), running: engine.container !== undefined && pickedUp && keeps && !startedOnce });
     if ("tooLong" in wait) {
@@ -905,7 +942,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     }
     if ("cancelled" in wait) return { ok: false, output: "", error: MODEL_WAIT_CANCELLED, ...tries() };
     startedOnce = true;
-    launchedOn = accountOfTarget();
+    launchedOn = api ? undefined : accountOfTarget();
     const tryStarted = Date.now();
     // a new model after a time-out is told so too (runWith adds the note itself on the step's next visit)
     const sent = afterTimeout && !stepTimedOut(records, step.id) ? { ...classified, prompt: `${TIMED_OUT_NOTE}\n\n${classified.prompt}` } : classified;
@@ -913,12 +950,14 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     // what a restart must keep for this step: the provider whose place this try holds (#1584)
     engine.heldPlace = wait.place ? target.providerName : undefined;
     try {
-      attempt = await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+      attempt = api
+        ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
+        : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
     } finally {
       wait.place?.release();
       engine.heldPlace = undefined;
     }
-    const { final, lostSession, noResult, ...ran } = attempt;
+    const { final, lostSession, noResult, busy, ...ran } = attempt;
     let r: StepResult = ran;
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
@@ -964,6 +1003,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       engine.evidence?.stepRetried(identity, "outage");
       continue;
     }
+    // Still busy after the retries: pause. No other model, which could sign in with other credentials.
+    if (busy) return { ...r, ...tries(), limited: true, unreachable: true, error: `usage limit reached: ${r.output}` };
     // The rule's model cannot do this step: one try on the rule's `else` model (#1583).
     const why = canSwitch() ? failedWhy({ error: r.error, output: r.output, noResult }) : undefined;
     if (why) {
@@ -1024,6 +1065,14 @@ const NO_SHELL_NOTE = "This step is read-only: you have no shell of your own. Re
 /** The note for a session that is read-only and was granted no shell rule; undefined otherwise. */
 export function readOnlyNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined): string | undefined {
   return readOnlyStep(step, defaults) && !rules?.some((r) => /^Bash\b/.test(r)) ? NO_SHELL_NOTE : undefined;
+}
+
+/** The shell note of a Claude session: the read-only note, else the commands its rules allow (not when Claude's sandbox lets Bash through, or Bash is not one of its tools). */
+export function sessionShellNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined, o: { sandboxed: boolean; tools?: readonly string[] }): string | undefined {
+  const readOnly = readOnlyNote(step, defaults, rules);
+  if (readOnly) return readOnly;
+  const noShellList = o.sandboxed || (o.tools !== undefined && !o.tools.includes("Bash"));
+  return noShellList ? undefined : shellNote(rules);
 }
 
 /** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */

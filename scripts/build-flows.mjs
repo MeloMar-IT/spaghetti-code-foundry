@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Builds the GitHub flows in flows/ from the blocks in blocks/, so they never drift apart.
 // Usage: node scripts/build-flows.mjs
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
+import { commitOutputs } from "./flow-output.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const block = (id) => parse(readFileSync(join(root, "blocks", `${id}.yaml`), "utf8")).steps;
@@ -122,6 +123,9 @@ const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
 const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.";
 
+// Nothing is written while the flows are made: the end of this file writes them all, or none.
+const outputs = [];
+
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {
     // Step objects are shared between flows: copy a step, never change it, and add the hint once.
@@ -142,8 +146,8 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
   // Key order: …, vars, var_info, steps
   const ordered = { name, description, workspace, ...(coding ? { one_per_repo: true } : {}), ...rest, ...(vars === undefined ? {} : { vars }), ...described, steps: flowSteps };
   const dir = retired ? join("tests", "fixtures", "flows") : "flows";
-  writeFileSync(join(root, dir, `${name}.yaml`), text + stringify(ordered, { lineWidth: 0 }));
-  console.log(`wrote ${dir}/${name}.yaml (${flow.steps.length} steps)`);
+  // The text is made here: step objects are shared, and later code changes some of them.
+  outputs.push({ name, path: join(root, dir, `${name}.yaml`), label: `${dir}/${name}.yaml`, text: text + stringify(ordered, { lineWidth: 0 }), steps: flow.steps.length });
 }
 
 /**
@@ -1081,6 +1085,10 @@ const STORY_DEVELOP = {};
     'echo; echo "=== summary ==="',
     '{ [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"',
   ];
+  // Before any change, GitHub's red answer names no test, and a red base needs the names: tools/baseline-tests reads the
+  // JUnit reports of a local run. So the tests run here then (#1650), and this computer's result counts.
+  const GH_RED_HERE = 'if [ "$gh_code" -eq 1 ]; then echo "github tests: failed on GitHub before any change — running the tests here, so the failing tests can be named"; gh_code=2; fi';
+  const redHere = (run) => swap(run, GH_ASK.at(-1), GH_ASK.at(-1) + "\n" + GH_RED_HERE);
   const testsRunFull = [
     CLEAR_TIMES,
     ADD_NEW,
@@ -1266,7 +1274,7 @@ const STORY_DEVELOP = {};
     'export FACTORY_BASE_BRANCH="$base" FACTORY_BASE_SHA="$base_sha" FACTORY_BASE_CLEAN="$base_clean"',
     'node "$FACTORY_TOOLS/baseline-tests" known-red "{{run.dir}}" || { rm -f "{{run.dir}}/tests.log"; exit 1; }',
   ].join("\n");
-  const withBaselineCheck = (run) => BASELINE_CLEAN + "\n" + BASE_FACTS + "\n" + swap(run, '\nexit "$code"', "\n" + baselineCheck + "\n" + BASE_GREEN_LAST + '\nexit "$code"');
+  const withBaselineCheck = (run) => BASELINE_CLEAN + "\n" + BASE_FACTS + "\n" + swap(redHere(run), '\nexit "$code"', "\n" + baselineCheck + "\n" + BASE_GREEN_LAST + '\nexit "$code"');
   // After a change, with a red baseline: the named tests pass and no test that passed before was lost or broke.
   // Used on every full run that gates a push or merge (the report files of this very run are read, never a cache).
   // The old reports go first, so a runner that skips unchanged work (Gradle's UP-TO-DATE) has to write new ones.
@@ -2403,8 +2411,8 @@ const STORY_DEVELOP = {};
     run: [
       LOCAL_GUARD,
       'mir=no; off=no',
-      '# A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id).',
-      'if [ -n "$FACTORY_MIRROR_ID" ] || { [ -d .git ] && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi',
+      '# A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id, or a cleanup marker, #1456).',
+      'if [ -n "$FACTORY_MIRROR_ID" ] || { { [ -d .git ] || [ -e .scf-cut-off ]; } && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi',
       'if [ -d .git ]; then git reset -q --hard && git clean -qfd; ' + FETCH_OR_FAIL + '; ' + MIRROR_CLONE_ELSE,
       '# After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.',
       'has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }',
@@ -2503,7 +2511,7 @@ const STORY_DEVELOP = {};
     run: 'git checkout -q -B "$FACTORY_VAR_MAIN_BRANCH" "origin/$FACTORY_VAR_MAIN_BRANCH" || { echo "cannot switch to $FACTORY_VAR_MAIN_BRANCH"; exit 1; }\n' +
       BASELINE_CLEAN + '\n' +
       'rm -f "{{run.dir}}/baseline-sha"; git rev-parse HEAD > "{{run.dir}}/baseline-sha.new"\n' +
-      swap(testsRunRetry, 'exit "$code"', baselineCheck + '\nif [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi\n' + BASE_GREEN_LAST + '\nexit "$code"'),
+      swap(redHere(testsRunRetry), 'exit "$code"', baselineCheck + '\nif [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi\n' + BASE_GREEN_LAST + '\nexit "$code"'),
     on_success: "hotfix_branch",
     on_failure: "baseline_failed",
   };
@@ -2621,15 +2629,21 @@ const STORY_DEVELOP = {};
     type: "shell",
     repo_access: true,
     jump_only: true,
-    max_visits: 4,
-    timeout_sec: 7200,
+    // Each wait for the merge turn (wait_back) costs one more visit.
+    max_visits: 8,
+    timeout_sec: 3600,
     description: "Hotfix: merge main into develop (one merge at a time); conflicts go to an agent",
     run: [
       HOT_ONLY,
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"',
       'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
       'rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested" "{{run.dir}}/merge-conflicts"',
-      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"',
+      '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_back does.',
+      'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
+      'if [ "$code" -ne 0 ]; then',
+      '  printf \'%s\\n\' "$out"; printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" || behind "could not take the merge turn of $dev"',
+      '  echo "WAIT_DEVELOP"; exit 0',
+      'fi',
       'git merge --abort >/dev/null 2>&1 || true',
       'git fetch -q origin || behind "cannot fetch from GitHub"',
       'git rev-parse -q --verify "origin/$dev" >/dev/null || behind "there is no $dev branch"',
@@ -2642,11 +2656,31 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $main into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     routes: [
+      { if: "^WAIT_DEVELOP\\s*$", goto: "wait_back" },
       { if: "^CONFLICTS\\s*$", goto: "resolve_back" },
       { if: "^UP_TO_DATE:", goto: "hotfix_done" },
       { if: "^DEVELOP_BEHIND:", goto: "hotfix_done" },
     ],
     on_success: "test_back",
+  };
+  // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
+  const waitBack = {
+    id: "wait_back", on_failure: "fail",
+    type: "shell",
+    jump_only: true,
+    max_visits: 20,
+    timeout_sec: 7200,
+    description: "Hotfix: wait for the merge turn of develop; a restart may stop this step, and the run waits again after it",
+    run: [
+      HOT_ONLY,
+      'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
+      'behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }',
+      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000; code=$?',
+      '[ "$code" -ne 1 ] || behind "$dev stayed locked too long"',
+      '[ "$code" -eq 0 ] || behind "could not take the merge turn of $dev"',
+    ].join("\n"),
+    routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
+    on_success: "merge_back",
   };
   // The unmerged-path check and the marker scan of finish_merge / finish_back (the text of both steps must not change).
   const UNMERGED = 'left=$(git diff --name-only --diff-filter=U)';
@@ -2936,17 +2970,22 @@ const STORY_DEVELOP = {};
     id: "merge_develop", on_failure: "fail",
     type: "shell",
     repo_access: true,
-    // 1 merge, 2 tests again, 2 fixes, and some re-merges because develop moved.
-    max_visits: 10,
-    timeout_sec: 28800,
+    // 1 merge, 2 tests again, 2 fixes, some re-merges because develop moved, and one more visit for each wait (wait_develop).
+    max_visits: 20,
+    timeout_sec: 3600,
     description: "Merge the feature branch into develop (one merge at a time); conflicts go to an agent",
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
       'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge"',
-      '# While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).',
-      'node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true',
-      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000 >/dev/null || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
+      '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.',
+      'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
+      'if [ "$code" -ne 0 ]; then',
+      '  printf \'%s\\n\' "$out"; printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" || { echo "could not take the merge turn of develop"; exit 1; }',
+      '  # While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).',
+      '  node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true',
+      '  echo "WAIT_DEVELOP"; exit 0',
+      'fi',
       'node "$FACTORY_TOOLS/develop-batch.mjs" withdraw "{{run.dir}}" || true',
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")',
       'echo "$f" > "{{run.dir}}/feature-branch"',
@@ -2973,8 +3012,24 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     // Conflicts go to the agent; any other problem stops the run with the real message.
-    routes: [{ if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
+    routes: [{ if: "^WAIT_DEVELOP\\s*$", goto: "wait_develop" }, { if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
     on_success: "test_develop",
+  };
+  // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
+  // The batch offer of merge_develop stays until merge_develop has the turn, so a cut here loses nothing.
+  const waitDevelop = {
+    id: "wait_develop", on_failure: "fail",
+    type: "shell",
+    jump_only: true,
+    max_visits: 100,
+    timeout_sec: 28800,
+    description: "Wait for the merge turn of develop (one merge at a time); a restart may stop this step, and the run waits again after it",
+    run: [
+      '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000; code=$?',
+      '[ "$code" -ne 1 ] || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }',
+      '[ "$code" -eq 0 ] || { echo "could not take the merge turn of develop"; exit 1; }',
+    ].join("\n"),
+    on_success: "merge_develop",
   };
   const resolveConflicts = {
     id: "resolve_conflicts",
@@ -3633,6 +3688,7 @@ const STORY_DEVELOP = {};
     pretestMerge,
     pretestTests,
     mergeDevelop,
+    waitDevelop,
     resolveConflicts,
     finishMerge,
     checkMerge,
@@ -3645,7 +3701,7 @@ const STORY_DEVELOP = {};
     waitLocalTree,
     waitQuietDevelop,
     mergeMain, testMain, redMain, pushMain,
-    mergeBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
+    mergeBack, waitBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
     gitflowReport,
     byId("baseline_failed"),
   ];
@@ -3891,6 +3947,8 @@ const SONAR_INSERT = [
   '  if [ -e "{{run.dir}}/sonar.on" ]; then',
   '    if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf \'%s\\n\' "### SonarQube on \\`$dev\\`" "" "**Not scanned** — the scan did not produce a report."; fi',
   "    echo",
+  // what the release hold found (#1536): written by the step sonar_draft, only when the repository's switch is on
+  '    if [ -s "{{run.dir}}/sonar-hold.md" ]; then cat "{{run.dir}}/sonar-hold.md"; echo; fi',
   "  fi",
 ].join("\n");
 
@@ -4373,9 +4431,11 @@ const SONAR_DELIVER_STEPS = (() => {
 
 // A skill branch that was pushed without a pull request (#1498) gets one in a later run. It runs first, before the run can end because
 // develop has nothing new, and never stops the release. The branch is the only record: its content is checked (tools/sonar-skill
-// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. Every branch is checked in each
-// run, oldest first, so an old delivery is reached before newer closed or refused ones; at most 5 pull requests are opened.
-// A closed or refused branch costs one check, so a run that runs out of time leaves only the newest branches unchecked.
+// verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. A run has a time budget and opens
+// at most 5 pull requests, so it starts after the branch the run before checked last and wraps to the oldest (#1505): closed or
+// refused branches cannot keep newer ones from being reached. Each branch is recorded before its check, so one that hangs the step
+// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run. A long list is read in
+// parts and at most 5000 names are printed (#1605): the step counts all branches itself, and the cursor carries the place to the next run.
 const SONAR_SKILL_PENDING = {
   id: "sonar_skill_pending",
   type: "shell",
@@ -4396,13 +4456,19 @@ const SONAR_SKILL_PENDING = {
     // a transfer that stalls for a minute is given up
     "export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60",
     'list=$(git ls-remote origin \'refs/heads/sonar-skill/*\' 2>/dev/null) || no "the remote could not be asked"',
-    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
+    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -v '^sonar-skill/[._-]' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
+    '[ -n "$list" ] || no "no branch waits for a pull request"',
+    // counted before scan-order, which prints only a part of a very long list
+    "total=$(printf '%s\\n' \"$list\" | grep -c ''); checked=0",
+    'if order=$(printf \'%s\\n\' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi',
+    // names that are not skill branches are dropped by scan-order
     '[ -n "$list" ] || no "no branch waits for a pull request"',
     'git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"',
-    "set -- $list; opened=0",
+    'set -- $list; opened=0; b=""',
     'while [ "$#" -gt 0 ]; do',
-    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi',
-    "  b=$1; shift",
+    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$((total - checked)) more branches are not checked in this run; the next daily run goes on"; fi',
+    "  prev=$b; b=$1; shift; checked=$((checked + 1))",
+    '  node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"',
     '  git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }',
     '  v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }',
     '  case "$v" in "SKILL BRANCH: ok "*) ;; *) echo "SONAR SKILL: pending — $b: $(printf \'%s\\n\' "$v" | head -1)"; continue ;; esac',
@@ -4412,9 +4478,12 @@ const SONAR_SKILL_PENDING = {
     '    3) echo "SONAR SKILL: pending — $b has a pull request — $sp_url" ;;',
     '    1) echo "SONAR SKILL: pending — $b: the pull request was not opened; the next daily run tries again" ;;',
     // no more waits after a failure that lasts: the other branches still get one try each, so one branch cannot hold them back
-    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits="" ;;',
+    '    *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits=""',
+    // the time is up: the next run starts with this branch. Not for the first branch of a run, so none can hold the place.
+    '      if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;',
     "  esac",
     "done",
+    '[ "$checked" -ge "$total" ] || no "$((total - checked)) more branches are not checked in this run; the next daily run goes on"',
   ].join("\n"),
 };
 
@@ -4439,6 +4508,7 @@ write("release-daily", {
     "                                   → on the Foundry's own repository only: Claude chooses the typescript or nodejs skill for each new rule (or none), Codex checks, and one line per rule goes into the skill on its own branch sonar-skill/<run> with a pull request to develop",
     "                                   → a kept fix is delivered to develop like a story's change: merge turn, merge, risky gate, tests, push; on any failure develop stays as it was and the PR says why",
     "                                   → contract check against the real tools (repositories with release tools; never holds the release)",
+    "                                   → SonarQube release hold (switch on: a new Blocker or High finding keeps the PR a draft)",
     "                                   → open / update the PR develop → main",
     "                                   (lists and closes the merged issues; draft while red or not finished in time) → comment the checks",
     "                                   → handoff (check the contract, then ready or draft)",
@@ -4642,8 +4712,13 @@ write("release-daily", {
       timeout_sec: 3600,
       on_failure: "contracts",
       run: [
-        // After a delivery the checks run again; the report (with its fix part) stays, and develop is scanned again by the next daily run.
-        '[ ! -f "{{run.dir}}/sonar-delivered" ] || { echo "SonarQube: develop is not scanned again after the delivery of the fixes; the report is of develop before them"; exit 0; }',
+        // After a delivery the checks run again; the report (with its fix part) stays. The delivered develop is scanned into a folder of
+        // its own, for the release hold and its record only (#1536): they must be of the commit that is released.
+        'if [ -f "{{run.dir}}/sonar-delivered" ]; then',
+        '  d="{{run.dir}}/sonar-hold-scan"; rm -rf "$d"',
+        '  if [ "$FOUNDRY_SONAR" = on ] && mkdir -p "$d"; then FACTORY_SONAR_RULES=no node "$FACTORY_TOOLS/sonar-scan" "$d" || echo "sonar: the scan tool stopped with an error"; fi',
+        '  echo "SonarQube: develop is not scanned again for the report after the delivery of the fixes; the report is of develop before them"; exit 0',
+        'fi',
         'case "$FOUNDRY_SONAR" in on|fail) : > "{{run.dir}}/sonar.on"; rm -f "{{run.dir}}/sonar.md" ;; *) rm -f "{{run.dir}}/sonar.on" "{{run.dir}}/sonar.md" ;; esac',
         'node "$FACTORY_TOOLS/sonar-scan" "{{run.dir}}"',
       ].join("\n"),
@@ -4657,7 +4732,7 @@ write("release-daily", {
       type: "shell",
       description: "Run the contract suites against the real tools, also the paid ones (contracts.release), in a copy of the code",
       timeout_sec: 5400, // as check_contracts of contracts-nightly
-      on_failure: "release_pr",
+      on_failure: "sonar_draft",
       run: 'node "$FACTORY_TOOLS/contracts-nightly" release-check "{{run.dir}}"',
     },
     {
@@ -4666,8 +4741,18 @@ write("release-daily", {
       repo_access: true,
       description: "File one story per fake that differs and keep one line about it for the release comment",
       timeout_sec: 600,
-      on_failure: "release_pr",
+      on_failure: "sonar_draft",
       run: 'node "$FACTORY_TOOLS/contracts-nightly" release-file "{{run.dir}}"',
+    },
+    {
+      // The release hold (#1536). The step cannot reach the data folder: the engine gives it the repository's switch and scan
+      // records, and keeps the record it leaves. The tool never fails the release; when it is cut off, nothing is held.
+      id: "sonar_draft",
+      type: "shell",
+      description: "Hold the release pull request as a draft on new Blocker or High SonarQube findings (when switched on); keep the scan record",
+      timeout_sec: 600,
+      on_failure: "release_pr",
+      run: 'node "$FACTORY_TOOLS/sonar-hold" "{{run.dir}}"',
     },
     {
       id: "release_pr", on_failure: "fail",
@@ -4688,7 +4773,8 @@ write("release-daily", {
         '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"',
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
-        'created=""; draft=""; if [ "$ok" = no ]; then draft=--draft; fi',
+        'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
+        'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
         OPEN_RELEASE_PR,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
         'else',
@@ -4728,7 +4814,20 @@ write("release-daily", {
         'fi',
         // failed checks: the run says so when the switch to a draft fails; a failed ready call fails the step, because the output would be wrong
         'drafted=$(printf \'%s\\n\' "$FACTORY_OUT_RELEASE_PR" | sed -n \'s/^DRAFT: //p\' | tail -1)',
-        'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then',
+        // A held release must not stay ready to merge: the switch to a draft is tried again and checked, or the step fails (#1536).
+        'is_draft() { node "$FACTORY_TOOLS/story" pr-list --head "$FACTORY_VAR_DEVELOP_BRANCH" --base "$FACTORY_VAR_MAIN_BRANCH" \\',
+        '  | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>String(x.number)===process.argv[1]);process.exit(p&&p.isDraft===true?0:1)})\' "$pr"; }',
+        'if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then',
+        '  if [ "$drafted" != yes ]; then',
+        '    set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}',
+        '    while :; do',
+        '      draft; if is_draft; then break; fi',
+        '      if [ "$#" -eq 0 ]; then echo "new Blocker or High SonarQube findings — PR #$pr could not be made a draft. Do not merge it; resume the run from handoff."; exit 1; fi',
+        '      sleep "$1"; shift',
+        '    done',
+        '  fi',
+        '  echo "new Blocker or High SonarQube findings — PR #$pr is a draft"',
+        'elif printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then',
         '  if [ "$drafted" = yes ] || draft; then echo "checks failed — PR #$pr is a draft"; else echo "checks failed — could not mark PR #$pr as a draft"; fi',
         'elif node "$FACTORY_TOOLS/story" pr-ready "$pr" >/dev/null 2>&1; then echo "checks passed — PR #$pr ($title) is ready to merge"',
         'else echo "checks passed — PR #$pr could not be marked ready"; exit 1; fi',
@@ -4778,6 +4877,7 @@ write("release-daily", {
         '  [ -n "$t" ] || t=$(git log --format=%s "origin/$main..$sha" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")',
         '  printf \'%s\\n\' "- #$n $t"',
         'done',
+        'if [ -s "{{run.dir}}/sonar-hold.md" ]; then echo; cat "{{run.dir}}/sonar-hold.md"; fi',
       ].join("\n"),
       on_success: "make_final",
     },
@@ -6438,3 +6538,12 @@ write("skill-write", {
     },
   ],
 });
+
+try {
+  const { removed, resumed } = commitOutputs(outputs);
+  if (resumed) console.warn(`build-flows: an earlier run did not finish; removed ${removed.length} unfinished file(s) and wrote every flow again`);
+  for (const o of outputs) console.log(`wrote ${o.label} (${o.steps} steps)`);
+} catch (e) {
+  console.error(e.message);
+  process.exitCode = 1;
+}

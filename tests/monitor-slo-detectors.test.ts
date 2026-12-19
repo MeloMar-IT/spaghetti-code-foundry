@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
-import { saveRun, type RunSummary } from "../src/engine/state.js";
+import { saveRun, type RunSummary, type StepRecord } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput, type ErrorBudgetReading } from "../src/monitor/detectors.js";
 import type { BurningTarget, EdgeTarget, LowTarget } from "../src/reliability/budget.js";
@@ -897,6 +897,20 @@ describe("files", () => {
       writeFileSync(join(runDir, "evidence.jsonl"), `${line(0, "run.started", 25, id)}\n`);
     }
 
+    /** A finished run of acme/app with one claude visit of `step` per entry of `tokens` (output tokens). */
+    function writeTokenRun(runsDir: string, id: string, step: string, tokens: number[]): void {
+      const runDir = join(runsDir, id);
+      mkdirSync(runDir, { recursive: true });
+      const fin = Date.now() - 10 * MIN;
+      const history: StepRecord[] = tokens.map((output, i) => ({ id: step, type: "claude", visit: i + 1, ok: true, output: "", startedAt: new Date(fin - 20 * MIN).toISOString(), durationMs: MIN, logFile: "x", tokens: { input: 1000, output } }));
+      const run: RunSummary = {
+        runId: id, flow: "issue-gitflow", flowDef: parseFlow(`name: issue-gitflow\nsteps:\n  - id: ${step}\n    type: claude\n    prompt: t\n`), task: "t", repo: "https://example.invalid/acme/app.git", status: "succeeded",
+        startedAt: new Date(fin - 30 * MIN).toISOString(), finishedAt: new Date(fin).toISOString(), vars: { github_repo: "acme/app" }, totalCostUsd: 0,
+        history, state: { next: null, steps: {}, visits: {} }, runDir,
+      };
+      saveRun(run);
+    }
+
     async function check(name: string): Promise<string[]> {
       const dir = join(tmp, name);
       mkdirSync(dir, { recursive: true });
@@ -934,6 +948,34 @@ describe("files", () => {
       expect(found).toHaveLength(1);
       expect(found[0]?.fingerprint).toBe(fp);
       expect(found[0]?.evidence.counts).toEqual({ denials: 7, runs: 2 });
+    });
+
+    it("needs a second abnormal visit, from the run files through repeated ticks to the stored finding (#1477)", async () => {
+      const dir = join(tmp, "abnormal");
+      const runsDir = join(dir, "runs");
+      mkdirSync(runsDir, { recursive: true });
+      const file = join(dir, "monitor-findings.json");
+      const cfg = ConfigSchema.parse({ protected_branches: [] });
+      expect(cfg.monitor.abnormal_output).toMatchObject({ factor: 5, min_tokens: 20000, min_samples: 5 });
+      const scheduler = new Scheduler({ runsDir, config: () => cfg });
+      const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), { scheduler, watchers: () => [], thresholds: () => cfg.monitor, log: () => {}, file });
+      const stored = () => loadFindings(file).findings.filter((f) => f.detector === "abnormal-output");
+
+      writeTokenRun(runsDir, "20261001-115200-abcd", "address_review_1", [10107, 10107, 10107, 10107, 10107, 50827]);
+      // the second tick reads the unchanged run again: its one abnormal visit must not count twice
+      for (const round of [1, 2]) {
+        await m.tick();
+        expect(m.status.lastError, `tick ${round}`).toBeUndefined();
+        expect(stored(), `tick ${round}`).toEqual([]);
+      }
+
+      writeTokenRun(runsDir, "20261001-115300-abcd", "address_review_1", [50827]);
+      await m.tick();
+      expect(m.status.lastError).toBeUndefined();
+      const found = stored();
+      expect(found).toHaveLength(1);
+      expect(found[0]?.fingerprint).toBe("abnormal-output|acme/app|issue-gitflow|address_review_1");
+      expect(found[0]?.evidence.counts).toEqual({ visits: 2, largest_tokens: 50827, median_tokens: 10107 });
     });
 
     it("gives the same findings with telemetry off and with a collector that cannot be reached", async () => {

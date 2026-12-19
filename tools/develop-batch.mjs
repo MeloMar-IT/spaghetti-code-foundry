@@ -5,7 +5,7 @@
 // is found. Nothing here marks code as tested: only test_develop does, so whatever goes wrong here, develop never gets
 // a commit that did not pass the full tests.
 //
-//   develop-batch.mjs offer <run-dir>     merge_develop, before it waits: "this story may be tested with the one ahead"
+//   develop-batch.mjs offer <run-dir>     merge_develop, before the run waits:"this story may be tested with the one ahead"
 //   develop-batch.mjs withdraw <run-dir>  merge_develop, as soon as it has the turn
 //   develop-batch.mjs landed <run-dir>    exit 0: this story is in develop already, tested in a batch (workspace moved there)
 //   develop-batch.mjs plan <run-dir>      after the own merge: stack the waiting stories on it (<run-dir>/batch.json)
@@ -69,14 +69,22 @@ const ancestor = (a, b) => run(["merge-base", "--is-ancestor", a, b]).status ===
 const SHA = /^[0-9a-f]{40}$/;
 const short = (sha) => sha.slice(0, 7);
 const label = (item) => (item.issue ? `#${item.issue}` : item.branch);
+// How long `offer` waits for the remote: merge_develop must get an answer long before its own time limit.
+const remoteLimit = () => {
+  const sec = Number(env.FACTORY_BATCH_REMOTE_TIMEOUT_SEC);
+  return (sec > 0 ? sec : 120) * 1000;
+};
 
 const size = () => {
   const n = Number(env.FACTORY_VAR_MERGE_BATCH_SIZE || 1);
   return Number.isInteger(n) && n > 1 ? Math.min(n, 20) : 1;
 };
 
-/** Why this story is never tested together with others, or "" when it may be. */
-function whyNot() {
+/**
+ * Why this story is never tested together with others, or "" when it may be.
+ * With `strict`, an approval that could not be checked (not exit 0 or 1) is an error, not a reason.
+ */
+function whyNot(strict = false) {
   if (size() < 2) return "merge_batch_size is below 2";
   if ((env.FACTORY_VAR_GITHUB_REPO || "").startsWith("local:")) return "a local project is merged one story at a time";
   if (env.FACTORY_VAR_REUSE_TEST_RESULTS === "no") return "reuse_test_results is off";
@@ -85,8 +93,9 @@ function whyNot() {
   if (existsSync(own("baseline-red.json"))) return "the tests were red before this change";
   if (existsSync(own("static-due"))) return "the merge was repaired and is checked on its own";
   // The reliability approval must cover the code as it is: a repair after it is checked on this story's own turn.
-  if (spawnSync("node", [join(tools, "risky-approval.mjs"), "check", runDir, "events"], { stdio: "ignore" }).status !== 0) return "the reliability approval is not current";
-  return "";
+  const approval = spawnSync("node", [join(tools, "risky-approval.mjs"), "check", runDir, "events"], { stdio: "ignore" }).status;
+  if (strict && approval !== 0 && approval !== 1) throw new Error("the reliability approval could not be checked");
+  return approval === 0 ? "" : "the reliability approval is not current";
 }
 
 /** A batch the tests failed with this story at exactly this code: it is tested on its own from then on. */
@@ -95,24 +104,79 @@ function failedBefore(id, tip) {
   return bad && bad.tip === tip ? bad : undefined;
 }
 
-function featureBranch() {
-  let f = git("rev-parse", "--abbrev-ref", "HEAD");
-  if (f === dev || f === "HEAD") f = text(own("feature-branch"));
-  return f.startsWith(prefix) && run(["check-ref-format", "--branch", f]).status === 0 ? f : "";
+/** The feature-branch marker of this run: "" when there is none; throws when it cannot be read. */
+function markerBranch() {
+  try {
+    return readFileSync(own("feature-branch"), "utf8").trim();
+  } catch (e) {
+    if (e?.code === "ENOENT") return "";
+    throw new Error("the feature-branch record cannot be read");
+  }
 }
 
-function offer() {
-  remove(file("offer", runId));
-  if (whyNot()) return;
+function featureBranch() {
+  let f = git("rev-parse", "--abbrev-ref", "HEAD");
+  if (f === dev || f === "HEAD") f = markerBranch();
+  if (!f.startsWith(prefix)) return "";
+  const { status } = run(["check-ref-format", "--branch", f]);
+  if (status === null) throw new Error("git check-ref-format did not run");
+  return status === 0 ? f : "";
+}
+
+/** True when the working tree has uncommitted work. Throws when git cannot tell. */
+function dirty() {
+  const r = run(["status", "--porcelain"]);
+  if (r.status !== 0) throw new Error("git status failed");
+  return r.stdout.trim() !== "";
+}
+
+/** The offer for the story as it is now, or undefined when it is not eligible. Throws when that cannot be told. */
+function freshOffer(before) {
+  if (whyNot(true)) return undefined;
   const branch = featureBranch();
-  if (!branch) return;
-  if (run(["status", "--porcelain"]).stdout.trim()) return; // uncommitted work is committed on this story's own turn
+  if (!branch) return undefined;
+  if (dirty()) return undefined; // uncommitted work is committed on this story's own turn
   const tip = git("rev-parse", `refs/heads/${branch}`);
-  if (git("ls-remote", "origin", `refs/heads/${branch}`).split(/\s/)[0] !== tip) return;
-  if (failedBefore(runId, tip)) return;
+  const remote = execFileSync("git", ["ls-remote", "origin", `refs/heads/${branch}`], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: remoteLimit(), killSignal: "SIGKILL" });
+  if (remote.split(/\s/)[0] !== tip) return undefined;
+  if (failedBefore(runId, tip)) return undefined;
   const title = spawnSync("node", [join(tools, "story"), "title"], { encoding: "utf8" }).stdout?.trim() ?? "";
   const issue = /^[1-9]\d{0,9}$/.test(env.FACTORY_VAR_ISSUE ?? "") ? env.FACTORY_VAR_ISSUE : "";
-  write(file("offer", runId), { runId, issue, title: title.slice(0, 300), branch, tip, dev, testCmd: env.FACTORY_VAR_TEST_CMD ?? "", at: new Date().toISOString() });
+  // The same work offered again (merge_develop sent the run back to its wait) keeps its place: `at` orders the candidates.
+  const at = before?.branch === branch && before.tip === tip && typeof before.at === "string" ? before.at : new Date().toISOString();
+  return { runId, issue, title: title.slice(0, 300), branch, tip, dev, testCmd: env.FACTORY_VAR_TEST_CMD ?? "", at };
+}
+
+/** True only when the saved offer is known not to stand for the current work. A check git cannot answer proves nothing. */
+function outdated(o) {
+  try {
+    if (featureBranch() !== o.branch) return true;
+    const head = run(["rev-parse", "-q", "--verify", `refs/heads/${o.branch}`]);
+    if (head.status === 1 || (head.status === 0 && head.stdout.trim() !== o.tip)) return true;
+    return Boolean(failedBefore(runId, o.tip)) || dirty();
+  } catch {
+    return false;
+  }
+}
+
+/** Saves or renews this run's offer. The saved one stays until the new one is renamed over it, or it is known to be wrong. */
+function offer() {
+  const path = file("offer", runId);
+  const before = read(path);
+  try {
+    const fresh = freshOffer(before);
+    if (fresh) write(path, fresh);
+    else remove(path);
+    return 0;
+  } catch (e) {
+    const why = String(e?.message ?? e).split("\n")[0];    let kept = "there is no saved offer";
+    if (before && outdated(before)) {
+      remove(path);
+      kept = "the saved offer is withdrawn: it is for other work";
+    } else if (before) kept = "the saved offer stays";
+    console.log(`batch: the offer could not be renewed (${why}) — ${kept}`);
+    return 1;
+  }
 }
 
 /** Says in this run's report and status that a batch failed with this story, so it was merged on its own. */
@@ -349,7 +413,7 @@ function landed() {
 }
 
 let code = 0;
-if (cmd === "offer") offer();
+if (cmd === "offer") code = offer();
 else if (cmd === "withdraw") remove(file("offer", runId));
 else if (cmd === "plan") plan();
 else if (cmd === "next") code = next();

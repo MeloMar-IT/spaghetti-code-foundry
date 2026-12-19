@@ -7,7 +7,7 @@ import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
-import { branchRed, redFixBlocked } from "./branch-red.js";
+import { branchRed, redFixBlocked, redFixFailed } from "./branch-red.js";
 import { deadChains } from "./chains.js";
 import { redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
@@ -361,9 +361,20 @@ export function readyWork(queue: DetectorInput["queue"]): { ready: DetectorInput
 }
 
 /**
+ * Since when starts stand still: ready work and a free slot exist, and no job started. The latest of the last start, the oldest
+ * ready job and the wake-up; undefined when this cannot be judged. `monitor-blind` (blind.ts) and `restart-overdue` share it, so
+ * the detector never speaks later than the blind check.
+ */
+export function startsStandStillSince({ queue, lastStart, wokeAt }: Pick<DetectorInput, "queue" | "lastStart" | "wokeAt">): number | undefined {
+  const { ready, free } = readyWork(queue);
+  if (!lastStart || free <= 0 || !ready.length) return undefined;
+  return Math.max(num(lastStart), Math.min(...ready.map((p) => num(p.enqueuedAt))), num(wokeAt)) || undefined;
+}
+
+/**
  * Jobs are queued, slots are free, and nothing started. Quiet while the server waits to restart, on purpose: a drain holds
- * new work back. `restart-overdue` reports a drain that holds work too long, and `monitor-blind` (blind.ts) reports starts
- * that stay away while a restart is pending.
+ * new work back. `restart-overdue` reports a drain that holds work too long, also when starts stay away for the monitor-blind
+ * limit while a slot is free.
  */
 const queueStalled: Detector = {
   name: "queue-stalled",
@@ -416,19 +427,29 @@ function waitsFor(active: DetectorInput["active"], queue: DetectorInput["queue"]
   return { lines: lines.slice(0, 5), flows: [...flows].sort(compareCodeUnits), steps: [...steps].sort(compareCodeUnits), repos: [...repos].sort(compareCodeUnits), runs };
 }
 
-/** The server waits to restart and has waited too long: for a new version, or while a drain holds ready work. */
+/**
+ * The server waits to restart and has waited too long (for a new version, or while a drain holds ready work), or ready work
+ * could start in a free slot and nothing started for the monitor-blind limit.
+ */
 const restartOverdue: Detector = {
   name: "restart-overdue",
   repair: "auto",
-  description: "The server waits to restart (for a new version, a moved data folder, a changed setting or its health) and has waited too long. New work is held back meanwhile, and the finding names the runs it waits for.",
-  run({ now, config, restart, wokeAt, queue, active }) {
+  description: "A restart (new version, data folder, setting or health) waited too long, or a slot is free while jobs could start and none does. New work is held back meanwhile, and the finding names the runs it waits for.",
+  run({ now, asleep, config, restart, lastStart, wokeAt, queue, active }) {
     if (!restart) return [];
     const since = Math.max(num(restart.since), num(wokeAt));
+    if (!since) return [];
     const waited = now.getTime() - since;
-    if (!since || waited <= config.restart_overdue.hours * HOUR) return [];
-    const held = queue.pending.filter((p) => !p.waitingFor && !p.limit && !p.capped).length;
+    const { ready, free } = readyWork(queue);
+    const held = ready.length;
     // A new version is reported with no work held; the other kinds only while ready work is held back.
-    if (restart.why !== "new_version" && !held) return [];
+    const overdue = waited > config.restart_overdue.hours * HOUR && (restart.why === "new_version" || held > 0);
+    // After a sleep the timers are overdue, so a standstill is not judged then.
+    const still = asleep ? undefined : startsStandStillSince({ queue, lastStart, wokeAt });
+    const stalledMs = still === undefined ? 0 : now.getTime() - still;
+    const stalled = still !== undefined && stalledMs >= config.monitor_blind.minutes * MIN;
+    if (!overdue && !stalled) return [];
+    const stalledMinutes = Math.round(stalledMs / MIN);
     const w = waitsFor(active, queue);
     const minutes = Math.round(waited / MIN);
     const waitText = w.lines.length ? ` It waits for: ${w.lines.join("; ")}.` : "";
@@ -436,11 +457,13 @@ const restartOverdue: Detector = {
       detector: "restart-overdue",
       fingerprint: "restart-overdue",
       severity: "major",
-      summary: restart.why === "new_version" && !held
-        ? `A new version is installed and the server has waited ${minutes} minutes to restart.${waitText}`
-        : `The server has waited ${minutes} minutes to restart for ${DRAIN_WHAT[restart.why] ?? "a restart"}, and ${plural(held, "job")} wait.${waitText}`,
+      summary: !overdue
+        ? `The server waits to restart for ${DRAIN_WHAT[restart.why] ?? "a restart"}, and ${plural(held, "job")} could start in ${plural(free, "free slot")} but nothing started for ${stalledMinutes} minutes.${waitText}`
+        : restart.why === "new_version" && !held
+          ? `A new version is installed and the server has waited ${minutes} minutes to restart.${waitText}`
+          : `The server has waited ${minutes} minutes to restart for ${DRAIN_WHAT[restart.why] ?? "a restart"}, and ${plural(held, "job")} wait.${waitText}`,
       evidence: {
-        counts: { waited_minutes: minutes, held_jobs: held, runs: w.runs },
+        counts: { waited_minutes: minutes, held_jobs: held, runs: w.runs, ...(stalled ? { stalled_minutes: stalledMinutes, free_slots: free } : {}) },
         times: [restart.since],
         ...(w.flows.length ? { flows: w.flows } : {}),
         ...(w.steps.length ? { steps: w.steps } : {}),
@@ -517,7 +540,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step often took much longer than usual, per full test run, without waits, pauses or short reuses of a test pass. A tool, the network or the machine may be slower.",
+  description: "A step often took much longer than usual, without waits, pauses or short reuses of a test pass; a test step per full test run, an agent step over its whole visit. A tool, the network or the machine may be slower.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
@@ -712,7 +735,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 

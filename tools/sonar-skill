@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // The git and file work of the learned SonarQube rules for the shipped skills (#1484). The decisions are in dist/sonar-skill.js.
+// Also the place where sonar_skill_pending goes on in the next run (#1505), kept in the lock folder between runs.
 // No remote access: the flow's shell step fetches, pushes and opens the pull request.
 // Usage, in the checkout:  sonar-skill choose <run-dir>                 (the new rules as data for Claude, then for Codex)
 //                          sonar-skill ready <run-dir>                  (prints "SKILL READY: <branch>" when approved rules are there)
@@ -7,19 +8,23 @@
 //                          sonar-skill verify-branch <run-dir> <ref>    (a branch that is there already changes only the skill files)
 //                          sonar-skill pending <run-dir>                (prints "SKILL PENDING: go" when earlier branches may be looked at)
 //                          sonar-skill verify-pending <run-dir> <ref> <base-ref> <branch>   (an earlier run's branch by content; writes pending.md)
+//                          sonar-skill scan-order <run-dir>             (branch names on stdin, any number; prints at most 5000 in the order to check them)
+//                          sonar-skill scan-mark <run-dir> <branch>     (records the branch as the last one checked)
 // The rules are worked out from git (the learn commit and the verdict's good commit), never from a file an agent could write. A handled
 // problem exits 0 with a "SONAR SKILL: …" line; exit 1 is an error. The checkout, its index and its refs are never changed.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const env = process.env;
 const [command, dirArg, refArg, baseArg, branchArg] = process.argv.slice(2);
 const say = (s) => process.stdout.write(`${s}\n`);
 const skillSay = (s) => say(`SONAR SKILL: ${s}`);
 if (!command || !dirArg) {
-  process.stderr.write("sonar-skill: usage: sonar-skill <choose|ready|commit|verify-branch|pending|verify-pending> <run-dir> [ref] [base-ref] [branch]\n");
+  process.stderr.write("sonar-skill: usage: sonar-skill <choose|ready|commit|verify-branch|pending|verify-pending|scan-order|scan-mark> <run-dir> [ref|branch] [base-ref] [branch]\n");
   process.exit(1);
 }
 const fixMod = await import(new URL("../dist/sonar-fix.js", import.meta.url).href);
@@ -394,7 +399,71 @@ function verifyBranch() {
   say(`SKILL BRANCH: ok ${git("rev-parse", refArg)}`);
 }
 
-const commands = { choose, ready, commit, "verify-branch": verifyBranch, pending, "verify-pending": verifyPending };
+const STDIN_PART = 64 * 1024;
+
+/** The scan cursor of this repository, in the lock folder of tools/area-lock (the same rules). */
+function cursorFile() {
+  const oldHome = join(homedir(), ".claude-factory");
+  const newHome = join(homedir(), ".spaghetti-code-foundry");
+  const home = env.SCF_HOME || env.FACTORY_HOME || (existsSync(newHome) || !existsSync(oldHome) ? newHome : oldHome);
+  const repo = (env.FACTORY_VAR_GITHUB_REPO || "local").replace(/[^\w.-]+/g, "_");
+  return join(env.SCF_LOCK_DIR || env.FACTORY_LOCK_DIR || join(home, "locks"), repo, ".sonar-skill", "cursor.json");
+}
+const isRealDir = (path) => {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+};
+/** The repository folder and its `.sonar-skill` folder; the lock folder above them may be a link. */
+const cursorDirs = (file) => [dirname(dirname(file)), dirname(file)];
+
+/** The text of a small regular file, "" for anything else. A link is not followed and a FIFO does not block. */
+function readSmall(path) {
+  let fd;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return "";
+    const buffer = Buffer.alloc(skillMod.SCAN_CURSOR_MAX + 1);
+    return buffer.toString("utf8", 0, readSync(fd, buffer, 0, buffer.length, 0));
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function scanOrder() {
+  const file = cursorFile();
+  const last = cursorDirs(file).every(isRealDir) ? skillMod.parseScanCursor(readSmall(file)) : undefined;
+  // read in parts: the list is never held whole (#1605)
+  const select = new skillMod.ScanOrderSelector(last);
+  const decoder = new StringDecoder("utf8");
+  const part = Buffer.alloc(STDIN_PART);
+  for (let n = readSync(0, part, 0, part.length, null); n > 0; n = readSync(0, part, 0, part.length, null)) select.push(decoder.write(part.subarray(0, n)));
+  select.push(decoder.end());
+  const order = select.end();
+  if (order.length > 0) say(order.join("\n"));
+}
+
+function scanMark() {
+  const text = skillMod.scanCursorText(refArg ?? "");
+  const file = cursorFile();
+  mkdirSync(dirname(dirname(dirname(file))), { recursive: true });
+  // one level at a time, each checked: nothing is made or written through a link
+  for (const dir of cursorDirs(file)) {
+    try {
+      mkdirSync(dir);
+    } catch (e) {
+      if (e?.code !== "EEXIST") throw e;
+    }
+    if (!isRealDir(dir)) throw new Error("the folder of the scan cursor is not a plain folder");
+  }
+  writeAtomic(file, text);
+}
+
+const commands = { choose, ready, commit, "verify-branch": verifyBranch, pending, "verify-pending": verifyPending, "scan-order": scanOrder, "scan-mark": scanMark };
 if (!Object.hasOwn(commands, command)) {
   process.stderr.write("sonar-skill: unknown command\n");
   process.exit(1);

@@ -48,7 +48,7 @@ export interface CiRepo {
   botPrs?: BotPrsState;
 }
 export interface CiFailing { name: string; runId: number; since: string }
-export interface CiRed { repo: string; workflow: number; name: string; branch: string; since: string; runId: number; problem?: string }
+export interface CiRed { repo: string; workflow: number; name: string; branch: string; since: string; runId: number; problem?: string; story?: number }
 export interface CiMainRed { repo: string; workflow: number; name: string; branch: string; since: string; story?: number }
 export interface CiView {
   watched: boolean; readAt?: string; checkedAt?: string; error?: string;
@@ -325,6 +325,7 @@ export function ciReds(file: string): CiRed[] {
     for (const r of out.values()) {
       const w = s.workflows[String(r.workflow)];
       if (w?.red[r.branch] && typeof w.problem === "string" && w.problem) r.problem = w.problem;
+      if (w?.red[r.branch] && w.story && Number.isInteger(w.story.issue) && w.story.issue > 0 && !w.closing) r.story = w.story.issue;
     }
     return [...out.values()];
   });

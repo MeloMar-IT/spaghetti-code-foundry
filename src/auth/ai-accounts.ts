@@ -1,15 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { z } from "zod";
 import { hideValueSource } from "../credentials/redact.js";
 import {
   CredentialError, addCredentialLocked, checkCredentialName, checkSecret, fingerprintOf, listCredentials, oldKeysLeft, readSecret, removeCredentialsLocked,
   type Removed,
 } from "../credentials/store.js";
+import { clearPendingLocked, eventsOfRemoval, replayPendingLocked, savePendingLocked, type PendingRemoval } from "./ai-accounts-pending.js";
 import { checkAiToken } from "./ai-token.js";
-import { appendAuditLocked, prepareAuditLocked, type AuditEvent } from "./audit.js";
-import { authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
-import { getUser } from "./users.js";
+import { appendAuditLocked, prepareAuditBatchLocked, prepareAuditLocked, type AuditEvent } from "./audit.js";
+import { StoreError, authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
+import { getUser, listUsers } from "./users.js";
 
 /**
  * Shared AI accounts (#1376): billing credentials an admin stores, and which one the Claude and the Codex steps of a
@@ -33,13 +34,15 @@ export const AI_ACCOUNTS_MAX = 100;
 
 export type AiAccountErrorCode =
   | "bad-name" | "bad-kind" | "bad-secret" | "bad-agent" | "duplicate" | "too-many" | "in-use" | "incomplete"
-  | "not-found" | "no-user" | "not-audited" | "unreadable";
+  | "not-found" | "no-user" | "not-audited" | "unreadable" | "busy";
 
 /** A problem with an AI account change. The message is safe to show and never holds a secret. */
 export class AiAccountError extends Error {
   constructor(
     public code: AiAccountErrorCode,
     message: string,
+    /** Set on a `not-audited` removal: old keys that could not be deleted. */
+    public oldKeysLeft?: number,
   ) {
     super(message);
     this.name = "AiAccountError";
@@ -152,10 +155,12 @@ export function aiAccountIdsOf(owner: string | undefined): RunAiAccounts | undef
 }
 
 const UNREADABLE = "the secret of the assigned AI account cannot be read";
+const BUSY = "the credential store is temporarily unavailable; the AI account could not be read";
 
 /**
  * One AI account by id, with its secret, for the steps of `agent`. Throws an AiAccountError `unreadable` (no secret in the
- * message) when the file is broken, the account is gone, its kind does not fit the agent or its secret cannot be read.
+ * message) when the file is broken, the account is gone, its kind does not fit the agent or its secret cannot be read,
+ * and `busy` when another process holds the auth lock: that one passes, so the caller may try again.
  * Takes the auth lock: never call it inside withAuthLock.
  */
 export function readAiAccount(id: string, agent: AiAgent): { id: string; name: string; kind: AiAccountKind; secret: string } {
@@ -170,7 +175,8 @@ export function readAiAccount(id: string, agent: AiAgent): { id: string; name: s
   let secret: string;
   try {
     secret = readSecret(AI_ACCOUNTS_OWNER, id);
-  } catch {
+  } catch (e) {
+    if (e instanceof StoreError && e.kind === "locked") throw new AiAccountError("busy", BUSY);
     throw new AiAccountError("unreadable", UNREADABLE);
   }
   hide(secret);
@@ -191,16 +197,28 @@ export function aiAccountFor(userId: string, agent: AiAgent): { id: string; name
 const NOT_AUDITED = "the AI account change was made but is not in the audit log";
 
 /**
- * One change with its audit line. The log is opened first, so a log that cannot be opened stops the change. Only inside
- * withAuthLock.
+ * One change with its audit line, and the lines of `also` (written first) for what the change does besides. The log is
+ * opened for every line first, so a log that cannot be opened stops the change. With `pending`, the lines are first saved
+ * in that record, which stays until they are all written. Only inside withAuthLock.
  */
-function auditedLocked<T>(by: string, event: AuditEvent, change: () => T): T {
-  const audit = prepareAuditLocked(by, event);
+function auditedLocked<T>(
+  by: string,
+  event: AuditEvent,
+  change: () => T,
+  also: readonly AuditEvent[] = [],
+  pending?: PendingRemoval,
+  keysLeft?: (result: T) => number,
+): T {
+  // one handle for all the lines, so the number of open files does not grow with the number of lines
+  const audit = prepareAuditBatchLocked(by, [...also, event], pending?.time);
   try {
+    // outside the `failed` line below: a record that cannot be saved stops the change before it starts
+    if (pending) savePendingLocked(pending);
     let result: T;
     try {
       result = change();
     } catch (e) {
+      if (pending) clearPendingLocked();
       try {
         appendAuditLocked(by, { ...event, result: "failed" } as AuditEvent);
       } catch {
@@ -211,11 +229,36 @@ function auditedLocked<T>(by: string, event: AuditEvent, change: () => T): T {
     try {
       audit.write();
     } catch {
-      throw new AiAccountError("not-audited", NOT_AUDITED);
+      throw new AiAccountError("not-audited", NOT_AUDITED, keysLeft?.(result));
     }
+    if (pending) clearPendingLocked();
     return result;
   } finally {
     audit.close();
+  }
+}
+
+/** Writes the audit lines a removal that stopped partway left behind. Only inside withAuthLock. */
+const replayLocked = (file: AiFile) => replayPendingLocked((id) => file.accounts.some((a) => a.id === id));
+
+/**
+ * The same, for the server start. Best effort: never throws, and names the outcome in `log` (fixed words only). The
+ * accounts are read only when there is a record.
+ */
+export function resolvePendingAiAudit(log?: (msg: string) => void): void {
+  let msg: string | undefined;
+  try {
+    const r = withAuthLock(() => replayPendingLocked((id) => read().accounts.some((a) => a.id === id)), 500);
+    if (r.written) msg = "audit: the missing lines of an AI account removal were written";
+    else if (r.setAside) msg = "audit: ai-accounts-pending.json was set aside; the log already shows another removal of that account";
+  } catch (e) {
+    const why = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
+    msg = `audit: the lines of an AI account removal could not be written (${why})`;
+  }
+  try {
+    if (msg) log?.(msg);
+  } catch {
+    // the log itself must not stop the server
   }
 }
 
@@ -241,6 +284,7 @@ export function addAiAccount(input: { name: unknown; kind: unknown; secret: unkn
   });
   return withAuthLock(() => {
     const file = read();
+    replayLocked(file);
     if (file.accounts.length >= AI_ACCOUNTS_MAX) throw new AiAccountError("too-many", `there can be at most ${AI_ACCOUNTS_MAX} AI accounts`);
     if (file.accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) throw new AiAccountError("duplicate", "there is an AI account with that name already");
     const account: Account = { id: randomUUID(), name, kind, created: new Date().toISOString(), fingerprint: fingerprintOf(secret) };
@@ -274,28 +318,43 @@ function withoutAccount(assignments: AiFile["assignments"], id: string): AiFile[
   );
 }
 
+/** The assignments without the entries of these people. */
+function withoutUsers(assignments: AiFile["assignments"], userIds: readonly string[]): AiFile["assignments"] {
+  return Object.fromEntries(Object.entries(assignments).filter(([userId]) => !userIds.includes(userId)));
+}
+
 /**
- * Removes an AI account that nobody is assigned to: the secret first, then the record. `oldKeysLeft`: old keys that could
- * not be deleted; running it again tries them again.
+ * Removes an AI account that nobody is assigned to: the secret first, then the record. It also clears every assignment
+ * (to any AI account) of a person who is no longer in users.json, with an audit line each. `oldKeysLeft`: old keys that
+ * could not be deleted; running it again tries them again. A `not-audited` error still carries `oldKeysLeft`: the
+ * account is removed. The lines are saved in `ai-accounts-pending.json` before anything changes, so a removal that
+ * stops partway still gets them at the next start or AI account change (#1614).
  */
 export function removeAiAccount(id: string, by = "cli"): { oldKeysLeft: number } {
   return withAuthLock(() => {
     const file = read();
+    replayLocked(file);
     const account = file.accounts.find((a) => a.id === id);
     if (!account) return removeLeftoversLocked(id, by);
+    // users.json is read only when there is an assignment; a broken one stops the removal
+    const assigned = Object.keys(file.assignments);
+    const names = new Map(assigned.length ? listUsers().map((u) => [u.id, u.name]) : []);
     // an entry of a deleted person (a delete that stopped at its last write) blocks nothing
     const who = assignedTo(file, id).flatMap((u) => {
-      const person = getUser(u.userId);
-      return person ? [`${person.name} (${u.agent})`] : [];
+      const name = names.get(u.userId);
+      return name === undefined ? [] : [`${name} (${u.agent})`];
     });
     if (who.length) {
       throw new AiAccountError("in-use", `this AI account is still used by ${who.join(", ")}; give them another AI account or the owner's setup first`);
     }
-    return auditedLocked(by, { action: "ai-account-remove", result: "ok", target: id, detail: account.kind }, () => {
+    const gone = assigned.filter((userId) => !names.has(userId)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const pending: PendingRemoval = { version: 1, by, time: new Date().toISOString(), account: id, kind: account.kind, cleared: gone };
+    const { cleared, removal } = eventsOfRemoval(pending);
+    return auditedLocked(by, removal, () => {
       const { oldKeysLeft } = removeCredentialsLocked(AI_ACCOUNTS_OWNER, id);
-      write({ ...file, accounts: file.accounts.filter((a) => a.id !== id), assignments: withoutAccount(file.assignments, id) });
+      write({ ...file, accounts: file.accounts.filter((a) => a.id !== id), assignments: withoutAccount(withoutUsers(file.assignments, gone), id) });
       return { oldKeysLeft };
-    });
+    }, cleared, pending, (r) => r.oldKeysLeft);
   });
 }
 
@@ -327,7 +386,7 @@ function removeLeftoversLocked(id: string, by: string): { oldKeysLeft: number } 
     try {
       audit.write();
     } catch {
-      throw new AiAccountError("not-audited", NOT_AUDITED);
+      throw new AiAccountError("not-audited", NOT_AUDITED, r.oldKeysLeft);
     }
     return { oldKeysLeft: r.oldKeysLeft };
   } finally {
@@ -363,6 +422,7 @@ export function setAiAccountOf(userId: string, input: { claude?: unknown; codex?
   return withAuthLock(() => {
     if (!getUser(userId)) throw new AiAccountError("no-user", "no such account");
     const file = read();
+    replayLocked(file);
     const old: Assignment = file.assignments[userId] ?? {};
     const next: Assignment = { ...old };
     const ready = storedIds();

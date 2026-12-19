@@ -5,7 +5,7 @@ import type { BurningTarget, EdgeTarget, LowTarget }from "../reliability/budget.
 import type { TargetId } from "../reliability/targets.js";
 import type { MonitorConfig, WatcherConfig } from "../config.js";
 import type { DurationHistory } from "../estimate.js";
-import type { RunLeftovers, RunSummary } from "../engine/state.js";
+import type { RunLeftovers, RunStatus, RunSummary } from "../engine/state.js";
 import { cleanLine, errorKind, explainError, GITHUB_LIMIT_RE, NOT_EXPLAINED, outputErrorLines } from "../errors.js";
 import { classifyFailure, failedIndex, safeSentence } from "../failure.js";
 import type { RateReading } from "../github.js";
@@ -29,6 +29,17 @@ export interface LogLine { at: string; text: string }
 
 /** A run that runs now, with the newest write to any of its logs. */
 export interface ActiveRun { run: RunSummary; lastWrite?: string }
+
+/** The newest run of the story that fixes a red branch (redStoryRuns in branch-red.ts). Plain data, no run id. */
+export interface FixRun {
+  repo: string; issue: number; status: RunStatus; finishedAt?: string; interrupted?: boolean;
+  /** A job of the story is queued or running (a new run of the issue, or a resume of one of its runs). */
+  busy?: boolean;
+  /** The failed run could not be loaded, so its state now is not known: nothing is judged about it. */
+  unknown?: boolean;
+  /** The failed step and its error, when the run has them. */
+  step?: string; error?: string;
+}
 
 /** A lock the lock tool honours. `orphanSince` is set while its owner is not running. No run id. */
 export interface AreaLock { repo: string; areas: string[]; at: string; orphanSince?: string }
@@ -88,6 +99,8 @@ export interface DetectorInput {
   ciWatch?: CiMainRed[];
   /** Red base branches and red CI workflows (as for the red-branch incident); undefined: not known. */
   baseReds?: LiveRed[]; ciReds?: CiRed[];
+  /** The newest run of each red branch's fix or bug story; undefined: not known. */
+  fixRuns?: FixRun[];
   /** Repositories set to Ask that have open pull requests of dependency-update bots (see bot-prs.ts). */
   botPrs?: BotPrsAsk[];
   /** The newest error-budget answers of the watched repositories; undefined: not known (then nothing is judged). */
@@ -342,8 +355,31 @@ const watcherSilent: Detector = {
   },
 };
 
+/** A failed run that no fixed rule explains: the step it failed at and the first line of its error. */
+export interface Unexplained {
+  step: string;
+  line: string;
+  repo?: string;
+  record?: RunSummary["history"][number];
+}
+
+/** The one test of "no fixed rule explains this failure", of the detector and of self-healing. */
+export function unexplainedFailure(run: RunSummary): Unexplained | undefined {
+  if (run.status !== "failed") return undefined;
+  const { step, error, record } = failure(run);
+  if (explainError(error, "run").why !== NOT_EXPLAINED) return undefined;
+  // The model's note is not a rule: it is left out, so the run counts as before.
+  if (classifyFailure({ status: run.status, reason: run.reason, history: run.history, failureNote: undefined }).cause !== "code") return undefined;
+  const line = cleanLine(error.split("\n").find((l) => l.trim()) ?? "").slice(0, 160);
+  const repo = ownerRepo(run);
+  return { step, line, ...(repo ? { repo } : {}), ...(record ? { record } : {}) };
+}
+
+export const unexplainedFingerprint = (flow: string, u: Pick<Unexplained, "step" | "line" | "repo">): string =>
+  `unexplained-failure|${u.repo ?? ""}|${flow}|${u.step}|${u.line}`;
+
 /** A run failed with an error that no rule of the Foundry explains. */
-const unexplainedFailure: Detector = {
+const unexplainedFailureDetector: Detector = {
   name: "unexplained-failure",
   repair: "auto",
   description: "A run failed with an error that no rule of the Foundry explains. It may be a bug that needs a fix.",
@@ -351,13 +387,10 @@ const unexplainedFailure: Detector = {
     const from = now.getTime() - config.unexplained_failure.within_hours * HOUR;
     const groups = new Map<string, { flow: string; step: string; line: string; more: string[]; newest: number; repo?: string; times: number[] }>();
     for (const run of runs) {
-      if (run.status !== "failed" || when(run) < from) continue;
-      const { step, error, record } = failure(run);
-      if (explainError(error, "run").why !== NOT_EXPLAINED) continue;
-      // The model's note is not a rule: it is left out, so the run counts as before.
-      if (classifyFailure({ status: run.status, reason: run.reason, history: run.history, failureNote: undefined }).cause !== "code") continue;
-      const line = cleanLine(error.split("\n").find((l) => l.trim()) ?? "").slice(0, 160);
-      const repo = ownerRepo(run);
+      if (when(run) < from) continue;
+      const u = unexplainedFailure(run);
+      if (!u) continue;
+      const { step, line, record, repo } = u;
       const key = `${run.flow}|${step}|${line}|${repo ?? ""}`;
       const g = groups.get(key) ?? { flow: run.flow, step, line, more: [], newest: -1, repo, times: [] };
       g.times.push(when(run));
@@ -370,7 +403,7 @@ const unexplainedFailure: Detector = {
     }
     return [...groups.values()].filter((g) => g.times.length >= config.unexplained_failure.runs).map((g) => ({
       detector: "unexplained-failure",
-      fingerprint: `unexplained-failure|${g.repo ?? ""}|${g.flow}|${g.step}|${g.line}`,
+      fingerprint: unexplainedFingerprint(g.flow, g),
       severity: "minor" as const,
       summary: `A run of flow ${g.flow} failed${g.step ? ` at step ${g.step}` : ""} with an error the Foundry cannot explain.`,
       evidence: { counts: { failures: g.times.length }, times: latest(g.times), steps: g.step ? [g.step] : [], lines: [...new Set([g.line, ...g.more].filter(Boolean))].slice(0, 5), flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
@@ -520,7 +553,7 @@ const botPrsOpen: Detector = {
   },
 };
 
-export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, diskLow, ciMainRed, botPrsOpen];
+export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailureDetector, selfUpdate, memoryGrowth, diskLow, ciMainRed, botPrsOpen];
 
 /** Hides what an error message of a crashed detector may hold: folders and long numbers. */
 const safeMessage = (e: unknown) => cleanLine(String((e as Error)?.message ?? e)).slice(0, 200);

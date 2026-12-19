@@ -1,3 +1,4 @@
+import { storedFlowDef, unpinRoleTargets, type RolePin } from "../agents/role-target.js";
 import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
@@ -20,6 +21,7 @@ import type { RunSkillPlan } from "../skills/run-plan.js";
 import type { SessionToolGrant } from "../skills/tool-policy.js";
 import type { PlanPoint } from "./plan-points.js";
 import type { DecidedRound } from "./questions.js";
+import type { RunHealing } from "../monitor/healing.js";
 import type { OutputLabel } from "./untrusted.js";
 
 export type RunStatus = "running" | "succeeded" | "failed" | "cancelled" | "stopped" | "waiting";
@@ -75,6 +77,8 @@ export interface StepRecord {
   retried?: { blips: number; models: number };
   /** The step gave up on the model of a routing rule and ran on the rule's `else` model (#1583). */
   switched?: { from: string; to: string; why: string; rule: number };
+  /** `switched` is the switch of this step's earlier record, whose try a restart of the server stopped (#1585): one visit, one switch. */
+  continuesSwitch?: true;
   /** Tool calls Claude Code refused (at most 5), e.g. "Bash: mkdir out". */
   denied?: string[];
   /** The step was refused by an access rule (no key, no sign-in, no sandbox); the run failed at once. Absent on older runs. */
@@ -187,6 +191,8 @@ export interface RunSummary {
   runId: string;
   /** Set on runs whose test runs are recorded from their start; without it the test counts are not known (older runs). */
   testRecording?: 1;
+  /** Set on runs that record a switch to a routing rule's else model (#1585); without it a missing `switched` is not known (older runs). */
+  elseRecording?: 1;
   /** Set when a restart found test run records no history names (see unrecordedTestRuns): the test counts are not known. */
   testCountsUnknown?: true;
   /** The workspace (#816). Absent: "default" (also older runs). */
@@ -196,6 +202,11 @@ export interface RunSummary {
   flowDef: Flow;
   /** The coder and reviewer specs the run started with (#1388); a resume uses them. Absent on older runs: none set. */
   roles?: { coder?: string; reviewer?: string };
+  /**
+   * Only in run.json (#1422): the agent/model fields saveRun wrote into flowDef for steps that take a role, so a version
+   * without roles runs them on the same agent. The loaders remove them.
+   */
+  rolePins?: RolePin[];
   task: string;
   vars: Record<string, string>;
   repo: string;
@@ -203,6 +214,8 @@ export interface RunSummary {
   reason?: string;
   /** When a watcher saw the run's open issue without its trigger label while the run waited for answers or was cancelled while stopped. A resume removes it. */
   parkedAt?: string;
+  /** When the run was resumed once by itself after a dependency it failed on came back (#1600). Never cleared. */
+  dependencyRetriedAt?: string;
   runDir: string;
   /** In memory only: the stored runDir of a run that was read from runs-archive. */
   movedFrom?: string;
@@ -324,6 +337,8 @@ export interface RunSummary {
   archivedBy?: string;
   /** When the clean-up removed the run's `workspace/` folder (the record, logs and evidence stay). A resume clones again and clears it. Absent: not removed. */
   workspaceRemovedAt?: string;
+  /** The failures and problem stops of the run, and who started it again while one was open (#1568, see monitor/healing.ts). Written in the same save as the status. Absent on older runs and runs that never failed. */
+  healing?: RunHealing;
 }
 
 /** An answer a person gave on the run page to the questions a run stopped with. */
@@ -390,6 +405,8 @@ export interface RunBrief {
   localTest?: true;
   /** The workspace stored with the run (#817); absent: "default". */
   workspace?: string;
+  /** `healing` of the run as stored (read it with `healingOf`). */
+  healing?: unknown;
 }
 
 export const TASK_LINE_MAX = 200;
@@ -564,7 +581,8 @@ function setSlot(file: string, slot: IndexSlot): IndexSlot {
 }
 
 /** The entry of a run.json that was read (undefined when it has no runId or status). */
-export function indexEntryOf(s: RunSummary, dirName: string, mtimeMs: number): RunIndexEntry | undefined {
+export function indexEntryOf(stored: RunSummary, dirName: string, mtimeMs: number): RunIndexEntry | undefined {
+  const s = fromStoredRun(stored);
   if (!s || typeof s.runId !== "string" || typeof s.status !== "string") return undefined;
   // A cut of a long string can point into the whole string, which then stays in memory with it. The index lives as long
   // as the server, so it keeps its own copies (#913): else every run keeps all the output its steps captured.
@@ -616,15 +634,29 @@ export function readIndexSlot(runsDir: string, id: string): IndexSlot | undefine
 }
 
 /**
+ * What a read of one run.json came to. `failed`: the file is there but could not be read or used (#1624); `slot` may
+ * still hold the entry of an earlier read.
+ */
+export interface IndexRead {
+  slot?: IndexSlot;
+  status: "ok" | "missing" | "failed";
+}
+
+function readOfSlot(slot: IndexSlot | undefined): IndexRead {
+  if (!slot) return { status: "missing" };
+  return { slot, status: slot.entry ? "ok" : "failed" };
+}
+
+/**
  * Like readIndexSlot, with fs/promises. Never throws. A write by this process that lands while the file is read wins
  * (the slot changed), and a missing file removes the slot only when nothing wrote it meanwhile.
  */
-export async function readIndexSlotAsync(runsDir: string, id: string): Promise<IndexSlot | undefined> {
+export async function readIndexSlotAsync(runsDir: string, id: string): Promise<IndexRead> {
   const file = runFile(join(runsDir, id));
   const before = store.get(file);
   try {
     const st = await stat(file);
-    if (before && before.mtimeMs === st.mtimeMs && before.size === st.size) return before;
+    if (before && before.mtimeMs === st.mtimeMs && before.size === st.size) return readOfSlot(before);
     const text = await readFile(file, "utf8");
     let entry: RunIndexEntry | undefined;
     try {
@@ -633,11 +665,15 @@ export async function readIndexSlotAsync(runsDir: string, id: string): Promise<I
       entry = undefined;
     }
     const now = store.get(file);
-    if (now !== before) return now; // written (or removed) by this process while we read
-    return setSlot(file, { runsDir, id, mtimeMs: st.mtimeMs, size: st.size, ...(entry ? { entry } : {}) });
+    if (now !== before) return readOfSlot(now); // written (or removed) by this process while we read
+    return readOfSlot(setSlot(file, { runsDir, id, mtimeMs: st.mtimeMs, size: st.size, ...(entry ? { entry } : {}) }));
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT" && store.get(file) === before) dropIndexSlot(file);
-    return store.get(file);
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" && store.get(file) === before) dropIndexSlot(file);
+    const slot = store.get(file);
+    // ENOTDIR: a stray file in the runs folder, not a run
+    if (slot !== before || code === "ENOENT" || code === "ENOTDIR") return readOfSlot(slot);
+    return { ...(slot ? { slot } : {}), status: "failed" };
   }
 }
 
@@ -696,15 +732,30 @@ export function testLeftoversOf(history: StepRecord[] | undefined): RunLeftovers
 
 function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
   const leftovers = testLeftoversOf(s.history);
-  return { ...(leftovers ? { testLeftovers: leftovers } : {}), runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.vars?.repo_id === "string" && !s.vars?.github_repo ? { repoId: s.vars.repo_id } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
+  return { ...(leftovers ? { testLeftovers: leftovers } : {}), runId: s.runId, flow: s.flow, status: s.status, startedAt: s.startedAt, finishedAt: s.finishedAt, source: s.source, owner: s.owner, runDir: s.runDir, dirName: id, updatedAt: new Date(Math.round(mtimeMs)).toISOString(), ...(typeof s.vars?.github_repo === "string" ? { githubRepo: s.vars.github_repo } : {}), ...(typeof s.vars?.repo_id === "string" && !s.vars?.github_repo ? { repoId: s.vars.repo_id } : {}), ...(typeof s.archivedAt === "string" ? { archived: true } : {}), ...(typeof s.vars?.issue === "string" ? { issue: s.vars.issue } : {}), ...(Array.isArray(s.timeLimits) ? { timeLimits: s.timeLimits } : {}), ...(typeof s.vars?.pr === "string" ? { pr: s.vars.pr } : {}), ...(typeof s.vars?.ci_run === "string" ? { ciRun: s.vars.ci_run } : {}), ...(typeof s.vars?.chore_day === "string" ? { choreDay: s.vars.chore_day } : {}), ...(typeof s.vars?.chore_watcher === "string" ? { choreWatcher: s.vars.chore_watcher } : {}), ...(taskLineOf(s.task) !== undefined ? { taskLine: taskLineOf(s.task) } : {}), ...(issueTitleOf(s) !== undefined ? { issueTitle: issueTitleOf(s) } : {}), ...(s.autonomy !== undefined ? { autonomy: s.autonomy } : {}), ...(s.localTest ? { localTest: true as const } : {}), ...(s.healing && typeof s.healing === "object" ? { healing: s.healing } : {}), ...(typeof s.workspace === "string" ? { workspace: s.workspace } : {}), ...((s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? "") ? { interrupted: true as const } : {}) };
 }
 
 export const runFile = (runDir: string) => join(runDir, "run.json");
 export const liveLogFile = (runDir: string) => join(runDir, "live.log");
 
+/** The run as run.json holds it: the roles of its steps written out, and listed in `rolePins`. `s` is not changed. */
+function toStoredRun(s: RunSummary): RunSummary {
+  const { flowDef, pins } = storedFlowDef(s);
+  if (!pins.length && s.rolePins === undefined) return s;
+  const { rolePins: _old, ...run } = s;
+  return { ...run, flowDef, ...(pins.length ? { rolePins: pins } : {}) };
+}
+
+/** A parsed run.json as the engine works on it: without the fields toStoredRun wrote. Never throws. */
+function fromStoredRun(s: RunSummary): RunSummary {
+  if (!s || typeof s !== "object" || s.rolePins === undefined) return s;
+  const { rolePins, ...run } = s;
+  return { ...run, flowDef: unpinRoleTargets(s.flowDef, rolePins, s.roles) };
+}
+
 export function saveRun(s: RunSummary) {
   if ((s as unknown as Record<symbol, unknown>)[SLIM_RUN]) throw new Error("a slim run cannot be saved");
-  replaceRunFile(runFile(s.runDir), JSON.stringify(s, null, 2));
+  replaceRunFile(runFile(s.runDir), JSON.stringify(toStoredRun(s), null, 2));
   noteRunWritten(s.runDir, s);
 }
 
@@ -864,7 +915,7 @@ export function rewriteRunMark(runDir: string, change: (s: Record<string, unknow
 export function loadRun(runsDir: string, runId: string): RunSummary | undefined {
   const dir = runDirOf(runsDir, runId);
   if (!dir) return undefined;
-  const s = parseRunText(readFileSync(runFile(dir), "utf8")) as RunSummary;
+  const s = fromStoredRun(parseRunText(readFileSync(runFile(dir), "utf8")) as RunSummary);
   return dirname(dir) === runsArchiveDir(runsDir) ? fromArchive(s, dir) : s;
 }
 
@@ -874,7 +925,7 @@ export async function loadRunAsync(runsDir: string, runId: string): Promise<RunS
   const archive = runsArchiveIn(runsDir);
   for (const dir of [...allRunsDirs(runsDir), ...(archive ? [archive] : [])]) {
     try {
-      const s = parseRunText(await readFile(runFile(join(dir, runId)), "utf8")) as RunSummary;
+      const s = fromStoredRun(parseRunText(await readFile(runFile(join(dir, runId)), "utf8")) as RunSummary);
       return dir === archive ? fromArchive(s, join(dir, runId)) : s;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
@@ -888,7 +939,7 @@ export async function loadRunAsync(runsDir: string, runId: string): Promise<RunS
 function loadRunIn(dir: string, id: string): RunSummary | undefined {
   const p = runFile(join(dir, id));
   if (!existsSync(p)) return undefined;
-  return parseRunText(readFileSync(p, "utf8")) as RunSummary;
+  return fromStoredRun(parseRunText(readFileSync(p, "utf8")) as RunSummary);
 }
 
 export function listRunIds(runsDir: string): string[] {

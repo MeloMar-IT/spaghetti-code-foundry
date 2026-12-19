@@ -1,13 +1,13 @@
 // Agent steps sign in with the owner's shared AI account (#1378): the env decision as unit tests, then the engine with the fakes.
-// test-budget: seven engine cases (about 2 s each, a real run with fake agents) are the wiring of a security decision; the rest are unit tests.
+// test-budget: eight engine cases (about 2 s each, a real run with fake agents) are the wiring of a security decision; the rest are unit tests.
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { accountIdFor, aiAccountRefused, aiAccountSignIn, aiAccountUnreadable, claudeSettingsConflict } from "../src/agents/ai-account-env.js";
-import { specOf, toTarget } from "../src/agents/targets.js";
-import { AI_ACCOUNTS_OWNER, addAiAccount, aiAccountsPath, setAiAccountOf } from "../src/auth/ai-accounts.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { accountAgentsOf, accountIdFor, aiAccountBusy, aiAccountRefused, aiAccountSignIn, aiAccountUnreadable, claudeSettingsConflict, readRunAccounts, stepAccountSignIn } from "../src/agents/ai-account-env.js";
+import { isAuthError, isTransientError, specOf, toTarget } from "../src/agents/targets.js";
+import { AI_ACCOUNTS_OWNER, AiAccountError, addAiAccount, aiAccountsPath, setAiAccountOf } from "../src/auth/ai-accounts.js";
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
 import { setAiToken } from "../src/auth/ai-token.js";
 import { addRepo } from "../src/auth/repos.js";
@@ -116,6 +116,96 @@ describe("aiAccountSignIn", () => {
     expect(accountIdFor({ unreadable: true }, target("codex"))).toBe("unreadable");
     expect(accountIdFor({ claude: "a" }, target("codex"))).toBeUndefined();
     expect(accountIdFor(undefined, target("codex"))).toBeUndefined();
+  });
+});
+
+const busyRead = (): never => {
+  throw new AiAccountError("busy", "busy");
+};
+const goneRead = (): never => {
+  throw new AiAccountError("unreadable", "gone");
+};
+
+describe("stepAccountSignIn", () => {
+  const t = target("claude:anthropic");
+
+  it("tells a busy store from a refusal", () => {
+    expect(stepAccountSignIn({ claude: "id" }, t, busyRead)).toEqual({ busy: aiAccountBusy("claude") });
+    expect(stepAccountSignIn({ claude: "id" }, t, goneRead)).toEqual({ refused: aiAccountUnreadable("claude") });
+  });
+
+  it("gives what aiAccountSignIn gives for a working read, and reads nothing without accounts", () => {
+    const ok = stub("claude-oauth-token");
+    expect(stepAccountSignIn({ claude: "id" }, t, ok)).toEqual(aiAccountSignIn({ claude: "id" }, t, ok));
+    const read = vi.fn(busyRead);
+    expect(stepAccountSignIn(undefined, t, read)).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("words a busy store as a brief outage, never as a sign-in error", () => {
+    for (const agent of ["claude", "codex"] as const) {
+      expect(isTransientError(aiAccountBusy(agent), aiAccountBusy(agent))).toBe(true);
+      expect(isAuthError(aiAccountBusy(agent), aiAccountBusy(agent))).toBe(false);
+    }
+  });
+});
+
+describe("readRunAccounts", () => {
+  const log = () => {};
+  const account = stub("claude-oauth-token")();
+  const waits = (v: string) => vi.stubEnv("FACTORY_TRANSIENT_RETRY_MS", v);
+  afterEach(() => void vi.unstubAllEnvs());
+
+  it("tries again while the store is busy and replays the good read", async () => {
+    waits("0,0");
+    const read = vi.fn().mockImplementationOnce(busyRead).mockReturnValue(account);
+    const r = await readRunAccounts({ claude: "id" }, { log, read });
+    expect("read" in r && r.read("id", "claude")).toEqual(account);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("says busy when the tries run out", async () => {
+    waits("0,0");
+    const read = vi.fn(busyRead);
+    expect(await readRunAccounts({ claude: "id" }, { log, read })).toEqual({ busy: true, agent: "claude" });
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops the wait on a cancel", async () => {
+    waits("600000");
+    const stop = new AbortController();
+    const r = await readRunAccounts({ claude: "id" }, { log: () => stop.abort(), signal: stop.signal, read: busyRead });
+    expect(r).toEqual({ cancelled: true });
+  });
+
+  it("reads only the agents the flow uses: a busy account nobody uses neither waits nor stops", async () => {
+    waits("0,0");
+    const read = vi.fn(busyRead);
+    const r = await readRunAccounts({ claude: "id", codex: "id" }, { log, read, agents: [] });
+    expect("read" in r).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    const codexOnly = vi.fn((id: string, agent: "claude" | "codex") => (agent === "claude" ? busyRead() : { id, name: "C", kind: "openai-api-key" as const, secret: SECRET }));
+    const only = await readRunAccounts({ claude: "id", codex: "id" }, { log, read: codexOnly, agents: ["codex"] });
+    expect("read" in only && only.read("id", "codex").name).toBe("C");
+    expect(codexOnly).toHaveBeenCalledTimes(1);
+    expect(codexOnly.mock.calls[0]?.[1]).toBe("codex");
+  });
+
+  it("names the agents whose targets read an account: none for a local model, another provider or a flow without agents", () => {
+    const accounts = { claude: "id", codex: "id" };
+    expect(accountAgentsOf(accounts, [])).toEqual([]);
+    expect(accountAgentsOf(accounts, [target("claude:ollama:m")])).toEqual([]);
+    expect(accountAgentsOf(accounts, [target("claude:anthropic")])).toEqual(["claude"]);
+    expect(accountAgentsOf(accounts, [target("codex")])).toEqual(["codex"]);
+    expect(accountAgentsOf({ unreadable: true }, [target("claude:anthropic")])).toEqual([]);
+  });
+
+  it("does not try an unreadable account again, and the reader gives that error", async () => {
+    waits("0");
+    const read = vi.fn(goneRead);
+    const r = await readRunAccounts({ codex: "id" }, { log, read });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(() => "read" in r && r.read("id", "codex")).toThrow("gone");
   });
 });
 
@@ -283,6 +373,28 @@ describe("steps of runs with an AI account", () => {
     expect(s.history).toHaveLength(1);
     expect(out(s, "a")).not.toContain("zzmarker");
     expect(written(s)).not.toContain("retrying on");
+  });
+
+  it("a busy credential store pauses the run after a retry: no agent runs and no other model is tried", async () => {
+    const acc = addAiAccount({ name: "Busy", kind: "claude-oauth-token", secret: A });
+    setAiAccountOf(user.id, { claude: acc.id });
+    vi.stubEnv("FACTORY_TRANSIENT_RETRY_MS", "0");
+    const lock = join(process.env.FACTORY_HOME!, "auth.lock");
+    try {
+      const router = { rules: [{ step: "^a$", model: "opus", else: "codex" }], fallback: ["codex"] };
+      const s = await go(flowOf(shell("lock", `mkdir '${lock}' && echo 1 > '${lock}/pid'`) + step("a", "SAY zzmarker")), user.id, { router });
+      expect(s.status, s.reason).toBe("stopped");
+      expect(s.reason).toMatch(/^usage limit reached: .*credential store is temporarily unavailable/);
+      const a = s.history.find((h) => h.id === "a")!;
+      expect(a.retried?.blips).toBeGreaterThanOrEqual(1);
+      expect(a.switched).toBeUndefined();
+      expect(out(s, "a")).not.toContain("zzmarker");
+      expect(written(s)).not.toContain("retrying on");
+      expect(written(s)).not.toContain(A);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(lock, { recursive: true, force: true });
+    }
   });
 
   it("a resume keeps the recorded account although the assignment changed", async () => {

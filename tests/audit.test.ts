@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -25,16 +25,21 @@ const id = () => randomUUID();
 
 // the lock cannot be removed from a folder that cannot be written (root can write anyway)
 describe.skipIf(process.getuid?.() === 0)("a lock that cannot be released", () => {
-  const stuck = <T>(fn: () => T): unknown => {
+  const stuck = <T>(fn: () => T, onUnlockFailed?: (e: StoreError) => void): unknown => {
     try {
-      return withAuthLock(() => {
-        chmodSync(home, 0o500);
-        return fn();
-      });
+      return withAuthLock(
+        () => {
+          chmodSync(home, 0o500);
+          return fn();
+        },
+        undefined,
+        onUnlockFailed,
+      );
     } catch (e) {
       return e;
     } finally {
       chmodSync(home, 0o700);
+      rmSync(join(home, "auth.lock"), { recursive: true, force: true });
     }
   };
 
@@ -45,6 +50,22 @@ describe.skipIf(process.getuid?.() === 0)("a lock that cannot be released", () =
   it("does not hide the error of the work", () => {
     const own = new Error("the work failed");
     expect(stuck(() => { throw own; })).toBe(own);
+  });
+
+  it("goes to the callback, and the value of the work is kept", () => {
+    const failures: StoreError[] = [];
+    expect(stuck(() => 1, (e) => void failures.push(e))).toBe(1);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ kind: "cannot-write", message: expect.stringContaining("cannot be unlocked") });
+  });
+
+  it("does not hide the error of the work when there is a callback", () => {
+    const own = new Error("the work failed");
+    expect(stuck(() => { throw own; }, () => {})).toBe(own);
+  });
+
+  it("keeps the value when the callback throws", () => {
+    expect(stuck(() => 1, () => { throw new Error("the log failed"); })).toBe(1);
   });
 });
 const lines = () => readFileSync(auditPath(), "utf8").split("\n").filter(Boolean);
@@ -202,6 +223,32 @@ describe("openAppendLocked", () => {
       }),
     );
     expect(r).toMatchObject({ kind: "cannot-write" });
+  });
+
+  it("starts on a new line after a line that was cut off since the open", () => {
+    const path = join(home, "x.jsonl");
+    writeFileSync(path, "old\n");
+    withAuthLock(() => {
+      const f = openAppendLocked(path);
+      appendFileSync(path, "cut-"); // as a half-done write through another handle leaves it
+      f.append("new");
+      f.close();
+    });
+    expect(readFileSync(path, "utf8")).toBe("old\ncut-\nnew\n");
+  });
+
+  it("adds one break only when two open handles follow a cut-off line", () => {
+    const path = join(home, "x.jsonl");
+    withAuthLock(() => {
+      const a = openAppendLocked(path);
+      const b = openAppendLocked(path);
+      appendFileSync(path, "cut-");
+      a.append("first");
+      b.append("second");
+      a.close();
+      b.close();
+    });
+    expect(readFileSync(path, "utf8")).toBe("cut-\nfirst\nsecond\n");
   });
 
   it("writes a long line whole", () => {

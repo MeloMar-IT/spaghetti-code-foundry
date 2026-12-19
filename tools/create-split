@@ -7,7 +7,10 @@
 //   ### ISSUE 2: …
 // Each new issue gets the original's labels (minus claude-factory status labels), the build label
 // (FACTORY_VAR_TRIGGER_LABEL), the review label if the original had it, and a "Depends on" section
-// with the real issue numbers. Safe to run twice: a second run finds its earlier comment and stops.
+// with the real issue numbers. Safe to stop and run again: the finished comment is posted last (after the labels are off and the close is read back), a run that
+// stopped after the parts were made goes on with them (partial marker), and a run that stopped while making them finds the open parts
+// again by the hidden last line of their body (`split-part of=<parent> part=<n> plan=<hash>`; on GitHub only parts made by this account).
+// Every gh call times out (FACTORY_GH_TIMEOUT_MS, default 120000). With 1000 or more open issues nothing is made or closed.
 // An issue that is itself a split part, or whose parts are still open (tools/split-family), is not split again,
 // unless FACTORY_SPLIT_CONFIRMED=1 (the flow sets it when the owner approved this split).
 // Output: one "#N title" line per new issue, then "SPLIT_PARTS: #a #b …" once all of them exist (before the listing comment).
@@ -30,7 +33,25 @@ const DONE_RE = /^<!-- (?:claude-factory|spaghetti-code-foundry) split run=\S* -
 const HEADING = "🤖 **Spaghetti Code Foundry** split this issue into";
 // Our finished-split comments: current heading, and the one used before the rename.
 const OURS = [HEADING, "🤖 **claude-factory** split this issue into"];
-const gh = (args, input) => execFileSync(process.env.FACTORY_GH_BIN || "gh", args, { encoding: "utf8", input, stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] }).trim();
+// Every gh call has a time limit (FACTORY_GH_TIMEOUT_MS, 1 ms to 1 hour, default 120 s); a call that does not answer is killed.
+const GH_TIMEOUT_MS = (() => {
+  const v = Number(process.env.FACTORY_GH_TIMEOUT_MS);
+  return Number.isInteger(v) && v > 0 && v <= 3_600_000 ? v : 120_000;
+})();
+const MAX_BUFFER = 256 * 1024 * 1024; // the open list carries whole bodies
+const LIMIT = 1000; // gh's cap for a list: at this size we cannot know that we saw every open issue
+const gh = (args, input) => {
+  try {
+    return execFileSync(process.env.FACTORY_GH_BIN || "gh", args, { encoding: "utf8", input, maxBuffer: MAX_BUFFER, timeout: GH_TIMEOUT_MS, killSignal: "SIGKILL", stdio: [input ? "pipe" : "ignore", "pipe", "pipe"] }).trim();
+  } catch (e) {
+    if (e?.code === "ETIMEDOUT") throw new Error(`gh ${args.slice(0, 2).join(" ")} did not answer within ${GH_TIMEOUT_MS / 1000} s`, { cause: e });
+    throw e;
+  }
+};
+// The last line of the body of every part: finds the parts of this plan again after a stop (see adoptParts).
+const SPLIT_PART_RE = /^<!-- claude-factory split-part of=(\d+) part=(\d+) plan=([0-9a-f]{64}) -->$/;
+const partMarker = (parent, n, plan) => `<!-- claude-factory split-part of=${parent} part=${n} plan=${plan} -->`;
+const lastLine = (body) => String(body ?? "").replace(/\r/g, "").split("\n").map((l) => l.trim()).filter(Boolean).at(-1) ?? "";
 
 function fail(msg) {
   console.error(`create-split: ${msg}`);
@@ -40,8 +61,9 @@ function fail(msg) {
 // Every story call goes through the story store (dist/stories/store.js), on the runner above.
 let storeForTool;
 let isStoryRepoName;
+let isLocalRepoName;
 try {
-  ({ storeForTool, isStoryRepoName } = await import(new URL("../dist/stories/store.js", import.meta.url).href));
+  ({ storeForTool, isStoryRepoName, isLocalRepoName } = await import(new URL("../dist/stories/store.js", import.meta.url).href));
 } catch (e) {
   fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
 }
@@ -56,9 +78,10 @@ try {
 // The dependants are moved onto the parts before the original is closed. Checked before any part is made: without this helper
 // the original would be closed with its dependants still naming it.
 let moveDependantToParts;
+let partsMoveState;
 try {
-  ({ moveDependantToParts } = await import(new URL("../dist/refinement/dependants.js", import.meta.url).href));
-  if (typeof moveDependantToParts !== "function") throw new Error("dist/ has no moveDependantToParts (run npm run build)");
+  ({ moveDependantToParts, partsMoveState } = await import(new URL("../dist/refinement/dependants.js", import.meta.url).href));
+  if (typeof moveDependantToParts !== "function" || typeof partsMoveState !== "function") throw new Error("dist/ has no moveDependantToParts or partsMoveState (run npm run build)");
 } catch (e) {
   fail(`could not load the dependency rewrite: ${String(e?.message || e).split("\n")[0]}`);
 }
@@ -103,10 +126,59 @@ if (partial && partial[2] !== planHash) {
   fail(`an earlier run made the parts #${partial[1].split(",").join(", #")} of #${parentNo} from a different plan: not creating new parts. Check those issues, then close or edit them by hand.`);
 }
 const resumed = partial ? partial[1].split(",").map(Number) : undefined;
-if (!resumed && process.env.FACTORY_SPLIT_CONFIRMED !== "1") {
-  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./split-family", import.meta.url))], { encoding: "utf8", env: process.env });
+const local = isLocalRepoName(repo);
+
+// The open issues. A list of 1000 may be cut short, so then we cannot know that we saw every dependant: nothing is made or closed.
+function readOpen() {
+  let list;
+  try {
+    list = JSON.parse(stories.openList(LIMIT, local ? "number,title,body,labels,state" : "number,title,body,labels,state,author"));
+  } catch (e) {
+    fail(`could not read the open issues of ${repo}: ${String(e?.message || e).split("\n")[0]}; not changing anything`);
+  }
+  if (!Array.isArray(list)) fail(`could not read the open issues of ${repo}; not changing anything`);
+  return list;
+}
+function checkSize(list, missing) {
+  if (list.length + missing >= LIMIT) fail(`${repo} has ${list.length} open issues${missing ? ` and ${missing} more parts are to be made` : ""}: ${LIMIT} or more, so the tool could not check every open issue. Not making or closing anything.`);
+}
+
+// Parts an earlier run made and did not record on the original: open issues whose last body line is our marker for this parent and
+// this plan. On GitHub only issues made by this account count (anyone can write the marker); if that account cannot be read, nothing is made.
+const created = new Map();
+const open0 = readOpen();
+if (!resumed) {
+  const wanted = new Set(parts.map((p) => p.n));
+  const found = [];
+  for (const i of open0) {
+    if (String(i.number) === parentNo) continue;
+    const m = SPLIT_PART_RE.exec(lastLine(i.body));
+    if (m && m[1] === parentNo && m[3] === planHash && wanted.has(Number(m[2]))) found.push({ number: i.number, part: Number(m[2]), login: String(i.author?.login ?? "") });
+  }
+  let trusted = found;
+  if (found.length && !local) {
+    let viewer = "";
+    try {
+      viewer = String(stories.viewer()).trim().toLowerCase();
+    } catch {
+      viewer = "";
+    }
+    if (!viewer) fail(`found issues that look like parts of #${parentNo} from an earlier run (${found.map((f) => `#${f.number}`).join(", ")}), but could not read which account this is, so they cannot be trusted. Not making new parts. Check them by hand.`);
+    trusted = found.filter((f) => f.login.toLowerCase() === viewer);
+    for (const f of found) if (!trusted.includes(f)) console.log(`note: #${f.number} carries a split-part marker of #${parentNo} but was made by someone else: not used`);
+  }
+  for (const f of trusted.sort((a, b) => a.number - b.number)) {
+    if (created.has(f.part)) console.log(`note: #${f.number} also claims part ${f.part} of #${parentNo}; check it by hand`);
+    else created.set(f.part, f.number);
+  }
+}
+const adopted = new Set(created.keys());
+checkSize(open0, resumed ? 0 : parts.length - adopted.size);
+
+if (!resumed && !adopted.size && process.env.FACTORY_SPLIT_CONFIRMED !== "1") {
+  const r = spawnSync(process.execPath, [fileURLToPath(new URL("./split-family", import.meta.url))], { encoding: "utf8", env: process.env, timeout: GH_TIMEOUT_MS * 5, killSignal: "SIGKILL" });
   const family = /^FAMILY: *(\S+)\s*$/m.exec(r.stdout ?? "")?.[1];
-  if (r.status !== 0 || !family) fail(`could not check #${parentNo} for earlier splits (${(r.stderr || "").trim()}); not creating new parts`);
+  if (r.status !== 0 || !family) fail(`could not check #${parentNo} for earlier splits (${r.error?.code === "ETIMEDOUT" ? "timed out" : (r.stderr || "").trim()}); not creating new parts`);
   if (family !== "none") fail(`#${parentNo} ${family === "part" ? "is itself a part of an earlier split" : "still has open parts from an earlier split"} — not creating new parts. Plan it again against those parts, or let the owner approve the split in the flow.\n${r.stdout.trim()}`);
 }
 const isStatus = (l) => /^factory[:_]/i.test(l);
@@ -116,13 +188,16 @@ if (reviewLabel && (parent.labels ?? []).some((l) => l.name === reviewLabel)) la
 const epic = /^\*\*Epic:\*\*.*$/m.exec(parent.body ?? "")?.[0];
 
 // ── create in order, mapping part numbers to the new issue numbers ──
-const created = new Map();
 if (resumed) {
   if (resumed.length !== parts.length) fail(`an earlier run made ${resumed.length} parts of #${parentNo}, and this plan has ${parts.length}: not creating new parts. Check the issues by hand.`);
   parts.forEach((p, i) => created.set(p.n, resumed[i]));
   console.log(`resumed: the parts ${resumed.map((n) => `#${n}`).join(" ")} were made by an earlier run`);
 }
 for (const [i, p] of resumed ? [] : parts.entries()) {
+  if (created.has(p.n)) {
+    console.log(`#${created.get(p.n)} ${p.title} (made by an earlier attempt)`);
+    continue;
+  }
   const deps = p.deps.map((d) => {
     const m = /^#?(\d+)$/.exec(d);
     if (!m) return d;
@@ -146,6 +221,8 @@ for (const [i, p] of resumed ? [] : parts.entries()) {
     "",
     "### Depends on",
     deps.length ? deps.join(", ") : "None (can be built on its own).",
+    "",
+    partMarker(parentNo, p.n, planHash),
   ].join("\n");
   const url = stories.create({ title: p.title, body: doc, labels: [...labels] }).trim().split("\n").pop();
   const num = Number(/(\d+)\s*$/.exec(url)?.[1]);
@@ -154,14 +231,15 @@ for (const [i, p] of resumed ? [] : parts.entries()) {
   console.log(`#${num} ${p.title}${deps.length ? ` (depends on ${deps.join(", ")})` : ""}`);
 }
 // Every part exists now. The line tells the Foundry that a failure after this point must not be retried (it would make the parts twice).
-const partRefs = [...created.values()].map((n) => `#${n}`);
+const numbers = parts.map((p) => created.get(p.n)); // in the order of the plan
+const partRefs = numbers.map((n) => `#${n}`);
 console.log(`SPLIT_PARTS: ${partRefs.join(" ")}`);
 if (!resumed) {
   const partialComment = [
     ...(first ? [first, ""] : []),
     `**Spaghetti Code Foundry:** The parts of this issue were made: ${partRefs.join(", ")}. The issues that depend on it are being updated, and this issue is closed after that.`,
     "",
-    `<!-- claude-factory split-partial parts=${[...created.values()].join(",")} plan=${planHash} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,
+    `<!-- claude-factory split-partial parts=${numbers.join(",")} plan=${planHash} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,
   ].join("\n");
   stories.comment(Number(parentNo), partialComment);
 }
@@ -169,25 +247,45 @@ if (!resumed) {
 // ── the issues that depend on the original: they name its parts instead, before the original is closed ──
 // The original is closed as "not planned", which never counts as done, so its number must leave their "Depends on" text.
 // A dependant that cannot be written stops the close: the run stops, and a run again finishes the job (the partial marker above).
-let open;
-try {
-  open = JSON.parse(stories.openList(300, "number,title,body,labels,state"));
-} catch (e) {
-  fail(`could not read the open issues to update their dependencies: ${String(e?.message || e).split("\n")[0]}`);
+// The list is read again now: an issue made while the parts were made is a dependant too.
+const open = readOpen();
+checkSize(open, 0);
+const parentN = Number(parentNo);
+const all = [...open.filter((i) => String(i.number) !== parentNo), { number: parentN, title: parent.title, state: "OPEN" }];
+const oneLine = (e) => String(e?.message || e).split("\n")[0];
+
+// One dependant: read it fresh, change the fresh text, write it, read it back (at most 3 reads and 2 writes, as editBody in split-family).
+// Returns "done" or "left" (it names the original only by its title); throws when the change does not stay.
+function moveDependant(n) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const fresh = JSON.parse(stories.view(n, "number,title,state,body,labels"));
+    if (fresh.state && String(fresh.state).toUpperCase() !== "OPEN") return "done";
+    const body = String(fresh.body ?? "");
+    const state = partsMoveState(body, n, parentN, numbers, all);
+    if (state !== "pending") return state;
+    if (attempt === 2) break;
+    const moved = moveDependantToParts(body, n, parentN, numbers, all);
+    if (!moved) return "done";
+    stories.setBody(n, moved.body);
+  }
+  throw new Error(`#${n} did not read back with the parts`);
 }
-const all = [...open.filter((i) => String(i.number) !== parentNo), { number: Number(parentNo), title: parent.title, state: "OPEN" }];
-const numbers = [...created.values()];
+
 let failed = 0;
 for (const i of open) {
   if (numbers.includes(i.number) || String(i.number) === parentNo) continue;
   try {
-    const moved = moveDependantToParts(i.body ?? "", i.number, Number(parentNo), numbers, all);
-    if (!moved) continue;
-    stories.setBody(i.number, moved.body);
-    console.log(`#${i.number} now depends on ${partRefs.join(", ")}${moved.left ? ` — it still names #${parentNo} by its title: change that by hand` : ""}`);
+    if (partsMoveState(String(i.body ?? ""), i.number, parentN, numbers, all) === "done") continue;
+    const state = moveDependant(i.number);
+    if (state === "left") {
+      failed++;
+      console.log(`note: #${i.number} still names #${parentNo} by its title. Change it by hand to name ${partRefs.join(", ")}.`);
+    } else {
+      console.log(`#${i.number} now depends on ${partRefs.join(", ")}`);
+    }
   } catch (e) {
     failed++;
-    console.log(`note: could not update #${i.number}, which depends on #${parentNo}: ${String(e?.message || e).split("\n")[0]}. Change it by hand to name ${partRefs.join(", ")}.`);
+    console.log(`note: could not update #${i.number}, which depends on #${parentNo}: ${oneLine(e)}. Change it by hand to name ${partRefs.join(", ")}.`);
   }
 }
 if (failed) {
@@ -216,8 +314,17 @@ const comment = [
   "",
   `${MARK} run=${process.env.FACTORY_RUN_ID ?? ""} -->`,
 ].join("\n");
-stories.comment(Number(parentNo), comment);
-const statusOnParent = (parent.labels ?? []).map((l) => l.name).filter((l) => isStatus(l) || l === trigger);
-if (statusOnParent.length) stories.setLabels(Number(parentNo), undefined, statusOnParent);
-stories.close(Number(parentNo), "not planned");
-console.log(`SPLIT: ${[...created.values()].map((n) => `#${n}`).join(" ")} — #${parentNo} closed`);
+// The finished comment comes last: it says "done" to every later run, so it is posted only when the original is closed (read back).
+try {
+  const now = JSON.parse(stories.view(parentN, "number,title,state,body,labels"));
+  const statusOnParent = (now.labels ?? []).map((l) => l.name).filter((l) => isStatus(l) || l === trigger);
+  if (statusOnParent.length) stories.setLabels(parentN, undefined, statusOnParent);
+  if (String(now.state ?? "OPEN").toUpperCase() === "OPEN") stories.close(parentN, "not planned");
+  const after = JSON.parse(stories.view(parentN, "number,title,state,body,labels"));
+  if (String(after.state ?? "").toUpperCase() !== "CLOSED") throw new Error(`#${parentNo} is not closed after closing it`);
+} catch (e) {
+  console.log(`note: could not close #${parentNo}: ${oneLine(e)}. Run again to finish.`);
+  process.exit(1);
+}
+stories.comment(parentN, comment);
+console.log(`SPLIT: ${partRefs.join(" ")} — #${parentNo} closed`);

@@ -11,10 +11,13 @@ export const alertsFile = (dir: string): string => join(dir, ALERTS_FILE);
 /** A target is far out of budget when it used at least this many times what its objective allows (and at least 2 bad events). */
 export const FAR_FACTOR = 2;
 export const FAR_MIN_USED = 2;
-/** The newest alerts that are remembered; an incident older than that is long over. */
+/**
+ * The newest alerts that are remembered; an incident older than that is long over. Dependency keys do not count and are never
+ * dropped for being old (#1611): an outage can stay open for any time. A newer period of the same dependency replaces its key.
+ */
 export const MAX_REMEMBERED = 300;
 
-export type AlertKind = "rollback" | "no-answer" | "red-main" | "budget";
+export type AlertKind = "rollback" | "no-answer" | "red-main" | "budget" | "dependency";
 export interface Alert {
   /** One per incident: it is never sent twice. */
   key: string;
@@ -58,6 +61,42 @@ export function budgetAlert(repo: string, since: string, targets: readonly Spent
   return { key: `budget|${repo.toLowerCase()}|${since}`, kind: "budget", title: "Foundry · far out of error budget", text: noticeText(repo, far) };
 }
 
+/** Why the Foundry did not get a dependency back. Unset: there is no repair for it. */
+export type RepairOutcome = "remote" | "not-installed" | "start-failed" | "still-down";
+
+const DID: Record<RepairOutcome, string> = {
+  remote: "The service runs outside this server, so the Foundry does not start it.",
+  "not-installed": "The service is not installed, so the Foundry cannot start it.",
+  "start-failed": "The Foundry tried to start the service and that failed.",
+  "still-down": "The Foundry started the service and it still does not answer.",
+};
+
+const FIXES: Record<string, string> = {
+  "container-service": "scf containers install",
+  docker: "start Docker",
+  "claude-sign-in": "claude setup-token",
+  "codex-sign-in": "codex login",
+  "gh-sign-in": "install gh, then run gh auth login",
+  disk: "free space on the disk of the data folder, or lower limits.min_free_gb",
+};
+
+const MAX_DEPENDENCY_TEXT = 500;
+
+/** The alert for something runs depend on that is down (#1599), once for each down period (`since`). */
+export function dependencyAlert(d: { id: string; name: string; reason: string; fix?: string; since: string; did?: RepairOutcome }): Alert {
+  const holds = d.id === "container-service" || d.id === "docker";
+  const fix = d.did === "remote" ? "run `scf containers install` on the host computer" : (d.fix ?? FIXES[d.id]);
+  const about = [
+    d.reason.endsWith(".") ? d.reason : `${d.reason}.`,
+    d.did ? DID[d.did] : "The Foundry cannot fix this itself.",
+    ...(holds ? ["New runs wait until it is back."] : []),
+  ].join(" ");
+  const tail = fix ? ` Fix: ${fix}` : "";
+  // the fix is never cut off: the reason gives way
+  const text = `${about.slice(0, MAX_DEPENDENCY_TEXT - tail.length)}${tail}`;
+  return { key: `dependency|${d.id}|${d.since}`, kind: "dependency", title: `Foundry · ${d.name} is down`, text };
+}
+
 // ---- what was sent
 
 export interface AlertRecord { version: 1; sent: Record<string, string> }
@@ -75,12 +114,17 @@ export function readAlerts(file: string): AlertRecord {
   }
 }
 
+/** `dependency|<id>|` for the key of a dependency alert: what the keys of all its down periods start with. */
+const dependencyGroup = (key: string): string | undefined => (key.startsWith("dependency|") ? key.slice(0, key.lastIndexOf("|") + 1) : undefined);
+
 function saveAlerts(file: string, rec: AlertRecord): void {
-  const newest = Object.entries(rec.sent).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, MAX_REMEMBERED);
+  const entries = Object.entries(rec.sent);
+  const others = entries.filter(([k]) => !dependencyGroup(k)).sort((a, b) => Date.parse(b[1]) - Date.parse(a[1])).slice(0, MAX_REMEMBERED);
+  const kept = [...entries.filter(([k]) => dependencyGroup(k)), ...others];
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify({ version: 1, sent: Object.fromEntries(newest) }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ version: 1, sent: Object.fromEntries(kept) }), { mode: 0o600 });
     renameSync(tmp, file);
   } catch (e) {
     rmSync(tmp, { force: true });
@@ -101,7 +145,12 @@ export function claimAlerts(file: string, alerts: readonly Alert[], now: Date): 
       fresh.push(a);
     }
     if (!fresh.length) return [];
-    for (const a of fresh) rec.sent[a.key] = now.toISOString();
+    for (const a of fresh) {
+      // the period that ended is never claimed again: its key can go. Not by time, which a changed clock would get wrong.
+      const group = dependencyGroup(a.key);
+      if (group) for (const k of Object.keys(rec.sent)) if (k.startsWith(group)) delete rec.sent[k];
+      rec.sent[a.key] = now.toISOString();
+    }
     saveAlerts(file, rec);
     return fresh;
   } catch {

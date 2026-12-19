@@ -141,8 +141,8 @@ export const PEOPLE: Cmd[] = [
 
   { area: "users", action: "ai-account", method: "PUT", path: "users/:id/ai-account", args: ["id"],
     flags: {
-      claude: { type: "string", help: 'the id or the name of the AI account for Claude steps; "" for the owner\'s setup' },
-      codex: { type: "string", help: 'the id or the name of the AI account for Codex steps; "" for the owner\'s setup' },
+      claude: { type: "string", help: 'the id or the name of the AI account for Claude steps; "" for the owner\'s setup; name:<name> for a name that looks like an id' },
+      codex: { type: "string", help: 'the id or the name of the AI account for Codex steps; "" for the owner\'s setup; name:<name> for a name that looks like an id' },
     },
     help: `choose the shared AI account of an account for its Claude and Codex steps${BY_EMAIL}`, show: aiAccountsOf },
 
@@ -228,7 +228,7 @@ export const PEOPLE: Cmd[] = [
     flags: { kind: { type: "string", required: true, help: "anthropic-api-key, claude-oauth-token or openai-api-key" } },
     prompts: [{ field: "secret", label: "Secret", hidden: true }],
     help: "store a shared AI account; its secret is asked for and never shown again", show: (d) => fields(d, ["id", "name", "kind", "fingerprint", "created"]) },
-  { area: "admin", action: "ai-account-remove", method: "DELETE", path: "admin/ai-accounts/:id", args: ["id"], help: "remove a shared AI account that nobody uses (<id>: its id or name)",
+  { area: "admin", action: "ai-account-remove", method: "DELETE", path: "admin/ai-accounts/:id", args: ["id"], help: "remove a shared AI account that nobody uses (<id>: its id or name; name:<name> for a name that looks like an id)",
     confirm: "This removes the AI account and its secret for good.", show: () => "removed" },
   { area: "admin", action: "view-as", method: "POST", path: "admin/view-as", args: ["userId"],
     help: "start a read-only view of a user's display for 30 minutes: then scf api GET '<path>?as=<userId>'",

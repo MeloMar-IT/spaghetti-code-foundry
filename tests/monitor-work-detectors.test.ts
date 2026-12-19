@@ -594,6 +594,29 @@ describe("restart overdue", () => {
     });
   });
 
+  describe("starts that stand still while a restart waits", () => {
+    const restart = { why: "new_version" as const, since: ago(30 * MIN) };
+    const job = (over: object = {}) => ({ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const, ...over });
+    const queue = (pending: object[] = [job()], active: object[] = []) => ({ pending, active, concurrency: 1 }) as never;
+    const stall = { restart, queue: queue(), lastStart: ago(60 * MIN) };
+
+    it("is found at the monitor-blind limit, not before", () => {
+      const f = find("restart-overdue", stall);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 30, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
+      expect(f[0]!.summary).toContain("1 job could start in 1 free slot but nothing started for 60 minutes");
+      expect(find("restart-overdue", { ...stall, lastStart: ago(59 * MIN) })).toEqual([]);
+    });
+
+    it("needs ready work, a free slot, a last start, an awake monitor and the limit", () => {
+      expect(find("restart-overdue", { ...stall, queue: queue([job()], [{ runId: "a0" }]) })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, queue: queue([job({ waitingFor: "a" }), job({ limit: "per_day" }), job({ capped: true })]) })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, lastStart: undefined })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, asleep: true })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, lastStart: ago(90 * MIN), config: withConfig({ monitor_blind: { minutes: 120 } }) })).toEqual([]);
+    });
+  });
+
   it("makes the watcher-silent detector quiet while a restart waits", () => {
     const watchers = [{ cfg: WatcherSchema.parse({ id: "w", github_repo: "acme/app", every: "5m" }), status: { id: "w", lastActions: [], lastTick: ago(5 * HOUR) } }];
     const silent = ALL_DETECTORS.find((d) => d.name === "watcher-silent")!;
@@ -792,6 +815,30 @@ describe("slow step", () => {
     const f = find("slow-step", { runs: twoRuns, history: usual });
     expect(f).toHaveLength(1);
     expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
+  });
+
+  describe("agent step (#1592)", () => {
+    // Synthetic numbers: the real run times of the report were not available.
+    const agentFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "claude", prompt: "p" }]);
+    const agentRun = (minutes: number, testRuns: object, endedMinAgo: number) =>
+      done(minutes, {
+        flowDef: agentFlow, testRecording: 1,
+        history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", type: "claude", durationMs: minutes * MIN, ...testRuns, startedAt: ago((endedMinAgo + minutes) * MIN) })],
+      });
+    const usual = buildHistory(Array.from({ length: 10 }, () => agentRun(30, { testRuns: { full: 5 } }, 40)));
+    const visits = (minutes: number, testRuns: object) => [10, 20, 30].map((end) => agentRun(minutes, testRuns, end));
+
+    it("an agent step that ran fewer full suites is not reported (implement, #1592)", () => {
+      expect(find("slow-step", { runs: visits(30, { testRuns: { full: 1 } }), history: usual })).toEqual([]);
+      expect(find("slow-step", { runs: visits(30, {}), history: usual })).toEqual([]);
+    });
+
+    it("still reports an agent step that really got slower", () => {
+      const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+    });
   });
 
   it("does not count a visit outside the window, and needs a history", () => {
@@ -1211,13 +1258,14 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(21);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(21);
+    expect(REPAIRS).toHaveLength(22);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(22);
+    expect(REPAIRS.find((r) => r.name === "self-heal-action")).toMatchObject({ repair: "auto", where: "src/server/help-self-heal-act.ts" });
     expect(REPAIRS.find((r) => r.name === "ask-foundry-action")).toMatchObject({ repair: "auto", where: "src/server/help-alone.ts" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
@@ -1242,8 +1290,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(40); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(40);
+    expect(info).toHaveLength(41); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(41);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

@@ -99,6 +99,19 @@ export class HeavySlots {
 /** The one counter of this server. */
 export const heavySteps = new HeavySlots();
 
+/** Runs that wait for a place before a step with a GitHub token (#1590): a restart does not hold for them (see safe-restart). */
+const placeWaits = new Set<string>();
+
+/** Marks (or unmarks) a run that waits for a place before its step starts. The step is held again once it starts. */
+export function markPlaceWait(runId: string, waiting: boolean): void {
+  if (waiting) placeWaits.add(runId);
+  else placeWaits.delete(runId);
+}
+
+export function isPlaceWaiting(runId: string): boolean {
+  return placeWaits.has(runId);
+}
+
 export interface HeavyStepLimit {
   readonly slots: HeavySlots;
   readonly limit: number;

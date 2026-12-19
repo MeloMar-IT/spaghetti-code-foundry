@@ -63,9 +63,18 @@ describe("the table", () => {
     const asks = SETUP.filter((c) => c.confirm).map((c) => `${c.area} ${c.action}`);
     expect(asks).toEqual([
       "repos use-token", "repos use-https-token", "repos use-key", "repos new-key", "repos use-app", "repos use-server-login", "repos remove", "repos remove-github",
-      "settings set", "monitor mute-for-good", "monitor mute-detector-for-good", "flows save", "flows remove", "blocks save", "blocks remove",
+      "settings set", "settings undo", "monitor mute-for-good", "monitor mute-detector-for-good", "flows save", "flows remove", "blocks save", "blocks remove",
       "autonomy demote",
     ]);
+  });
+
+  it("sends the reason of a settings change in the address, and lists and undoes changes", () => {
+    expect(callOf("settings", "set", ["--data", "{}", "--reason", "slower", "--yes"])).toEqual({ method: "PUT", path: "config", query: { reason: "slower" }, body: {} });
+    expect(callOf("settings", "history", ["--limit", "5"])).toEqual({ method: "GET", path: "settings/backups", query: { limit: "5" } });
+    expect(callOf("settings", "undo", ["b1", "--reason", "x", "--yes"])).toEqual({ method: "POST", path: "settings/backups/b1/undo", query: { reason: "x" }, body: {} });
+    const shown = cmd("settings", "history").show!([{ id: "b1", at: "2026-12-01", by: { name: "Ann" }, action: "change", source: "settings", changes: [{ path: "concurrency", old: "1", new: "2" }, { path: "notify.slack_webhook" }], canUndo: false, cannotUndo: "kept no values" }], {});
+    expect(shown).toContain("concurrency: 1 → 2; notify.slack_webhook: changed");
+    expect(shown).toContain("kept no values");
   });
 
   it("builds the calls that need GitHub, an agent or a second host", () => {

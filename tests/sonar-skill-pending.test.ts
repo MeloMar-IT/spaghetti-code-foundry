@@ -11,7 +11,8 @@ import { bumpMinor, withSkillRule } from "../src/sonar-skill.js";
 // sonar_skill_pending (#1498) alone, on a real git checkout with a bare remote and the fake gh: a skill branch that an earlier run
 // pushed without a pull request gets one, after its content is checked. The pure checks are in tests/sonar-skill.test.ts; the chain
 // from sonar_skill_pr to this step is in tests/sonar-skill-steps.test.ts.
-// test-budget: each case pushes real branches and runs the real step or tool; the five-per-run case opens six pull requests in two runs.
+// test-budget: each case pushes real branches and runs the real step or tool; the five-per-run case opens six pull requests in two
+// runs, and the scan cursor cases (#1505) need several runs in a row.
 const IDENTITY = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
 const git = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
 const SUBJECT = "SonarQube: learned rules for the shipped skills";
@@ -87,7 +88,8 @@ function onDevelop(change: () => void) {
 const plantPr = (...branches: string[]) =>
   writeFileSync(`${log}.prs.json`, JSON.stringify(branches.map((b, i) => ({ number: i + 1, headRefName: b, state: "CLOSED", url: `https://example.invalid/pull/${i + 1}` }))));
 
-const run = (env: Record<string, string> = {}, vars: Record<string, string> = {}, signal?: AbortSignal) =>
+const locks = () => join(tmp, "locks");
+const run = (env: Record<string, string> = {}, vars: Record<string, string> = {}, signal?: AbortSignal, fakeTools = join(root, "bin")) =>
   runShellStepAlone({
     flow,
     stepId: "sonar_skill_pending",
@@ -95,23 +97,42 @@ const run = (env: Record<string, string> = {}, vars: Record<string, string> = {}
     runDir,
     runId: "r1",
     vars: { github_repo: "acme/app", sonar_fix: "yes", release_pr_waits: "0", ...vars },
-    fakeTools: join(root, "bin"),
+    fakeTools,
+    lockDir: locks(),
     env: { FAKE_GH_LOG: log, FACTORY_SELF_REPO: "acme/app", FACTORY_GH_RETRY_MS: "0,0", ...env },
     signal,
     timeoutMs: 60_000,
   });
 
+/** This process's environment without any live run's values: the tool never sees the real lock folder. */
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(FACTORY_|SCF_)/.test(k)));
 const tool = (args: string[], env: Record<string, string> = {}) =>
   execFileSync("node", [resolve("tools/sonar-skill"), ...args], {
     cwd: work,
     encoding: "utf8",
-    env: { ...process.env, FACTORY_RUN_ID: "r1", FACTORY_SELF_REPO: "acme/app", FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_SONAR_FIX: "yes", FACTORY_NO_PUSH: "", ...env },
+    env: { ...cleanEnv(), FACTORY_LOCK_DIR: locks(), SCF_LOCK_DIR: locks(), FACTORY_RUN_ID: "r1", FACTORY_SELF_REPO: "acme/app", FACTORY_VAR_GITHUB_REPO: "acme/app", FACTORY_VAR_SONAR_FIX: "yes", FACTORY_NO_PUSH: "", ...env },
   });
 const ghLog = () => (existsSync(log) ? readFileSync(log, "utf8") : "");
 const creates = () => ghLog().split("\n").filter((l) => l.startsWith("gh pr create"));
 const snapshot = () => [git(work, "rev-parse", "HEAD"), git(work, "symbolic-ref", "HEAD"), git(work, "for-each-ref", "--format=%(refname) %(objectname)")].join("\n");
 const privateRefs = () => git(work, "for-each-ref", "refs/sonar-skill");
 const numbered = (n: number) => `sonar-skill/2026120${n}-170000-ab12`;
+const cursorDir = () => join(locks(), "acme_app", ".sonar-skill");
+const cursor = (): unknown => JSON.parse(readFileSync(join(cursorDir(), "cursor.json"), "utf8")).last;
+const plantCursor = (dir: string, last: string) => {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "cursor.json"), JSON.stringify({ last }));
+};
+const heads = () => creates().map((l) => / --head (\S+) /.exec(l)?.[1]);
+/** Fake tools with a `date` whose `+%s` goes up by one at each call: the step's time budget then counts calls, not seconds. */
+function fakeClock() {
+  const bin = join(tmp, "bin");
+  mkdirSync(bin);
+  symlinkSync(resolve("tests/fixtures/fake-gh.sh"), join(bin, "gh"));
+  const date = ["#!/bin/sh", '[ "$*" = "+%s" ] || exec /bin/date "$@"', 'n=$(cat "$FAKE_CLOCK" 2>/dev/null || echo 0)', 'echo $((n + 1)) >"$FAKE_CLOCK"', 'echo "$n"', ""];
+  writeFileSync(join(bin, "date"), date.join("\n"), { mode: 0o755 });
+  return () => run({ FAKE_CLOCK: join(tmp, "clock"), FACTORY_SKILL_PR_BUDGET_SEC: "3" }, {}, undefined, bin);
+}
 
 describe("sonar_skill_pending: wiring", () => {
   it("runs before the run can end because develop has nothing new, and never stops the release", () => {
@@ -184,8 +205,12 @@ describe("sonar_skill_pending: recovery", () => {
     expect(creates()).toHaveLength(5);
     expect(creates()[0]).toContain(`--base develop --head ${numbered(1)} `);
     expect(first.output).toContain("1 more branches are not checked in this run");
+    expect(cursor()).toBe(numbered(5));
     const second = await run();
     expect(second.output).toContain(`${numbered(1)} has a pull request`);
+    // the second run starts with the sixth branch
+    expect(second.output.indexOf("SONAR SKILL: pull request — ")).toBeGreaterThan(-1);
+    expect(second.output.indexOf("SONAR SKILL: pull request — ")).toBeLessThan(second.output.indexOf(`${numbered(1)} has a pull request`));
     expect(creates()).toHaveLength(6);
     expect(creates().at(-1)).toContain(`--base develop --head ${numbered(6)} `);
   }, 180_000);
@@ -279,5 +304,76 @@ describe("sonar_skill_pending: only the Foundry's own repository", () => {
     const r = await run({ FACTORY_SELF_REPO: "acme/other" });
     expect(r.output).toMatch(/SONAR SKILL: pending skip — this is not the Foundry's own repository/);
     expect(ghLog()).toBe("");
+  });
+});
+
+describe("sonar_skill_pending: a list that scan-order prints only in part (#1605)", () => {
+  /** A stand-in for tools/sonar-skill: scan-order prints the first two names, and each check refuses the branch. */
+  function partTools() {
+    const dir = join(tmp, "part-tools");
+    mkdirSync(dir);
+    const script = [
+      "const c = process.argv[2];",
+      'if (c === "pending") console.log("SKILL PENDING: go");',
+      'if (c === "scan-order") console.log(require("node:fs").readFileSync(0, "utf8").split("\\n").slice(0, 2).join("\\n"));',
+      'if (c === "verify-pending") console.log("SKILL BRANCH: refused — no");',
+    ];
+    writeFileSync(join(dir, "sonar-skill"), script.join("\n"));
+    return dir;
+  }
+
+  it.each([
+    ["all printed names are used up", "600", 3],
+    ["the time is up before the first one", "0", 5],
+  ])("counts every branch that is left when %s", async (_when, budget, left) => {
+    for (const n of [1, 2, 3, 4, 5]) git(other, "push", "-q", "origin", `HEAD:refs/heads/${numbered(n)}`);
+    const r = await run({ FACTORY_SKILL_PR_BUDGET_SEC: budget, FACTORY_TOOLS: partTools() });
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain(`${left} more branches are not checked in this run`);
+  });
+});
+
+describe("sonar_skill_pending: scan cursor (#1505)", () => {
+  it("gets past refused branches and invalid names to the newest one over short runs", async () => {
+    for (const n of [1, 2, 3, 4]) pushBranch(numbered(n), () => addRule(), "something else");
+    pushBranch(numbered(5));
+    for (const name of ["-old", "-older"]) git(other, "push", "-q", "origin", `HEAD:refs/heads/sonar-skill/${name}`);
+    const short = fakeClock();
+    const checked = (output: string) => [...output.matchAll(/(sonar-skill\/\S+): SKILL BRANCH: refused/g)].map((m) => m[1]);
+    const first = (await short()).output;
+    expect(checked(first)).toEqual([numbered(1), numbered(2)]);
+    expect(first).toContain("3 more branches are not checked in this run");
+    expect(checked((await short()).output)).toEqual([numbered(3), numbered(4)]);
+    expect(creates()).toHaveLength(0);
+    expect((await short()).output).toMatch(/SONAR SKILL: pull request — https:/);
+    expect(heads()).toEqual([numbered(5)]);
+  });
+
+  it("starts the next run with a branch that the time budget cut off", async () => {
+    pushBranch(numbered(1), () => addRule(), "something else");
+    pushBranch(numbered(2));
+    const short = fakeClock();
+    await short();
+    expect(creates()).toHaveLength(0);
+    expect(cursor()).toBe(numbered(1));
+    await short();
+    expect(heads()).toEqual([numbered(2)]);
+  });
+
+  it("goes on after the recorded branch and wraps to the oldest", async () => {
+    for (const n of [1, 2, 3]) pushBranch(numbered(n));
+    plantCursor(cursorDir(), numbered(2));
+    await run();
+    expect(heads()).toEqual([numbered(3), numbered(1), numbered(2)]);
+  });
+
+  it("goes on when the place cannot be saved", async () => {
+    pushBranch();
+    mkdirSync(join(locks(), "acme_app"), { recursive: true });
+    writeFileSync(cursorDir(), "");
+    const r = await run();
+    expect(r.ok).toBe(true);
+    expect(r.output).toContain("could not be saved");
+    expect(creates()).toHaveLength(1);
   });
 });

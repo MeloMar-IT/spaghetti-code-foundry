@@ -4,7 +4,7 @@ import { iso, plural, runDetectors, type DetectorInput, type DetectorLike } from
 import type { FindingInput } from "./findings.js";
 import { recordRepair, rerunDetectorsRepair, subjectHash } from "./repair-log.js";
 import { readRepairSubjects, repairFailed } from "./repair-state.js";
-import { readyWork } from "./work-detectors.js";
+import { readyWork, startsStandStillSince } from "./work-detectors.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
 // The monitor checks itself: three measures should always move. When one stands still for its limit and no detector that
@@ -57,11 +57,8 @@ export function stoppedMeasures(input: DetectorInput, o: BlindOptions): StoppedM
   const out: StoppedMeasure[] = [];
   if (asleep) return out; // timers are overdue after a sleep: nothing is judged
   // runs started: judged while ready work and a free slot exist, also while a restart or drain is pending
-  const { ready, free } = readyWork(queue);
-  if (lastStart && free > 0 && ready.length) {
-    const since = Math.max(num(lastStart), Math.min(...ready.map((p) => num(p.enqueuedAt))), num(wokeAt));
-    if (since && t - since >= base * MIN) out.push({ measure: "runs-started", since: iso(since), minutes: Math.round((t - since) / MIN), limitMinutes: base });
-  }
+  const still = startsStandStillSince({ queue, lastStart, wokeAt });
+  if (still !== undefined && t - still >= base * MIN) out.push({ measure: "runs-started", since: iso(still), minutes: Math.round((t - still) / MIN), limitMinutes: base });
   // watcher checks: stopped on purpose while the data folder moves
   if (restart?.why !== "data_folder") {
     const stale: { id: string; since: number; limit: number }[] = [];

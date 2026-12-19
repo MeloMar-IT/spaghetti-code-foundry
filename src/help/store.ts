@@ -229,9 +229,13 @@ export const USAGE_KEEP_DAYS = 90;
 const FiledSchema = z.object({ conversation: z.uuid(), message: z.uuid(), draft: z.number().int().min(0), at: z.iso.datetime() }).strict();
 type Filed = z.infer<typeof FiledSchema>;
 
+/** What a model call of a question may cost, kept from before the call until its usage is stored. */
+const HoldSchema = z.object({ id: z.uuid(), owner: z.uuid(), message: z.uuid(), usd: z.number().min(0), at: z.iso.datetime() }).strict();
+export type SpendHold = z.infer<typeof HoldSchema>;
+
 const FileSchema = z
-  // `usage` and `filed` came after the first version of the file: a file without them has none
-  .object({ version: z.literal(FILE_VERSION), conversations: z.array(ConversationSchema), usage: z.array(UsageSchema).default([]), filed: z.array(FiledSchema).optional() })
+  // `usage`, `filed` and `held` came after the first version of the file: a file without them has none
+  .object({ version: z.literal(FILE_VERSION), conversations: z.array(ConversationSchema), usage: z.array(UsageSchema).default([]), filed: z.array(FiledSchema).optional(), held: z.array(HoldSchema).optional() })
   .strict()
   .superRefine((f, ctx) => {
     const ids = new Set<string>();
@@ -245,13 +249,13 @@ type FileData = z.infer<typeof FileSchema>;
 const EMPTY: FileData = { version: FILE_VERSION, conversations: [], usage: [] };
 const read = (): FileData => readJsonFile(helpPath(), FileSchema, EMPTY);
 /**
- * Writes the file with these conversations; the usage rows of `file` stay as they are unless `usage` is given. A filed
+ * Writes the file with these conversations; the usage rows and holds of `file` stay as they are unless given. A filed
  * draft stays as long as the record of its conversation does.
  */
-const save = (file: FileData, conversations: Conversation[], usage: UsageRow[] = file.usage) => {
+const save = (file: FileData, conversations: Conversation[], usage: UsageRow[] = file.usage, held: SpendHold[] = file.held ?? []) => {
   const kept = new Set(conversations.map((c) => c.id));
   const filed = (file.filed ?? []).filter((f) => kept.has(f.conversation));
-  writeJsonFile(helpPath(), { version: FILE_VERSION, conversations, usage, ...(filed.length ? { filed } : {}) });
+  writeJsonFile(helpPath(), { version: FILE_VERSION, conversations, usage, ...(filed.length ? { filed } : {}), ...(held.length ? { held } : {}) });
 };
 const copy = <T>(v: T): T => structuredClone(v);
 
@@ -760,7 +764,9 @@ export function dropWatch(id: string, watch: Watch, opts: StoreOptions = {}): vo
 
 /**
  * Marks every reply that is still waited for as failed (`interrupted`), except the ones in `alive`. The server calls
- * it at its start, when no turn can be running: such a turn can then be tried again.
+ * it at its start, when no turn can be running: such a turn can then be tried again. What a model call of such a turn
+ * held is charged to its owner on the day of this recovery: the call may have spent after midnight, and its real cost
+ * is not known. Returns the turns marked.
  */
 export function settleInterrupted(alive: ReadonlySet<string> = new Set(), opts: StoreOptions = {}): number {
   return withAuthLock(() => {
@@ -776,7 +782,11 @@ export function settleInterrupted(alive: ReadonlySet<string> = new Set(), opts: 
       const failed: Message = { ...m, status: "failed", failure: { code: "interrupted", retry: true }, text: FAILURE_WORDS.interrupted, updated: at };
       return { ...c, state: "failed" as const, messages: [...c.messages.slice(0, -1), failed], updated: at };
     });
-    if (n > 0) save(file, next);
+    const held = file.held ?? [];
+    const left = held.filter((h) => !alive.has(h.message));
+    // the day of this recovery, not of the hold: the call may have spent after midnight, and today's budget must keep it
+    const usage = left.reduce((rows, h) => withUsage(rows, h.owner, dayOf(now), { costUsd: h.usd }), file.usage);
+    if (n > 0 || left.length > 0) save(file, next, usage, held.filter((h) => alive.has(h.message)));
     return n;
   });
 }
@@ -801,8 +811,9 @@ export function removeHelpLocked(owner: string): number {
   if (!authLockHeld()) throw new Error("removeHelpLocked must run inside withAuthLock");
   const file = read();
   const mine = file.conversations.filter((c) => c.owner === owner);
-  if (!mine.length && !file.usage.some((u) => u.owner === owner)) return 0;
-  save(file, file.conversations.filter((c) => c.owner !== owner), file.usage.filter((u) => u.owner !== owner));
+  const held = file.held ?? [];
+  if (!mine.length && !file.usage.some((u) => u.owner === owner) && !held.some((h) => h.owner === owner)) return 0;
+  save(file, file.conversations.filter((c) => c.owner !== owner), file.usage.filter((u) => u.owner !== owner), held.filter((h) => h.owner !== owner));
   return mine.length;
 }
 
@@ -828,23 +839,66 @@ export function spentToday(opts: StoreOptions = {}): number {
   return read().usage.filter((u) => u.day === day).reduce((n, u) => n + u.costUsd, 0);
 }
 
-/** Adds to the usage row of the account for the day of `now`. Numbers that are not finite or below zero count as 0. */
-export function addUsage(owner: string, add: Partial<Omit<UsageRow, "day" | "owner">>, opts: StoreOptions = {}): UsageRow {
+type UsageAdd = Partial<Omit<UsageRow, "day" | "owner">>;
+
+/** The rows with `add` put on the one of this account and day. Numbers that are not finite or below zero count as 0. */
+function withUsage(usage: UsageRow[], owner: string, day: string, add: UsageAdd): UsageRow[] {
   const n = (v: number | undefined) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+  const old = usage.find((u) => u.day === day && u.owner === owner) ?? { day, owner, turns: 0, failed: 0, costUsd: 0, inputTokens: 0, outputTokens: 0 };
+  const next: UsageRow = {
+    day,
+    owner,
+    turns: old.turns + Math.floor(n(add.turns)),
+    failed: old.failed + Math.floor(n(add.failed)),
+    costUsd: old.costUsd + n(add.costUsd),
+    inputTokens: old.inputTokens + Math.floor(n(add.inputTokens)),
+    outputTokens: old.outputTokens + Math.floor(n(add.outputTokens)),
+  };
+  return [...usage.filter((u) => u !== old), next];
+}
+
+/** Adds to the usage row of the account for the day of `now`. */
+export function addUsage(owner: string, add: UsageAdd, opts: StoreOptions = {}): UsageRow {
   return withAuthLock(() => {
     const day = dayOf(clock(opts));
     const file = read();
-    const old = file.usage.find((u) => u.day === day && u.owner === owner) ?? { day, owner, turns: 0, failed: 0, costUsd: 0, inputTokens: 0, outputTokens: 0 };
-    const next: UsageRow = {
-      day,
-      owner,
-      turns: old.turns + Math.floor(n(add.turns)),
-      failed: old.failed + Math.floor(n(add.failed)),
-      costUsd: old.costUsd + n(add.costUsd),
-      inputTokens: old.inputTokens + Math.floor(n(add.inputTokens)),
-      outputTokens: old.outputTokens + Math.floor(n(add.outputTokens)),
-    };
-    save(file, file.conversations, [...file.usage.filter((u) => u !== old), next]);
-    return copy(next);
+    const usage = withUsage(file.usage, owner, day, add);
+    save(file, file.conversations, usage);
+    return copy(usage.at(-1)!);
+  });
+}
+
+// ---- holds -----------------------------------------------------------------------------------------
+
+/** The holds whose usage is not stored yet. Throws when the file cannot be read. */
+export function readHolds(): SpendHold[] {
+  return (read().held ?? []).map(copy);
+}
+
+/** Stores what a model call may cost, before it is made. Returns the id of the hold; throws when it cannot be written. */
+export function holdSpend(owner: string, message: string, usd: number, opts: StoreOptions = {}): string {
+  return withAuthLock(
+    () => {
+      const file = read();
+      const hold: SpendHold = { id: randomUUID(), owner, message, usd, at: clock(opts).toISOString() };
+      save(file, file.conversations, file.usage, [...(file.held ?? []), hold]);
+      return hold.id;
+    },
+    undefined,
+    // a hold that is written must be known to its call, else nothing would ever settle it
+    () => {},
+  );
+}
+
+/**
+ * Stores what a call used, on the day of `now`, and removes its hold, in one write. A hold that is gone was settled
+ * before: nothing is added again, so a call that only seemed to fail can be repeated.
+ */
+export function settleSpend(hold: string, owner: string, add: UsageAdd, opts: StoreOptions = {}): void {
+  withAuthLock(() => {
+    const file = read();
+    const held = file.held ?? [];
+    if (!held.some((h) => h.id === hold)) return;
+    save(file, file.conversations, withUsage(file.usage, owner, dayOf(clock(opts)), add), held.filter((h) => h.id !== hold));
   });
 }

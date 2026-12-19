@@ -75,6 +75,8 @@ export interface RetryWrites {
   onPosted?: () => void;
   /** A local story only: runs under the story lock before each write; it throws to change nothing. */
   guard?: (story: LocalStoryFacts) => void;
+  /** Runs right before each write. A throw before the comment is passed on; before the label it is the label's error. */
+  before?: () => void;
   timeoutMs: number;
 }
 
@@ -84,6 +86,8 @@ export async function retryWrites(o: RetryWrites): Promise<RetryResult> {
   if (o.body) {
     if (o.posted) comment = "before";
     else {
+      // outside the `try`: a refusal is no failed post
+      o.before?.();
       try {
         if (local && o.guard) await (storeFor(o.repo) as LocalStore).comment(o.issue, o.body, o.timeoutMs, o.guard);
         else await storeFor(o.repo).comment(o.issue, o.body, o.timeoutMs);
@@ -99,6 +103,7 @@ export async function retryWrites(o: RetryWrites): Promise<RetryResult> {
     }
   }
   try {
+    o.before?.();
     if (local && o.guard) await (storeFor(o.repo) as LocalStore).setLabels(o.issue, undefined, [o.failed], o.timeoutMs, o.guard);
     else await storeFor(o.repo).setLabels(o.issue, undefined, [o.failed], o.timeoutMs);
   } catch (e) {

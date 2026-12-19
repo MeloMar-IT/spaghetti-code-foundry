@@ -1,0 +1,102 @@
+#!/usr/bin/env node
+// The step sonar_draft of release-daily (#1536): holds the release pull request on new Blocker or High SonarQube findings (when the
+// repository's switch is on) and leaves the scan record for the engine to keep. Usage, in the checkout: sonar-hold <run-dir>
+// It never fails the release: every problem is a fixed line and exit 0, and nothing is held. The decisions are in dist/sonar-hold.js.
+// Env: FACTORY_OUT_VERIFY, FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_DEVELOP_BRANCH, FACTORY_VAR_MAIN_BRANCH.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const env = process.env;
+const say = (s) => process.stdout.write(`${s}\n`);
+if (!process.argv[2]) {
+  process.stderr.write("sonar-hold: usage: sonar-hold <run-dir>\n");
+  process.exit(1);
+}
+const runDir = resolve(process.argv[2]);
+const read = (name) => {
+  try {
+    return readFileSync(join(runDir, name), "utf8");
+  } catch {
+    return "";
+  }
+};
+const writeWhole = (name, content) => {
+  const file = join(runDir, name);
+  rmSync(`${file}.tmp`, { force: true });
+  writeFileSync(`${file}.tmp`, content, { mode: 0o600, flag: "wx" });
+  renameSync(`${file}.tmp`, file);
+};
+
+/**
+ * Whether the commit is in the main branch. Exit 1 is "not an ancestor"; any other failure (a missing branch, a time limit) throws,
+ * so an unknown answer is never taken for "not in main".
+ */
+function reachedMain(commit) {
+  const main = `refs/remotes/origin/${env.FACTORY_VAR_MAIN_BRANCH || "main"}`;
+  try {
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "merge-base", "--is-ancestor", commit, main], { stdio: "ignore", timeout: 60_000 });
+    return true;
+  } catch (e) {
+    if (e.status === 1) return false;
+    throw e;
+  }
+}
+
+/** Why the post-delivery scan left no list: its own "Not scanned" reason when it wrote one (fixed text of this program). */
+function deliveredScanWhy() {
+  const report = read("sonar-hold-scan/sonar.md");
+  const reason = /^\*\*Not scanned\*\* — ([^\n]{1,200}?)\.?$/m.exec(report)?.[1];
+  return reason
+    ? `the scan of the delivered develop did not finish: ${reason}`
+    : "the scan of the delivered develop gave no list of findings";
+}
+
+async function main() {
+  // the report and record of an earlier attempt must never be read
+  for (const name of ["sonar-hold.md", "sonar-record.json"]) rmSync(join(runDir, name), { force: true });
+  const mod = await import(new URL("../dist/sonar-hold.js", import.meta.url).href);
+  if (!existsSync(join(runDir, "sonar.on"))) return say("SONAR HOLD: off — SonarQube is not used for this release");
+  const input = mod.parseHoldInput(read(mod.RECORDS_IN));
+  if (!input) return say("SONAR HOLD: not checked — the scan records were not given to this step; nothing is held");
+
+  // after a delivery of fixes, the list is that of the scan of the delivered develop
+  const delivered = existsSync(join(runDir, "sonar-delivered"));
+  const file = delivered ? "sonar-hold-scan/sonar-findings.json" : "sonar-findings.json";
+  const tested = /^TESTED: ([0-9a-f]{40})$/m.exec(env.FACTORY_OUT_VERIFY ?? "")?.[1];
+  const scanned = mod.parseScanned(read(file));
+  let why = "";
+  if (!scanned) why = delivered ? deliveredScanWhy() : "the scan of develop gave no list of findings";
+  else if (scanned.commit !== tested) why = "the findings are not of the commit that is released";
+  const current = why ? undefined : scanned;
+
+  // An unknown baseline (no records, a failed lookup) keeps no record: a record without its baseline would drop the protected one.
+  let base;
+  let unknown = input.records === null ? "the earlier scan records could not be read" : "";
+  if (!unknown) {
+    try {
+      base = mod.pickBaseline(input.records, reachedMain);
+    } catch {
+      unknown = `the commits of ${env.FACTORY_VAR_MAIN_BRANCH || "main"} could not be checked`;
+    }
+  }
+  if (input.hold) {
+    const outcome = mod.decideHold(current && !unknown ? current.open : undefined, base, unknown || why);
+    const branches = { develop: env.FACTORY_VAR_DEVELOP_BRANCH || "develop", main: env.FACTORY_VAR_MAIN_BRANCH || "main" };
+    writeWhole(mod.HOLD_REPORT, mod.renderHold(outcome, branches, (env.FACTORY_VAR_GITHUB_REPO ?? "").startsWith("local:")));
+    say(mod.holdLine(outcome));
+  } else {
+    say("SONAR HOLD: off — the switch is off for this repository");
+  }
+  if (unknown) return say(`sonar: no scan record — ${unknown}; the protected baseline is kept as it was`);
+  if (!current) return say(`sonar: no scan record — ${why}`);
+  if (!current.keys) return say("sonar: no scan record — the Info findings could not be read");
+  writeWhole(mod.RECORD_OUT, mod.recordOutContent(current.commit, current.keys, base?.commit ?? ""));
+  say(`sonar: scan record — ${current.keys.length} open findings at ${current.commit.slice(0, 7)}`);
+}
+
+try {
+  await main();
+} catch {
+  say("SONAR HOLD: not checked — the hold tool failed; nothing is held");
+}

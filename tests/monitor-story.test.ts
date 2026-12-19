@@ -89,6 +89,13 @@ describe("buildStory of a dead-chain finding", () => {
 });
 
 describe("buildStory", () => {
+  it("names the measure of a blind monitor, from a fixed list, never the fingerprint", () => {
+    const body = (measure: string) => buildStory(finding({ detector: "monitor-blind", fingerprint: `monitor-blind|${measure}` }), { lines: [], builtinSteps: steps }).body;
+    expect(body("runs-started")).toContain("Measure: runs started (jobs could start and a slot is free)");
+    expect(body("runs-started")).not.toContain("monitor-blind|");
+    expect(body("bogus")).not.toContain("Measure:");
+  });
+
   it("has all headings, two criteria and the marker for every detector", () => {
     for (const d of DETECTORS) {
       const { title, body } = buildStory(finding({ detector: d.name, fingerprint: `${d.name}|x` }), { lines: [], builtinSteps: steps });
@@ -334,7 +341,7 @@ describe("buildStory", () => {
     expect(buildStory(f, { lines: undefined, builtinSteps: steps }).body).toContain(LINES_LEFT_OUT);
   });
 
-  it("chain: the cleaning keeps the error line of a failed step and drops only what is unsafe", async () => {
+  it("cleanLines and buildStory keep the error line of a failed step and drop only what is unsafe (scan stubbed; the full chain is in monitor-story-chain.test.ts)",async () => {
     const names: Names = { target: "melo/foundry", users: [], emails: [], repos: ["acme/secret-app"], watchers: [], complete: true };
     const raw = ["exit code 1", "AssertionError: expected 2 to be 3", "failed C:\\Users2\\x\\y", "cannot push to acme/secret-app"];
     const cleaned = await cleanLines(raw, names, { redactor: () => makeRedactor([]), scan: async (t) => t });

@@ -10,7 +10,7 @@ import { DETAIL_MAX, changedKeys } from "./audit.js";
 import { ConnectionSchema, type ConnectionResult, readRepoSecret, repoSecretName } from "./repo-connection.js";
 import { ReadyListSchema, checkReadyList, readyListOf } from "../refinement/ready-list.js";
 import { RepoSettingsSchema, checkRepoSettings } from "./repo-settings.js";
-import { readSonarOff, writeSonarOffLocked } from "./sonar-switch.js";
+import { readSonarHold, readSonarOff, tryReadSonarHold, writeSonarHoldLocked, writeSonarOffLocked } from "./sonar-switch.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
 import { type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
@@ -147,12 +147,38 @@ function legacyId(owner: string, name: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-/** The records, with the SonarQube switch of `sonar-off.json` added to their settings (#1350). */
+/** The records, with the SonarQube switches of `sonar-off.json` (#1350) and `sonar-hold.json` (#1536) added to their settings. */
 function read(): RepoFile {
   const file = readStored();
   const off = readSonarOff();
-  if (!off.size) return file;
-  return { ...file, repos: file.repos.map((r) => (off.has(r.id) ? { ...r, settings: { ...r.settings, sonar: "off" as const } } : r)) };
+  const hold = holdIds();
+  if (!off.size && !hold.size) return file;
+  return {
+    ...file,
+    repos: file.repos.map((r) => {
+      if (!off.has(r.id) && !hold.has(r.id)) return r;
+      return { ...r, settings: { ...r.settings, ...(off.has(r.id) ? { sonar: "off" as const } : {}), ...(hold.has(r.id) ? { sonar_draft: "on" as const } : {}) } };
+    }),
+  };
+}
+
+/** The hold switches. An unreadable file counts as "all off": the hold is advisory and must not break the repository pages. */
+function holdIds(): Set<string> {
+  try {
+    return readSonarHold();
+  } catch {
+    console.error("sonar: sonar-hold.json unreadable — every hold switch counts as off");
+    return new Set();
+  }
+}
+
+/** The record as `repos.json` holds it: without the hold switch, which an older version does not know. */
+function withoutHold(r: RepoRecord): RepoRecord {
+  if (r.settings?.sonar_draft === undefined) return r;
+  const { sonar_draft: _hold, ...rest } = r.settings;
+  const { settings: _settings, ...record } = r;
+  // the stored settings are never empty
+  return Object.keys(rest).length ? { ...record, settings: rest } : record;
 }
 
 /** Reads `repos.json`. Version 1 (a list of names per account) becomes records with the method "none". */
@@ -181,17 +207,26 @@ export function upgradeReposV1(f: z.infer<typeof FileV1>, added: string): RepoFi
 export const ReposFileV1Schema = FileV1;
 
 /**
- * Writes the records and the SonarQube switch (two files). Only inside withAuthLock. During the #1409 transition the switch
- * is in both files: the inline `settings.sonar: "off"` is for the #1223 build, which reads only `repos.json`, and goes after
- * one release (then map the records through a function that drops `settings.sonar`). First the switch file gets the new ids
- * and keeps its old ones, then the records are written, then the old ids are dropped. So a stop or a failed write between
- * the files never turns SonarQube on.
+ * Writes the records and the two SonarQube switches (three files). Only inside withAuthLock. During the #1409 transition the
+ * switch is in both files: the inline `settings.sonar: "off"` is for the #1223 build, which reads only `repos.json`, and goes
+ * after one release (then map the records through a function that drops `settings.sonar`). First the switch file gets the new
+ * ids and keeps its old ones, then the records are written, then the old ids are dropped. So a stop or a failed write between
+ * the files never turns SonarQube on. The release hold (#1608) is written in the same order, so such a stop never turns a
+ * hold off; when the records cannot be written, the hold file is also put back to its old ids.
  */
 function save(repos: RepoRecord[]): void {
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
-  writeJsonFile(reposPath(), { version: 2, repos });
+  const hold = new Set(repos.filter((r) => r.settings?.sonar_draft === "on").map((r) => r.id));
+  const holdBefore = tryReadSonarHold();
+  writeSonarHoldLocked([...(holdBefore ?? []), ...hold]);
+  try {
+    writeJsonFile(reposPath(), { version: 2, repos: repos.map(withoutHold) });
+  } catch (e) {
+    undoHold(holdBefore);
+    throw e;
+  }
   try {
     writeSonarOffLocked(off);
   } catch (e) {
@@ -199,7 +234,24 @@ function save(repos: RepoRecord[]): void {
     if (repos.some((r) => before.has(r.id) && !off.includes(r.id))) throw e;
     console.error("sonar: sonar-off.json not cleaned up");
   }
+  try {
+    writeSonarHoldLocked(hold);
+  } catch (e) {
+    // a hold turned off is still on: the change failed. Ids of removed repositories are harmless.
+    if (repos.some((r) => holdBefore?.has(r.id) && !hold.has(r.id))) throw e;
+    console.error("sonar: sonar-hold.json not cleaned up");
+  }
 }
+
+/** Puts the hold ids back after the records could not be written. Never throws: the caller throws the first error. */
+function undoHold(before: Set<string> | undefined): void {
+  try {
+    writeSonarHoldLocked(before ?? []);
+  } catch {
+    console.error("sonar: sonar-hold.json not rolled back");
+  }
+}
+
 /**
  * Adds the inline `settings.sonar: "off"` to the records that only `sonar-off.json` lists (an #1350 install, or a write that
  * was cut off between the two files), so a rollback to the #1223 build keeps them off. Run at start-up. Idempotent: it

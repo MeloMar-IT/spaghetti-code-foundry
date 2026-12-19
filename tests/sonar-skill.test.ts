@@ -4,6 +4,12 @@ import {
   addedSkillRules,
   bumpMinor,
   runOfSkillBranch,
+  parseScanCursor,
+  SCAN_CURSOR_MAX,
+  SCAN_LINE_MAX,
+  ScanOrderSelector,
+  scanCursorText,
+  scanOrder,
   checkData,
   choiceData,
   isOwnRepo,
@@ -21,6 +27,114 @@ import {
 const ADVICE = "Prefer constants for values that never change.";
 const line = (rule: string, text: string, count = 1) => `- ${text} (SonarQube ${rule}, fixed ${count} times)`;
 const file = (...lines: string[]) => ["# Project", "", RULES_BEGIN, RULES_HEADING, "", ...lines, RULES_END, ""].join("\n");
+
+describe("scan cursor (#1505)", () => {
+  const b = (n: number) => `sonar-skill/2026120${n}-170000-ab12`;
+
+  it("orders the branches after the last one first, then the oldest up to it", () => {
+    const input = [b(3), b(1), b(4), b(2), b(3)];
+    expect(scanOrder(input, b(2))).toEqual([b(3), b(4), b(1), b(2)]);
+    expect(scanOrder(input, b(4))).toEqual([b(1), b(2), b(3), b(4)]);
+    // the last one checked is gone
+    expect(scanOrder([b(1), b(4), b(2)], b(3))).toEqual([b(4), b(1), b(2)]);
+    expect(scanOrder(input, undefined)).toEqual([b(1), b(2), b(3), b(4)]);
+  });
+
+  it("drops names that are not skill branches", () => {
+    expect(scanOrder(["sonar-skill/-old", b(1), "main", "", "sonar-skill/../x"], undefined)).toEqual([b(1)]);
+  });
+
+  it("reads a valid record only", () => {
+    expect(parseScanCursor(scanCursorText(b(1)))).toBe(b(1));
+    const bad = ["", "not json", "null", "[]", "7", '{"last":5}', '{"last":"main"}', '{"last":"sonar-skill/../x"}'];
+    expect(bad.map((t) => parseScanCursor(t))).toEqual(bad.map(() => undefined));
+    expect(parseScanCursor(`${scanCursorText(b(1))}${" ".repeat(SCAN_CURSOR_MAX)}`)).toBeUndefined();
+  });
+
+  it("writes no record for another name", () => {
+    expect(() => scanCursorText("main")).toThrow("not a skill branch");
+  });
+
+  it("reaches every branch over runs that each have time for two", () => {
+    const branches = [1, 2, 3, 4, 5, 6, 7].map(b);
+    const seen = new Set<string>();
+    let last: string | undefined;
+    for (let run = 0; run < 4; run++) {
+      for (const name of scanOrder(branches, last).slice(0, 2)) {
+        seen.add(name);
+        last = name;
+      }
+    }
+    expect([...seen].sort((x, y) => x.localeCompare(y))).toEqual(branches);
+    // a fixed start never gets to the newest one
+    expect(scanOrder(branches, undefined).slice(0, 2)).not.toContain(b(7));
+  });
+});
+
+describe("scan order of a long list (#1605)", () => {
+  const b = (n: number) => `sonar-skill/2026120${n}-170000-ab12`;
+  const r = (i: number) => `sonar-skill/r${String(i).padStart(3, "0")}`;
+  const select = (parts: string[], last: string | undefined, keep?: number) => {
+    const s = new ScanOrderSelector(last, keep);
+    for (const p of parts) s.push(p);
+    return s.end();
+  };
+  const cut = (text: string, size: number) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
+
+  it("gives the same order as scanOrder, however the text is cut", () => {
+    const lines = [b(3), b(1), "main", "", b(4), b(2), b(3), "sonar-skill/-old", "sonar-skill/../x"];
+    for (const text of [lines.join("\n"), `${lines.join("\n")}\n`]) {
+      for (const last of [undefined, b(2), b(9)]) {
+        for (const size of [text.length, 1, 7]) expect(select(cut(text, size), last)).toEqual(scanOrder(lines, last));
+      }
+    }
+  });
+
+  it("keeps only `keep` names and still starts after the last one", () => {
+    const s = new ScanOrderSelector(r(20), 3);
+    let most = 0;
+    for (let i = 0; i < 40; i++) {
+      s.push(`${r((i * 7) % 40)}\n`);
+      most = Math.max(most, s.held);
+    }
+    expect(most).toBeLessThanOrEqual(4 * 3 + 2);
+    expect(s.end()).toEqual([r(21), r(22), r(23)]);
+  });
+
+  it("reaches every branch over runs when the list is larger than what is kept", () => {
+    const names = Array.from({ length: 50 }, (_, i) => r(i));
+    const text = names.join("\n");
+    const seen = new Set<string>();
+    let last: string | undefined;
+    for (let run = 0; run < 25; run++) {
+      for (const name of select([text], last, 4).slice(0, 2)) {
+        seen.add(name);
+        last = name;
+      }
+    }
+    expect(seen.size).toBe(names.length);
+    expect(select([text], names.at(-1), 4)[0]).toBe(names[0]);
+  });
+
+  it("reads a list over 1,000,000 characters in 64 KiB parts", () => {
+    const names = Array.from({ length: 15_000 }, (_, i) => `sonar-skill/${String(i).padStart(6, "0")}-${"a".repeat(50)}`);
+    const text = names.join("\n");
+    expect(text.length).toBeGreaterThan(1_000_000);
+    const parts = cut(text, 65_536);
+    let result = select(parts, names[11_999]);
+    expect(result).toEqual([...names.slice(12_000), ...names.slice(0, 2000)]);
+    for (const start of [2000, 7000, 12_000]) {
+      result = select(parts, result.at(-1));
+      expect(result[0]).toBe(names[start]);
+    }
+  });
+
+  it("drops a line longer than SCAN_LINE_MAX and reads the next", () => {
+    const long = `sonar-skill/${"x".repeat(SCAN_LINE_MAX)}`;
+    expect(select([...cut(long, 10), `\n${b(1)}`], undefined)).toEqual([b(1)]);
+    expect(select([b(2).slice(0, 15), b(2).slice(15)], undefined)).toEqual([b(2)]);
+  });
+});
 
 describe("isOwnRepo", () => {
   it("matches the same repository however it is written", () => {

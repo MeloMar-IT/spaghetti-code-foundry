@@ -8,6 +8,7 @@ import { CONFIG_PATH, ConfigIssuesError, configVersion, readConfigText, type Con
 import { writeAtomic } from "../engine/policy-store.js";
 import { releaseLock } from "../home-migrate.js";
 import { jobDir } from "../ops/schedule.js";
+import { ConfigMovedError, isConfigBackupError, writeSettingsFileLocked } from "../settings/config-backups.js";
 import { applyAnswers, StoredAgentsSchema, type AgentAnswers, type AgentSettingKey, type StoredAgents } from "./agents.js";
 
 /** `<data>/onboarding/agents.json`: the answers about Claude Code and Codex, and what they applied (#769). Mode 0600, in a 0700 folder. */
@@ -65,11 +66,23 @@ function configProblem(e: unknown): string {
   return e instanceof Error ? e.message : "the answers cannot be applied";
 }
 
+/** The change of config.yaml that is backed up. */
+export interface RecordedChange {
+  by: string;
+  reason?: string;
+  before: Config;
+  after: Config;
+  currentText: string;
+  nextText: string;
+}
+
 export interface AgentsIo {
   lock<T>(fn: () => T): T;
   readConfig(): string;
   writeConfig(text: string): void;
   writeStore(s: StoredAgents): void;
+  /** Writes config.yaml through `write` with a backup of the change; without it, `write` runs as it is. */
+  record?(change: RecordedChange, write: () => void): void;
   /** Best effort, after a lock that failed to release. */
   release?(): void;
 }
@@ -90,6 +103,9 @@ export const realIo: AgentsIo = {
     writeAtomic(CONFIG_PATH(), text);
   },
   writeStore: writeAgentAnswersLocked,
+  record({ by, reason, ...change }, write) {
+    writeSettingsFileLocked({ ...change, meta: { by, reason }, action: "change", source: "onboarding", write });
+  },
   release() {
     releaseLock(join(dataHome(), "auth.lock"));
   },
@@ -112,7 +128,7 @@ export interface SaveResult {
  * Errors: StaleConfigError, AgentsConfigError, StoreError, ConfigReadError, ConfigWriteError. A failure after config.yaml
  * was written (the final record, the unlock) is a warning, not an error: the save counts.
  */
-export function saveAgentAnswers(i: { answers: AgentAnswers; replace: readonly AgentSettingKey[]; sentVersion?: string; now: Date; io?: AgentsIo }): SaveResult {
+export function saveAgentAnswers(i: { answers: AgentAnswers; replace: readonly AgentSettingKey[]; sentVersion?: string; now: Date; io?: AgentsIo; by?: string; reason?: string }): SaveResult {
   const io = i.io ?? realIo;
   let result: SaveResult | undefined;
   const inLock = (): void => {
@@ -131,7 +147,9 @@ export function saveAgentAnswers(i: { answers: AgentAnswers; replace: readonly A
       const base = applied.settled ?? { version: 1 as const, answers: null, applied: {}, at: applied.record.at };
       io.writeStore({ ...base, pending: { answers: i.answers, applied: applied.record.applied, at: applied.record.at, to: configVersion(applied.text) } });
       try {
-        io.writeConfig(applied.text);
+        const write = () => io.writeConfig(applied.text);
+        if (io.record) io.record({ by: i.by ?? "", reason: i.reason, before: applied.before, after: applied.config, currentText: text, nextText: applied.text }, write);
+        else write();
       } catch (e) {
         // A known failure: the record goes back to what it was, so no later edit is read as this save.
         // If this write fails too, the pending entry stays and settles to "not written" (its version never matches).
@@ -140,6 +158,8 @@ export function saveAgentAnswers(i: { answers: AgentAnswers; replace: readonly A
         } catch {
           // see above
         }
+        if (e instanceof ConfigMovedError) throw new StaleConfigError("stale", { cause: e });
+        if (isConfigBackupError(e)) throw e;
         throw new ConfigWriteError("config.yaml could not be written", { cause: e });
       }
       configWritten = true;

@@ -1,10 +1,12 @@
+import { isRefinementRun } from "../auth/run-owner.js";
 import type { CiRed } from "../ci-watch.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 import { redactText } from "../credentials/redact.js";
+import type { RunBrief, RunSummary } from "../engine/state.js";
 import { cleanLine } from "../errors.js";
 import { safeSentence } from "../failure.js";
 import type { LiveRed } from "../red-base.js";
-import { iso, uniq, type Detector, type DetectorInput } from "./detectors.js";
+import { failure, iso, uniq, type Detector, type DetectorInput, type FixRun } from "./detectors.js";
 import { mergeFindings, type Finding, type FindingInput, type Merged } from "./findings.js";
 
 /** How long a branch is red before the finding: half of RED_FOR_MS (1 hour) in incidents.ts, after which the red-branch incident is made. */
@@ -24,7 +26,7 @@ const BASE_LINE = "the Foundry's baseline tests fail";
 type Kind = "base" | "ci";
 /** Is this source of this branch not recently confirmed (an old or unusable state)? Then its silence says nothing. */
 export type RedUnsure = (source: Kind, repo: string, branch: string) => boolean;
-type Sources = Pick<DetectorInput, "baseReds" | "ciReds"> & { unsure?: RedUnsure };
+type Sources = Pick<DetectorInput, "baseReds" | "ciReds" | "fixRuns"> & { unsure?: RedUnsure };
 const KINDS: readonly Kind[] = ["base", "ci"];
 
 /**
@@ -43,7 +45,7 @@ function sourcesOf(f: Finding): Set<Kind> {
 }
 
 /** The detectors that read the two red sources: their findings are kept the same way while a source cannot be read. */
-const RED_DETECTORS: readonly string[] = ["branch-red", "red-fix-blocked"];
+const RED_DETECTORS: readonly string[] = ["branch-red", "red-fix-blocked", "red-fix-failed"];
 
 const fingerprintOf = (repo: string, branch: string, detector = "branch-red") => `${detector}|${repo.toLowerCase()}|${branch}`;
 
@@ -61,13 +63,28 @@ const stillRed = (input: Sources): Set<string> =>
   new Set([...(input.baseReds ?? []), ...(input.ciReds ?? [])].flatMap((r) => (r && text(r.repo) && text(r.branch) ? [fingerprintOf(r.repo, r.branch)] : [])));
 
 /**
- * The open findings of the red detectors that cannot be judged now: those that rest on a doubted source.
+ * The branch of this red-fix-failed finding is still red, and the run history (all of it, or the newest run of a story of
+ * that branch) is not known: its silence says nothing.
+ */
+function historyUnknown(f: Finding, input: Sources): boolean {
+  if (f.detector !== "red-fix-failed") return false;
+  const [, repo = "", ...branch] = f.fingerprint.split("|");
+  const fingerprint = fingerprintOf(repo, branch.join("|"));
+  if (input.fixRuns === undefined) return stillRed(input).has(fingerprint);
+  const unknown = new Set(input.fixRuns.filter((r) => r.unknown).map((r) => storyKey(r.repo, r.issue)));
+  const stories = [...(input.baseReds ?? []).map((r) => ({ r, issue: r?.fix })), ...(input.ciReds ?? []).map((r) => ({ r, issue: r?.story }))];
+  return stories.some(({ r, issue }) => !!r && text(r.repo) && text(r.branch) && isIssue(issue) && fingerprintOf(r.repo, r.branch) === fingerprint && unknown.has(storyKey(r.repo, issue)));
+}
+
+/**
+ * The open findings of the red detectors that cannot be judged now: those that rest on a doubted source,
+ * and the red-fix-failed ones of a red branch while the run history is not known.
  * The detector cannot tell a recovered branch from an unreadable or old state, so these are kept as they are.
  * A finding whose sources all vouch for it is not kept, so it ends as usual.
  */
 export function keepUnknownReds(stored: readonly Finding[], input: Sources, found: readonly FindingInput[] = []): Finding[] {
   const seen = new Set(found.map((f) => f.fingerprint));
-  return stored.filter((f) => RED_DETECTORS.includes(f.detector) && !f.gone && !seen.has(f.fingerprint) && doubted(f, input).length > 0);
+  return stored.filter((f) => RED_DETECTORS.includes(f.detector) && !f.gone && !seen.has(f.fingerprint) && (doubted(f, input).length > 0 || historyUnknown(f, input)));
 }
 
 /**
@@ -94,7 +111,7 @@ export function mergeKeepingUnknown(stored: Finding[], found: FindingInput[], in
   const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, input)), now, resolved);
   const seen = new Set(found.map((f) => f.fingerprint));
   const red = stillRed(input);
-  const unknown = stored.filter((f) => RED_DETECTORS.includes(f.detector) && !seen.has(f.fingerprint) && (red.has(f.fingerprint) || doubted(f, input).length > 0));
+  const unknown = stored.filter((f) => RED_DETECTORS.includes(f.detector) && !seen.has(f.fingerprint) && (red.has(f.fingerprint) || doubted(f, input).length > 0 || historyUnknown(f, input)));
   return { ...merged, findings: kept.length ? [...merged.findings, ...kept] : merged.findings, unknown: new Set(unknown.map((f) => f.fingerprint)) };
 }
 
@@ -224,6 +241,147 @@ export const redFixBlocked: Detector = {
         severity: "major",
         summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} is red and its fix story is blocked: ${lines.join("; ")}.`,
         evidence: { counts: { red_minutes: Math.trunc((now - e.since) / 60_000), sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits) },
+        about: "project",
+        repo: e.repo,
+      };
+    });
+    return out.sort((a, b) => compareCodeUnits(a.fingerprint, b.fingerprint));
+  },
+};
+
+const storyKey = (repo: string, issue: number) => `${repo.toLowerCase()}#${issue}`;
+const isIssue = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n > 0;
+
+type StoryQueue = { pending: readonly { runId: string; githubRepo?: string; issue?: string }[]; active: readonly { runId: string }[] };
+type Load = (dirName: string) => RunSummary | undefined;
+
+/** The newest brief by start time; a tie goes to the greater folder name. A brief without a valid time is left out. */
+function newestBrief(briefs: readonly RunBrief[]): RunBrief | undefined {
+  let best: RunBrief | undefined;
+  for (const b of briefs) {
+    const at = Date.parse(b.startedAt);
+    if (Number.isNaN(at)) continue;
+    const diff = best ? at - Date.parse(best.startedAt) : 1;
+    if (!best || diff > 0 || (diff === 0 && compareCodeUnits(b.dirName, best.dirName) > 0)) best = b;
+  }
+  return best;
+}
+
+/** What the loaded run says about a failed run: it is fresher than the index, and it names the failed step. */
+function withLoaded(entry: FixRun, brief: RunBrief, load: Load): FixRun {
+  let run: RunSummary | undefined;
+  try {
+    run = load(brief.dirName);
+  } catch {
+    return { ...entry, unknown: true }; // it may have been resumed since it was indexed: the next check tries again
+  }
+  if (run?.runId !== brief.runId) return { ...entry, unknown: true }; // as above
+  const out: FixRun = { repo: entry.repo, issue: entry.issue, status: run.status };
+  if (run.finishedAt) out.finishedAt = run.finishedAt;
+  if ((run.status === "failed" || run.status === "cancelled") && /^interrupted\b/.test(run.reason ?? "")) out.interrupted = true;
+  if (out.status !== "failed" || out.interrupted) return out;
+  const { step, error } = failure(run);
+  if (step) out.step = step;
+  if (error) out.error = error;
+  return out;
+}
+
+/**
+ * The newest run of each story that fixes a red branch, from the run index (and, for a failed one, its run.json).
+ * Undefined: not known, because a run changed since the first of these branches went red cannot be used.
+ */
+export function redStoryRuns(
+  reds: Pick<DetectorInput, "baseReds" | "ciReds">,
+  briefs: readonly RunBrief[],
+  queue: StoryQueue,
+  load: Load,
+  unreadableSince?: (since: number) => boolean,
+): FixRun[] | undefined {
+  const stories = new Map<string, { repo: string; issue: number }>();
+  const times: number[] = [];
+  const add = (r: { repo?: unknown; since?: unknown } | null | undefined, issue: unknown): void => {
+    if (!r || !text(r.repo) || !isIssue(issue)) return;
+    const key = storyKey(r.repo, issue);
+    if (!stories.has(key)) stories.set(key, { repo: r.repo, issue });
+    const since = text(r.since) ? Date.parse(r.since) : Number.NaN;
+    if (!Number.isNaN(since)) times.push(since);
+  };
+  for (const r of reds.baseReds ?? []) add(r, r?.fix);
+  for (const r of reds.ciReds ?? []) add(r, r?.story);
+  if (!stories.size) return [];
+  if (times.length && unreadableSince?.(times.reduce((a, b) => Math.min(a, b), Number.POSITIVE_INFINITY))) return undefined;
+  const out: FixRun[] = [];
+  for (const [, { repo, issue }] of [...stories].sort(([a], [b]) => compareCodeUnits(a, b))) {
+    const sameRepo = (other: string | undefined) => other?.toLowerCase() === repo.toLowerCase();
+    const mine = briefs.filter((b) => !isRefinementRun(b.source) && !b.localTest && sameRepo(b.githubRepo) && b.issue === String(issue));
+    const newest = newestBrief(mine);
+    if (!newest) continue;
+    const ids = new Set(mine.flatMap((b) => [b.runId, b.dirName]));
+    // A run of the story that another process drives is in no queue here: its brief says that it runs.
+    const busy = mine.some((b) => b.status === "running" && !b.interrupted)
+      || [...queue.active, ...queue.pending].some((q) => ids.has(q.runId))
+      || queue.pending.some((q) => sameRepo(q.githubRepo) && q.issue === String(issue));
+    const entry: FixRun = {
+      repo, issue, status: newest.status,
+      ...(newest.finishedAt ? { finishedAt: newest.finishedAt } : {}),
+      ...(newest.interrupted ? { interrupted: true } : {}),
+      ...(busy ? { busy: true } : {}),
+    };
+    out.push(entry.status === "failed" && !entry.interrupted && !busy ? withLoaded(entry, newest, load) : entry);
+  }
+  return out;
+}
+
+/** The first line of an error that says something. */
+const firstLine = (t: string) => t.split("\n").map((l) => l.trim()).find((l) => l !== "") ?? "";
+
+/** A develop or main branch is red and the newest run of the story that fixes it failed: known at once. */
+export const redFixFailed: Detector = {
+  name: "red-fix-failed",
+  repair: "ask",
+  ask: "Look at the failed run of the fix story, then start it again or fix the red branch by hand.",
+  description: "A develop or main branch of a watched repository is red, and the newest run of the story that should fix it failed. The branch stays red until a person acts, so this is reported at once, not after 30 minutes.",
+  run({ now: nowDate, baseReds, ciReds, fixRuns }) {
+    const now = nowDate.getTime();
+    const runs = new Map((fixRuns ?? []).map((r) => [storyKey(r.repo, r.issue), r]));
+    const map = new Map<string, Branch & { steps: string[] }>();
+    const add = (kind: Kind, r: { repo?: unknown; branch?: unknown; since?: unknown }, issue: unknown, line: (issue: number, detail: string) => string): void => {
+      const { repo, branch, since: sinceText } = r;
+      if (!text(repo) || !text(branch) || !text(sinceText) || !isIssue(issue)) return;
+      const since = Date.parse(sinceText);
+      if (Number.isNaN(since) || since > now) return;
+      const failed = runs.get(storyKey(repo, issue));
+      if (failed?.status !== "failed" || failed.interrupted || failed.busy || failed.unknown) return;
+      const end = Date.parse(failed.finishedAt ?? "");
+      if (Number.isNaN(end) || end < since || end > now) return;
+      const key = `${repo.toLowerCase()}|${branch}`;
+      const e = map.get(key) ?? { repo, branch, since, what: [], bases: [], kinds: new Set<Kind>(), steps: [] };
+      e.kinds.add(kind);
+      e.since = Math.min(e.since, since);
+      const step = failed.step ? clean(failed.step) : "";
+      const error = firstLine(failed.error ?? "");
+      e.what.push(line(issue, `${step ? ` at step ${step}` : ""}${error ? `: ${why(error)}` : ""}`));
+      if (step) e.steps.push(step);
+      map.set(key, e);
+    };
+    for (const r of ciReds ?? []) {
+      if (!r) continue;
+      add("ci", r, r.story, (issue, detail) => `${CI_LINE}${text(r.name) ? clean(r.name) : String(r.workflow)} fails, and bug story #${issue} failed${detail}`);
+    }
+    for (const r of baseReds ?? []) {
+      if (!r) continue;
+      const sha = typeof r.commit === "string" && /^[0-9a-f]{40}$/.test(r.commit) ? r.commit.slice(0, 7) : undefined;
+      add("base", r, r.fix, (issue, detail) => `${BASE_LINE}${sha ? ` on ${sha}` : ""}, and fix story #${issue} failed${detail}`);
+    }
+    const out: FindingInput[] = [...map.values()].map((e) => {
+      const lines = uniq(e.what);
+      const steps = uniq(e.steps);
+      return {
+        detector: "red-fix-failed",
+        fingerprint: fingerprintOf(e.repo, e.branch, "red-fix-failed"),
+        severity: "major",
+        summary: `The branch ${clean(e.branch)} of ${clean(e.repo)} is red and the newest run of its fix story failed: ${lines.join("; ")}.`,
+        evidence: { counts: { red_minutes: Math.trunc((now - e.since) / 60_000), sources: e.what.length }, times: [iso(e.since)], repos: [e.repo], lines: lines.slice(0, 5), sources: [...e.kinds].sort(compareCodeUnits), ...(steps.length ? { steps } : {}) },
         about: "project",
         repo: e.repo,
       };

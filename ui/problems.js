@@ -1,5 +1,5 @@
 import { api, configVersion } from "./api.js";
-import { confirmDialog, h, mount, showError, table, toast } from "./dom.js";
+import { confirmDialog, h, mount, saveToast, showError, table, toast, unconfirmedWarning } from "./dom.js";
 import { settingControl } from "./kit/forms.js";
 import { pageHeader } from "./kit/product.js";
 import { confirmUnreadable, mutesTable, muteForm, PAGE, storyCell, untilText } from "./monitor.js";
@@ -87,8 +87,8 @@ function settingsForm(list, m, reload, { saved = "Saved" } = {}) {
     try {
       const config = await api.config();
       for (const [k, v] of values) setAt(config, k, v);
-      await api.saveConfig(config, configVersion(m));
-      toast(saved);
+      const answer = await api.saveConfig(config, configVersion(m));
+      saveToast(answer, saved);
       await reload();
     } catch (e) {
       fail(e);
@@ -98,8 +98,8 @@ function settingsForm(list, m, reload, { saved = "Saved" } = {}) {
     const back = async () => {
       show("");
       try {
-        await api.resetSetting(f.s.key, configVersion(m));
-        toast(`${f.s.label} is back to its default`);
+        const answer = await api.resetSetting(f.s.key, configVersion(m));
+        saveToast(answer, `${f.s.label} is back to its default`);
         await reload();
       } catch (e) {
         show(e.message, f);
@@ -208,7 +208,9 @@ const act = async (fn, ok, reload) => {
   try {
     const r = await fn();
     const text = ok?.(r);
-    if (text) toast(text);
+    const warning = unconfirmedWarning(r);
+    if (warning) toast(text ? `${text}, but ${warning}` : warning, "error");
+    else if (text) toast(text);
   } catch (e) {
     toast(e.message, "error");
   }
@@ -322,6 +324,29 @@ function detectorsTable(m, reload) {
     rows, { label: "Detectors", class: "compact" });
 }
 
+/** How failed runs, and runs stopped for a problem, ended (#1568). Nothing for an answer without `healing`. */
+function healingSection(m) {
+  const healing = m.healing;
+  if (!healing) return null;
+  const month = healing.windows.find((w) => w.days === 30);
+  const rows = healing.windows.map((w) => h("tr", {},
+    [`last ${w.days} days`, w.failed, w.rule, w.investigator, w.owner, w.open, w.withoutOwnerPercent === undefined ? "—" : `${w.withoutOwnerPercent}%`].map((v) => h("td", {}, String(v)))));
+  const note = (text) => h("p", { class: "muted" }, text);
+  const needed = () => (healing.causes.length ? h("ul", {}, healing.causes.map((c) => h("li", {}, `${c.cause}: ${c.count}`))) : h("p", {}, "Nothing needed you."));
+  return h("section", {},
+    h("h2", {}, "Repaired without you"),
+    note("How failed runs, and runs stopped for a problem, ended. Counted from the first failure."),
+    month?.failed
+      ? table(["Period", "Failed or stopped", "By a fixed rule", "By the investigator", "By you", "Still open", "Without you"], rows, { label: "Repaired without you", class: "compact" })
+      : h("p", {}, "No failed or stopped runs in the last 30 days."),
+    note("The investigator only asks you questions so far: it repairs nothing by itself yet."),
+    month?.afterQuestion ? note(`${month.afterQuestion} of your repairs came after a question from the investigator.`) : null,
+    month?.failed ? h("h3", {}, "What needed you (last 30 days)") : null,
+    month?.failed ? needed() : null,
+    healing.unrecorded ? note(`${healing.unrecorded} failed runs from older versions have no record and are not counted.`) : null,
+    healing.unreadable ? h("p", { class: "status bad" }, `${healing.unreadable} run records cannot be read: the figures are incomplete.`) : null);
+}
+
 // The newest reload wins: an older answer that arrives later is dropped.
 let reloads = 0;
 
@@ -363,6 +388,7 @@ export async function renderProblems(main, { data } = {}) {
     note,
     switchRow(m, reload),
     list,
+    healingSection(m),
     h("details", {}, h("summary", {}, `Mutes (${(m.mutes ?? []).length})`), (m.mutes ?? []).length ? mutesTable(m, reload) : h("p", { class: "muted" }, "No mutes.")),
     monitorSettingsSection(m, reload),
     ...((m.repairs ?? []).length ? [

@@ -27,6 +27,7 @@ import {
   waitForAnalysis,
   type AllFindingsResult,
   type CallOptions,
+  type InfoKeys,
   type SonarListedFinding,
   type SonarSeverity,
 } from "./sonar-scan.js";
@@ -339,7 +340,7 @@ export interface FindingsListSource {
   read: () => Promise<AllFindingsResult>;
   settled: () => Promise<boolean>;
   signal?: AbortSignal;
-  content: (findings: SonarListedFinding[]) => string;
+  content: (findings: SonarListedFinding[], info: InfoKeys) => string;
 }
 
 /**
@@ -357,7 +358,7 @@ export async function publishFindingsList(file: string, src: FindingsListSource)
     const settled = await src.settled();
     if (src.signal?.aborted) return none(cancelled);
     if (!settled) return none("the analysis changed");
-    writeAtomic(file, src.content(read.findings));
+    writeAtomic(file, src.content(read.findings, read));
     const of = (s: SonarSeverity) => `${s} ${read.findings.filter((f) => f.severity === s).length}`;
     return `sonar: findings list — ${read.findings.length} open findings (${of("Blocker")}, ${of("High")}, ${of("Medium")}, ${of("Low")})`;
   } catch {
@@ -379,9 +380,9 @@ function writeFindingsList(i: ScanInput, task: string, listed: (findings: SonarL
     read: () => readAllSonarFindings(i.url, i.token, i.projectKey, call),
     settled: () => analysisSettled(i.url, i.token, i.projectKey, task, call),
     signal: i.signal,
-    content: (findings) => {
+    content: (findings, info) => {
       listed(findings);
-      return findingsFileContent(findings, i.projectKey, i.branch, task, { token: i.token, url: i.url });
+      return findingsFileContent(findings, i.projectKey, i.branch, task, { token: i.token, url: i.url }, { ...info, commit: i.commit });
     },
   });
 }

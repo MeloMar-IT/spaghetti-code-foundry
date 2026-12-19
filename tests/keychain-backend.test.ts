@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { KEYCHAIN_SERVICE, KeyError, KeyWriteUnconfirmed, addItem, addKey, deleteKey, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
+import { KEYCHAIN_SERVICE, KeyError, KeyRemoveUnconfirmed, KeyWriteUnconfirmed, addItem, addKey, deleteItem, deleteKey, findKey, setKeychainBackendForTests, setKeychainSpawnObserverForTests } from "../src/credentials/keychain.js";
 import { addCredential, checkKeychain, readSecret, removeCredential } from "../src/credentials/store.js";
 import { fakeSecurity } from "./fixtures/fake-keychain-core.mjs";
 import { useDefaultKeychain } from "./helpers/default-keychain.js";
@@ -114,6 +114,51 @@ describe("a store that is not confirmed", () => {
     const error = caught(add);
     expect(error).toBeInstanceOf(KeyError);
     expect(error).not.toBeInstanceOf(KeyWriteUnconfirmed);
+  });
+});
+
+describe("a removal that is not confirmed", () => {
+  const remove = () => deleteItem("example-service", "example-account");
+  /** Stores an item, then answers the delete with `lost` after it has happened. */
+  const losing = (lost: () => { status: null; stdout: string }) => {
+    kc = fakeKeychain();
+    addItem("example-service", "example-account", "example-value");
+    setKeychainBackendForTests({
+      bin: process.env.SCF_SECURITY_BIN as string,
+      run: (args, input) => {
+        fakeSecurity(args, input ?? "");
+        return lost();
+      },
+    });
+  };
+
+  it("is told apart when the tool does not finish", () => {
+    losing(() => {
+      throw new KeyError("failed", "the Keychain tool could not run (ETIMEDOUT)");
+    });
+    const error = caught(remove);
+    expect(error).toBeInstanceOf(KeyRemoveUnconfirmed);
+    expect(error).toBeInstanceOf(KeyError);
+    expect(error).toMatchObject({ code: "failed" });
+    expect(kc!.items()).toEqual({});
+  });
+
+  it("is told apart when the tool ends without an exit code", () => {
+    losing(() => ({ status: null, stdout: "" }));
+    const error = caught(remove);
+    expect(error).toBeInstanceOf(KeyRemoveUnconfirmed);
+    expect(error).toMatchObject({ code: "failed", message: "the Keychain did not remove the item" });
+    expect(kc!.items()).toEqual({});
+  });
+
+  it("is not claimed when the Keychain refuses, or when there is no item", () => {
+    kc = fakeKeychain();
+    expect(remove()).toBe(false);
+    addItem("example-service", "example-account", "example-value");
+    kc.fail("delete");
+    const error = caught(remove);
+    expect(error).toBeInstanceOf(KeyError);
+    expect(error).not.toBeInstanceOf(KeyRemoveUnconfirmed);
   });
 });
 
