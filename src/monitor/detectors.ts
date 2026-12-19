@@ -355,8 +355,31 @@ const watcherSilent: Detector = {
   },
 };
 
+/** A failed run that no fixed rule explains: the step it failed at and the first line of its error. */
+export interface Unexplained {
+  step: string;
+  line: string;
+  repo?: string;
+  record?: RunSummary["history"][number];
+}
+
+/** The one test of "no fixed rule explains this failure", of the detector and of self-healing. */
+export function unexplainedFailure(run: RunSummary): Unexplained | undefined {
+  if (run.status !== "failed") return undefined;
+  const { step, error, record } = failure(run);
+  if (explainError(error, "run").why !== NOT_EXPLAINED) return undefined;
+  // The model's note is not a rule: it is left out, so the run counts as before.
+  if (classifyFailure({ status: run.status, reason: run.reason, history: run.history, failureNote: undefined }).cause !== "code") return undefined;
+  const line = cleanLine(error.split("\n").find((l) => l.trim()) ?? "").slice(0, 160);
+  const repo = ownerRepo(run);
+  return { step, line, ...(repo ? { repo } : {}), ...(record ? { record } : {}) };
+}
+
+export const unexplainedFingerprint = (flow: string, u: Pick<Unexplained, "step" | "line" | "repo">): string =>
+  `unexplained-failure|${u.repo ?? ""}|${flow}|${u.step}|${u.line}`;
+
 /** A run failed with an error that no rule of the Foundry explains. */
-const unexplainedFailure: Detector = {
+const unexplainedFailureDetector: Detector = {
   name: "unexplained-failure",
   repair: "auto",
   description: "A run failed with an error that no rule of the Foundry explains. It may be a bug that needs a fix.",
@@ -364,13 +387,10 @@ const unexplainedFailure: Detector = {
     const from = now.getTime() - config.unexplained_failure.within_hours * HOUR;
     const groups = new Map<string, { flow: string; step: string; line: string; more: string[]; newest: number; repo?: string; times: number[] }>();
     for (const run of runs) {
-      if (run.status !== "failed" || when(run) < from) continue;
-      const { step, error, record } = failure(run);
-      if (explainError(error, "run").why !== NOT_EXPLAINED) continue;
-      // The model's note is not a rule: it is left out, so the run counts as before.
-      if (classifyFailure({ status: run.status, reason: run.reason, history: run.history, failureNote: undefined }).cause !== "code") continue;
-      const line = cleanLine(error.split("\n").find((l) => l.trim()) ?? "").slice(0, 160);
-      const repo = ownerRepo(run);
+      if (when(run) < from) continue;
+      const u = unexplainedFailure(run);
+      if (!u) continue;
+      const { step, line, record, repo } = u;
       const key = `${run.flow}|${step}|${line}|${repo ?? ""}`;
       const g = groups.get(key) ?? { flow: run.flow, step, line, more: [], newest: -1, repo, times: [] };
       g.times.push(when(run));
@@ -383,7 +403,7 @@ const unexplainedFailure: Detector = {
     }
     return [...groups.values()].filter((g) => g.times.length >= config.unexplained_failure.runs).map((g) => ({
       detector: "unexplained-failure",
-      fingerprint: `unexplained-failure|${g.repo ?? ""}|${g.flow}|${g.step}|${g.line}`,
+      fingerprint: unexplainedFingerprint(g.flow, g),
       severity: "minor" as const,
       summary: `A run of flow ${g.flow} failed${g.step ? ` at step ${g.step}` : ""} with an error the Foundry cannot explain.`,
       evidence: { counts: { failures: g.times.length }, times: latest(g.times), steps: g.step ? [g.step] : [], lines: [...new Set([g.line, ...g.more].filter(Boolean))].slice(0, 5), flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
@@ -533,7 +553,7 @@ const botPrsOpen: Detector = {
   },
 };
 
-export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailure, selfUpdate, memoryGrowth, diskLow, ciMainRed, botPrsOpen];
+export const DETECTORS: Detector[] = [restartLoop, watcherError, githubLimit, watcherSilent, unexplainedFailureDetector, selfUpdate, memoryGrowth, diskLow, ciMainRed, botPrsOpen];
 
 /** Hides what an error message of a crashed detector may hold: folders and long numbers. */
 const safeMessage = (e: unknown) => cleanLine(String((e as Error)?.message ?? e)).slice(0, 200);

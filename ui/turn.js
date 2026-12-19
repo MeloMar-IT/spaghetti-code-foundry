@@ -142,6 +142,8 @@ function itemView(item, { onDismiss, onLeave, onAct, onMonitor }, embedded = fal
       n.issueUnchecked ? h("div", { class: "muted" }, ISSUE_UNCHECKED) : null,
       n.evidence?.length ? h("div", { class: "muted" }, n.evidence.map((l) => h("div", {}, l))) : null,
       n.change ? h("div", {}, `The change: ${plainServerText(n.change)}`) : null,
+      // the proposed change is literal text: it is shown as it is, never reworded
+      n.asked ? h("div", {}, n.asked.lead, h("pre", {}, n.asked.block)) : null,
       n.stories?.length ? h("div", {}, "Bug changes: ", n.stories.flatMap((s, i) => [i ? ", " : null, storyLink(s, `turn-story-${k}-${s.issue}`)])) : null,
       ...(n.stories ?? []).filter((s) => typeof s.tried === "string" && s.tried).map((s) => h("div", { class: "muted" }, `#${s.issue}: ${plainServerText(s.tried)}`)),
       item.unblocks > 0 ? h("div", { class: "muted" }, `${stories(item.unblocks)} ${item.unblocks === 1 ? "waits" : "wait"} for this`) : null,

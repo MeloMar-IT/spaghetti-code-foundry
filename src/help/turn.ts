@@ -80,7 +80,7 @@ export const REFUSAL_WORDS: Record<RefusalCode, string> = {
 export const RETRY: Record<FailureCode, boolean> = { timeout: true, provider: true, "bad-answer": true, interrupted: true, quota: false, limit: false, setup: false };
 
 /** The least budget that is worth a call. */
-const FLOOR_USD = 0.01;
+export const FLOOR_USD = 0.01;
 /** How much of the conversation a turn sees: the last answered turns, each text cut. */
 export const HISTORY_TURNS = 3;
 export const HISTORY_CHARS = 1500;
@@ -298,6 +298,46 @@ export function helpTarget(config: Config): { target: Target } | { problem: stri
   }
   if (target.agent !== "claude") return { problem: `Ask Foundry needs a Claude Code model: ${target.label} cannot run without tools` };
   return { target };
+}
+
+/**
+ * One model call of Ask Foundry: no tools, no MCP servers, no GitHub token, in an empty folder that is removed
+ * afterwards. It never throws; a call that cannot be made is a failed result. Counting the usage is the caller's.
+ */
+export async function helpModelCall(o: {
+  config: Config;
+  target: Target;
+  prompt: string;
+  caps: CallCaps;
+  signal: AbortSignal;
+  claudeBin?: string;
+  run?: (o: ClaudeRunOptions) => Promise<ClaudeRunResult>;
+}): Promise<ClaudeRunResult> {
+  let dir: string | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "scf-help-"));
+    return await (o.run ?? runClaude)({
+      prompt: o.prompt,
+      cwd: dir,
+      logFile: join(dir, LOG),
+      claudeBin: o.claudeBin,
+      model: o.target.model,
+      permissionMode: "dontAsk",
+      noTools: true,
+      noMcp: true,
+      isolated: true,
+      maxBudgetUsd: o.caps.maxBudgetUsd,
+      timeoutMs: o.caps.timeoutMs,
+      signal: o.signal,
+      // no GitHub token reaches the model call, the bot's own included
+      env: { ...claudeProviderEnv(o.target, tokenVarNames(o.config)), ...Object.fromEntries(tokenVarNames(o.config).map((n) => [n, undefined])) },
+    });
+  } catch {
+    return { ok: false, output: "", error: "the model call could not be started" };
+  } finally {
+    // the log of the call holds the question and the answer: it never outlives the call
+    if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 }
 
 /** How a model call that did not give a usable answer is told to the person: the code picks a fixed sentence. */
@@ -675,33 +715,9 @@ export class HelpTurns {
     }
   }
 
-  /** One model call without tools, in an empty folder that is removed afterwards; its usage is counted. `unrecorded` is a cost that could not be stored. */
+  /** One model call of a turn; its usage is counted. `unrecorded` is a cost that could not be stored. */
   private async callModel(job: Job, target: Target, config: Config, prompt: string, caps: CallCaps): Promise<{ result: ClaudeRunResult; unrecorded: number }> {
-    const dir = mkdtempSync(join(tmpdir(), "scf-help-"));
-    let r: ClaudeRunResult;
-    try {
-      r = await (this.deps.run ?? runClaude)({
-        prompt,
-        cwd: dir,
-        logFile: join(dir, LOG),
-        claudeBin: this.deps.claudeBin,
-        model: target.model,
-        permissionMode: "dontAsk",
-        noTools: true,
-        noMcp: true,
-        isolated: true,
-        maxBudgetUsd: caps.maxBudgetUsd,
-        timeoutMs: caps.timeoutMs,
-        signal: job.stop.signal,
-        // no GitHub token reaches the model call, the bot's own included
-        env: { ...claudeProviderEnv(target, tokenVarNames(config)), ...Object.fromEntries(tokenVarNames(config).map((n) => [n, undefined])) },
-      });
-    } catch {
-      r = { ok: false, output: "", error: "the model call could not be started" };
-    } finally {
-      // the log of the call holds the question and the answer: it never outlives the turn
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-    }
+    const r = await helpModelCall({ config, target, prompt, caps, signal: job.stop.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
 
     const costUsd = target.free ? 0 : r.costUsd;
     try {

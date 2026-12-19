@@ -474,6 +474,18 @@ Ask Foundry can look up the asker's runs while it answers (`src/help/investigate
 - **Stop and pause.** A stop or a pause ends the answer: no further model call, no further look-up and no accepted answer, and the temporary folder of each call is removed.
 - **Remaining risk.** Turns that run at the same time can each see the same daily amount left and go past it together, and the model CLI can go slightly past its own cap. Model-chosen look-ups cross the permission boundary only inside the asker's own rights; a misled model can read only the runs, issues and pull requests that the asker may read.
 
+## Ask Foundry investigates failed runs by itself (#1602)
+
+With `help.self_heal.enabled` on, Ask Foundry looks into a failed story run that no fixed rule explains, without a person asking (`src/server/help-self-heal.ts`, `src/help/self-heal.ts`, `src/help/self-heal-answer.ts`). It changes nothing: its only output is one question to the owner, in the story's status comment and as a "You" next step.
+
+- **Untrusted input.** The failed run's error, log excerpts and workspace text are read into the prompt, and anyone who can write to the issue or the repository can shape them. The answer is treated as untrusted: it must fit a schema (one-line cause, `confirmed`, at most one change); the cause is cut and made plain; the change is kept only when it is literal (no hidden or control characters, no HTML comment, no server path, and it passes the guard unchanged) and is dropped otherwise, never edited.
+- **Nothing is applied.** No action of Ask Foundry exists in this path, and the change never reaches a shell. The model's text is shown in the status comment in a code block, fenced so it cannot break out. The lead line is the server's own words.
+- **Public issues.** The question can land in a story's status comment, which may sit on a public issue. Hence the same guard as the other look-ups, and the question says that nothing was changed. A reader must still check the change before making it.
+- **Scope of look-ups.** The look-ups reach only the failed run and its own story (`scopedTools`): another run, another story or an unrelated issue is refused, so the question cannot carry text from elsewhere.
+- **One try per failure.** The key is run and failed step; it is written under the same lock as the other records, so a restart gives no new try. A failure with the same fingerprint (repository, flow, step, first error line) within 30 days is not looked into again.
+- **Bounded spend.** `per_run_usd` is reserved against `per_day_usd` (UTC) before each investigation, under the lock, and the real cost replaces the reservation. A reservation left by a crash is settled at the poller's next look, as failed and at its full reserved amount (so a crash never frees money). Each model call is also held to `help.max_cost_usd_per_turn` and to the investigation's own cap, so the effective limit is the smaller one.
+- **Remaining risk.** A misled model can still write a plausible but wrong cause or change into the question, within its budget; one investigation may run up to `max_seconds`, and the daily limit counts only self-healing spend (Ask Foundry's own `daily_budget_usd` applies to it separately).
+
 ## Ask Foundry GitHub look-ups and status page (#973)
 
 Ask Foundry can read an issue, its pull requests and GitHub's public status while it answers (`src/server/help-github.ts`, `src/server/help-github-status.ts`, `src/help/guard.ts` `guardedLine`, `src/stories/github-store.ts`).

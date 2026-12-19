@@ -73,6 +73,8 @@ export interface NextStep {
   /** `monitor_needs_you`: the exact change a bug story would make, and the one action the item offers. Never in `text`. */
   change?: string;
   monitor?: MonitorAct;
+  /** `failed`: the question self-healing asks the owner. `block` holds model text: shown literally, never in `text`. */
+  asked?: { lead: string; block: string };
   /** The last check of the issue on GitHub failed and nothing is stored. */
   issueUnchecked?: true;
   /** The flow of the run is gone: it cannot be resumed. */
@@ -258,6 +260,8 @@ export interface NextData {
   stories?: { issue: number; url?: string; tried?: string }[];
   change?: string;
   monitor?: MonitorAct;
+  /** `failed`: see NextStep.asked. */
+  asked?: { lead: string; block: string };
   /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */
   todo?: string;
   /** `home_changed`: one bounded sentence that names the repository and what changed, and the last run with changes. */
@@ -1037,6 +1041,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     ...(kind === "cancelled" && d.ended ? { ended: true as const } : {}),
     ...(kind === "approval" && d.final ? { final: true as const } : {}),
     ...(kind === "failed" && d.failure ? { failure: d.failure } : {}),
+    ...(kind === "failed" && d.asked ? { asked: d.asked } : {}),
     ...((kind === "monitor_needs_you" || kind === "home_changed") && d.evidence?.length ? { evidence: d.evidence } : {}),
     ...(kind === "monitor_needs_you" && d.stories?.length ? { stories: d.stories } : {}),
     ...(kind === "monitor_needs_you" && d.change ? { change: d.change } : {}),

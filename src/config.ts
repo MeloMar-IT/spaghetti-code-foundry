@@ -855,6 +855,25 @@ export const ConfigSchema = z
           })
           .strict()
           .prefault({}),
+        /**
+         * Looks into failed story runs that no rule explains, by itself and once per failure (src/server/help-self-heal.ts).
+         * It only asks the owner a question; nothing is changed. Off by default.
+         */
+        self_heal: z
+          .object({
+            enabled: z.boolean().default(false),
+            /** Without it `help.model`, then `default_model`. Only a Claude Code target can answer. */
+            model: z.string().optional(),
+            max_rounds: z.number().int().min(1).max(10).default(3),
+            /** A hard limit over the first evidence, every look-up and every model call of one failure. */
+            max_seconds: z.number().int().min(30).max(1800).default(300),
+            /** Not applied for a model without a price. */
+            per_run_usd: z.number().positive().max(20).default(2),
+            /** UTC day. `per_run_usd` is reserved against it before each investigation. */
+            per_day_usd: z.number().positive().max(200).default(10),
+          })
+          .strict()
+          .prefault({}),
       })
       .strict()
       .prefault({}),
