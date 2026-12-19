@@ -6731,7 +6731,7 @@ Rollback: an account run cannot be resumed on a version before #1378. Do not res
 **How to add an AI account and give it to a person (admin).** You do not need the command line for this.
 1. Open **Administration** in the sidebar, then **AI accounts** under **People and access** (`#/ai-accounts`).
 2. Choose **+ Add AI account**. Type a **Name**, choose the **Kind** and type the secret in the password field, then choose **Add**. The field is cleared after saving, and the secret is never shown again.
-3. To remove an account, choose **Remove** on its row and confirm. An account that someone still uses cannot be removed: the error says so.
+3. To remove an account, choose **Remove** on its row and confirm. An account that someone still uses cannot be removed: the error says so. If the removal cannot be written to the audit log, the account is still removed and the answer is 500 with the account's `id`; the message says it is not in the audit log. If an old key also stays in the Keychain, the message says so too, and the answer gives `retry`: run that command (`scf admin ai-account-remove <id>`) to remove the old key.
 4. To choose an account for a person, open **Users**, then the person (`#/users/<id>`). The **AI accounts** card shows their account for **Claude steps** and for **Codex steps**; "Owner's setup" means no account is chosen. Choose **Change AI accounts**, pick the accounts (or **Owner's setup**) and choose **Save**.
 
 The AI accounts page and the card are for admins only: a person who is not an admin does not see them. If the list cannot be loaded, the page says so and offers **Retry**; the card says "not available" and has no button, so reload the page.
