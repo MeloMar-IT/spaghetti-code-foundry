@@ -1,6 +1,8 @@
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { changedFiles } from "../src/monitor/attempts.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { RunBrief } from "../src/engine/state.js";
 import type { Names } from "../src/monitor/clean.js";
@@ -21,6 +23,8 @@ const iso = (h: number) => at(h).toISOString();
 const TARGET = "acme/app";
 const SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
+
+// test-budget: over 20 s alone because most cases drive the Monitor and Reporter against the fake gh, one process per call.
 
 // ── pure ──
 
@@ -323,13 +327,57 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     expect(bodies[1]!.body).toContain("#101");
     expect(stored().earlier).toEqual([{
       repo: TARGET, issue: 101, url: `https://github.com/${TARGET}/issues/101`, closedAt: iso(-4),
-      attempt: { title: expect.any(String) }, changed: ["src/a.ts", "src/b.ts"], seenAfter: iso(32), clockAt: iso(0), clockWhy: "update",
+      attempt: { title: expect.any(String) }, fixCommit: SHA, changed: ["src/a.ts", "src/b.ts"], seenAfter: iso(32), clockAt: iso(0), clockWhy: "update",
     }]);
     // The second story says what the first one tried, with the monitor's own facts (#1360).
     expect(bodies[1]!.body).toContain("## Tried before");
     expect(bodies[1]!.body).toContain("Story #101");
     expect(bodies[1]!.body).toContain("`src/a.ts`, `src/b.ts`");
     expect(bodies[1]!.body).toContain("take a different line");
+  });
+
+  it("reads the files of a replaced story's fix commit after the newer story is made, also after a restart (#1430)", async () => {
+    // A real repository with a rename-only fix, moved away at first so that every read of it fails.
+    const dir = join(gh.tmp, "checkout");
+    const away = join(gh.tmp, "checkout-away");
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid", GIT_CONFIG_GLOBAL: "/dev/null" };
+    const git = (...args: string[]) => execFileSync("git", ["-C", away, ...args], { env, encoding: "utf8" }).trim();
+    mkdirSync(away);
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(away, "old.ts"), "export const a = 1;\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "one");
+    git("mv", "old.ts", "new.ts");
+    git("commit", "-q", "-m", "two");
+    const fix = git("rev-parse", "HEAD");
+    let reads = 0;
+    changedFor = (c) => ((reads++), changedFiles(c, dir));
+    selfRepo = TARGET;
+    restart(0);
+    storyRun("r1", `MAIN: ${fix}`, 0);
+    await closedStory();
+    contains = true;
+    for (const h of [32, 33]) {
+      found = [fi("a", { evidence: { counts: { runs: 2 }, times: [iso(h)] } })];
+      await check(h);
+    }
+    expect(gh.createdBodies()).toHaveLength(2);
+    expect(stored().earlier![0]).toMatchObject({ issue: 101, fixCommit: fix });
+    expect(stored().earlier![0]).not.toHaveProperty("changed");
+    // Moving the commit into the history does not start its count of failed reads again.
+    for (const h of [34, 35, 36, 37, 38]) await check(h);
+    expect(reads).toBe(4);
+    renameSync(away, dir);
+    await check(39);
+    expect(reads).toBe(4);
+    // A rollback: an older version saves the findings without the commit of an earlier story (#1616).
+    saveFindings(loadFindings(file).findings.map((f) => ({ ...f, earlier: f.earlier?.map(({ fixCommit, ...e }) => e) })), file);
+    expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+    restart(40);
+    await check(40);
+    expect(reads).toBe(5);
+    expect(stored().earlier![0]).toMatchObject({ issue: 101, fixCommit: fix });
+    expect(stored().earlier![0]!.changed?.sort((a, b) => a.localeCompare(b))).toEqual(["new.ts", "old.ts"]);
   });
 
   it("reads the files of a fix commit when the clock has already started: more than 5 pending, a failed read is retried, then given up (#1360)", async () => {
@@ -414,6 +462,73 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     reads = [];
     await check(4);
     expect(reads).toEqual([]);
+  });
+
+  describe("fix commits of earlier stories that an older version dropped (#1616)", () => {
+    const url = (n: number) => `https://github.com/${TARGET}/issues/${n}`;
+    /** What an older version leaves: the current story is complete, the earlier ones have no commit. */
+    const rolledBack = (id: string, earlier: number[], current: number, changed: Record<number, string[]> = {}): Finding => ({
+      ...finding({ fingerprint: `restart-loop|${id}`, count: 1, streak: 0 }),
+      report: { repo: TARGET, issue: current, url: url(current), at: iso(-20), seen: 1, closedAt: iso(-4), clockAt: iso(-2), clockWhy: "update", fixCommit: OTHER_SHA, changed: [] },
+      earlier: earlier.map((n) => ({ repo: TARGET, issue: n, url: url(n), closedAt: iso(-10), ...(changed[n] ? { changed: changed[n] } : {}) })),
+    });
+    const setup = (findings: Finding[]) => {
+      selfRepo = TARGET;
+      contains = true;
+      changedFor = async (c) => (c === SHA ? ["src/a.ts"] : undefined);
+      restart(0);
+      saveFindings(findings, file);
+      gh.setBugIssues(findings.map((f) => ({
+        number: f.report!.issue, state: "closed", state_reason: "completed", title: "A closed story", body: "x", labels: [{ name: "bug" }],
+        html_url: f.report!.url, created_at: iso(-20), closed_at: iso(-4),
+      }) as FakeIssue));
+      found = [];
+    };
+    const loads = (id: string) => getLog.filter((d) => d === id).length;
+
+    it("recovers commit and files from the succeeded run, and both survive a reload", async () => {
+      setup([rolledBack("a", [100, 101], 102, { 100: ["src/kept.ts"] })]);
+      storyRun("r1", `MAIN: ${SHA}`, 0, "101");
+      storyRun("r0", `MAIN: ${SHA}`, 0, "100");
+      await check(2);
+      await check(3);
+      expect(stored().earlier).toMatchObject([{ issue: 100, changed: ["src/kept.ts"] }, { issue: 101, fixCommit: SHA, changed: ["src/a.ts"] }]);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+      expect([loads("r0"), loads("r1")]).toEqual([0, 1]);
+      saveFindings(loadFindings(file).findings, file);
+      expect(stored().earlier![1]).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts"] });
+    });
+
+    it("falls back to an older run after a newer one without a commit, one run per check", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      storyRun("old", `MAIN: ${SHA}`, 1, "101");
+      storyRun("new", "no commit here", 2, "101");
+      await check(2);
+      expect(getLog).toEqual(["new"]);
+      await check(3);
+      await check(4);
+      expect(getLog).toEqual(["new", "old"]);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA });
+    });
+
+    it("tries a run that cannot be read again", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      storyRun("r1", `MAIN: ${SHA}`, 0, "101");
+      failGets = 1;
+      await check(2);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+      await check(3);
+      expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA });
+    });
+
+    it("gives up a run that cannot be read three times", async () => {
+      setup([rolledBack("a", [101], 102)]);
+      storyRun("r1", `MAIN: ${SHA}`, 0, "101");
+      failGets = 3;
+      for (const h of [2, 3, 4, 5]) await check(h);
+      expect(loads("r1")).toBe(3);
+      expect(stored().earlier![0]).not.toHaveProperty("fixCommit");
+    });
   });
 
   it("starts the clock at the first server start after the close for an install without git", async () => {

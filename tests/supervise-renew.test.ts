@@ -231,8 +231,11 @@ await new (Object.getPrototypeOf(async () => {}).constructor)("record", "writeFi
   });
 
   it("does not after a go-back failed, also on a later restart", async () => {
-    // the real record: going back from a folder that is no checkout fails and writes backOk false
+    // the real record: the checkout is at neither commit of the install, so going back fails and writes backOk false
     const real = setup("process.exit(1)", "process.exit(75)", "process.exit(75)");
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: real.d, stdio: "ignore" });
+    git("init", "-b", "main");
+    git("commit", "--allow-empty", "-m", "other");
     writeFileSync(real.file, JSON.stringify({ pending }));
     expect(await real.run(real.self(), real.guard())).toBe(0);
     expect(real.count()).toBe(4);

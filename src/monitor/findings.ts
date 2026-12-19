@@ -67,6 +67,8 @@ export interface EarlierStory {
   url?: string;
   closedAt?: string;
   attempt?: StoryAttempt;
+  /** The commit that fixed it (40 hex digits), kept so its changed files can still be read (#1430). */
+  fixCommit?: string;
   /** Bare paths of the files its fix commit changed (at most 10). */
   changed?: string[];
   seenAfter?: string;
@@ -178,8 +180,12 @@ export interface Finding extends FindingInput {
   streak?: number;
   /** The reasons a story for this finding was skipped and written to the monitor's log already (once per finding and reason). */
   skipped?: string[];
-  /** The fix failed: runs of its bug stories ended as failed. `at` is when the newest of them finished. */
-  fixFailed?: { count: number; at: string };
+  /**
+   * The fix failed: runs of its bug stories ended as failed. `at` is when the newest of them finished. `runs` names the
+   * counted finishes, so a run that can only be read later still counts, once. Every finish up to `from` is counted; a
+   * record with neither is from an older version and means `from` = `at`.
+   */
+  fixFailed?: { count: number; at: string; from?: string; runs?: { run: string; at: string }[] };
   /** First seen during the quiet time after a restart: it does not count for the circuit breaker. */
   quietStart?: boolean;
   /** Bug stories this finding had before, which a newer story replaced (newest last, at most 10). */
@@ -227,6 +233,11 @@ export function evidenceLines(e: Evidence | undefined): string[] {
 }
 
 export const MAX_EARLIER = 10;
+/**
+ * At most this many counted runs are kept in `fixFailed.runs`. A longer list is not kept (the record is read as one of an
+ * older version), so a run that is read later can only count by its time.
+ */
+export const MAX_COUNTED_RUNS = 1000;
 
 export const GONE_AFTER_MS = 24 * 3_600_000;
 export const PRUNE_AFTER_MS = 30 * 86_400_000;
@@ -380,6 +391,7 @@ function tidyEarlier(e: EarlierStory): EarlierStory {
     ...(typeof e.url === "string" ? { url: e.url } : {}),
     ...(isTime(e.closedAt) ? { closedAt: e.closedAt } : {}),
     ...(attempt ? { attempt } : {}),
+    ...(typeof e.fixCommit === "string" && /^[0-9a-f]{40}$/.test(e.fixCommit) ? { fixCommit: e.fixCommit } : {}),
     ...(changed ? { changed } : {}),
     ...(isTime(e.seenAfter) ? { seenAfter: e.seenAfter } : {}),
     ...(isTime(e.clockAt) ? { clockAt: e.clockAt } : {}),
@@ -423,6 +435,11 @@ function tidyInvestigation(v: unknown): FindingInvestigation | undefined {
   };
 }
 
+function tidyFixFailed({ count, at, from, runs }: NonNullable<Finding["fixFailed"]>): NonNullable<Finding["fixFailed"]> {
+  const named = Array.isArray(runs) && runs.length <= MAX_COUNTED_RUNS && runs.every((r) => !!r && typeof r === "object" && typeof r.run === "string" && isTime(r.at));
+  return { count, at, ...(isTime(from) ? { from } : {}), ...(named ? { runs: runs.map((r) => ({ run: r.run, at: r.at })) } : {}) };
+}
+
 /** The optional fields of a stored finding: a malformed one is dropped, the finding stays. */
 function tidy(f: Finding): Finding {
   const { evidenceAt, days, due, report, missedAt, streak, skipped, fixFailed, quietStart, earlier, tries, needsYou, autoDemote, investigation, ...rest } = f;
@@ -439,7 +456,7 @@ function tidy(f: Finding): Finding {
     ...(isTime(due) ? { due } : {}),
     ...(validReport(report) ? { report: tidyReport(report) } : {}),
     ...(isTime(missedAt) ? { missedAt } : {}),
-    ...(fixFailed && typeof fixFailed === "object" && Number.isInteger(fixFailed.count) && fixFailed.count > 0 && isTime(fixFailed.at) ? { fixFailed: { count: fixFailed.count, at: fixFailed.at } } : {}),
+    ...(fixFailed && typeof fixFailed === "object" && Number.isInteger(fixFailed.count) && fixFailed.count > 0 && isTime(fixFailed.at) ? { fixFailed: tidyFixFailed(fixFailed) } : {}),
     ...(quietStart === true ? { quietStart } : {}),
     ...(Array.isArray(earlier) && earlier.length <= MAX_EARLIER && earlier.every((e) => !!e && typeof e === "object" && typeof e.repo === "string" && Number.isInteger(e.issue)) ? { earlier: earlier.map(tidyEarlier) } : {}),
     ...(Number.isInteger(tries) && tries! >= 0 ? { tries } : {}),

@@ -93,6 +93,17 @@ describe("Recent changes", () => {
     expect(toastText()).toBe("Undone");
   });
 
+  it("shows the warning of an undo that could not be confirmed on disk", async () => {
+    const box = new FakeElement("div");
+    ui = await mod.renderConfigChanges(box, {
+      a: { configBackups: async () => [change()], undoConfigBackup: async () => ({ warning: "it could not be confirmed on disk" }) },
+    });
+    button(box, "Undo")!.click();
+    button(root(), "Undo")!.click();
+    await settled();
+    expect(toastText()).toBe("Undone, but it could not be confirmed on disk");
+  });
+
   it("calls nothing when the person cancels", async () => {
     lists = [[change()]];
     const box = await draw();

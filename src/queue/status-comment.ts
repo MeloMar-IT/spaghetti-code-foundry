@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { errorLine } from "../errors.js";
+import { actedFor, readActs } from "../help/self-heal-acts.js";
 import { askedFor, readHeal } from "../help/self-heal.js";
 import { factoryHome } from "../flow/load.js";
 import { sameBody, STATUS_MARKER, withGhEnv } from "../github.js";
@@ -135,6 +136,7 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
   const best = new Map<number, StatusTarget>();
   const quiet = new Set(views.flatMap((v) => v.quiet ?? []));
   const healed = readHeal();
+  const acted = readActs();
   for (const v of views) {
     const { pending, active } = v.scheduler.queue();
     // a hold for a bug story is checked against the queue now
@@ -194,8 +196,8 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
         const next = live && !run && !job
           ? nextStep("running", base, data) // a run that just started has no file yet
           : issueRecord({ base, data: job ? { ...data, forUser: true } : data, run, live, queuedJob: job, hold: hold && holdRecord(hold), done: t?.done, nextOf: runRecord }).next;
-        const asked = run ? askedFor(healed, run) : undefined;
-        // the question of self-healing goes first: another note does not hide it
+        // what self-healing did by itself, else its question: both go first, so another note does not hide them
+        const asked = run ? (actedFor(acted, run) ?? askedFor(healed, run)) : undefined;
         const note = asked ? [asked.lead, t?.note ?? batchNote(run)].filter(Boolean).join(" ") : (t?.note ?? batchNote(run));
         cand = { issue: n, body: statusBody(next, issueUrl, appUrl, note, install, asked?.block), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
       } else {

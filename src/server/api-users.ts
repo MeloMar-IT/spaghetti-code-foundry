@@ -6,7 +6,7 @@ import { checkLimitsPatch, getLimits, setDefaultLimits, setUserLimits, type Limi
 import { LookupError, findPersonId } from "../auth/lookup.js";
 import { StoreError } from "../auth/store.js";
 import {
-  UserError, checkEmail, checkName, createUserWithLink, deleteUser, listUsers, getUser, newPasswordLink, resetPassword, setStatus, updateUser, type PublicUser, type UserErrorCode,
+  AI_ASSIGNMENT_NOT_AUDITED, UserError, checkEmail, checkName, createUserWithLink, deleteUser, listUsers, getUser, newPasswordLink, resetPassword, setStatus, updateUser, type DeletedUser, type PublicUser, type UserErrorCode,
 } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
 import { removeRunPictureCopies } from "../engine/workspace.js";
@@ -107,6 +107,12 @@ function cancelNow(ctx: ApiContext, id: string, why: "blocked" | "deleted", stop
 }
 
 const hasPassword = (u: object): boolean => "passwordHash" in u && (u as { passwordHash?: unknown }).passwordHash !== undefined;
+
+/** The message for a delete that was made but is not complete; undefined when all of it was done. */
+export function deletedButText(r: Pick<DeletedUser, "oldKeysLeft" | "aiAssignmentNotAudited">): string | undefined {
+  const parts = [...(r.oldKeysLeft ? [OLD_KEY_LEFT] : []), ...(r.aiAssignmentNotAudited ? [AI_ASSIGNMENT_NOT_AUDITED] : [])];
+  return parts.length ? `the account was deleted, but ${parts.join("; also, ")}` : undefined;
+}
 
 /** The accounts API, for admins (the permission table decides who gets here). */
 export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
@@ -235,10 +241,10 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
     cancelReads({ scheduler: ctx.scheduler, repo: ctx.opts.repo, log: ctx.diagLog }, reads);
     removeRunPictureCopies(copies); // runs still going remove their copy when they end (settleFinished)
     const cancelled = cancelNow(ctx, id, "deleted");
-    if (r.oldKeysLeft) {
-      log?.(`users: ${r.oldKeysLeft} old key(s) still in the Keychain; run scf credential rotate-key`);
-      throw new HttpError(500, `the account was deleted, but ${OLD_KEY_LEFT}`);
-    }
+    if (r.oldKeysLeft) log?.(`users: ${r.oldKeysLeft} old key(s) still in the Keychain; run scf credential rotate-key`);
+    if (r.aiAssignmentNotAudited) log?.(`users: the removal of the AI account assignment of ${id} is not in the audit log`);
+    const but = deletedButText(r);
+    if (but) throw new HttpError(500, but);
     return send(res, 200, { ok: true, credentials: r.credentials, cancelled }), true;
   }
 

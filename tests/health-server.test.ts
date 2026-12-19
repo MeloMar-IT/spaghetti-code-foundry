@@ -7,6 +7,7 @@ import { ConfigSchema } from "../src/config.js";
 import { parseFlow } from "../src/flow/load.js";
 import { HEALTH_RUN_ID } from "../src/health/dependencies.js";
 import { Scheduler } from "../src/queue/scheduler.js";
+import { alertsFile, readAlerts } from "../src/reliability/alerts.js";
 import type { ServerOptions } from "../src/server/server.js";
 import { freePort, startTestServer } from "./helpers/port.js";
 
@@ -94,6 +95,57 @@ describe("the server while the run container service is down", () => {
     const failedAt = ops.lastIndexOf("start");
     expect(failedAt).toBeGreaterThan(-1);
     await waitFor(() => expect(ops.slice(failedAt)).toContain("health"));
+  });
+
+  describe("repaired by the server (#1599)", () => {
+    // the notices go through the real sendAlerts; macOS is off and there is no Slack or command, so nothing leaves the computer
+    let noNotify: string | undefined;
+    beforeEach(() => {
+      noNotify = process.env.FACTORY_NO_NOTIFY;
+      delete process.env.FACTORY_NO_NOTIFY;
+      writeFileSync(join(process.env.FACTORY_HOME!, "config.yaml"), 'containers:\n  runs: "on"\nnotify:\n  macos: false\n');
+    });
+    afterEach(() => {
+      if (noNotify !== undefined) process.env.FACTORY_NO_NOTIFY = noNotify;
+    });
+    const repair = (start: () => Promise<string>) => ({ repair: { service: { remote: false, installed: () => true, start }, waitMs: 200, pollMs: 10 } });
+    const alerts = () => Object.keys(readAlerts(alertsFile(process.env.FACTORY_HOME!)).sent).filter((k) => k.startsWith("dependency|container-service|"));
+
+    it("releases the held run once the start brings the service up, without a notice", async () => {
+      const id = queuedBefore();
+      let starts = 0;
+      // the queue's own recheck is far away: only the repair can see the service come back
+      const { ctx } = await start({ containersRecheckMs: 600_000, ...repair(async () => ((mode = "up"), `start ${++starts}`)) });
+      await waitFor(() => expect(ctx.scheduler.get(id)?.status).toBe("failed"));
+      expect(starts).toBe(1);
+      expect(alerts()).toEqual([]);
+    });
+
+    it("tells once when the service stays down, also after a second server", async () => {
+      let starts = 0;
+      const stays = repair(async () => `start ${++starts}`);
+      await start(stays);
+      await waitFor(() => expect(alerts()).toHaveLength(1));
+      const first = alerts();
+      server!.close();
+      const lines: string[] = [];
+      await start({ ...stays, log: (l) => void lines.push(l) });
+      // the second repair has come to its end, where it would tell
+      await waitFor(() => expect(lines.join("\n")).toContain("still does not answer"));
+      expect(starts).toBe(2);
+      expect(alerts()).toEqual(first);
+    });
+
+    it("tells nothing when the server closes during the start", async () => {
+      let end: ((v: string) => void) | undefined;
+      await start(repair(() => new Promise<string>((r) => (end = r))));
+      await waitFor(() => expect(end).toBeDefined());
+      server!.close();
+      server = undefined;
+      end!("late");
+      await new Promise<void>((r) => setImmediate(r));
+      expect(alerts()).toEqual([]);
+    });
   });
 
   it("closes while a check is out, and starts nothing after that", async () => {

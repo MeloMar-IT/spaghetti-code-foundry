@@ -32,8 +32,8 @@ export const RESTART_STOP_WHAT = "The Foundry stopped the run for an update or a
 
 type Parts = { what: string; why: string; todo: string; startOver?: boolean; limit?: true };
 type Ctx = { step?: string };
-/** The reasons of a run that failed because the run container service did not answer (#1598). */
-const CONTAINER_SERVICE_DOWN_RE = /the run container service did not answer|Cannot reach the container service/;
+/** The reasons of a run that failed because the run container service did not answer (#1598), also when the client's call timed out or its connection was closed (#1610). */
+const CONTAINER_SERVICE_DOWN_RE = /the run container service did not answer|Cannot reach the container service|The container service (?:did not answer in time|closed the connection)/;
 export const isContainerServiceDown = (text: string | undefined): boolean => CONTAINER_SERVICE_DOWN_RE.test(text ?? "");
 
 interface Row {

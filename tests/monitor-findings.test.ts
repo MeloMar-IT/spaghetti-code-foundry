@@ -183,6 +183,20 @@ describe("bug story state in findings", () => {
     }
   });
 
+  it("keeps the counted runs of fixFailed over a load, and drops a malformed list only", () => {
+    const at0 = T0.toISOString();
+    const fixFailed = { count: 2, at: at0, from: at0, runs: [{ run: "r1", at: at0 }] };
+    const dir = mkdtempSync(join(tmpdir(), "monitor-findings-"));
+    try {
+      const file = join(dir, "f.json");
+      const good = base()[0]!;
+      writeFileSync(file, JSON.stringify({ version: 1, findings: [{ ...good, fixFailed }, { ...good, fingerprint: "m", fixFailed: { count: 1, at: at0, from: "x", runs: [{ run: 1 }] } }] }));
+      expect(loadFindings(file).findings.map((f) => f.fixFailed)).toEqual([fixFailed, { count: 1, at: at0 }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("a stored finding with a report that is not seen gets missedAt; one without is unchanged", () => {
     const withReport = { ...base()[0]!, report };
     const plain = { ...mergeFindings([], [input("y")], T0).findings[0]! };

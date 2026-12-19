@@ -6,7 +6,7 @@ import { storeFor } from "../stories/store.js";
 import { LABEL_WORDS } from "../words.js";
 import { storyKey } from "./breaker.js";
 import { attemptsOf } from "./attempts.js";
-import { causeOf, fixNoteFor, joinStory, openSiblings, storyMarkerKey, storyMates } from "./cause.js";
+import { causeOf, fixNoteFor, joinStory, openSiblings, recoveredCause, storyMarkerKey, storyMates } from "./cause.js";
 import { cleanLines, cleanTestNames, type CleanDeps, type Names } from "./clean.js";
 import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severity, type StoryAttempt, type StoryRef } from "./findings.js";
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
@@ -129,8 +129,8 @@ export function adoptIssue(f: Finding, issue: RestIssue, target: string, stamp: 
     f.tries = triesOf(f) + 1;
     delete f.needsYou;
   }
-  // A story recovered here carries the marker of this finding: it gets the cause the finding has now, so others can join it.
-  const cause = known ? undefined : causeOf(f);
+  // A story recovered here gets the cause its text proves, so others can join it; unknown when that cannot be proven (#1407).
+  const cause = known ? undefined : recoveredCause(f, issue.body);
   // What a story that is taken up tried is only its title, from GitHub (a title with a hidden comment is not kept).
   const title = known || typeof issue.title !== "string" || issue.title.includes("<!--") ? undefined : issue.title;
   const tried = title ? attemptOf(title) : undefined;

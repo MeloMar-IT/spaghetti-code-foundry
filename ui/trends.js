@@ -3,7 +3,7 @@ import { h, mount, table } from "./dom.js";
 import { renderSuggestions } from "./controller-suggestions.js";
 import { field, select } from "./kit/forms.js";
 import { pageHeader } from "./kit/product.js";
-import { emptyState, errorState, explainError, loadingState } from "./states.js";
+import { banner, emptyState, errorState, explainError, loadingState } from "./states.js";
 
 // The Trends page (admin): what waits for you, what the setting changes did, and how the steps move. Reads GET /api/monitor/trends
 // and the suggestions of the controller.
@@ -80,29 +80,34 @@ function stepsSection(m, onPeriod) {
     rest.length ? h("details", {}, h("summary", {}, `Other steps (${rest.length})`), stepTable(rest)) : null);
 }
 
-/** Draws the page into `main`. `data` is an answer of the route already (for tests); `a` is the API. */
-export async function renderTrends(main, { data, readOnly = false, a = api, days = 7 } = {}) {
+const refreshWarning = (e, onRetry) =>
+  banner("warn", `Approved and saved, but the page could not be refreshed, so it may be out of date.${e?.message ? ` ${e.message}` : ""}`, [{ label: "Retry", onClick: onRetry }]);
+
+/** Draws the page into `main`. `data` is an answer of the route already (for tests); `a` is the API, `ask` the confirm dialog. */
+export async function renderTrends(main, { data, readOnly = false, a = api, days = 7, ask } = {}) {
   const my = ++reloads;
-  const redraw = (d) => renderTrends(main, { data: d, readOnly, a, days: d.days });
+  const redraw = (d) => renderTrends(main, { data: d, readOnly, a, days: d.days, ask });
   let m = data;
   if (!m) {
     mount(main, head(), loadingState("Loading the trends…", { rows: 4, shape: "table" }));
     try {
       m = await a.monitorTrends(days);
     } catch (e) {
-      if (my === reloads) mount(main, head(), errorState(explainError(e, { what: "The trends could not be loaded." }), { onRetry: () => renderTrends(main, { readOnly, a, days }) }));
+      if (my === reloads) mount(main, head(), errorState(explainError(e, { what: "The trends could not be loaded." }), { onRetry: () => renderTrends(main, { readOnly, a, days, ask }) }));
       return;
     }
     if (my !== reloads) return;
   }
   const waiting = h("div", {});
+  const notice = h("div", {});
   const reload = async () => {
     const mine = ++reloads;
     try {
       const fresh = await a.monitorTrends(m.days);
       if (mine === reloads) await redraw(fresh);
-    } catch {
-      // the page stays as it is; the next change of the period or a reload tries again
+    } catch (e) {
+      // the warning stays until a reload works and draws the page again
+      if (mine === reloads) mount(notice, refreshWarning(e, () => void reload()));
     }
   };
   const onPeriod = async (d) => {
@@ -111,14 +116,14 @@ export async function renderTrends(main, { data, readOnly = false, a = api, days
       const fresh = await a.monitorTrends(d);
       if (mine === reloads) await redraw(fresh);
     } catch (e) {
-      if (mine === reloads) mount(main, head(), errorState(explainError(e, { what: "The trends could not be loaded." }), { onRetry: () => renderTrends(main, { readOnly, a, days: d }) }));
+      if (mine === reloads) mount(main, head(), errorState(explainError(e, { what: "The trends could not be loaded." }), { onRetry: () => renderTrends(main, { readOnly, a, days: d, ask }) }));
     }
   };
   mount(main,
     head(),
-    h("section", {}, h("h2", {}, "Waiting for you"), waiting, monitorLine(m.findings)),
+    h("section", {}, h("h2", {}, "Waiting for you"), notice, waiting, monitorLine(m.findings)),
     changesSection(m.changes),
     stepsSection(m, onPeriod));
-  const cards = renderSuggestions(waiting, { a, readOnly, empty: "No suggestions wait for you.", onApproved: () => void reload() });
+  const cards = renderSuggestions(waiting, { a, ask, readOnly, empty: "No suggestions wait for you.", onApproved: () => void reload() });
   await cards.settled();
 }

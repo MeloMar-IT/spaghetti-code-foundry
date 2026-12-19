@@ -480,7 +480,23 @@ is how untrusted text travels: as environment variables, never pasted into a com
 
 **Shipped flows are generated.** `scripts/build-flows.mjs` builds `flows/*.yaml` from shared
 pieces (plan phase, test-and-fix loop, review loop, merge). The YAML files are never edited by
-hand.
+hand. The generator makes and checks every flow before it writes any file, then renames each
+file into place from a temporary file in the same folder. A `.generation-incomplete` marker in
+the folder covers the time between the first and the last rename; the flow loader refuses the
+folder while it is there, and a second `npm run flows` finishes the job. `scripts/flow-output.mjs`
+holds this logic and the lock that keeps two generators from running at once.
+
+**Packing waits for generation, and the reverse.** `npm pack` runs `prepack` (`scripts/flow-output.mjs prepack`),
+which creates `.flow-pack-lock` in the repository root with `wx`, so only one pack can hold it. The file names the npm
+process that made it. Inside that window a generator refuses to write, and `prepack` refuses when a generator is
+running or a generation is unfinished. `postpack` checks that the lock is still its own, that no generation was
+interrupted during the pack, and removes the lock. The lock has no time limit: it holds while the npm process that
+made it runs. A generator ignores it only when that process is gone, and on Windows, where the owner cannot be told,
+a leftover lock stays until someone deletes it.
+
+**Guarded reads.** Every place that runs a flow reads its file through `readFlowText` in `src/flow/load.ts`, which
+refuses a folder whose generation did not finish (`IncompleteGenerationError`). This covers `loadFlow`, the admin run
+start in `src/server/api-runs.ts`, the architect and the gitflow upgrade of a saved run.
 
 ### Run containers (#1451)
 
@@ -2732,7 +2748,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help.json` | The Ask Foundry conversations of every account (mode 0600) |
 | `help-stats.json` | The Ask Foundry quality numbers: one row per UTC day of counts and latency buckets, no account or text (`src/help/telemetry.ts`) |
 | `telemetry/` | `events-YYYY-MM-DD.jsonl`, one value-free lifecycle event per line per UTC day (0700 folder, 0600 files); old days are removed after `telemetry.keep_days` (`src/telemetry/`) |
-| `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
+| `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept. Only a missing file is no state: a file that cannot be read, parsed or checked (version, shape, a repository entry that is not a map) stops the check and the write, and is left as it is. The readers that never throw (`readRed`, `redBranchOf`, `redUnsure`) read it as no state (`src/red-base.ts`) |
 | `ci-watch.json` | The GitHub CI state (`version: 1`), keyed by repository: per workflow the red branches, the streak's first run, the branches a story names, the story (or a `pending` create or a `closing` entry), the time of the last read and any problem. Written in one synchronous step with a temporary file and a rename, so another repository's entry is kept; a file that cannot be read stops the check and is never overwritten (`src/ci-watch.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |

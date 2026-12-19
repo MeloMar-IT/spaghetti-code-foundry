@@ -33,6 +33,13 @@ describe("the output parsers", () => {
     expect(failingFiles(` FAIL  ${A} > one\n FAIL  ${A} > two\n FAIL  ${B} [ ${B} ]\n FAIL  ../x.test.ts > no\n \x1b[41m FAIL \x1b[0m c.spec.js > three\n`)).toEqual([A, B, "c.spec.js"]);
   });
 
+  it("reads a failing file behind a project label, coloured or not", () => {
+    // the first line is as vitest prints it with colour (CI=1); without colour the label is |main|
+    const coloured = `\u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m \u001b[30m\u001b[45m main \u001b[49m\u001b[39m ${A}\u001b[2m > \u001b[22madds numbers`;
+    expect(failingFiles(`${coloured}\n FAIL  |alone| ${B} [ ${B} ]\n`)).toEqual([A, B]);
+    expect(failureLines(`${coloured}\nAssertionError: expected 1 to be 2\n`, A)).toEqual([`FAIL   main  ${A} > adds numbers`, "AssertionError: expected 1 to be 2"]);
+  });
+
   it("reads the count of failed files and unhandled errors", () => {
     expect(failedFileCount(failing([A], 2))).toBe(2);
     expect(failedFileCount(" Test Files  4 passed (4)\n")).toBeUndefined();

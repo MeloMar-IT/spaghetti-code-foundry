@@ -3,10 +3,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, existsSync } from "node:f
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { asksVerdict, codingStep, failedWhy, handoffText, hasVerdict, resumedTarget, switchLine, unusableWhy } from "../src/agents/else-switch.js";
+import { asksVerdict, codingStep, failedWhy, handoffText, hasVerdict, resumedTarget, settleElseTry, switchLine, unusableWhy } from "../src/agents/else-switch.js";
 import { needsHandoff, sessionToResume } from "../src/agents/run.js";
 import { ruleElse, stepElse, toTarget } from "../src/agents/targets.js";
 import { ConfigSchema, type Config } from "../src/config.js";
+import { RESTART_INTERRUPT } from "../src/engine/running.js";
 import { runFlow } from "../src/engine/runner.js";
 import { liveLogFile } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -106,6 +107,31 @@ describe("the decisions of a switch", () => {
     expect(text).not.toContain("approve_plan");
     expect(text).toContain("What implement answered:\n\n{{steps.implement.output}}");
     expect(handoffText(fix, { ctx: { steps } as never, flow }, steps, [toTarget({ agent: "codex" }, cfg())])).toBeUndefined();
+  });
+});
+
+describe("the else state at the end of a step", () => {
+  const record = { requestId: "0123456789abcdef0123456789abcdef", stepId: "a", stdoutBytes: 0, stderrBytes: 0 };
+  const settle = (o: { kept?: boolean; abort?: unknown; of?: string } = {}) => {
+    const controller = new AbortController();
+    if ("abort" in o) controller.abort(o.abort);
+    const summary = { elseTry: { step: o.of ?? "a" }, ...(o.kept ? { containerStep: record } : {}) };
+    settleElseTry({ signal: controller.signal, summary: summary as never }, "a");
+    return (summary as { elseTry?: { step: string; recorded?: boolean } }).elseTry;
+  };
+
+  it("stays while the kept step still waits to be picked up (#1618)", () => {
+    expect(settle({ kept: true })).toEqual({ step: "a" });
+  });
+
+  it("goes after another abort, and without a record", () => {
+    expect(settle({ kept: true, abort: "cancelled by user" })).toBeUndefined();
+    expect(settle()).toBeUndefined();
+  });
+
+  it("is marked as recorded after a restart, and another step's state is left alone", () => {
+    expect(settle({ kept: true, abort: RESTART_INTERRUPT })).toEqual({ step: "a", recorded: true });
+    expect(settle({ of: "b" })).toEqual({ step: "b" });
   });
 });
 

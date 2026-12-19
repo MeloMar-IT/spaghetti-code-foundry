@@ -250,6 +250,29 @@ describe("the SonarQube token", () => {
     expect(sonarTokenSetAt()).toBeUndefined();
   });
 
+  const brokenLog = () => {
+    throw new Error("log broke");
+  };
+
+  it("does not let a throwing logger undo a store", () => {
+    setSonarToken(A);
+    blockTimeFile();
+    expect(() => setSonarToken(B, ANN, brokenLog)).not.toThrow();
+    expect(stored()).toBe(B);
+    const last = auditLines().filter((l) => l.action === "sonar-token-set").at(-1);
+    expect(last).toMatchObject({ by: ANN });
+    expect(last?.detail).toBeUndefined();
+    expect(sonarTokenSetAt()).toBeUndefined();
+  });
+
+  it("does not let a throwing logger undo a removal", () => {
+    setSonarToken(A);
+    blockTimeFile();
+    expect(clearSonarToken(ANN, brokenLog)).toBe(true);
+    expect(stored()).toBeUndefined();
+    expect(auditLines().some((l) => l.action === "sonar-token-clear")).toBe(true);
+  });
+
   it("audits a removal whose clean-up failed, and a retry finishes it", () => {
     setSonarToken(A);
     blockTimeFile();

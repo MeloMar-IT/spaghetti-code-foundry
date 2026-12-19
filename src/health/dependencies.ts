@@ -165,7 +165,16 @@ export class DependencyHealth {
   private readonly states = new Map<DependencyId, DependencyState>();
   private readonly closing = new AbortController();
 
-  constructor(private readonly o: { checks: DependencyChecks; onChange?: (why: string | undefined) => void; log?: (line: string) => void; cacheMs?: number }) {}
+  constructor(
+    private readonly o: {
+      checks: DependencyChecks;
+      onChange?: (why: string | undefined) => void;
+      /** What a check found, after every check. */
+      onChecked?: (entries: readonly DependencyEntry[]) => void;
+      log?: (line: string) => void;
+      cacheMs?: number;
+    },
+  ) {}
 
   private time(): number {
     return (this.o.checks.now?.() ?? new Date()).getTime();
@@ -193,8 +202,13 @@ export class DependencyHealth {
     return this.askedAt === undefined || this.time() - this.askedAt >= (this.o.cacheMs ?? CONTAINERS_CACHE_MS);
   }
 
+  /** What the last checks found; empty before the first one. */
+  entries(): DependencyEntry[] {
+    return [...this.containers, ...this.others];
+  }
+
   last(): DependencyReport | undefined {
-    return this.checkedAt ? { checkedAt: this.checkedAt, entries: [...this.containers, ...this.others] } : undefined;
+    return this.checkedAt ? { checkedAt: this.checkedAt, entries: this.entries() } : undefined;
   }
 
   /** Asks only the container service. Never rejects. */
@@ -231,9 +245,22 @@ export class DependencyHealth {
       this.why = why;
       this.askedAt = found.length ? this.time() : undefined;
       this.say(found);
-      if (changed) this.o.onChange?.(why);
+      try {
+        if (changed) this.o.onChange?.(why);
+      } catch {
+        // a failing listener: the queue looks again at its next change
+      }
+      this.checked(found);
     } catch {
-      // a failing listener: the queue looks again at its next change
+      // the next check asks again
+    }
+  }
+
+  private checked(found: readonly DependencyEntry[]): void {
+    try {
+      this.o.onChecked?.(found);
+    } catch {
+      // the listener looks again at the next check
     }
   }
 
@@ -250,6 +277,8 @@ export class DependencyHealth {
     this.others = others;
     this.checkedAt = stamp(this.o.checks);
     this.say(others);
+    // the container entries were told by refreshContainers
+    this.checked(others);
     return { checkedAt: this.checkedAt, entries: [...this.containers, ...others] };
   }
 

@@ -118,11 +118,12 @@ export function keepElseTry(engine: Pick<Engine, "summary" | "save" | "log">, st
   }
 }
 
-/** At the end of a step: the state stays only when a restart of the server stopped it. */
+/** At the end of a step: the state stays only when a restart stopped it, or while the kept step still waits to be picked up. */
 export function settleElseTry(engine: Pick<Engine, "summary" | "signal">, stepId: string): void {
   const state = engine.summary.elseTry;
   if (state?.step !== stepId) return;
   // the result of the interrupted try is recorded with its earlier costs: they are not added again
   if (engine.signal?.aborted && engine.signal.reason === RESTART_INTERRUPT) state.recorded = true;
-  else delete engine.summary.elseTry;
+  // the step goes on in the run container and was not picked up: the resume that picks it up needs its state (#1618)
+  else if (engine.signal?.aborted || engine.summary.containerStep?.stepId !== stepId) delete engine.summary.elseTry;
 }

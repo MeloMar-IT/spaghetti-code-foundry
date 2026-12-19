@@ -74,6 +74,22 @@ export function limitRestart(run: Pick<RunSummary, "startedAt" | "finishedAt" | 
   return now >= at ? { kind: "due", tries } : { kind: "wait", at, tries };
 }
 
+/** The marker of the comment after the last retry on a usage limit. */
+export function limitSpentMarker(runId: string): string {
+  return `<!-- claude-factory run=${runId} limit-spent -->`;
+}
+
+/** The comment after the last retry on a usage limit failed too. */
+export function limitSpentComment(runId: string): string {
+  return `${envSpentSentence("limit")}\n\n${limitSpentMarker(runId)}`;
+}
+
+/** Does the issue show that comment already? Also in the form it had before it got a marker of its own. */
+export function hasLimitSpentNote(comments: readonly { body: string }[], runId: string): boolean {
+  const before = `<!-- claude-factory run=${runId} -->`;
+  return comments.some((c) => c.body.includes(limitSpentMarker(runId)) || (c.body.includes(before) && c.body.includes(envSpentSentence("limit"))));
+}
+
 /** The sentence of the comment when the tests were still red before the change after the last new try. */
 export function baselineSpentSentence(): string {
   return `The tests failed before any change in the first run and in ${ENV_RESTART_MAX} more after it. The Foundry stops trying: fix the tests on the base branch, then resume the run on its page or remove the failed label.`;

@@ -3,10 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConfigSchema } from "../src/config.js";
+import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { DrainLimit, waitingRestart } from "../src/drain-limit.js";
 import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { parseFlow } from "../src/flow/load.js";
+import type { DetectorInput } from "../src/monitor/detectors.js";
+import { GONE_AFTER_MS, loadFindings } from "../src/monitor/findings.js";
+import { Monitor } from "../src/monitor/monitor.js";
+import { repairFile, resetRepairMemory } from "../src/monitor/repair-log.js";
+import { repairStateFile } from "../src/monitor/repair-state.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { createRestartHandover, type HandoverProcess } from "../src/restart-handover.js";
 import { otherRestartIdle, restartIdle, safeRestartFor } from "../src/safe-restart.js";
@@ -40,7 +45,10 @@ const at = (minutes: number) => new Date(T0 + minutes * MIN);
 const flow = parseFlow("name: t\nworkspace: inplace\nsteps:\n  - {id: a, type: shell, run: x}\n");
 
 const dirs: string[] = [];
+/** Stops what a test started (timers), also when it fails. */
+const stops: (() => void)[] = [];
 afterEach(() => {
+  for (const stop of stops.splice(0)) stop();
   engine.ends.clear();
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
@@ -53,7 +61,7 @@ function setup(concurrency = 3) {
   const scheduler = make();
   const submit = (meta: object = {}) => scheduler.submit({ kind: "run", flow, task: "t", repo: tmp, vars: {} }, { source: "ui", ...meta });
   const ctx = { scheduler, config, opts: { watchers: false }, restart: undefined } as any;
-  return { scheduler, make, submit, ctx };
+  return { tmp, scheduler, make, submit, ctx };
 }
 
 describe("a restart that waits for a long run", () => {
@@ -98,6 +106,79 @@ describe("a restart that waits for a long run", () => {
     const limit = new DrainLimit({ restart: () => second, limitMinutes: () => 60, safeRestart: { request }, log: () => {}, now: () => at(61).getTime() });
     expect(limit.check()).toBe("started");
     expect(request).toHaveBeenCalledWith("the restart for a new version waited longer than 60 minutes");
+  });
+});
+
+describe("the monitor during a real drain (#1606)", () => {
+  it("saves restart-overdue past the standstill limit before the restart-age limit, never monitor-blind, and recovers after the safe restart", async () => {
+    rmSync(repairStateFile(), { force: true });
+    rmSync(repairFile(), { force: true });
+    resetRepairMemory();
+    const { tmp, scheduler, make, submit, ctx } = setup(2);
+    const long = submit();
+
+    let exit: number | undefined;
+    const safe = safeRestartFor(ctx, { supervised: () => true, everyMs: 3_600_000, beforeExit: () => {}, exit: (c) => (exit = c), log: () => {} });
+    stops.push(() => safe.stop());
+    expect(safe.request("test")).toBe("started");
+    expect(ctx.restart?.why).toBe("health");
+    expect(scheduler.draining).toBe(true);
+    const held = submit(); // a slot is free, but the drain holds it back
+    const { active, pending } = scheduler.queue();
+    expect(active.map((a) => a.runId)).toEqual([long]);
+    expect(pending).toMatchObject([{ runId: held, draining: true }]);
+    expect(pending.every((p) => !p.waitingFor && !p.limit && !p.capped)).toBe(true);
+
+    // The scheduler stamps real times, so the monitor's clock counts from the start of the standstill it reports.
+    const base = Math.max(Date.parse(scheduler.lastStart() ?? ""), ...pending.map((p) => Date.parse(p.enqueuedAt)));
+    expect(Date.parse(ctx.restart.since)).toBeLessThanOrEqual(base);
+
+    const file = join(tmp, "monitor-findings.json");
+    let clock = new Date(base + 59 * MIN);
+    const cfg = ConfigSchema.parse({}).monitor;
+    const monitor = (restart: () => DetectorInput["restart"], s: Scheduler) =>
+      new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), {
+        scheduler: s, watchers: () => [], thresholds: () => cfg, restart, log: () => {}, file, now: () => clock,
+      });
+    const open = () => loadFindings(file).findings.filter((f) => !f.gone).map((f) => f.fingerprint);
+    const bad = (fps: string[]) => fps.filter((x) => x === "queue-stalled" || x.startsWith("monitor-blind|") || x.startsWith("repair-failed|"));
+    const overdue = () => loadFindings(file).findings.find((f) => f.fingerprint === "restart-overdue");
+    const first = monitor(() => ctx.restart, scheduler);
+
+    await first.tick(true);
+    expect(first.status.lastError).toBeUndefined();
+    expect(open()).not.toContain("restart-overdue");
+    expect(bad(open())).toEqual([]);
+
+    clock = new Date(base + 61 * MIN);
+    await first.tick(true);
+    expect(first.status.lastError).toBeUndefined();
+    const found = overdue();
+    expect(found).toMatchObject({ gone: false, summary: expect.stringMatching(/nothing started for/) });
+    expect(found?.evidence.counts?.stalled_minutes).toBeGreaterThanOrEqual(60);
+    expect(found?.evidence.counts?.waited_minutes).toBeLessThan(cfg.restart_overdue.hours * 60);
+    expect(bad(open())).toEqual([]);
+    const seenAt = found?.lastSeen ?? "";
+
+    await safe.tick();
+    expect(exit).toBe(RESTART_CODE);
+    const next = make(); // the restarted server
+    await Promise.resolve();
+    expect(next.queue().active.map((a) => a.runId).sort()).toEqual([long, held].sort());
+    expect(next.queue().pending).toEqual([]);
+
+    const second = monitor(() => undefined, next); // the new process has no waiting restart
+    clock = new Date(base + 66 * MIN);
+    await second.tick(true);
+    expect(second.status.lastError).toBeUndefined();
+    expect(overdue()).toMatchObject({ streak: 0, lastSeen: seenAt });
+    expect(bad(open())).toEqual([]);
+
+    clock = new Date(Date.parse(seenAt) + GONE_AFTER_MS + MIN);
+    await second.tick(true);
+    expect(second.status.lastError).toBeUndefined();
+    expect(overdue()).toMatchObject({ gone: true, lastSeen: seenAt });
+    expect(bad(open())).toEqual([]);
   });
 });
 

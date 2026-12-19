@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Builds the GitHub flows in flows/ from the blocks in blocks/, so they never drift apart.
 // Usage: node scripts/build-flows.mjs
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse, stringify } from "yaml";
+import { commitOutputs } from "./flow-output.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const block = (id) => parse(readFileSync(join(root, "blocks", `${id}.yaml`), "utf8")).steps;
@@ -122,6 +123,9 @@ const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
 const REFUSED_HINT = "Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.";
 
+// Nothing is written while the flows are made: the end of this file writes them all, or none.
+const outputs = [];
+
 function write(name, header, flow) {
   if (ALLOW_COMMAND_FLOWS.has(name)) {
     // Step objects are shared between flows: copy a step, never change it, and add the hint once.
@@ -142,8 +146,8 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
   // Key order: …, vars, var_info, steps
   const ordered = { name, description, workspace, ...(coding ? { one_per_repo: true } : {}), ...rest, ...(vars === undefined ? {} : { vars }), ...described, steps: flowSteps };
   const dir = retired ? join("tests", "fixtures", "flows") : "flows";
-  writeFileSync(join(root, dir, `${name}.yaml`), text + stringify(ordered, { lineWidth: 0 }));
-  console.log(`wrote ${dir}/${name}.yaml (${flow.steps.length} steps)`);
+  // The text is made here: step objects are shared, and later code changes some of them.
+  outputs.push({ name, path: join(root, dir, `${name}.yaml`), label: `${dir}/${name}.yaml`, text: text + stringify(ordered, { lineWidth: 0 }), steps: flow.steps.length });
 }
 
 /**
@@ -4426,7 +4430,8 @@ const SONAR_DELIVER_STEPS = (() => {
 // verify-pending), and gh says whether it had a pull request, so a closed one is never opened again. A run has a time budget and opens
 // at most 5 pull requests, so it starts after the branch the run before checked last and wraps to the oldest (#1505): closed or
 // refused branches cannot keep newer ones from being reached. Each branch is recorded before its check, so one that hangs the step
-// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run.
+// does not hold that place. A branch cut off by the time budget after other ones comes first in the next run. A long list is read in
+// parts and at most 5000 names are printed (#1605): the step counts all branches itself, and the cursor carries the place to the next run.
 const SONAR_SKILL_PENDING = {
   id: "sonar_skill_pending",
   type: "shell",
@@ -4447,16 +4452,18 @@ const SONAR_SKILL_PENDING = {
     // a transfer that stalls for a minute is given up
     "export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60",
     'list=$(git ls-remote origin \'refs/heads/sonar-skill/*\' 2>/dev/null) || no "the remote could not be asked"',
-    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
+    "list=$(printf '%s\\n' \"$list\" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\\(sonar-skill/[A-Za-z0-9._-]\\{1,60\\}\\)$#\\1#p' | grep -v '\\.\\.' | grep -v '^sonar-skill/[._-]' | grep -vxF \"sonar-skill/$FACTORY_RUN_ID\" | LC_ALL=C sort)",
     '[ -n "$list" ] || no "no branch waits for a pull request"',
+    // counted before scan-order, which prints only a part of a very long list
+    "total=$(printf '%s\\n' \"$list\" | grep -c ''); checked=0",
     'if order=$(printf \'%s\\n\' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi',
     // names that are not skill branches are dropped by scan-order
     '[ -n "$list" ] || no "no branch waits for a pull request"',
     'git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"',
     'set -- $list; opened=0; b=""',
     'while [ "$#" -gt 0 ]; do',
-    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi',
-    "  prev=$b; b=$1; shift",
+    '  if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$((total - checked)) more branches are not checked in this run; the next daily run goes on"; fi',
+    "  prev=$b; b=$1; shift; checked=$((checked + 1))",
     '  node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"',
     '  git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }',
     '  v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }',
@@ -4472,6 +4479,7 @@ const SONAR_SKILL_PENDING = {
     '      if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;',
     "  esac",
     "done",
+    '[ "$checked" -ge "$total" ] || no "$((total - checked)) more branches are not checked in this run; the next daily run goes on"',
   ].join("\n"),
 };
 
@@ -6526,3 +6534,12 @@ write("skill-write", {
     },
   ],
 });
+
+try {
+  const { removed, resumed } = commitOutputs(outputs);
+  if (resumed) console.warn(`build-flows: an earlier run did not finish; removed ${removed.length} unfinished file(s) and wrote every flow again`);
+  for (const o of outputs) console.log(`wrote ${o.label} (${o.steps} steps)`);
+} catch (e) {
+  console.error(e.message);
+  process.exitCode = 1;
+}

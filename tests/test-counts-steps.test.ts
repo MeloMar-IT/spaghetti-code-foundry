@@ -7,10 +7,12 @@ import { parse } from "yaml";
 import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadRun, type RunSummary } from "../src/engine/state.js";
+import { buildHistory } from "../src/estimate.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { DetectorInput } from "../src/monitor/detectors.js";
 import { SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
 import { SloInputCache } from "../src/monitor/slo-input.js";
+import { WORK_DETECTORS } from "../src/monitor/work-detectors.js";
 
 // What the test steps of the flows and the engine record about test runs, run for real with a fake `vitest`.
 const TOOLS = resolve("tools");
@@ -96,6 +98,7 @@ describe("the step records", () => {
         shell("broken", 'mkdir "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"'),
     );
     expect(s.testRecording).toBe(1);
+    expect(s.elseRecording).toBe(1);
     expect(s.history.map((h) => [h.testRuns, h.testRunsMissing])).toEqual([[{ full: 1 }, undefined], [{}, undefined], [undefined, true]]);
     for (const d of readdirSync(join(s.runDir, "slot-waits")).slice(0, 2)) expect(existsSync(join(s.runDir, "slot-waits", d, "test-runs"))).toBe(false);
   });
@@ -166,6 +169,43 @@ describe("the step records", () => {
       expect(v.minutes("run_tests")).toEqual([120, 120]);
       expect(v.findings.map((f) => f.fingerprint)).toEqual(["step-latency-p95|acme/app|t|run_tests"]);
       expect(v.findings[0]?.evidence.counts).toEqual({ visits: 2, slow_visits: 2, p95_minutes: 120, slowest_minutes: 120 });
+    });
+
+    it("judges slow-step per recorded full run and leaves out a visit whose counts are missing (#1444)", { timeout: 30_000 }, async () => {
+      const twoSuites = `${slot("true")} && ${slot("true")}`;
+      const good = saved(await runInRepo(shell("run_tests", twoSuites)));
+      expect([good.testRecording, good.testCountsUnknown]).toEqual([1, undefined]);
+      expect(good.history.map((h) => [h.id, h.ok, h.testRuns, h.testRunsMissing])).toEqual([["run_tests", true, { full: 2 }, undefined]]);
+      // A folder in place of the record file: test-slot runs the command but cannot write its line.
+      const missing = saved(await runInRepo(shell("run_tests", `mkdir "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs" && ${twoSuites}`)));
+      expect(missing.history.map((h) => [h.id, h.ok, h.testRuns, h.testRunsMissing])).toEqual([["run_tests", true, undefined, true]]);
+
+      const now = Date.now();
+      // The saved run again with a stretched clock: only the run id, duration and start differ from what the engine wrote.
+      const copies = (r: RunSummary, count: number, minutes: number, endedMinAgo: number): RunSummary[] =>
+        Array.from({ length: count }, (_, i) => ({
+          ...r,
+          runId: `${r.runId}-${i}`,
+          history: r.history.map((h) => ({ ...h, durationMs: minutes * MIN, startedAt: new Date(now - (endedMinAgo + i * 10 + minutes) * MIN).toISOString() })),
+        }));
+      const detector = WORK_DETECTORS.find((d) => d.name === "slow-step");
+      if (!detector) throw new Error("no slow-step detector");
+      const config = ConfigSchema.parse({}).monitor;
+      const slowStep = (runs: RunSummary[], usual: RunSummary[]) =>
+        detector.run({ now: new Date(now), asleep: false, config, runs, watchers: [], log: [], queue: { pending: [], active: [], concurrency: 2 }, monitorId: "mon", history: buildHistory(usual) });
+
+      const usual = copies(good, 10, 20, 48 * 60); // 10 minutes per full run
+      // 50 minutes is 25 per run: not slow, although the whole visit is 5 times the usual 10 minutes.
+      expect(slowStep(copies(good, 3, 50, 10), usual)).toEqual([]);
+      expect(slowStep(copies(good, 3, 100, 10), usual).map((f) => [f.fingerprint, f.evidence.counts])).toEqual([
+        ["slow-step|acme/app|t|run_tests", { slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 10, slowest_minutes: 50 }],
+      ]);
+
+      // Missing counts: the visit is not judged, and it gives no usual time either.
+      expect(slowStep(copies(missing, 3, 100, 10), usual)).toEqual([]);
+      const unknown = copies(missing, 10, 20, 48 * 60);
+      expect([...buildHistory(unknown).values()].map((h) => [h.totals.length, h.work["run_tests#1"]])).toEqual([[10, undefined]]);
+      expect(slowStep(copies(good, 3, 100, 10), unknown)).toEqual([]);
     });
   });
 });

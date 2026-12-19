@@ -20,6 +20,15 @@ const claudeSteps = (flow: Flow) => flow.steps.filter((s): s is ClaudeStep => s.
 const target = (flow: Flow, id: string, config: Config, roles?: Record<string, string>) =>
   resolveTarget(claudeSteps(flow).find((s) => s.id === id)!, flow, config, 1, roles).label;
 
+/** The resolver of a version without roles: it does not read `agent_role`, on the step or in the defaults. */
+const previousTarget = (flow: Flow, id: string, config: Config) => {
+  const { agent_role: _d, ...defaults } = flow.defaults;
+  const found = claudeSteps(flow).find((s) => s.id === id);
+  if (!found) throw new Error(`no step ${id}`);
+  const { agent_role: _s, ...step } = found;
+  return resolveTarget(step, { ...flow, defaults }, config, 1, {}).label;
+};
+
 const CODING = ["issue-gitflow", "issue-code-daily", "issue-plan"];
 const OPUS = "claude:anthropic:claude-opus-5-5";
 
@@ -292,10 +301,20 @@ describe("a run", () => {
     const waiting = await start(review("one", "SAY one") + "  - { id: ok, type: approval, message: go }\n" + review("two", "SAY two"), cfg({ roles: { reviewer: "codex" } }));
     expect(waiting.status).toBe("waiting");
     expect(waiting.roles).toEqual({ reviewer: "codex" });
+    // #1422: a version without roles reads run.json as it is, and must find the reviewer of the pending step there
+    const saved = JSON.parse(readFileSync(join(waiting.runDir, "run.json"), "utf8")) as { flowDef: Flow; rolePins: unknown };
+    expect(saved.rolePins).toContainEqual({ step: "two", field: "model", value: "codex" });
+    expect(previousTarget(saved.flowDef, "two", cfg())).toBe("codex:openai");
+    const two = claudeSteps(waiting.flowDef).find((s) => s.id === "two");
+    expect(two).toBeDefined();
+    expect(two).not.toHaveProperty("model");
     const done = await resumeRun({ runId: waiting.runId, runsDir: join(dir, "runs"), config: cfg({ roles: { reviewer: "sonnet" } }), decision: { approved: true } });
     expect(done.status).toBe("succeeded");
     expect(done.roles).toEqual({ reviewer: "codex" });
     expect(done.history.at(-1)!.agent).toMatch(/^codex/);
+    const doneTwo = claudeSteps(done.flowDef).find((s) => s.id === "two");
+    expect(doneTwo).toBeDefined();
+    expect(doneTwo).not.toHaveProperty("model");
   });
 
   const advisory = review("one", "CLAUDE_SIGNED_OUT",", skip_if_signed_out: true, on_failure: after") + "  - { id: after, type: shell, run: 'echo went on', jump_only: true }\n";

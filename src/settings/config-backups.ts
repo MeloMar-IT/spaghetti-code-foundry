@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { maskedPath } from "../auth/audit-changes.js";
 import { authLockHeld, dataHome, readJsonFile, StoreError, withAuthLock, writeJsonFile } from "../auth/store.js";
-import { configVersion, readConfigText, STALE_CONFIG } from "../config.js";
+import { configVersion, readConfigText, STALE_CONFIG, storedConfigTree, type StoredKeyOps } from "../config.js";
 import { liveRedactor, REDACTED, type Redactor } from "../credentials/redact.js";
 import { releaseLock } from "../home-migrate.js";
 import { cleanReason, holdsSecret, SettingBackupError } from "../repos/setting-backups.js";
@@ -14,6 +14,11 @@ import { cleanReason, holdsSecret, SettingBackupError } from "../repos/setting-b
  * Backups of the changes of `config.yaml`: `config-backups.json` in the data folder, `{ version: 1, backups: [...] }`, oldest
  * first, at most CONFIG_BACKUPS_MAX complete ones. A backup holds only the changed settings with their values before and after.
  * It never holds a secret: a value that is masked or looks like one is left out (`withheld`), and such a backup cannot be undone.
+ *
+ * A key that was removed from or added to the file while its effective value stayed the same (a stored default) is a change with
+ * `stored`. On disk `stored` is a marker as the first part of `path`, not a new field: an older version refuses unknown fields,
+ * and would then read no history and save no settings. It reads the marker as a setting that does not exist, so its undo of such
+ * a change is refused or changes nothing.
  *
  * As for watchers (repos/setting-backups.ts), a change is written in two steps: the backup first, marked `pending` with the digest
  * of the new file, then `config.yaml`, then an empty mark file. A pending backup counts when it has a mark or its digest matches the
@@ -66,8 +71,18 @@ const BackupSchema = z
   .strict();
 const FileSchema = z.object({ version: z.literal(1), backups: z.array(BackupSchema) }).strict();
 
-export type ConfigChange = z.infer<typeof ChangeSchema>;
-export type ConfigBackup = z.infer<typeof BackupSchema>;
+type FileChange = z.infer<typeof ChangeSchema>;
+export type ConfigChange = FileChange & { stored?: "removed" | "added" };
+export type ConfigBackup = Omit<z.infer<typeof BackupSchema>, "changes"> & { changes: ConfigChange[] };
+
+const STORED_MARKS = { removed: "(stored-removed)", added: "(stored-added)" } as const;
+
+const toFile = ({ stored, ...c }: ConfigChange): FileChange => (stored ? { ...c, path: [STORED_MARKS[stored], ...c.path] } : c);
+
+function fromFile(c: FileChange): ConfigChange {
+  const stored = (["removed", "added"] as const).find((k) => c.path[0] === STORED_MARKS[k]);
+  return stored ? { ...c, path: c.path.slice(1), stored } : c;
+}
 
 export interface ConfigBackupMeta {
   by: string;
@@ -89,6 +104,37 @@ function walk(before: unknown, after: unknown, path: string[], out: ConfigChange
   }
   if (isDeepStrictEqual(before, after)) return;
   out.push({ path, ...(before !== undefined ? { before } : {}), ...(after !== undefined ? { after } : {}) });
+}
+
+/** Whether `path` is `head` or lies inside it. */
+const startsWith = (path: string[], head: string[]): boolean => head.length <= path.length && head.every((k, i) => path[i] === k);
+
+/** A key that is on one side of the file only: a change, unless the effective changes already say it. */
+function oneSide(value: unknown, path: string[], stored: "removed" | "added", effective: ConfigChange[], out: ConfigChange[]): void {
+  if (effective.some((e) => startsWith(path, e.path))) return;
+  if (!effective.some((e) => startsWith(e.path, path))) {
+    out.push({ path, ...(stored === "removed" ? { before: asJson(value) } : { after: asJson(value) }), stored });
+    return;
+  }
+  if (isObj(value)) for (const [k, v] of Object.entries(value)) oneSide(v, [...path, k], stored, effective, out);
+}
+
+function walkStored(before: Obj, after: Obj, path: string[], effective: ConfigChange[], out: ConfigChange[]): void {
+  for (const k of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const at = [...path, k];
+    const b = own(before, k);
+    const a = own(after, k);
+    if (!Object.hasOwn(after, k)) oneSide(b, at, "removed", effective, out);
+    else if (!Object.hasOwn(before, k)) oneSide(a, at, "added", effective, out);
+    else if (isObj(b) && isObj(a)) walkStored(b, a, at, effective, out);
+  }
+}
+
+/** The keys removed from or added to the file (`before` and `after` are its mappings) that no change in `effective` covers. */
+export function storedKeyChanges(before: Obj, after: Obj, effective: ConfigChange[]): ConfigChange[] {
+  const out: ConfigChange[] = [];
+  walkStored(before, after, [], effective, out);
+  return out;
 }
 
 const byPath = (a: ConfigChange, b: ConfigChange) => {
@@ -119,12 +165,14 @@ export function mustWithhold(path: string[], value: unknown, redactor: Redactor)
 function kept(changes: ConfigChange[], redactor: Redactor): ConfigChange[] {
   return changes.map((c) => {
     if (!mustWithhold(c.path, c.before, redactor) && !mustWithhold(c.path, c.after, redactor)) return c;
-    return { path: c.path.map((s) => (holdsSecret(s, redactor) ? REDACTED : s)), withheld: true as const };
+    return { path: c.path.map((s) => (holdsSecret(s, redactor) ? REDACTED : s)), withheld: true as const, ...(c.stored ? { stored: c.stored } : {}) };
   });
 }
 
-const read = (): ConfigBackup[] => readJsonFile(configBackupsPath(), FileSchema, { version: 1 as const, backups: [] }).backups;
-const save = (backups: ConfigBackup[]) => writeJsonFile(configBackupsPath(), { version: 1, backups });
+const read = (): ConfigBackup[] =>
+  readJsonFile(configBackupsPath(), FileSchema, { version: 1 as const, backups: [] }).backups.map((b) => ({ ...b, changes: b.changes.map((c) => fromFile(c)) }));
+const save = (backups: ConfigBackup[]) =>
+  writeJsonFile(configBackupsPath(), { version: 1, backups: backups.map((b) => ({ ...b, changes: b.changes.map((c) => toFile(c)) })) });
 
 const isDone = (b: ConfigBackup, digestNow: string): boolean => !b.pending || existsSync(configMarkPath(b.id)) || b.pendingDigest === digestNow;
 
@@ -189,7 +237,7 @@ export interface SettingsWrite {
 
 /**
  * Writes `config.yaml` (through `w.write`) with a backup of the change. The caller holds the auth lock. Returns the backup,
- * or undefined when no effective setting changed. Throws ConfigMovedError when the file is not `currentText` any more, and a
+ * or undefined when nothing changed in effect or in the file. Throws ConfigMovedError when the file is not `currentText` any more, and a
  * StoreError of the backup file (see isConfigBackupError) when the backup cannot be written; then nothing was saved.
  */
 export function writeSettingsFileLocked(w: SettingsWrite, now: Date = new Date()): ConfigBackup | undefined {
@@ -197,7 +245,8 @@ export function writeSettingsFileLocked(w: SettingsWrite, now: Date = new Date()
   if (readConfigText() !== w.currentText) throw new ConfigMovedError();
   w.beforeWrite?.();
   const old = settle(w.currentText);
-  const found = configChangesToKeep(w.before, w.after);
+  const effective = configChangesToKeep(w.before, w.after);
+  const found = [...effective, ...storedKeyChanges(storedConfigTree(w.currentText), storedConfigTree(w.nextText), effective)].sort(byPath);
   let backup: ConfigBackup | undefined;
   if (found.length) {
     const redactor = w.meta.redactor ?? liveRedactor();
@@ -298,14 +347,24 @@ function setAt(root: Obj, path: string[], value: unknown): void {
 
 /**
  * The config with the changes of `backup` set back, or the SettingBackupError that refuses it: withheld, then undone, then
- * stale. Pure: `current` is not changed. `history` is every shown backup (to tell an undone change).
+ * stale. Pure: `current` is not changed. `history` is every shown backup (to tell an undone change). `storedNow` is the mapping
+ * of the file, which a `stored` change is checked against; its key is put back or dropped by storedKeysOfUndo, not here.
  */
-export function planConfigUndo(current: object, backup: ConfigBackup, history: readonly ConfigBackup[]): Obj {
+export function planConfigUndo(current: object, backup: ConfigBackup, history: readonly ConfigBackup[], storedNow: object): Obj {
   if (backup.withheld) throw new SettingBackupError("withheld", CONFIG_UNDO_WORDS.withheld);
   const now = asJson(current) as Obj;
-  const holds = (c: ConfigChange) => isDeepStrictEqual(valueAt(now, c.path), c.after);
+  // a removed key has no `after`: it holds while the file does not have the key
+  const holds = (c: ConfigChange) => isDeepStrictEqual(valueAt(c.stored ? asJson(storedNow) : now, c.path), c.after);
   if (history.some((u) => u.undoOf === backup.id && !u.withheld && u.changes.every(holds))) throw new SettingBackupError("undone", CONFIG_UNDO_WORDS.undone);
   if (!backup.changes.every(holds)) throw new SettingBackupError("stale", CONFIG_UNDO_WORDS.stale);
-  for (const c of backup.changes) setAt(now, c.path, asJson(c.before));
+  for (const c of backup.changes) if (!c.stored) setAt(now, c.path, asJson(c.before));
   return now;
+}
+
+/** The keys an undo of `backup` puts back into the file or drops from it. */
+export function storedKeysOfUndo(backup: ConfigBackup): StoredKeyOps {
+  return {
+    put: backup.changes.filter((c) => c.stored === "removed" && !c.withheld).map((c) => ({ path: c.path, value: asJson(c.before) })),
+    drop: backup.changes.filter((c) => c.stored === "added" && !c.withheld).map((c) => c.path),
+  };
 }

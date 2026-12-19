@@ -12,6 +12,7 @@ import { simpleProjects } from "./simple-projects.js";
 import { ACTIONS, CERTAINTY, LIMIT_CODES, LIST_MAX, NAV_PAGES, QUESTION_RULES, QUESTION_TYPES, STOP_WORDS, TEXT_MAX, aboutsOf, checkReply, hideNames, type About, type Evidence, type HelpRole, type Investigation, type Reply } from "./contract.js";
 import { investigate, investigating, type CallCaps, type PromptTools } from "./investigate.js";
 import { toolsPart, type ToolRunner } from "./tools.js";
+import { healCostToday, readStore as readHealStore } from "./self-heal.js";
 import { SELECTION_MAX, resolveContext, type EntityResolver, type ResolvedContext } from "./context.js";
 import { GuardError, Removals, guardExcerpt, type GuardOptions, type SecretCategory } from "./guard.js";
 import {
@@ -279,14 +280,28 @@ export interface HelpDeps {
 /**
  * The most the next model call may cost: the limit per call, cut to what is left of the daily budget of Ask Foundry
  * and, when given, of the account's own daily budget. `unrecorded` is what was spent but could not be stored.
+ * `heal` is what self-healing holds of the day; not given, it is what self-healing has spent today (it counts for the
+ * Foundry's budget, never for an account). Throws when the record of self-healing cannot be read: unknown is not zero.
  * Undefined when no cost limit applies (`cost_limits: false`, or a model without a price).
  */
-export function callCap(config: Config, target: Pick<Target, "free">, spend: { unrecorded: number; account?: { budget: number | undefined; spent: number } }, opts: StoreOptions = {}): number | undefined {
+export function callCap(config: Config, target: Pick<Target, "free">, spend: { unrecorded: number; heal?: number; account?: { budget: number | undefined; spent: number } }, opts: StoreOptions = {}): number | undefined {
   if (!config.cost_limits || target.free) return undefined;
-  const daily = config.help.daily_budget_usd !== undefined ? config.help.daily_budget_usd - spentToday(opts) - spend.unrecorded : Infinity;
+  let daily = Infinity;
+  if (config.help.daily_budget_usd !== undefined) {
+    const heal = spend.heal ?? healCostToday(readHealStore().entries, opts.now?.() ?? new Date());
+    daily = config.help.daily_budget_usd - spentToday(opts) - heal - spend.unrecorded;
+  }
   const own = spend.account?.budget !== undefined ? spend.account.budget - spend.account.spent - spend.unrecorded : Infinity;
   return Math.min(config.help.max_cost_usd_per_turn, daily, own);
 }
+
+/**
+ * What questions may still spend, as self-healing must see it: the cap of each call that runs now, until its usage is
+ * stored, and the real cost of a call whose usage could not be stored (kept until the server restarts, so it is never
+ * taken as unspent).
+ */
+const questionSpend = new Set<{ usd: number }>();
+export const questionCostInFlight = (): number => [...questionSpend].reduce((n, c) => n + c.usd, 0);
 
 /** The target a help turn runs on, or why there is none. Only Claude Code can run with no tools at all. */
 export function helpTarget(config: Config): { target: Target } | { problem: string } {
@@ -717,14 +732,20 @@ export class HelpTurns {
 
   /** One model call of a turn; its usage is counted. `unrecorded` is a cost that could not be stored. */
   private async callModel(job: Job, target: Target, config: Config, prompt: string, caps: CallCaps): Promise<{ result: ClaudeRunResult; unrecorded: number }> {
+    const held = { usd: target.free ? 0 : (caps.maxBudgetUsd ?? 0) };
+    questionSpend.add(held);
     const r = await helpModelCall({ config, target, prompt, caps, signal: job.stop.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
 
+    // the hold is released only once the usage is stored: until then the money counts for self-healing
     const costUsd = target.free ? 0 : r.costUsd;
     try {
       addUsage(job.owner, { costUsd, inputTokens: r.inputTokens, outputTokens: r.outputTokens }, this.opts);
+      questionSpend.delete(held);
     } catch {
       this.deps.log?.("help: the usage of a turn could not be stored");
-      return { result: r, unrecorded: typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0 };
+      const spent = typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0 ? costUsd : 0;
+      held.usd = spent;
+      return { result: r, unrecorded: spent };
     }
     return { result: r, unrecorded: 0 };
   }
@@ -740,7 +761,13 @@ export class HelpTurns {
     const tools = this.deps.tools;
     const loops = investigating(config, tools);
     // a turn that looks things up works its cap out before every call, not here
-    const cap = loops ? undefined : callCap(config, target, { unrecorded: 0 }, this.opts);
+    let cap: number | undefined;
+    try {
+      cap = loops ? undefined : callCap(config, target, { unrecorded: 0 }, this.opts);
+    } catch {
+      this.deps.log?.("help: the daily budget could not be checked");
+      return this.fail(job, "setup");
+    }
     if (cap !== undefined && cap < FLOOR_USD) return this.fail(job, "limit");
 
     let sources: Source[] = [];

@@ -5,10 +5,13 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
-import { liveLogFile } from "../src/engine/state.js";
-import { workMs } from "../src/estimate.js";
+import { liveLogFile, loadRun, runUpdatedAt, type RunSummary } from "../src/engine/state.js";
+import { perRunWorkMs, workMs } from "../src/estimate.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
 import { parseFlow } from "../src/flow/load.js";
+import type { DetectorInput } from "../src/monitor/detectors.js";
+import { SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
+import { SloInputCache } from "../src/monitor/slo-input.js";
 
 // read when the module is loaded: the retry after a brief outage must not wait minutes here
 vi.hoisted(() => void (process.env.FACTORY_TRANSIENT_RETRY_MS = "10,10"));
@@ -63,6 +66,29 @@ function waitFiles(): { dir: string; name: string }[] {
   return out;
 }
 
+/** The run as it was saved, read again from disk, with its first step record. */
+function reload(runId: string) {
+  const run = loadRun(runsDir, runId);
+  const record = run?.history[0];
+  if (!run || !record) throw new Error(`no saved step record for run ${runId}`);
+  return { savedRun: run, record };
+}
+
+/** The monitor's measures of one saved run. */
+async function measures(run: RunSummary, monitor = config().monitor) {
+  const updated = new Map([[run.runDir, runUpdatedAt(run.runDir) ?? ""]]);
+  return (await new SloInputCache().build([run], updated, new Date(), monitor)).measures;
+}
+
+/** What `step-latency-p95` finds in one saved run with this limit (a fraction of a minute, so a run of seconds can be judged). */
+async function latencyFindings(run: RunSummary, limitMs: number) {
+  const monitor = { ...config().monitor, step_latency_p95: { minutes: limitMs / 60_000, min_visits: 1, within_hours: 24 } };
+  const detector = SLO_DETECTORS.find((d) => d.name === "step-latency-p95");
+  if (!detector) throw new Error("no step-latency-p95 detector");
+  const input: DetectorInput = { now: new Date(), asleep: false, config: monitor, runs: [], watchers: [], log: [], queue: { pending: [], active: [], concurrency: 2 }, monitorId: "mon", measures: await measures(run, monitor) };
+  return detector.run(input);
+}
+
 describe("the time limit and the wait for a test slot", () => {
   it("a shell step that waits for a slot past its limit still passes, and records the wait", { timeout: 30_000 }, async () => {
     const slots = join(tmp, "slots");
@@ -80,6 +106,20 @@ describe("the time limit and the wait for a test slot", () => {
     expect(rec.slotWaitMs).toBeGreaterThan(1000);
     expect(rec.output).toContain("ran");
     expect(readFileSync(rec.logFile, "utf8")).toMatch(/waited \d+ s for a test slot/);
+
+    // the saved run, not the one in memory: the monitor judges the step without its wait
+    const { savedRun, record } = reload(s.runId);
+    expect(record.slotWaitMs).toBeGreaterThan(1000);
+    expect(record.testRunsMissing).toBeUndefined();
+    const work = Math.round(perRunWorkMs(record));
+    expect(work).toBeLessThan(record.durationMs - 1000);
+    expect((await measures(savedRun))[0]?.visits[0]?.durationMs).toBe(work);
+    const limit = (work + record.durationMs) / 2;
+    expect(await latencyFindings(savedRun, limit)).toEqual([]);
+    const { slotWaitMs: _wait, ...noWait } = record;
+    const slow = await latencyFindings({ ...savedRun, history: [noWait] }, limit);
+    expect(slow).toHaveLength(1);
+    expect(slow[0]).toMatchObject({ fingerprint: "step-latency-p95||t|tests", evidence: { counts: { slow_visits: 1 } } });
   });
 
   it("a shell step that is stopped on its limit after a wait says so in its error", { timeout: 30_000 }, async () => {
@@ -103,6 +143,19 @@ describe("the time limit and the wait for a test slot", () => {
     expect(rec).toMatchObject({ id: "tests", ok: true });
     expect(rec.pausedMs).toBeGreaterThan(300);
     expect(rec.slotWaitMs).toBeUndefined();
+
+    const { savedRun, record } = reload(s.runId);
+    expect(record.pausedMs).toBeGreaterThan(300);
+    expect(record.testRunsMissing).toBeUndefined();
+    const work = Math.round(perRunWorkMs(record));
+    expect(work).toBeLessThan(record.durationMs - 300);
+    expect((await measures(savedRun))[0]?.visits[0]?.durationMs).toBe(work);
+    const limit = (work + record.durationMs) / 2;
+    expect(await latencyFindings(savedRun, limit)).toEqual([]);
+    const { pausedMs: _pause, ...noPause } = record;
+    const slow = await latencyFindings({ ...savedRun, history: [noPause] }, limit);
+    expect(slow).toHaveLength(1);
+    expect(slow[0]).toMatchObject({ fingerprint: "step-latency-p95||t|tests", evidence: { counts: { slow_visits: 1 } } });
   });
 
   it("an agent step gets the folder for its wait records", { timeout: 30_000 }, async () => {

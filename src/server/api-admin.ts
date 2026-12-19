@@ -13,7 +13,7 @@ import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
 import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenRemovalUnconfirmed, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
-import { CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
+import { CONFIG_NOT_DURABLE, CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, storedKeysText, type Config, type StoredKeyOps } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
 import { listEvalReports } from "../evals.js";
@@ -61,6 +61,8 @@ export interface SaveBackup {
   action: ConfigBackup["action"];
   reason?: string;
   undoOf?: string;
+  /** For an undo: keys put back or removed whose effective value stays. */
+  storedKeys?: StoredKeyOps;
 }
 
 /** The answer for a settings write that failed because of its backup or because the file moved; undefined for any other error. */
@@ -85,16 +87,19 @@ interface ConfigWrite {
  * the auth lock before the file is written (fail closed) and added after it. Returns the details of the other changes, for the
  * best-effort log, and the backup.
  */
-function writeConfig(ctx: Parameters<Route>[0], by: string, w: ConfigWrite): { details: string[]; backup: ConfigBackup | undefined } {
+function writeConfig(ctx: Parameters<Route>[0], by: string, w: ConfigWrite): { details: string[]; backup: ConfigBackup | undefined; warning?: string } {
   const prefix = w.backup.action === "undo" ? "undo: " : "";
   const required = w.changes.filter((c) => AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c, prefix));
   const logs: PreparedAudit[] = [];
   let backup: ConfigBackup | undefined;
+  let durable = true;
   try {
     backup = writeSettingsFile({
       meta: { by, reason: w.backup.reason }, action: w.backup.action, source: "settings", undoOf: w.backup.undoOf,
       before: w.before, after: w.after, currentText: w.text, nextText: w.nextText,
-      write: () => writeConfigFile(CONFIG_PATH(), w.nextText),
+      write: () => {
+        durable = writeConfigFile(CONFIG_PATH(), w.nextText);
+      },
       beforeWrite: () => {
         for (const detail of required) logs.push(prepareAuditLocked(by, { action: "settings-change", result: "ok", target: "config.yaml", detail }));
       },
@@ -111,7 +116,8 @@ function writeConfig(ctx: Parameters<Route>[0], by: string, w: ConfigWrite): { d
   } finally {
     for (const log of logs) log.close();
   }
-  return { details: w.changes.filter((c) => !AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c, prefix)), backup };
+  if (!durable) ctx.diagLog?.("settings: config.yaml replaced, folder flush failed");
+  return { details: w.changes.filter((c) => !AUDIT_REQUIRED.has(c.path)).map((c) => changeDetail(c, prefix)), backup, ...(durable ? {} : { warning: CONFIG_NOT_DURABLE }) };
 }
 
 /** A watcher setting (the monitor) that PUT /api/config refuses: the watcher's id and all problems. */
@@ -142,7 +148,7 @@ function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string, ex
  * Saves a whole settings body as PUT /api/config does, with every check, on the text `text` of config.yaml. No await: the
  * caller reads the text and calls this in one go.
  */
-export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, by: string, text: string, body: unknown, backup: SaveBackup): { text: string; config: Config; backup: ConfigBackup | undefined } {
+export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, by: string, text: string, body: unknown, backup: SaveBackup): { text: string; config: Config; backup: ConfigBackup | undefined; warning?: string } {
   let saved;
   let out: { text: string } | undefined;
   let before: Config;
@@ -188,7 +194,7 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
       }
     }
     const edited = editConfigText(text, toWrite);
-    out = edited;
+    out = backup.storedKeys ? { text: storedKeysText(edited.text, backup.storedKeys) } : edited;
     saved = edited.config;
   } catch (e) {
     if (e instanceof WatcherSettingsIssue) {
@@ -204,11 +210,15 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
   // still no await since the version check: two saves cannot interleave
   const written = out.text !== text
     ? writeConfig(ctx, by, { text, nextText: out.text, before, after: saved, changes, backup })
-    : { details: changes.map((c) => changeDetail(c)), backup: undefined };
-  auditActions(ctx.diagLog, by, "settings-change", "config.yaml", written.details);
+    : { details: changes.map((c) => changeDetail(c)), backup: undefined, warning: undefined };
+  // an undo of a stored default changes no effective value, so the change of the file itself is logged
+  const stored = backup.storedKeys && !changes.length && out.text !== text
+    ? [...backup.storedKeys.put.map((p) => `undo: ${p.path.join(".")}: put back into config.yaml`), ...backup.storedKeys.drop.map((p) => `undo: ${p.join(".")}: removed from config.yaml`)]
+    : [];
+  auditActions(ctx.diagLog, by, "settings-change", "config.yaml", [...written.details, ...stored]);
   ctx.reloadConfig();
   ctx.watchers.sync();
-  return { text: out.text, config: saved, backup: written.backup };
+  return { text: out.text, config: saved, backup: written.backup, warning: written.warning };
 }
 
 export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
@@ -271,16 +281,18 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       throw new HttpError(400, `invalid config: ${(e as Error).message}`);
     }
     const removed = out.text !== text;
+    let warning: string | undefined;
     if (removed) {
       const changes = configChanges(before, out.config);
-      const { details } = writeConfig(ctx, user.id, { text, nextText: out.text, before, after: out.config, changes, backup: { action: "reset", reason } });
+      const { details, ...written } = writeConfig(ctx, user.id, { text, nextText: out.text, before, after: out.config, changes, backup: { action: "reset", reason } });
       // An effective value that stays the same (a stored default) is not a change, so the removal itself is logged.
       auditActions(ctx.diagLog, user.id, "settings-change", "config.yaml", changes.length ? details : [`${key}: removed from config.yaml`]);
+      warning = written.warning;
       ctx.reloadConfig();
       watchers.sync();
     }
     res.setHeader("x-config-version", configVersion(out.text));
-    return send(res, 200, { key, removed }), true;
+    return send(res, 200, { key, removed, ...(warning ? { warning } : {}) }), true;
   }
 
   if (seg[0] === "plugins" && !seg[1] && method === "GET") {
@@ -302,7 +314,7 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
       if (typeof sent === "string" && sent !== configVersion(text)) throw new HttpError(409, STALE_CONFIG);
       const out = saveConfigBody(ctx, req, user.id, text, body, { action: "change", reason });
       res.setHeader("x-config-version", configVersion(out.text));
-      return send(res, 200, configView(out.config)), true;
+      return send(res, 200, { ...configView(out.config), ...(out.warning ? { save_warning: out.warning } : {}) }), true;
     }
   }
 
