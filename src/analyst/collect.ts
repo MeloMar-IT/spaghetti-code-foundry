@@ -47,7 +47,7 @@ export interface Collected {
 /** A step inside a sub-flow is recorded as "build/fix_tests": what it does is told by the last part. */
 const bare = (id: string) => id.slice(id.lastIndexOf("/") + 1);
 export const isReview = (id: string) => /review/.test(bare(id)) && !/^(address|revise|fix)_/.test(bare(id));
-const isFix = (id: string) => /^fix_/.test(bare(id));
+export const isFix =(id: string) => /^fix_/.test(bare(id));
 const isChange = (id: string) => /^(address|revise)_/.test(bare(id));
 const isAgent = (h: StepRecord) => h.agent !== undefined && h.type !== "shell" && h.type !== "approval";
 

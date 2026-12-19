@@ -274,6 +274,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     autonomy: autonomy.autonomy,
     pathsTracked: true,
     testRecording: 1,
+    elseRecording: 1,
     flow: flow.name,
     flowDef: flow,
     roles: roleSpecs(config, vars.github_repo),

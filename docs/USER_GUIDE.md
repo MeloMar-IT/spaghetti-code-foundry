@@ -4019,7 +4019,7 @@ visit number (`From visit 2` = only retries). The **Agent** column narrows a rul
 
 A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
 
-A rule can also name an **Else** model (`else`, a model spec). It takes over once, in the same visit, when the rule's model cannot be reached (a service outage), runs out of time, or gives no usable result: a review without its `VERDICT:` line, or a coding step that changed nothing in the work tree. A rate limit, a sign-in error and any other failure do not switch; the normal fallbacks still apply. A step switches at most once: if the `else` model also fails, the step fails or waits as it does today. The run log has a `↪` line with the switch and its reason, and the step record has `switched` (from, to, why, rule). Both tries count in the step's cost. A later step that resumes the session of a switched step starts a new session and receives the earlier step's context and answer as data. `else` does not change `router.fallback`, and a rule without `else` works as before.
+A rule can also name an **Else** model (`else`, a model spec). It takes over once, in the same visit, when the rule's model cannot be reached (a service outage), runs out of time, or gives no usable result: a review without its `VERDICT:` line, or a coding step that changed nothing in the work tree. A rate limit, a sign-in error and any other failure do not switch; the normal fallbacks still apply. A step switches at most once: if the `else` model also fails, the step fails or waits as it does today. The run log has a `↪` line with the switch and its reason, and the step record has `switched` (from, to, why, rule). Both tries count in the step's cost. `scf analyst compare` counts these switches per model (see [Compare steps per model](#compare-steps-per-model)). A later step that resumes the session of a switched step starts a new session and receives the earlier step's context and answer as data. `else` does not change `router.fallback`, and a rule without `else` works as before.
 
 The presets add common rules:
 
@@ -6021,6 +6021,7 @@ step by itself (see below).
 scf analyst install     # run every 6 hours as its own macOS login agent or systemd timer; the first time now
 scf analyst run         # write a report now (--no-web: do not look up published figures)
 scf analyst report      # print the last report
+scf analyst compare     # how each step did per model (--since YYYY-MM-DD, --json); see below
 scf analyst status      # uninstall removes the agent or timer
 scf analyst auto on     # let it change models and efforts by itself; auto off: only advise
 scf analyst reset       # put back everything it changed
@@ -6100,6 +6101,47 @@ runs always decide. Coding scores are only compared when both name the same test
 the two web tools (search and fetch) and no others, no MCP servers, none of your personal or
 project settings, and runs in an empty temporary folder. When the search fails or finds nothing,
 the earlier figures are kept and it is tried again a day later.
+
+#### Compare steps per model
+
+`scf analyst compare` shows how the agent steps did, per flow, step and model. Use it to decide
+whether a local model does its work well enough. It reads your run history (the runs folder, the
+workspace runs and the runs archive, each run once) and writes nothing. It needs no server.
+
+```bash
+scf analyst compare                      # the last 14 days
+scf analyst compare --since 2026-12-01   # from that day, UTC midnight
+scf analyst compare --json               # the same numbers as JSON
+```
+
+The table has one row per flow, step and model:
+
+- **ran**: how many visits of the step ran on that model.
+- **not ok**: the share of the visits with a recorded outcome that did not succeed. Visits stopped
+  by a usage limit, an unreachable service, an access rule or the test environment are left out.
+- **repaired**: the share of the successful visits that a `fix_*` step followed.
+- **median** and **p90**: the time of the visits that have a recorded duration (p90 by nearest rank).
+- **else took over**: the share of the visits, among those whose switch is known, that switched to
+  the `else` model of a routing rule (see [Routing](#routing)).
+
+The model is the one a visit started on. For a visit that switched, that is the model it switched
+from. A value that was not recorded is shown as `unknown`, never as zero, and a share with no visit
+to take it from is `unknown` too. Runs from before this change are read without errors.
+
+Two limits to know before you read the **else took over** column:
+
+- A run from before this change does not say whether it records switches. For those runs only a
+  switch that was recorded can be seen, so their share is taken over the switched visits only and
+  reads high. Use `--since` with a date after the change for a fair share.
+- A visit that a server restart cut in two on its `else` try is counted once in new runs. Visits
+  restarted this way before the change have no mark, so they may count twice.
+
+`--json` prints the same numbers for scripts: `since`, `to`, `runs` (runs with a visit in the
+window), `unreadable` (run files that could not be read; they are counted, not an error) and `rows`.
+Each share is an object with `count`, `of` and `share`, where `null` means unknown.
+
+The output holds numbers and names only: flow and step names, model names and counts. No task text,
+step output, error text or secrets.
 
 #### The command line for a running Foundry
 

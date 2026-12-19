@@ -170,7 +170,7 @@ Usage:
   scf containers install [--tcp host:port] | uninstall  Keep the container service running across restarts (launchd or systemd)
   scf containers [--tcp host:port]                Start the container service (the only part that talks to Docker; runs use it when containers.runs is on); --tcp also listens for a Foundry in a container
   scf images build [--from-source]              Build the local run image (the published base, or with --from-source the base built from this code, plus Claude Code at this release's version); never pushed
-  scf analyst run|report|install|uninstall|status|auto on|off|reset
+  scf analyst run|report|compare|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
   scf governor|flaky|limits|blockage|digest|housekeeping|watchdog run|report|install|uninstall|status
@@ -371,6 +371,7 @@ async function main(argv: string[]): Promise<number> {
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
+      since: { type: "string" },
       delete: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -398,7 +399,8 @@ async function main(argv: string[]): Promise<number> {
   // `scf data import` writes a folder next to the data folder and switches to it itself (a move first would make an empty install hold data).
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   // `scf watch --preview` only reads: it saves nothing and starts nothing.
-  if (!(cmd === "watch" && values.preview) && cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  // `scf analyst compare` only reads the run files: no migration.
+  if (!(cmd === "watch" && values.preview) && !(cmd === "analyst" && arg === "compare") &&cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending();
@@ -1011,7 +1013,7 @@ async function main(argv: string[]): Promise<number> {
     }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");
-      return analystCommand(positionals.slice(1), { cliPath: fileURLToPath(import.meta.url), noWeb: values["no-web"] }, (line) => void process.stdout.write(line + "\n"));
+      return analystCommand(positionals.slice(1), { cliPath: fileURLToPath(import.meta.url), noWeb: values["no-web"], since: values.since, json: values.json }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "governor":
