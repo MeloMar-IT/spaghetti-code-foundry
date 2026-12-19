@@ -166,11 +166,14 @@ steps:
       list=$(git ls-remote origin 'refs/heads/sonar-skill/*' 2>/dev/null) || no "the remote could not be asked"
       list=$(printf '%s\n' "$list" | sed -n 's#^[0-9a-f]*[[:space:]]*refs/heads/\(sonar-skill/[A-Za-z0-9._-]\{1,60\}\)$#\1#p' | grep -v '\.\.' | grep -vxF "sonar-skill/$FACTORY_RUN_ID" | LC_ALL=C sort)
       [ -n "$list" ] || no "no branch waits for a pull request"
+      if order=$(printf '%s\n' "$list" | node "$tool" scan-order "{{run.dir}}"); then list=$order; else echo "SONAR SKILL: pending — the place of the last run could not be read; the oldest branch comes first"; fi
+      [ -n "$list" ] || no "no branch waits for a pull request"
       git fetch -q --no-tags --refmap= origin "+refs/heads/$dev:refs/sonar-skill/pbase" >/dev/null 2>&1 || no "$dev could not be fetched"
-      set -- $list; opened=0
+      set -- $list; opened=0; b=""
       while [ "$#" -gt 0 ]; do
         if [ "$opened" -ge 5 ] || [ "$(date +%s)" -ge "$deadline" ]; then no "$# more branches are not checked in this run; the next daily run goes on"; fi
-        b=$1; shift
+        prev=$b; b=$1; shift
+        node "$tool" scan-mark "{{run.dir}}" "$b" || echo "SONAR SKILL: pending — the place in the list could not be saved; the next daily run may check $b again"
         git fetch -q --no-tags --refmap= origin "+refs/heads/$b:refs/sonar-skill/pending" >/dev/null 2>&1 || { echo "SONAR SKILL: pending — $b could not be fetched"; continue; }
         v=$(node "$tool" verify-pending "{{run.dir}}" refs/sonar-skill/pending refs/sonar-skill/pbase "$b") || { echo "SONAR SKILL: pending — $b could not be checked"; continue; }
         case "$v" in "SKILL BRANCH: ok "*) ;; *) echo "SONAR SKILL: pending — $b: $(printf '%s\n' "$v" | head -1)"; continue ;; esac
@@ -179,7 +182,8 @@ steps:
           0) echo "SONAR SKILL: pull request — $sp_url"; opened=$((opened + 1)) ;;
           3) echo "SONAR SKILL: pending — $b has a pull request — $sp_url" ;;
           1) echo "SONAR SKILL: pending — $b: the pull request was not opened; the next daily run tries again" ;;
-          *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits="" ;;
+          *) echo "SONAR SKILL: pending — $b: GitHub is failing; the next daily run tries again"; waits=""
+            if [ -n "$prev" ] && [ "$(date +%s)" -ge "$deadline" ]; then node "$tool" scan-mark "{{run.dir}}" "$prev" || true; fi ;;
         esac
       done
   - id: changes

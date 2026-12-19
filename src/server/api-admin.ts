@@ -12,7 +12,7 @@ import { configIssues, configView, storedConfigProblem, withStoredPlugins, withS
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
-import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
+import { checkSonarConnection, checkSonarToken, clearSonarToken, hasSonarToken, setSonarToken, SonarTokenRemovalUnconfirmed, SonarTokenUnconfirmed, sonarTokenSetAt } from "../sonar.js";
 import { CONFIG_PATH, ConfigSchema, writeConfigFile, sonarUrl, STALE_CONFIG, configVersion, editConfigText, parseConfigText, readConfigText, resetConfigText, type Config } from "../config.js";
 import { spentToday } from "../engine/state.js";
 import { cleanRuns } from "../clean.js";
@@ -131,7 +131,7 @@ class PluginSettingsIssue extends Error {
 /** Logs a SonarQube token failure in fixed words (never the error text, which could hold a value) and returns the answer. */
 function sonarFailure(ctx: Parameters<Route>[0], e: unknown, message: string, extra?: Record<string, unknown>): HttpError {
   try {
-    ctx.diagLog?.(e instanceof SonarTokenUnconfirmed ? "sonar: keychain write not confirmed" : e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
+    ctx.diagLog?.(e instanceof SonarTokenUnconfirmed ? "sonar: keychain write not confirmed" : e instanceof SonarTokenRemovalUnconfirmed ? "sonar: keychain removal not confirmed" : e instanceof KeyError ? `sonar: keychain ${e.code}` : e instanceof StoreError ? `sonar: ${basename(e.file)} ${e.kind}` : "sonar: unexpected error");
   } catch {
     // the log must not hide the answer
   }
@@ -436,6 +436,9 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
     try {
       return send(res, 200, { removed: clearSonarToken(user.id, ctx.diagLog) }), true;
     } catch (e) {
+      if (e instanceof SonarTokenRemovalUnconfirmed) {
+        throw sonarFailure(ctx, e, "the Keychain may have removed the token but could not confirm it; refresh the status before you try again; see the server log", { removed: "unknown" });
+      }
       throw sonarFailure(ctx, e, "the token was not removed; see the server log");
     }
   }

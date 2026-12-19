@@ -89,6 +89,13 @@ describe("buildStory of a dead-chain finding", () => {
 });
 
 describe("buildStory", () => {
+  it("names the measure of a blind monitor, from a fixed list, never the fingerprint", () => {
+    const body = (measure: string) => buildStory(finding({ detector: "monitor-blind", fingerprint: `monitor-blind|${measure}` }), { lines: [], builtinSteps: steps }).body;
+    expect(body("runs-started")).toContain("Measure: runs started (jobs could start and a slot is free)");
+    expect(body("runs-started")).not.toContain("monitor-blind|");
+    expect(body("bogus")).not.toContain("Measure:");
+  });
+
   it("has all headings, two criteria and the marker for every detector", () => {
     for (const d of DETECTORS) {
       const { title, body } = buildStory(finding({ detector: d.name, fingerprint: `${d.name}|x` }), { lines: [], builtinSteps: steps });

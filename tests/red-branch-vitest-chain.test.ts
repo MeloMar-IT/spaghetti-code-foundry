@@ -1,61 +1,30 @@
-// The chain after a branch stayed red (#1580, from postmortem #1578), starting from the JUnit report this repository's own
-// vitest setting writes, so test names have vitest's form ("tests/x.test.ts.suite > test"): two stops at the baseline →
-// red state and fix story → incident → a held story → the fix run's baseline, guard and verify → develop is green again →
-// the held story starts → the incident ends.
+// The step decisions of the chain after a branch stayed red (#1580, from postmortem #1578), starting from the JUnit report
+// this repository's own vitest setting writes, so test names have vitest's form ("tests/x.test.ts.suite > test"): two stops
+// at the baseline → red state and fix story → a running story stopped by the red base; a flaky test that clears the red
+// state; a fix that does not fix. The same chain with real flow runs, the merge and the incident is in
+// red-branch-vitest-run.test.ts.
 // The steps are the real shell steps of issue-gitflow, run alone, so the engine gives them their environment (also
 // FACTORY_RED_BASE). The watcher reads the head of develop from the fake remote. No flow run and no vitest process: the
 // test command of the steps copies a report that the reporter wrote in this process.
-// test-budget: each case runs up to six real flow steps, and each step starts its own shell and node/git processes; the
+// test-budget: each case runs up to four real flow steps, and each step starts its own shell and node/git processes; the
 // reports, the fake gh and the seed remote are built once per file, only the per-case remote copy and clone are repeated.
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Vitest } from "vitest/node";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
 import { saveRun } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
 import { FlowSchema } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { NO_NAMES } from "../src/monitor/clean.js";
-import { checkIncidents, redBranchSources, type IncidentSources } from "../src/monitor/incident-check.js";
-import { readIncidents } from "../src/monitor/incidents.js";
 import { resetIssueListReads } from "../src/queue/issue-list.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { liveReds, readRed, redFile } from "../src/red-base.js";
-import { JUNIT_FILE, QuietJunitReporter, reportOptions } from "../vitest.config.js";
 import { claudeBin, fakeGithub, flowPath } from "./helpers/fake-github.js";
+import { copyReport, NAME, testCmd, writeReport } from "./helpers/vitest-report.js";
 
-const MIN = 60_000;
 const REPO = "acme/app";
-const FILE = "tests/help-tools.test.ts";
-const SUITE = "show_run";
-const TEST = "keeps amounts out of a budget stop, also for an administrator";
-const NAME = `${FILE}.${SUITE} > ${TEST}`;
-
-// The change of the fix story is the file feature.txt: without it the named test fails.
-const copyReport = (from: string) => `mkdir -p .test-reports && cp '${from}' '${JUNIT_FILE}'`;
-const testCmd = (fail: string, pass: string) => `if [ -f feature.txt ]; then ${copyReport(pass)}; else ${copyReport(fail)}; exit 1; fi`;
-
-/** The JUnit report of this repository's reporter setting, for one file with the named test and a passing one. */
-async function writeReport(root: string, named: "pass" | "fail"): Promise<string> {
-  mkdirSync(root, { recursive: true });
-  const reporter = reportOptions({ FACTORY_TEST_REPORT_DIR: root }).reporters?.at(-1);
-  if (!(reporter instanceof QuietJunitReporter)) throw new Error("step 0: the Foundry's report setting has no JUnit reporter");
-  const log = vi.fn();
-  await reporter.onInit({
-    config: { root }, logger: { log, warn: log, error: log, formatError: () => ({ output: "AssertionError: boom" }) }, getProjectByName: () => undefined,
-  } as unknown as Vitest);
-  const task = (name: string, state: "pass" | "fail") =>
-    ({ type: "test", name, mode: "run", result: { state, duration: 1, ...(state === "fail" ? { errors: [{ message: "boom" }] } : {}) }, annotations: [], artifacts: [], benchmarks: [] });
-  const suite = { type: "suite", name: SUITE, mode: "run", result: { state: named }, tasks: [task(TEST, named), task("keeps the run of another user", "pass")] };
-  const module = { task: { name: FILE, filepath: join(root, FILE), type: "suite", mode: "run", result: { state: named, duration: 2 }, tasks: [suite] } };
-  await reporter.onTestRunEnd([module] as unknown as Parameters<QuietJunitReporter["onTestRunEnd"]>[0], []);
-  const file = join(root, JUNIT_FILE);
-  expect(existsSync(file), "step 0: the reporter writes the JUnit report").toBe(true);
-  return file;
-}
 
 describe("the red branch chain, from this repository's own vitest report", () => {
   let gh: ReturnType<typeof fakeGithub>;
@@ -63,7 +32,6 @@ describe("the red branch chain, from this repository's own vitest report", () =>
   let w: Watcher;
   let work: string;
   let reports: { fail: string; pass: string };
-  let acts: string[];
   let stepNo: number;
   let caseNo = 0;
   let seedRemote: string;
@@ -77,21 +45,14 @@ describe("the red branch chain, from this repository's own vitest report", () =>
   const data = () => caseDir;
   const runsDir = () => join(data(), "runs");
   const git = (...a: string[]) => execFileSync("git", a, { cwd: work, encoding: "utf8", stdio: "pipe" }).trim();
-  const push = (file: string, text: string) => {
-    writeFileSync(join(work, file), text);
-    git("add", "-A");
-    git("commit", "-qm", `change ${file}`);
-    git("push", "-q", "origin", "develop");
-    return git("rev-parse", "HEAD");
-  };
 
   // Once for the file: the fake gh, the two JUnit reports and a seed remote with develop (copied for every case).
   beforeAll(async () => {
     // The flow's git wrapper refuses a folder outside the workspace, so the scratch folder is inside it (git-ignored).
     savedTmp = process.env.TMPDIR;
-    scratch = join(process.cwd(), ".test-reports", "red-branch-vitest-chain");
-    rmSync(scratch, { recursive: true, force: true });
-    mkdirSync(scratch, { recursive: true });
+    // Its own folder per invocation: two test runs in one checkout must not delete each other's files.
+    mkdirSync(join(process.cwd(), ".test-reports"), { recursive: true });
+    scratch = mkdtempSync(join(process.cwd(), ".test-reports", "red-branch-vitest-chain-"));
     process.env.TMPDIR = scratch;
     gh = fakeGithub(); // its restore() (afterAll) undoes the variables below
     process.env.FACTORY_HOME = join(gh.tmp, "home");
@@ -131,7 +92,6 @@ describe("the red branch chain, from this repository's own vitest report", () =>
     work = join(caseDir, "work");
     execFileSync("git", ["clone", "-q", remote, work], { stdio: "pipe" });
     git("checkout", "-q", "develop");
-    acts = [];
     stepNo = 0;
     scheduler = new Scheduler({ runsDir: runsDir(), config: cfg, claudeBin });
     w = new Watcher(WatcherSchema.parse({
@@ -191,18 +151,6 @@ describe("the red branch chain, from this repository's own vitest report", () =>
   const redHolds = () => (w.status.holds ?? []).filter((h) => h.next.kind === "red_base").map((h) => h.issue);
   const queued = () => scheduler.queue().pending.map((p) => p.issue);
 
-  const file = () => join(data(), "monitor-incidents.json");
-  const sources = (): IncidentSources => ({
-    file: file(), repairsFile: join(data(), "repairs.json"), postmortemsDir: join(data(), "postmortems"),
-    ...redBranchSources(runsDir(), () => new Set([REPO])),
-    fresh: () => {},
-    names: () => ({ ...NO_NAMES, repos: [REPO] }),
-    gapPolicy: () => ({ allowed: true, buildLabel: "claude-factory" }),
-    clean: { scan: async (t) => t },
-  });
-  const check = (now: Date) => checkIncidents({ now, briefs: [], load: () => undefined, findings: [], sources: sources(), log: () => {}, act: (m) => acts.push(m) });
-  const incidents = () => readIncidents(file()).file.incidents.filter((i) => i.kind === "red-branch");
-
   /** Steps 1 and 2: two stories stop at the baseline; the watcher records the red state and files the fix story. */
   const turnRed = async () => {
     const commit = git("rev-parse", "HEAD");
@@ -224,7 +172,7 @@ describe("the red branch chain, from this repository's own vitest report", () =>
     const fix = String(red()?.fix?.issue);
     expect(queued(), "step 2: only the fix story is queued").toEqual([fix]);
     expect(redHolds(), "step 2: story 5 is held for the red base").toEqual([5]);
-    return { commit, fix, body: `${fixes[0]?.body}\n`, since: red()!.since };
+    return { commit, fix, body: `${fixes[0]?.body}\n` };
   };
 
   /** The fix run's baseline: it gets past the red base and the failing tests, because its body names them. */
@@ -247,45 +195,20 @@ describe("the red branch chain, from this repository's own vitest report", () =>
     return step("fixed_tests", dir, fix);
   };
 
-  it("two stops, one fix story, the fix run's baseline and verify pass; develop moves on, the held story starts and the incident ends", async () => {
-    const { commit, fix, body, since } = await turnRed();
-    const at = (min: number) => new Date(Date.parse(since) + min * MIN);
+  it("a story already running when develop turns red: the engine's FACTORY_RED_BASE stops it before its tests, and the red state stays", async () => {
+    const { commit } = await turnRed();
 
-    await check(at(61));
-    expect(incidents().map((i) => i.end), "step 3: one open red-branch incident").toEqual([undefined]);
-    expect(incidents()[0]?.evidence.branch, "step 3: it names the branch").toBe("develop");
-    expect(incidents()[0]?.evidence.commit, "step 3: it names the commit").toBe(commit);
-
-    const dir = await fixBaseline(fix, body);
-
-    // A story that is already running when the base turns red: only the engine's FACTORY_RED_BASE stops it before the tests.
     const late = newRunDir("5", "Add a button.\n");
     const gate = await step("baseline_tests", late, "5");
-    expect(gate.output, "step 4b: the engine tells the baseline step that develop is red").toContain("BASELINE: stopped — develop has failing tests");
-    expect(gate.output, "step 4b: the tests do not run").not.toContain("=== summary ===");
+    expect(gate.output, "step 3: the engine tells the baseline step that develop is red").toContain("BASELINE: stopped — develop has failing tests");
+    expect(gate.output, "step 3: the tests do not run").not.toContain("=== summary ===");
     const unwired = await step("baseline_tests", newRunDir("5", "Add a button.\n"), "5", undefined, { FACTORY_RED_BASE: undefined });
-    expect(unwired.output, "step 4b: without that variable the step would run the tests (the check above tests the wiring)").toContain("=== summary ===");
+    expect(unwired.output, "step 3: without that variable the step would run the tests (the check above tests the wiring)").toContain("=== summary ===");
     save("5", late, gate.output, false);
-    await tick("step 4b");
-    expect(red()?.commit, "step 4b: a gate stop leaves the red state at its commit").toBe(commit);
-    expect(red()?.failing, "step 4b: a gate stop leaves the failing tests").toEqual([NAME]);
-
-    writeFileSync(join(work, "feature.txt"), "fixed\n");
-    const verified = await verify(dir, fix);
-    expect(verified.output, "step 5: the named test passes after the change").toContain("FIXED TESTS: ok");
-    expect(verified.ok, "step 5: the verify step succeeds").toBe(true);
-
-    const head = push("feature.txt", "fixed\n"); // the merge
-    expect(head, "step 6: develop moved").not.toBe(commit);
-    await tick("step 6");
-    expect(red()?.cleared, "step 6: the new commit clears the red state").toBeTruthy();
-    expect(liveReds(redFile(runsDir())), "step 6: nothing is live red").toEqual([]);
-    expect(redHolds(), "step 6: no story is held any more").toEqual([]);
-    expect(queued(), "step 6: the held story is queued").toContain("5");
-
-    await check(at(63));
-    expect(incidents().map((i) => i.end), "step 7: the incident ends").toEqual([at(63).toISOString()]);
-    expect(acts.some((a) => a.startsWith("incident over (red-branch)")), "step 7: the end is announced").toBe(true);
+    await tick("step 4");
+    expect(red()?.commit, "step 4: a gate stop leaves the red state at its commit").toBe(commit);
+    expect(red()?.failing, "step 4: a gate stop leaves the failing tests").toEqual([NAME]);
+    expect(redHolds(), "step 4: story 5 stays held").toEqual([5]);
   });
 
   it("a flaky test: the fix run finds the named test green, which clears the red state on the same commit and starts the held story", async () => {

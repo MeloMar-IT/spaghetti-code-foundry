@@ -588,6 +588,29 @@ describe("restart overdue", () => {
     });
   });
 
+  describe("starts that stand still while a restart waits", () => {
+    const restart = { why: "new_version" as const, since: ago(30 * MIN) };
+    const job = (over: object = {}) => ({ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const, ...over });
+    const queue = (pending: object[] = [job()], active: object[] = []) => ({ pending, active, concurrency: 1 }) as never;
+    const stall = { restart, queue: queue(), lastStart: ago(60 * MIN) };
+
+    it("is found at the monitor-blind limit, not before", () => {
+      const f = find("restart-overdue", stall);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 30, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
+      expect(f[0]!.summary).toContain("1 job could start in 1 free slot but nothing started for 60 minutes");
+      expect(find("restart-overdue", { ...stall, lastStart: ago(59 * MIN) })).toEqual([]);
+    });
+
+    it("needs ready work, a free slot, a last start, an awake monitor and the limit", () => {
+      expect(find("restart-overdue", { ...stall, queue: queue([job()], [{ runId: "a0" }]) })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, queue: queue([job({ waitingFor: "a" }), job({ limit: "per_day" }), job({ capped: true })]) })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, lastStart: undefined })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, asleep: true })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, lastStart: ago(90 * MIN), config: withConfig({ monitor_blind: { minutes: 120 } }) })).toEqual([]);
+    });
+  });
+
   it("makes the watcher-silent detector quiet while a restart waits", () => {
     const watchers = [{ cfg: WatcherSchema.parse({ id: "w", github_repo: "acme/app", every: "5m" }), status: { id: "w", lastActions: [], lastTick: ago(5 * HOUR) } }];
     const silent = ALL_DETECTORS.find((d) => d.name === "watcher-silent")!;

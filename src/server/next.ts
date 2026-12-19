@@ -47,7 +47,7 @@ export function areaWait(run: RunSummary): { runId: string; areas: string } | un
 const DEVELOP_WAIT_FRESH_MS = 90_000;
 
 /**
- * The run waits in merge_develop / merge_back for the `@develop` lock: area-lock writes <run dir>/area-wait.json
+ * The run waits in wait_develop / wait_back (older runs: merge_develop / merge_back) for the `@develop` lock: area-lock writes <run dir>/area-wait.json
  * while it waits (who holds it, that run's issue, since when). Never throws.
  */
 export function developWait(run: RunSummary, now = Date.now()): AreaWait | undefined {

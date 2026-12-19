@@ -22,7 +22,7 @@ export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "work
 export interface AreaWait { runId: string; areas: string; issue?: number; since?: string }
 
 /** The steps that take the `@develop` lock: a run waiting in one of them waits for develop. */
-export const DEVELOP_LOCK_STEPS: readonly string[] = ["merge_develop", "merge_back"];
+export const DEVELOP_LOCK_STEPS: readonly string[] = ["merge_develop", "wait_develop", "merge_back", "wait_back"];
 
 /** Why a daily schedule run that is late has not started. */
 export type ChoreWait = "restart" | "no_runs" | "other_chore" | "other_run" | "owner_budget" | "budget" | "in_queue" | "watcher_error" | "no_check" | "not_queued";

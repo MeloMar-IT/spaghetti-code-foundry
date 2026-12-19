@@ -5,7 +5,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
+import { heavySteps, heavyWaitLine, isPlaceWaiting, type HeavySlot } from "../src/containers/heavy-steps.js";
+import { clearTokenCache } from "../src/github-app.js";
+import { type FakeGithubApp, fakeGithubApp } from "./helpers/github-app.js";
+import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import type { ContainerRequest } from "../src/containers/requests.js";
@@ -202,6 +207,68 @@ async function restartDuringStep(yaml: string, client: ContainerClient, over: Re
   controller.abort(RESTART_INTERRUPT);
   return first;
 }
+
+describe("the wait for the merge turn and the places for heavy steps (#1590)", () => {
+  let held: HeavySlot;
+  let app: FakeGithubApp;
+  let kc: FakeKeychain;
+  let owner: string;
+  const one = () => ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE, heavy_steps: 1 }, protected_branches: ["main"], github_app: app.config() });
+  const step = (flow: string, id: string, extra = "") => `name: ${flow}\nworkspace: empty\nvars: { github_repo: acme/app }\nsteps:\n  - {id: ${id}, type: shell, run: 'echo waited'${extra}}\n`;
+
+  beforeAll(async () => {
+    owner = (await createUser({ name: "Admin", email: "admin-1590@example.invalid", password: TEST_PASSWORD, role: "admin" })).id;
+    addRepo(owner, { url: "acme/app", method: "github-app" }, { installationId: "77" });
+  });
+  beforeEach(() => {
+    kc = fakeKeychain();
+    app = fakeGithubApp();
+    app.installs.set("acme/app", 77);
+    clearTokenCache();
+    held = heavySteps.takeNow(); // another run holds the only place
+  });
+  afterEach(() => {
+    held.release();
+    clearTokenCache();
+    app.restore();
+    kc.remove();
+  });
+
+  it("the wait takes no place, so it runs while the only one is taken", async () => {
+    const done = await go(step("issue-gitflow", "wait_develop"), startService(), { config: one() });
+    expect(done.status, done.reason).toBe("succeeded");
+    expect(heavySteps.waiting()).toBe(0);
+  });
+
+  it("a step with an App token waits for its place before the token is made, and the wait can be stopped", async () => {
+    const controller = new AbortController();
+    const visibility = { gh: async () => "false\n", env: {} };
+    const run = go(step("sign", "merge", ", repo_access: true"), startService(), { config: one(), owner, vars: { github_repo: "acme/app" }, containerVisibility: visibility, signal: controller.signal });
+    await until("the wait for a place", () => heavySteps.waiting() === 1);
+    // the only token so far is the run container's own read-only one: none for the step
+    const made = () => app.calls.filter((c) => c.method === "POST").map((c) => (c.body as { permissions?: object }).permissions);
+    expect(made()).toEqual([{ contents: "read" }]);
+    expect(isPlaceWaiting("rc1")).toBe(true); // a restart does not hold this run while it waits for the only place
+    controller.abort();
+    expect((await run).status).toBe("cancelled");
+    expect(made()).toEqual([{ contents: "read" }]);
+    expect(heavySteps.waiting()).toBe(0);
+  });
+
+  it("the GitHub-test helper of such a step runs before the step takes its place, so one place is enough", async () => {
+    const controller = new AbortController();
+    const visibility = { gh: async () => "false\n", env: {} };
+    const run = go(step("sign", "merge", ", repo_access: true, github_tests: true"), startService(), { config: one(), owner, vars: { github_repo: "acme/app" }, containerVisibility: visibility, signal: controller.signal });
+    await until("the wait for a place", () => heavySteps.waiting() === 1);
+    // the helper is the one that waits: had the step taken the place first, the helper would wait for it for ever
+    const logs = join(runsDir, "rc1", "logs");
+    const waits = readdirSync(logs).filter((f) => readFileSync(join(logs, f), "utf8").includes(heavyWaitLine(1, 1)));
+    expect(waits).toEqual([expect.stringMatching(/-github\.log$/)]);
+    controller.abort(); // stopped while it waits: nothing of the helper runs, so GitHub is never asked
+    expect((await run).status).toBe("cancelled");
+    expect(heavySteps.waiting()).toBe(0);
+  });
+});
 
 describe("a restart and a private repository without a GitHub token (#1508)", () => {
   let owner: string;
