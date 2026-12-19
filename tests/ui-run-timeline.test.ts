@@ -43,6 +43,18 @@ describe("milestones", () => {
     expect(mod.pausedText(undefined)).toBe("");
   });
 
+  it("running: a step that waits for a local model says so, also next to a pause", () => {
+    const since = T(5);
+    const at = new Date(since).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const base = { status: "running", finishedAt: undefined, history: [], state: { next: "a" }, stepStartedAt: since };
+    const waits = `waits for the model claude:ollama:q since ${at}`;
+    expect(mod.milestones(run({ ...base, modelWait: { since, target: "claude:ollama:q" } })).at(-1).text).toBe(waits);
+    expect(mod.milestones(run({ ...base, modelWait: { since, target: "claude:ollama:q" }, paused: { since } })).at(-1).text).toBe(`${waits} · paused: machine overloaded since ${at}`);
+    expect(mod.modelWaitText({ since })).toBe(`waits for the model since ${at}`);
+    expect(mod.modelWaitText({ since: "not a time" })).toBe("");
+    expect(mod.modelWaitText(undefined)).toBe("");
+  });
+
   it("waiting: ends with the message and has no current or end", () => {
     const m = mod.milestones(run({ status: "waiting", history: [rec("a", 1)], waiting: { since: T(9), message: "Ship it?" }, state: { next: "a" } }));
     expect(m.map((x: any) => x.kind)).toEqual(["start", "step", "waiting"]);

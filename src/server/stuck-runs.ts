@@ -64,6 +64,8 @@ export function stuckRuns(scheduler: Pick<Scheduler, "queue" | "get">, now = Dat
       runs.push({ runId, why: "area_lock" });
       continue;
     }
+    // a step that waits for a local model is meant to be quiet (#1584)
+    if (run.modelWait) continue;
     const last = Math.max(lastActivity(run.runDir), ms(run.stepStartedAt), ms(run.startedAt), ...(run.resumeLog ?? []).map((r) => ms(r.at)));
     if (last > 0 && now - last > quietMs) runs.push({ runId, why: "quiet" });
   }

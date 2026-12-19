@@ -10,6 +10,7 @@ import type { ContainerClient } from "./run-steps.js";
 
 const REQUEST_ID_RE = /^[0-9a-f]{32}$/;
 const MAX_STEP_ID = 200;
+const MAX_PLACE = 64;
 /** How long the questions to the container service are retried on resume, and the pause between two tries. */
 const WINDOW_MS = 30_000;
 const TRY_MS = 2000;
@@ -22,7 +23,8 @@ export function validKeptStep(x: unknown): x is KeptContainerStep {
   if (typeof x !== "object" || x === null || Array.isArray(x)) return false;
   const r = x as Record<string, unknown>;
   const bytes = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  return typeof r.requestId === "string" && REQUEST_ID_RE.test(r.requestId) && typeof r.stepId === "string" && r.stepId.length > 0 && r.stepId.length <= MAX_STEP_ID && bytes(r.stdoutBytes) && bytes(r.stderrBytes);
+  const place = r.place === undefined || (typeof r.place === "string" && r.place.length > 0 && r.place.length <= MAX_PLACE);
+  return typeof r.requestId === "string" && REQUEST_ID_RE.test(r.requestId) && typeof r.stepId === "string" && r.stepId.length > 0 && r.stepId.length <= MAX_STEP_ID && bytes(r.stdoutBytes) && bytes(r.stderrBytes) && place;
 }
 
 /** What the step process (steps/process.ts) and the engine share about the step in flight. */
@@ -37,7 +39,7 @@ export interface StepKeeper {
   kept(rec: Omit<KeptContainerStep, "stepId">): boolean;
 }
 
-export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { current: () => string | undefined; save: () => void; restartReason: unknown; log?: (line: string) => void }): StepKeeper {
+export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { current: () => string | undefined; place?: () => string | undefined; save: () => void; restartReason: unknown; log?: (line: string) => void }): StepKeeper {
   return {
     current: o.current,
     keeps: (reason) => reason === o.restartReason && o.current() !== undefined,
@@ -49,7 +51,8 @@ export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { c
     kept(rec) {
       const stepId = o.current();
       if (stepId === undefined) return false;
-      summary.containerStep = { requestId: rec.requestId, stepId, stdoutBytes: rec.stdoutBytes, stderrBytes: rec.stderrBytes };
+      const place = o.place?.();
+      summary.containerStep = { requestId: rec.requestId, stepId, stdoutBytes: rec.stdoutBytes, stderrBytes: rec.stderrBytes, ...(place ? { place } : {}) };
       try {
         o.save();
         return true;

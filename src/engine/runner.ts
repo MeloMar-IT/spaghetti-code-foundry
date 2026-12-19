@@ -67,6 +67,7 @@ import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
+import { releaseReservedPlace, reserveKeptPlace } from "../agents/model-places.js";
 import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
@@ -437,8 +438,12 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
     // read again: only now no other driver can change it
     const summary = loadRun(opts.runsDir, opts.runId);
     if (!summary) throw new Error(`run ${opts.runId} not found`);
+    // A step that went on through the restart keeps its local-model place: it is taken now, before any other run is admitted (#1584)
+    const kept = summary.containerStep;
+    if (validKeptStep(kept) && kept.place) reserveKeptPlace(summary.runId, kept.place);
     return await resumeHeld({ ...opts, driver }, config, summary);
   } finally {
+    releaseReservedPlace(opts.runId); // no-op once the step has claimed it
     driver.release();
   }
 }
@@ -490,6 +495,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
+  summary.modelWait = undefined;
   claimRunStart(opts.runsDir, () => saveResumedRun(summary));
   if (retry) recordRepair(retryRepair({ runId: summary.runId, repo: summary.vars?.github_repo ?? "", issue: summary.vars?.issue ?? "", step: retry.step, attempt: retry.attempt, of: retry.of, at: retry.at }, !retryOver));
   dropRunEvidence(summary.runDir); // the run is no longer at the end its manifest describes
@@ -788,7 +794,7 @@ async function drive(
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
         // the tools the run needs: the service checks the run image for them before the first step (#1465)
         const tools = summary.flowDef ? runTools({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary) }) : undefined;
-        const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, save, restartReason: RESTART_INTERRUPT, log });
+        const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, place: () => engine.heldPlace, save, restartReason: RESTART_INTERRUPT, log });
         // #1573: what an earlier container left about its dependency folders is read before its exchange folder goes
         collectDeps(engine);
         const wanted = summary.containerDeps?.mounted ?? [];
@@ -819,6 +825,9 @@ async function drive(
       engine.container = box;
       save();
     }
+    // A kept step that was discarded (container gone, another step resumed) runs from its start and waits like any other: its
+    // reserved place goes back now, or it would wait behind itself (#1584).
+    if (!box || !summary.containerStep) releaseReservedPlace(summary.runId);
     result = await loop(engine, scope, resume?.startAt ?? null, opts.runsDir, userLeft, projectLeft);
   } catch (e) {
     result = { outcome: "failed", reason: `internal error: ${(e as Error).message}`, next: summary.state.next, lastOutput: "" };
@@ -951,6 +960,7 @@ async function finish(summary: RunSummary, opts: CommonOptions, config: Config, 
   summary.state.next = r.next;
   if (r.outcome !== "waiting") summary.waiting = undefined;
   summary.stepStartedAt = undefined;
+  summary.modelWait = undefined;
   summary.finishedAt = new Date().toISOString();
   // The real outcome is saved first: a crash during the model call must not lose it.
   saveRun(summary);

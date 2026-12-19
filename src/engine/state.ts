@@ -153,6 +153,8 @@ export interface KeptContainerStep {
   stepId: string;
   stdoutBytes: number;
   stderrBytes: number;
+  /** The local provider whose place the step holds (#1584): a resumed run takes that place before any other run is admitted. Absent for a cloud step. */
+  place?: string;
 }
 
 /** The state of the `else` switch of the step in flight (#1583). */
@@ -171,6 +173,14 @@ export interface ElseTry {
   earlierByAccount?: Record<string, number>;
   /** A step record already holds these earlier costs (the one of the try the restart interrupted). */
   recorded?: boolean;
+}
+
+/** A wait for a place on a local model (#1584): the step, provider and model, and since when (ISO time). */
+export interface ModelWaitState {
+  step: string;
+  provider: string;
+  target: string;
+  since: string;
 }
 
 export interface RunSummary {
@@ -246,6 +256,8 @@ export interface RunSummary {
   pid?: number;
   /** When the top-level step in `state.next` started; only while that step runs. */
   stepStartedAt?: string;
+  /** Set only while an agent step waits for a place on a local model (#1584); with parallel waits, the oldest one. */
+  modelWait?: ModelWaitState;
   /** Who started the run, e.g. "ui", "cli" or "watcher <id> issue #7". Absent on runs of older versions. */
   source?: string;
   /** The id of the account that started the run. Absent for runs of watchers, the CLI and older versions. */

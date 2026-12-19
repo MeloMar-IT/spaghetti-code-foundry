@@ -225,6 +225,7 @@ export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bo
     if (s.status !== "running" || ownerState(s, mtimeMs, bootMs, o.ownPidDead === true) === "live") return undefined;
     const next: Record<string, unknown> = { ...s, status: "failed", reason: RESTART_INTERRUPTED, finishedAt: s.finishedAt ?? new Date(Math.round(mtimeMs)).toISOString() };
     delete next.stepStartedAt;
+    delete next.modelWait;
     delete next.waiting;
     return next;
   };

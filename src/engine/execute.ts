@@ -164,6 +164,8 @@ export interface Engine {
   depsFailed?: string;
   /** The top-level claude or shell step that runs now and may go on in the run container through a restart of the server (#1467). */
   keptStepId?: string;
+  /** The provider whose local-model place the running try holds (#1584), so a restart can keep it for the step. */
+  heldPlace?: string;
 }
 
 export interface ApprovalDecision {
