@@ -1,6 +1,7 @@
 // The coder and the reviewer, picked from lists (#1389): `roles.coder` and `roles.reviewer` on the Models page, and
 // `roles.repositories["owner/name"]` in the repository view. The server sends the choices with their readiness
 // (installed, signed in, reachable) and refuses one that is not ready; no model is typed here, the controls are <select>s.
+// An API choice (`via: "api"`) is offered to the reviewer only and shows the server's note on where the code is sent.
 import { api } from "./api.js";
 import { h, markInvalid, mount, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
@@ -20,7 +21,7 @@ export const STATE_TEXT = {
 export const sameAgentText = (agent) => `Coder and reviewer are both ${agent === "claude" ? "Claude" : "Codex"}: the review is less independent.`;
 
 const ROLES = [["coder", "Main coder"], ["reviewer", "Reviewer"]];
-const stateOf = (c) => STATE_TEXT[c.state] ?? c.state;
+const stateOf = (c) => (c.via === "api" && c.state === "signed-out" ? "no API key" : STATE_TEXT[c.state] ?? c.state);
 
 /** The agent a spec runs on, as far as the list knows it. "" is the Foundry setting in a repository, else the default: Codex reviews, the coder follows the flow (unknown). */
 function agentOf(view, role, spec) {
@@ -36,6 +37,7 @@ function rolesForm(view, { save, readOnly, repo, redraw }) {
   const selects = {};
   const states = {};
   const alerts = {};
+  const notes = {};
   const warning = h("p", { class: "muted", role: "status" });
   const choiceOf = (role, spec) => (spec ? view.choices.find((c) => c.spec === spec) : view.defaults[role]);
 
@@ -46,6 +48,7 @@ function rolesForm(view, { save, readOnly, repo, redraw }) {
       const c = choiceOf(role, picked[role]);
       mount(states[role], c ? statusPill(c.ready ? "success" : c.state === "not-checked" ? "warning" : "danger", stateOf(c)) : null);
       mount(alerts[role], c && !c.ready ? h("small", { class: "status bad", role: "alert" }, c.detail) : null);
+      mount(notes[role], c?.note ? h("small", { class: "muted" }, c.note) : null);
     }
     const a = agentOf(view, "coder", picked.coder);
     warning.textContent = a && a === agentOf(view, "reviewer", picked.reviewer) ? sameAgentText(a) : "";
@@ -53,14 +56,16 @@ function rolesForm(view, { save, readOnly, repo, redraw }) {
 
   const field = (role, title) => {
     const current = own(role);
-    const options = [view.defaults[role], ...view.choices].map((c) =>
+    const offered = view.choices.filter((c) => role !== "coder" || c.via !== "api" || c.spec === current);
+    const options = [view.defaults[role], ...offered].map((c) =>
       h("option", { value: c.spec, ...(!c.ready && c.spec !== current ? { disabled: true } : {}) }, `${c.label} — ${stateOf(c)}`));
     const select = h("select", { name: role, disabled: readOnly || undefined, onChange: paint }, ...options);
     select.value = current;
     selects[role] = select;
     states[role] = h("span", { "data-role-state": role });
     alerts[role] = h("span");
-    return h("label", { class: "field" }, h("span", {}, title), select, states[role], alerts[role]);
+    notes[role] = h("span", { "data-role-note": role });
+    return h("label", { class: "field" }, h("span", {}, title), select, states[role], alerts[role], notes[role]);
   };
 
   const run = async (change, button) => {

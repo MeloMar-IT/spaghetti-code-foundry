@@ -3961,6 +3961,10 @@ still applies to the review.
 **Main coder** and **Reviewer**, so you do not type a model spec. Each entry shows whether its agent is
 installed, signed in and reachable. A choice that is not ready is shown as such and cannot be saved.
 Choosing the same agent for both roles saves, with a warning that the review is then less independent.
+The **Reviewer** list also offers **Claude API (no command-line tool)** and **OpenAI API (no command-line tool)**.
+Such a choice is ready only when its key is set on the server (see "Model specs" below); next to it the page
+says "API review, no repository search — the diff and requested files are sent to Anthropic" (or OpenAI).
+The **Main coder** list does not offer them, and an `api:` coder is refused.
 In a repository's run settings, a repository admin sees the same two lists, starting with the Foundry
 setting; **Use the Foundry setting** removes the repository's own roles. Only admins can change the
 roles; everyone else gets a refusal.

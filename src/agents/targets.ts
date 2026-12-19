@@ -103,6 +103,13 @@ function apiTarget(spec: ModelSpec, config: Config): Target {
   return { agent, providerName: name, provider, model, free: false, label: `api:${name}:${model}`, via: "api" };
 }
 
+const API_PROVIDER_NAMES: Record<string, string> = { anthropic: "Anthropic", openai: "OpenAI" };
+
+/** The name of a provider as a person reads it: "Anthropic", "OpenAI", else the name in config.yaml. */
+export function apiProviderName(providerName: string): string {
+  return Object.hasOwn(API_PROVIDER_NAMES, providerName) ? API_PROVIDER_NAMES[providerName]! : providerName;
+}
+
 /** The variable of the server's environment that holds the key of an `api:` target. */
 export function apiKeyVariable(t: Pick<Target, "provider">): string {
   return t.provider.api_key_env ?? (t.provider.kind === "openai" ? "OPENAI_API_KEY" : "ANTHROPIC_API_KEY");

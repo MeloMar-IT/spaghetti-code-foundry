@@ -744,6 +744,19 @@ The agent could have written anything into the two shared folders, so before the
 
 **What the server does with the workspace (#1472).** With `containers.runs: on`, the repository broker does not open the workspace's `.git` for `branch`, `status`, `commit` or `push`: the container runs those git calls. A push comes as a `git bundle` of `HEAD` that the container writes to its results folder. The server copies it without following links (a link, a non-file, a file with more than one link, or one over 2 GiB is refused), verifies it and fetches it into a fresh bare repository the server makes in the run's own folder, then pushes from there with the run's token. So a `.git/config` the agent wrote (`core.fsmonitor`, `core.hooksPath`, a filter, a global or system setting) is never run by the server on this path, and the `unsafeGitSettings` check is not used. The pre-push secret scan and the protected-branch rule still run. A container run cannot clone or fetch through the broker, so it has no server-side checkout to read. Not checked with a real Docker Engine: a person must confirm on Docker Desktop for macOS that the server can read and remove the bundle the container writes, since the file's owner may differ.
 
+## API reviewer (#1629)
+
+An admin can make the reviewer an `api:` model (`api:anthropic:<model>`, `api:openai:<model>`, or the
+provider's default model), which is one read-only call through the provider's API with no Claude Code or Codex.
+Parts 1 and 2 of #1395 (#1627, #1628) built it; this section is the threat model for the choice on the Models
+page and in a repository's roles (`src/server/api-agent-roles.ts`, `ui/agent-roles.js`).
+
+- **Opt-in, per role, off by default.** The reviewer is Codex unless an admin picks an API choice for `reviewer`, globally or for one repository. The coder is never an API model: `roles.coder: api:…` is refused with a 400 (`src/config.ts`, `API_CODER_REFUSED`), in `config.yaml`, on the Models page and in a repository's roles. A choice that has no key on the server is shown as not ready and cannot be saved.
+- **Code goes to the provider.** The diff and the files the review asks to read are sent to the provider. The page shows that next to the choice ("API review, no repository search — the diff and requested files are sent to …"), and the run log says the same. The review has no repository search; its only tools are `read_file` and `list_files`, which answer only for paths on the caller's allow-list, relative to the workspace, and never write a file or start a process (`src/steps/api-tools.ts`). Code that must not leave the machine needs a local model or no API reviewer.
+- **The key is only in the server process.** The key is read from the server's environment (the provider's `api_key_env`, else `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) in `src/agents/api-step.ts`. It is not in `config.yaml`, not in an API answer, not in a log line, and not passed to an agent's environment. A run in a run container, or in a run with an assigned AI account, refuses the API reviewer, so the server's key is never used for a run that a container or a user's account should hold.
+- **Model output is untrusted.** The review text is data: it is written to the step's log and kept as the step's output, and no step runs it or passes it to a shell. The model has no shell tool.
+- **Not protected against.** The provider sees everything in the review's context, and the provider's own retention applies. A key that is leaked from the server's environment (for example by an admin's own shell) is not made safer by this choice.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the
