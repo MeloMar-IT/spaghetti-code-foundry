@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { compareModels } from "../src/analyst/compare.js";
 import { createUser } from "../src/auth/users.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -252,6 +253,9 @@ describe("a restart while a step runs on the else model of its routing rule (#15
     expect(resumed?.agent).toMatch(/^codex:openai/);
     expect(resumed).toMatchObject({ ok: true, switched: { to: "codex:openai", why: "gave no verdict line" } });
     expect(resumed?.output).toMatch(/^VERDICT: OK/); // read by the Codex parser
+    // two records, one switch: the comparison per model counts one visit (#1585)
+    expect([interrupted?.continuesSwitch, resumed?.continuesSwitch]).toEqual([undefined, true]);
+    expect(compareModels([done], { since: "2000-01-01T00:00:00.000Z", now: new Date() }).rows).toMatchObject([{ ran: 1, elseTookOver: { count: 1, of: 1 } }]);
     expect(resumed?.earlierCostUsd).toBeUndefined();
     expect(done.totalCostUsd).toBeCloseTo(0.01 + (interrupted?.costUsd ?? 0) + (resumed?.costUsd ?? 0));
     expect(runJson().elseTry).toBeUndefined();
