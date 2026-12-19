@@ -4,7 +4,7 @@
 // `loginctl enable-linger` so it starts at boot and survives a logout). No root is needed to install or run it, the
 // unit cannot do more than the account can, and `scf service install` and the CLI are the same account. A system
 // unit with `User=` would need root for every install and update; it is not supported. Running as root is refused.
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,8 @@ import type { Platform } from "./index.js";
 export interface SystemdHost {
   /** `systemctl --user <args>`; returns stdout and throws on failure (the error has `status` and `stderr`). */
   systemctl(args: string[]): string;
+  /** Like `systemctl`, but the event loop stays free and `signal` ends it. Without it, `systemctl` is used. */
+  systemctlAsync?(args: string[], signal?: AbortSignal): Promise<string>;
   loginctl(args: string[]): string;
   unitDir: string;
   uid: number;
@@ -37,17 +39,29 @@ const stderrOf = (e: unknown) => {
 
 export function systemdHost(): SystemdHost {
   const uid = process.getuid?.() ?? 1000;
-  const run = (cmd: string, args: string[]) => {
+  const options = () => {
     const runtime = process.env.XDG_RUNTIME_DIR ?? `/run/user/${uid}`;
     const env = { ...process.env, XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS ?? `unix:path=${runtime}/bus` };
+    return { encoding: "utf8" as const, timeout: CALL_TIMEOUT_MS, killSignal: "SIGKILL" as const, env };
+  };
+  const named = <E>(e: E, cmd: string, args: string[], stderr: string): E => {
+    if (stderr && e instanceof Error) e.message = `${cmd} ${args.join(" ")}: ${stderr}`;
+    return e;
+  };
+  const run = (cmd: string, args: string[]) => {
     try {
-      return execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: CALL_TIMEOUT_MS, killSignal: "SIGKILL", env });
+      return execFileSync(cmd, args, { ...options(), stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
-      const text = stderrOf(e);
-      if (text && e instanceof Error) e.message = `${cmd} ${args.join(" ")}: ${text}`;
-      throw e;
+      throw named(e, cmd, args, stderrOf(e));
     }
   };
+  const runAsync = (cmd: string, args: string[], signal?: AbortSignal) =>
+    new Promise<string>((done, fail) => {
+      execFile(cmd, args, { ...options(), ...(signal ? { signal } : {}) }, (err, stdout, stderr) => {
+        if (err) fail(named(err, cmd, args, stderr.trim()));
+        else done(stdout);
+      });
+    });
   let user = String(uid);
   try {
     user = userInfo().username;
@@ -56,6 +70,7 @@ export function systemdHost(): SystemdHost {
   }
   return {
     systemctl: (args) => run("systemctl", ["--user", ...args]),
+    systemctlAsync: (args, signal) => runAsync("systemctl", ["--user", ...args], signal),
     loginctl: (args) => run("loginctl", args),
     unitDir: join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "systemd", "user"),
     uid,
@@ -325,6 +340,18 @@ WantedBy=default.target
   const p = settle(h, o.unit);
   if (p.ActiveState !== "active") throw new Error(`the unit ${o.unit} is ${p.ActiveState}/${p.SubState}; see ${o.logFile}`);
   return `installed ${unitPath(h, o.unit)}\n  log: ${o.logFile}${warn}`;
+}
+
+/** The unit file of this daemon is there. */
+export function daemonInstalled(unit: string, h: SystemdHost = systemdHost()): boolean {
+  return existsSync(unitPath(h, unit));
+}
+
+/** Starts an installed daemon; the unit file is not touched. */
+export async function startDaemon(unit: string, h: SystemdHost = systemdHost(), signal?: AbortSignal): Promise<void> {
+  requireAccount(h);
+  if (h.systemctlAsync) await h.systemctlAsync(["start", unit], signal);
+  else h.systemctl(["start", unit]);
 }
 
 export function uninstallDaemon(unit: string, h: SystemdHost = systemdHost()): string {

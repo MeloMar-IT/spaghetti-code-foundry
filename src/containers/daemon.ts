@@ -72,3 +72,27 @@ export function uninstallContainersDaemon(host: ServiceHost = macHost(), pause?:
   host.removeFile(path);
   return "the container service was removed";
 }
+
+/** The login agent or user unit of the container service is there. Never throws; false on other systems. */
+export function containersDaemonInstalled(host: ServiceHost = macHost()): boolean {
+  try {
+    const setup = setupOf(host.platform);
+    if (setup === "linux") return systemd.daemonInstalled(CONTAINERS_UNIT, host.systemd);
+    return setup === "macos" && existsSync(join(host.agentsDir, `${CONTAINERS_LABEL}.plist`));
+  } catch {
+    return false;
+  }
+}
+
+/** Starts the installed container service without blocking. Returns the command it ran; throws when that failed. */
+export async function startContainersDaemon(host: ServiceHost = macHost(), signal?: AbortSignal): Promise<string> {
+  if (setupOf(host.platform) === "linux") {
+    await systemd.startDaemon(CONTAINERS_UNIT, host.systemd, signal);
+    return `systemctl --user start ${CONTAINERS_UNIT}`;
+  }
+  requirePart(host.platform, "services", "the Foundry starts the container service on macOS (launchd) and Linux (systemd) only");
+  const args = ["kickstart", `${host.domain}/${CONTAINERS_LABEL}`];
+  if (host.launchctlAsync) await host.launchctlAsync(args, signal);
+  else host.launchctl(args);
+  return `launchctl ${args.join(" ")}`;
+}
