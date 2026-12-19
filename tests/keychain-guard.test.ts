@@ -234,6 +234,31 @@ describe("security()", () => {
     process.env.SCF_SECURITY_BIN = bin;
     expect(caught(() => security(["dump-keychain"], undefined, { timeoutMs: 100 })).message).toContain("ETIMEDOUT");
   });
+
+  it.skipIf(process.platform === "win32")("kills a tool that ignores SIGTERM", () => {
+    const bin = join(dir, "security");
+    const pidFile = join(dir, "pid");
+    writeFileSync(bin, `#!/bin/sh\ntrap '' TERM\necho $$ > "${pidFile}"\nexec sleep 30\n`, { mode: 0o755 });
+    allowToolBin(bin);
+    process.env.SCF_SECURITY_BIN = bin;
+    let pid = 0;
+    try {
+      const start = Date.now();
+      // long enough for the shell to set its trap on a busy machine, and far below the sleep
+      expect(caught(() => security(["fake-hang"], undefined, { timeoutMs: 2000 })).message).toContain("ETIMEDOUT");
+      expect(Date.now() - start).toBeLessThan(15_000);
+      pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
+      expect(() => process.kill(pid, 0)).toThrow("ESRCH");
+    } finally {
+      if (pid > 0) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    }
+  });
 });
 
 describe("securityAsync()", () => {
