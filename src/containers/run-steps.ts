@@ -1,6 +1,6 @@
 import { inContainer } from "../platform/setup.js";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "../config.js";
@@ -224,9 +224,23 @@ export interface StartDeps {
 
 const box = (runDir: string): string => join(runDir, "container");
 
+// `container` goes last: a removal that stops halfway leaves the folder every version looks for (#1624)
 function removeBox(runDir: string): void {
-  rmSync(box(runDir), { recursive: true, force: true }); // does not follow links
-  rmSync(join(runDir, GITHUB_BOX), { recursive: true, force: true });
+  rmSync(join(runDir, GITHUB_BOX), { recursive: true, force: true }); // does not follow links
+  rmSync(box(runDir), { recursive: true, force: true });
+}
+
+/** Whether a run still has one of its exchange folders. */
+export function hasRunContainerFolder(runDir: string): boolean {
+  return existsSync(box(runDir)) || existsSync(join(runDir, GITHUB_BOX));
+}
+
+/**
+ * Removes the exchange folders of a run. Only for a container the service has confirmed is gone. A caller that must be
+ * sure checks `hasRunContainerFolder` and tries again.
+ */
+export function removeRunContainerFolder(runDir: string): void {
+  removeBox(runDir);
 }
 
 /** Asks the service to remove the container, and whether it is gone: `status` first, then `stop`. Never throws. */

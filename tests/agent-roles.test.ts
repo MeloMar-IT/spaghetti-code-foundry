@@ -1,8 +1,12 @@
+// test-budget: the run cases of this file start whole flows (runFlow) and the posted-plan and pull-request cases start git and
+// fake tools; the module load of the engine is most of the time. The role cases are unit tests of the resolver.
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { CODEX_CONTAINER_DEFAULT_MODEL } from "../src/agents/codex-model.js";
+import type { ReadinessFacts } from "../src/agents/readiness.js";
 import { agentName, needsClaudeSignIn, resolveTarget, roleSpecs, runRoles } from "../src/agents/targets.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { stepEnv, type Scope, type StepEnvEngine } from "../src/engine/execute.js";
@@ -10,6 +14,8 @@ import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { ClaudeStep, Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
+import { applyRolesChange, parseRolesBody, roleChoices, rolesView } from "../src/server/api-agent-roles.js";
+import { HttpError } from "../src/server/http.js";
 
 const FAKE_CLAUDE = resolve("tests/fixtures/fake-claude.mjs");
 const FAKE_CODEX = resolve("tests/fixtures/fake-codex.mjs");
@@ -19,6 +25,15 @@ const builtin = (name: string): Flow => parseFlow(readFileSync(`flows/${name}.ya
 const claudeSteps = (flow: Flow) => flow.steps.filter((s): s is ClaudeStep => s.type === "claude");
 const target = (flow: Flow, id: string, config: Config, roles?: Record<string, string>) =>
   resolveTarget(claudeSteps(flow).find((s) => s.id === id)!, flow, config, 1, roles).label;
+
+/** The resolver of a version without roles: it does not read `agent_role`, on the step or in the defaults. */
+const previousTarget = (flow: Flow, id: string, config: Config) => {
+  const { agent_role: _d, ...defaults } = flow.defaults;
+  const found = claudeSteps(flow).find((s) => s.id === id);
+  if (!found) throw new Error(`no step ${id}`);
+  const { agent_role: _s, ...step } = found;
+  return resolveTarget(step, { ...flow, defaults }, config, 1, {}).label;
+};
 
 const CODING = ["issue-gitflow", "issue-code-daily", "issue-plan"];
 const OPUS = "claude:anthropic:claude-opus-5-5";
@@ -102,6 +117,28 @@ describe("roles", () => {
     expect(needsClaudeSignIn(advisory, cfg(), ".", undefined, undefined, undefined, { reviewer: "sonnet" })).toBe(false);
     const plain = flowOf("agent_role: reviewer");
     expect(needsClaudeSignIn(plain, cfg(), ".", undefined, undefined, undefined, { reviewer: "sonnet" })).toBe(true);
+  });
+
+  it("resolves an api: reviewer to a call through the provider's API (#1628)", () => {
+    const flow = flowOf("agent_role: reviewer");
+    const own = (spec: string, over: Record<string, unknown> = {}) => resolveTarget(flow.steps[0] as ClaudeStep, flow, cfg({ roles: { reviewer: spec }, ...over }), 1);
+    expect(own("api:anthropic:m")).toMatchObject({ label: "api:anthropic:m", via: "api", agent: "claude" });
+    expect(own("api:openai:gpt-5")).toMatchObject({ label: "api:openai:gpt-5", via: "api", agent: "codex" });
+    expect(own("api:openai", { providers: { openai: { kind: "openai", default_model: "d" } } }).label).toBe("api:openai:d");
+    expect(own("api:mine:m", { providers: { mine: { kind: "anthropic" } } }).label).toBe("api:mine:m");
+    expect(() => own("api:anthropic")).toThrow(/name a model/);
+    expect(() => own("api:ollama:x")).toThrow(/anthropic or openai/);
+    expect(() => own("api:nope:x")).toThrow(/known provider/);
+    // a rule for an agent leaves it alone; a rule without one still wins
+    expect(own("api:anthropic:m", { router: { rules: [{ agent: "claude", model: "sonnet" }] } }).label).toBe("api:anthropic:m");
+    expect(own("api:anthropic:m", { router: { rules: [{ model: "sonnet" }] } }).label).toBe("claude:anthropic:sonnet");
+  });
+
+  it("needs no Claude sign-in for an api: reviewer, and refuses an api: coder", () => {
+    expect(needsClaudeSignIn(flowOf("agent_role: reviewer"), cfg(), ".", undefined, undefined, undefined, { reviewer: "api:anthropic:m" })).toBe(false);
+    expect(() => cfg({ roles: { coder: "api:openai:gpt-5" } })).toThrow(/writing code through the API/);
+    expect(() => cfg({ roles: { repositories: { "acme/app": { coder: "api:openai:gpt-5" } } } })).toThrow(/writing code through the API/);
+    expect(cfg({ roles: { reviewer: "api:openai:gpt-5" } }).roles.reviewer).toBe("api:openai:gpt-5");
   });
 
   it("reads old runs as nothing set, and names the agent of a label", () => {
@@ -292,10 +329,20 @@ describe("a run", () => {
     const waiting = await start(review("one", "SAY one") + "  - { id: ok, type: approval, message: go }\n" + review("two", "SAY two"), cfg({ roles: { reviewer: "codex" } }));
     expect(waiting.status).toBe("waiting");
     expect(waiting.roles).toEqual({ reviewer: "codex" });
+    // #1422: a version without roles reads run.json as it is, and must find the reviewer of the pending step there
+    const saved = JSON.parse(readFileSync(join(waiting.runDir, "run.json"), "utf8")) as { flowDef: Flow; rolePins: unknown };
+    expect(saved.rolePins).toContainEqual({ step: "two", field: "model", value: "codex" });
+    expect(previousTarget(saved.flowDef, "two", cfg())).toBe("codex:openai");
+    const two = claudeSteps(waiting.flowDef).find((s) => s.id === "two");
+    expect(two).toBeDefined();
+    expect(two).not.toHaveProperty("model");
     const done = await resumeRun({ runId: waiting.runId, runsDir: join(dir, "runs"), config: cfg({ roles: { reviewer: "sonnet" } }), decision: { approved: true } });
     expect(done.status).toBe("succeeded");
     expect(done.roles).toEqual({ reviewer: "codex" });
     expect(done.history.at(-1)!.agent).toMatch(/^codex/);
+    const doneTwo = claudeSteps(done.flowDef).find((s) => s.id === "two");
+    expect(doneTwo).toBeDefined();
+    expect(doneTwo).not.toHaveProperty("model");
   });
 
   const advisory = review("one", "CLAUDE_SIGNED_OUT",", skip_if_signed_out: true, on_failure: after") + "  - { id: after, type: shell, run: 'echo went on', jump_only: true }\n";
@@ -320,5 +367,89 @@ describe("a run", () => {
     } finally {
       process.env.FACTORY_CLAUDE_BIN = FAKE_CLAUDE;
     }
+  });
+});
+
+describe("API reviewer choices", () => {
+  const KEY = "TEST_ROLES_API_KEY";
+  const NOTE = "API review, no repository search — the diff and requested files are sent to";
+  const REFUSED = "coder: writing code through the API is not supported: use api: for the reviewer only";
+  const provider = { anthropic: { kind: "anthropic", api_key_env: KEY }, openai: { kind: "openai", api_key_env: KEY } };
+  const api = (over: Record<string, unknown> = {}) => cfg({ providers: provider, ...over });
+  const facts: ReadinessFacts = {
+    setup: { items: (["claude", "claude-sign-in", "codex", "codex-sign-in"] as const).map((id) => ({ id, state: "ok" as const })) },
+    providers: [],
+  };
+  const text = `providers:\n  anthropic: {kind: anthropic, api_key_env: ${KEY}}\n`;
+  const apiChoices = (config: Config) => roleChoices(config, facts).filter((c) => c.via === "api");
+  const thrown = (fn: () => unknown): HttpError => {
+    try {
+      fn();
+    } catch (e) {
+      if (e instanceof HttpError) return e;
+      throw e;
+    }
+    throw new Error("nothing was thrown");
+  };
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("offers one choice per built-in provider, with its label and note", () => {
+    vi.stubEnv(KEY, "not-a-real-key");
+    expect(apiChoices(api())).toMatchObject([
+      { spec: "api:anthropic:claude-sonnet-5-5", label: "Claude API: claude-sonnet-5-5 (no command-line tool)", via: "api", note: `${NOTE} Anthropic`, ready: true },
+      { spec: `api:openai:${CODEX_CONTAINER_DEFAULT_MODEL}`, label: `OpenAI API: ${CODEX_CONTAINER_DEFAULT_MODEL} (no command-line tool)`, via: "api", note: `${NOTE} OpenAI`, ready: true },
+    ]);
+    expect(roleChoices(api(), facts).find((c) => c.spec === "sonnet")).not.toHaveProperty("note");
+  });
+
+  it("takes the provider's default_model", () => {
+    const config = cfg({ providers: { openai: { kind: "openai", default_model: "m1" } } });
+    expect(apiChoices(config).map((c) => c.spec)).toContain("api:openai:m1");
+  });
+
+  it("leaves a choice out when the provider of that name is of another kind", () => {
+    const config = cfg({ providers: { anthropic: { kind: "ollama" } } });
+    expect(apiChoices(config).map((c) => c.spec)).toEqual([`api:openai:${CODEX_CONTAINER_DEFAULT_MODEL}`]);
+  });
+
+  it.each(["", "   "])("is not ready with the key set to %j", (value) => {
+    vi.stubEnv(KEY, value);
+    const choices = apiChoices(api());
+    expect(choices).toHaveLength(2);
+    for (const c of choices) expect(c).toMatchObject({ ready: false, state: "signed-out", detail: `set ${KEY} and restart the server` });
+  });
+
+  it("lists a spec set by hand with its note", () => {
+    const spec = "api:anthropic:claude-opus-5-5";
+    const view = rolesView(api({ roles: { reviewer: spec } }), facts);
+    expect(view.choices.find((c) => c.spec === spec)).toMatchObject({ label: "Claude API: claude-opus-5-5 (no command-line tool) (set by hand)", note: `${NOTE} Anthropic` });
+  });
+
+  it("marks a repository's default entry when the Foundry reviewer is an API one", () => {
+    const { defaults } = rolesView(api({ roles: { reviewer: "api:openai:x" } }), facts, "o/a");
+    expect(defaults.reviewer).toMatchObject({ label: "Foundry setting: OpenAI API: x (no command-line tool)", via: "api", note: `${NOTE} OpenAI` });
+    expect(defaults.coder).not.toHaveProperty("via");
+  });
+
+  it("refuses an api: coder in the body and accepts an api: reviewer", () => {
+    const e = thrown(() => parseRolesBody({ coder: " api:openai:gpt-5 " }));
+    expect(e).toMatchObject({ status: 400, message: REFUSED, extra: { issues: [{ path: "coder" }] } });
+    expect(parseRolesBody({ reviewer: "api:openai:gpt-5", coder: "sonnet" })).toEqual({ reviewer: "api:openai:gpt-5", coder: "sonnet" });
+  });
+
+  it.each([undefined, "o/a"])("refuses an api: coder in a change (repository %s)", (repository) => {
+    const e = thrown(() => applyRolesChange({ text, change: { coder: "api:openai:gpt-5" }, repository, facts }));
+    expect(e).toMatchObject({ status: 400, message: REFUSED, extra: { issues: [{ path: "coder" }] } });
+  });
+
+  it("saves an api: reviewer only with the key set", () => {
+    const change = { reviewer: "api:anthropic:claude-sonnet-5-5" };
+    vi.stubEnv(KEY, "");
+    expect(thrown(() => applyRolesChange({ text, change, facts })).status).toBe(400);
+    vi.stubEnv(KEY, "not-a-real-key");
+    expect(applyRolesChange({ text, change, facts }).config.roles.reviewer).toBe(change.reviewer);
   });
 });

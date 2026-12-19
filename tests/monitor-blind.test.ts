@@ -246,6 +246,7 @@ describe("a Monitor check", () => {
   });
   afterEach(() => gh.restore());
 
+  // A stand-in; the real Scheduler → safeRestartFor → Monitor wiring is tested in tests/queue-stall-drain.test.ts.
   const scheduler = (pending: object[], lastStart?: string) => ({
     briefs: () => [], get: () => undefined,
     queue: () => ({ pending, active: [], concurrency: 2 }) as never,

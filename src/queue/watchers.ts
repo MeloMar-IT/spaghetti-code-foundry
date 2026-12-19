@@ -33,7 +33,7 @@ import { StatusComments, statusFile } from "./status-comment.js";
 import { ensureInstall } from "../data/install.js";
 import { factoryHome } from "../flow/load.js";
 import type { DiskInput } from "../disk.js";
-import { Watcher, type WatcherStatus } from "./watcher.js";
+import { Watcher, type LabelCorrection, type WatcherStatus } from "./watcher.js";
 import { investigateFinding } from "../monitor/investigate.js";
 
 /** The monitor waits at most this long for the budget of one repository. */
@@ -74,6 +74,8 @@ export interface WatcherManagerOptions {
   ghIdentity?: (repoId: string) => RepoGhIdentity;
   /** The error budget of a repository (#1032); without it, or without an answer, the normal order holds. */
   reliabilityBudget?: (repo: string, signal?: AbortSignal) => Promise<RepoBudget | undefined>;
+  /** Is the run container service answering again (asked fresh)? Passed to every watcher (#1600). */
+  containersUp?: () => Promise<boolean>;
   /** Told of the incidents the monitor recorded in a check, once each: the urgent alerts (#1035). */
   onIncidents?: (fresh: Incident[]) => void;
 }
@@ -237,6 +239,7 @@ export class WatcherManager {
         scheduler: this.o.scheduler,
         runsDir: this.o.runsDir,
         repo: this.o.repo,
+        containersUp: this.o.containersUp,
         dailyBudget: () => (this.o.config().cost_limits ? this.o.config().daily_budget_usd : undefined),
         areaWait: this.o.areaWait,
         log: this.o.log,
@@ -511,6 +514,12 @@ export class WatcherManager {
     }, delayMs);
     t.unref?.();
     this.kickTimers.set(githubRepo, t);
+  }
+
+  /** The label correction of self-healing, by the running watcher `id` (see `Watcher.correctStatusLabel`). */
+  async correctStatusLabel(id: string, issue: number, runId: string, o: { may: () => boolean; dryRun?: boolean }): Promise<LabelCorrection> {
+    const r = this.running.get(id);
+    return r ? r.watcher.correctStatusLabel(issue, runId, o) : "refused";
   }
 
   async runNow(id: string) {

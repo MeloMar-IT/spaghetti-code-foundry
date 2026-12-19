@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { namedWordIn, type Names } from "./clean.js";
-import type { Finding, StoryAttempt } from "./findings.js";
+import type { EarlierStory, Finding, StoryAttempt } from "./findings.js";
 import { MAX_TRIES } from "./fix.js";
 import { plain } from "./story.js";
 
@@ -19,6 +19,8 @@ export const MAX_CHANGED = 10;
 const MAX_LINE = 200;
 const SAFE_PATH = /^[\w@+.-]+(?:\/[\w@+.-]+)*$/;
 const COMMIT = /^[0-9a-f]{40}$/;
+/** One record of `git diff --numstat -z --no-renames`: added, deleted, path. */
+const NUMSTAT = /^(?:\d+|-)\t(?:\d+|-)\t([^\t\n]+)$/;
 const NO_RECORD = "no record of what it tried";
 
 export interface Attempt {
@@ -66,6 +68,100 @@ export function attemptsOf(f: Pick<Finding, "earlier" | "report">, target: strin
     ...(s.clockAt && s.clockWhy ? { clockWhy: s.clockWhy } : {}),
     ...(s.seenAfter ? { cameBack: s.seenAfter } : {}),
   }));
+}
+
+/** A story in the target whose fix commit is known and whose changed files are not read yet. */
+const unreadFix = (s: { repo: string; fixCommit?: string; changed?: string[]; muted?: boolean }, target: string): boolean =>
+  !!s.fixCommit && !s.changed && !s.muted && same(s.repo, target);
+
+/** The fix commits a finding holds (its story and its earlier ones), and those whose files are still to be read in the target (#1430). */
+export function fixCommitsOf(f: Pick<Finding, "report" | "earlier">, target: string): { held: string[]; unread: string[] } {
+  const held = new Set<string>();
+  const unread = new Set<string>();
+  for (const s of [...(f.report ? [f.report] : []), ...(f.earlier ?? [])]) {
+    if (!s.fixCommit) continue;
+    held.add(s.fixCommit);
+    if (unreadFix(s, target)) unread.add(s.fixCommit);
+  }
+  return { held: [...held], unread: [...unread] };
+}
+
+/**
+ * Sets `changed` on the story and the earlier stories whose fix commit was read now. A finding with nothing to set is the same
+ * object, and so is an earlier story that did not change.
+ */
+export function withChanged(findings: Finding[], files: ReadonlyMap<string, string[]>, target: string): Finding[] {
+  const filled = <T extends { repo: string; fixCommit?: string; changed?: string[]; muted?: boolean }>(s: T): T => {
+    const list = s.fixCommit && unreadFix(s, target) ? files.get(s.fixCommit) : undefined;
+    return list ? { ...s, changed: list } : s;
+  };
+  return findings.map((f) => {
+    const report = f.report && filled(f.report);
+    const earlier = f.earlier?.map((e) => filled(e));
+    const sameEarlier = !earlier || earlier.every((e, i) => e === f.earlier?.[i]);
+    if (report === f.report && sameEarlier) return f;
+    return { ...f, ...(report ? { report } : {}), ...(earlier ? { earlier } : {}) };
+  });
+}
+
+/**
+ * The closed earlier stories in the target with neither a fix commit nor the changed files (#1616): an older version dropped
+ * `fixCommit` when it saved the findings before the files were read.
+ */
+export function lostFixCommits(earlier: readonly EarlierStory[], target: string): EarlierStory[] {
+  return earlier.filter((e) => same(e.repo, target) && !!e.closedAt && !e.fixCommit && e.changed === undefined);
+}
+
+/** Options of recoverEarlierCommits: the read cap per check, and how often to yield to other work. */
+export interface RecoverOptions {
+  limit: number;
+  yieldEvery: number;
+  pause: () => Promise<void>;
+}
+
+/**
+ * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616). For each lost story, the first of its
+ * candidate run folders (newest first, already without "none") is read with `load`; a story shared by findings is read once.
+ * At most `limit` runs are read per call. Returns the findings with the recovered commits set.
+ */
+export async function recoverEarlierCommits(
+  findings: Finding[],
+  target: string,
+  candidates: (e: EarlierStory) => readonly string[],
+  load: (dirName: string) => string | undefined,
+  opts: RecoverOptions,
+): Promise<Finding[]> {
+  const commits = new Map<number, string>();
+  const seen = new Set<number>();
+  let loads = 0;
+  for (const e of findings.flatMap((f) => lostFixCommits(f.earlier ?? [], target))) {
+    if (loads >= opts.limit) break;
+    if (seen.has(e.issue)) continue;
+    seen.add(e.issue);
+    const dirName = candidates(e)[0];
+    if (dirName === undefined) continue;
+    if (loads > 0 && loads % opts.yieldEvery === 0) await opts.pause();
+    loads++;
+    const commit = load(dirName);
+    if (commit) commits.set(e.issue, commit);
+  }
+  return commits.size ? findings.map((f) => withEarlierCommits(f, commits, target)) : findings;
+}
+
+/**
+ * Sets the recovered fix commit (by issue number) on the earlier stories that lost it. A finding with nothing to set is the
+ * same object, and so is an earlier story that did not change.
+ */
+export function withEarlierCommits(f: Finding, commits: ReadonlyMap<number, string>, target: string): Finding {
+  const lost = new Set(lostFixCommits(f.earlier ?? [], target));
+  let changed = false;
+  const earlier = f.earlier?.map((e) => {
+    const commit = lost.has(e) ? commits.get(e.issue) : undefined;
+    if (!commit || !COMMIT.test(commit)) return e;
+    changed = true;
+    return { ...e, fixCommit: commit };
+  });
+  return changed ? { ...f, earlier } : f;
 }
 
 const CLOCK_TEXT: Record<string, string> = {
@@ -149,20 +245,21 @@ export type GitRunner = (args: string[]) => Promise<string>;
 
 /**
  * The files a fix commit changed (first parent), at most 10 bare paths. Undefined when it cannot be read (not a 40-digit
- * commit, git failed or timed out): it is tried again later. An empty change is `[]`. No shell, no input but the checked commit.
+ * commit, git failed or timed out): it is tried again later. An empty change is `[]`. A renamed file is listed with its old and
+ * its new path (no rename detection). No shell, no input but the checked commit.
  */
 export async function changedFiles(commit: string, dir: string, runner?: GitRunner): Promise<string[] | undefined> {
   if (!COMMIT.test(commit)) return undefined;
   const git: GitRunner = runner ?? (async (args) => (await run("git", ["-C", dir, ...args], { timeout: 10_000, maxBuffer: 1_000_000 })).stdout);
   let out: string;
   try {
-    out = await git(["diff", "--numstat", `${commit}^1`, commit]);
+    out = await git(["diff", "--numstat", "-z", "--no-renames", `${commit}^1`, commit]);
   } catch {
     return undefined;
   }
   const files: string[] = [];
-  for (const line of out.split("\n")) {
-    const path = line.split("\t")[2];
+  for (const record of out.split("\0")) {
+    const path = NUMSTAT.exec(record)?.[1];
     if (path === undefined || path.length > 200 || !SAFE_PATH.test(path) || path.split("/").includes("..")) continue;
     if (files.length < MAX_CHANGED) files.push(path);
   }

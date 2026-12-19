@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { causeOf, fixNoteFor, joinStory, openSiblings, storyMarkerKey, storyMates } from "../src/monitor/cause.js";
+import type { RestIssue } from "../src/github.js";
+import { causeHash, causeHashIn, causeMarkerFor, causeOf, fixNoteFor, joinStory, openSiblings, recoveredCause, storyMarkerKey, storyMates } from "../src/monitor/cause.js";
+import { adoptIssue } from "../src/monitor/report.js";
+import { markerFor } from "../src/monitor/story.js";
 import type { Evidence, Finding, StoryRef } from "../src/monitor/findings.js";
 import { checkFixes, forgetFix } from "../src/monitor/fix.js";
 import { describeEntry, reachesActivity, type LogEntry } from "../src/monitor/guard.js";
@@ -130,5 +133,48 @@ describe("the log line of a shared story", () => {
     expect(reachesActivity({ ...e, by: "cli" })).toBe(true);
     expect(reachesActivity({ event: "story-made", by: "cli" })).toBe(false);
     expect(reachesActivity({ event: "story-skipped" })).toBe(true);
+  });
+});
+
+describe("the cause kept in the story text (#1407)", () => {
+  const moved = (over: Partial<Finding> = {}) => finding("a", { evidence: evidence({ lines: ["a newer error"] }), ...over });
+  const text = (cause?: string) => ["text\n", ...(cause ? [causeMarkerFor(cause)] : []), markerFor("same-step-failing|a")].join("\n");
+  const issue = (body: string) => ({ number: 101, state: "open", state_reason: null, title: "A story", html_url: "u", created_at: ago(48), closed_at: null, body, labels: [] }) as unknown as RestIssue;
+  const otherB = () => moved({ detector: "unexplained-failure", fingerprint: "unexplained-failure|b" });
+
+  it("is a short stable hash that can be read back", () => {
+    expect(causeHash(CAUSE)).toMatch(/^[0-9a-f]{16}$/);
+    expect(causeHash(CAUSE)).not.toBe(causeHash(`${CAUSE}!`));
+    expect(causeHashIn(causeMarkerFor(CAUSE))).toBe(causeHash(CAUSE));
+    expect([undefined, null, "<!-- claude-factory monitor-cause=xyz -->"].map((b) => causeHashIn(b))).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("recovers a cause only when it is proven", () => {
+    expect(recoveredCause(finding("a"), text(CAUSE))).toBe(CAUSE);
+    expect(recoveredCause(moved(), text(CAUSE))).toBeUndefined();
+    expect(recoveredCause(finding("a"), text())).toBeUndefined();
+    expect(recoveredCause(finding("a", { detector: "unexplained-failure" }), text())).toBe(CAUSE);
+    expect(recoveredCause(finding("a", { detector: "restart-loop" }), text(CAUSE))).toBeUndefined();
+  });
+
+  it("gives a story taken up after the error changed no cause, so the new error does not join it", () => {
+    const f = moved();
+    adoptIssue(f, issue(text(CAUSE)), TARGET, NOW.toISOString());
+    expect(f.report).toMatchObject({ issue: 101 });
+    expect(f.report!.cause).toBeUndefined();
+    expect(openSiblings(otherB(), [f, otherB()], TARGET)).toEqual([]);
+  });
+
+  it("gives a story taken up with the same error its cause, so findings of it join", () => {
+    const f = finding("a");
+    adoptIssue(f, issue(text(CAUSE)), TARGET, NOW.toISOString());
+    expect(f.report!.cause).toBe(CAUSE);
+    expect(openSiblings(finding("b"), [f], TARGET)).toEqual([f]);
+  });
+
+  it("keeps the stored cause of a story it knows", () => {
+    const f = moved({ report: story({ cause: CAUSE }) });
+    adoptIssue(f, issue(text()), TARGET, NOW.toISOString());
+    expect(f.report!.cause).toBe(CAUSE);
   });
 });

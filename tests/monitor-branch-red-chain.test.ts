@@ -71,6 +71,9 @@ describe("branch-red, from the state files to the saved finding", () => {
     expect(logs.filter((l) => l.includes("could not be read"))).toHaveLength(1);
 
     // The branch is green again and the file reads again: the finding ends at once (it was last seen over 24 hours ago).
+    // writeRed never writes over a damaged file: a person removes it
+    expect(() => writeRed(file("red-base.json"), "acme/app", "develop", red())).toThrow("not valid JSON");
+    rmSync(file("red-base.json"));
     writeRed(file("red-base.json"), "acme/app", "develop", red({ cleared: at(28 * HOUR) }));
     await m.tick(true);
     expect(logs.some((l) => l.includes("can be read again"))).toBe(true);
@@ -207,6 +210,48 @@ describe("branch-red, from the state files to the saved finding", () => {
     expect(fixBlocked()).toMatchObject([{ gone: false, streak: 0 }]);
     clock = new Date(clock.getTime() + 25 * HOUR);
     writeRed(file("red-base.json"), "acme/app", "develop", red());
+    await m.tick(true);
+    expect(fixBlocked()).toMatchObject([{ gone: true }]);
+    expect(mine()).toMatchObject([{ fingerprint: FP, gone: false }]);
+  });
+
+  it("red-fix-blocked: kept over a restart, the same finding and not a second one", async () => {
+    writeRed(file("red-base.json"), "acme/app", "develop", red({ problem: NO_STORY_AUTONOMY }));
+    await monitor().tick(true);
+    expect(fixBlocked()).toMatchObject([{ count: 1, gone: false }]);
+
+    clock = new Date(clock.getTime() + 5 * MIN);
+    await monitor().tick(true);
+    expect(fixBlocked()).toMatchObject([{ fingerprint: "red-fix-blocked|acme/app|develop", count: 2, gone: false }]);
+  });
+
+  it("red-fix-blocked: kept while the file or the entry cannot be read, and ends once read without the reason while still red", async () => {
+    writeRed(file("red-base.json"), "acme/app", "develop", red({ problem: NO_STORY_AUTONOMY }));
+    const m = monitor();
+    await m.tick(true);
+    const kept = [{ gone: false, count: 1, lastSeen: at(45 * MIN) }];
+    expect(fixBlocked()).toMatchObject(kept);
+
+    writeFileSync(file("red-base.json"), "{broken");
+    for (const hours of [1, 26, 27]) {
+      clock = new Date(T0.getTime() + hours * HOUR);
+      await m.tick(true);
+      expect(m.status.lastError).toBeUndefined();
+      expect(fixBlocked(), `after ${hours} hours`).toMatchObject(kept);
+    }
+    expect(() => writeRed(file("red-base.json"), "acme/app", "develop", red())).toThrow("not valid JSON");
+    expect(readFileSync(file("red-base.json"), "utf8")).toBe("{broken");
+
+    // The file reads again, but the branch's entry is damaged.
+    rmSync(file("red-base.json"));
+    writeRed(file("red-base.json"), "acme/app", "develop", red({ problem: NO_STORY_AUTONOMY, failing: "a.B.c" as never }));
+    await m.tick(true);
+    expect(fixBlocked()).toMatchObject(kept);
+    expect(logs.filter((l) => l.includes("could not be read"))).toHaveLength(1);
+    expect(logs.some((l) => l.includes("can be read again"))).toBe(true);
+
+    writeRed(file("red-base.json"), "acme/app", "develop", red());
+    clock = new Date(T0.getTime() + 28 * HOUR);
     await m.tick(true);
     expect(fixBlocked()).toMatchObject([{ gone: true }]);
     expect(mine()).toMatchObject([{ fingerprint: FP, gone: false }]);

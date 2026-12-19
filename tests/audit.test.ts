@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -223,6 +223,32 @@ describe("openAppendLocked", () => {
       }),
     );
     expect(r).toMatchObject({ kind: "cannot-write" });
+  });
+
+  it("starts on a new line after a line that was cut off since the open", () => {
+    const path = join(home, "x.jsonl");
+    writeFileSync(path, "old\n");
+    withAuthLock(() => {
+      const f = openAppendLocked(path);
+      appendFileSync(path, "cut-"); // as a half-done write through another handle leaves it
+      f.append("new");
+      f.close();
+    });
+    expect(readFileSync(path, "utf8")).toBe("old\ncut-\nnew\n");
+  });
+
+  it("adds one break only when two open handles follow a cut-off line", () => {
+    const path = join(home, "x.jsonl");
+    withAuthLock(() => {
+      const a = openAppendLocked(path);
+      const b = openAppendLocked(path);
+      appendFileSync(path, "cut-");
+      a.append("first");
+      b.append("second");
+      a.close();
+      b.close();
+    });
+    expect(readFileSync(path, "utf8")).toBe("cut-\nfirst\nsecond\n");
   });
 
   it("writes a long line whole", () => {

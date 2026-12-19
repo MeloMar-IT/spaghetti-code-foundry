@@ -229,6 +229,17 @@ describe("the engine records it", () => {
     expect(unmarked.healing!.cases[1]).toMatchObject({ cause: "interrupted", rules: 1 });
   });
 
+  it("counts the retry after the container service came back as a fixed rule, whoever's account queued it", async () => {
+    const s = await go();
+    s.reason = "the run container service did not answer";
+    saveRun(s);
+    fix();
+    const done = await again(s.runId, { dependencyRetry: true, actor: { kind: "cli" } });
+    expect(done.status).toBe("succeeded");
+    expect(only(done)).toMatchObject({ rules: 1, endedAt: expect.any(String) });
+    expect(only(done).owner).toBeUndefined();
+  });
+
   it("records nothing for a planned stop, its resume, or a cancel, and keeps the cause of a plain resume", async () => {
     const s = await go(flowOf("  - {id: x, type: shell, run: echo wait, on_success: stop}"));
     expect(s.status).toBe("stopped");
