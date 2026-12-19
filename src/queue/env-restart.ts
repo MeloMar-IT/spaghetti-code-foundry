@@ -1,5 +1,5 @@
 import { connect } from "node:net";
-import { isEnvironmentFailure, notAFixOf } from "../failure.js";
+import { containerServiceFailed, isEnvironmentFailure, notAFixOf } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 
 /** A run that failed because of its environment (a cut network) is restarted at most this many times. */
@@ -37,6 +37,8 @@ export type RestartCause = "network" | "setup" | "limit";
  * started (setup), or it hit a usage limit. A test that was red before the change (`baseline`) has its own hold. Pure.
  */
 export function restartCause(run: Planned): RestartCause | undefined {
+  // A container service that did not answer has its own single retry (#1600): no restart of this kind, and no try used.
+  if (containerServiceFailed(run)) return undefined;
   const k = notAFixOf(run);
   // A run with no step records is restarted only when its workspace failed: a refusal (policy, autonomy, governance) is a decision.
   if (k === "setup" && !run.history?.length && !run.workspaceFailed) return undefined;

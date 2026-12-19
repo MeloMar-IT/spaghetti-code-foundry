@@ -43,7 +43,7 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true };
 
 export interface QueuedJob {
   runId: string;
@@ -1599,7 +1599,9 @@ export class Scheduler {
       }
       return containersWhy;
     };
-    const containersHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!containersDown();
+    // The one retry after an outage (#1600) is held like a new run: started during another outage, it would be used up.
+    const needsService = (q: QueuedJob): boolean => q.job.kind === "run" || !!q.job.dependencyRetry;
+    const containersHold = (q: QueuedJob): boolean => needsService(q) && !!containersDown();
     // The last answer is too old to start on: new runs wait, without a named limit, for the check asked here.
     let stale = false;
     try {
@@ -1607,7 +1609,7 @@ export class Scheduler {
     } catch {
       stale = false;
     }
-    const checkWait = (q: QueuedJob): boolean => stale && q.job.kind === "run" && !containersDown();
+    const checkWait = (q: QueuedJob): boolean => stale && needsService(q) && !containersDown();
     if (this.pending.some(checkWait)) this.askContainers();
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
       if (diskHold(q)) return "disk";
@@ -2006,7 +2008,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}) });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.dependencyRetry ? { dependencyRetry: true } : {}) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {
