@@ -102,6 +102,12 @@ describe("pure functions", () => {
     expect(ui.settingsBody({ release_tag: " x-{date} " }).release_tag).toBe("x-{date}");
   });
 
+  it("settingsBody sends sonar_hold only when the box is ticked (#1536)", () => {
+    expect(ui.settingsBody({ sonarHold: true }).sonar_hold).toBe("on");
+    expect("sonar_hold" in ui.settingsBody({ sonarHold: false })).toBe(false);
+    expect("sonar_hold" in ui.settingsBody()).toBe(false);
+  });
+
   it("settingsBody sends bot_prs only for close and keep (#1100)", () => {
     expect(ui.settingsBody({ botPrs: "close" }).bot_prs).toBe("close");
     expect(ui.settingsBody({ botPrs: "keep" }).bot_prs).toBe("keep");

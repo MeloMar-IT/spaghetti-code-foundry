@@ -115,9 +115,10 @@ function runSettings(ctx) {
           { label: "Service accounts", value: s.services === "none" ? "Closed" : "Allowed" },
           { label: "Bot pull requests", value: s.bot_prs === "close" ? "Close" : s.bot_prs === "keep" ? "Keep" : "Ask" },
           { label: "SonarQube", value: sonarText(repo.sonar), ...(repo.sonar?.state === "failed" ? { tone: "warn" } : {}) },
+          { label: "Hold on new SonarQube findings", value: s.sonar_hold === "on" ? "On" : "Off" },
         ] }),
         readOnly ? null : h("div", { class: "row" },
-          h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs", "sonar", ...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
+          h("button", { "data-action": "run-settings", onClick: editSettings(ctx, "run-settings", ["kind", "testCommand", "docs", "decideTechnical", "servicesNone", "botPrs", "sonar", "sonarHold", ...(pushable ? ["pushRemote"] : [])], "Run settings") }, "Edit")),
         runDockerRow(ctx),
       ]
       : unavailable("The settings"),

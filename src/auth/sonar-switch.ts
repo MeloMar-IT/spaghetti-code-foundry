@@ -25,3 +25,33 @@ export function writeSonarOffLocked(ids: Iterable<string>): void {
   if (!next.size && !existsSync(sonarOffPath())) return;
   writeJsonFile(sonarOffPath(), { version: 1, off: [...next].sort((a, b) => (a < b ? -1 : 1)) });
 }
+
+/**
+ * The repositories whose daily release is held on new serious findings (#1536): `settings.sonar_hold: "on"`. Kept beside
+ * `repos.json` for the same reason as the switch above.
+ */
+export const sonarHoldPath = (): string => join(dataHome(), "sonar-hold.json");
+
+const HoldSchema = z.object({ version: z.literal(1), on: z.array(z.string().min(1).max(100)).max(100_000) });
+
+export function readSonarHold(): Set<string> {
+  return new Set(readJsonFile(sonarHoldPath(), HoldSchema, { version: 1 as const, on: [] }).on);
+}
+
+/**
+ * Writes the ids, only when they differ from the file's. Only inside withAuthLock. A broken file never stops a change of the
+ * records: it is left as it is until a switch is turned on, which replaces it.
+ */
+export function writeSonarHoldLocked(ids: Iterable<string>): void {
+  const next = new Set(ids);
+  let now: Set<string> | undefined;
+  try {
+    now = readSonarHold();
+  } catch {
+    if (!next.size) return;
+    console.error("sonar: sonar-hold.json was unreadable and is written again");
+  }
+  if (now && next.size === now.size && [...next].every((id) => now.has(id))) return;
+  if (!next.size && !existsSync(sonarHoldPath())) return;
+  writeJsonFile(sonarHoldPath(), { version: 1, on: [...next].sort((a, b) => (a < b ? -1 : 1)) });
+}

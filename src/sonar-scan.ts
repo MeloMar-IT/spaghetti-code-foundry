@@ -38,7 +38,15 @@ export interface SonarListedFinding extends SonarFinding {
   /** A security finding (type or impact). Missing: not known (a findings file of an older version); handled as security. */
   security?: boolean;
 }
-export type AllFindingsResult = { ok: true; findings: SonarListedFinding[] } | { ok: false; why: "partial" | "too-many" };
+/**
+ * `infoKeys` are the keys of the open findings that are only Info: they are not listed, but the release hold has to know that
+ * they were open (#1536). `infoMissing`: they could not be read in full.
+ */
+export interface InfoKeys {
+  infoKeys?: string[];
+  infoMissing?: true;
+}
+export type AllFindingsResult = ({ ok: true; findings: SonarListedFinding[] } & InfoKeys) | { ok: false; why: "partial" | "too-many" };
 
 export const LIST_MAX = 20;
 /** The page size of the full list, and the most open findings it may hold. */
@@ -313,7 +321,36 @@ export async function readAllSonarFindings(url: string, token: string, projectKe
   }
   if (o.signal?.aborted || seen.size !== total) return partial;
   findings.sort((a, b) => RANK[b.severity] - RANK[a.severity]);
-  return { ok: true, findings };
+  const info = await readInfoKeys(base, token, projectKey, filter.startsWith("severities="), o);
+  if (o.signal?.aborted) return partial;
+  if (!info) return { ok: true, findings, infoMissing: true };
+  const only = info.filter((k) => !seen.has(k));
+  return { ok: true, findings, ...(only.length ? { infoKeys: only } : {}) };
+}
+
+/** The keys of the open Info findings; undefined when they cannot be read in full. */
+async function readInfoKeys(base: string, token: string, projectKey: string, legacy: boolean, o: CallOptions): Promise<string[] | undefined> {
+  const filter = legacy ? `severities=${LEGACY_FILTER.Info}` : "impactSeverities=INFO";
+  const path = `/api/issues/search?componentKeys=${encodeURIComponent(projectKey)}&resolved=false&${filter}&ps=${ALL_PAGE_SIZE}`;
+  const keys = new Set<string>();
+  let total: number | undefined;
+  for (let p = 1; p <= ALL_MAX / ALL_PAGE_SIZE; p++) {
+    if (o.signal?.aborted) return undefined;
+    const got = await get(base, token, `${path}&p=${p}`, o);
+    if (!got.ok || !isSonarObject(got.data) || !isSonarObject(got.data.paging) || !Array.isArray(got.data.issues)) return undefined;
+    const now = nonNegative(got.data.paging.total);
+    const issues = got.data.issues as unknown[];
+    // A total that changes between pages means findings moved: a key may have been skipped, so the list is not complete.
+    if (now === undefined || now > ALL_MAX || (total !== undefined && now !== total) || issues.length > ALL_PAGE_SIZE) return undefined;
+    total = now;
+    for (const issue of issues) {
+      const found = toFinding(issue);
+      if (!found) return undefined;
+      keys.add(found.key);
+    }
+    if (keys.size >= total || issues.length < ALL_PAGE_SIZE) break;
+  }
+  return keys.size === total ? [...keys] : undefined;
 }
 
 /** The most rule descriptions one scan reads, and the most characters of one. */
@@ -488,10 +525,22 @@ export function findingsDataBlock(findings: readonly SonarFinding[], secrets: So
 }
 
 /** The content of `sonar-findings.json` in the run folder: the whole list, with the secrets hidden in every server text. */
-export function findingsFileContent(findings: readonly SonarListedFinding[], projectKey: string, branch: string, taskId: string, secrets: SonarSecrets): string {
+export function findingsFileContent(
+  findings: readonly SonarListedFinding[],
+  projectKey: string,
+  branch: string,
+  taskId: string,
+  secrets: SonarSecrets,
+  more: InfoKeys & { commit?: string | undefined } = {},
+): string {
   const redactor = sonarRedactor(secrets);
   const hide = (s: string) => redactor.redact(s);
   const list = findings.map((f) => ({ ...f, key: hide(f.key), rule: hide(f.rule), path: hide(f.path), message: hide(f.message) }));
   const key = /^[\w.:-]{1,400}$/.test(projectKey) ? projectKey : "";
-  return `${JSON.stringify({ version: 1, projectKey: key, branch, taskId, findings: list }, null, 2)}\n`;
+  const extra = {
+    ...(more.commit ? { commit: more.commit } : {}),
+    ...(more.infoKeys ? { infoKeys: more.infoKeys.map(hide) } : {}),
+    ...(more.infoMissing ? { infoMissing: true } : {}),
+  };
+  return `${JSON.stringify({ version: 1, projectKey: key, branch, taskId, ...extra, findings: list }, null, 2)}\n`;
 }

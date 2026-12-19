@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll,afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,7 +7,11 @@ import { startFakeSonar, type FakeSonar } from "./helpers/fake-sonar.js";
 import type { RepoRecord } from "../src/auth/repos.js";
 import { ConfigSchema, type Config } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
-import { noSonarEnv, sonarStepEnv, type SonarStepDeps } from "../src/engine/sonar-step.js";
+import { keepSonarRecord, noSonarEnv, readSonarRecords, sonarHoldAfter, sonarHoldBefore, sonarRecordsPath, sonarStepEnv, type SonarHoldDeps, type SonarStepDeps } from "../src/engine/sonar-step.js";
+import { writeJsonFile, withAuthLock } from "../src/auth/store.js";
+import { giveRunFiles, prepareRunFiles, takeRunFiles, type RunFilesState } from "../src/containers/run-files.js";
+import { recordOutContent } from "../src/sonar-hold.js";
+import { sonarProjectsPath } from "../src/sonar-project.js";
 import { loadFlow, parseFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import type { SonarProjectView } from "../src/sonar-project.js";
@@ -45,7 +50,7 @@ vi.mock("../src/auth/repos.js", async (original) => ({
 }));
 
 const config = (url?: string): Config => ConfigSchema.parse({ protected_branches: [], sonar: url ? { url } : {} });
-const rec = (settings?: { sonar?: "on" | "off" }) => ({ id: "r1", url: "https://github.com/acme/app", method: "github-token", owner: "u1", settings }) as unknown as RepoRecord;
+const rec = (settings?: { sonar?: "on" | "off"; sonar_hold?: "on" }) => ({ id: "r1", url: "https://github.com/acme/app", method: "github-token", owner: "u1", settings }) as unknown as RepoRecord;
 const created: SonarProjectView = { state: "created", key: "scf-repo-r1", at: "2026-01-01T00:00:00.000Z" };
 const shipped = (): Flow => loadFlow("release-daily", mkdtempSync(join(tmpdir(), "scf-sonar-flow-"))).flow;
 
@@ -300,5 +305,165 @@ describe("the engine, the real tool and a fake scanner", () => {
     expect(md).toContain("bad");
     expect(JSON.stringify(s.history)).not.toContain(TOKEN);
     expect(md).not.toContain(TOKEN);
+  });
+});
+
+// ── The release hold (#1536) ──
+const sha = (c: string) => c.repeat(40);
+const hashes = ["0123456789abcdef"];
+const holdStep = { id: "sonar_hold", type: "shell" } as const;
+const releaseFlow = { name: "release-daily" } as Flow;
+const sonarConfig = () => config("https://sonar.example.invalid");
+
+describe("sonarHoldBefore and sonarHoldAfter", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "scf-hold-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const stored = { commit: sha("a"), at: "2026-01-01T00:00:00.000Z", keys: hashes };
+  const holdDeps = (over: SonarHoldDeps = {}): SonarHoldDeps => ({
+    isShipped: () => true,
+    record: () => rec({ sonar_hold: "on" }),
+    identity: () => "project-1",
+    readRecords: () => [stored],
+    ...over,
+  });
+  const before = (o: { step?: { id: string; type: "shell" }; depth?: number; d?: SonarHoldDeps } = {}) =>
+    sonarHoldBefore(o.step ?? holdStep, o.depth ?? 0, releaseFlow, summary, sonarConfig(), dir, undefined, holdDeps(o.d));
+  const input = () => JSON.parse(readFileSync(join(dir, "sonar-records-in.json"), "utf8")) as { hold: boolean; records: unknown };
+
+  it("gives the shipped step the switch and the records", () => {
+    expect(before()).toEqual({ repoId: "r1", project: "project-1" });
+    expect(input()).toEqual({ version: 1, hold: true, records: [stored] });
+  });
+
+  it("gives nothing to another step, a nested flow, a changed flow or a repository without SonarQube", () => {
+    expect(before({ step: { id: "release_pr", type: "shell" } })).toBeUndefined();
+    expect(before({ depth: 1 })).toBeUndefined();
+    expect(before({ d: { isShipped: () => false } })).toBeUndefined();
+    expect(before({ d: { record: () => rec({ sonar: "off" }) } })).toBeUndefined();
+    expect(existsSync(join(dir, "sonar-records-in.json"))).toBe(false);
+  });
+
+  it("says that the records could not be read, and removes the record of an earlier attempt", () => {
+    writeFileSync(join(dir, "sonar-record.json"), "old");
+    before({
+      d: {
+        readRecords: () => {
+          throw new Error("broken");
+        },
+      },
+    });
+    expect(input().records).toBeNull();
+    expect(existsSync(join(dir, "sonar-record.json"))).toBe(false);
+  });
+
+  it("keeps a valid record only, and never throws", () => {
+    const kept: unknown[] = [];
+    const keep: SonarHoldDeps = { keepRecord: (...args) => void kept.push(args), now: () => new Date("2026-02-02T00:00:00.000Z") };
+    const after = (content?: string, over: SonarHoldDeps = keep) => {
+      if (content !== undefined) writeFileSync(join(dir, "sonar-record.json"), content);
+      sonarHoldAfter({ repoId: "r1", project: "project-1" }, dir, undefined, over);
+    };
+    after();
+    after("broken");
+    after(" ".repeat(5 * 1024 * 1024));
+    expect(kept).toEqual([]);
+    after(recordOutContent(sha("b"), hashes, sha("a")));
+    expect(kept).toEqual([["r1", "project-1", { commit: sha("b"), at: "2026-02-02T00:00:00.000Z", keys: hashes }, sha("a")]]);
+    const full: SonarHoldDeps = {
+      keepRecord: () => {
+        throw new Error("disk full");
+      },
+    };
+    expect(() => after(undefined, full)).not.toThrow();
+  });
+
+  it("stores records per project, and keeps the old file when a write fails", () => {
+    const next = { commit: sha("c"), at: "2026-01-03T00:00:00.000Z", keys: hashes };
+    keepSonarRecord("repo-store", "project-1", next, "");
+    expect(readSonarRecords("repo-store", "project-1")).toEqual([next]);
+    // the project was made again, or is on another server: the keys of the old records mean nothing
+    expect(readSonarRecords("repo-store", "project-2")).toEqual([]);
+    mkdirSync(join(`${sonarRecordsPath()}.tmp`, "x"), { recursive: true });
+    try {
+      expect(() => keepSonarRecord("repo-store", "project-1", { ...next, commit: sha("d") }, "")).toThrow();
+    } finally {
+      rmSync(`${sonarRecordsPath()}.tmp`, { recursive: true, force: true });
+    }
+    expect(readSonarRecords("repo-store", "project-1")).toEqual([next]);
+    keepSonarRecord("repo-store", "project-2", next, "");
+    expect(readSonarRecords("repo-store", "project-1")).toEqual([]);
+  });
+
+  it("passes large record files between a container and the server, both ways", () => {
+    const state: RunFilesState = new Map();
+    const box = prepareRunFiles(dir);
+    const large = "x".repeat(3 * 1024 * 1024);
+    writeFileSync(join(dir, "sonar-records-in.json"), large);
+    giveRunFiles(dir, state);
+    expect(statSync(join(box, "sonar-records-in.json")).size).toBe(large.length);
+    writeFileSync(join(box, "sonar-record.json"), large);
+    takeRunFiles(dir, state);
+    expect(statSync(join(dir, "sonar-record.json")).size).toBe(large.length);
+  });
+});
+
+describe("the engine, the real hold tool and the stored records", () => {
+  let tmp: string, source: string;
+  const git = (...args: string[]) => execFileSync("git", ["-C", source, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" }).trim();
+  beforeAll(() => {
+    tmp = mkdtempSync(join(tmpdir(), "scf-hold-chain-"));
+    source = join(tmp, "source");
+    mkdirSync(source);
+    mkdirSync(join(tmp, "repo"));
+    git("init", "-q");
+    git("checkout", "-q", "-b", "main");
+    git("commit", "-q", "--allow-empty", "-m", "released");
+    git("checkout", "-q", "-b", "develop");
+    git("commit", "-q", "--allow-empty", "-m", "one");
+    const made = { key: "scf-repo-r1", server: "https://sonar.example.invalid", state: "created", at: "2026-01-01T00:00:00.000Z" };
+    withAuthLock(() => writeJsonFile(sonarProjectsPath(), { version: 1, projects: { r1: made } }));
+  });
+  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+  /** Stands in for verify and sonar_scan, then runs the real tool as the step sonar_hold. */
+  const release = async (...keys: string[]) => {
+    const findings = JSON.stringify(keys.map((key) => ({ key, severity: "High", rule: "ts:S1", path: "a.ts", line: 1, message: `finding ${key}` })));
+    const scan = [
+      `git clone -q -b develop '${source}' .`,
+      "sha=$(git rev-parse HEAD)",
+      ': > "{{run.dir}}/sonar.on"',
+      `printf '{"version":1,"commit":"%s","findings":%s}' "$sha" '${findings}' > "{{run.dir}}/sonar-findings.json"`,
+      'echo "TESTED: $sha"',
+    ].join(" && ");
+    const flow = parseFlow(
+      JSON.stringify({
+        name: "release-daily",
+        workspace: "empty",
+        vars: { main_branch: "main", develop_branch: "develop" },
+        steps: [
+          { id: "verify", type: "shell", run: scan },
+          { id: "sonar_hold", type: "shell", run: 'node "$FACTORY_TOOLS/sonar-hold" "{{run.dir}}"' },
+        ],
+      }),
+    );
+    const s = await runFlow(flow, { task: "t", repo: join(tmp, "repo"), runsDir: join(tmp, "runs"), vars: { github_repo: "acme/app" }, config: sonarConfig() });
+    expect(s.status).toBe("succeeded");
+    return s.history.find((h) => h.id === "sonar_hold")?.output ?? "";
+  };
+
+  it("keeps the first scan's record, and holds a later release on what is new against it", async () => {
+    mocks.shipped = true;
+    mocks.rec = rec({ sonar_hold: "on" });
+    expect(await release("K1")).toContain("SONAR HOLD: not held — no earlier record");
+    // the release reaches main, and develop goes on
+    git("branch", "-f", "main", "develop");
+    git("commit", "-q", "--allow-empty", "-m", "two");
+    expect(await release("K1", "K2")).toContain("SONAR HOLD: held — 1 new");
+    // a second run says the same
+    expect(await release("K1", "K2")).toContain("SONAR HOLD: held — 1 new");
   });
 });

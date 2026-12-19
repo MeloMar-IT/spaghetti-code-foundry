@@ -270,7 +270,7 @@ export class GitHubStore implements StoryStore {
     return gh(["pr", "view", branchRef(branch), "--repo", this.repo, "--json", "reviewDecision", "-q", ".reviewDecision"], undefined, timeoutMs);
   }
   async stepListChanges(o: { head: string; base: string }, timeoutMs?: number): Promise<string> {
-    return gh(["pr", "list", "--repo", this.repo, "--head", branchRef(o.head), "--base", branchRef(o.base), "--state", "open", "--json", "number,headRefName,state"], undefined, timeoutMs);
+    return gh(["pr", "list", "--repo", this.repo, "--head", branchRef(o.head), "--base", branchRef(o.base), "--state", "open", "--json", "number,headRefName,state,isDraft"], undefined, timeoutMs);
   }
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);

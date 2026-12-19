@@ -32,7 +32,7 @@ import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
 import { lockRoot } from "./running.js";
-import { sonarStepEnv } from "./sonar-step.js";
+import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
@@ -637,6 +637,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // The SonarQube grant (#1224): only the step sonar_scan of the unchanged built-in release-daily, at the top level.
       const sonar = await sonarStepEnv(step, scope.depth, scope.flow, engine.summary, engine.config, engine.log);
       if (sonar) Object.assign(env, sonar);
+      // The release hold (#1536): the built-in step sonar_hold gets the switch and the scan records as a file of the run folder.
+      const hold = sonarHoldBefore(step, scope.depth, scope.flow, engine.summary, engine.config, engine.summary.runDir, engine.log);
       // The GitHub App: a new token limited to this repository, for this step only (never stored).
       let tokenAccess = access?.kind === "token" ? access : undefined;
       let appExpires: number | undefined;
@@ -815,6 +817,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const spent = shellStepCost(r.output);
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
+      if (hold && r.ok) sonarHoldAfter(hold, engine.summary.runDir, engine.log);
       return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error, exitCode: r.exitCode, ...(r.dockerSharing ? { dockerSharing: true } : {}), ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 

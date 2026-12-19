@@ -10,7 +10,7 @@ import { DETAIL_MAX, changedKeys } from "./audit.js";
 import { ConnectionSchema, type ConnectionResult, readRepoSecret, repoSecretName } from "./repo-connection.js";
 import { ReadyListSchema, checkReadyList, readyListOf } from "../refinement/ready-list.js";
 import { RepoSettingsSchema, checkRepoSettings } from "./repo-settings.js";
-import { readSonarOff, writeSonarOffLocked } from "./sonar-switch.js";
+import { readSonarHold, readSonarOff, writeSonarHoldLocked, writeSonarOffLocked } from "./sonar-switch.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
 import { type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
@@ -147,12 +147,38 @@ function legacyId(owner: string, name: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-/** The records, with the SonarQube switch of `sonar-off.json` added to their settings (#1350). */
+/** The records, with the SonarQube switches of `sonar-off.json` (#1350) and `sonar-hold.json` (#1536) added to their settings. */
 function read(): RepoFile {
   const file = readStored();
   const off = readSonarOff();
-  if (!off.size) return file;
-  return { ...file, repos: file.repos.map((r) => (off.has(r.id) ? { ...r, settings: { ...r.settings, sonar: "off" as const } } : r)) };
+  const hold = holdIds();
+  if (!off.size && !hold.size) return file;
+  return {
+    ...file,
+    repos: file.repos.map((r) => {
+      if (!off.has(r.id) && !hold.has(r.id)) return r;
+      return { ...r, settings: { ...r.settings, ...(off.has(r.id) ? { sonar: "off" as const } : {}), ...(hold.has(r.id) ? { sonar_hold: "on" as const } : {}) } };
+    }),
+  };
+}
+
+/** The hold switches. An unreadable file counts as "all off": the hold is advisory and must not break the repository pages. */
+function holdIds(): Set<string> {
+  try {
+    return readSonarHold();
+  } catch {
+    console.error("sonar: sonar-hold.json unreadable — every hold switch counts as off");
+    return new Set();
+  }
+}
+
+/** The record as `repos.json` holds it: without the hold switch, which an older version does not know. */
+function withoutHold(r: RepoRecord): RepoRecord {
+  if (r.settings?.sonar_hold === undefined) return r;
+  const { sonar_hold: _hold, ...rest } = r.settings;
+  const { settings: _settings, ...record } = r;
+  // the stored settings are never empty
+  return Object.keys(rest).length ? { ...record, settings: rest } : record;
 }
 
 /** Reads `repos.json`. Version 1 (a list of names per account) becomes records with the method "none". */
@@ -191,7 +217,8 @@ function save(repos: RepoRecord[]): void {
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
-  writeJsonFile(reposPath(), { version: 2, repos });
+  writeSonarHoldLocked(repos.filter((r) => r.settings?.sonar_hold === "on").map((r) => r.id));
+  writeJsonFile(reposPath(), { version: 2, repos: repos.map(withoutHold) });
   try {
     writeSonarOffLocked(off);
   } catch (e) {
