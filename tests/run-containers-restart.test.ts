@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { modelPlaces, releaseReservedPlace } from "../src/agents/model-places.js";
+import { modelPlaces, releaseEndedReservations, releaseReservedPlace } from "../src/agents/model-places.js";
 import { compareModels } from "../src/analyst/compare.js";
 import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
@@ -410,6 +410,42 @@ describe("a restart while a step holds a place of a local model (#1584)", () => 
     expect((await done).status).toBe("succeeded");
     expect(stepExecs).toHaveLength(1);
     expect(modelPlaces.inUse("ollama")).toBe(0);
+  });
+
+  it("keeps the place of the step that runs again when the sweep's answer about the old one comes late (#1669)", async () => {
+    const client = startService();
+    const config = await restartLocalStep(client);
+    const oldStep = runJson().containerStep.requestId;
+    await client.request({ op: "stop", runId: "rc1" });
+    // the sweep gets the service's real answer ("gone") now, but sees it only after the run has resumed
+    let answered = false;
+    let deliver: () => void = () => {
+      throw new Error("the service was not asked");
+    };
+    const delivery = new Promise<void>((done) => {
+      deliver = done;
+    });
+    const late: ContainerClient = {
+      request: async (req) => {
+        const res = await client.request(req);
+        answered = true;
+        await delivery;
+        return res;
+      },
+    };
+    const sweep = releaseEndedReservations({ client: () => late, load: () => runJson(), isActive: () => false });
+    await until("the answer", () => answered);
+    rmSync(join(workspace(), "started"));
+    const controller = new AbortController();
+    const again = resume(client, { config, signal: controller.signal });
+    await until("the agent again", () => existsSync(join(workspace(), "started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await again).reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep.requestId).not.toBe(oldStep);
+    deliver();
+    expect(await sweep).toEqual([]);
+    expect(modelPlaces.inUse("ollama")).toBe(1);
+    release();
   });
 
   it("does not wait behind its own reservation when the container is gone and the step runs again", async () => {

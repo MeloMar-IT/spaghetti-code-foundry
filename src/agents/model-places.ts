@@ -77,8 +77,11 @@ export class ModelPlaces {
 /** The places of this server. */
 export const modelPlaces = new ModelPlaces();
 
+/** Never changed once made: the same object is the same reservation. */
+type Reservation = { readonly provider: string; readonly place: ModelPlace };
+
 /** Places held for the steps of resumed runs, by run id: taken at the resume, claimed by the step's first try (#1584 review). */
-const reserved = new Map<string, { provider: string; place: ModelPlace }>();
+const reserved = new Map<string, Reservation>();
 
 /**
  * Takes a place for a step that went on through a restart, so new runs queue behind it. A run that already holds one for this
@@ -121,9 +124,18 @@ export function keepReservedPlace(runId: string, provider: string, place: ModelP
 /** The runs that hold a reservation of this server. */
 export const reservedRunIds = (): string[] => [...reserved.keys()];
 
+/** Gives back `entry` only while it still is the run's reservation; false when it was claimed or replaced. */
+function releaseIfSame(runId: string, entry: Reservation): boolean {
+  if (reserved.get(runId) !== entry) return false;
+  releaseReservedPlace(runId);
+  return true;
+}
+
 /**
  * Gives back the reservations whose kept step ended in its run container (finished, or the container gone), with no resume
- * needed (#1657 review). A run that is active here, has no kept record, or cannot be read keeps its place. Never throws.
+ * needed (#1657 review). A run that is active here, has no kept record, or cannot be read keeps its place. The answer may
+ * come late, so only the reservation and the step that were asked about are given back: a reservation claimed or replaced
+ * meanwhile, a changed kept step, or a run that became active keeps its place (#1669). Never throws.
  */
 export async function releaseEndedReservations(o: {
   client: () => ContainerClient;
@@ -133,12 +145,18 @@ export async function releaseEndedReservations(o: {
   const released: string[] = [];
   for (const runId of reservedRunIds()) {
     try {
-      if (o.isActive(runId)) continue;
+      const entry = reserved.get(runId);
+      if (!entry || o.isActive(runId)) continue;
       const kept = o.load(runId)?.containerStep;
       if (!validKeptStep(kept)) continue;
+      // copied now: the record may be changed in place while the question is open
+      const { requestId } = kept;
       if (!(await keptStepEnded(o.client(), runId, kept))) continue;
-      releaseReservedPlace(runId);
-      released.push(runId);
+      // no await from here to the release
+      if (o.isActive(runId)) continue;
+      const now = o.load(runId)?.containerStep;
+      if (!validKeptStep(now) || now.requestId !== requestId) continue;
+      if (releaseIfSame(runId, entry)) released.push(runId);
     } catch {
       // not known: the place stays
     }
