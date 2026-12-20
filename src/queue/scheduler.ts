@@ -9,7 +9,7 @@ import { knownWorkspace, limitsOf as workspaceLimitsOf, workspaceForJob } from "
 import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../workspaces/list.js";
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
-import { markedRunning, markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent } from "../engine/running.js";
+import { markedRunning, markRunInterrupted, recoverRunBeforeRead, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent } from "../engine/running.js";
 import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
@@ -508,6 +508,14 @@ export class Scheduler {
 
   /** Checks a job, puts it into the queue and writes the queue file. Starts nothing. */
   private put(input: Job, meta: JobMeta): string {
+    // the run is read here, before resumeRun: a record a cut-off write left damaged is put back first (#1657)
+    if (input.kind === "resume") {
+      try {
+        recoverRunBeforeRead(this.o.runsDir, input.runId);
+      } catch {
+        // resumeRun tries again when the job starts, and reports it
+      }
+    }
     const job = this.freezeRunVars(input, meta.owner);
     const runId = job.kind === "run" ? this.freeId() : job.runId;
     if (job.kind === "resume" && (this.isActive(runId) || this.isQueued(runId))) throw new Error(`run ${runId} is already queued or running`);

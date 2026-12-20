@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { keptPickup, keptStepGone, keptStepUncollected, keptStepWaitsLine, replayKeptOutput, runStepKeeper, validKeptStep } from "../src/containers/kept-steps.js";
+import { keptPickup, keptStepEnded, keptStepGone, keptStepUncollected, keptStepWaitsLine, replayKeptOutput, runStepKeeper, validKeptStep } from "../src/containers/kept-steps.js";
+import { ConfigSchema } from "../src/config.js";
 import { makeRedactor } from "../src/credentials/redact.js";
 import { takeKeptStep } from "../src/steps/process.js";
 import type { ContainerClient } from "../src/containers/run-steps.js";
@@ -20,6 +21,28 @@ describe("validKeptStep", () => {
     expect(validKeptStep({ ...good, stdoutBytes: 0 })).toBe(true);
   });
 
+  const long = `l${"x".repeat(99)}`;
+
+  it.each(["ollama", "my_local-2", long])("accepts the provider name %s", (place) => {
+    expect(validKeptStep({ ...good, place })).toBe(true);
+  });
+
+  it.each(["", "Ollama", "1abc", "a b", 5])("rejects the provider name %j", (place) => {
+    expect(validKeptStep({ ...good, place })).toBe(false);
+  });
+
+  it("keeps a long provider name the config allows through a save and a load (#1657)", () => {
+    const config = ConfigSchema.parse({ providers: { [long]: { kind: "ollama" } } });
+    expect(Object.keys(config.providers)).toContain(long);
+    const summary: { containerStep?: KeptContainerStep } = {};
+    let saved = "";
+    const keeper = runStepKeeper(summary, { current: () => "build", place: () => long, save: () => void (saved = JSON.stringify(summary)), restartReason: RESTART_INTERRUPT });
+    expect(keeper.kept({ requestId: REQUEST, stdoutBytes: 1, stderrBytes: 0 })).toBe(true);
+    const loaded = (JSON.parse(saved) as { containerStep: KeptContainerStep }).containerStep;
+    expect(validKeptStep(loaded)).toBe(true);
+    expect(loaded.place).toBe(long);
+  });
+
   it.each([
     ["a request id that is not 32 hex characters", { ...good, requestId: "abc" }],
     ["an upper-case request id", { ...good, requestId: REQUEST.toUpperCase() }],
@@ -34,6 +57,34 @@ describe("validKeptStep", () => {
     ["a list", [good]],
   ])("rejects %s", (_what, value) => {
     expect(validKeptStep(value)).toBe(false);
+  });
+});
+
+describe("keptStepEnded (#1657 review)", () => {
+  /** A container service that answers `status` with `state` and `step` with `step`; `fail` makes the questions fail. */
+  const service = (o: { state?: "running" | "absent"; step?: "running" | "finished"; fail?: boolean; stepRefused?: boolean }): ContainerClient => ({
+    request: (req) => {
+      if (o.fail) return Promise.reject(new Error("no answer"));
+      if (req.op === "status") return Promise.resolve({ ok: true, state: o.state ?? "running" } as ContainerResponse);
+      return Promise.resolve(o.stepRefused ? ({ ok: false, error: "unknown step" } as ContainerResponse) : ({ ok: true, step: { state: o.step ?? "running" } } as ContainerResponse));
+    },
+  });
+  const ask = (client: ContainerClient) => keptStepEnded(client, "rc1", good);
+
+  it("is true when the step finished in a container that runs", async () => {
+    expect(await ask(service({ step: "finished" }))).toBe(true);
+  });
+
+  it("is true when the container is gone", async () => {
+    expect(await ask(service({ state: "absent" }))).toBe(true);
+  });
+
+  it.each([
+    ["the step still runs", service({ step: "running" })],
+    ["the service does not know the step", service({ stepRefused: true, step: "finished" })],
+    ["the question fails", service({ fail: true })],
+  ])("is false while %s", async (_what, client) => {
+    expect(await ask(client)).toBe(false);
   });
 });
 
