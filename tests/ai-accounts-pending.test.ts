@@ -31,6 +31,8 @@ const OWNER_ONLY = "claude: owner, codex: owner";
 const fakeToken = () => "placeholder-Zx9-not-a-real-value";
 
 let dir: string;
+/** The data folder of the running test. */
+let home: string;
 let kc: FakeKeychain;
 let saved: string | undefined;
 let usersFile: string;
@@ -44,8 +46,9 @@ beforeAll(async () => {
   usersFile = readFileSync(usersPath(), "utf8");
 });
 beforeEach(() => {
-  process.env.FACTORY_HOME = join(dir, randomUUID());
-  mkdirSync(process.env.FACTORY_HOME);
+  home = join(dir, randomUUID());
+  process.env.FACTORY_HOME = home;
+  mkdirSync(home);
   writeFileSync(usersPath(), usersFile, { mode: 0o600 });
   kc = fakeKeychain();
 });
@@ -81,11 +84,12 @@ const removalLines = (id: string) => audit().filter((l) => l.target === id && l.
 const cleanupLines = () => audit().filter((l) => l.action === "ai-account-assign" && l.detail === OWNER_ONLY);
 const sorted = (ids: string[]) => [...ids].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
 
-/** The contents of the records that were set aside. */
-const setAside = () =>
-  readdirSync(process.env.FACTORY_HOME!)
-    .filter((n) => n.startsWith("ai-accounts-pending.set-aside."))
-    .map((n) => text(join(process.env.FACTORY_HOME!, n)));
+/** The records that were set aside, each with its file name. */
+const setAsideFiles = () =>
+  readdirSync(home)
+    .filter((name) => name.startsWith("ai-accounts-pending.set-aside."))
+    .map((name) => ({ name, content: text(join(home, name)) }));
+const setAside = () => setAsideFiles().map((f) => f.content);
 
 /** An account with two assignments of people who are not in users.json. */
 function withGonePeople() {
@@ -193,17 +197,24 @@ describe("a record found on disk", () => {
     resolvePendingAiAudit((m) => log.push(m));
     expect([text(auditPath()), ...setAside()]).toEqual(before);
     expect(existsSync(aiAccountsPendingPath())).toBe(false);
-    expect(log).toEqual([expect.stringContaining("set aside")]);
+    expect(log).toEqual([expect.stringContaining("ai-accounts-pending.set-aside.*.json")]);
   });
 
   it("keeps every record that was set aside", () => {
     writeFileSync(auditPath(), `${removeLine(later)}\n`);
-    const records = [pending(), { ...pending(), cleared: [first] }].map((r) => JSON.stringify(r));
-    for (const content of records) {
+    const one = JSON.stringify(pending());
+    const two = JSON.stringify({ ...pending(), cleared: [first] });
+    const replay = (content: string) => {
       writeFileSync(aiAccountsPendingPath(), content);
       resolvePendingAiAudit();
-    }
-    expect(sorted(setAside())).toEqual(sorted(records));
+      return setAsideFiles();
+    };
+    const afterFirst = replay(one);
+    const afterSecond = replay(two);
+    expect(afterSecond).toHaveLength(2);
+    expect(afterSecond).toEqual(expect.arrayContaining(afterFirst));
+    expect(new Set(afterSecond.map((f) => f.name)).size).toBe(2);
+    expect(sorted(setAside())).toEqual(sorted([one, two]));
     expect(existsSync(aiAccountsPendingPath())).toBe(false);
   });
 
