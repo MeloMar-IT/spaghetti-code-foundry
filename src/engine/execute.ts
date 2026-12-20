@@ -554,6 +554,15 @@ export function newLogFile(engine: Engine, id: string): string {
 }
 
 /**
+ * The trusted step that asks GitHub for the tests of `step`. A step whose text names GITHUB_TESTS_RESULT hands the answer to
+ * its test command (#1689), so the helper then also answers for a command that would otherwise use GitHub itself.
+ */
+export function githubHelperStep(step: Step): Step {
+  const handoff = step.type === "shell" && step.run.includes("GITHUB_TESTS_RESULT") ? " --handoff" : "";
+  return { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: 3000, run: `node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"${handoff}` } as Step;
+}
+
+/**
  * A test step with `github_tests: true` (#1548): before it runs, a small trusted step gets the committed code tested by the
  * repository's GitHub Actions and writes github-tests.json into the run folder. The helper is the only code that holds the
  * repository's sign-in (in the GitHub container of a run container); the test step itself, which runs the repository's own
@@ -564,7 +573,7 @@ export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine
   if (off || !scope.ctx.vars.github_repo) return;
   // "unless_quick": a story's own test steps run only the quick tests when quick_test_cmd is set; the full suite on GitHub would cost more.
   if (step.type === "shell" && step.github_tests === "unless_quick" && !/^(|off|no|none)$/i.test((scope.ctx.vars.quick_test_cmd ?? "").trim())) return;
-  const helper = { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: 3000, run: 'node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"' } as Step;
+  const helper = githubHelperStep(step);
   // Only a step that can sign in: a refusal would end the run, and here it only means that GitHub is not asked.
   const access = stepRepoAccess(helper, scope.depth, scope.flow.name, engine.summary, scope.ctx.vars);
   if (access?.kind !== "token" && access?.kind !== "app") {

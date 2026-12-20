@@ -3,6 +3,9 @@
 //
 //   github-ci.mjs run <run-dir>      TRUSTED step (repo_access): sends the committed code to a ci/ branch, waits for the workflows
 //                                    that start on it, and writes <run-dir>/github-tests.json. Always exits 0: no answer is not an error.
+//                                    A test command that names github-tests asks GitHub itself, so it gets no answer here, unless
+//   github-ci.mjs run <run-dir> --handoff
+//                                    says that the test step hands the answer to that command (GITHUB_TESTS_RESULT).
 //   github-ci.mjs verdict <run-dir>  Run by the test step, which holds no sign-in. Reads the file for the commit that is checked out.
 //                                    Exit 0 passed on GitHub, 1 failed on GitHub (the report is on stdout), 2 no answer: run the tests here.
 //
@@ -103,32 +106,49 @@ function matchesCi(list) {
   return /(["'\s[,-])(ci\/\*{1,2}|\*\*|ci\/\*\*\/\*)(["'\s\],]|$)/.test(` ${list} `);
 }
 
-/** The workflows of the commit that start on a push to a ci/ branch: [] when there is none. */
+/** The paths of the workflows of the commit that start on a push to a ci/ branch: [] when there is none. */
 export function pushWorkflows(run, env, cwd, sha) {
-  const names = call(run, "git", ["ls-tree", "--name-only", `${sha}:.github/workflows`], env, cwd).split("\n").filter((n) => /\.ya?ml$/.test(n));
-  return names.filter((n) => {
-    const r = run("git", ["show", `${sha}:.github/workflows/${n}`], { encoding: "utf8", env, cwd, maxBuffer: 4 * 1024 * 1024 });
-    return r.status === 0 && startsOnCiPush(String(r.stdout));
+  const files = call(run, "git", ["ls-tree", "--name-only", `${sha}:.github/workflows`], env, cwd).split("\n").filter((n) => /\.ya?ml$/.test(n));
+  return files.flatMap((file) => {
+    const r = run("git", ["show", `${sha}:.github/workflows/${file}`], { encoding: "utf8", env, cwd, maxBuffer: 4 * 1024 * 1024 });
+    // A workflow that cannot be read may be one that has to run: then GitHub cannot answer.
+    if (r.status !== 0) throw new NoAnswer(`the workflow ${file} could not be read`);
+    return startsOnCiPush(String(r.stdout)) ? [`.github/workflows/${file}`] : [];
   });
 }
 
-const runLine = (r) => ({ id: r.databaseId, name: r.workflowName, status: r.status, conclusion: r.conclusion ?? "", url: r.url ?? "" });
+const runLine = (r) => ({ id: r.id, name: r.name, status: r.status, conclusion: r.conclusion ?? "", url: r.html_url ?? "" });
 
-/** The runs of the commit on the branch, once they are all complete and the same list twice in a row. */
-async function waitForRuns(o, branch, sha) {
-  const { run, env, cwd } = o;
+/**
+ * The runs that the push of the commit to the branch started. The API, not `gh run list`: only it names the workflow file of a
+ * run. Names are not unique, and a run of another event (`create`) is not the push.
+ */
+function pushRuns(o, branch, sha) {
+  const query = `repos/{owner}/{repo}/actions/runs?branch=${encodeURIComponent(branch)}&head_sha=${sha}&event=push&per_page=100`;
+  const list = JSON.parse(call(o.run, "gh", ["api", query], o.env, o.cwd)).workflow_runs;
+  return list.filter((r) => r.head_sha === sha && r.event === "push");
+}
+
+/** The runs of the commit on the branch, once every expected workflow has one, all are complete and the list is the same twice in a row. */
+async function waitForRuns(o, branch, sha, wanted) {
+  const { env } = o;
   const start = o.now();
   const startMs = num(env.GITHUB_TESTS_START_SEC, 300) * 1000;
   let lost = 0;
   let before = "";
   while (o.now() - start < num(env.GITHUB_TESTS_WAIT_SEC, 1800) * 1000) {
     try {
-      const list = JSON.parse(call(run, "gh", ["run", "list", "--branch", branch, "--limit", "30", "--json", "databaseId,headSha,workflowName,status,conclusion,url"], env, cwd));
-      const mine = list.filter((r) => r.headSha === sha);
+      const mine = pushRuns(o, branch, sha);
       lost = 0;
       if (!mine.length && o.now() - start > startMs) throw new NoAnswer("no workflow started on GitHub for the commit");
-      const done = mine.length > 0 && mine.every((r) => r.status === "completed");
-      const now = JSON.stringify(mine.map((r) => [r.databaseId, r.status, r.conclusion]).sort());
+      const complete = mine.length > 0 && mine.every((r) => r.status === "completed");
+      // A path may carry "@<ref>".
+      const ran = new Set(mine.map((r) => String(r.path).split("@")[0]));
+      const missing = wanted.filter((path) => !ran.has(path));
+      // A part of the workflows is no answer: a pass must cover all of them.
+      if (complete && missing.length && o.now() - start > startMs) throw new NoAnswer(`no workflow started on GitHub for: ${missing.join(", ")}`);
+      const done = complete && !missing.length;
+      const now = JSON.stringify(mine.map((r) => [r.id, r.status, r.conclusion]).sort());
       if (done && now === before) return mine.map(runLine);
       before = done ? now : "";
       say(mine.length ? `waiting for ${mine.filter((r) => r.status !== "completed").length || "a last check of the"} run(s)` : "waiting for the runs to start");
@@ -181,17 +201,20 @@ function writeResult(dir, result) {
 }
 
 /** One try on GitHub for the commit: the runs, or a NoAnswer. The branch is removed at the end. */
-async function tryOnce(o, sha) {
+async function tryOnce(o, sha, wanted) {
   const { run, env, cwd } = o;
   const branch = `ci/scf-${sha.slice(0, 12)}-${o.now()}`;
   await again(o, () => call(run, "git", ["push", "--quiet", "origin", `${sha}:refs/heads/${branch}`], env, cwd));
   say(`sent ${sha.slice(0, 8)} to ${branch}`);
   try {
-    return await waitForRuns(o, branch, sha);
+    return await waitForRuns(o, branch, sha, wanted);
   } finally {
     await again(o, () => call(run, "git", ["push", "--quiet", "origin", "--delete", branch], env, cwd)).catch(() => say(`the branch ${branch} could not be removed`));
   }
 }
+
+/** A test command that uses GitHub itself, and a step that does not hand it an answer: nothing is asked here. */
+const asksItself = (o) => !o.handoff && /github-tests/.test(o.env.FACTORY_VAR_TEST_CMD ?? "");
 
 /** The answer of GitHub for the commit that is checked out: { status: "passed" | "failed" | "none", ... }. */
 export async function ask(o) {
@@ -199,24 +222,26 @@ export async function ask(o) {
   const none = (reason) => ({ status: "none", reason });
   if (/^(no|off|false)$/i.test(env.FACTORY_VAR_GITHUB_TESTS ?? "")) return none("turned off (github_tests)");
   // A repository with a test command of its own that already uses GitHub (the Foundry's scripts/github-tests.mjs) decides for itself.
-  if (/github-tests/.test(env.FACTORY_VAR_TEST_CMD ?? "")) return none("the test command sends the code to GitHub itself");
+  if (asksItself(o)) return none("the test command sends the code to GitHub itself");
   let sha;
+  let wanted;
   try {
     const url = call(run, "git", ["remote", "get-url", "origin"], env, cwd);
     if (!isGithubUrl(url)) return none("the repository is not on github.com");
     if (call(run, "git", ["status", "--porcelain", "--untracked-files=no"], env, cwd)) return none("there are changes that are not committed");
     sha = call(run, "git", ["rev-parse", "HEAD"], env, cwd);
-    if (!pushWorkflows(run, env, cwd, sha).length) return none("no workflow of the repository starts on a push to a ci/ branch");
+    wanted = pushWorkflows(run, env, cwd, sha);
+    if (!wanted.length) return none("no workflow of the repository starts on a push to a ci/ branch");
   } catch (e) {
     if (e instanceof NoAnswer) return none(e.message.includes("ls-tree") ? "the repository has no GitHub Actions workflows" : e.message);
     throw e;
   }
   try {
-    let runs = await tryOnce(o, sha);
+    let runs = await tryOnce(o, sha, wanted);
     // One failed answer is asked again: a test can fail by chance on a busy machine.
     if (runs.some((r) => !GOOD.has(r.conclusion))) {
       say("a run failed: sending the commit once more (a test can fail by chance)");
-      const second = await tryOnce(o, sha);
+      const second = await tryOnce(o, sha, wanted);
       runs = second;
     }
     const failed = runs.some((r) => !GOOD.has(r.conclusion));
@@ -236,7 +261,7 @@ export async function runCommand(o, dir) {
     /* no commit: ask() says so */
   }
   const known = readResult(dir);
-  if (known && known.sha === sha && sha && known.status !== "none") {
+  if (known && known.sha === sha && sha && known.status !== "none" && !asksItself(o)) {
     say(`the answer for ${sha.slice(0, 8)} is known: ${known.status}`);
     return known;
   }
@@ -263,18 +288,19 @@ export function verdictCommand(o, dir) {
   }
   if (!r || r.sha !== head || !head) return { code: 2, text: "" };
   if (r.status === "passed") return { code: 0, text: `github tests: passed on GitHub for ${head.slice(0, 8)} (${(r.runs ?? []).map((x) => `${x.name}: ${x.conclusion}`).join(", ")}) — not run here` };
-  if (r.status === "failed") return { code: 1, text: `github tests: failed on GitHub for ${head.slice(0, 8)} (the tests ran there twice)\n${r.report ?? ""}` };
+  // Every kind of line break becomes "\n": the test step prefixes each line, and no part of the log may start a line of its own.
+  if (r.status === "failed") return { code: 1, text: `github tests: failed on GitHub for ${head.slice(0, 8)} (the tests ran there twice)\n${String(r.report ?? "").replace(/\r\n|[\r\u2028\u2029]/g, "\n")}` };
   return { code: 2, text: `github tests: no answer from GitHub (${r.reason ?? "unknown"}) — the tests run here` };
 }
 
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const [mode, dir] = process.argv.slice(2);
+  const [mode, dir, flag] = process.argv.slice(2);
   if (!["run", "verdict"].includes(mode) || !dir || !existsSync(dir)) {
-    console.error("usage: github-ci.mjs run|verdict <run-dir>");
+    console.error("usage: github-ci.mjs run|verdict <run-dir> [--handoff]");
     process.exit(2);
   }
-  const o = { run: spawnSync, env: process.env, cwd: process.cwd(), now: Date.now, sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+  const o = { run: spawnSync, env: process.env, cwd: process.cwd(), now: Date.now, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), handoff: flag === "--handoff" };
   if (mode === "run") {
     await runCommand(o, dir);
   } else {

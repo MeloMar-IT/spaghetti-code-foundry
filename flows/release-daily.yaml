@@ -9,6 +9,8 @@
 #                                    no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end
 #                                    full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)
 #                                    (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)
+#                                    (github_tests: a trusted step sends the commit to GitHub first; a pass or a failure there counts and the
+#                                    full tests do not run here; scripts/github-tests.mjs as the test command still runs the macOS-only tests)
 #                                    → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release
 #                                    → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)
 #                                    → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)
@@ -49,6 +51,7 @@ vars:
   sonar_learn_size: "30"
   static_check_cmd: auto
   delete_merged_branches: yes
+  github_tests: yes
 var_info:
   github_repo:
     set_by_run: true
@@ -126,6 +129,10 @@ var_info:
   delete_merged_branches:
     label: Delete merged branches
     help: Delete the feature branch after it is merged.
+    kind: yes_no
+  github_tests:
+    label: Tests on GitHub
+    help: "If the repository is on GitHub and its Actions workflows start on a push to a ci/ branch, the full tests run there: the committed code goes to a temporary ci/ branch, the result is read, the branch is removed. Otherwise, or if GitHub cannot answer, they run here. no: always here."
     kind: yes_no
 steps:
   - id: clone
@@ -226,7 +233,9 @@ steps:
     type: shell
     description: Full tests and build on develop
     timeout_sec: 90000
+    github_tests: true
     run: |-
+      unset GITHUB_TESTS_RESULT
       export FACTORY_TEST_SLOT_WAIT_SEC="${FACTORY_TEST_SLOT_WAIT_SEC:-5400}"
       export FACTORY_TEST_SLOT_STRICT=1
       case "$FACTORY_VAR_TEST_SLOTS" in ""|*[!0-9]*|*[1-9]*) ;; *) export FACTORY_VAR_TEST_SLOTS=2; echo "test_slots 0: the release tests still take a test slot — using 2" ;; esac
@@ -264,9 +273,25 @@ steps:
       fi
       marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes
       timed=""; bnote=""; used=0; t0=$(date +%s)
+      gh_used=""; gh_local=yes; gh_code=2; gh_out=""; gh_here=""
       if [ -n "$hit" ]; then echo "\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"
       [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
       else
+        if [ -n "$sha0" ]; then case "$FACTORY_VAR_GITHUB_TESTS" in [Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) ;; *)
+          gh_raw=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}"); gh_code=$?
+          case "$gh_code" in 0|1) gh_used=yes ;; *) gh_code=2 ;; esac
+          if [ -n "$gh_raw" ]; then
+            gh_out=$(printf '%s\n' "$gh_raw" | sed 's/^/  | /')
+            if [ "$(printf '%s\n' "$gh_out" | wc -l)" -gt 40 ]; then gh_short=$(printf '%s\n' "$gh_out" | head -n 8; echo "  | …"; printf '%s\n' "$gh_out" | tail -n 30); else gh_short=$gh_out; fi
+            printf '%s\n' "$gh_short"
+          fi
+          case "$cmd" in
+            *github-tests*) if [ "$gh_code" -eq 1 ]; then gh_local=""
+              elif [ -f "{{run.dir}}/github-tests.json" ]; then export GITHUB_TESTS_RESULT="{{run.dir}}/github-tests.json"; [ "$gh_code" -ne 0 ] || echo "only the tests GitHub cannot run are run here"; fi ;;
+            *) [ "$gh_code" -eq 2 ] || gh_local="" ;;
+          esac ;;
+        esac; fi
+        if [ -n "$gh_local" ]; then
       started="{{run.dir}}/tests.started"; rm -f "$started"; before=$(date +%s); timed=""; bnote=""; envnote=""
       if envout=$(FACTORY_ENV_STOP_FILE= node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd"); then
         [ -z "$envout" ] || printf '%s\n' "$envout"
@@ -289,8 +314,12 @@ steps:
           exit 0
         fi
         if [ -s "$started" ]; then n=$(sed -n 's/^test-slot: got a slot after \([0-9][0-9]*\) s$/\1/p' "{{run.dir}}/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi
+        gh_here=$ok; unset GITHUB_TESTS_RESULT
+        else envnote=""; printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"; [ "$gh_code" -ne 1 ] || ok=no
+        fi
       fi
-      record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi
+      clean=no; if [ -n "$tree" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then clean=yes; fi
+      record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$cmd" ] && [ -z "$gh_used" ] && [ "$clean" = yes ]; then record=yes; fi
       if [ -n "$FACTORY_VAR_BUILD_CMD" ]; then
         left=$((limit - used))
         if [ -n "$timed" ] || [ "$left" -le 0 ]; then bnote="not run (no time left)"; ok=no; [ -n "$timed" ] || timed=build
@@ -306,7 +335,11 @@ steps:
           { mkdir -p "$rel_dir" && printf '%s, tree %s\n' "$by" "$tree" > "$part" && { [ ! -L "$dest" ] || rm -f "$dest"; } && [ ! -d "$dest" ] && mv -f "$part" "$dest"; } 2>/dev/null || rm -f "$part" 2>/dev/null || true
         fi
       fi
-      [ -n "$hit" ] || "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"
+      if [ -n "$hit" ]; then :
+      elif [ "$gh_code" -eq 1 ]; then { echo "FAILED on GitHub"; printf '%s\n' "$gh_short"; } > "{{run.dir}}/tests.summary"
+      elif [ -n "$gh_used" ] && [ -z "$gh_local" ]; then echo "passed on GitHub — not run here" > "{{run.dir}}/tests.summary"
+      elif [ -n "$gh_used" ]; then { echo "passed on GitHub; run here: the tests GitHub cannot run"; if [ "$gh_here" = yes ]; then echo "PASSED"; else echo "FAILED"; fi; "$FACTORY_TOOLS/test-summary" "$marker"; } > "{{run.dir}}/tests.summary"
+      else "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"; fi
       snote=""
       if [ -z "$slow" ]; then :
       elif [ "$ok" != yes ] || [ -n "$timed" ]; then snote="not run (the checks before it did not pass)"
@@ -342,7 +375,7 @@ steps:
         [ -n "$slow" ] && echo "\$ $slow → $snote (slow tests, T4)"
         echo '```'; if [ -n "$timed" ]; then case "$timed" in tests) what="the tests" ;; slow) what="the slow tests" ;; *) what="the build" ;; esac; echo "⏱ **Checks did not finish in time** — the time limit of $(fmt "$limit") (verify_timeout_min) ran out before $what finished, so they were stopped. The wait for a test slot does not count. Marked as draft; see the run log."; elif [ "$ok" != yes ]; then echo "⚠ **Checks failed** — marked as draft until they pass. See the run log for details."; fi; } > "{{run.dir}}/checks.md"
       cat "{{run.dir}}/checks.md"
-      if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi
+      if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ] || { [ -n "$gh_used" ] && [ "$clean" = yes ]; }; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi
       echo "CHECKS: $ok"
     routes:
       - if: "^POSTPONED:"

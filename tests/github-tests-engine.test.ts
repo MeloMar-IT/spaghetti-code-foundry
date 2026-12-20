@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { githubTestsBefore, type Engine, type Scope } from "../src/engine/execute.js";
+import { githubHelperStep, githubTestsBefore, type Engine, type Scope } from "../src/engine/execute.js";
+import { loadFlow } from "../src/flow/load.js";
 import type { Step } from "../src/flow/schema.js";
 
 // Before a test step with github_tests, the engine asks GitHub through a trusted helper step, only when that step can sign in.
@@ -10,6 +11,18 @@ const engine = () => {
   const lines: string[] = [];
   return { e: { log: (l: string) => lines.push(l), summary: { owner: undefined, source: "watcher", runDir: "/x" }, accessFailed: false } as unknown as Engine, lines };
 };
+
+describe("githubHelperStep", () => {
+  it.each([
+    ["release-daily", "verify", true],
+    ["issue-gitflow", "baseline_tests", false],
+  ])("%s %s: --handoff is %s", (flow, id, handoff) => {
+    const s = loadFlow(flow, process.cwd()).flow.steps.find((x) => x.id === id)!;
+    const helper = githubHelperStep(s);
+    expect(helper).toMatchObject({ id: `${id}__github`, repo_access: true });
+    expect(helper.type === "shell" && helper.run.endsWith(" --handoff")).toBe(handoff);
+  });
+});
 
 describe("githubTestsBefore", () => {
   it("does not ask GitHub for a run without a sign-in for the repository, and does not fail the run", async () => {
