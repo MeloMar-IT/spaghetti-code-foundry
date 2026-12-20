@@ -369,7 +369,7 @@ describe("step methods send the arguments of the old flow steps and return gh's 
     expect(await sent(() => store.stepFindChange("b"))).toEqual([`gh pr view b --repo ${R} --json url -q .url`]);
     expect(await sent(() => store.stepFindChange(""))).toEqual([`gh pr view  --repo ${R} --json url -q .url`]);
     expect(await sent(() => store.stepReviewDecision("b"))).toEqual([`gh pr view b --repo ${R} --json reviewDecision -q .reviewDecision`]);
-    expect(await sent(() => store.stepListChanges({ head: "dev", base: "main" }))).toEqual([`gh pr list --repo ${R} --head dev --base main --state open --json number,headRefName,state,isDraft`]);
+    expect(await sent(() => store.stepListChanges({ head: "dev", base: "main" }))).toEqual([`gh pr list --repo ${R} --head dev --base main --state open --json number,headRefName,state,isDraft,author`]);
     expect(await sent(() => store.stepSetReady(5, true))).toEqual([`gh pr ready 5 --repo ${R}`]);
     expect(await sent(() => store.stepSetReady(5, false))).toEqual([`gh pr ready 5 --repo ${R} --undo`]);
     const comment = await logOf(() => store.stepCommentOnChange(5, "a $(x)\nb").catch(() => undefined));
