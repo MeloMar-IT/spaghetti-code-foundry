@@ -8,6 +8,7 @@ import { constants, copyFileSync, lstatSync, mkdirSync, rmSync, utimesSync, writ
 import { copyFile, lstat, mkdir, readFile, realpath, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { settleSonarHoldForCopy } from "../auth/repos.js";
+import { markHoldSnapshot } from "./import-sonar-hold.js";
 import { withAuthLock } from "../auth/store.js";
 import { pidAlive } from "../home-migrate.js";
 import { BundleError, takenItem } from "./bundle.js";
@@ -177,6 +178,7 @@ export async function snapshotData(o: SnapshotOptions): Promise<ManifestSnapshot
     if (!changed.length) break;
     await o.afterCopy?.(round);
   }
+  await markHoldSnapshot(home, o.to, copied.get("repos.json"));
   // a log that was still being written may end in half a line
   for (const path of changed) if (path.endsWith(".jsonl") && copied.has(path)) await endAtLine(join(o.to, path));
 
