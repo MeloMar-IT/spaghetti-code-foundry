@@ -1,12 +1,14 @@
 /**
  * The GitHub Copilot CLI, headless (`copilot -p … --output-format=json`); see docs/design/copilot/NOTES.md. It gets the
- * stored Copilot token and no other GitHub credential, and it may never run a shell command.
+ * stored Copilot token and no other GitHub credential, and it may never run a shell command. No `COPILOT_*` setting of a
+ * flow or the server reaches it, and no file of its home keeps the token (see copilot-home.ts).
  */
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import { COPILOT_TOKEN_VAR, readCopilotToken } from "../auth/copilot-token.js";
+import { removeTokenFiles, TOKEN_SCAN_MAX_FILES, TOKEN_SCAN_MAX_MS } from "./copilot-home.js";
 import { AGENT_STDERR_KEEP } from "./output-tail.js";
-import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
+import { inheritedEnv, runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
 /** The prompt is one argument of the command, so it cannot be longer than the system takes. */
@@ -65,8 +67,10 @@ export interface CopilotRunResult {
   error?: string;
   /** The session failed without any answer of the agent. */
   noResult?: boolean;
-  /** The tools that were refused. Absent when none. */
+  /** The tools the Foundry denied that Copilot tried. Absent when none. */
   denied?: string[];
+  /** Other tool calls without success: the events do not tell a failure from a refusal. Absent when none. */
+  failed?: string[];
   premiumRequests?: number;
   /** Time the session waited for a test slot (ms). Absent when it did not wait. */
   slotWaitMs?: number;
@@ -91,6 +95,24 @@ export function buildCopilotArgs(o: Pick<CopilotRunOptions, "prompt" | "write" |
   return args;
 }
 
+const COPILOT_VAR = /^copilot_/i;
+const GITHUB_TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+
+/**
+ * The environment of the Copilot process: `given` without any `COPILOT_*` variable of its own or of `inherited` (they can
+ * switch limits off), plus the Foundry's own. `dropped` names what `given` held. An `undefined` value removes a variable.
+ */
+export function copilotEnv(given: NodeJS.ProcessEnv, inherited: NodeJS.ProcessEnv, home: string, token: string): { env: NodeJS.ProcessEnv; dropped: string[] } {
+  const env: NodeJS.ProcessEnv = { ...given };
+  for (const name of [...Object.keys(given), ...Object.keys(inherited)]) if (COPILOT_VAR.test(name)) env[name] = undefined;
+  Object.assign(env, { NO_COLOR: "1", COPILOT_HOME: home, [COPILOT_TOKEN_VAR]: token, COPILOT_AUTO_UPDATE: "false" });
+  for (const name of GITHUB_TOKEN_VARS) env[name] = undefined;
+  const dropped = Object.keys(given)
+    .filter((name) => COPILOT_VAR.test(name) && given[name] !== undefined && name !== "COPILOT_HOME" && name !== COPILOT_TOKEN_VAR)
+    .sort((a, b) => a.localeCompare(b));
+  return { env, dropped };
+}
+
 /** What the event lines of one call said so far. */
 export interface CopilotParseState {
   sessionId?: string;
@@ -103,6 +125,7 @@ export interface CopilotParseState {
   premiumRequests?: number;
   /** Names of the tool calls by their id. */
   tools: Map<string, string>;
+  /** The tool calls without success, refused or not. */
   denied: string[];
   /** A line that could not be read: the call fails. */
   malformed: boolean;
@@ -225,15 +248,28 @@ export async function runCopilot(o: CopilotRunOptions): Promise<CopilotRunResult
     return refused(`COPILOT_HOME could not be created (${(e as NodeJS.ErrnoException).code ?? "error"})`);
   }
 
-  const env: NodeJS.ProcessEnv = {
-    ...o.env,
-    NO_COLOR: "1",
-    COPILOT_HOME: home,
-    [COPILOT_TOKEN_VAR]: token,
-    COPILOT_AUTO_UPDATE: "false",
-    GH_TOKEN: undefined,
-    GITHUB_TOKEN: undefined,
+  /** Removes the files that hold the token; why the step must fail when that cannot be done. */
+  const cleanHome = async (signal: AbortSignal | undefined): Promise<string | undefined> => {
+    const { removed, error } = await removeTokenFiles(home, token, { signal, maxFiles: TOKEN_SCAN_MAX_FILES, maxMs: TOKEN_SCAN_MAX_MS });
+    for (const file of removed) progress(`warning: removed ${file} from COPILOT_HOME, it held the Copilot token`);
+    return error === undefined ? undefined : `COPILOT_HOME could not be checked for the stored Copilot token (${error})`;
   };
+  // before the start a cancel may stop the check; the step is not started then
+  const unchecked = await cleanHome(o.signal);
+  if (unchecked) return refused(unchecked);
+  if (o.signal?.aborted) return refused("cancelled");
+
+  const { env, dropped } = copilotEnv(o.env ?? {}, o.cleanEnv ? {} : inheritedEnv(), home, token);
+  if (dropped.length) progress(`${dropped.join(", ")} ignored — GitHub Copilot gets no such setting from a flow`);
+  // never throws, so the home is checked again however the process ended
+  const result = await callCopilot(o, env, token, progress);
+  // after the call the check is not cancelled: a cancelled step may still hold the token. The limits still bound it.
+  const left = await cleanHome(undefined);
+  return left ? { ...result, ok: false, error: left } : result;
+}
+
+/** Starts the process and reads its answer. Never throws. */
+async function callCopilot(o: CopilotRunOptions, env: NodeJS.ProcessEnv, token: string, progress: (msg: string) => void): Promise<CopilotRunResult> {
   const state = newCopilotState();
   let res: Ran;
   try {
@@ -263,10 +299,15 @@ export async function runCopilot(o: CopilotRunOptions): Promise<CopilotRunResult
   }
 
   const output = state.final ?? state.last ?? "";
+  // only a tool the Foundry denied is surely refused
+  const wasDenied = (tool: string) => tool === "shell" || (tool === "write" && !o.write);
+  const denied = state.denied.filter(wasDenied);
+  const failed = state.denied.filter((tool) => !wasDenied(tool));
   const base = {
     output,
     ...(state.sessionId ? { sessionId: state.sessionId } : {}),
-    ...(state.denied.length ? { denied: state.denied } : {}),
+    ...(denied.length ? { denied } : {}),
+    ...(failed.length ? { failed } : {}),
     ...(state.premiumRequests !== undefined ? { premiumRequests: state.premiumRequests } : {}),
     ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}),
   };
