@@ -2,7 +2,8 @@ import type { WatcherConfig } from "./config.js";
 import { isPlaceWaiting } from "./containers/heavy-steps.js";
 import { waitingRestart } from "./drain-limit.js";
 import { stepIs } from "./next-step.js";
-import type { Scheduler } from "./queue/scheduler.js";
+import type { RunSummary } from "./engine/state.js";
+import type { RestartPause, Scheduler } from "./queue/scheduler.js";
 import type { RestartState } from "./server/next.js";
 import type { ApiContext } from "./server/server.js";
 import { RESTART_CODE } from "./supervise.js";
@@ -45,6 +46,26 @@ export function restartIdle(s: Pick<Scheduler, "queue" | "draining" | "retryResu
 export function watcherResumes(source: string | undefined, watchers: readonly Pick<WatcherConfig, "id" | "enabled">[]): boolean {
   const id = /^watcher (\S+) issue #\d+$/.exec(source ?? "")?.[1];
   return id !== undefined && watchers.some((w) => w.id === id && w.enabled);
+}
+
+/** True when a hotfix run closed its own issue after it pushed main: no watcher looks at a closed issue any more. */
+export function closedOwnIssue(run: Pick<RunSummary, "history"> | undefined): boolean {
+  return !!run?.history?.some((h) => stepIs(h.id, ["push_main"]) && h.ok && /^closed #\d+$/m.test(h.output ?? ""));
+}
+
+/**
+ * The pause of a waiting restart (#1588): active only under the supervisor, which starts the server again. A run that no
+ * enabled watcher resumes gets a saved resume job. `ctx` is read at each question.
+ */
+export function restartPauseFor(
+  ctx: Pick<ApiContext, "config"> & { restart?: RestartState; opts?: { watchers?: boolean } },
+  o?: { supervised?: () => boolean },
+): RestartPause {
+  const supervised = o?.supervised ??(() => process.env.FACTORY_SUPERVISED === "1");
+  return {
+    active: () => ctx.restart !== undefined && supervised(),
+    resume: (job, run) => closedOwnIssue(run) || !(ctx.opts?.watchers !== false && watcherResumes(job.source, ctx.config().watchers)),
+  };
 }
 
 /**

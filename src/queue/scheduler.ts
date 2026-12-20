@@ -9,10 +9,11 @@ import { knownWorkspace, limitsOf as workspaceLimitsOf, workspaceForJob } from "
 import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../workspaces/list.js";
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
-import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
+import { markedRunning, markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent } from "../engine/running.js";
+import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots } from "../engine/state.js";
+import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
@@ -31,7 +32,7 @@ export const choreWatcherOf = (source?: string): string | undefined => /^watcher
 import { isChoreRun, ownLane } from "./lanes.js";
 export { isChoreRun, ownLane };
 import { runIdsStartedToday } from "./usage.js";
-import { MERGE_GUARD, mergeStarted } from "./overrule.js";
+import { inOpenSequence, MERGE_GUARD, mergeStarted } from "./overrule.js";
 import { stepIs, type QueueLimit } from "../next-step.js";
 import { needsClaudeSignIn, roleSpecs, runRoles } from "../agents/targets.js";
 import type { Actor } from "../evidence/identity.js";
@@ -43,7 +44,7 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
 
 export interface QueuedJob {
   runId: string;
@@ -69,6 +70,8 @@ export interface QueuedJob {
   flowId?: string;
   /** A resume that is a retry after a time limit (auto_retry.timeouts): it waits for a helper's cap like a new run, it is not a run of the day, and a cancel ends the run. */
   asNewRun?: boolean;
+  /** A resume of a paused run that stepped aside for a code area (#1588): it waits until that run no longer works. */
+  afterRun?: string;
   /** The workspace (#816), decided when the job was queued. Absent: "default". */
   workspace?: string;
   /** The level the run had when the job was queued (#968), for its start line only; the run works its level out again when it starts. Absent: a resume, an older entry, or a store that could not be read. */
@@ -89,7 +92,19 @@ function levelAtQueue(job: Job): AutonomyLevel | undefined {
 /** The workspace of a queued job; "default" when it has none (also older entries). */
 export const queuedWorkspace = (q: Pick<QueuedJob, "workspace">): string => (validWorkspaceId(q.workspace) ? q.workspace : DEFAULT_WORKSPACE);
 
-export interface JobMeta { workspace?: string; lockKey?: string; source?: string; owner?: string; queuedBy?: string; priority?: boolean; storyAt?: string; outsideShare?: boolean; asNewRun?: boolean }
+export interface JobMeta { workspace?: string; lockKey?: string; source?: string; owner?: string; queuedBy?: string; priority?: boolean; storyAt?: string; outsideShare?: boolean; asNewRun?: boolean; afterRun?: string }
+
+/** How often the queue looks again while a resume waits for another run's code area (#1588). */
+const AREA_RECHECK_MS = 30_000;
+
+/**
+ * A waiting restart pauses the runs (#1588). While `active()`, each active run stops before its next top-level step;
+ * `resume` picks the runs that no watcher resumes: they get a saved resume job.
+ */
+export interface RestartPause {
+  active: () => boolean;
+  resume: (job: QueuedJob, run: RunSummary | undefined) => boolean;
+}
 
 /** The time a priority job is ordered by: the issue's creation time, else when it was queued. */
 const storyTime = (q: QueuedJob): number => {
@@ -123,6 +138,10 @@ interface Active {
   requeue?: boolean;
   /** Its resume is in the queue already, while the run is still active. */
   savedAhead?: boolean;
+  /** The pause of a waiting restart, once its resume is queued (#1588). */
+  pause?: RestartPauseIntent;
+  /** The pause saved the resume itself (it was not saved ahead before): a failed pause takes it out again. */
+  pauseOwnsSave?: boolean;
 }
 
 /** Which per-user limit holds a job back. */
@@ -197,6 +216,8 @@ export interface SchedulerOptions {
   containerService?: { down: () => string | undefined; dockerDown?: () => boolean; stale?: () => boolean; recheck: () => Promise<unknown> };
   /** Test hook: milliseconds between two looks while the container service holds new runs back. */
   containersRecheckMs?: number;
+  /** Test hook: milliseconds between two looks while a resume waits for another run's code area. */
+  areaRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
@@ -596,7 +617,7 @@ export class Scheduler {
     if (i >= 0) {
       const [job] = this.pending.splice(i, 1);
       this.persist();
-      if (job?.asNewRun) this.cancelStopped(runId, by); // a queued retry after a time limit: the cancel ends the run for good
+      if (job?.asNewRun || job?.afterRun) this.cancelStopped(runId, by); // a queued retry, or a paused run that waits for its area: the cancel ends the run for good
       else if (job?.job.kind === "resume") this.cancelWaiting(runId, by); // a queued approval: the run no longer waits. A queued answer of a stopped run is only dropped: its answer stays and the run still waits for one
       return true;
     }
@@ -678,7 +699,7 @@ export class Scheduler {
     a.savedAhead = true;
     this.unsavedResumes.set(runId, a.queued);
     this.enqueue({
-      runId, job: { kind: "resume", runId }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
+      runId, job: a.pause ? { kind: "resume", runId, pause: a.pause } : { kind: "resume", runId }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
       enqueuedAt: new Date().toISOString(),
     });
     this.saveResumes();
@@ -726,8 +747,8 @@ export class Scheduler {
       try {
         if (this.isQueued(runId)) this.persist(); // put() queues the job before it writes the file
         else {
-          const { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace } = q;
-          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace });
+          const { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, afterRun } = q;
+          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, ...(afterRun ? { afterRun } : {}) });
         }
       } catch (e) {
         // another process drives the run now: it is left to that process, and the restart does not wait for it
@@ -1272,6 +1293,160 @@ export class Scheduler {
     this.stopCapTimer();
   }
 
+  private restartPause?: RestartPause;
+
+  /** While `p.active()`, each active run stops before its next top-level step; `p.resume` picks the runs that get a saved resume job. */
+  setRestartPause(p: RestartPause | undefined): void {
+    this.restartPause = p;
+    this.areaWaitsUnread = p !== undefined;
+    this.pump();
+  }
+
+  /** Set until the stopped runs were read once for lost area waits. */
+  private areaWaitsUnread = false;
+
+  /**
+   * At start: a process that died after it saved a paused run as waiting for its code area, but before it queued the
+   * resume, left nothing that goes on with the run (#1588). That resume is queued again from the stopped record. Called by
+   * pump(), so never while the queue file belongs to another server (a held start).
+   */
+  private recoverAreaWaits(): void {
+    const report = this.o.onProblem ?? ((l: string) => console.error(l));
+    for (const b of this.briefs()) {
+      if (b.status !== "stopped" || b.archived || this.active.has(b.runId) || this.isQueued(b.runId)) continue;
+      try {
+        const run = this.get(b.runId);
+        // a removed workspace is read-only: a resume of it could never be saved, and would hold every restart
+        if (!run || !knownWorkspace(queuedWorkspace(run))) continue;
+        const { runId, source, owner, workspace } = run;
+        this.resumeAfterArea({ runId, job: { kind: "resume", runId }, source, owner, workspace, enqueuedAt: new Date().toISOString() }, run, report);
+      } catch (e) {
+        report(`✘ could not look whether run ${b.runId} still waits for its code area: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  }
+
+  /** The `stopBefore` answer of a waiting restart, or undefined: the run goes on. Writes nothing. */
+  private pauseAt(a: Active, stepId: string, first: boolean): string | undefined {
+    // an approval decision is used before the run may be paused
+    if (!this.restartPause || a.controller.signal.aborted || (first && a.queued.job.kind === "resume" && a.queued.job.decision)) return undefined;
+    try {
+      return this.restartPause.active() && !inOpenSequence(a.summary, stepId) ? RESTART_PAUSE : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Queues the resume of a run that is about to be paused, with the pause, when no watcher resumes it (#1588). It is queued
+   * before run.json is written: a process that dies in between resumes the paused run from this job. False: not queued.
+   */
+  private savePause(a: Active, intent: RestartPauseIntent): boolean {
+    try {
+      if (!this.restartPause?.resume(a.queued, a.summary)) return true;
+    } catch {
+      return false;
+    }
+    const { runId } = a.queued;
+    const before = a.savedAhead === true;
+    a.pause = intent;
+    if (before) {
+      this.setPauseOnJob(runId, intent);
+      this.unsavedResumes.set(runId, a.queued);
+    } else {
+      a.pauseOwnsSave = true;
+      this.saveAhead(a);
+    }
+    if (this.unsavedResumes.has(runId) && !this.saveResumes()) {
+      this.forgetPause(a); // the pause did not happen, and its write did not reach the file: only memory has it
+      return false;
+    }
+    a.requeue = true;
+    return true;
+  }
+
+  /** Takes a pause whose queue write failed out of memory again. */
+  private forgetPause(a: Active): void {
+    a.pause = undefined;
+    a.requeue = false;
+    if (a.pauseOwnsSave) {
+      a.pauseOwnsSave = false;
+      this.dropSavedAhead(a);
+    } else {
+      this.setPauseOnJob(a.queued.runId, undefined);
+    }
+  }
+
+  /**
+   * Takes a pause that was queued for a run out of the queue file again, because run.json could not be written. False when
+   * the file could not be written: nothing is changed then, and the run must stay paused, or a later start would apply the
+   * old pause to a run that went on.
+   */
+  private dropPause(a: Active): boolean {
+    if (!a.pause) return true;
+    const { runId } = a.queued;
+    const saved = this.pending;
+    if (a.pauseOwnsSave) this.pending = saved.filter((p) => p.runId !== runId || p.job.kind !== "resume");
+    else {
+      this.pending = [...saved];
+      this.setPauseOnJob(runId, undefined);
+    }
+    try {
+      this.persist();
+    } catch {
+      this.pending = saved;
+      return false;
+    }
+    if (a.pauseOwnsSave) a.savedAhead = false;
+    this.unsavedResumes.delete(runId);
+    a.pauseOwnsSave = false;
+    a.pause = undefined;
+    a.requeue = false; // the run goes on, so an interruption later must not queue its resume again
+    return true;
+  }
+
+  /** Sets (or clears) the pause of the queued resume of a run, in memory and in the next save of the queue. */
+  private setPauseOnJob(runId: string, pause: RestartPauseIntent | undefined): void {
+    const i = this.pending.findIndex((p) => p.runId === runId && p.job.kind === "resume");
+    const job = this.pending[i]?.job;
+    if (job?.kind === "resume") this.pending[i] = { ...this.pending[i]!, job: { ...job, pause } };
+  }
+
+  /**
+   * A paused run that no watcher resumes found its code area taken: queue its resume for when the other run is done.
+   * Without this nothing would ever go on with it.
+   */
+  private resumeAfterArea(q: QueuedJob, run: RunSummary, log: (line: string) => void): void {
+    const holder = steppedAsideFor(run);
+    try {
+      if (!holder || !isPausedForUpdate(run) || !this.restartPause?.resume(q, run)) return;
+    } catch {
+      return;
+    }
+    if (this.isQueued(q.runId)) return;
+    this.unsavedResumes.set(q.runId, { ...q, job: { kind: "resume", runId: q.runId }, afterRun: holder });
+    if (!this.saveResumes()) log(`✘ the resume after the other run is not saved yet; a restart waits until it is`);
+  }
+
+  /** Does the run that a resume waits for still work (and so hold its code area)? */
+  private stillHolds(q: QueuedJob): boolean {
+    const id = q.afterRun;
+    if (!id) return false;
+    if (this.active.has(id) || markedRunning(id, queuedWorkspace(q))) return true;
+    try {
+      return loadRun(this.o.runsDir, id)?.status === "running";
+    } catch {
+      return false;
+    }
+  }
+
+  private areaTimer?: NodeJS.Timeout;
+
+  private stopAreaTimer(): void {
+    if (this.areaTimer) clearTimeout(this.areaTimer);
+    this.areaTimer = undefined;
+  }
+
   /** Set by close(): the scheduler starts nothing and holds no timer any more. */
   private closed = false;
   private capTimer?: NodeJS.Timeout;
@@ -1296,6 +1471,7 @@ export class Scheduler {
   private stopCapTimer(): void {
     if (this.capTimer) clearTimeout(this.capTimer);
     this.capTimer = undefined;
+    this.stopAreaTimer();
     this.stopMonthTimer();
     this.stopSignInTimer();
     if (this.diskTimer) clearTimeout(this.diskTimer);
@@ -1345,6 +1521,10 @@ export class Scheduler {
 
   private pump() {
     if (this.paused || this.closed || this.holding || this.o.importPaused?.()) return;
+    if (this.areaWaitsUnread) {
+      this.areaWaitsUnread = false;
+      this.recoverAreaWaits();
+    }
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
     // runs only: a run that already started may hold the turn to merge or a file area that the others wait for, so
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0
@@ -1624,6 +1804,8 @@ export class Scheduler {
       return wsHold(q) ?? (installOver() ? "install_budget" : undefined) ?? (projectOver(q) ? "project" : undefined);
     };
     const locked = (q: QueuedJob) => {
+      // a saved resume never starts while its run is still active, nor while the run it waits for works
+      if (this.active.has(q.runId) || this.stillHolds(q)) return true;
       const active = [...this.active.values()].map((a) => a.queued);
       return !!((q.lockKey && active.some((a) => a.lockKey === q.lockKey)) || (q.repoLock && active.some((a) => a.repoLock === q.repoLock)));
     };
@@ -1794,6 +1976,20 @@ export class Scheduler {
       clearTimeout(this.diskTimer);
       this.diskTimer = undefined;
     }
+    // A run of another process (or a marker that is left over) frees its area without an event: look again.
+    if (this.pending.some((q) => q.afterRun)) {
+      if (!this.areaTimer) {
+        this.areaTimer = setTimeout(() => {
+          this.areaTimer = undefined;
+          try {
+            this.pump();
+          } catch {
+            // the next queue change writes the file again
+          }
+        }, this.o.areaRecheckMs ?? AREA_RECHECK_MS);
+        this.areaTimer.unref();
+      }
+    } else this.stopAreaTimer();
     // The container service comes back without an event of the queue: ask it again from time to time.
     const down = this.pending.length ? containersDown() : undefined;
     if (down !== this.containersSaid) {
@@ -1974,7 +2170,10 @@ export class Scheduler {
       queuedAt: q.enqueuedAt,
       cancelledBy: () => a.cancelledBy,
       // a stop request (an overrule) ends the run before this step, never once a merge started
+      savePause: (intent: RestartPauseIntent) => this.savePause(a, intent),
+      dropPause: () => this.dropPause(a),
       stopBefore: (stepId: string) => {
+        const first = a.step === undefined;
         a.step = stepId;
         const refused = this.passGate();
         if (refused) return refused;
@@ -1982,9 +2181,8 @@ export class Scheduler {
         this.stopRequests.delete(q.runId);
         if (stepIs(stepId, MERGE_GUARD) || (a.summary && mergeStarted(a.summary, 0))) {
           a.merging = true;
-          return undefined;
-        }
-        return why;
+        } else if (why) return why;
+        return this.pauseAt(a, stepId, first);
       },
     };
     const j = q.job;
@@ -2006,7 +2204,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}) });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.pause ? { pause: j.pause } : {}) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {
@@ -2026,6 +2224,7 @@ export class Scheduler {
         if (a.requeue && ended?.status === "cancelled" && ended.reason === RESTART_INTERRUPTED) this.requeueInterrupted(q, common.log);
         // a saved resume goes only when the run ended with an outcome: a failed engine promise may have left its state unwritten
         else if (a.savedAhead && ended && ended.status !== "running") this.dropSavedAhead(a);
+        if (ended?.status === "stopped") this.resumeAfterArea(q, ended, common.log);
         this.recent.set(q.runId, a);
         setTimeout(() => this.recent.delete(q.runId), 10 * 60_000).unref();
         try {

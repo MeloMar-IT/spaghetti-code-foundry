@@ -2,7 +2,7 @@ import { isLocalRepoName } from "./auth/local-name.js";
 import { validGithubName } from "./auth/repo-url.js";
 import type { WatcherConfig } from "./config.js";
 import { explainError, isRestartStop, isSignInStop, matchesRule, NO_AI_SIGN_IN, RESTART_STOP_WHAT, SIGN_IN_STEPS } from "./errors.js";
-import { isIssueLimitStop, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
+import { isIssueLimitStop, isPausedForUpdate, isProjectBudgetStop, isStoppedCancel, isTimeLimitStop, isUserBudgetStop, type RunSummary } from "./engine/state.js";
 import { classifyFailure, failureSummary, isEnvironmentFailure, type FailureCause, type FailureSummary } from "./failure.js";
 import { parseWaitsFor } from "./queue/waits-for.js";
 import { statusHelp, statusName } from "./words.js";
@@ -194,6 +194,8 @@ export interface NextData {
   choreWait?: ChoreWait;
   /** `restart`: a queued job waits because the server drains before a restart. */
   drain?: boolean;
+  /** `cancelled` / `restart`: a waiting restart paused the run before its next step; it goes on by itself. */
+  paused?: boolean;
   /** `user_limit`: which per-user limit holds the job. */
   userLimit?: QueueLimit;
   /** `sign_in`: how many runs wait for the sign-in. */
@@ -426,6 +428,9 @@ function chain(bs: BlockerInfo[] | undefined, depth = 0): string {
 const sentence = (why: string, say: string) => `${why} — ${say}.`;
 
 /** A `cancelled` run that the Foundry itself stopped for an update or a restart, and that goes on. */
+const PAUSED_WHY = "The run is paused for an update";
+const PAUSED_SAY = "nothing to do, it goes on with its next step by itself";
+
 const restartStopped = (kind: NextKind, d: NextData): boolean => kind === "cancelled" && !d.ended && !d.retired && isRestartStop(d.reason);
 
 /**
@@ -787,6 +792,11 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     }
     case "restart": {
       who = "Foundry";
+      if (d.drain && d.paused) {
+        why = PAUSED_WHY;
+        say = PAUSED_SAY;
+        break;
+      }
       if (d.drain) {
         why = "The server finishes its runs before it restarts";
         say = "nothing to do, it starts after the restart";
@@ -985,10 +995,11 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
     case "cancelled": {
       why = "The run was cancelled";
       const restarted = restartStopped(kind, d);
-      if (restarted) why = RESTART_STOP_WHAT;
+      if (restarted) why = d.paused ? PAUSED_WHY : RESTART_STOP_WHAT;
       if (d.ended) { why = "The run was cancelled while it was stopped"; action = "Nothing — it was cancelled"; say = "nothing to do"; }
       else if (d.retired) { who = "You"; action = "Start a new run if you want it"; say = "start a new run if you want it"; w = runWhere ?? where; }
-      else if (d.watched && restarted) say = "nothing to do, it goes on after the restart";
+      else if (restarted && d.paused) say = PAUSED_SAY;
+      else if (d.watched && restarted) say ="nothing to do, it goes on after the restart";
       else { who = "You"; action = "Resume the run on its page if you want it"; say = "resume the run on its page if you want it"; w = runWhere ?? where; }
       break;
     }
@@ -1031,7 +1042,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker",workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
@@ -1186,7 +1197,8 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
   const make = (k: NextKind, extra: NextData = {}) => nextStep(k, base, { ...d, ...extra });
   const reason = run.reason ?? "";
 
-  if (o.queued) { const qn = queuedNext(o.queued); return make(qn.kind, qn.data); }
+  const paused = run.status === "cancelled" && isRestartStop(reason) && isPausedForUpdate(run);
+  if (o.queued) { const qn = queuedNext(o.queued); return make(qn.kind, paused && qn.kind === "restart" ? { ...qn.data, paused: true } : qn.data); }
   if (o.superseded && run.status !== "running" && run.status !== "succeeded") return make("superseded");
   if (o.issueClosed && issue !== undefined && run.status !== "running" && run.status !== "succeeded" && !runClosedIssue(run, run.status === "failed")) return make("issue_closed", { issueUrl: o.issueUrl ?? gh });
   switch (run.status) {
@@ -1202,7 +1214,7 @@ export function runNextStep(run: RunSummary, o: RunNextOptions = {}): NextStep {
       const k: NextKind = id === "approve_plan" ? "approve_plan" : id === "approve_split" ? "approve_split" : "approval";
       return make(k, { message: run.waiting?.message });
     }
-    case "cancelled": return make("cancelled", { ended: isStoppedCancel(reason) || undefined });
+    case "cancelled": return make("cancelled", { ended: isStoppedCancel(reason) || undefined, ...(paused ? { paused: true } : {}) });
     case "stopped": {
       // The watcher saw the issue without its trigger label: nothing continues the run, so nobody is asked.
       if (asksQuestions(run) && run.parkedAt) return make("parked");

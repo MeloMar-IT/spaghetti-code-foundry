@@ -9,6 +9,33 @@ import { isStoppedCancel, type RunSummary } from "../engine/state.js";
 export const OVERRULE_ANSWER_MAX = 1000;
 export const MERGE_STEPS: readonly string[] = ["push_develop", "push_main"];
 export const MERGE_GUARD: readonly string[] = ["merge_develop", "merge_main", "push_develop", "push_main"];
+/** Merge, push and release sequences: from `open` until one of `close` delivered, a run is not paused (#1588). */
+export const OPEN_SEQUENCES: readonly { open: string; close: readonly string[] }[] = [
+  { open: "merge_develop", close: ["push_develop"] },
+  { open: "merge_main", close: ["push_main"] },
+  { open: "merge_back", close: ["push_back", "hotfix_done"] },
+  { open: "sonar_deliver_merge", close: ["sonar_deliver_push", "sonar_deliver_end"] },
+];
+/** Waits for the merge turn hold none, so a run may be paused before them. */
+export const PAUSE_IN_SEQUENCE: readonly string[] = ["wait_develop", "wait_back"];
+/** A push that printed one of these did not deliver: it merges or waits again. */
+const PUSH_AGAIN = /^(?:MOVED|LOCAL_BUSY|BATCH_CHANGED)\s*$/m;
+
+/** True when `stepId` would start inside a sequence that is not finished. */
+export function inOpenSequence(run: Pick<RunSummary, "history"> | undefined, stepId: string): boolean {
+  const history = run?.history;
+  if (!Array.isArray(history) || stepIs(stepId, PAUSE_IN_SEQUENCE)) return false;
+  return OPEN_SEQUENCES.some(({ open, close }) => {
+    let opened = -1;
+    let closed = -1;
+    history.forEach((h, i) => {
+      if (stepIs(h.id, [open])) opened = i;
+      else if (h.ok && stepIs(h.id, close) && !PUSH_AGAIN.test(h.output ?? "")) closed = i;
+    });
+    return opened > closed;
+  });
+}
+
 /** The batch note tools/post-questions puts after the decided section; not part of a decision. */
 export const EPIC_NOTE = "Each issue in this batch is decided on its own, so two issues may decide the same topic differently.";
 

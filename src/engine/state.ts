@@ -227,6 +227,11 @@ export interface RunSummary {
   timeoutHandovers?: number;
   /** After a time limit: the step to continue at once the areas are claimed again. Absent: none. */
   retryStep?: string;
+  /**
+   * Set while a waiting restart has paused the run before its next top-level step (#1588): when, and that step. It stays
+   * while the run takes its code areas again (`claim_areas`, `wait_for_area`), and goes once another step is reached.
+   */
+  pausedForUpdate?: { at: string; step: string };
   /** The last 50 resumes (when, and the step each restarted at); the monitor reads it to find restart loops. */
   resumeLog?: { at: string; from: string }[];
   /** When each run container was started and how long it took in ms, the last 50 (#1451). */
@@ -689,6 +694,12 @@ function briefFrom(s: RunSummary, id: string, mtimeMs: number): RunBrief {
 
 export const runFile = (runDir: string) => join(runDir, "run.json");
 export const liveLogFile = (runDir: string) => join(runDir, "live.log");
+
+/** Is the run paused for an update? Run files are data: the field counts only with its two strings. */
+export function isPausedForUpdate(r: Pick<RunSummary, "pausedForUpdate">): boolean {
+  const p: unknown = r.pausedForUpdate;
+  return typeof p === "object" && p !== null && "at" in p && typeof p.at === "string" && "step" in p && typeof p.step === "string";
+}
 
 export function saveRun(s: RunSummary) {
   if ((s as unknown as Record<symbol, unknown>)[SLIM_RUN]) throw new Error("a slim run cannot be saved");

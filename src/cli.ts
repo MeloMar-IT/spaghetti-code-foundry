@@ -24,7 +24,7 @@ import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, stayAfterHandover, type SettingsRestart } from "./server/api-restart.js";
-import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
+import { otherRestartIdle, restartIdle, restartPauseFor, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
 import { stopForContainer, stopGrace, stopsInContainer } from "./container.js";
 import { inContainer } from "./platform/setup.js";
@@ -861,6 +861,8 @@ async function main(argv: string[]): Promise<number> {
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
       const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken() || !!ctx.stopping, handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
+      // while any restart waits, runs pause at their next step instead of being waited for (#1588)
+      ctx.scheduler.setRestartPause(restartPauseFor(ctx, { supervised: () => safeRestart.available() }));
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();
       new MemoryWatch({

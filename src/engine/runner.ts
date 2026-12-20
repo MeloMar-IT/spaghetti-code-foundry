@@ -67,11 +67,11 @@ import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
-import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
+import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
-import { isStoryRun,markRetryStart, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
+import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
-import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isStoppedCancel, listRunBriefs, loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
+import { answerRoom, appendLiveLog, claimRunDir, ensureWorkspaceTestSlots, isPausedForUpdate, isStoppedCancel, listRunBriefs,loadRun, RUN_ID_RE, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, workspaceRunsDir, LOCAL_TEST_LINE, PROMOTION_REFUSED, runFile, saveRun, PROJECT_BUDGET_REASON, projectOfVars, spentToday, spentTodayBy, spentTodayByProject, STOPPED_CANCEL_REASON, taskWithAnswers, USER_BUDGET_REASON, TASK_MAX_BYTES, type ProjectRef, type RunStatus, type RunSummary } from "./state.js";
 import { render } from "./template.js";
 import { isPersonActor, type OutputClassifier } from "./untrusted.js";
 import { carryDepsInContainer, carryRunSkills, markPlanCheckFailed, PLAN_CHECK_STEP } from "./plan-carry.js";
@@ -122,6 +122,10 @@ interface CommonOptions {
   signal?: AbortSignal;
   /** Asked before each top-level step: a non-empty answer stops the run there with that reason (the step runs on resume). */
   stopBefore?: (stepId: string) => string | undefined;
+  /** Called after `stopBefore` answered RESTART_PAUSE and run.json is saved: queues the resume. False: not saved, do not pause. */
+  savePause?: (intent: RestartPauseIntent) => boolean;
+  /** Called when the pause was queued but run.json could not be written: takes the queued pause back. False: it is still queued. */
+  dropPause?: () => boolean;
   log?: (msg: string) => void;
   /** Called whenever run.json is written. */
   onUpdate?: (summary: RunSummary) => void;
@@ -187,6 +191,8 @@ export interface ResumeOptions extends CommonOptions {
   decision?: ApprovalDecision;
   /** A watcher restarts a run that failed because of its environment: the run counts the restart. */
   envRestart?: boolean;
+  /** The pause a waiting restart queued with this resume (see RestartPauseIntent). */
+  pause?: RestartPauseIntent;
 }
 
 export function newRunId(now = new Date()): string {
@@ -462,6 +468,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // Records of step visits that the history does not name (a parallel sibling that finished or a step cut short by the stop)
   // are not recovered: the run's test counts are then not known, rather than too low.
   if (summary.testRecording === 1 && unrecordedTestRuns(summary.runDir, (summary.history ?? []).map((h) => h.logFile ?? ""))) summary.testCountsUnknown = true;
+  // a pause whose run.json was not written before the end of the process (#1588): the queued pause goes on
+  if (opts.pause && !opts.from && !opts.decision && !isPausedForUpdate(summary)) applyPauseIntent(summary, opts.pause);
   const from = opts.from ?? summary.state.next;
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
@@ -484,6 +492,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const retry = pendingRetry(summary, from, summary.state.next);
   const retryOver = retry && timeLimitsUsed(summary, listRunBriefs(opts.runsDir)) >= retry.of ? retry : undefined;
   if (!retryOver) markRetryStart(summary, from, new Date().toISOString());
+  // a resume of a paused run (also one that waited for its areas again) keeps its step visit counts (#1588)
+  const keepVisits = isPausedForUpdate(summary) && !opts.from && !opts.decision && !cloneFrom
+    && (restartInterrupted(summary) || summary.status === "running" || (summary.status === "stopped" && from === "claim_areas"));
   // a step kept in the run container is picked up only by the resume of a run that a restart interrupted, or that its server stopped
   // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
   if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
@@ -510,7 +521,12 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   if (gone) resumeLog(`! took over the run of process ${gone.pid} (since ${gone.startedAt}): that process is gone`);
   if (autonomy.changed) recordRunAutonomy(autonomy, resumeLog, evidence, { resumed: true, was: autonomy.was });
   else logAutonomyProblems(autonomy.problems, resumeLog);
-  summary.state.visits = {}; // fresh loop budget
+  if (!keepVisits) {
+    summary.pausedForUpdate = undefined;
+    summary.state.visits = {}; // fresh loop budget
+  } else if (from === "claim_areas" && summary.state.visits.claim_areas) {
+    summary.state.visits.claim_areas -= 1; // the claim again after a pause is not a visit
+  }
   if (retryOver) {
     // the last retry went to another run of the story: this one fails as it would without retries
     summary.retryStep = undefined;
@@ -678,6 +694,8 @@ async function drive(
     deliverySettings: opts.deliverySettings ?? (() => config.delivery),
     signal: opts.signal,
     stopBefore: opts.stopBefore,
+    savePause: opts.savePause,
+    dropPause: opts.dropPause,
     lost,
     ...(dailyCap !== undefined ? { dailyCostUsd: () => spentToday(opts.runsDir) } : {}),
     log,
@@ -993,6 +1011,48 @@ function resumePoint(step: Step, scope: Scope, engine: Engine): string {
   return mine.at(-2)?.id.slice(scope.prefix.length) ?? step.id;
 }
 
+/**
+ * Ends the run before `stepId` for a waiting restart (#1588). The resume is queued first, with where it goes on
+ * (`savePause`), then run.json is written. A crash between the two writes leaves the queued resume, which applies the
+ * pause (`applyPauseIntent`). False when the resume could not be queued, or run.json could not be written and the queued
+ * resume was taken back: the run goes on. A queued resume that cannot be taken back keeps the run paused.
+ */
+function pauseRun(engine: Engine, flow: Pick<Flow, "steps">, stepId: string): boolean {
+  const { summary } = engine;
+  const before = { next: summary.state.next, retryStep: summary.retryStep, pausedForUpdate: summary.pausedForUpdate };
+  const entry = pauseEntry(flow, summary.history, stepId);
+  // paused again while it still takes its areas back: the step it was first paused before stays
+  const intent: RestartPauseIntent = { step: before.pausedForUpdate?.step ?? stepId, next: entry.next, retryStep: entry.retryStep ?? summary.retryStep };
+  let problem = "the resume could not be saved";
+  if (engine.savePause?.(intent) !== false) {
+    applyPauseIntent(summary, intent);
+    try {
+      engine.save();
+      engine.log(`■ paused before "${stepId}" for an update: it goes on with this step after the restart${entry.next === stepId ? "" : " (it takes its code areas again first)"}`);
+      return true;
+    } catch (e) {
+      problem = (e as Error).message;
+      // the run goes on only when its queued resume is gone: else a later start would repeat what it does from here
+      if (engine.dropPause?.() === false) {
+        engine.log(`! run.json could not be written before "${stepId}" (${problem}) and the queued resume cannot be removed: the run stays paused, and that resume goes on with it`);
+        return true;
+      }
+    }
+  }
+  summary.state.next = before.next;
+  summary.retryStep = before.retryStep;
+  summary.pausedForUpdate = before.pausedForUpdate;
+  engine.log(`! could not pause before "${stepId}" for an update: ${problem} — the run goes on`);
+  return false;
+}
+
+/** Puts a queued pause into the run: where it goes on, and the step it waits before. */
+function applyPauseIntent(summary: RunSummary, p: RestartPauseIntent): void {
+  summary.state.next = p.next;
+  summary.retryStep = p.retryStep;
+  summary.pausedForUpdate = { at: new Date().toISOString(), step: p.step };
+}
+
 /** What a plugin check gets (#786): ids, names and counts only. No task, issue text or paths. */
 function checkInput(summary: RunSummary, point: CheckPoint, at?: { step: { id: string; type: string }; scope: Scope; visit: number }): PluginCheckInput {
   const facts = baseFacts(summary);
@@ -1048,7 +1108,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     if (engine.signal?.aborted) return { outcome: "cancelled", reason: stopReason("cancelled by user"), ...here() };
     // no await between the abort check and stopBefore: a safe restart relies on it to never cut a push or merge step
     const stopNow = top ? engine.stopBefore?.(step.id) : undefined;
-    if (stopNow) {
+    if (stopNow === RESTART_PAUSE) {
+      // false: the pause could not be saved, so the run goes on with the step (the drain limit is the backstop)
+      if (pauseRun(engine, flow, step.id)) return { outcome: "cancelled", reason: RESTART_INTERRUPTED, ...here() };
+    } else if (stopNow) {
       engine.log(`■ stopped before "${step.id}": ${stopNow}`);
       return { outcome: "stopped", reason: stopNow, ...here() };
     }
@@ -1108,6 +1171,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       }
     }
 
+    // past the lock steps a paused run has its areas again: the pause is over
+    if (top && summary.pausedForUpdate && step.id !== "claim_areas" && step.id !== "wait_for_area") summary.pausedForUpdate = undefined;
     const visit = (visits[step.id] = (visits[step.id] ?? 0) + 1);
     const maxVisits = step.max_visits ?? flow.defaults.max_visits ?? DEFAULT_MAX_VISITS;
     if (visit > maxVisits) return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" exceeded max_visits (${maxVisits})`, ...here() };
