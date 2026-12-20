@@ -250,7 +250,7 @@ export function resolvePendingAiAudit(log?: (msg: string) => void): void {
   try {
     const r = withAuthLock(() => replayPendingLocked((id) => read().accounts.some((a) => a.id === id)), 500);
     if (r.written) msg = "audit: the missing lines of an AI account removal were written";
-    else if (r.setAside) msg = "audit: ai-accounts-pending.json was set aside; the log already shows another removal of that account";
+    else if (r.setAside) msg = "audit: ai-accounts-pending.json was set aside as ai-accounts-pending.set-aside.*.json; the log already shows another removal of that account";
   } catch (e) {
     const why = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
     msg = `audit: the lines of an AI account removal could not be written (${why})`;
