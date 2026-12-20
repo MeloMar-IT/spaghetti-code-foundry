@@ -83,6 +83,62 @@ describe("FixRunReads", () => {
     expect(lines[0]).toContain("no such run");
   });
 
+  it("lastTry gives the time of the last failed read, 0 when never read or after a read that worked", () => {
+    const { reads } = setup();
+    expect(reads.lastTry("r1")).toBe(0);
+    reads.load("r1", broken, T);
+    expect(reads.lastTry("r1")).toBe(T);
+    reads.load("r1", broken, T + 5);
+    expect(reads.lastTry("r1")).toBe(T + 5);
+    reads.load("r1", broken, T + 6);
+    reads.load("r1", broken, T + COOL + 6);
+    expect(reads.lastTry("r1")).toBe(T + COOL + 6);
+    reads.load("r1", withCommit, T + 2 * COOL + 6);
+    expect(reads.lastTry("r1")).toBe(0);
+    reads.load("r2", noCommit, T);
+    expect(reads.lastTry("r2")).toBe(0);
+  });
+
+  const fail = (reads: FixRunReads, dirName: string, at: number, times = 3) => {
+    for (let i = 0; i < times; i++) reads.load(dirName, broken, at);
+  };
+
+  it("toRead keeps the newest-first order of runs never read", () => {
+    const { reads } = setup();
+    expect(reads.toRead(["a", "b", "c"], T)).toEqual(["a", "b", "c"]);
+  });
+
+  it("toRead leaves out a run without a commit and a run in its cooldown", () => {
+    const { reads } = setup();
+    reads.load("a", noCommit, T);
+    fail(reads, "b", T);
+    expect(reads.toRead(["a", "b", "c"], T)).toEqual(["c"]);
+    expect(reads.toRead(["a", "b", "c"], T + COOL)).toEqual(["c", "b"]);
+  });
+
+  it("toRead keeps a newest run in its first tries first", () => {
+    const { reads } = setup();
+    fail(reads, "a", T, 1);
+    expect(reads.toRead(["a", "b"], T)).toEqual(["a", "b"]);
+  });
+
+  it("toRead puts a run whose tries ran out after an older run never read (#1667)", () => {
+    const { reads } = setup();
+    fail(reads, "a", T);
+    expect(reads.toRead(["a", "b"], T + COOL)).toEqual(["b", "a"]);
+  });
+
+  it("toRead reads the run tried longest ago first among runs whose tries ran out", () => {
+    const { reads } = setup();
+    fail(reads, "a", T + 10);
+    fail(reads, "b", T);
+    expect(reads.toRead(["a", "b"], T + 10 + COOL)).toEqual(["b", "a"]);
+    const same = setup().reads;
+    fail(same, "a", T);
+    fail(same, "b", T);
+    expect(same.toRead(["a", "b"], T + COOL)).toEqual(["a", "b"]);
+  });
+
   it("takes its own number of tries and cooldown", () => {
     const { reads } = setup(2, 1000);
     reads.load("r1", broken, T);

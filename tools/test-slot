@@ -40,7 +40,10 @@
 //        does not get the variable). When the command starts, one line with that word ("full" for an agent's full run) is added
 //        to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
 //        nothing for a command that cannot start, a narrow agent run or a test-slot inside another one. When the line cannot
-//        be added, test-runs.missing is made instead),
+//        be added, test-runs.missing is made instead. Each command writes its own test-runs.<startMs>-<pid>.pending before it
+//        starts and removes it once its line is in. A marker it did not write is never touched, so a marker left by a
+//        crashed or failed command keeps the counts "not known", also next to commands running at the same time. If its own
+//        marker cannot be written, the command does not run (exit 75)),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
 //      FACTORY_TEST_SLOT_TRACK_MS (how often the processes are noted while a limit or a track file is set; default 2000).
 //      FACTORY_TEST_SLOT_AGENT (set by the test gate of agent steps; the command does not get the variable; any other value
@@ -76,7 +79,7 @@
 // this process exits is continued first. No pause with FACTORY_VAR_TEST_SLOTS=0 or a slots folder that cannot be used.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync,rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { getPriority } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 
@@ -611,9 +614,13 @@ if (startedFile) {
 let have = 0;
 try { have = getPriority(); } catch { /* unknown: count it as normal */ }
 const more = Math.min(nice, 19) - have;
-// The record of the run comes before the command. `test-runs.pending` says a run of this kind may be coming: its line
-// replaces it once the process exists (settleRun), and a command that cannot start removes it again (dropRun). When the
-// pending file cannot be written nothing runs (exit 75): a run that is not recorded must never look like none.
+// The record of the run comes before the command. This command's own pending file says a run of this kind may be coming:
+// its line replaces it once the process exists (settleRun), and a command that cannot start removes it again (dropRun).
+// When it cannot be written nothing runs (exit 75): a run that is not recorded must never look like none.
+// Rollback: an older Foundry reads and cleans up only `test-runs.pending` and `test-runs.missing`. So the old name is
+// there too before the command starts (keepForOlder). No command ever removes or changes it, so commands need no lock
+// between them; the engine removes it with the records of the step. Its content says "look at the own files", so newer
+// readers pass over it, and an older reader after a rollback calls such a step's counts not known.
 // With `nice` the process is `nice` itself, which starts even when the command is not there: the command must be a program too.
 const runnable = (file) => {
   try {
@@ -630,23 +637,59 @@ const onPath = (name) => (env.PATH ?? "").split(delimiter).map((d) => `${d || ".
 const program = (name) => (name.includes("/") ? name : (onPath(name) ?? name));
 const found = () => (cmd.includes("/") ? runnable(cmd) : onPath(cmd) !== undefined);
 const recordRun = Boolean(waitDir && kind) && (more <= 0 || found());
-const pendingFile = join(waitDir, "test-runs.pending");
+// The name matches TEST_RUNS_PENDING_NAME in src/steps/slot-waits.ts.
+const ownName = `test-runs.${startedAt}-${process.pid}.pending`;
+const pendingFile = join(waitDir, ownName);
+const legacyFile = join(waitDir, "test-runs.pending");
+const missingFile = join(waitDir, "test-runs.missing");
 if (recordRun) {
   try {
     writeFileSync(pendingFile, `${kind}\n`);
+    keepForOlder();
   } catch {
+    try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
     release();
     try { if (startedFile) rmSync(startedFile, { force: true }); } catch { /* the step reads no start */ }
     console.error(`test-slot: cannot record the test run in ${waitDir} — not running`);
     process.exit(75);
   }
 }
-/** The command started: its line goes in, then the pending file goes. Whatever cannot be written stays as "not known". */
+/**
+ * Makes sure the old name is there. A file that is there already stays as it is, also one made while this runs (an older
+ * version may be at work in the same folder). A new one is written beside it and hard-linked, so it is never seen
+ * half-written and replaces nothing. Throws when it cannot be made: then the command must not run.
+ */
+function keepForOlder() {
+  if (oldNameThere()) return;
+  // The content matches TEST_RUNS_LEGACY_CONTENT in src/steps/slot-waits.ts.
+  const content = "see test-runs.*.pending\n";
+  const tmp = `${pendingFile}.tmp`;
+  try {
+    writeFileSync(tmp, content);
+    try {
+      linkSync(tmp, legacyFile);
+    } catch (e) {
+      if (!["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"].includes(e.code)) throw e;
+      writeFileSync(legacyFile, content, { flag: "wx" }); // no hard links here; half-written reads as "not known"
+    }
+  } catch (e) {
+    if (e.code !== "EEXIST" || !oldNameThere()) throw e;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+/** True when a file has the old name. Throws for anything else there: an older cleanup would not keep it. */
+function oldNameThere() {
+  const st = lstatSync(legacyFile, { throwIfNoEntry: false });
+  if (st && !st.isFile()) throw new Error("the old pending name is not a file");
+  return Boolean(st);
+}
+/** The command started: its line goes in, then the own file goes. Whatever cannot be written stays as "not known". */
 function settleRun() {
   try {
     appendFileSync(join(waitDir, "test-runs"), `${kind}\n`);
   } catch {
-    try { writeFileSync(join(waitDir, "test-runs.missing"), ""); } catch { return; } // the pending file stays: not known
+    try { writeFileSync(missingFile, ""); } catch { return; } // the own file stays: not known
   }
   try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
 }

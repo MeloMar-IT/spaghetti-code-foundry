@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { saveRun, type RunBrief, type RunSummary } from "../src/engine/state.js";
 import { decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys, withoutStoryRuns } from "../src/monitor/breaker.js";
+import { outboxFile, readOutbox } from "../src/monitor/fix-outbox.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import { loadFindings, saveFindings, type Finding } from "../src/monitor/findings.js";
 import { breakerNow, guardFile, logFile, loadGuard, storiesVerdict, switchStories, type LogEntry } from "../src/monitor/guard.js";
@@ -445,6 +446,50 @@ describe("the monitor with the circuit breaker", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  const fixLines = () => logLines().filter((l) => l.event === "fix-failed");
+
+  it("an event not delivered survives a rollback to a version that does not know it, and is delivered once", async () => {
+    found = [];
+    seedStory();
+    storyRun("failed", 11); // finishes after the clock of the check that counts it
+    mkdirSync(logFile(), { recursive: true }); // the monitor log cannot be written
+    await check(10);
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 1 });
+    expect(readOutbox(outboxFile(file))).toMatchObject([{ issue: 12, count: 1, repaired: true }]);
+    // The older version loads the findings and writes them with only the fields of `fixFailed` that it knows.
+    const data = JSON.parse(readFileSync(file, "utf8")) as { version: number; findings: Finding[] };
+    const rewritten = data.findings.map((f) => {
+      const { count, at: when, from, runs } = f.fixFailed!;
+      return { ...f, fixFailed: { count, at: when, ...(from ? { from } : {}), runs } };
+    });
+    writeFileSync(file, JSON.stringify({ version: 1, findings: rewritten }));
+    rmSync(logFile(), { recursive: true });
+    monitor = mk(); // the new version again
+    const st = await check(15);
+    expect(fixLines()).toMatchObject([{ count: 1, issue: 12 }]);
+    expect(st.lastActions.some((a) => a.includes("the fix failed: bug story #12"))).toBe(true);
+    expect(repairsSince(0)).toMatchObject([{ repair: "bug-story", result: "failed" }]);
+    expect(readOutbox(outboxFile(file))).toEqual([]);
+    await check(20);
+    expect(fixLines()).toHaveLength(1);
+    expect(repairsSince(0)).toHaveLength(1);
+  });
+
+  it("saves no count while the event cannot be saved, and delivers it once when it can", async () => {
+    found = [];
+    seedStory();
+    storyRun("failed", 1);
+    mkdirSync(outboxFile(file));
+    expect((await check(10)).lastError).toBeDefined();
+    expect(stored()[0]!.fixFailed).toBeUndefined();
+    rmSync(outboxFile(file), { recursive: true });
+    await check(15);
+    await check(20);
+    expect(stored()[0]!.fixFailed).toMatchObject({ count: 1 });
+    expect(fixLines()).toHaveLength(1);
+    expect(repairsSince(0)).toHaveLength(1);
   });
 
   it("does not open without report_to or while off", async () => {

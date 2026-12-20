@@ -314,7 +314,8 @@ export function questionCostInFlight(now: Date = new Date()): number {
   const day = dayOf(now);
   return readHolds().reduce((n, h) => {
     const done = unsettled.get(h.id);
-    if (!done) return n + h.usd;
+    // a call whose deadline was on an earlier day spends nothing of this one
+    if (!done) return h.until && dayOf(new Date(h.until)) < day ? n : n + h.usd;
     return dayOf(done.at) === day ? n + done.add.costUsd : n;
   }, 0);
 }
@@ -791,7 +792,7 @@ export class HelpTurns {
     const heldUsd = target.free ? 0 : (caps.maxBudgetUsd ?? 0);
     let hold: string;
     try {
-      hold = holdSpend(job.owner, job.ref.message, heldUsd, this.opts);
+      hold = holdSpend(job.owner, job.ref.message, heldUsd, { ...this.opts, timeoutMs: caps.timeoutMs });
     } catch {
       this.deps.log?.("help: the spending of a turn could not be stored");
       return { ok: false, output: "", error: SPEND_NOT_STORED };

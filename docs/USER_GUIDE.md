@@ -285,7 +285,9 @@ The Mac setup has had the most use. These are the limits of the other two.
 - A sandboxed step is held a little less strictly than on a Mac. It can create a file that only the server should
   make, when that file does not exist yet (for example the skill lock or the evidence). The Foundry removes it when
   the step ends, or before the run goes on after a crash. Until then the run page can show it. For this reason the
-  `parallel` steps of a team's run go one after another.
+  `parallel` steps of a team's run go one after another. While such a step writes `run.json`, the Foundry keeps a
+  full copy of the new text in `sandbox-guard`; if the server stops during the write, the copy is put back before the
+  run is read again (at the end of the step, at server start, or on resume).
 - The real `claude` and `codex` have not run inside the Linux sandbox. The tests use stand-ins. Do one change as a
   user before you give accounts to others.
 - The AppArmor step for Ubuntu 24.04 has not been tried on a system that enforces the restriction.
@@ -1164,7 +1166,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 
 - **Needs you:** at most one card for each item that needs you. The card shows the change's own title (the issue title), one sentence on what happened and what it means, and one main button. **See what happened** opens the technical cause. Items that are closed on GitHub, put aside with **Not now**, or finished as a split are not shown as needing you.
 - **Four counters:** **Waiting**, **Building**, **Needs your check** and **Finished today**. Each one opens **Changes** filtered to that list.
-  A failed run of a background check, or of a task you ran again, leaves **Needs your check** when a newer run of the same check or task exists.
+  A failed run of a background check, or of a task you ran again, leaves **Needs your check** when a newer run of the same check or task exists, however old the failed run is.
 - **Building now:** the five-phase strip (**Understand**, **Plan**, **Build**, **Check**, **Deliver**) and one sentence on what is happening now.
 - **Finished recently:** plain titles, with **Show all** for the rest.
 - **Your turn (Admin view):** below Today, the admin page lists the same items as [Your turn](#your-turn), with their buttons. A change is shown once: when Your turn has it, the Today cards leave it out.
@@ -1192,7 +1194,9 @@ Today asks again every 30 seconds; Your turn on the admin page every 5 seconds.
 - **Owner (admins):** an item that has a run shows the owner's name, `deleted user` when the account is gone, and nothing otherwise. Users see no owner name.
 - **Order:** the item that holds back the most stories comes first, then the one that waits longest. Items are grouped by repository.
 - **Comments that cannot be read:** an issue whose comments cannot be read in time is listed from its label alone, with no number of questions.
-- **Every waiting label counts.** The issue is listed also past the first 100 issues, also next to another status label, and also without the trigger label unless its run is parked. An answered issue stays listed until its label goes. No status comment is written on it.
+- **Every waiting label counts.** The issue is listed also past the first 100 issues, also next to another status label, and also without the trigger label while one of its runs is running or queued. An answered issue stays listed until its label goes. No status comment is written on it.
+- **Questions the Foundry will not build (#1677):** a question or approval (a plan, a split, an approval, or a question that needs an answer) of an issue that is closed on GitHub is not an item here. Neither is one of an open issue that has only a waiting label and no build label, when none of its runs is running or queued. Such an issue keeps its card on the Board, and its run does not show as a separate item. When the build label is set again, the item comes back. Dismissals of these items are kept while they are hidden, like those of current items.
+- **Acted on GitHub (#1679):** you need not tell the Foundry what you did on GitHub. A story whose pull request is merged by hand while its issue stays open is marked done at the next watcher check, and its item leaves Your turn; its run keeps its page and is not resumed. A branch merged into its base counts too (the run's own base branch). A squash or rebase merge of a branch with no pull request is not noticed. At most 10 pull requests and branches are read per check, so with more runs some are noticed at a later check. The record is kept in `hand-merged.json` in the data folder.
 - **One item per issue.** When several watchers list the same issue (the repository name is not case-sensitive), Your turn shows one item. It is the ordinary listing before an extra one, then the one that needs you, then the first watcher's. A waiting-label issue does not also get a separate item for its older runs.
 - **Something to do:** a question that needs something only you can do (a file, an account, access) is listed as "waiting for you — something to do". The action is the question's title, as one line. **Show question** opens the question and **Answer…** sends your answer as a comment on the issue. When the question names a file (`**Needs:** file <path>`), the story goes on by itself once that file is on the develop branch (the default branch without gitflow); the item says so, and no answer is needed. `/defaults` does not answer such a question. **Answer…** offers no **Use recommendation** for it, and an answer that only takes the recommendation is refused while every open question waits for a file: committing the file is what helps.
 - **A change in the repository that only you can approve:** some questions name exact commands, for example to take a generated file out of git. **Show question** then shows the commands, the repository and the branch, with **Run it…**. See [A repository change a story needs](#a-repository-change-a-story-needs).
@@ -2125,7 +2129,7 @@ Runs survive restarts: if the Foundry stops mid-run, the run is marked *interrup
 resumed. A run is never left as *running* when nothing drives it any more. At start-up, and then
 every minute, the server saves each stored *running* run whose process is gone as interrupted. The
 run's stored status is `failed` with the reason "interrupted by a restart of the server — resume it
-to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it.
+to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it. A run's `run.json` that a crash or a full disk left cut off or damaged while a sandboxed step was running is restored from its recovery copy (in `sandbox-guard/` in the data folder) at the next server start, sweep, resume or backup, before the run is read. If it cannot be restored, the resume or backup stops and names the run.
 
 A run container keeps a step that was in flight through a restart. If that step has not been picked up yet and the run cannot go on for a reason of its own — the credential store cannot be read, a stop or budget check ends the run first — the run is also marked *interrupted*, not *failed*, and the container and the step are kept. The next resume picks the step up without running it again. A step that was picked up never starts over, even when the credentials it started with can no longer be read.
 
@@ -3942,13 +3946,48 @@ Claude Code and Codex.*
 
 ### Agents
 
-Agent steps run on one of two command-line agents:
+Agent steps run on one of three command-line agents:
 
 - **Claude Code** — uses your Claude login (or an API key).
 - **Codex** — OpenAI's Codex CLI with your ChatGPT login. Install it with
   `npm i -g @openai/codex` (or use the one inside the ChatGPT desktop app) and run `codex login`.
+- **GitHub Copilot** — GitHub's Copilot CLI with a token that you store, not a login. Install it with
+  `npm install -g @github/copilot`, then run `scf auth set-copilot-token` (chapter 7). A step chooses it
+  with `agent: copilot` or a `copilot` model spec.
 
-The **Coding agents** panel shows whether each is installed and logged in.
+The **Coding agents** panel shows whether each is installed and logged in. For Copilot, "logged in" means
+that a token is stored.
+
+**What the Copilot messages mean.**
+
+- *GitHub Copilot CLI not found.* Install it with the command in the message, or set `FACTORY_COPILOT_BIN`
+  to the program's path.
+- *Not signed in: there is no stored Copilot token.* The run waits, and continues by itself once a token is
+  stored. A step with `skip_if_signed_out: true` fails instead and follows its `on_failure`.
+- *Not signed in: it refused the stored token.* Run `scf auth set-copilot-token` with a new token.
+- *Not signed in: the stored Copilot token is not valid.* Run `scf auth set-copilot-token` with a new token.
+- *GitHub Copilot did not start: the secret store could not be read (code).* The stored token may be fine, so
+  the message does not ask for a new one. Unlock the login keychain (or make the encrypted secret file readable),
+  then run the step again. The status check and the Coding agents panel show the same reason.
+- *A time limit, a stop or a usage limit* ends the run as it does for the other agents. How Copilot reports a
+  usage limit is not yet confirmed on the real CLI, so check the first one you meet.
+- *A resumed session is gone.* The step fails with the reason and starts no new session.
+- *GitHub Copilot steps cannot run with Bash rules in allowed_tools.* The step is refused before it starts,
+  and the message says why. Remove the Bash rules, or run the step on Claude or Codex, which hold the rules.
+  The same applies to `allow_commands`.
+- *`⚠ blocked: shell: …` or `⚠ failed or refused: …` in the log.* Copilot tried a tool the step does not have
+  (a shell command, or a file write in a reviewer step). A command that ran and failed is not called blocked.
+
+A Copilot step is refused before it starts in a user's or team's run, in a run container, with `repo_ops`,
+and with `sandbox: true`. Copilot runs no shell commands and no MCP tools of its own. Its settings are its
+own: a `COPILOT_*` setting in a flow or on the server is ignored, and the log names what was ignored.
+
+The token stays in the step's own `copilot-home` folder. Before and after each call the folder is checked for
+the token; a file that holds it is deleted and the log warns with its name. If the folder cannot be checked
+(for example a full disk or too many files), the step fails.
+
+**Training.** On individual GitHub plans, GitHub may use the inputs and outputs of Copilot to train its
+models unless you opt out in your account settings. Check that setting before you store the token.
 
 ### Coder and reviewer
 
@@ -4018,6 +4057,7 @@ Wherever you can pick a model — a step, a flow's defaults, a routing rule, an 
 | `codex:gpt-5` | Codex with a specific model |
 | `ollama:qwen3-coder:30b` | Claude Code on a local Ollama model |
 | `codex:ollama:gpt-oss:20b` | Codex on a local Ollama model |
+| `copilot`, `copilot:<model>`, `copilot:github:<model>` | GitHub Copilot CLI, its default model or the named one, with the stored token (see "Agents") |
 | `lmstudio:<model>` | Claude Code on LM Studio |
 | `api:anthropic:<model>`, `api:openai:<model>` | One read-only call through the provider's API; no Claude Code or Codex needed (reviewer only) |
 
@@ -4289,12 +4329,12 @@ log; none calls an AI or GitHub.
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
 | Restart overdue | a new version is installed and the server has not restarted; or a restart or drain holds ready work and a slot is free, and nothing started for `monitor.monitor_blind.minutes` (the stand-still rule is shared with Blind monitor) | major | more than 2 hours, or the blind-monitor limit (60 minutes by default) |
 | Develop is red | the tests after merges into develop failed for several different stories in a row, and those failures share a test file or cannot be named (a story that fails on different, named tests does not count toward the same cause) | critical | 2 different stories in a row, looking back 24 hours |
-| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
+| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step, which is also slow only when its time per model turn or per tool call is that much longer (the times kept for estimates; needs 3 earlier runs and more than 2 minutes; the turn and tool rule needs 10 usual visits with timing figures) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
-| Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step, and above 20000 tokens (the median needs 5 visits). One visit with far more output is not reported, because it is often a large task and not a loop | minor | in the last 24 hours |
+| Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step on the same model and effort, and above 20000 tokens (the median needs 5 visits of that model and effort). Visits on different models or efforts are not compared with each other. One visit with far more output is not reported, because it is often a large task and not a loop | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
 
@@ -4366,6 +4406,12 @@ Notes:
   own do not make it slower (#1592). A `test_budget_1` or `test_budget_2` visit that ran test files
   one at a time is compared per test file, and only with other such visits; its whole visit must
   still take more than 2 minutes, so a story that only changes more test files is not slow (#1659).
+  An agent visit is slow only when, besides its whole working time, its time per model turn or per tool
+  call is also more than `factor` times the usual one (#1681). The usual figures come from the visits
+  that recorded them (the step record's `agentTime`: turns, model time, tool time and tool calls, from
+  the final try only). With fewer than 10 such usual visits, or for a visit that lost time to the
+  network, a lock wait or with figures that do not add up, the rule is the same as before: the whole
+  working time decides. Older runs and shell steps are judged as before.
   Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
@@ -4385,7 +4431,13 @@ Findings are kept in `monitor-findings.json` in the data folder and survive a re
 detector, a fingerprint (the same problem gives the same one), a severity, one sentence, the
 evidence, when it was first and last seen and how often. A finding not seen for 24 hours becomes
 *gone* (kept 30 days; at most 500 findings are kept, not counting those with a bug story or an
-owed one). A file that cannot be read is kept as `monitor-findings.json.broken`. If the monitor's
+owed one). Two detectors close a finding sooner. `queue-stalled` closes it at the first check, after
+jobs start again, where it could look and saw nothing. `dead-chain` closes it at the first check
+with a complete issue list of its repository where the blocking issue is closed or labelled. When a
+detector could not look (the server was asleep, a restart is pending, the list is missing or cut, the
+detector failed, or the run of the blocking issue cannot be read), its finding stays open, however
+old it is. A `dead-chain` finding of a repository that is no longer watched still goes gone after 24
+hours. The other detectors keep the 24-hour rule. A file that cannot be read is kept as `monitor-findings.json.broken`. If the monitor's
 own check fails, the health line says so. The monitor's card on the Watchers page shows what waits
 or is wrong with its bug stories, and lists the findings and the mutes (see
 [Mute a detector or a finding](#mute-a-detector-or-a-finding)). The
@@ -4602,7 +4654,7 @@ monitor:
   story is made and the finding goes to a person (the item says so). The new story has a
   **Tried before** section with the facts and the line it takes. **Needs you** shows one line per
   earlier story with what it tried. Changed files are read from the fix commit; a commit that
-  cannot be read in time is retried later: after 3 failed reads the monitor tries again every 6 hours, and the log says once that the tries ran out. A run read without a fix commit is not read again.
+  cannot be read in time is retried later: after 3 failed reads the monitor tries again every 6 hours, and the log says once that the tries ran out. A run read without a fix commit is not read again. At most 10 such commits are read per check: the stories never tried come first, then those tried longest ago, so a story whose run cannot be read does not keep the others from being read.
 - **Two tries, then a person.** The monitor counts the bug stories it made for a finding. After
   two that did not fix it, it makes no third: the finding *needs you*, the log says so once
   (`story-skipped`, reason `two_tries`), and **Needs you** on **Today** shows one item for it. A story that
@@ -4627,7 +4679,11 @@ monitor:
 - **Never a story about a story.** A run that builds a bug story of the monitor is never a finding,
   whether it fails, hangs, is slow, loops, holds a lock or its label is wrong. This also holds for a
   story that a newer one replaced. A failed run of a bug story is written on the finding as "the
-  fix failed" (how often and when) and in the log.
+  fix failed" (how often and when) and in the log. The log line and the repair record are written
+  from `monitor-unsent.json` in the data folder: an event stays there until both have it, and a check
+  that stopped in between writes what is missing at the next check, so nothing is lost and nothing is
+  written twice. An older version does not read that file; its events are written when this version
+  runs again.
 
 *Unexplained* is strict: no rule in the Foundry's failure rules matched (an AI's summary does not
 count). An ordinary failing command (`exit code 1`) is explained. The request-limit numbers come
@@ -4663,7 +4719,8 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
   `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it), `not_buildable` (title, criteria or test command missing), `unsafe_text`, `text_check`). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
-  check (and again each time the circuit breaker opens). The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
+  check (and again each time the circuit breaker opens). If the log file exists but cannot be read, a `fix-failed` event waits
+  and is written at a later check, once the file can be read, so it is not repeated while the file stays unreadable. The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
   between 512 KiB and 1 MiB of history. Lines from the server also show in the card's recent
   activity; a switch made on the command line does not.
 - **Lock.** Changes take `monitor.lock` in the data folder for a moment. If `scf monitor on` says
@@ -4748,7 +4805,7 @@ sidebar, then **Problems** under **Operations**.
 | came-back | came back: the problem was seen again after the fix |
 | needs-you | needs you: two stories did not fix it |
 | muted | muted by an admin (with the reason), or the story was closed as not planned |
-| gone | gone: not seen for 24 hours |
+| gone | gone: not seen for 24 hours, or closed at the next check where its detector judged it over (`queue-stalled`, `dead-chain`) |
 
 - **Repaired without you.** After the findings, a table with one row for the last 7 days and one for the last 30 days.
   **Failed or stopped** counts the runs whose first failure falls in the window. A run counts as failed when a step fails,
@@ -4765,7 +4822,10 @@ sidebar, then **Problems** under **Operations**.
   from the investigator" for your repairs that came after one. If the record starts less than 30 days ago, the page says
   when it starts; older runs are not counted. The record is the `healing` field of each run's `run.json`: there is no
   separate file. A run record from an older version has no such field and is not counted, and a run record that cannot
-  be read marks the figures as incomplete.
+  be read marks the figures as incomplete. A run that an older version finished while one of its cases was still open is
+  left out of the open and repaired counts (whether it was repaired is not known), and the page says the figures are
+  incomplete. While the run history is still being read (it is read in batches, and a read that takes over 10 seconds
+  goes on in the background), the page says so too, and the figures are incomplete until the read ends.
 - **Actions.** **Switch bug-fix changes off** / **Switch bug-fix changes on** (the same as on the Watchers page; while bug-fix
   changes are off the monitor still records problems, but makes no bug story and writes no comment). **Turn the monitor off** /
   **Turn the monitor on** switch the whole monitor (`monitor.enabled`; a confirmation asks first when you turn it off). **Mute** and
@@ -5226,6 +5286,10 @@ Anyone who can put the build label on an issue can add this heading, the same as
   the tests failed before any change, lists the failing tests that are not named, and the log shows
   the rest. Add them to the heading and resume the run; a resume reads the issue again.
 - **No test is named:** the run stops and lists the failing tests.
+- **The record cannot be saved** (a full disk, for example): the failing tests are still printed in the run log. The
+  run log then says `stop record: not saved (<code>)` or `verdict file: not saved (<code>)`. The record and the
+  verdict file are written to a temporary file first and renamed into place, so a reader never sees a half-written
+  file. A stop whose record is not saved does not count toward a red branch (#1654).
 - **The tests pass before the change:** the run goes on as always. If the issue names tests, the
   report says that they already pass.
 
@@ -6572,7 +6636,7 @@ The digest also has a **Repaired without you** section (left out when nothing fa
 record could be read). It has one line for the last 7 days and one for the last 30 days, with the same counts as the
 [Problems page](#the-problems-page) (by a fixed rule, by the investigator, by you, still open, and the share without you),
 then the causes that needed you: at most 5, then "and N more causes". It also says when some run records cannot be read,
-or come from an older version and are not counted, so the figures are then incomplete. The figures come from the run
+or come from an older version and are not counted, so the figures are then incomplete. Runs that an older version finished with an open case, and a history that is still being read, also make the figures incomplete. The figures come from the run
 records (`run.json`), not from the lines of the other repair logs.
 
 #### Self-update
@@ -7920,7 +7984,7 @@ The check answers only with these fixed texts and the server's version; nothing 
 
 **SonarQube scan of develop.** When a repository's **Scan with SonarQube** switch is on and a server is set, the daily release check (`release-daily`) scans `develop` after its tests and build pass, and before the release pull request develop → main is opened or updated. So you see the state of `develop` before it reaches `main`. The pull request, and the daily check comment, get a section "SonarQube on `develop`": the open findings per severity, then the open Blockers and Highs at the top (up to 20 of them; the rest are counted, "… and N more on the server"). The scanner runs with Docker or locally, as set in Settings; its output is kept in the run folder (`sonar-scan.log`), with the token removed. After a finished scan, the run folder also gets `sonar-findings.json`: the full list of open Blocker, High, Medium and Low findings (no Info), highest severity first, for a later fix step. It is written only when every page was read, and it is removed when the next scan starts; if it cannot be written in full, the run log says why and the report is unchanged. If the server is down, the scanner is missing, the analysis fails, or the findings cannot be read in full, the release still goes on, and its section says **Not scanned** with the reason. A cancelled run says "Not scanned — the scan was cancelled": the scanner container is stopped, and nothing is published as scanned. A user's run in the OS sandbox can use the Docker scanner: the Foundry starts it for the step through a local service, and the step itself still has no access to the Docker socket. A repository with the switch off, or a Foundry without a SonarQube server, runs as before, and its pull request has no SonarQube section. Only the checkout that passed the tests is scanned; if it was changed since, the section says **Not scanned**. The token does not need project admin rights to follow the analysis.
 
-**Release hold on new serious findings (#1536).** With the Run settings switch **Keep the release a draft on new serious findings** on (off by default), the daily release pull request becomes a draft when `develop`, after the fix step, still has a Blocker or High finding that is **new**. New means: it was not open at the scan of the last commit that reached `main`. Old findings never hold a release, and neither do false positives left on purpose. The first scan of a repository, with no earlier record, holds nothing; the record starts then. A scan that fails or does not finish never holds the release either: the pull request says "Not scanned" and why. The draft says why, under "Held as a draft: new serious SonarQube findings", and lists the new findings with their severity, rule and place. A later run that finds no new Blocker or High marks the pull request ready again, unless something else keeps it a draft (failed checks, or the update rehearsal). No step waits for an answer: a person can still mark the pull request ready and merge it. A local project has no pull request, so the release question to the owner shows the same list. Each scan keeps the keys of its open findings in `sonar-records.json` in the data folder (the five newest per repository), and the switch is kept in `sonar-hold.json`, not in `repos.json`. With the switch off, the pull request looks as before.
+**Release hold on new serious findings (#1536).** With the Run settings switch **Keep the release a draft on new serious findings** on (off by default), the daily release pull request becomes a draft when `develop`, after the fix step, still has a Blocker or High finding that is **new**. New means: it was not open at the scan of the last commit that reached `main`. Old findings never hold a release, and neither do false positives left on purpose. The first scan of a repository, with no earlier record, holds nothing; the record starts then. A scan that fails or does not finish never holds the release either: the pull request says "Not scanned" and why. The draft says why, under "Held as a draft: new serious SonarQube findings", and lists the new findings with their severity, rule and place. A later run that finds no new Blocker or High marks the pull request ready again, unless something else keeps it a draft (failed checks, or the update rehearsal). No step waits for an answer: a person can still mark the pull request ready and merge it. A local project has no pull request, so the release question to the owner shows the same list. Each scan keeps the keys of its open findings in `sonar-records.json` in the data folder (the five newest per repository), and the switch is kept in `sonar-hold.json`, not in `repos.json`. With the switch off, the pull request looks as before. If the server stops while a repository settings save changes this switch, the next start finishes or undoes that change: the switch ends up as the save either fully wrote it or not at all. The unfinished change is kept in `sonar-hold.pending.json` until then; a record that does not match the files is kept as `sonar-hold.unresolved.<id>.json` (a new file each time, never over an earlier one) for a person to look at, and nothing is changed by it. Exports and backups finish the pending record first, so their copy holds no half change. An import finishes or undoes a pending record from the bundle's own files before it changes any path in them.
 
 **Fix SonarQube findings (`sonar_fix`).** On by default (`yes`). The daily release check tries to fix the findings of its `develop` scan before the release pull request is opened or updated. Set the flow variable `sonar_fix` to `no` to switch it off. It does nothing when there was no complete scan, there is no finding to fix, or the checkout is not clean at the tested `develop` commit. Nobody is asked, and no step waits for a person. The loop works on a local branch `sonar-fix/<date>`, made from the tested `develop` commit, in at most three rounds:
 
@@ -10055,6 +10119,15 @@ scf auth clear-token    # removes the item
 
 `set-token` takes no operand or option; anything else is refused before it reads the token. The item is a generic password, service `spaghetti-code-foundry`, account `claude-oauth-token`. The token must be 8 to 4096 characters with no spaces or control characters. The server reads it at start and at each Claude step on `anthropic`, which gets it as `CLAUDE_CODE_OAUTH_TOKEN`. If `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, that one wins and nothing changes. Codex and other providers never get this token. Each set and clear writes one audit line without the value. Steps of your runs can read the token through the agent's shell tool, so keep it for accounts you trust.
 
+**GitHub Copilot token in the Keychain.** A second token, for GitHub Copilot CLI, is stored the same way:
+
+```bash
+scf auth set-copilot-token     # asks for the token on a terminal, or reads its first line from stdin
+scf auth clear-copilot-token   # removes the item
+```
+
+Use a fine-grained GitHub token that has only the Copilot Requests permission. `set-copilot-token` takes no operand or option. The item is a generic password, service `spaghetti-code-foundry`, account `copilot-github-token`. The token must be 8 to 4096 characters with no spaces or control characters, and it is not trimmed. `scf auth status` shows `copilot token: stored` when one is set, and never the value. Each set and clear writes one audit line without the value. If the process stops during a change, the next server start (or the next set or clear) writes one `failed` line saying the outcome is not known, so check `scf auth status` for the real state. Only the Copilot process gets the token, as `COPILOT_GITHUB_TOKEN`. A `COPILOT_GITHUB_TOKEN` in the server's own environment is ignored: no step, Codex check or provider key gets it. A flow step chooses Copilot with `agent: copilot` (chapter 5, "Agents").
+
 **When the AI sign-in is missing.** Claude steps need a token, or Claude Code's own login on this Mac (`claude /login`). When neither works, the Foundry does not fail the runs. AI jobs wait in the queue, shell-only flows still run, and **Your turn** shows one item for admins, **AI sign-in**: "The Foundry has no AI sign-in", with the two steps `claude setup-token`, then `scf auth set-token`. Every run that stopped on the sign-in is listed under that one item. A user's own waiting run says "waiting for the sign-in" and shows no steps; an admin must set the token. The sign-in is treated as missing only when no token and no key variable is set, and Claude Code's start check says it is signed out, or a step stopped on a sign-in error (`Failed to refresh OAuth token`, `can't save to the Keychain`, `OAuth token has expired`). An install that works with Claude Code's own login is not held. A sign-in error from a user's run stops only that run and does not hold the queue for everyone.
 
 Once a token is set, in this process or another (for example `scf auth set-token` in a terminal), the held jobs start by themselves within about 30 seconds, and runs that stopped on the sign-in resume: runs of an issues watcher at its next check, runs started by hand within about a minute. You do not restart the server.
@@ -11137,6 +11210,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf credential rotate-key` | Re-encrypt all stored credentials under a new key |
 | `scf credential check` | Check the secret store (the macOS Keychain, or the secret file on other systems) |
 | `scf auth set-token` / `status` / `clear-token` | Store the Claude token in the secret store (the macOS Keychain, or the secret file) (stdin or a terminal; no operand or option), show where the sign-in comes from and when it was set, or remove it (chapter 7, "Claude token in the Keychain") |
+| `scf auth set-copilot-token` / `clear-copilot-token` | Store the GitHub Copilot token in the secret store (stdin or a terminal; no operand or option), or remove it (chapter 7, "GitHub Copilot token in the Keychain") |
 | `scf evidence verify <run-id> [--json] [--runs-dir dir]` | Check the evidence of a run: manifest, chain of events and named files ([Evidence of a run](#evidence-of-a-run)). Exit code 0 verified, 1 not verified, 2 nothing to verify |
 | `scf delivery validate --contract f --signature f --public-key k [--repo dir] [--checks f] [--comment f] [--events f] [--json]` | Check a delivery contract against the checked-out commit, for a CI job. Exit code 0 no stop, 1 a stop, 2 a usage or read error ([Check a delivery contract in CI](#check-a-delivery-contract-in-ci)) |
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
@@ -11201,6 +11275,7 @@ scf data export --out bundle.tar --encrypt   # asks for the passphrase twice
   - A run folder (`runs/*`, `workspaces/*/runs/*`) is taken whole or not at all, by its start time. Its evidence, logs and test records come with it. Its workspace follows only the rebuildable choice.
   - Archived runs follow the runs range. An archived run that a kept record refers to, but that is out of range, is listed in `leftOut` with the reason `out-of-range`, and the command names it.
   - A file that is cut to nothing is left out, except when the choice is `all`.
+  - A recovery copy in the data folder (`sandbox-guard/`) that cannot be read stops the export and is named in the message, because a cut-off run record may be among the files it stands for. Check the named copies in the data folder, then export again.
   - A log line larger than 8 MiB, or a document (findings, run record, queue) larger than 64 MiB, cannot be cut exactly, so the export fails with a message. With `all` nothing is cut, and such files are copied as they are.
   - Items that are never taken, unknown paths and symbolic links are not written.
 - **Manifest.** It records the format (`1`), the Foundry version and commit, the source host name and data folder, the selection, and per item its catalogue id, schema version, count and size. It has one record per file (path, size and SHA-256), `encrypted` (`false`, or `true` with `encryption: { cipher: "aes-256-gcm", kdf: "scrypt" }`), and `leftOut`. Its `history` gives, per history type, the choice, the cut time, and the counts of records and files kept and dropped (a run folder or a digest counts as one record). A manifest from an older version has no `history`. Its `redo` is the [redo list](#set-up-what-a-bundle-cannot-carry), which the command also prints.
@@ -12064,7 +12139,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `evidence-finalization` | fixes alone | a run ended but its evidence has no `evidence.json`, or its stream stopped (major) |
 | `step-latency-p95` | fixes alone | the p95 of a step's working time (without the wait for a test slot, waits for a lock of another run and overload pauses, per full test run) is above the limit, and at least 2 visits are above it (1 when the least visits is 1) (minor) |
 | `repeated-tool-denial` | asks you first | the same tool was refused again and again (refused `Bash` commands do not count, see the notes under the detector table in [The monitor](#the-monitor-the-foundry-checks-itself)); the fix is a change to `allowed_tools`, or allowing only the one command (minor) |
-| `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step, in at least 2 visits in one repository (minor). A single large visit is not reported |
+| `abnormal-output` | fixes alone | a step wrote far more output than is usual for that step on the same model and effort, in at least 2 visits in one repository (minor). A single large visit is not reported |
 | `error-budget-low` | fixes alone | a reliability target of a watched repository used at least 75% of its 7-day error budget (minor), or all of it (major); it names the target, its bad events and what is allowed. The finding ends only when the target was read again, in full, and is below 75% (see "The error budget changes what is built first") |
 | `error-budget-burn` | fixes alone | a reliability target of a watched repository used at least 25% of its 7-day error budget within the last 24 hours (and at least 2 bad events or minutes), while it is still below 75% (minor). It names the target, the bad events of the last day, the share of the budget used in one day and the days left at that pace. It ends when the target is no longer burning, and stays open while the target is low |
 | `error-budget-edge` | fixes alone | a reliability target of a watched repository has at least one bad event in the last 7 days, and one more bad story, release or fault would use up its 7-day error budget, while less than 75% of the budget is used (minor). Targets counted in minutes are not judged. It names the target, its bad events, what is allowed and what is left. It ends when the target is no longer at the edge, burning or low |
@@ -12393,8 +12468,9 @@ The answer stops looking things up after the limits of `help.investigate` (defau
 The per-call cost and time limits (`timeout_seconds`, `max_cost_usd_per_turn`) and the daily budget
 (`daily_budget_usd`) apply to every model call of an answer, and they are checked again before each one. Questions
 that run at the same time share the daily budget: each one's cap leaves out what the others hold for their calls. A
-call that a restart interrupts is charged its reserved amount on the day of the restart, unless it never started; a
-call whose cost cannot be stored is tried to store again. When the
+call that a restart interrupts is charged its reserved amount on the last day it could still have run (its time limit
+plus a minute), never later than the restart, unless it never started; a call whose cost cannot be stored is tried to
+store again. When the
 daily budget is used up, the question ends with the message that the budget for Ask Foundry is used up; no further call is made. A pause or a
 stop ends the answer at once, and nothing that is still being looked up is accepted.
 
@@ -12981,8 +13057,8 @@ changes without you. It does one of these, and no more than one per failure:
   Ask Foundry model is used.
   The investigations and the questions share `help.daily_budget_usd`. Before each model call, an investigation
   stores what that call may cost, and a question counts what the investigations spent today and what they hold
-  in a call in progress. An investigation's spending counts on the day of its last model call; a running
-  investigation counts for today. Questions go first: an investigation's reservation that is not used yet does not hold
+  in a call in progress. Each model call's cost counts on the UTC day it ended; a running investigation's
+  reservation counts for today. Questions go first: an investigation's reservation that is not used yet does not hold
   back a question. While questions still running may use the rest of the budget, a new failure waits for a later
   look. If the record of
   self-healing cannot be read while that budget is set, questions are refused instead of counted as free.
@@ -13200,6 +13276,8 @@ read their history until you switch it on again.
 **Going back to an older build.** An older build refuses `help.json` once a rating is stored, and it
 refuses the `help` keys `paused` and `pilot_accounts` and `audience: pilot`. Before you go back, export the
 conversations you want to keep, delete the rated ones, and take those keys out of `config.yaml`.
+The open call holds (`help-holds.json`) and the self-healing spending by day (`help-self-heal-spend.json`) are
+separate files that an older build does not read: a cost still open in them at the rollback is not counted there.
 
 ### Who may ask, what is kept, and what is logged
 
@@ -13763,7 +13841,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `monitor.step_latency_p95.within_hours` | **Step latency window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |
 | `monitor.repeated_tool_denial.times` | **Repeated tool denial: times:** A report is made when the same tool was refused this many times in one repository, in at least 2 runs (with 1, a single refusal is reported); a refused shell command counts only in a step that failed or whose outcome is unknown, in a read-only step (such as a reviewer) with no Bash rule a command that only reads or searches does not count either, and git push and Keychain reads and deletes never count. | `3` | whole number from 1 to 1000 | at once | Problems |
 | `monitor.repeated_tool_denial.within_hours` | **Repeated tool denial window (hours):** The time in which refused tool calls are counted. | `24` | whole number from 1 to 720 | at once | Problems |
-| `monitor.abnormal_output.factor` | **Abnormal output: factor:** A step whose output is more than this many times the median of its flow and step counts as abnormal; a report is made when at least 2 visits in one repository are abnormal. | `5` | number from 1.5 to 100 | at once | Problems |
+| `monitor.abnormal_output.factor` | **Abnormal output: factor:** A step whose output is more than this many times the median of its flow and step on the same model and effort counts as abnormal; a report is made when at least 2 visits in one repository are abnormal. | `5` | number from 1.5 to 100 | at once | Problems |
 | `monitor.abnormal_output.min_tokens` | **Abnormal output: least tokens:** Output below this many tokens is never reported as abnormal. | `20000` | whole number from 1 to 10000000 | at once | Problems |
 | `monitor.abnormal_output.min_samples` | **Abnormal output: least visits:** The fewest visits of a step needed to make a median. | `5` | whole number from 2 to 1000 | at once | Problems |
 | `monitor.abnormal_output.within_hours` | **Abnormal output window (hours):** The time in which step visits are counted. | `24` | whole number from 1 to 720 | at once | Problems |

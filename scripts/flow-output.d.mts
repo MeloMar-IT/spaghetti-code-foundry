@@ -15,6 +15,7 @@ export function packProblem(root: string, io?: OutputIo): string | undefined;
 export const NO_ANSWER: "no-answer";
 export type PackOwnerAnswer = number | undefined | typeof NO_ANSWER;
 export function packOwner(parent?: number, ps?: (pid: number) => { ppid: number; command: string }, tries?: number, wait?: (ms: number) => void): PackOwnerAnswer;
+export function hookOwner(arg: string | undefined, discover?: () => PackOwnerAnswer): PackOwnerAnswer;
 export function startPack(root: string, io?: OutputIo, owner?: PackOwnerAnswer, mine?: () => number[]): string | undefined;
 export function endPack(root: string, io?: OutputIo, owner?: PackOwnerAnswer, mine?: () => number[]): string | undefined;
 export const MARKER: string;

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { modelPlaces } from "../src/agents/model-places.js";
+import { modelPlaces, releaseEndedReservations, releaseReservedPlace } from "../src/agents/model-places.js";
 import { compareModels } from "../src/analyst/compare.js";
 import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
@@ -360,24 +360,50 @@ describe("a restart while a step runs on the else model of its routing rule (#15
   });
 });
 
-describe("a restart while a step holds a place of a local model (#1584)", () => {
+/** A run of one step on a local model that a restart of the server interrupted while the step works. */
+async function restartLocalStep(client: ContainerClient): Promise<Config> {
   const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"] });
   // Codex: a local model needs no sign-in in a run container
   const prompt = "RUN touch started; i=0; while [ ! -f go ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done\nSAY done";
   const yaml = JSON.stringify({ name: "local", workspace: "empty", steps: [{ id: "code", type: "claude", model: "codex:ollama:qwen3-coder", prompt }] });
+  const controller = new AbortController();
+  const first = go(yaml, client, { config, signal: controller.signal });
+  await until("the agent", () => existsSync(join(workspace(), "started")));
+  controller.abort(RESTART_INTERRUPT);
+  expect((await first).reason).toBe(RESTART_INTERRUPTED);
+  expect(runJson().containerStep).toMatchObject({ stepId: "code", place: "ollama" });
+  return config;
+}
 
-  async function restartLocalStep(client: ContainerClient) {
-    const controller = new AbortController();
-    const first = go(yaml, client, { config, signal: controller.signal });
-    await until("the agent", () => existsSync(join(workspace(), "started")));
-    controller.abort(RESTART_INTERRUPT);
-    expect((await first).reason).toBe(RESTART_INTERRUPTED);
-    expect(runJson().containerStep).toMatchObject({ stepId: "code", place: "ollama" });
-  }
+describe("a restart while a step holds a place of a local model (#1584)", () => {
+  // a test that failed halfway must not leave the place of its run taken for the next one
+  afterEach(() => releaseReservedPlace("rc1"));
+
+  it("keeps the place of a step that could not be looked up, until a resume picks it up (#1657)", async () => {
+    const client = startService();
+    const config = await restartLocalStep(client);
+    const silent: ContainerClient = { request: () => Promise.reject(new Error("no answer")) };
+    const quiet = () => resume(silent, { config, containerStart: { ...start, keptWait: { windowMs: 60, stepMs: 5 } } });
+    expect((await quiet()).reason).toBe(RESTART_INTERRUPTED);
+    expect(modelPlaces.tryTake("ollama", 1)).toBeUndefined();
+    // another step waits in line: a second resume without an answer must not let it in
+    const stop = new AbortController();
+    const competitor = modelPlaces.wait("ollama", 1, { signal: stop.signal });
+    expect((await quiet()).reason).toBe(RESTART_INTERRUPTED);
+    expect(modelPlaces.waiting("ollama")).toBe(1);
+    expect(modelPlaces.inUse("ollama")).toBe(1);
+    release();
+    expect((await resume(client, { config })).status).toBe("succeeded");
+    expect(stepExecs).toHaveLength(1);
+    const got = await competitor;
+    expect(got).toHaveProperty("place");
+    if ("place" in got) got.place.release();
+    expect(modelPlaces.inUse("ollama")).toBe(0);
+  });
 
   it("takes the place of the surviving step at the resume, so no other run gets it", async () => {
     const client = startService();
-    await restartLocalStep(client);
+    const config = await restartLocalStep(client);
     const done = resume(client, { config });
     expect(modelPlaces.tryTake("ollama", 1)).toBeUndefined();
     release();
@@ -386,9 +412,45 @@ describe("a restart while a step holds a place of a local model (#1584)", () => 
     expect(modelPlaces.inUse("ollama")).toBe(0);
   });
 
+  it("keeps the place of the step that runs again when the sweep's answer about the old one comes late (#1669)", async () => {
+    const client = startService();
+    const config = await restartLocalStep(client);
+    const oldStep = runJson().containerStep.requestId;
+    await client.request({ op: "stop", runId: "rc1" });
+    // the sweep gets the service's real answer ("gone") now, but sees it only after the run has resumed
+    let answered = false;
+    let deliver: () => void = () => {
+      throw new Error("the service was not asked");
+    };
+    const delivery = new Promise<void>((done) => {
+      deliver = done;
+    });
+    const late: ContainerClient = {
+      request: async (req) => {
+        const res = await client.request(req);
+        answered = true;
+        await delivery;
+        return res;
+      },
+    };
+    const sweep = releaseEndedReservations({ client: () => late, load: () => runJson(), isActive: () => false });
+    await until("the answer", () => answered);
+    rmSync(join(workspace(), "started"));
+    const controller = new AbortController();
+    const again = resume(client, { config, signal: controller.signal });
+    await until("the agent again", () => existsSync(join(workspace(), "started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await again).reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep.requestId).not.toBe(oldStep);
+    deliver();
+    expect(await sweep).toEqual([]);
+    expect(modelPlaces.inUse("ollama")).toBe(1);
+    release();
+  });
+
   it("does not wait behind its own reservation when the container is gone and the step runs again", async () => {
     const client = startService();
-    await restartLocalStep(client);
+    const config = await restartLocalStep(client);
     await client.request({ op: "stop", runId: "rc1" });
     release();
     const stop = new AbortController();
@@ -656,6 +718,25 @@ describe("a resume that cannot pick up the kept step (#1618)", () => {
     expect(runJson().containerStep).toBeUndefined();
   };
 
+  it("keeps the local-model place of a step whose pickup failed after it claimed the place (#1657)", async () => {
+    const client = startService();
+    const config = await restartLocalStep(client);
+    try {
+      // the store fails inside the loop: the try has taken its place, and the step is not collected
+      const failed = await resume(client, { config, stopBefore: () => (breakStore(), undefined) });
+      expect(failed.reason).toBe(RESTART_INTERRUPTED);
+      expect(runJson().containerStep).toMatchObject({ stepId: "code", place: "ollama" });
+      expect(modelPlaces.tryTake("ollama", 1)).toBeUndefined();
+      expect(modelPlaces.inUse("ollama")).toBe(1);
+      mendStore();
+      release();
+      expect((await resume(client, { config })).status).toBe("succeeded");
+      expect(modelPlaces.inUse("ollama")).toBe(0);
+    } finally {
+      releaseReservedPlace("rc1");
+    }
+  });
+
   it("keeps the step and its container when the stored credentials cannot be read at the resume", async () => {
     const client = startService();
     await restartDuringStep(WAIT, client);
@@ -781,6 +862,24 @@ describe("a resume that cannot pick up the kept step (#1618)", () => {
     await resume(client);
     expect(liveLog()).toContain('the step "wait" runs again: the run container is gone');
     expect(stepExecs).toHaveLength(2);
+  });
+
+  it("records no timing for a claude step picked up after a restart: its output is read again, not as it happened (#1681)", async () => {
+    const prompt = "TIMED\nWRITE a.txt x\nHOLD go\nSAY done";
+    const yaml = JSON.stringify({ name: "look", workspace: "empty", steps: [{ id: "look", type: "claude", prompt }] });
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(yaml, client, { signal: controller.signal });
+    await until("the step", () => existsSync(join(workspace(), "go.started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    release();
+    const done = await resume(client);
+    expect(done.status, done.reason).toBe("succeeded");
+    expect(stepExecs).toHaveLength(1);
+    // the replayed session did make its call: only the timing is left out
+    expect(done.history.at(-1)!.tools?.calls).toBe(1);
+    expect(done.history.at(-1)!.agentTime).toBeUndefined();
   });
 
   it("picks up a kept claude step when its AI account cannot be read", async () => {

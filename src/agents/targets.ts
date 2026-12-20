@@ -23,12 +23,19 @@ export function runRoles(summary: { roles?: RoleSpecs }): RoleSpecs {
   return summary.roles ?? {};
 }
 
-/** "Claude" or "Codex" from the target label of a step record ("codex:openai:gpt-5"). */
-export function agentName(label: string): "Claude" | "Codex" | undefined {
+/** "Claude", "Codex" or "Copilot" from the target label of a step record ("codex:openai:gpt-5"). */
+export function agentName(label: string): "Claude" | "Codex" | "Copilot" | undefined {
   const agent = label.split(":")[0];
   if (agent === "claude") return "Claude";
+  if (agent === "copilot") return "Copilot";
   return agent === "codex" ? "Codex" : undefined;
 }
+
+/** The provider of GitHub Copilot. It is implied for `copilot` and is not one of the built-in providers. */
+export const COPILOT_PROVIDER = "github";
+const COPILOT_PROVIDER_CONFIG: ProviderConfig = { kind: "github" };
+
+const DEFAULT_PROVIDERS: Record<Agent, string> = { claude: "anthropic", codex: "openai", copilot: COPILOT_PROVIDER };
 
 export const BUILTIN_PROVIDERS: Record<string, ProviderConfig> = {
   anthropic: { kind: "anthropic" },
@@ -56,7 +63,7 @@ export interface ModelSpec {
 }
 
 /**
- * "sonnet" · "codex" · "codex:gpt-5" · "ollama:qwen3-coder:30b" · "codex:ollama:gpt-oss:20b" · "api:openai:gpt-5".
+ * "sonnet" · "codex" · "codex:gpt-5" · "copilot" · "copilot:github:gpt-5" · "ollama:qwen3-coder:30b" · "codex:ollama:gpt-oss:20b" · "api:openai:gpt-5".
  * Leading tokens that name an agent, then a provider, are peeled off; the rest is the model
  * (local model names may contain colons).
  */
@@ -68,7 +75,8 @@ export function parseSpec(spec: string | undefined, providerNames: string[]): Mo
     out.via = "api";
     parts.shift();
   } else if ((AGENTS as readonly string[]).includes(parts[0]!)) out.agent = parts.shift() as Agent;
-  if (parts.length && providerNames.includes(parts[0]!)) out.provider = parts.shift();
+  // `github` names a provider only after `copilot`: without it a spec like "github:x" stays a model name
+  if (parts.length && (providerNames.includes(parts[0]!) || (out.agent === "copilot" && parts[0] === COPILOT_PROVIDER))) out.provider = parts.shift();
   if (parts.length && parts.join(":")) out.model = parts.join(":");
   return out;
 }
@@ -120,9 +128,11 @@ export function toTarget(spec: ModelSpec, config: Config, overrides: { agent?: A
   if (spec.via === "api") return apiTarget(spec, config);
   const all = providers(config);
   const agent = overrides.agent ?? spec.agent ?? "claude";
-  const providerName = overrides.provider ?? spec.provider ?? (agent === "codex" ? "openai" : "anthropic");
-  const provider = all[providerName];
+  const providerName = overrides.provider ?? spec.provider ?? DEFAULT_PROVIDERS[agent];
+  const provider = all[providerName] ?? (providerName === COPILOT_PROVIDER ? COPILOT_PROVIDER_CONFIG : undefined);
   if (!provider) throw new Error(`unknown provider "${providerName}" (known: ${Object.keys(all).join(", ")})`);
+  if (agent === "copilot" && provider.kind !== "github") throw new Error(`GitHub Copilot can only use the github provider, not ${providerName}`);
+  if (agent !== "copilot" && provider.kind === "github") throw new Error(`${agent === "codex" ? "Codex" : "Claude Code"} can't use the ${providerName} provider — use agent copilot`);
   if (agent === "claude" && provider.kind === "openai") throw new Error(`Claude Code can't use the openai provider — use agent codex`);
   if (agent === "codex" && (provider.kind === "anthropic" || provider.kind === "anthropic-compatible")) {
     throw new Error(`Codex can't use the ${providerName} provider — use openai, ollama or lmstudio`);
@@ -135,7 +145,7 @@ export function toTarget(spec: ModelSpec, config: Config, overrides: { agent?: A
     providerName,
     provider,
     model,
-    free: local || (provider.kind === "openai" && !provider.price && !process.env.CODEX_API_KEY),
+    free: agent === "copilot" || local || (provider.kind === "openai" && !provider.price && !process.env.CODEX_API_KEY),
     label: formatSpec({ agent, provider: providerName, model }),
   };
 }
@@ -356,8 +366,10 @@ export function providerKeyVars(config: Pick<Config, "providers">): string[] {
 export function claudeProviderEnv(t: Target, neverSend: readonly string[] = []): NodeJS.ProcessEnv {
   const p = t.provider;
   if (p.kind === "anthropic") return {};
-  // a variable in `neverSend` (a GitHub token) is never passed on to the provider as its key
-  const token = p.kind === "anthropic-compatible" ? (p.api_key_env && !neverSend.includes(p.api_key_env) ? process.env[p.api_key_env] : undefined) : p.kind;
+  // a variable in `neverSend` (a GitHub token) is never passed on to the provider as its key; a Copilot token never is,
+  // also for a caller without a list (#1661)
+  const refused = (name: string) => name === "COPILOT_GITHUB_TOKEN" || neverSend.includes(name);
+  const token = p.kind === "anthropic-compatible" ? (p.api_key_env && !refused(p.api_key_env) ? process.env[p.api_key_env] : undefined) : p.kind;
   if (p.kind === "anthropic-compatible" && !p.base_url) throw new Error(`provider ${t.providerName} needs base_url`);
   const env: NodeJS.ProcessEnv = {
     ANTHROPIC_BASE_URL: p.base_url,

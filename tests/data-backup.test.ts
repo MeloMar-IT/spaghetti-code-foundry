@@ -1,5 +1,6 @@
 // Scheduled backups and the restore drill (#1045). Temporary folders only; no server, no git, no real data folder.
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createReadStream } from "node:fs";
@@ -12,6 +13,7 @@ import { backupStateFile, backupStatus, drillState, readBackupState, type Backup
 import { decryptStream } from "../src/data/crypt.js";
 import { importBundle } from "../src/data/import.js";
 import { MANIFEST_NAME, type Manifest } from "../src/data/manifest.js";
+import { heldRunCopyFile } from "../src/engine/held-run.js";
 import { DEFAULT_SELECTION, writeSelection } from "../src/data/selection.js";
 import { readTar } from "../src/data/tar.js";
 import { checkIncidents } from "../src/monitor/incident-check.js";
@@ -161,6 +163,19 @@ describe("the copy", () => {
     snapshotData({ home, to: join(root, "copy"), selection: DEFAULT_SELECTION, secrets: false, now: NOW, ...over });
   const copied = (rel: string) => readFileSync(join(root, "copy", rel), "utf8");
 
+  it("marks a pending release-hold record only while repos.json is the file it names (#1663)", async () => {
+    put("repos.json", "the text of the save");
+    const st = statSync(join(home, "repos.json"));
+    const sha = createHash("sha256").update("the text of the save").digest("hex");
+    const record = { version: 1, before: [], union: ["a"], after: ["a"], reposBefore: "0".repeat(64), reposAfter: sha, reposFileBefore: "old", reposFileAfter: `${st.ino}:${st.size}:${st.mtimeMs}` };
+    put("sonar-hold.pending.json", JSON.stringify(record));
+    await copy();
+    expect(JSON.parse(copied("sonar-hold.pending.json")).copyOf).toBe("after");
+    put("sonar-hold.pending.json", JSON.stringify({ ...record, reposFileAfter: "another file" }));
+    await copy({ to: join(root, "copy2") });
+    expect(JSON.parse(readFileSync(join(root, "copy2", "sonar-hold.pending.json"), "utf8"))).not.toHaveProperty("copyOf");
+  });
+
   it("copies again what changed, and drops what went away", async () => {
     const r = await copy({
       afterCopy: (round) => {
@@ -181,6 +196,41 @@ describe("the copy", () => {
     const r = await copy({ afterCopy: () => appendFileSync(join(home, "audit.jsonl"), `${JSON.stringify({ time: iso(NOW) })}\n{"half`) });
     expect(r.changed).toEqual(["audit.jsonl"]);
     expect(copied("audit.jsonl").endsWith("}\n")).toBe(true);
+  });
+});
+
+describe("a run record that a write cut off", () => {
+  const whole = JSON.stringify({ runId: "done", status: "failed", startedAt: iso(NOW - DAY) });
+  const cutOff = () => {
+    const runDir = join(home, "runs/done");
+    const next = JSON.stringify({ version: 1, runDir, old: "", next: whole });
+    mkdirSync(join(home, "sandbox-guard"), { recursive: true });
+    writeFileSync(heldRunCopyFile(runDir, home), next);
+    put("runs/done/run.json", whole.slice(0, 12));
+  };
+
+  it("is restored before the backup copies it", async () => {
+    cutOff();
+    const after = await runBackup(options());
+    expect(after.backup?.ok).toBe(true);
+    expect((await read(join(folder, bundles()[0]!))).files.get("runs/done/run.json")).toBe(whole);
+  });
+
+  it("fails the backup and names the run when it cannot be restored", async () => {
+    cutOff();
+    rmSync(join(home, "runs/done/run.json"));
+    mkdirSync(join(home, "runs/done/run.json"));
+    const after = await runBackup(options());
+    expect(after.backup?.why).toContain("cannot be restored: done");
+    expect(bundles()).toEqual([]);
+  });
+
+  it("fails the backup and names a recovery copy that cannot be read (#1666)", async () => {
+    cutOff();
+    writeFileSync(heldRunCopyFile(join(home, "runs/done"), home), "{");
+    const after = await runBackup(options());
+    expect(after.backup?.why).toContain("sandbox-guard/");
+    expect(bundles()).toEqual([]);
   });
 });
 

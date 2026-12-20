@@ -5,6 +5,7 @@ import { GitHubStore } from "./github-store.js";
 
 export type StoryState = "open" | "closed";
 export type ChangeState = "open" | "merged" | "closed" | "gone" | "unknown";
+export type BranchMergeState = "merged" | "not_merged" | "gone" | "unknown";
 /** An open pull request found by its branch. */
 export interface ChangeRef { number: number; url: string; headRefName: string; state: string }
 /** One merged pull request as gh lists it; the caller checks the fields. */
@@ -135,6 +136,8 @@ export interface StoryStore {
   // change requests (pull requests)
   findChange(branch: string, timeoutMs?: number): Promise<ChangeRef | undefined>;
   changeState(pr: number, timeoutMs?: number): Promise<ChangeState>;
+  /** Is the branch `head` contained in `base`? */
+  branchMerged(base: string, head: string, timeoutMs?: number): Promise<BranchMergeState>;
   openChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<string>;
   openChangeWith<R>(o: { head: string; base: string; title: string; body: string; draft?: boolean }, run: GhRunner<R>): Promise<R>;
   updateChange(pr: ChangeId, o: { title?: string; body: string }, timeoutMs?: number): Promise<void>;

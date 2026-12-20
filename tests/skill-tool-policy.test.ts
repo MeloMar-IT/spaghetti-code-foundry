@@ -5,7 +5,7 @@ import { DEFAULT_PERMISSION_MODE } from "../src/engine/execute.js";
 import { parseFlow } from "../src/flow/load.js";
 import { SKILL_REFUSED_RE } from "../src/skills/eval.js";
 import {
-  FLOW_DEFAULT_MODE, SKILL_TOOLS_PREFIX, assessSkillTools, checkSkillTools, flowTools, sessionToolGrant, sessionTools, sessionToolsLine, skillNeeds,
+  FLOW_DEFAULT_MODE, SKILL_TOOLS_PREFIX, assessSkillTools, checkSkillTools, flowSkillSteps, flowTools,sessionToolGrant, sessionTools, sessionToolsLine, skillNeeds,
   type Capabilities, type SkillToolNeed,
 } from "../src/skills/tool-policy.js";
 import { claudeIsolated, isolationSkills, resumeHoldsLeftOut } from "../src/agents/run.js";
@@ -98,6 +98,19 @@ describe("flowTools", () => {
     });
     expect(f.sessions).toBe(0);
     expect(f.capabilities.shell).toBe(false);
+  });
+  it("leaves out a Copilot step, however it names Copilot", () => {
+    const flows = [
+      { steps: [cl("a", { agent: "copilot", ...bash })] },
+      { steps: [cl("a", { model: "copilot", ...bash })] },
+      { steps: [cl("a", { model: "copilot:gpt-5", ...bash })] },
+      { defaults: { model: "copilot" }, steps: [cl("a", bash)] },
+    ];
+    for (const flow of flows) {
+      expect(flowTools(flow).sessions, JSON.stringify(flow)).toBe(0);
+      expect(flowSkillSteps(flow)).toEqual([]);
+    }
+    expect(flowSkillSteps({ steps: [cl("a", bash)] })).toHaveLength(1);
   });
   it("finds the agent from the defaults, trimming model specs", () => {
     expect(flowTools({ defaults: { agent: "codex" }, steps: [cl("a", bash)] }).sessions).toBe(0);

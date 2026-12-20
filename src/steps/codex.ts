@@ -3,7 +3,7 @@ import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
 import { AGENT_STDERR_KEEP } from "./output-tail.js";
 import type { StepContainer } from "../containers/run-steps.js";
-import { runProcess, type ProcessMeter, type RunPriority } from "./process.js";
+import { inheritedEnv, runProcess, type ProcessMeter, type RunPriority } from "./process.js";
 import { DOCKER_SHARING_STOPPED } from "../containers/heartbeats.js";
 import { timedOutError, type SlotWaitWatch } from "./slot-waits.js";
 
@@ -94,7 +94,7 @@ const featuresCache: CheckCache<string> = new Map();
 
 const runCheck: CheckRun = (bin, args) =>
   new Promise<string>((done, fail) => {
-    const child = execFile(bin, args, { encoding: "utf8", timeout: CHECK_TIMEOUT_MS, killSignal: "SIGKILL" }, (err, stdout) => (err ? fail(err) : done(stdout)));
+    const child = execFile(bin, args, { encoding: "utf8", env: inheritedEnv(), timeout: CHECK_TIMEOUT_MS, killSignal: "SIGKILL" }, (err, stdout) => (err ? fail(err) : done(stdout)));
     child.stdin?.end();
   });
 

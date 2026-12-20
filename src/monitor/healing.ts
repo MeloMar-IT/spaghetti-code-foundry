@@ -257,7 +257,22 @@ function joinCases(a: HealingCase, b: HealingCase): HealingCase {
   return { ...a, failures: a.failures + b.failures, ...(last ? { last } : {}), ...(rules ? { rules } : {}), ...(owner ? { owner } : {}), ...(endedAt ? { endedAt } : {}) };
 }
 
-/** Every case once, whatever the number of runs that hold a copy of it. Local tests are left out. */
+/**
+ * A run that succeeded with a case, or an unlinked part, still open: this version closes them in the same save as the
+ * success, so an older version finished the run (#1653). It may have repaired what it left open.
+ */
+export function finishedByOlderVersion(run: HealingRun): boolean {
+  if (run.localTest || run.status !== "succeeded") return false;
+  const h = healingOf(run.healing);
+  return !!h && (hasOpenCase(h) || (!!h.unlinked && !h.unlinked.endedAt));
+}
+
+/** The ids of the cases such runs left open: whether they were repaired is not known. */
+function unsureCases(runs: readonly HealingRun[]): Set<string> {
+  return new Set(runs.filter(finishedByOlderVersion).flatMap((r) => (healingOf(r.healing)?.cases ?? []).filter((c) => c.endedAt === undefined).map((c) => c.id)));
+}
+
+/** Every case once, whatever the number of runs that hold a copy of it. Local tests and unsure cases are left out. */
 function mergedCases(runs: readonly HealingRun[]): Map<string, MergedCase> {
   const out = new Map<string, MergedCase>();
   for (const r of runs) {
@@ -271,6 +286,8 @@ function mergedCases(runs: readonly HealingRun[]): Map<string, MergedCase> {
       out.set(c.id, m);
     }
   }
+  // also the copies other runs hold: they are not counted as open, and nothing goes on with them
+  for (const id of unsureCases(runs)) out.delete(id);
   linkLate(out, runs);
   return out;
 }
@@ -293,13 +310,18 @@ function linkLate(out: Map<string, MergedCase>, runs: readonly HealingRun[]): vo
       const story = storyKeyOf(r);
       const unlinked = r.localTest ? undefined : healingOf(r.healing)?.unlinked;
       const first = unlinked?.starts[0];
-      return story && unlinked && first ? [{ runId: r.runId, story, unlinked, at: Date.parse(first.at) }] : [];
+      return story && unlinked && first ? [{ runId: r.runId, story, unlinked, at: Date.parse(first.at), older: finishedByOlderVersion(r) }] : [];
     })
     .sort((a, b) => a.at - b.at);
-  for (const { runId, story, unlinked, at } of late) {
+  for (const { runId, story, unlinked, at, older } of late) {
     const own = `${runId}@`;
     const target = openWhenStarted(out, story, own, at);
     if (!target) continue;
+    // an older version may have repaired it with this run: whether it is still open is not known (#1653)
+    if (older && !unlinked.endedAt) {
+      if (!target.c.endedAt) out.delete(target.c.id);
+      continue;
+    }
     const { endedAt: closed, ...open } = target.c;
     let c: HealingCase = open;
     for (const s of unlinked.starts) c = noteStart({ cases: [c] }, s)?.cases[0] ?? c;
@@ -362,6 +384,10 @@ export interface HealingFigures {
   unrecorded: number;
   /** Run records of the last 30 days that cannot be read: with any, the figures are incomplete. */
   unreadable: number;
+  /** Runs of the last 30 days that an older version finished with a case still open: with any, the figures are incomplete. */
+  incompatible: number;
+  /** The history was not read to its end in time: the figures are incomplete. */
+  stillReading?: true;
 }
 
 const outcomeOf = (c: HealingCase): "rule" | "owner" | "open" => {
@@ -375,7 +401,7 @@ function askedBefore(m: MergedCase, asked: ReadonlyMap<string, readonly string[]
   return [...m.runs].some((run) => (asked.get(run) ?? []).some((at) => Date.parse(at) >= Date.parse(m.c.at) && Date.parse(at) <= Date.parse(answered)));
 }
 
-export function healingFigures(runs: readonly HealingRun[], asked: ReadonlyMap<string, readonly string[]>, now: Date, unreadable = 0): HealingFigures {
+export function healingFigures(runs: readonly HealingRun[], asked: ReadonlyMap<string, readonly string[]>, now: Date, unreadable = 0, stillReading = false): HealingFigures {
   const all = [...mergedCases(runs).values()];
   const since = (days: number): number => now.getTime() - days * 86_400_000;
   const inWindow = (days: number): MergedCase[] => all.filter((m) => Date.parse(m.c.at) >= since(days));
@@ -402,15 +428,17 @@ export function healingFigures(runs: readonly HealingRun[], asked: ReadonlyMap<s
     causes: [...causes].map(([cause, count]) => ({ cause, count })).sort((a, b) => b.count - a.count || a.cause.localeCompare(b.cause)),
     unrecorded: runs.filter((r) => !r.localTest && r.status === "failed" && Date.parse(r.finishedAt ?? "") >= since(30) && !healingOf(r.healing)).length,
     unreadable,
+    incompatible: runs.filter((r) => finishedByOlderVersion(r) && Date.parse(r.finishedAt ?? r.startedAt) >= since(30)).length,
+    ...(stillReading ? { stillReading: true as const } : {}),
   };
 }
 
 const CAUSE_LINES = 5;
 
-/** The digest part; empty when nothing failed in 30 days and every record could be read. */
+/** The digest part; empty when nothing failed in 30 days and the history is complete. */
 export function healingDigestLines(f: HealingFigures): string[] {
   const month = f.windows.find((w) => w.days === 30);
-  if (!month?.failed && !f.unreadable && !f.unrecorded) return [];
+  if (!month?.failed && !f.unreadable && !f.unrecorded && !f.incompatible && !f.stillReading) return [];
   return [
     ...f.windows.map((w) => `last ${w.days} days: ${w.failed} failed or stopped — ${w.rule} by a fixed rule, ${w.investigator} by the investigator, ${w.owner} by you, ${w.open} still open${w.withoutOwnerPercent === undefined ? "" : `; ${w.withoutOwnerPercent}% without you`}`),
     "the investigator only asks you questions so far: it repairs nothing by itself yet",
@@ -419,5 +447,7 @@ export function healingDigestLines(f: HealingFigures): string[] {
     ...(f.causes.length > CAUSE_LINES ? [`and ${f.causes.length - CAUSE_LINES} more causes`] : []),
     ...(f.unrecorded ? [`${f.unrecorded} failed runs from older versions have no record and are not counted`] : []),
     ...(f.unreadable ? [`${f.unreadable} run records cannot be read: the figures are incomplete`] : []),
+    ...(f.incompatible ? [`${f.incompatible} ${f.incompatible === 1 ? "run was" : "runs were"} finished by an older version: the figures are incomplete`] : []),
+    ...(f.stillReading ? ["the run history is still being read: the figures are incomplete"] : []),
   ];
 }

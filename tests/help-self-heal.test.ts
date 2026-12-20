@@ -2,13 +2,14 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { appendAuditLocked, auditPath, writeAudit } from "../src/auth/audit.js";
 import { ConfigSchema } from "../src/config.js";
 import { loadRun, type RunSummary } from "../src/engine/state.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
 import { parseFlow } from "../src/flow/load.js";
 import { cleanAnswer, healPrompt, healQuestion } from "../src/help/self-heal-answer.js";
-import { ENTRIES_MAX, askedFor, claimHeal, finishHeal, healKey, healPath, healSpentToday, readHeal, readStore, settleRunning, type HealEntry, type HealLimits } from "../src/help/self-heal.js";
+import { ENTRIES_MAX, askedFor, claimHeal, finishHeal, healKey, healPath, healSpendPath, healSpentToday, noteHealSpend, readHeal, readStore, settleRunning, type HealEntry, type HealLimits } from "../src/help/self-heal.js";
 import { addUsage } from "../src/help/store.js";
 import type { ToolRunner } from "../src/help/tools.js";
 import { DETECTORS, unexplainedFailure, unexplainedFingerprint } from "../src/monitor/detectors.js";
@@ -51,8 +52,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
-  rmSync(healPath(), { recursive: true, force: true });
-  rmSync(join(home, "help.json"), { force: true });
+  for (const file of [healPath(), healSpendPath(), join(home, "help.json"), join(home, "help-holds.json")]) rmSync(file, { recursive: true, force: true });
   env.close();
 });
 
@@ -176,11 +176,55 @@ describe("the record", () => {
   it("drops an old audited entry to its key only", () => {
     claim("r1");
     finishHeal(healKey("r1", "a"), { result: "nothing-found", costUsd: 1 });
-    const file = readStore();
+    const file = JSON.parse(text()) as { entries: object[] };
     writeFileSync(healPath(), JSON.stringify({ ...file, entries: [{ ...file.entries[0], audited: true }] }));
     expect(claim("r2", days(31))).toBe("go");
     expect(readStore().done).toEqual([healKey("r1", "a")]);
     expect(claim("r1", days(31))).toBe("done");
+    // its days are gone with it
+    expect(readFileSync(healSpendPath(), "utf8")).not.toContain(healKey("r1", "a"));
+  });
+
+  const legacy = { key: healKey("old", "a"), run: "old", step: "a", fingerprint: "x", at: "2026-02-28T23:59:00.000Z", result: "asked", costUsd: 1, spentAt: NOW.toISOString() };
+
+  it("counts an entry of an earlier build on the day of spentAt, and moves that day to its own file", () => {
+    writeFileSync(healPath(), JSON.stringify({ version: 1, entries: [legacy], done: [] }));
+    expect(healSpentToday(entries(), NOW)).toBe(1);
+    expect(claim("r2")).toBe("go");
+    expect(text()).not.toContain("spentAt");
+    expect(JSON.parse(readFileSync(healSpendPath(), "utf8"))).toEqual({ version: 1, entries: { [legacy.key]: { days: [{ day: "2026-03-01", usd: 1 }] } } });
+    expect(healSpentToday(entries(), NOW)).toBe(3);
+  });
+
+  it("does not take damaged days as no spending, and still shows the entries", () => {
+    claim("r1");
+    writeFileSync(healSpendPath(), "{nope");
+    expect(() => readStore()).toThrow("not valid JSON");
+    expect(readHeal().map((e) => e.run)).toEqual(["r1"]);
+  });
+
+  /** The entry as the build before the days had it (strict): what a rollback reads. */
+  const OldEntry = z
+    .object({
+      key: z.string().max(400), run: z.string().max(200), step: z.string().max(200), fingerprint: z.string().max(64), at: z.iso.datetime(),
+      result: z.enum(["asked", "nothing-found", "daily-limit", "looked-into-before", "failed", "running"]),
+      costUsd: z.number().min(0), reservedUsd: z.number().min(0).optional(), cause: z.string().max(600).optional(), confirmed: z.boolean().optional(),
+      question: z.object({ lead: z.string().max(600), block: z.string().max(4000) }).strict().optional(), audited: z.boolean().optional(),
+    })
+    .strict();
+
+  it("keeps the record readable for an older build", () => {
+    const stored = () => z.array(OldEntry).safeParse((JSON.parse(text()) as { entries: unknown }).entries).success;
+    claim("r1");
+    noteHealSpend(healKey("r1", "a"), [{ day: "2026-03-01", usd: 0.5 }], 0.3);
+    expect(stored()).toBe(true);
+    finishHeal(healKey("r1", "a"), { result: "asked", costUsd: 1, days: [{ day: "2026-03-01", usd: 1 }] });
+    expect(stored()).toBe(true);
+    claim("r2");
+    noteHealSpend(healKey("r2", "a"), [], 1);
+    settleRunning(NOW);
+    expect(stored()).toBe(true);
+    expect(healSpentToday(entries(), NOW)).toBe(3);
   });
 
   it("does not look into the same error again for 30 days", () => {

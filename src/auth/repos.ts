@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { basename, join } from "node:path";
 import { z } from "zod";
@@ -10,11 +10,27 @@ import { DETAIL_MAX, changedKeys } from "./audit.js";
 import { ConnectionSchema, type ConnectionResult, readRepoSecret, repoSecretName } from "./repo-connection.js";
 import { ReadyListSchema, checkReadyList, readyListOf } from "../refinement/ready-list.js";
 import { RepoSettingsSchema, checkRepoSettings } from "./repo-settings.js";
-import { readSonarHold, readSonarOff, tryReadSonarHold, writeSonarHoldLocked, writeSonarOffLocked } from "./sonar-switch.js";
+import {
+  type HoldOutcome,
+  type PendingHold,
+  type ReposNow,
+  clearSonarHoldPendingLocked,
+  readSonarHoldPending,
+  readSonarOff,
+  setAsideSonarHoldPendingLocked,
+  settlePendingHold,
+  sonarHoldPath,
+  sonarHoldPendingPath,
+  sonarOffPath,
+  tryReadSonarHold,
+  writeSonarHoldLocked,
+  writeSonarHoldPendingLocked,
+  writeSonarOffLocked,
+} from "./sonar-switch.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
 import { type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
-import { StoreError, authLockHeld, dataHome, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
+import { StoreError, authLockHeld, dataHome, jsonFileText, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
 import { type User, UserError, checkEmail, findUserByEmail, getUser } from "./users.js";
 import { viewOf } from "./views.js";
 import type { ProjectRef } from "../engine/state.js";
@@ -147,8 +163,64 @@ function legacyId(owner: string, name: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-/** The records, with the SonarQube switches of `sonar-off.json` (#1350) and `sonar-hold.json` (#1536) added to their settings. */
+/** Identity, size and time of a file ("-" when there is none). A rename onto the name makes it another one. */
+function stampOf(path: string): string {
+  try {
+    const s = statSync(path);
+    return `${s.ino}:${s.size}:${s.mtimeMs}`;
+  } catch {
+    return "-";
+  }
+}
+
+/** How the files the read uses look now. */
+const stampOfFiles = (): string => [reposPath(), sonarHoldPath(), sonarHoldPendingPath(), sonarOffPath()].map(stampOf).join("|");
+
+const READ_TRIES = 3;
+
+/**
+ * A read without the lock, accepted only when none of the files changed while it was made (a save that ran meanwhile
+ * may have left a mix of old and new). Undefined when every try was disturbed.
+ */
+function stableRead(): RepoFile | undefined {
+  for (let i = 0; i < READ_TRIES; i++) {
+    const before = stampOfFiles();
+    const file = readFiles();
+    if (stampOfFiles() === before) return file;
+  }
+  return undefined;
+}
+
+/**
+ * The records with their switches. An unfinished change of the release hold (#1620) is first settled under the auth lock.
+ * Without the lock (it is busy) the read is taken only when the files were stable, and otherwise the lock error is thrown,
+ * so no page shows a mix of a save's old and new files.
+ */
 function read(): RepoFile {
+  if (authLockHeld()) {
+    tryRecoverHoldLocked();
+    return readFiles();
+  }
+  if (!existsSync(sonarHoldPendingPath())) {
+    const stable = stableRead();
+    if (stable) return stable;
+  }
+  try {
+    return withAuthLock(() => {
+      tryRecoverHoldLocked();
+      return readFiles();
+    });
+  } catch (e) {
+    if (e instanceof StoreError && (e.kind === "locked" || e.kind === "cannot-write")) {
+      const stable = stableRead();
+      if (stable) return stable;
+    }
+    throw e;
+  }
+}
+
+/** The records, with the SonarQube switches of `sonar-off.json` (#1350) and `sonar-hold.json` (#1536) added to their settings. */
+function readFiles(): RepoFile {
   const file = readStored();
   const off = readSonarOff();
   const hold = holdIds();
@@ -164,11 +236,83 @@ function read(): RepoFile {
 
 /** The hold switches. An unreadable file counts as "all off": the hold is advisory and must not break the repository pages. */
 function holdIds(): Set<string> {
+  const now = tryReadSonarHold();
+  if (!now) console.error("sonar: sonar-hold.json unreadable — every hold switch counts as off");
+  let pending: PendingHold | undefined;
   try {
-    return readSonarHold();
+    pending = readSonarHoldPending();
   } catch {
-    console.error("sonar: sonar-hold.json unreadable — every hold switch counts as off");
-    return new Set();
+    console.error("sonar: sonar-hold.pending.json unreadable — ignored");
+  }
+  const ids = pending ? settlePendingHold(pending, now, reposNow()).ids : now;
+  return ids ?? new Set();
+}
+
+/** The text of `repos.json` ("" when there is none); undefined when it cannot be read. */
+function reposText(): string | undefined {
+  try {
+    return readFileSync(reposPath(), "utf8");
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "ENOENT" ? "" : undefined;
+  }
+}
+
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function reposNow(): ReposNow | undefined {
+  const text = reposText();
+  return text === undefined ? undefined : { sha: sha256(text), file: stampOf(reposPath()) };
+}
+
+export type HoldRecovery = "none" | HoldOutcome;
+
+/** Finishes or undoes what a stopped save left (#1620). Safe to repeat: the record goes only after the hold is written. */
+function recoverHoldLocked(): HoldRecovery {
+  if (!existsSync(sonarHoldPendingPath())) return "none";
+  let pending: PendingHold | undefined;
+  try {
+    pending = readSonarHoldPending();
+  } catch (e) {
+    if (!(e instanceof StoreError) || e.kind === "unreadable") throw e;
+    const kept = setAsideSonarHoldPendingLocked();
+    console.error(`sonar: sonar-hold.pending.json was broken and is kept as ${kept}`);
+    return "left";
+  }
+  if (!pending) return "none";
+  const { outcome, ids } = settlePendingHold(pending, tryReadSonarHold(), reposNow());
+  if (outcome === "waiting") return outcome;
+  if (outcome === "left") {
+    const kept = setAsideSonarHoldPendingLocked();
+    console.error(`sonar: an unfinished change of the release hold does not match the files; nothing was changed, see ${kept}`);
+    return outcome;
+  }
+  writeSonarHoldLocked(ids ?? []);
+  clearSonarHoldPendingLocked();
+  return outcome;
+}
+
+/** For a read: a recovery that cannot be written now is tried again later, and the read applies its outcome itself. */
+function tryRecoverHoldLocked(): void {
+  try {
+    recoverHoldLocked();
+  } catch (e) {
+    console.error(`sonar: the unfinished change of the release hold could not be put right yet (${causeOf(e)})`);
+  }
+}
+
+/** Settles a left-over change of the release hold. Takes the auth lock only when there is one. Throws a StoreError. */
+export function recoverSonarHold(): HoldRecovery {
+  if (!existsSync(sonarHoldPendingPath())) return "none";
+  return withAuthLock(recoverHoldLocked);
+}
+
+/** Before an export or a backup of the data folder `home`, so the copy holds no half change. A failure does not stop it. */
+export function settleSonarHoldForCopy(home: string): void {
+  try {
+    if (existsSync(sonarHoldPendingPath()) && realpathSync(home) === realpathSync(dataHome())) recoverSonarHold();
+  } catch (e) {
+    // the record is copied too
+    console.error(`sonar: the unfinished change of the release hold could not be put right before the copy (${causeOf(e)})`);
   }
 }
 
@@ -211,44 +355,86 @@ export const ReposFileV1Schema = FileV1;
  * switch is in both files: the inline `settings.sonar: "off"` is for the #1223 build, which reads only `repos.json`, and goes
  * after one release (then map the records through a function that drops `settings.sonar`). First the switch file gets the new
  * ids and keeps its old ones, then the records are written, then the old ids are dropped. So a stop or a failed write between
- * the files never turns SonarQube on. The release hold (#1608) is written in the same order, so such a stop never turns a
- * hold off; when the records cannot be written, the hold file is also put back to its old ids.
+ * the files never turns SonarQube on. The release hold (#1608) is written in the same order; when the records cannot be
+ * written, the hold file is put back to its old ids. A record of the change (#1620) is kept while the hold and the records
+ * are written, so after a stop the hold is finished or undone. When only the hold changes, `repos.json` is not written: the
+ * one atomic write of the hold file is the whole change.
  */
 function save(repos: RepoRecord[]): void {
+  recoverHoldLocked();
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
   const hold = new Set(repos.filter((r) => r.settings?.sonar_draft === "on").map((r) => r.id));
   const holdBefore = tryReadSonarHold();
-  writeSonarHoldLocked([...(holdBefore ?? []), ...hold]);
-  try {
-    writeJsonFile(reposPath(), { version: 2, repos: repos.map(withoutHold) });
-  } catch (e) {
-    undoHold(holdBefore);
-    throw e;
+  const holdChanged = holdBefore ? holdBefore.size !== hold.size || [...hold].some((id) => !holdBefore.has(id)) : hold.size > 0;
+  const union = new Set([...(holdBefore ?? []), ...hold]);
+  const data = { version: 2, repos: repos.map(withoutHold) };
+  const was = reposText();
+  const next = jsonFileText(data);
+  const holdOnly = holdChanged && was === next;
+  const journal = holdChanged && !holdOnly;
+  const dropJournal = () => {
+    if (!journal) return;
+    try {
+      clearSonarHoldPendingLocked();
+    } catch {
+      console.error("sonar: sonar-hold.pending.json not removed");
+    }
+  };
+  if (!holdOnly) {
+    const ids = (set: Set<string>) => [...set].sort((a, b) => (a < b ? -1 : 1));
+    const record: PendingHold | undefined = journal
+      ? { version: 1, before: holdBefore ? ids(holdBefore) : null, union: ids(union), after: ids(hold), reposBefore: sha256(was ?? ""), reposAfter: sha256(next), reposFileBefore: stampOf(reposPath()) }
+      : undefined;
+    if (record) writeSonarHoldPendingLocked(record);
+    try {
+      writeSonarHoldLocked(union);
+    } catch (e) {
+      dropJournal();
+      throw e;
+    }
+    try {
+      // the record names the new file before that file gets its name
+      writeJsonFile(reposPath(), data, record && ((tmp) => writeSonarHoldPendingLocked({ ...record, reposFileAfter: stampOf(tmp) })));
+    } catch (e) {
+      // without the rollback the record stays, and says the change did not happen
+      if (undoHold(holdBefore)) dropJournal();
+      throw e;
+    }
   }
   try {
     writeSonarOffLocked(off);
   } catch (e) {
     // a switch turned back on is still off: the change failed. Ids of removed repositories are harmless.
-    if (repos.some((r) => before.has(r.id) && !off.includes(r.id))) throw e;
+    if (repos.some((r) => before.has(r.id) && !off.includes(r.id))) {
+      dropJournal();
+      throw e;
+    }
     console.error("sonar: sonar-off.json not cleaned up");
   }
   try {
     writeSonarHoldLocked(hold);
   } catch (e) {
-    // a hold turned off is still on: the change failed. Ids of removed repositories are harmless.
-    if (repos.some((r) => holdBefore?.has(r.id) && !hold.has(r.id))) throw e;
+    // the only write of a hold-only change, or a hold turned off is still on: the change failed. Ids of removed
+    // repositories are harmless (a hold turned on is in the file since the first write).
+    if (holdOnly || repos.some((r) => holdBefore?.has(r.id) && !hold.has(r.id))) {
+      dropJournal();
+      throw e;
+    }
     console.error("sonar: sonar-hold.json not cleaned up");
   }
+  dropJournal();
 }
 
 /** Puts the hold ids back after the records could not be written. Never throws: the caller throws the first error. */
-function undoHold(before: Set<string> | undefined): void {
+function undoHold(before: Set<string> | undefined): boolean {
   try {
     writeSonarHoldLocked(before ?? []);
+    return true;
   } catch {
     console.error("sonar: sonar-hold.json not rolled back");
+    return false;
   }
 }
 
@@ -260,6 +446,8 @@ function undoHold(before: Set<string> | undefined): void {
  */
 export function backfillSonarSwitch(): boolean {
   return withAuthLock(() => {
+    // before repos.json is rewritten: a left-over record is judged by the text of that file
+    recoverHoldLocked();
     const stored = readStored();
     const off = readSonarOff();
     const needs = (r: RepoRecord) => off.has(r.id) && r.settings?.sonar !== "off";

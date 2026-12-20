@@ -5,9 +5,10 @@ import { noteSignInError } from "../auth/ai-sign-in.js";
 import { planRiskScore } from "./plan-risk.js";
 import type { StepRecord } from "../engine/state.js";
 import { pause, transientWaits } from "../engine/transient-retry.js";
-import { readOnlyStep, reviewerStepProblem, type ClaudeStep, type Flow } from "../flow/schema.js";
+import { readOnlyStep, reviewerStepProblem, stepRepoOps, type ClaudeStep, type Flow } from "../flow/schema.js";
 import { MAX_REFUSALS, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex, type CodexSandbox } from "../steps/codex.js";
+import { COPILOT_REFUSED_TOKEN, runCopilot } from "../steps/copilot.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { TRACK_FILE_NAME, uncheckedLeftoversLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { DEFAULT_PERMISSION_MODE, autonomyStop, pushLogFor, refuseByPolicy, slotWaitsFor, stepEnv, type Engine, type Scope, type StepResult } from "../engine/execute.js";
@@ -46,11 +47,11 @@ import { CODEX_CONTAINER_LINE, CODEX_CONTAINER_NO_KEY, CODEX_PUSH_BLOCKED_LINE, 
 import { discoverJavaHome, javaStandIn } from "./java-gate.js";
 import { quickTestEnv, stepQuickTests, type AgentQuickTests } from "./quick-tests.js";
 import { agentHomeEnv, agentKeyNames, codexKeyEnv, dropLoginVars, missingAgentKey, noAgentKey } from "./boxed.js";
-import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, riskRuleLine, runRoles, stepRoute, stepRule, type RoleSpecs, type Target } from "./targets.js";
+import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAuthError, isSignInError, isLimitError, isQuotaError, isTransientError, LOCAL_KINDS, providerKeyVars, resolveTarget, riskRuleLine, runRoles, stepRoute, stepRule, type Agent, type RoleSpecs, type Target } from "./targets.js";
 import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { evidenceTarget, prepareApiStep, quarantinedContext, runApiStep, type ApiPrepared } from "./api-step.js";
-import { MODEL_WAIT_CANCELLED, releaseReservedPlace, waitForModel } from "./model-places.js";
+import { keepReservedPlace, MODEL_WAIT_CANCELLED, releaseReservedPlace, waitForModel } from "./model-places.js";
 import { codingStep, elseRouteOf, failedWhy, handoffText, HANDOFF_END, keepElseTry, resumedTarget, settleElseTry, switchLine, unusableWhy, type ElseRoute, type SwitchWhy } from "./else-switch.js";
 import { workState } from "../engine/diff.js";
 import { containerPathsGit } from "../containers/run-git.js";
@@ -114,7 +115,43 @@ export function sessionRecords(stepId: string, scope: Pick<Scope, "ctx" | "prefi
   };
 }
 
+/** The folder of a run that holds Copilot's settings and sessions. */
+export const COPILOT_HOME_DIR = "copilot-home";
+
+/** The shell rules of a step: its own `allowed_tools`, else the flow's defaults. */
+export function stepShellRules(step: Pick<ClaudeStep, "allowed_tools">, defaults: { allowed_tools?: string[] }): string[] {
+  return (step.allowed_tools ?? defaults.allowed_tools ?? []).filter((rule) => {
+    const text = rule.trim();
+    return text === "Bash" || text.startsWith("Bash(");
+  });
+}
+
+/**
+ * Why a Copilot step cannot start; undefined when it may. Copilot is not held safely in these runs yet, and it runs no
+ * shell commands, so a step that asks for them does not start. The text never quotes a rule: a word in it could look
+ * like a usage limit.
+ */
+export function copilotRefusal(step: ClaudeStep, scope: Pick<Scope, "flow">, engine: Pick<Engine, "summary" | "container" | "config">): string | undefined {
+  const refused = (where: string) => `GitHub Copilot steps cannot run ${where} yet`;
+  if (shortEnvRun(engine.summary.owner, engine.summary.workspace)) return refused("in a user's or a team's run");
+  if (engine.container) return refused("in a run container");
+  if (stepRepoOps(step)) return refused("with repo_ops");
+  if (agentSandboxed(step, scope, engine)) return refused("with the agent's own sandbox (sandbox)");
+  const noShell = "GitHub Copilot runs no shell commands, so they cannot be held to the step's rules — run the step on Claude or Codex";
+  if (step.allow_commands?.length) return `${refused("with allow_commands")}: ${noShell}, or remove allow_commands`;
+  const shell = stepShellRules(step, scope.flow.defaults);
+  if (shell.length) return `${refused(`with Bash rules in allowed_tools (${shell.length})`)}: ${noShell}, or remove the Bash rules`;
+  return undefined;
+}
+
 async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, timeoutMs: number | undefined, iso: Iso | undefined, boxed: boolean, skills: SkillPayload | undefined, again: boolean, draft: boolean, catalogue: RunCatalogue | undefined, toolCheck: { tools: SessionTools; check: ToolCheck } | undefined, gate: Gate, records: Records, meter?: ProcessMeter): Promise<Ran> {
+  // before anything is made or started, also when routing or a fallback picked Copilot
+  const unsafe = t.agent === "copilot" ? copilotRefusal(step, scope, engine) : undefined;
+  if (unsafe) {
+    engine.accessFailed = true;
+    engine.log(`    ! ${unsafe}`);
+    return { ok: false, output: unsafe, error: unsafe, final: true };
+  }
   // Both agents get the same environment: no token and no Git or GitHub sign-in, an empty gh folder of its own and the commit name.
   const base = stepEnv(scope, engine, undefined, { bound: (e) => boundEnv(e, { stepTypes: stepTypesOf(scope.flow), quarantined: gate.bounded.quarantined, patterns: engine.config.help.sensitive_patterns }) });
   const pushLog = pushLogFor(engine, scope, step, scope.visits[step.id] ?? 1);
@@ -342,7 +379,7 @@ export function mergeRules(base: string[] | undefined, extra: string[] | undefin
 export function sessionToResume(
   step: Pick<ClaudeStep, "resume">,
   steps: Record<string, Record<string, unknown>>,
-  agent: "claude" | "codex",
+  agent: Agent,
 ): { asked: boolean; id?: string; prevAgent?: string; holds?: string; switched?: true } {
   const prev = step.resume ? steps[step.resume] : undefined;
   if (!prev) return { asked: false };
@@ -356,9 +393,98 @@ export function sessionToResume(
 }
 
 /** Must a step that asks to resume get the earlier step's answer as context, because it cannot continue that session? */
-export function needsHandoff(step: Pick<ClaudeStep, "resume">, records: Records, agent: "claude" | "codex"): boolean {
+export function needsHandoff(step: Pick<ClaudeStep, "resume">, records: Records, agent: Agent): boolean {
   const { asked, prevAgent, switched } = sessionToResume(step, records, agent);
   return asked && (switched === true || prevAgent !== agent);
+}
+
+/**
+ * What a Copilot step with `resume:` does: continue `id`, start a new session (`note` says why), or fail (`refused`).
+ * A step that asks for a session never starts a new one by itself, except to go on after its own time-out, and where the
+ * earlier answer is handed over as context (another agent, or a switch to the `else` model).
+ */
+export function copilotResume(step: Pick<ClaudeStep, "id" | "resume" | "skills">, records: Records): { id?: string; note?: string } | { refused: string } {
+  if (!step.resume) return {};
+  const { asked, id, prevAgent, switched } = sessionToResume(step, records, "copilot");
+  // an asked-for step with no record (routing skipped it, or it has not run): nothing to continue, so nothing starts
+  if (!asked) return { refused: `cannot resume ${step.resume}: that step has no record in this run` };
+  const fresh = (why: string) => ({ note: `not resuming ${step.resume}: ${why}` });
+  if (switched) return fresh("it switched to the else model of its routing rule");
+  if (prevAgent !== "copilot") return fresh(`it ran on ${prevAgent}, this step on copilot`);
+  const off = step.skills === "off" || step.skills === "catalog" ? `this step has skills: ${step.skills} and a resumed session may hold a skill block` : undefined;
+  const why = id ? off : "it kept no session id";
+  if (!why) return { id };
+  if (step.resume === step.id && stepTimedOut(records, step.id)) return fresh(why);
+  return { refused: `cannot resume ${step.resume}: ${why}` };
+}
+
+/** Is `error` the runner's answer for a session that is not there? (The words of `failureOf` in steps/copilot.ts.) */
+export function copilotSessionGone(id: string, error: string | undefined): boolean {
+  return error === `the GitHub Copilot session ${id} is not there, so it cannot be resumed`;
+}
+
+/** The log line of the skill block a session got. `sentAgain`: a resumed session that cannot reuse its block. */
+function logSkillContext(engine: Pick<Engine, "log">, payload: SkillPayload | undefined, attach: ReturnType<typeof attachSkillPayload>, resume: string | undefined, sentAgain: boolean): void {
+  if (!payload || !attach) return;
+  const keys = payload.loaded.join(", ");
+  if (attach.state === "reused") engine.log(`    · skill context: reused ${keys} from the session of ${resume}; nothing added`);
+  else engine.log(`    · skill context: ${attach.state} ${keys} (${attach.attachedBytes} bytes, about ${attach.attachedEstimatedTokens} tokens)${attach.state === "reloaded" ? (sentAgain ? ": the full block is sent again" : ": new session") : ""}`);
+}
+
+/** The try of a Copilot step (see steps/copilot.ts). It records no cost and no tokens: Copilot reports neither. */
+async function runCopilotWith(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, timeoutMs: number | undefined, env: Record<string, string | undefined>, o: WithOptions, effort: string | undefined): Promise<Ran> {
+  const resume = copilotResume(step, o.records);
+  if ("refused" in resume) {
+    engine.log(`    ! ${resume.refused}`);
+    return { ok: false, output: resume.refused, error: resume.refused, agent: t.label, final: true };
+  }
+  if (resume.note) engine.log(`    · ${resume.note}`);
+  const resumeId = resume.id;
+  const attach = o.skills ? attachSkillPayload(o.skills, { continues: false, again: Boolean(step.resume) || Boolean(o.again) }) : undefined;
+  logSkillContext(engine, o.skills, attach, step.resume, Boolean(resumeId));
+  const task = stepTimedOut(o.records, step.id) ? `${TIMED_OUT_NOTE}\n\n${o.bounded.prompt}` : o.bounded.prompt;
+  const body = withSkillPayload(withSkillPayload(task, attach?.text ?? ""), o.catalogue?.text ?? "");
+  // Copilot takes no system prompt of its own: the text goes in front, as for Codex
+  const prompt = o.bounded.system ? `<instructions>\n${o.bounded.system}\n</instructions>\n\n${body}` : body;
+  engine.log(`    · agent ${t.label}`);
+  if (effort) engine.log(`    · effort ${effort}: not passed — GitHub Copilot does not take it`);
+  const r = await runCopilot({
+    prompt,
+    cwd: engine.summary.workdir!,
+    logFile,
+    copilotHome: join(engine.summary.runDir, COPILOT_HOME_DIR),
+    write: o.mapping.codexSandbox !== "read-only",
+    model: t.model,
+    resumeSessionId: resumeId,
+    timeoutMs,
+    signal: engine.signal,
+    env,
+    cleanEnv: o.short,
+    priority: engine.config.governor.priority,
+    meter: o.meter,
+    slotWaits: o.slotWaits,
+    onProgress: (m) => engine.log(`    · ${m}`),
+  });
+  for (const d of r.denied ?? []) engine.log(`    ⚠ blocked: ${d}`);
+  for (const f of r.failed ?? []) engine.log(`    ⚠ failed or refused: ${f}`);
+  if (r.premiumRequests !== undefined) engine.log(`    · GitHub Copilot premium requests: ${r.premiumRequests}`);
+  // only time-out recovery may replace a lost session (see agentTries); every other resume ends here
+  const gone = resumeId !== undefined && copilotSessionGone(resumeId, r.error);
+  const recovery = step.resume === step.id && stepTimedOut(o.records, step.id);
+  const lost = recovery ? { lostSession: true } : { final: true };
+  return {
+    ok: r.ok,
+    output: r.output,
+    error: r.error,
+    sessionId: r.sessionId,
+    agent: t.label,
+    ...(r.noResult ? { noResult: true } : {}),
+    ...(r.denied ? { denied: r.denied } : {}),
+    ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),
+    ...skillsRecord(o.skills, attach),
+    ...catalogueRecord(o),
+    ...(gone ? lost : {}),
+  };
 }
 
 /** May the session a step continues hold a skill this step was not given? The last digest a session recorded does not prove what its transcript holds, so any left-out skill means no resume. */
@@ -415,6 +541,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   const tuned = analystSet(step, flow, engine.config, scope.visits[step.id] ?? 1, runRoles(engine.summary), planRiskScore(engine.summary)).effort;
   if (tuned && tuned !== (step.effort ?? d.effort)) engine.log(`    · effort ${tuned}: set by the analyst`);
   const effort = tuned ?? step.effort ?? d.effort;
+  if (t.agent === "copilot") return runCopilotWith(t, step, scope, engine, logFile, timeoutMs, env, o, effort);
   const { asked: resumeAsked, id: askedId, prevAgent, holds, switched } = sessionToResume(step, o.records, t.agent);
   let resumeId = askedId;
   if (resumeAsked && !resumeId) {
@@ -492,12 +619,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   // Codex never reuses a block: a resumed Codex session gets it again.
   const attach = o.skills ? attachSkillPayload(o.skills, { continues: t.agent === "claude" && Boolean(resumeId), holds, again: resumeAsked || Boolean(o.again) }) : undefined;
   const skills = skillsRecord(o.skills, attach);
-  const logSkills = () => {
-    if (!o.skills || !attach) return;
-    const keys = o.skills.loaded.join(", ");
-    if (attach.state === "reused") engine.log(`    · skill context: reused ${keys} from the session of ${step.resume}; nothing added`);
-    else engine.log(`    · skill context: ${attach.state} ${keys} (${attach.attachedBytes} bytes, about ${attach.attachedEstimatedTokens} tokens)${attach.state === "reloaded" ? (t.agent === "codex" && resumeId ? ": the full block is sent again" : ": new session") : ""}`);
-  };
+  const logSkills = () => logSkillContext(engine, o.skills, attach, step.resume, t.agent === "codex" && Boolean(resumeId));
   const common = {
     prompt: withSkillPayload(withSkillPayload(stepTimedOut(o.records, step.id) ? `${TIMED_OUT_NOTE}\n\n${o.bounded.prompt}` : o.bounded.prompt, attach?.text ?? ""), o.catalogue?.text ?? ""),
     systemPrompt: o.bounded.system,
@@ -625,6 +747,8 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     ...(r.tools ? { tools: r.tools } : {}),
     ...(r.contextTokens !== undefined ? { contextTokens: r.contextTokens } : {}),
     ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),
+    // of this try only: earlier tries are not added up (see seen and tries)
+    ...(r.agentTime ? { agentTime: r.agentTime } : {}),
     ...claudeSkills,
     ...catalogueRecord(o),
   };
@@ -643,9 +767,20 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   } finally {
     if (keeps) {
       settleElseTry(engine, step.id);
-      releaseReservedPlace(engine.summary.runId); // a kept step that ended before it claimed its place (#1584)
+      // a kept step that ended before it claimed its place (#1584); one that was not picked up still runs and keeps it (#1657)
+      if (engine.summary.containerStep?.stepId !== step.id) releaseReservedPlace(engine.summary.runId);
     }
   }
+}
+
+/**
+ * A try that follows an earlier try (a retry, a fallback, the next try after a time-out) has a timing that covers only itself:
+ * the visit's time includes the earlier tries, so their time would be hidden from the slow-step check (#1681).
+ */
+export function withoutAgentTime(r: StepResult): StepResult {
+  const copy = { ...r };
+  delete copy.agentTime;
+  return copy;
 }
 
 async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, keeps: boolean, timeoutMs?: number, meter?: ProcessMeter): Promise<StepResult> {
@@ -700,6 +835,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   let toolTimes: StepResult["tools"];
   let contextTokens: number | undefined;
   let slotWaitMs = 0;
+  // Tries started so far: the timing of the final try alone is kept only when it is the first (#1681).
+  let attempts = 0;
   // Time lost to the network: tries that failed because the service could not be reached, and the waits before the next try.
   let lostMs = 0;
   // The cost of earlier tries. Each is already in the run's total: it goes in only when another try follows.
@@ -890,7 +1027,9 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       // The run's autonomy level comes first: below guarded-write no writing agent starts, and no policy "allow" is recorded for it.
       const stopped = autonomyStop(engine, identity, "agent-write");
       if (stopped) return { ...stopped, ...tries() };
-      const sandboxed = boxed || (target.agent === "codex" ? resolved.mapping.codexSandbox !== "danger-full-access" : resolved.mapping.claudeSandbox);
+      // Copilot has no sandbox of its own
+      const own = target.agent === "codex" ? resolved.mapping.codexSandbox !== "danger-full-access" : target.agent === "claude" && resolved.mapping.claudeSandbox;
+      const sandboxed = boxed || own;
       const write = engine.policy?.at("agent.write", { repository, step: step.id, isolated: iso !== undefined, sandboxed }, identity);
       if (write?.denied) return { ...refuseByPolicy(engine, identity, write.denied), ...tries() };
     }
@@ -954,11 +1093,14 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
         ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
         : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
     } finally {
-      wait.place?.release();
+      // the record still names the step: it goes on in the run container, so its place is not free (#1657)
+      if (wait.place && keeps && engine.summary.containerStep?.stepId === step.id) keepReservedPlace(engine.summary.runId, target.providerName, wait.place);
+      else wait.place?.release();
       engine.heldPlace = undefined;
     }
     const { final, lostSession, noResult, busy, ...ran } = attempt;
-    let r: StepResult = ran;
+    attempts++;
+    let r: StepResult = attempts > 1 ? withoutAgentTime(ran) : ran;
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
     if (!r.ok && !final && isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) && !isAuthError(r.error, r.output)) lostMs += Date.now() - tryStarted;
@@ -1021,11 +1163,17 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       // An advisory review does not wait for a sign-in: it fails, and the flow follows its `on_failure`.
       if (step.skip_if_signed_out) {
         if (ai && !byAccount && userAccount(engine.summary.owner) === undefined) noteSignInError((m) => engine.log(`    ! ${m}`));
-        return { ...r, ...tries(), error: `the ${target.agent === "codex" ? "Codex" : "Claude"} reviewer is signed out` };
+        const names = { claude: "Claude", codex: "Codex", copilot: "GitHub Copilot" };
+        return { ...r, ...tries(), error: `the ${names[target.agent]} reviewer is signed out` };
       }
       if (byAccount) {
         engine.accessFailed = true;
         return { ...r, ...tries(), error: aiAccountRefused(target.agent) };
+      }
+      // Copilot signs in with the stored token only: the run waits until a person sets one
+      if (target.agent === "copilot") {
+        const what = r.error?.startsWith("GitHub Copilot is not signed in") ? r.error : COPILOT_REFUSED_TOKEN;
+        return { ...r, ...tries(), limited: true, error: `signed out — ${what}. The run continues by itself after that.` };
       }
       // A boxed step has no login of the Mac to renew: the server's key is missing or wrong, and the run ends here.
       // A Claude token that expired or cannot be renewed is different: a new sign-in fixes it, so that run waits.

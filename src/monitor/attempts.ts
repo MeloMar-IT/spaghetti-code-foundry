@@ -117,12 +117,16 @@ export interface RecoverOptions {
   limit: number;
   yieldEvery: number;
   pause: () => Promise<void>;
+  /** When the run was last tried (0: never); the runs tried longest ago go first. Without it the findings order is kept. */
+  lastTry?: (dirName: string) => number;
 }
 
 /**
  * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616). For each lost story, the first of its
  * candidate run folders (newest first, already without "none") is read with `load`; a story shared by findings is read once.
- * At most `limit` runs are read per call. Returns the findings with the recovered commits set.
+ * At most `limit` runs are read per call: those never tried first, then those tried longest ago (ties keep the findings
+ * order), so stories whose runs cannot be read do not starve the others (#1642). Returns the findings with the recovered
+ * commits set.
  */
 export async function recoverEarlierCommits(
   findings: Finding[],
@@ -131,19 +135,24 @@ export async function recoverEarlierCommits(
   load: (dirName: string) => string | undefined,
   opts: RecoverOptions,
 ): Promise<Finding[]> {
-  const commits = new Map<number, string>();
+  const lastTry = opts.lastTry ?? (() => 0);
+  const waiting: { issue: number; dirName: string; at: number }[] = [];
   const seen = new Set<number>();
-  let loads = 0;
   for (const e of findings.flatMap((f) => lostFixCommits(f.earlier ?? [], target))) {
-    if (loads >= opts.limit) break;
     if (seen.has(e.issue)) continue;
+    // Every lost story is looked up before the first read, and a lookup scans the runs: yield here too.
+    if (seen.size > 0 && seen.size % opts.yieldEvery === 0) await opts.pause();
     seen.add(e.issue);
     const dirName = candidates(e)[0];
-    if (dirName === undefined) continue;
+    if (dirName !== undefined) waiting.push({ issue: e.issue, dirName, at: lastTry(dirName) });
+  }
+  const commits = new Map<number, string>();
+  let loads = 0;
+  for (const { issue, dirName } of waiting.sort((a, b) => a.at - b.at).slice(0, opts.limit)) {
     if (loads > 0 && loads % opts.yieldEvery === 0) await opts.pause();
     loads++;
     const commit = load(dirName);
-    if (commit) commits.set(e.issue, commit);
+    if (commit) commits.set(issue, commit);
   }
   return commits.size ? findings.map((f) => withEarlierCommits(f, commits, target)) : findings;
 }

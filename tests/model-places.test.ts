@@ -2,7 +2,9 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { claimReservedPlace, ModelPlaces, modelCancelledLine, modelGoLine, modelWaitLine, releaseReservedPlace, reserveKeptPlace, waitForModel, waitsForPlace, type ModelPlace } from "../src/agents/model-places.js";
+import { claimReservedPlace, keepReservedPlace, ModelPlaces, modelCancelledLine, modelGoLine, modelWaitLine, releaseEndedReservations, releaseReservedPlace, releaseStaleReservations, reserveKeptPlace, waitForModel, waitsForPlace, type ModelPlace } from "../src/agents/model-places.js";
+import type { ContainerClient } from "../src/containers/run-steps.js";
+import type { ContainerResponse } from "../src/containers/requests.js";
 import { specOf, toTarget } from "../src/agents/targets.js";
 import { ConfigSchema } from "../src/config.js";
 import type { RunSummary } from "../src/engine/state.js";
@@ -111,6 +113,167 @@ describe("ModelPlaces", () => {
     expect(places.inUse("lmstudio")).toBe(0);
   });
 
+  it("keeps the reservation when the run reserves again, so no waiting step gets in between (#1657)", async () => {
+    const places = new ModelPlaces();
+    reserveKeptPlace("run-again", "ollama", places);
+    const stop = new AbortController();
+    const newcomer = places.wait("ollama", 1, { signal: stop.signal });
+    reserveKeptPlace("run-again", "ollama", places);
+    expect([places.inUse("ollama"), places.waiting("ollama")]).toEqual([1, 1]);
+    releaseReservedPlace("run-again");
+    expect(await newcomer).toHaveProperty("place");
+  });
+
+  it("makes the place of a try the run's reservation without a gap", () => {
+    const places = new ModelPlaces();
+    const place = held(places);
+    keepReservedPlace("run-hand", "ollama", place);
+    keepReservedPlace("run-hand", "ollama", place);
+    expect(places.inUse("ollama")).toBe(1);
+    keepReservedPlace("run-hand", "ollama", places.takeNow("ollama"));
+    expect(places.inUse("ollama")).toBe(1);
+    releaseReservedPlace("run-hand");
+    expect(places.inUse("ollama")).toBe(0);
+  });
+
+  it("gives back only the reservations whose run no longer waits", () => {
+    const places = new ModelPlaces();
+    reserveKeptPlace("run-a", "ollama", places);
+    reserveKeptPlace("run-b", "lmstudio", places);
+    expect(releaseStaleReservations((id) => id === "run-a")).toEqual(["run-b"]);
+    expect([places.inUse("ollama"), places.inUse("lmstudio")]).toEqual([1, 0]);
+    expect(releaseStaleReservations(() => {
+      throw new Error("not known");
+    })).toEqual([]);
+    expect(places.inUse("ollama")).toBe(1);
+    releaseReservedPlace("run-a");
+  });
+
+  it("gives back the place once its kept step ended in the container, with no resume (#1657 review)", async () => {
+    const places = new ModelPlaces();
+    const kept = { requestId: "0123456789abcdef0123456789abcdef", stepId: "build", stdoutBytes: 0, stderrBytes: 0 };
+    reserveKeptPlace("run-ended", "ollama", places);
+    reserveKeptPlace("run-going", "ollama", places);
+    // a fake service that knows two runs: the step of "run-ended" finished, the other step still runs
+    const service: ContainerClient = {
+      request: (req) => {
+        const finished = "runId" in req && req.runId === "run-ended" && req.op === "step";
+        return Promise.resolve(finished ? ({ ok: true, step: { state: "finished", code: 0 } } as ContainerResponse) : ({ ok: true, state: "running" } as ContainerResponse));
+      },
+    };
+    const runs: Record<string, { containerStep?: unknown }> = { "run-ended": { containerStep: kept }, "run-going": { containerStep: kept } };
+    expect(places.inUse("ollama")).toBe(2);
+    const released = await releaseEndedReservations({ client: () => service, load: (id) => runs[id], isActive: () => false });
+    expect(released).toEqual(["run-ended"]);
+    expect(places.inUse("ollama")).toBe(1);
+    releaseReservedPlace("run-going");
+    expect(places.inUse("ollama")).toBe(0);
+  });
+
+  it("keeps the place while the run is active, has no kept record, or the question fails", async () => {
+    const kept = { requestId: "0123456789abcdef0123456789abcdef", stepId: "build", stdoutBytes: 0, stderrBytes: 0 };
+    // the container of "run-gone" is absent; the question about "run-fails" fails
+    const service: ContainerClient = {
+      request: (req) => ("runId" in req && req.runId === "run-fails" ? Promise.reject(new Error("no answer")) : Promise.resolve({ ok: true, state: "absent" } as ContainerResponse)),
+    };
+    for (const id of ["run-active", "run-noclaim", "run-fails", "run-gone"]) reserveKeptPlace(id, "ollama", new ModelPlaces());
+    const runs: Record<string, { containerStep?: unknown }> = { "run-active": { containerStep: kept }, "run-noclaim": {}, "run-fails": { containerStep: kept }, "run-gone": { containerStep: kept } };
+    const released = await releaseEndedReservations({ client: () => service, load: (id) => runs[id], isActive: (id) => id === "run-active" });
+    expect(released).toEqual(["run-gone"]);
+    for (const id of ["run-active", "run-noclaim", "run-fails"]) expect(claimReservedPlace(id, "ollama")).toBeDefined();
+    expect(claimReservedPlace("run-gone", "ollama")).toBeUndefined();
+  });
+
+  describe("a late answer about an ended step (#1669)", () => {
+    const step = (requestId: string) => ({ requestId, stepId: "build", stdoutBytes: 0, stderrBytes: 0 });
+    const OLD = "0123456789abcdef0123456789abcdef";
+    const NEW = "fedcba9876543210fedcba9876543210";
+
+    /** Starts a sweep whose container answer ("the container is gone") waits until the test calls `answer`. */
+    const sweep = (runId: string) => {
+      const places = new ModelPlaces();
+      const run: { containerStep?: unknown; active: boolean } = { containerStep: step(OLD), active: false };
+      let answer: () => void = () => {
+        throw new Error("the service was not asked");
+      };
+      const service: ContainerClient = {
+        request: () =>
+          new Promise<ContainerResponse>((resolve) => {
+            answer = () => resolve({ ok: true, state: "absent" } as ContainerResponse);
+          }),
+      };
+      reserveKeptPlace(runId, "ollama", places);
+      const done = releaseEndedReservations({ client: () => service, load: () => run, isActive: () => run.active });
+      return { places, run, done, answer: () => answer() };
+    };
+    const claim = (runId: string): ModelPlace => {
+      const place = claimReservedPlace(runId, "ollama");
+      if (!place) throw new Error("no reservation");
+      return place;
+    };
+    afterEach(() => releaseReservedPlace("run-late"));
+
+    it.each([
+      ["the new step", NEW],
+      ["the same step id", OLD],
+    ])("does not free the reservation that replaced the one it asked about, with %s in the record", async (_, requestId) => {
+      const s = sweep("run-late");
+      const mine = claim("run-late");
+      keepReservedPlace("run-late", "ollama", s.places.takeNow("ollama"));
+      mine.release();
+      s.run.containerStep = step(requestId);
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+      expect(claimReservedPlace("run-late", "ollama")).toBeDefined();
+    });
+
+    it("does not free a claimed place that the step handed back", async () => {
+      const s = sweep("run-late");
+      keepReservedPlace("run-late", "ollama", claim("run-late"));
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+    });
+
+    it.each([
+      ["another step", (run: { containerStep?: unknown }) => void (run.containerStep = step(NEW))],
+      ["another step, written into the same record", (run: { containerStep?: unknown }) => void Object.assign(run.containerStep as object, { requestId: NEW })],
+      ["no kept step", (run: { containerStep?: unknown }) => void delete run.containerStep],
+    ])("keeps the place when the run now names %s", async (_, change) => {
+      const s = sweep("run-late");
+      change(s.run);
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+    });
+
+    it("keeps the place of a run that became active", async () => {
+      const s = sweep("run-late");
+      s.run.active = true;
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+    });
+
+    it("does not free a place that was claimed meanwhile", async () => {
+      const s = sweep("run-late");
+      const mine = claim("run-late");
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+      mine.release();
+      expect(s.places.inUse("ollama")).toBe(0);
+    });
+
+    it("still frees the place when nothing changed", async () => {
+      const s = sweep("run-late");
+      s.answer();
+      expect(await s.done).toEqual(["run-late"]);
+      expect(s.places.inUse("ollama")).toBe(0);
+    });
+  });
+
   it("is only for local providers", () => {
     const own = cfg({ providers: { mine: { kind: "anthropic-compatible", base_url: "https://example.invalid/v1" } } });
     expect(waitsForPlace(local)).toBe(true);
@@ -187,6 +350,16 @@ describe("waitForModel", () => {
     reserveKeptPlace("run-resumed", "ollama", w.places);
     const got = await w.wait("a", { running: true });
     expect(w.places.inUse("ollama")).toBe(1);
+    release(got);
+    expect(w.places.inUse("ollama")).toBe(0);
+  });
+
+  it("never lets a later try of the step wait behind its run's own reservation", async () => {
+    const w = world();
+    w.engine.summary.runId = "run-retry";
+    reserveKeptPlace("run-retry", "ollama", w.places);
+    const got = await w.wait("a");
+    expect([w.places.inUse("ollama"), w.places.waiting("ollama")]).toEqual([1, 0]);
     release(got);
     expect(w.places.inUse("ollama")).toBe(0);
   });

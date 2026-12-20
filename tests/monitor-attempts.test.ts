@@ -9,6 +9,7 @@ import { joinStory } from "../src/monitor/cause.js";
 import type { Names } from "../src/monitor/clean.js";
 import { forgetFix } from "../src/monitor/fix.js";
 import { loadFindings, saveFindings, type EarlierStory, type Finding } from "../src/monitor/findings.js";
+import { FixRunReads, READ_COOLDOWN_MS } from "../src/monitor/fix-reads.js";
 
 const TARGET = "acme/app";
 const SHA = "a".repeat(40);
@@ -236,6 +237,72 @@ describe("lost fix commits of earlier stories (#1616)", () => {
       const out = await recoverEarlierCommits([f], TARGET, runsOf, load, opts());
       expect(out[0]).toBe(f);
       expect(loaded).toEqual(["run-1-new"]);
+    });
+
+    it("reads a story never tried before one with a failed read, and the oldest failed read first (#1642)", async () => {
+      const { loaded, load } = fake(undefined);
+      const tried: Record<string, number> = { "run-1-new": 300, "run-3-new": 100, "run-4-new": 100, "run-5-new": 200 };
+      const list = Array.from({ length: 5 }, (_, i) => earlier(1 + i));
+      await recoverEarlierCommits([finding(list)], TARGET, runsOf, load, { ...opts(3), lastTry: (d) => tried[d] ?? 0 });
+      expect(loaded).toEqual(["run-2-new", "run-3-new", "run-4-new"]);
+    });
+
+    it("recovers an eleventh readable story while ten unreadable ones come first (#1642)", async () => {
+      const reads = new FixRunReads(() => undefined);
+      // A finding keeps at most 10 earlier stories: the eleventh is in a second one.
+      let findings = [finding(Array.from({ length: 10 }, (_, i) => earlier(501 + i))), finding([earlier(511)])];
+      const loaded: string[] = [];
+      const get = (d: string) => {
+        loaded.push(d);
+        if (d !== "run-511-new") throw new Error("run.json cannot be read");
+        return { history: [{ id: "hotfix_done", ok: true, output: `MAIN: ${other}` }] };
+      };
+      const counts: number[] = [];
+      for (const call of [0, 1]) {
+        const now = (call + 1) * READ_COOLDOWN_MS; // never 0: that means "never tried"
+        loaded.length = 0;
+        const readable = (e: EarlierStory) => runsOf(e).filter((d) => reads.readable(d, now));
+        findings = await recoverEarlierCommits(findings, TARGET, readable, (d) => reads.load(d, get, now), { ...opts(10), lastTry: (d) => reads.lastTry(d) });
+        counts.push(loaded.length);
+      }
+      expect(findings[1]!.earlier![0]).toMatchObject({ issue: 511, fixCommit: other });
+      expect(counts).toEqual([10, 10]);
+    });
+
+    it("reads the older run of a story whose newest run stays unreadable, with checks a cooldown apart (#1667)", async () => {
+      const reads = new FixRunReads(() => undefined);
+      let findings = [finding([earlier(701)])];
+      const loaded: string[] = [];
+      const get = (d: string) => {
+        loaded.push(d);
+        if (d === "run-701-new") throw new Error("run.json cannot be read");
+        return { history: [{ id: "hotfix_done", ok: true, output: `MAIN: ${other}` }] };
+      };
+      for (const call of [0, 1, 2, 3]) {
+        const now = (call + 1) * READ_COOLDOWN_MS;
+        const candidates = (e: EarlierStory) => reads.toRead(runsOf(e), now);
+        findings = await recoverEarlierCommits(findings, TARGET, candidates, (d) => reads.load(d, get, now), { ...opts(10), lastTry: (d) => reads.lastTry(d) });
+      }
+      expect(loaded).toEqual(["run-701-new", "run-701-new", "run-701-new", "run-701-old"]);
+      expect(findings[0]?.earlier?.[0]).toMatchObject({ issue: 701, fixCommit: other });
+    });
+
+    it("yields while it looks up the runs of many lost stories", async () => {
+      let pauses = 0;
+      let lookups = 0;
+      const pausedAt: number[] = [];
+      const list = Array.from({ length: 60 }, (_, i) => earlier(601 + i));
+      const candidates = (e: EarlierStory) => {
+        lookups++;
+        return runsOf(e);
+      };
+      const pause = async () => {
+        pauses++;
+        pausedAt.push(lookups);
+      };
+      await recoverEarlierCommits([finding(list)], TARGET, candidates, () => undefined, { ...opts(10), pause });
+      expect(pauses).toBe(2);
+      expect(pausedAt).toEqual([25, 50]);
     });
   });
 });

@@ -2,9 +2,9 @@ import { storedFlowDef, unpinRoleTargets, type RolePin } from "../agents/role-ta
 import type { DependencyFolder } from "../containers/deps-volume.js";
 import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
-import { isHeldRunDir } from "./held-run.js";
-import { appendFileSync, chmodSync, closeSync, constants, existsSync, ftruncateSync, openSync, writeSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { isHeldRunDir, writeHeldRun } from "./held-run.js";
+import { appendFileSync, chmodSync, existsSync, lstatSync,mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import type { RunPlanCheck, RunSkillCarry } from "./plan-carry.js";
@@ -55,6 +55,8 @@ export interface StepRecord {
   tools?: { calls: number; totalMs: number; maxMs: number };
   /** The largest input of one model turn (input + cache read + cache creation tokens), the largest over all tries. Claude steps only; absent on Codex, shell and older runs. */
   contextTokens?: number;
+  /** Where the time of the final, successful Claude try went (#1681): model responses, time without and with an open tool call (whole ms, test-slot waits taken off) and tool calls. Absent when the figures are not complete, after an earlier try, on a step picked up after a restart, and on failed, Codex, shell and older records. */
+  agentTime?: { turns: number; modelMs: number; toolMs: number; calls: number };
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
   /** Time (ms) the step waited in tools/area-lock for a lock another run held, over all its tries; its time limit still counts it. Absent on older runs and steps that did not wait. */
@@ -779,7 +781,7 @@ function replaceRunFile(file: string, text: string): void {
     mode = undefined; // a new run
   }
   // A sandboxed Linux step holds run.json through a read-only mount, which a rename would drop (see held-run.ts).
-  if (mode !== undefined && basename(file) === "run.json" && isHeldRunDir(dirname(file))) return writeInPlace(file, text);
+  if (mode !== undefined && basename(file) === "run.json" && isHeldRunDir(dirname(file))) return writeHeldRun(file, text);
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
   try {
     writeFileSync(tmp, text, mode === undefined ? { flag: "wx" } : { mode, flag: "wx" });
@@ -787,18 +789,6 @@ function replaceRunFile(file: string, text: string): void {
     renameSync(tmp, file);
   } finally {
     try { rmSync(tmp, { force: true }); } catch { /* nothing more to do */ }
-  }
-}
-
-/** Writes into the file itself, so it stays the same file. A link is never followed. */
-function writeInPlace(file: string, text: string): void {
-  const data = Buffer.from(text);
-  const fd = openSync(file, constants.O_WRONLY | constants.O_NOFOLLOW);
-  try {
-    for (let at = 0; at < data.length; ) at += writeSync(fd, data, at, data.length - at, at);
-    ftruncateSync(fd, data.length);
-  } finally {
-    closeSync(fd);
   }
 }
 
@@ -1334,6 +1324,39 @@ export function allRunsDirs(runsDir: string): string[] {
   return [runsDir, ...workspaceDirsIn(runsDir).map((w) => join(w.dir, "runs")).filter(isRealDir)];
 }
 
+/**
+ * allRunsDirs with fs/promises, by the same rules (#1666): a caller with a deadline must not be held by slow storage
+ * before its timer runs. Never rejects.
+ */
+export async function allRunsDirsAsync(runsDir: string): Promise<string[]> {
+  const out = [runsDir];
+  try {
+    const data = dirname(runsDir);
+    const container = join(data, WORKSPACES_DIR);
+    const [real, root] = await Promise.all([realpath(container), realpath(data)]);
+    if (real !== root && !real.startsWith(root + sep)) return out;
+    const ids = (await readdir(container, { withFileTypes: true }))
+      .filter((d) => d.isDirectory() && validWorkspaceId(d.name) && d.name !== DEFAULT_WORKSPACE)
+      .map((d) => d.name)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const id of ids) {
+      const dir = join(container, id, "runs");
+      if (await isRealDirAsync(dir)) out.push(dir);
+    }
+  } catch {
+    // no workspaces folder, or one that cannot be listed
+  }
+  return out;
+}
+
+async function isRealDirAsync(p: string): Promise<boolean> {
+  try {
+    return (await lstat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Ids of runs with a run.json in every runs folder, newest first. On a duplicate id the first folder (the given runs folder) wins. */
 export function listAllRunIds(runsDir: string): { id: string; runsDir: string }[] {
   const seen = new Map<string, string>();
@@ -1368,6 +1391,11 @@ export const runsArchiveDir = (runsDir: string): string => join(dirname(runsDir)
 export function runsArchiveIn(runsDir: string): string | undefined {
   const a = runsArchiveDir(runsDir);
   return isRealDir(a) ? a : undefined;
+}
+
+export async function runsArchiveInAsync(runsDir: string): Promise<string | undefined> {
+  const a = runsArchiveDir(runsDir);
+  return (await isRealDirAsync(a)) ? a : undefined;
 }
 
 /** True when the run is found in runs-archive and nowhere else. Never throws. */

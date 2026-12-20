@@ -89,16 +89,18 @@ export function chainLists(o: {
           }
         }
         const parked: number[] = [];
+        const unknown: number[] = [];
         for (const r of open) {
           if (!wanted.has(r.number) || !r.labels.some((l) => labels.includes(l))) continue;
           let s: RunState;
           try { s = o.runState(list.repo, r.number); } catch { s = "unknown"; }
           if (s === "parked") parked.push(r.number);
+          else if (s === "unknown") unknown.push(r.number);
         }
         const skip = list.issues.filter((r) => o.stories?.has(storyKey(list!.repo, r.number))).map((r) => r.number);
         out.push({
           repo, watchers: g.cfgs.map((c) => c.id).sort(compareCodeUnits), labels, done: [...done].sort(compareCodeUnits), cut: false, issues: list.issues,
-          parked: parked.sort((a, b) => a - b), skip: skip.sort((a, b) => a - b),
+          parked: parked.sort((a, b) => a - b), ...(unknown.length ? { unknown: unknown.sort((a, b) => a - b) } : {}), skip: skip.sort((a, b) => a - b),
         });
       } catch {
         continue;

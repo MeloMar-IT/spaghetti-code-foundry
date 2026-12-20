@@ -112,6 +112,78 @@ async function craft(files: Record<string, string>, o: { encrypted?: boolean; ve
   await pipeline(Readable.from(o.encrypted ? encryptStream(tar, PASS) : tar), createWriteStream(bundle));
 }
 
+describe("Ask Foundry's amounts", () => {
+  it("moves the reservations and the spending per day as they are", async () => {
+    const hold = { id: R1, owner: USER, message: R2, usd: 0.5, at: "2026-05-31T10:00:00.000Z", until: "2026-05-31T10:03:00.000Z" };
+    const holds = JSON.stringify({ version: 1, holds: [hold] });
+    const spend = JSON.stringify({ version: 1, entries: { "r1|a": { days: [{ day: "2026-05-31", usd: 1 }], pendingUsd: 0.2 } } });
+    await craft({ "help-holds.json": holds, "help-self-heal-spend.json": spend });
+    await run();
+    expect([read("help-holds.json"), read("help-self-heal-spend.json")]).toEqual([holds, spend]);
+  });
+});
+
+describe("an unfinished change of the release hold", () => {
+  const reposText = (url: string) => JSON.stringify({ version: 2, repos: [record(R1, url)] });
+  const holdText = (on: string[]) => JSON.stringify({ version: 1, on });
+  /** A record of a save that was turning the hold on for R1 and off for R2. */
+  const pendingText = (o: { reposBefore?: string; reposAfter?: string; copyOf?: string }) =>
+    JSON.stringify({ version: 1, before: [R2], union: [R1, R2], after: [R1], reposBefore: sha("before"), reposAfter: sha("after"), reposFileBefore: "x", reposFileAfter: "y", ...o });
+  const kept = () => readdirSync(target).filter((n) => n.startsWith("sonar-hold.unresolved."));
+
+  it.each([
+    ["finishes it", "reposAfter", "after", [R1]],
+    ["undoes it", "reposBefore", "before", [R2]],
+  ])("%s when repos.json matches, although its paths get new places", async (_name, field, copyOf, on) => {
+    mkdirSync(join(newUser, "code/app"), { recursive: true });
+    const repos = reposText(join(oldUser, "code/app"));
+    await craft({ "repos.json": repos, "sonar-hold.json": holdText([R1, R2]), "sonar-hold.pending.json": pendingText({ [field]: sha(repos), copyOf }) });
+    const plan = await run();
+    expect(json("repos.json").repos[0].url).toBe(join(newUser, "code/app"));
+    expect(json("sonar-hold.json").on).toEqual(on);
+    expect(existsSync(join(target, "sonar-hold.pending.json"))).toBe(false);
+    expect(kept()).toEqual([]);
+    expect(plan.todo.join("\n")).not.toContain("sonar-hold");
+  });
+
+  it.each([
+    ["before", ["sonar-hold.pending.json", "sonar-hold.json", "repos.json"]],
+    ["after", ["repos.json", "sonar-hold.json", "sonar-hold.pending.json"]],
+  ])("keeps a record aside that does not match, listed %s repos.json", async (_name, order) => {
+    const texts: Record<string, string> = { "repos.json": reposText("acme/app"), "sonar-hold.json": holdText([R1, R2]), "sonar-hold.pending.json": pendingText({}) };
+    await craft(Object.fromEntries(order.map((p) => [p, texts[p]!])));
+    const dry = await run({ dryRun: true });
+    expect(existsSync(target)).toBe(false);
+    const plan = await run();
+    expect(kept()).toHaveLength(1);
+    expect(read(kept()[0]!)).toBe(texts["sonar-hold.pending.json"]);
+    expect(read("sonar-hold.json")).toBe(texts["sonar-hold.json"]);
+    expect(existsSync(join(target, "sonar-hold.pending.json"))).toBe(false);
+    for (const p of [dry, plan]) expect(p.todo.join("\n")).toMatch(/Check by hand: .*sonar-hold\.unresolved\./);
+  });
+
+  it("keeps a record of an unknown older version aside, and refuses a newer one", async () => {
+    await craft({ "sonar-hold.pending.json": '{"version":0}' });
+    await run();
+    expect(kept()).toHaveLength(1);
+    await craft({ "sonar-hold.pending.json": '{"version":2}' });
+    await expect(run({ replace: true })).rejects.toThrow(/sonar-hold\.pending\.json: it was written by a newer Foundry/);
+  });
+
+  it("imports, exports and imports again a kept record of an unknown version, unchanged", async () => {
+    const text = '{"version":0,"note":"kept"}';
+    await craft({ "sonar-hold.pending.json": text });
+    await run();
+    const name = kept()[0]!;
+    expect(read(name)).toBe(text);
+    const again = join(root, "again.tar");
+    await writeBundle({ home: target, out: again, selection: DEFAULT_SELECTION, stateIncluded: true, now: NOW, userHome: newUser, host: "newmac", foundry: { version: "0.1.0", commit: null } });
+    const home2 = join(newUser, "second", ".spaghetti-code-foundry");
+    await importBundle({ bundle: again, home: home2, userHome: newUser, version: "0.1.0", now: NOW });
+    expect(readFileSync(join(home2, name), "utf8")).toBe(text);
+  });
+});
+
 describe("dry run", () => {
   it("shows what is added, which paths change and what is left to do, and writes nothing", async () => {
     await exported();

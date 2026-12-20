@@ -167,7 +167,7 @@ export interface Finding extends FindingInput {
   lastSeen: string;
   /** In how many checks it was seen (since it was first seen or reopened). */
   count: number;
-  /** Not seen for 24 hours. */
+  /** Not seen for 24 hours, or judged over at a check (see `resolved` in mergeFindings). */
   gone: boolean;
   /** The last 3 different local days it was seen on (oldest first). */
   days?: string[];
@@ -260,7 +260,8 @@ function firstEvidence(e: Evidence | undefined, now: number): string | undefined
 
 /** Pure. Joins what a check found with what is stored. */
 /** `resolved`: fingerprints known to be fixed (e.g. the server freed the lock); an open one that is not found now is gone at once, not after GONE_AFTER_MS. */
-export function mergeFindings(stored: Finding[], found: FindingInput[], now: Date, resolved?: ReadonlySet<string>): Merged {
+/** `unjudged`: fingerprints this check could not judge; an open one that is not found stays open, however old it is. */
+export function mergeFindings(stored: Finding[], found: FindingInput[], now: Date, resolved?: ReadonlySet<string>, unjudged?: ReadonlySet<string>): Merged {
   const at = now.toISOString();
   const t = now.getTime();
   const old = new Map(stored.map((f) => [f.fingerprint, f]));
@@ -300,6 +301,9 @@ export function mergeFindings(stored: Finding[], found: FindingInput[], now: Dat
       out.push({ ...f, streak: 0 });
     } else if ((f.detector === "error-budget-low" || f.detector === "error-budget-burn" || f.detector === "error-budget-edge") && !resolved?.has(f.fingerprint)) {
       // Only a fresh reading that no longer shows the target ends it: no reading (a failed refresh, a restart) is no recovery (#1274, #1520, #1527).
+      out.push({ ...f, streak: 0 });
+    } else if (unjudged?.has(f.fingerprint) && !resolved?.has(f.fingerprint)) {
+      // Its detector could not look: that is no recovery, and no miss either (#1678).
       out.push({ ...f, streak: 0 });
     } else if (age >= GONE_AFTER_MS || resolved?.has(f.fingerprint)) {
       const g = { ...f, gone: true, streak: 0, ...(f.report ? { missedAt: at } : {}) };

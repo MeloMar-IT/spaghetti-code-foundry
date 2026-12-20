@@ -5,6 +5,8 @@
  */
 import { appendFileSync } from "node:fs";
 import { HeavySlots, type HeavySlot } from "../containers/heavy-steps.js";
+import { keptStepEnded, validKeptStep } from "../containers/kept-steps.js";
+import type { ContainerClient } from "../containers/run-steps.js";
 import type { Engine } from "../engine/execute.js";
 import type { ModelWaitState, RunSummary } from "../engine/state.js";
 import { slotWaitText } from "../steps/slot-waits.js";
@@ -75,11 +77,18 @@ export class ModelPlaces {
 /** The places of this server. */
 export const modelPlaces = new ModelPlaces();
 
-/** Places held for the steps of resumed runs, by run id: taken at the resume, claimed by the step's first try (#1584 review). */
-const reserved = new Map<string, { provider: string; place: ModelPlace }>();
+/** Never changed once made: the same object is the same reservation. */
+type Reservation = { readonly provider: string; readonly place: ModelPlace };
 
-/** Takes a place for a step that went on through a restart, so new runs queue behind it. */
+/** Places held for the steps of resumed runs, by run id: taken at the resume, claimed by the step's first try (#1584 review). */
+const reserved = new Map<string, Reservation>();
+
+/**
+ * Takes a place for a step that went on through a restart, so new runs queue behind it. A run that already holds one for this
+ * provider keeps it: giving it back first would admit a waiting step beside the one that still runs (#1657).
+ */
 export function reserveKeptPlace(runId: string, provider: string, places: ModelPlaces = modelPlaces): void {
+  if (reserved.get(runId)?.provider === provider) return;
   releaseReservedPlace(runId);
   reserved.set(runId, { provider, place: places.takeNow(provider) });
 }
@@ -99,6 +108,78 @@ export function releaseReservedPlace(runId: string): void {
   const r = reserved.get(runId);
   reserved.delete(runId);
   r?.place.release();
+}
+
+/** A try ended while its step still goes on in the run container: its place becomes the run's reservation, with no gap (#1657). */
+export function keepReservedPlace(runId: string, provider: string, place: ModelPlace): void {
+  const r = reserved.get(runId);
+  if (r?.provider === provider) {
+    if (r.place !== place) place.release();
+    return;
+  }
+  releaseReservedPlace(runId);
+  reserved.set(runId, { provider, place });
+}
+
+/** The runs that hold a reservation of this server. */
+export const reservedRunIds = (): string[] => [...reserved.keys()];
+
+/** Gives back `entry` only while it still is the run's reservation; false when it was claimed or replaced. */
+function releaseIfSame(runId: string, entry: Reservation): boolean {
+  if (reserved.get(runId) !== entry) return false;
+  releaseReservedPlace(runId);
+  return true;
+}
+
+/**
+ * Gives back the reservations whose kept step ended in its run container (finished, or the container gone), with no resume
+ * needed (#1657 review). A run that is active here, has no kept record, or cannot be read keeps its place. The answer may
+ * come late, so only the reservation and the step that were asked about are given back: a reservation claimed or replaced
+ * meanwhile, a changed kept step, or a run that became active keeps its place (#1669). Never throws.
+ */
+export async function releaseEndedReservations(o: {
+  client: () => ContainerClient;
+  load: (runId: string) => { containerStep?: unknown } | undefined;
+  isActive: (runId: string) => boolean;
+}): Promise<string[]> {
+  const released: string[] = [];
+  for (const runId of reservedRunIds()) {
+    try {
+      const entry = reserved.get(runId);
+      if (!entry || o.isActive(runId)) continue;
+      const kept = o.load(runId)?.containerStep;
+      if (!validKeptStep(kept)) continue;
+      // copied now: the record may be changed in place while the question is open
+      const { requestId } = kept;
+      if (!(await keptStepEnded(o.client(), runId, kept))) continue;
+      // no await from here to the release
+      if (o.isActive(runId)) continue;
+      const now = o.load(runId)?.containerStep;
+      if (!validKeptStep(now) || now.requestId !== requestId) continue;
+      if (releaseIfSame(runId, entry)) released.push(runId);
+    } catch {
+      // not known: the place stays
+    }
+  }
+  return released;
+}
+
+/**
+ * Gives back the reservations of runs that no longer wait for their resume; gives their ids. A check that throws keeps the
+ * reservation: better one place too few than a second step beside a running one. Never throws.
+ */
+export function releaseStaleReservations(stillWaits: (runId: string) => boolean): string[] {
+  const released: string[] = [];
+  for (const runId of [...reserved.keys()]) {
+    try {
+      if (stillWaits(runId)) continue;
+      releaseReservedPlace(runId);
+      released.push(runId);
+    } catch {
+      // not known: it stays
+    }
+  }
+  return released;
 }
 
 export const waitsForPlace = (t: Pick<Target, "provider">): boolean => LOCAL_KINDS.includes(t.provider.kind);
@@ -149,7 +230,8 @@ export async function waitForModel(
   if (!waitsForPlace(o.target)) return {};
   const places = o.places ?? modelPlaces;
   const provider = o.target.providerName;
-  if (o.running) return { place: claimReservedPlace(engine.summary.runId, provider) ?? places.takeNow(provider) };
+  // the run's own reservation is used also by a later try of the step: it must never wait behind itself
+  if (o.running || reserved.get(engine.summary.runId)?.provider === provider) return { place: claimReservedPlace(engine.summary.runId, provider) ?? places.takeNow(provider) };
   const { places: limit, wait_minutes: minutes } = engine.config.local_models;
   const line = (text: string) => {
     engine.log(`    ${text}`);

@@ -85,7 +85,7 @@ beforeEach(() => {
   children = [];
   pkg = join(mkdtempSync(join(tmpdir(), "flow-pack-")), "pkg");
   for (const d of ["flows", "scripts", "node_modules"]) mkdirSync(join(pkg, d), { recursive: true });
-  const scripts = { prepack: "node scripts/flow-output.mjs prepack", prepare: "node hold.mjs", postpack: "node scripts/flow-output.mjs postpack" };
+  const scripts = { prepack: "node scripts/flow-output.mjs prepack $PPID", prepare: "node hold.mjs", postpack: "node scripts/flow-output.mjs postpack $PPID" };
   // The same exclusion as the repository's package.json: a generation lock is never archived.
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "pack-probe", version: "1.0.0", files: ["flows", "!flows/.generation-lock-*"], scripts }));
   copyFileSync("scripts/flow-output.mjs", join(pkg, "scripts", "flow-output.mjs"));
@@ -197,6 +197,22 @@ describe.skipIf(process.platform === "win32")("npm pack and a generator", { time
     expect(flowsInArchive()).toEqual([flowText("a", "old"), flowText("b", "old")]);
     expect(tarList()).not.toMatch(/generation/);
     expect(await generateOld().done).toMatchObject({ code: 0 });
+  });
+
+  it("passes and cleans up when npm keeps each hook's shell and ps fails in both hooks", async () => {
+    const manifest = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
+    // `exit $?` keeps the shell between npm and node.
+    for (const hook of ["prepack", "postpack"]) manifest.scripts[hook] = `PATH="$PWD/bad-ps" "$npm_node_execpath" scripts/flow-output.mjs ${hook} $PPID; exit $?`;
+    writeFileSync(join(pkg, "package.json"), JSON.stringify(manifest));
+    const first = pack(["pack"]);
+    await first.at("pack");
+    expect(JSON.parse(readFileSync(lock(), "utf8")).owner).toBe(first.child.pid);
+    expect((await generateOld().done).code).not.toBe(0);
+
+    open("pack");
+    expect(await first.done).toMatchObject({ code: 0 });
+    expect(existsSync(lock())).toBe(false);
+    expect(generationLocks()).toEqual([]);
   });
 
   it.each([

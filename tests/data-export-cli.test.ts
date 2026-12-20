@@ -8,6 +8,7 @@ import type { UserIo } from "../src/auth/cli.js";
 import { exportCommand, NOT_EXPORTED, type ExportOptions } from "../src/data/export-cli.js";
 import { serverOfHome, type HoldClient } from "../src/data/export-hold-client.js";
 import { MANIFEST_NAME, type Manifest } from "../src/data/manifest.js";
+import { heldRunCopyFile } from "../src/engine/held-run.js";
 import { DEFAULT_SELECTION, readSelection } from "../src/data/selection.js";
 import { readTar } from "../src/data/tar.js";
 import { ApiError } from "../src/remote/client.js";
@@ -204,6 +205,27 @@ describe("scf data export --out", () => {
     }
     expect(existsSync(join(home, "b.tar"))).toBe(false);
     expect((await run({ selection: sel(), out: join(home, "b.tar") })).out).not.toContain("Wrote");
+  });
+
+  it("fails and names the run when a record a write cut off cannot be restored", async () => {
+    const runDir = join(home, "runs/r1");
+    mkdirSync(join(home, "sandbox-guard"));
+    writeFileSync(heldRunCopyFile(runDir, home), JSON.stringify({ version: 1, runDir, old: "", next: "{}" }));
+    rmSync(join(runDir, "run.json"));
+    mkdirSync(join(runDir, "run.json"));
+    const r = await run({ selection: sel(), out: out() });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("cannot be restored: r1");
+    expect(existsSync(out())).toBe(false);
+  });
+
+  it("fails and names a recovery copy that cannot be read (#1666)", async () => {
+    mkdirSync(join(home, "sandbox-guard"));
+    writeFileSync(heldRunCopyFile(join(home, "runs/r1"), home), "{");
+    const r = await run({ selection: sel(), out: out() });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("sandbox-guard/");
+    expect(existsSync(out())).toBe(false);
   });
 
   it("decides again whether state is taken, after the questions", async () => {

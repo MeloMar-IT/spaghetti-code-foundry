@@ -463,6 +463,29 @@ describe("monitor", () => {
           expect(await dead(() => run({}))).toBeUndefined();
         });
 
+        it("keeps a stored dead chain while the parked run cannot be read, and closes it once the run is no longer parked", async () => {
+          saveIssueList("acme/app", [rec(14, ["claude-factory"]), { ...rec(13, ["claude-factory"]), dependsOn: [14] }], new Date(T0), false);
+          const r = makeRun({ status: "stopped", vars: { github_repo: "acme/app", issue: "14" }, parkedAt: new Date(T0).toISOString() });
+          const runJson = join(r.runDir, "run.json");
+          const good = readFileSync(runJson, "utf8");
+          const chain = () => loadFindings(file).findings.find((f) => f.fingerprint === "dead-chain|acme/app#14");
+          const m = mon();
+          await checkAt(m, 0);
+          expect(chain()).toMatchObject({ gone: false, count: 1 });
+
+          writeFileSync(runJson, "{ broken"); // the real run list leaves it out
+          await checkAt(m, 1);
+          expect(chain()).toMatchObject({ gone: false, streak: 0 });
+
+          writeFileSync(runJson, good);
+          await checkAt(m, 2);
+          expect(chain()).toMatchObject({ gone: false, count: 2 });
+
+          saveRun({ ...r, parkedAt: undefined });
+          await checkAt(m, 3);
+          expect(chain()).toMatchObject({ gone: true });
+        });
+
         it("leaves the issue out when run.json is missing, unreadable or another run, with and without the trigger label", async () => {
           const bad = [() => undefined, () => { throw new Error("broken"); }, () => run({ runId: "other" })];
           for (const get of bad) {

@@ -50,6 +50,7 @@ export function runEgressHosts(d: HostsDeps): { hosts: string[]; lines: string[]
     const key = `${t.agent}:${t.providerName}`;
     if (done.has(key)) continue;
     done.add(key);
+    if (t.agent === "copilot") continue; // refused in a run container: it needs no host there
     try {
       let env: Record<string, string | undefined> = { ...(d.env ?? inheritedEnv()), ...agentEnv(spec) };
       if (t.agent === "claude") env = { ...env, ...claudeProviderEnv(t) };

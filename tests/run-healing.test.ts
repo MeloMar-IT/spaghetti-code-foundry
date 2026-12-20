@@ -86,8 +86,8 @@ describe("the figures", () => {
   const a = fail(undefined, ago(3), "a");
   const a2 = fail(undefined, ago(3, 1), "a2");
   const runs = [
-    run("ra", oneCase("ra", 2, ["rule"])), run("ro", ro), run("rn", oneCase("rn", 2, [], true)),
-    run("a", a), run("b", copy(a, "owner")), run("a2", a2), run("b2", copy(a2, "rule")),
+    run("ra", oneCase("ra", 2, ["rule"])), run("ro", ro), run("rn", oneCase("rn", 2, [], true), { status: "failed" }),
+    run("a", a, { status: "failed" }), run("b", copy(a, "owner")), run("a2", a2, { status: "failed" }), run("b2", copy(a2, "rule")),
   ];
 
   it("counts each case once, by who started it", () => {
@@ -172,7 +172,7 @@ describe("the engine records it", () => {
   const again = (runId: string, o: Record<string, unknown> = {}) => resumeRun({ runId, runsDir, claudeBin, config, ...o });
   const fix = () => writeFileSync(join(repo, "ok"), "");
   const only = (s: RunSummary) => s.healing!.cases[0]!;
-  const report = (known: RunSummary[] = []) => healingReport(runsDir, known.map(healingRunOf), new Date()).windows[0]!;
+  const report = async (known: RunSummary[] = []) => (await healingReport(runsDir, known.map(healingRunOf), new Date())).windows[0]!;
   const user = () => ({ kind: "user" as const, id: randomUUID() });
   const interrupted = (s: RunSummary) => saveRun({ ...s, status: "running", finishedAt: undefined, pid: 2_147_483_000 });
 
@@ -183,7 +183,7 @@ describe("the engine records it", () => {
     const done = await again(s.runId, { actor: { kind: "cli" } });
     expect(done.status).toBe("succeeded");
     expect(only(done)).toMatchObject({ owner: { at: expect.any(String) }, endedAt: expect.any(String) });
-    expect(report()).toMatchObject({ failed: 1, owner: 1 });
+    expect(await report()).toMatchObject({ failed: 1, owner: 1 });
   });
 
   it.each([
@@ -195,7 +195,7 @@ describe("the engine records it", () => {
     const done = await again(s.runId, opts());
     expect(only(done)).toMatchObject({ rules: 1 });
     expect(only(done).owner).toBeUndefined();
-    expect(report()).toMatchObject({ failed: 1, rule: 1 });
+    expect(await report()).toMatchObject({ failed: 1, rule: 1 });
   });
 
   it("counts an approval after a rule start as yours", async () => {
@@ -283,7 +283,7 @@ describe("the engine records it", () => {
     await scheduler.wait(b.runId);
     const done = loadRun(runsDir, b.runId)!;
     expect(only(done)).toMatchObject({ owner: { at: expect.any(String) }, endedAt: expect.any(String) });
-    expect(report()).toMatchObject({ failed: 1, owner: 1, open: 0 });
+    expect(await report()).toMatchObject({ failed: 1, owner: 1, open: 0 });
     // a run of the story after the success starts clean
     expect((await submit(job)).healing).toBeUndefined();
   });
@@ -292,10 +292,10 @@ describe("the engine records it", () => {
     const a = await go();
     fix();
     const b = await go(failing(), { envRestarts: 1 });
-    expect(report([a, b])).toMatchObject({ failed: 1, rule: 1 });
+    expect(await report([a, b])).toMatchObject({ failed: 1, rule: 1 });
     mkdirSync(join(tmp, "runs-archive"));
     renameSync(b.runDir, join(tmp, "runs-archive", b.runId));
-    expect(report([a])).toMatchObject({ failed: 1, rule: 1, open: 0 });
+    expect(await report([a])).toMatchObject({ failed: 1, rule: 1, open: 0 });
   });
 
   it("says the figures are incomplete when a write into a held run.json stopped halfway", async () => {
@@ -306,7 +306,7 @@ describe("the engine records it", () => {
       const file = join(s.runDir, "run.json");
       truncateSync(file, Math.trunc(readFileSync(file).length / 2));
       expect(existsSync(file)).toBe(true);
-      const f = healingReport(runsDir, [], new Date());
+      const f = await healingReport(runsDir, [], new Date());
       expect(f.unreadable).toBe(1);
       expect(healingDigestLines(f)).toContain("1 run records cannot be read: the figures are incomplete");
     } finally {
@@ -324,7 +324,7 @@ describe("the engine records it", () => {
     expect(only(done)).toMatchObject({ owner: { at: expect.any(String) }, endedAt: expect.any(String) });
   });
 
-  it("counts a malformed record or healing record as incomplete, and says so", () => {
+  it("counts a malformed record or healing record as incomplete, and says so", async () => {
     const dir = join(tmp, "runs");
     const put = (id: string, text: string) => {
       mkdirSync(join(dir, id), { recursive: true });
@@ -335,7 +335,7 @@ describe("the engine records it", () => {
     put("a2", `{"runId":"a2","flow":"go","status":"failed","startedAt":"${ago(1)}"`);
     put("a3", JSON.stringify({ runId: "a3", flow: "go", status: "failed", startedAt: ago(1), finishedAt: ago(1), healing: { cases: [{ id: "x" }] } }));
     const known = [run("k", undefined, { status: "failed", finishedAt: ago(1), healing: { cases: [{ id: "x" }] } })];
-    const f = healingReport(dir, known, now);
+    const f = await healingReport(dir, known, now);
     expect(f.unreadable).toBe(4);
     expect(healingDigestLines(f)).toContain("4 run records cannot be read: the figures are incomplete");
   });
@@ -352,11 +352,11 @@ describe("the engine records it", () => {
       expect(b.healing).toMatchObject({ cases: [], unlinked: { starts: [{ by: "rule" }] } });
       const done = await again(b.runId, { decision: { approved: true, by: "ui" } });
       expect(done.healing!.unlinked).toMatchObject({ starts: [{ by: "rule" }, { by: "owner" }], endedAt: expect.any(String) });
-      expect(healingReport(runsDir, [], new Date()).unreadable).toBe(1);
+      expect((await healingReport(runsDir, [], new Date())).unreadable).toBe(1);
     } finally {
       recover();
     }
-    const f = healingReport(runsDir, [], new Date());
+    const f = await healingReport(runsDir, [], new Date());
     expect(f.unreadable).toBe(0);
     expect(f.windows[0]).toMatchObject({ failed: 1, owner: 1, open: 0 });
   });
@@ -371,11 +371,11 @@ describe("the engine records it", () => {
       fix();
       const b = await go(failing(), { envRestarts: 1 });
       expect(b.healing).toMatchObject({ cases: [], unlinked: { starts: [{ by: "rule" }] } });
-      expect(healingReport(runsDir, [], new Date()).unreadable).toBe(1);
+      expect((await healingReport(runsDir, [], new Date())).unreadable).toBe(1);
     } finally {
       chmodSync(workspace, 0o700);
     }
-    const f = healingReport(runsDir, [], new Date());
+    const f = await healingReport(runsDir, [], new Date());
     expect(f.unreadable).toBe(0);
     expect(f.windows[0]).toMatchObject({ failed: 1, rule: 1, open: 0 });
   });
@@ -394,13 +394,13 @@ describe("the engine records it", () => {
     } finally {
       chmodSync(hidden, 0o700);
     }
-    const before = report();
+    const before = await report();
     expect(before).toMatchObject({ failed: 1, rule: 1, open: 0 });
     rmSync(join(repo, "ok"));
     const failedAgain = await again(b.runId, { actor: { kind: "cli" } });
     expect(failedAgain.status).toBe("failed");
     expect(failedAgain.healing!.cases.map((x) => x.endedAt === undefined)).toEqual([false, true]);
-    expect(report()).toMatchObject({ failed: 2, rule: before.rule, owner: before.owner, open: 1 });
+    expect(await report()).toMatchObject({ failed: 2,rule: before.rule, owner: before.owner, open: 1 });
   });
 
   it("puts the part into the digest, only when something failed", async () => {
@@ -408,7 +408,8 @@ describe("the engine records it", () => {
     mkdirSync(home);
     expect(runDigest({ runs: [], home, now: new Date() }).text).not.toContain("Repaired without you");
     const s = await go();
-    const { text } = runDigest({ runs: [s], home: tmp, now: new Date() });
+    const healing = await healingReport(runsDir, [healingRunOf(s)], new Date());
+    const { text } = runDigest({ runs: [s], home: tmp, now: new Date(), healing });
     expect(text).toContain("## Repaired without you");
     expect(text).toContain("last 30 days: 1 failed or stopped");
   });

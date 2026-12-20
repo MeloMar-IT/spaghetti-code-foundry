@@ -21,13 +21,15 @@ import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
 import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
+import { resolveCopilotTokenPending } from "../auth/copilot-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
-import { RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
+import { releaseEndedReservations, releaseStaleReservations } from "../agents/model-places.js";
+import { recoverHeldRunCopies, recoveryLogLines, runAwaitsResume, RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
 import { settleDeadRuns } from "./dead-runs.js";
 import { cleanLine } from "../errors.js";
 import { BREAK_GLASS_WATCH_MS, breakGlassWatch } from "../engine/policy-break-glass.js";
@@ -94,7 +96,7 @@ import { epicRoutes } from "./api-epics.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
-import { backfillSonarSwitch, getRepo, listAllRepos } from "../auth/repos.js";
+import { backfillSonarSwitch, getRepo, listAllRepos, recoverSonarHold } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import { effectiveLimits } from "../auth/limits.js";
 import { type BlockedWatcher, effectiveRepoWatchers, listRepoWatchers, removeOrphanWatchers, repoWatchersMtime, watcherRepoProblem } from "../repos/watchers.js";
@@ -135,8 +137,7 @@ import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRu
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
-import { turnFor, yourTurnRoutes } from "./your-turn.js";
-import { listedIssues } from "../your-turn.js";
+import { turnIssues, yourTurnRoutes } from "./your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
 import { turnActionRoutes } from "./turn-actions.js";
 import { turnChangeRoutes } from "./turn-change.js";
@@ -400,6 +401,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
   };
   let startSweep: StaleSweep = { markers: [], locks: [] };
+  let lastUnreadableCopies = "";
+  const recoverRuns = (o: { ownPidDead?: boolean } = {}) => {
+    const said = recoveryLogLines(recoverHeldRunCopies(process.env.FACTORY_HOME ?? factoryHome(), o), lastUnreadableCopies);
+    lastUnreadableCopies = said.lastUnreadable;
+    for (const line of said.lines) log(line);
+  };
   /** What a start writes before the queue exists. */
   const writeBeforeQueue = () => {
     renewBusy(config.governor.busy_runs);
@@ -413,6 +420,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
     if (swept.removed > 0) log(`${swept.removed} leftover sign-in folder(s) of interrupted runs removed`);
     if (swept.failed > 0) log(`! ${swept.failed} leftover sign-in folder(s) could not be removed; delete the folder "sign-in" in those run folders`);
+    // run records that a cut-off write left damaged are restored before anything reads them (#1653)
+    recoverRuns({ ownPidDead: true });
     // a crash leaves markers and code-area locks of runs that no longer run: free them before anything can wait for them
     startSweep = sweepStaleRunning(opts.runsDir, () => false, { atStart: true });
   };
@@ -576,7 +585,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let budgetFor: ReturnType<typeof budgetService> | undefined;
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
-    needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
+    needsYou: () => { try { return turnIssues(ctx); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
         reliabilityBudget: (repo, signal) => (budgetFor ??= budgetService(ctx))(repo, signal),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
@@ -664,6 +673,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     } catch (e) {
       log(`! repo-watchers: leftover watchers could not be removed: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
     }
+    // A change of the release hold that a stop cut off is finished or undone (#1620).
+    try {
+      const recovered = recoverSonarHold();
+      if (recovered === "completed" || recovered === "undone") log(`repos: an unfinished change of the release hold was ${recovered === "completed" ? "finished" : "undone"}`);
+    } catch (e) {
+      log(`! repos: an unfinished change of the release hold could not be put right: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
+    }
     // The SonarQube switch of an older install goes into repos.json too, so a rollback keeps those repositories off (#1409).
     try {
       if (backfillSonarSwitch()) log("repos: the SonarQube switch was written into repos.json (#1409)");
@@ -698,6 +714,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
+    resolveCopilotTokenPending(ctx.diagLog);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
@@ -1016,8 +1033,28 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
     busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
     busyTimer.unref();
+    let settlingPlaces = false; // one check at a time: a container service that is slow must not pile them up
     staleTimer = setInterval(() => {
+      recoverRuns();
       reportFreed(sweepStaleRunning(opts.runsDir, (id) => scheduler.isActive(id)));
+      // a local-model place kept for a step in a run container is free once its run no longer waits (#1657)
+      releaseStaleReservations((id) => scheduler.isActive(id) || runAwaitsResume(opts.runsDir, id));
+      // and one whose step ended in its container, or whose container is gone, without any resume (#1657 review)
+      if (!settlingPlaces) {
+        settlingPlaces = true;
+        releaseEndedReservations({
+          client: () => socketClient(containerTarget(process.env.FACTORY_HOME ?? factoryHome(), process.env)),
+          load: (id) => loadRun(opts.runsDir, id),
+          isActive: (id) => scheduler.isActive(id),
+        }).then(
+          (ids) => {
+            if (ids.length) log(`${ids.length} local-model place(s) given back: their step in the run container ended`);
+          },
+          () => undefined,
+        ).finally(() => {
+          settlingPlaces = false;
+        });
+      }
       if (scheduler.runIndexReady()) settle();
     }, RUNNING_SWEEP_MS);
     staleTimer.unref();

@@ -18,18 +18,19 @@ import { detectAll, repairBlind } from "./blind.js";
 import { mergeKeepingUnknown, redReader, redStoryRuns, type RedUnsure } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
-import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
+import { clearedFingerprints, ownerRepo, unjudgedFingerprints, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
 import { fixCommitsOf, recoverEarlierCommits, withChanged } from "./attempts.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys,withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixRunsOf, type FixEvent } from "./fix.js";
+import { deliverFixFailures, outboxFile, queueFixFailures } from "./fix-outbox.js";
 import { FixRunReads } from "./fix-reads.js";
 import { findingsFile, loadFindings, readFindings, type Finding, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
-import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
+import { repairsSince } from "./repair-log.js";
 import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
@@ -400,6 +401,7 @@ export class Monitor {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
+      unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
       update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
@@ -411,8 +413,9 @@ export class Monitor {
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
     const blindOpts = { everyMs: every, startedAt: this.status.startedAt, logKnown: !!this.d.serverLog };
+    let judged = input; // the inputs the findings come from: what is over is judged from the same ones
     const found = repairBlind(detectAll(detectors, input, blindOpts), {
-      detectors, input, blind: blindOpts, now: start,
+      detectors, input, blind: blindOpts, now: start, used: (i) => { judged = i; },
       again: () => ({ ...input, now: this.now(), queue: queueNow(), liveQueue: this.d.scheduler.queue(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`),
     });
@@ -423,10 +426,12 @@ export class Monitor {
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
       ...(this.d.botPrsResolved?.() ?? []),
       ...errorBudgetResolved(stored.findings, input.errorBudgets, this.d.budgetRepos?.() ?? new Set(seen.watchers.filter((w) => w.cfg.enabled && w.cfg.source === "issues").map((w) => w.cfg.github_repo.toLowerCase())), start),
+      ...clearedFingerprints(detectors, stored.findings, found, judged),
     ]);
+    const unjudged = new Set(unjudgedFingerprints(detectors, stored.findings, found, judged));
     const unsure = this.d.incidents?.redUnsure;
     const reds = { baseReds: input.baseReds, ciReds: input.ciReds, fixRuns: input.fixRuns, ...(unsure ? { unsure: (...a: Parameters<RedUnsure>) => unsure(...a, start) } : {}) };
-    const merged = mergeKeepingUnknown(stored.findings, keptSeverity(found, stored.findings, input.errorBudgets), reds, start, resolved);
+    const merged = mergeKeepingUnknown(stored.findings, keptSeverity(found, stored.findings, input.errorBudgets), reds, start, resolved, unjudged);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();
@@ -442,7 +447,7 @@ export class Monitor {
         const target = config.report_to;
         const contains = this.d.self && this.d.self.repo.toLowerCase() === target.toLowerCase() ? this.d.self.contains : undefined;
         const looked = contains ? await this.fixCommits(findings, storyRuns, target, start, config.fix_wait_days) : { findings, pending: new Set<string>() };
-        ({ findings, events: fixEvents } = checkFixes(looked.findings, { target, now: start, startedAt: guard.startedAt, waitDays: config.fix_wait_days, worked, contains, pending: looked.pending, unknown: merged.unknown }));
+        ({ findings, events: fixEvents } = checkFixes(looked.findings, { target, now: start, startedAt: guard.startedAt, waitDays: config.fix_wait_days, worked, contains, pending: looked.pending, unknown: new Set([...merged.unknown, ...unjudged]) }));
       }
       for (const m of expireMutes(start, { now: start, onLogError: guard.onLogError })) this.act(describeEntry({ event: "mute-ended", reason: "expired", detector: m.detector }));
       loaded = loadGuard();
@@ -451,22 +456,21 @@ export class Monitor {
     }
     // A story the self-update filed is known from here on. Last: the marks above are set on the merged objects themselves.
     if (config.report_to) findings = adoptUpdateStories(findings, update.state, config.report_to);
+    // Before the counts: a stop in between counts the same runs again, as the same events (#1641).
+    const outbox = outboxFile(file);
+    queueFixFailures(failed, outbox);
     saveFindings(findings, file);
     // A success is needed until its repair-failed finding is gone (the check above saw it); then it is dropped.
     pruneRepairSubjects(repairStateFile(), openRepairSubjects(findings));
     // Acknowledged only once saved (a failed check keeps them). A notice that came in during the check has a newer number and stays.
     for (const [r, n] of freedNow) if (this.freed.get(r) === n) this.freed.delete(r);
+    // A stop before here delivers the queued "fix failed" events at the next check.
+    for (const a of deliverFixFailures({ file: outbox, now: start, ask: isAskDetector, onLogError: guard?.onLogError })) this.act(a);
     this.applyAutoDemotions(findings, allActive, file, autoDemote);
     const githubCalls = await checkIncidents({
       now: start, briefs, load: (dir) => this.d.scheduler.get(dir), update, findings, sources: this.d.incidents ?? {},
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),
     });
-    for (const x of failed) {
-      writeLog({ event: "fix-failed", detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count }, { now: start, onError: guard?.onLogError });
-      this.act(describeEntry({ event: "fix-failed", detector: x.finding.detector, issue: x.issue, count: x.count }));
-      // A finding that asks first never shows in the daily digest.
-      if (!isAskDetector(x.finding.detector)) recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
-    }
     for (const x of fixEvents) {
       const entry = { event: x.event, detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.finding.report?.repo, issue: x.issue, ...(x.reason ? { reason: x.reason } : {}), ...(x.count !== undefined ? { count: x.count } : {}) };
       writeLog(entry, { now: start, onError: guard?.onLogError });
@@ -655,7 +659,7 @@ export class Monitor {
    * Finds the fix commit of the stories that wait for the update: the newest succeeded run that built the story and printed
    * one. At most one run is read per story and check. A story is `pending` while a run that might hold the commit is left,
    * so a restart does not start its clock too early. A run that could not be read in its first tries no longer holds the
-   * clock back, but is read again after a cooldown (see FixRunReads).
+   * clock back, but is read again after a cooldown, after the story's runs that still have tries (see FixRunReads, #1667).
    */
   private async fixCommits(findings: Finding[], storyRuns: RunBrief[], target: string, now: Date, waitDays: number): Promise<{ findings: Finding[]; pending: Set<string> }> {
     const pending = new Set<string>();
@@ -667,17 +671,17 @@ export class Monitor {
       out.push(f);
       if (!m || m.repo.toLowerCase() !== target.toLowerCase() || !m.closedAt || m.muted || m.clockAt || m.fixCommit) continue;
       if (now.getTime() - Date.parse(m.closedAt) >= waitDays * 24 * HOUR) continue; // the wait is over: the clock starts anyway
-      const left = fixRunsOf(m, storyRuns).filter((b) => this.reads.readable(b.dirName, nowMs));
+      const left = this.reads.toRead(fixRunsOf(m, storyRuns).map((b) => b.dirName), nowMs);
       const first = left[0];
       if (!first) continue;
       if (loads > 0 && loads % YIELD_EVERY === 0) await new Promise<void>((r) => setImmediate(r));
       loads++;
-      const commit = this.loadFixCommit(first.dirName, nowMs);
+      const commit = this.loadFixCommit(first, nowMs);
       if (commit) {
         out[out.length - 1] = { ...f, report: { ...m, fixCommit: commit } };
         continue;
       }
-      if (left.some((b) => this.reads.undecided(b.dirName))) pending.add(f.fingerprint);
+      if (left.some((d) => this.reads.undecided(d))) pending.add(f.fingerprint);
     }
     const recovered = await this.earlierCommits(out, storyRuns, target, nowMs);
     return { findings: await this.withChangedFiles(recovered, target, nowMs), pending };
@@ -690,16 +694,22 @@ export class Monitor {
 
   /**
    * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616) from the runs that built them. One run per
-   * story and check, also when findings share the story, and at most EARLIER_COMMIT_READS runs per check. A run that waits out
-   * its cooldown is passed over for the next older one.
+   * story and check, also when findings share the story, and at most EARLIER_COMMIT_READS runs per check: the stories never
+   * tried or tried longest ago first, so none starves (#1642). A run that waits out its cooldown is passed over, and a run
+   * whose tries ran out goes after the story's runs not tried yet (#1667).
    */
   private earlierCommits(findings: Finding[], storyRuns: RunBrief[], target: string, nowMs: number): Promise<Finding[]> {
     return recoverEarlierCommits(
       findings,
       target,
-      (e) => fixRunsOf(e, storyRuns).filter((b) => this.reads.readable(b.dirName, nowMs)).map((b) => b.dirName),
+      (e) => this.reads.toRead(fixRunsOf(e, storyRuns).map((b) => b.dirName), nowMs),
       (dirName) => this.loadFixCommit(dirName, nowMs),
-      { limit: EARLIER_COMMIT_READS, yieldEvery: YIELD_EVERY, pause: () => new Promise<void>((r) => setImmediate(r)) },
+      {
+        limit: EARLIER_COMMIT_READS,
+        yieldEvery: YIELD_EVERY,
+        pause: () => new Promise<void>((r) => setImmediate(r)),
+        lastTry: (d) => this.reads.lastTry(d),
+      },
     );
   }
 

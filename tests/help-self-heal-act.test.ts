@@ -177,7 +177,7 @@ describe("acting alone", () => {
     expect(body).toContain("The Foundry looked into the failure by itself. It resumed the run.");
     expect(body).toContain("```\nCause: The service was away.\n```");
     const file = JSON.parse(readFileSync(healPath(), "utf8")) as { entries: Record<string, unknown>[] };
-    expect(Object.keys(file.entries[0]!).sort((a, b) => a.localeCompare(b))).toEqual(["at", "audited", "cause", "confirmed", "costUsd", "fingerprint", "key", "result", "run", "spentAt", "step"]);
+    expect(Object.keys(file.entries[0]!).sort((a, b) => a.localeCompare(b))).toEqual(["at", "audited", "cause", "confirmed", "costUsd", "fingerprint", "key", "result", "run", "step"]);
   });
 
   it("posts a hint signed by self-healing and removes the failed label", async () => {

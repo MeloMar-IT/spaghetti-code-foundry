@@ -14,7 +14,7 @@
 // The report walk is the same as tools/test-summary (names are Class.method); keep the two the same, except that
 // here a report must be newer than the marker (no grace second), so a report of an earlier attempt never counts.
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -171,13 +171,38 @@ export function baseFacts(env = process.env) {
   return { branch, commit, clean };
 }
 
-function writeStop(runDir, failing, assertions, extra = {}) {
+// Write through a temporary file and a rename, so a reader never sees half a file. A failure is returned as its
+// errno code, not thrown: the failing tests must still be printed, and an error message would show paths.
+function writeAtomic(file, text) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, text);
+    renameSync(tmp, file);
+    return undefined;
+  } catch (e) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // nothing more can be done
+    }
+    return typeof e?.code === "string" ? e.code : "error";
+  }
+}
+
+function writeStop(runDir, failing, assertions, say, extra = {}) {
   const f = baseFacts();
   if (!f || !failing.length) return;
-  writeFileSync(
-    join(runDir, "baseline-stop.json"),
-    JSON.stringify({ version: 1, branch: f.branch, commit: f.commit, clean: f.clean, at: new Date().toISOString(), failing, assertions, ...extra }),
-  );
+  const stop = { version: 1, branch: f.branch, commit: f.commit, clean: f.clean, at: new Date().toISOString(), failing, assertions, ...extra };
+  const code = writeAtomic(join(runDir, "baseline-stop.json"), JSON.stringify(stop));
+  if (code) say(`stop record: not saved (${code}) — this stop does not count toward a red branch; the failing tests are listed above`);
+}
+
+// Printed first, saved second: the step output holds the lines also when the file cannot be written.
+function printVerdict(file, lines) {
+  const text = lines.join("\n");
+  console.log(text);
+  const code = writeAtomic(file, `${text}\n`);
+  if (code) console.log(`verdict file: not saved (${code})`);
 }
 
 function redBase() {
@@ -224,9 +249,8 @@ function main(argv) {
     const names = namedTests(readBody(runDir).text);
     if (red.failing.length && red.failing.every((t) => names.some((n) => covers(n, t)))) return 0;
     say(`BASELINE: stopped — ${clean(red.branch)} has failing tests at ${base.commit.slice(0, 7)}`, "failing before the change:", ...list(red.failing));
-    writeStop(runDir, red.failing, [], { clean: false, gate: true });
-    console.log(lines.join("\n"));
-    writeFileSync(verdictFile, `${lines.join("\n")}\n`);
+    writeStop(runDir, red.failing, [], say, { clean: false, gate: true });
+    printVerdict(verdictFile, lines);
     return 1;
   }
 
@@ -256,11 +280,11 @@ function main(argv) {
       if (!names.length) {
         say("BASELINE: stopped — the issue names no failing tests to fix", "failing before the change:", ...list(r.failing));
         say("To have a story fix them, list them under a `## Failing tests to fix` heading in the issue, one per line.");
-        writeStop(runDir, r.failing, r.assertions);
+        writeStop(runDir, r.failing, r.assertions, say);
       } else if (unexpected.length) {
         say("BASELINE: stopped — some failing tests are not named in the issue", "failing before the change:", ...list(r.failing));
         say("not named in the issue:", ...list(unexpected));
-        writeStop(runDir, r.failing, r.assertions);
+        writeStop(runDir, r.failing, r.assertions, say);
       } else {
         code = 0;
         writeFileSync(join(runDir, "baseline-red.json"), JSON.stringify({ version: 1, named: names, failing: r.failing, passed: r.passed }));
@@ -342,8 +366,8 @@ function main(argv) {
     console.error(`unknown mode: ${mode}`);
     return 2;
   }
-  console.log(lines.join("\n"));
-  if (mode === "red") writeFileSync(verdictFile, `${lines.join("\n")}\n`);
+  if (mode === "red") printVerdict(verdictFile, lines);
+  else console.log(lines.join("\n"));
   return code;
 }
 

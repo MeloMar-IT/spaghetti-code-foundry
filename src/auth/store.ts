@@ -138,14 +138,21 @@ export function readJsonFile<T>(path: string, schema: ZodType<T>, empty: T): T {
   return r.data;
 }
 
-/** Writes the file through `<path>.tmp` (created 0600) and a rename. Only inside withAuthLock. */
-export function writeJsonFile(path: string, data: unknown): void {
+/** The exact text writeJsonFile puts in a file. */
+export const jsonFileText = (data: unknown): string => JSON.stringify(data, null, 2) + "\n";
+
+/**
+ * Writes the file through `<path>.tmp` (created 0600) and a rename. Only inside withAuthLock. `beforeRename` gets the
+ * written temporary file, which keeps its identity, size and time when it becomes the file; a throw writes nothing.
+ */
+export function writeJsonFile(path: string, data: unknown, beforeRename?: (tmp: string) => void): void {
   if (!held) throw new Error("writeJsonFile must run inside withAuthLock");
   if (dirname(path) !== dirname(held)) throw new Error("writeJsonFile: the file is not in the locked folder");
   const tmp = `${path}.tmp`;
   try {
     rmSync(tmp, { force: true });
-    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    writeFileSync(tmp, jsonFileText(data), { mode: 0o600, flag: "wx" });
+    beforeRename?.(tmp);
     if (!lockHeldByUs(held)) throw new StoreError("locked", held, "was taken over while writing; try again");
     renameSync(tmp, path);
   } catch (e) {

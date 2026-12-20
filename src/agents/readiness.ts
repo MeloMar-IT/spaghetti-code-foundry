@@ -1,6 +1,6 @@
 import type { Config } from "../config.js";
 import type { SetupItem } from "../setup-check.js";
-import type { ProviderStatus } from "./health.js";
+import type { AgentStatus, ProviderStatus } from "./health.js";
 import { apiKeyVariable, LOCAL_KINDS, specOf, toTarget, type Agent } from "./targets.js";
 
 export type ChoiceState = "ready" | "not-checked" | "not-installed" | "signed-out" | "provider-down" | "model-missing" | "invalid";
@@ -17,6 +17,8 @@ export interface SpecReadiness {
 export interface ReadinessFacts {
   setup: { items: readonly Pick<SetupItem, "id" | "state">[] };
   providers: readonly (Pick<ProviderStatus, "name" | "ok" | "detail"> & Partial<Pick<ProviderStatus, "models" | "agents">>)[];
+  /** GitHub Copilot: its program and the stored token. Absent: not checked. */
+  copilot?: Pick<AgentStatus, "installed" | "loggedIn"> & Partial<Pick<AgentStatus, "detail">>;
 }
 
 /**
@@ -27,7 +29,7 @@ export function inInventory(model: string, models: readonly string[]): boolean {
   return models.some((m) => m === model || m === `${model}:latest`);
 }
 
-export const AGENT_NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex" };
+export const AGENT_NAMES: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", copilot: "GitHub Copilot" };
 
 /**
  * Whether a model spec can run on this computer now, judged as a run would resolve it (`toTarget`): the agent is installed
@@ -50,6 +52,13 @@ export function specReadiness(spec: string, config: Config, facts: ReadinessFact
   const name = AGENT_NAMES[agent];
   const stateOf = (id: SetupItem["id"]) => facts.setup.items.find((i) => i.id === id)?.state ?? "unknown";
   const unsure = (): SpecReadiness => ({ agent, ready: false, state: "not-checked", detail: `${name} could not be checked: check again` });
+  if (agent === "copilot") {
+    if (!facts.copilot) return unsure();
+    if (!facts.copilot.installed) return { agent, ready: false, state: "not-installed", detail: `${name} is not installed` };
+    // the status says why: no token, an invalid one, or a secret store that cannot be read
+    if (facts.copilot.loggedIn !== true) return { agent, ready: false, state: "signed-out", detail: facts.copilot.detail ?? `${name} is not signed in: run \`scf auth set-copilot-token\`` };
+    return { agent, ready: true, state: "ready", detail: "ready" };
+  }
   const installed = stateOf(agent);
   if (installed === "missing") return { agent, ready: false, state: "not-installed", detail: `${name} is not installed` };
   if (installed !== "ok") return unsure();

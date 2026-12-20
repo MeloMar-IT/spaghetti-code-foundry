@@ -106,9 +106,9 @@ function carrySources(f: FindingInput, stored: readonly Finding[], input: Source
  * `unknown` holds the fingerprints the fix check must not count as time without the problem: every stored finding, gone or
  * not, that was not found and either rests on a doubted source or (branch-red only) belongs to a branch that is still red.
  */
-export function mergeKeepingUnknown(stored: Finding[], found: FindingInput[], input: Sources, now: Date, resolved?: ReadonlySet<string>): Merged & { unknown: ReadonlySet<string> } {
+export function mergeKeepingUnknown(stored: Finding[], found: FindingInput[], input: Sources, now: Date, resolved?: ReadonlySet<string>, unjudged?: ReadonlySet<string>): Merged & { unknown: ReadonlySet<string> } {
   const kept = keepUnknownReds(stored, input, found);
-  const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, input)), now, resolved);
+  const merged = mergeFindings(stored.filter((f) => !kept.includes(f)), found.map((f) => carrySources(f, stored, input)), now, resolved, unjudged);
   const seen = new Set(found.map((f) => f.fingerprint));
   const red = stillRed(input);
   const unknown = stored.filter((f) => RED_DETECTORS.includes(f.detector) && !seen.has(f.fingerprint) && (red.has(f.fingerprint) || doubted(f, input).length > 0 || historyUnknown(f, input)));

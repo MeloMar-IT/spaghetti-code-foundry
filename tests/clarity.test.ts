@@ -356,7 +356,7 @@ describe("a deliberate omission is caught, the real Your turn is not", () => {
     const ctx = scenarioCtx(world);
     const real = turnFor(ctx, NOW);
     expect(real.all.length).toBeGreaterThan(0);
-    const cut = { all: [] as typeof real.all, data: { ...real.data, count: 0, groups: [], continuing: [] } };
+    const cut = { ...real, all: [] as typeof real.all, data: { ...real.data, count: 0, groups: [], continuing: [] } };
     sampleClarity(ctx, NOW, cut);
     const state = sampleClarity(ctx, at(1), cut)!;
     expect(state.missed).toBe(1);

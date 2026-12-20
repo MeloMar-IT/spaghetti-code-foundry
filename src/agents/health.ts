@@ -5,7 +5,10 @@ import { join } from "node:path";
 import type { Config } from "../config.js";
 import { pendingClaudePathProbe, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex } from "../steps/codex.js";
-import { claudeProviderEnv, LOCAL_KINDS, providers, specOf, toTarget } from "./targets.js";
+import { readCopilotToken } from "../auth/copilot-token.js";
+import { COPILOT_NOT_FOUND, copilotTokenProblem, resolveCopilotBin, runCopilot } from "../steps/copilot.js";
+import { inheritedEnv } from "../steps/process.js";
+import { claudeProviderEnv, LOCAL_KINDS, providers, specOf, toTarget, type Agent } from "./targets.js";
 
 export interface ProviderStatus {
   name: string;
@@ -20,16 +23,16 @@ export interface ProviderStatus {
 }
 
 export interface AgentStatus {
-  agent: "claude" | "codex";
+  agent: Agent;
   installed: boolean;
   version?: string;
   loggedIn?: boolean;
   detail: string;
 }
 
-function run(cmd: string, args: string[], timeout = 10_000): Promise<{ ok: boolean; out: string }> {
+function run(cmd: string, args: string[], timeout = 10_000, env?: NodeJS.ProcessEnv): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout, encoding: "utf8" }, (err, stdout, stderr) => resolve({ ok: !err, out: `${stdout}${stderr}`.trim() }));
+    execFile(cmd, args, { timeout, encoding: "utf8", ...(env ? { env } : {}) },(err, stdout, stderr) => resolve({ ok: !err, out: `${stdout}${stderr}`.trim() }));
   });
 }
 
@@ -67,6 +70,20 @@ export async function agentStatuses(): Promise<AgentStatus[]> {
   ];
 }
 
+/** GitHub Copilot: is the program there, and is a token stored? Not in `agentStatuses`: that list feeds an admin page. */
+export async function copilotStatus(): Promise<AgentStatus> {
+  // inheritedEnv: a Copilot token of the server's environment never reaches the program
+  const [version, read] = await Promise.all([run(resolveCopilotBin(), ["--version"], 10_000, inheritedEnv()), readCopilotToken()]);
+  const loggedIn = read.state === "stored";
+  const signIn = copilotTokenProblem(read) ?? "signed in with the stored Copilot token";
+  return {
+    agent: "copilot",
+    installed: version.ok,
+    ...(version.ok ? { version: version.out.split("\n")[0], loggedIn } : {}),
+    detail: version.ok ? signIn : COPILOT_NOT_FOUND,
+  };
+}
+
 export async function providerStatuses(config: Config): Promise<ProviderStatus[]> {
   return Promise.all(
     Object.entries(providers(config)).map(async ([name, p]): Promise<ProviderStatus> => {
@@ -77,6 +94,8 @@ export async function providerStatuses(config: Config): Promise<ProviderStatus[]
             return { ...base, ok: true, detail: "Claude Code's own login", agents: ["claude"] };
           case "openai":
             return { ...base, ok: true, detail: "Codex's own login (ChatGPT or CODEX_API_KEY)", agents: ["codex"] };
+          case "github":
+            return { ...base, ok: true, detail: "GitHub Copilot's stored token (scf auth set-copilot-token)", agents: ["copilot"] };
           case "ollama": {
             const d = await getJson(`${p.base_url}/api/tags`);
             const models = (d.models ?? []).map((m: { name: string }) => m.name);
@@ -107,7 +126,9 @@ export async function testSpec(spec: string, config: Config, bins: { claudeBin?:
   const started = Date.now();
   const prompt = "Reply with exactly the word: OK";
   try {
-    const r = t.agent === "codex"
+    const r = t.agent === "copilot"
+      ? await runCopilot({ prompt, cwd: dir, logFile: join(dir, "log"), copilotHome: join(dir, "copilot-home"), write: false, model: t.model, timeoutMs: 600_000 })
+      : t.agent === "codex"
       ? await runCodex({
           prompt, cwd: dir, logFile: join(dir, "log"), model: t.model, sandbox: "read-only", timeoutMs: 600_000,
           localProvider: LOCAL_KINDS.includes(t.provider.kind) ? t.provider.kind : undefined,

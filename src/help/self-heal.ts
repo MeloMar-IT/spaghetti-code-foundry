@@ -42,7 +42,7 @@ const EntrySchema = z
     result: z.enum([...HEAL_RESULTS, "running"]),
     costUsd: z.number().min(0),
     reservedUsd: z.number().min(0).optional(),
-    /** When its last paid model call was made or ended: the day its cost counts on (else the day of `at`). */
+    /** Written by one build; only read. It counts as the day of the cost, and moves to the file of the days. */
     spentAt: z.iso.datetime().optional(),
     cause: z.string().max(600).optional(),
     confirmed: z.boolean().optional(),
@@ -51,7 +51,23 @@ const EntrySchema = z
     audited: z.boolean().optional(),
   })
   .strict();
-export type HealEntry = z.infer<typeof EntrySchema>;
+
+const DayCostSchema = z.object({ day: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), usd: z.number().min(0) }).strict();
+export type DayCost = z.infer<typeof DayCostSchema>;
+
+/**
+ * An entry with what it spent on each day (`days`) and what its model call in progress may still cost (`pendingUsd`).
+ * Both are in `help-self-heal-spend.json`: an older build reads `help-self-heal.json` strictly, so it gets no new field.
+ */
+export type HealEntry = z.infer<typeof EntrySchema> & { days?: DayCost[]; pendingUsd?: number };
+
+const SpendFileSchema = z
+  .object({
+    version: z.literal(1),
+    entries: z.record(z.string().max(400), z.object({ days: z.array(DayCostSchema).max(32), pendingUsd: z.number().min(0).optional() }).strict()),
+  })
+  .strict();
+type SpendFile = z.infer<typeof SpendFileSchema>;
 
 const FileSchema = z
   .object({
@@ -62,18 +78,56 @@ const FileSchema = z
     done: z.array(z.string().max(400)),
   })
   .strict();
-export type HealFile = z.infer<typeof FileSchema>;
+export type HealFile = Omit<z.infer<typeof FileSchema>, "entries"> & { entries: HealEntry[] };
 
 export const healPath = (): string => join(dataHome(), "help-self-heal.json");
+export const healSpendPath = (): string => join(dataHome(), "help-self-heal-spend.json");
 export const healKey = (runId: string, step: string): string => `${runId}|${step}`;
 
-/** The stored record. A missing file is empty; one that cannot be read or has the wrong form is a `StoreError`. */
-export const readStore = (): HealFile => readJsonFile<HealFile>(healPath(), FileSchema, { version: 1, entries: [], done: [] });
+const dayOf = (iso: string): string => iso.slice(0, 10);
+/** The spending by day; an entry without it spent its cost on the day of `spentAt`, else of `at`. */
+const daysOf = (e: HealEntry): DayCost[] => e.days ?? (e.costUsd > 0 ? [{ day: dayOf(e.spentAt ?? e.at), usd: e.costUsd }] : []);
+const spentOn = (e: HealEntry, day: string): number => daysOf(e).reduce((n, d) => (d.day === day ? n + d.usd : n), 0);
+const spentAll = (e: HealEntry): number => daysOf(e).reduce((n, d) => n + d.usd, 0);
 
-/** The entries for showing only: none when the file cannot be read. */
+/** `days` with `usd` added on `day`, oldest first. */
+function addDay(days: readonly DayCost[], day: string, usd: number): DayCost[] {
+  const sum = new Map(days.map((d) => [d.day, d.usd]));
+  sum.set(day, (sum.get(day) ?? 0) + usd);
+  return [...sum].map(([k, v]) => ({ day: k, usd: v })).sort((a, b) => (a.day < b.day ? -1 : 1));
+}
+
+/**
+ * An entry as this build holds it: `spentAt` is in `days`, and the days of a finished one add up to its cost. A higher
+ * cost (an older build finished it) goes on the day of `spentAt`, else of `at`.
+ */
+function reconciled(e: HealEntry): HealEntry {
+  const { spentAt, ...rest } = e;
+  let days = daysOf(e);
+  const extra = e.result === "running" ? 0 : e.costUsd - spentAll(e);
+  if (extra > 1e-9) days = addDay(days, dayOf(spentAt ?? e.at), extra);
+  return days.length || rest.pendingUsd !== undefined ? { ...rest, days } : rest;
+}
+
+const readMain = (): z.infer<typeof FileSchema> => readJsonFile(healPath(), FileSchema, { version: 1, entries: [], done: [] });
+const readSpend = (): SpendFile => readJsonFile<SpendFile>(healSpendPath(), SpendFileSchema, { version: 1, entries: {} });
+const merged = (main: z.infer<typeof FileSchema>, spend: SpendFile): HealFile => ({
+  ...main,
+  entries: main.entries.map((e) => reconciled({ ...e, ...(Object.hasOwn(spend.entries, e.key) ? spend.entries[e.key] : {}) })),
+});
+
+/** The stored record. A missing file is empty; one that cannot be read or has the wrong form is a `StoreError`. */
+export const readStore = (): HealFile => merged(readMain(), readSpend());
+
+/** The entries for showing only: none when the file cannot be read; without the days when only those cannot. */
 export function readHeal(): HealEntry[] {
   try {
-    return readStore().entries;
+    const main = readMain();
+    try {
+      return merged(main, readSpend()).entries;
+    } catch {
+      return main.entries;
+    }
   } catch {
     return [];
   }
@@ -84,36 +138,48 @@ function mutate<T>(fn: (file: HealFile) => [HealFile | undefined, T]): T {
   return withAuthLock(() => mutateLocked(fn));
 }
 
-/** `mutate` for a caller that already holds the lock. */
+/**
+ * `mutate` for a caller that already holds the lock. The file of the days is written first: a stop or a failure between
+ * the two writes leaves the spending stored, and the same change made again adds nothing twice.
+ */
 function mutateLocked<T>(fn: (file: HealFile) => [HealFile | undefined, T]): T {
-  const [next, out] = fn(readStore());
-  if (next) writeJsonFile(healPath(), next);
+  const main = readMain();
+  const spend = readSpend();
+  const [next, out] = fn(merged(main, spend));
+  if (!next) return out;
+  const records: SpendFile["entries"] = {};
+  const entries = next.entries.map((e) => {
+    const { days, pendingUsd, ...rest } = reconciled(e);
+    if (days) records[rest.key] = { days, ...(pendingUsd !== undefined ? { pendingUsd } : {}) };
+    return rest;
+  });
+  if (JSON.stringify(records) !== JSON.stringify(spend.entries)) writeJsonFile(healSpendPath(), { version: 1, entries: records });
+  const file = { ...next, entries };
+  if (JSON.stringify(file) !== JSON.stringify(main)) writeJsonFile(healPath(), file);
   return out;
 }
-
-const dayOf = (iso: string): string => iso.slice(0, 10);
-/** A running investigation always counts for today; a finished one for the day of its last model call. */
-const counts = (e: HealEntry, day: string): boolean => e.result === "running" || dayOf(e.spentAt ?? e.at) === day;
 
 /** The id of the one try of a failure in its audit line: the same for the same entry, also after a restart. */
 export const healAttemptId = (e: Pick<HealEntry, "key" | "at">): string => createHash("sha256").update(`${e.key}|${e.at}`).digest("hex").slice(0, 16);
 
 /**
- * What self-healing has spent on the day of `now`, for people's questions: the cost of the finished entries whose last
- * model call was on that day and, of a running investigation, what it has spent and what its model call in progress may
- * cost. A reservation not yet used does not count: questions go first.
+ * What self-healing has spent on the day of `now`, for people's questions: what was spent on that day and, of a running
+ * investigation, what its model call in progress may cost. A reservation not yet used does not count: questions go first.
  */
 export function healCostToday(entries: readonly HealEntry[], now: Date): number {
   const day = dayOf(now.toISOString());
-  return entries.filter((e) => counts(e, day)).reduce((n, e) => n + e.costUsd, 0);
+  return entries.reduce((n, e) => n + spentOn(e, day) + (e.result === "running" ? (e.pendingUsd ?? 0) : 0), 0);
 }
 
-/** What self-healing holds of the day of `now`; a running investigation counts its reservation, or its cost when higher. */
+/**
+ * What self-healing holds of the day of `now`: what was spent on it and, of a running investigation, the rest of its
+ * reservation (or what its call in progress may cost, when higher).
+ */
 export function healSpentToday(entries: readonly HealEntry[], now: Date, exceptKey?: string): number {
   const day = dayOf(now.toISOString());
   return entries
-    .filter((e) => counts(e, day) && e.key !== exceptKey)
-    .reduce((n, e) => n + (e.result === "running" ? Math.max(e.reservedUsd ?? 0, e.costUsd) : e.costUsd), 0);
+    .filter((e) => e.key !== exceptKey)
+    .reduce((n, e) => n + spentOn(e, day) + (e.result === "running" ? Math.max(e.pendingUsd ?? 0, (e.reservedUsd ?? 0) - spentAll(e)) : 0), 0);
 }
 
 export interface HealCandidate {
@@ -169,7 +235,7 @@ export function claimHeal(c: HealCandidate, limits: HealLimits, now: Date): Clai
 export interface HealOutcome {
   result: HealResult;
   costUsd: number;
-  spentAt?: string;
+  days?: DayCost[];
   cause?: string;
   confirmed?: boolean;
   question?: HealQuestion;
@@ -180,7 +246,7 @@ export function finishHeal(key: string, outcome: HealOutcome): void {
   mutate((file) => {
     const entries = file.entries.map((e) => {
       if (e.key !== key || e.result !== "running") return e;
-      const { reservedUsd: _reserved, ...rest } = e;
+      const { reservedUsd: _reserved, pendingUsd: _pending, ...rest } = e;
       return { ...rest, ...outcome };
     });
     return [{ ...file, entries }, undefined];
@@ -188,32 +254,40 @@ export function finishHeal(key: string, outcome: HealOutcome): void {
 }
 
 /**
- * Stores the cost so far of a running investigation, with what a call in progress may cost, so questions see it.
- * Throws when it cannot be written. `now` is the time of the call.
+ * Stores what a running investigation has spent on each day, and what its call in progress may still cost, so questions
+ * see it. Throws when it cannot be written.
  */
-export function noteHealSpend(key: string, spentUsd: number, now?: Date): void {
-  if (!Number.isFinite(spentUsd) || spentUsd < 0) return;
+export function noteHealSpend(key: string, days: readonly DayCost[], pendingUsd?: number): void {
+  const kept = days.filter((d) => Number.isFinite(d.usd) && d.usd >= 0);
   mutate((file) => {
     if (!file.entries.some((e) => e.key === key && e.result === "running")) return [undefined, undefined];
-    const entries = file.entries.map((e) => (e.key === key && e.result === "running" ? { ...e, costUsd: spentUsd, ...(now ? { spentAt: now.toISOString() } : {}) } : e));
+    const entries = file.entries.map((e) => {
+      if (e.key !== key || e.result !== "running") return e;
+      const { pendingUsd: _old, ...rest } = e;
+      return { ...rest, days: kept, ...(pendingUsd !== undefined && Number.isFinite(pendingUsd) && pendingUsd > 0 ? { pendingUsd } : {}) };
+    });
     return [{ ...file, entries }, undefined];
   });
 }
 
 /**
  * Entries a stopped server left as running: failed, and the reservation (or a higher stored cost) is taken as their cost.
- * A call of theirs may have gone on past midnight without being stored: the cost counts on the latest day it can be of,
- * which is `maxMs` (the time an investigation may take) after the claim, and never later than `now`.
+ * What is not stored as spent may have been spent after midnight: it counts on the latest day it can be of, which is
+ * `maxMs` (the time an investigation may take) after the claim, never later than `now`, and never before the last day
+ * that is stored.
  */
 export function settleRunning(now: Date = new Date(), maxMs = 0): void {
   mutate((file) => {
     if (!file.entries.some((e) => e.result === "running")) return [undefined, undefined];
     const entries = file.entries.map((e) => {
       if (e.result !== "running") return e;
-      const { reservedUsd, ...rest } = e;
-      const latest = new Date(Math.min(now.getTime(), Date.parse(e.at) + maxMs)).toISOString();
-      const spentAt = latest > (e.spentAt ?? e.at) ? latest : e.spentAt;
-      return { ...rest, result: "failed" as const, costUsd: Math.max(reservedUsd ?? 0, rest.costUsd), ...(spentAt ? { spentAt } : {}) };
+      const { reservedUsd, pendingUsd, ...rest } = e;
+      const spent = spentAll(e);
+      const costUsd = Math.max(reservedUsd ?? 0, e.costUsd, spent + (pendingUsd ?? 0));
+      const latest = dayOf(new Date(Math.min(now.getTime(), Date.parse(e.at) + maxMs)).toISOString());
+      const day = daysOf(e).reduce((last, d) => (d.day > last ? d.day : last), latest);
+      const days = costUsd > spent ? addDay(daysOf(e), day, costUsd - spent) : daysOf(e);
+      return { ...rest, result: "failed" as const, costUsd, days };
     });
     return [{ ...file, entries }, undefined];
   });
