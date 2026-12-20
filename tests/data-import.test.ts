@@ -112,6 +112,17 @@ async function craft(files: Record<string, string>, o: { encrypted?: boolean; ve
   await pipeline(Readable.from(o.encrypted ? encryptStream(tar, PASS) : tar), createWriteStream(bundle));
 }
 
+describe("Ask Foundry's amounts", () => {
+  it("moves the reservations and the spending per day as they are", async () => {
+    const hold = { id: R1, owner: USER, message: R2, usd: 0.5, at: "2026-05-31T10:00:00.000Z", until: "2026-05-31T10:03:00.000Z" };
+    const holds = JSON.stringify({ version: 1, holds: [hold] });
+    const spend = JSON.stringify({ version: 1, entries: { "r1|a": { days: [{ day: "2026-05-31", usd: 1 }], pendingUsd: 0.2 } } });
+    await craft({ "help-holds.json": holds, "help-self-heal-spend.json": spend });
+    await run();
+    expect([read("help-holds.json"), read("help-self-heal-spend.json")]).toEqual([holds, spend]);
+  });
+});
+
 describe("dry run", () => {
   it("shows what is added, which paths change and what is left to do, and writes nothing", async () => {
     await exported();

@@ -8,8 +8,8 @@ import { guardedLine, type GuardOptions } from "../help/guard.js";
 import { investigate } from "../help/investigate.js";
 import { cleanAnswer, healPrompt, healQuestion, type CleanAnswer } from "../help/self-heal-answer.js";
 import { markLogged, owedRepairs, readActs, recoverActs } from "../help/self-heal-acts.js";
-import { HEAL_WORDS, claimHeal, finishHeal, healAttemptId, healKey, healSpentToday, isKnown, markAuditedLocked, noteHealSpend, readStore, setSince, settleRunning, type HealEntry, type HealOutcome } from "../help/self-heal.js";
-import { spentToday } from "../help/store.js";
+import { HEAL_WORDS, claimHeal, finishHeal, healAttemptId, healKey, healSpentToday, isKnown, markAuditedLocked, noteHealSpend, readStore, setSince, settleRunning, type DayCost, type HealEntry, type HealOutcome } from "../help/self-heal.js";
+import { dayOf, spentToday } from "../help/store.js";
 import type { ToolResult, ToolRunner } from "../help/tools.js";
 import { FLOOR_USD, SPEND_NOT_STORED, callCap, classifyFailure, helpModelCall, helpPaused, helpTarget, jsonOf, prepareTurn, questionCostInFlight, retryQuestionUsage, type Asker } from "../help/turn.js";
 import { unexplainedFailure, unexplainedFingerprint, type Unexplained } from "../monitor/detectors.js";
@@ -296,8 +296,10 @@ export class SelfHeal {
     timer.unref();
     let spent = 0;
     let unknown = false;
-    let spentAt: string | undefined;
-    let outcome: Omit<HealOutcome, "costUsd" | "spentAt"> = { result: "failed" };
+    const days = new Map<string, number>();
+    const addDay = (day: string, usd: number) => days.set(day, (days.get(day) ?? 0) + usd);
+    const list = (): DayCost[] => [...days].map(([day, usd]) => ({ day, usd })).sort((a, b) => (a.day < b.day ? -1 : 1));
+    let outcome: Omit<HealOutcome, "costUsd" | "days"> = { result: "failed" };
     let answer: CleanAnswer | undefined;
     try {
       const guard: GuardOptions = { patterns: config.help.sensitive_patterns ?? [] };
@@ -331,7 +333,7 @@ export class SelfHeal {
           // what the call may cost is stored before it is made: questions see it, and no call is made unrecorded
           if (!target.free) {
             try {
-              noteHealSpend(key, spent + (caps.maxBudgetUsd ?? 0), this.now);
+              noteHealSpend(key, list(), caps.maxBudgetUsd ?? 0);
             } catch {
               this.log("the spending of an investigation could not be stored");
               return { ok: false, output: "", error: SPEND_NOT_STORED };
@@ -339,12 +341,17 @@ export class SelfHeal {
           }
           const r = await helpModelCall({ config, target, prompt, caps, signal: abort.signal, claudeBin: this.deps.claudeBin, run: this.deps.run });
           if (!target.free) {
-            const ended = this.now;
-            spentAt = ended.toISOString();
-            if (typeof r.costUsd === "number" && Number.isFinite(r.costUsd)) spent += Math.max(0, r.costUsd);
-            else unknown = true;
+            const ended = dayOf(this.now);
+            if (typeof r.costUsd === "number" && Number.isFinite(r.costUsd)) {
+              spent += Math.max(0, r.costUsd);
+              addDay(ended, Math.max(0, r.costUsd));
+            } else if (!unknown) {
+              // what is not known may be the rest of the reservation, spent on the day this call ended
+              unknown = true;
+              addDay(ended, Math.max(0, limits.per_run_usd - spent));
+            }
             try {
-              noteHealSpend(key, unknown ? Math.max(limits.per_run_usd, spent) : spent, ended);
+              noteHealSpend(key, list());
             } catch {
               // what is stored stays the higher amount of before the call
               this.log("the spending of an investigation could not be stored");
@@ -357,7 +364,8 @@ export class SelfHeal {
           // a cost that is not known may be all of it
           if (unknown) return 0;
           const others = healSpentToday(readStore().entries, this.now, key);
-          const shared = callCap(config, target, { unrecorded: 0, heal: others + spent }, { now: () => this.now });
+          // of the shared day only what was spent on it; the limit of this investigation counts all of it
+          const shared = callCap(config, target, { unrecorded: 0, heal: others + (days.get(dayOf(this.now)) ?? 0) }, { now: () => this.now });
           return Math.min(shared ?? Infinity, limits.per_run_usd - spent);
         },
         tools,
@@ -376,6 +384,9 @@ export class SelfHeal {
       this.abort = undefined;
     }
     const costUsd = target.free ? 0 : unknown || abort.signal.aborted ? Math.max(limits.per_run_usd, spent) : spent;
+    // what is charged on top of the calls (the time was used up) counts on the day the investigation ended
+    const extra = costUsd - list().reduce((n, d) => n + d.usd, 0);
+    if (extra > 1e-9) addDay(dayOf(this.now), extra);
     if (answer) {
       const { now, flows, audit, actions } = this.deps;
       const acted = this.stopped ? undefined : await actOnHeal(this.ctx, { run, key, answer, account: asker }, { now, flows, audit, actions });
@@ -384,7 +395,7 @@ export class SelfHeal {
       const question = !acted || acted.result === "refused" ? healQuestion(failure.step, answer) : undefined;
       outcome = { result: question ? "asked" : "nothing-found", cause: answer.cause, confirmed: answer.confirmed, ...(question ? { question } : {}) };
     }
-    this.unsaved.set(key, { ...outcome, costUsd, ...(spentAt ? { spentAt } : {}) });
+    this.unsaved.set(key, { ...outcome, costUsd, ...(days.size ? { days: list() } : {}) });
     this.save();
     this.deliverRepairs();
     await this.deliver();
