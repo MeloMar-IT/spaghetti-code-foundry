@@ -170,7 +170,11 @@ export function lockWaitLine(ms: number): string {
 export const TEST_RUNS_FILE = "test-runs";
 /** Made by test-slot when it could not add its line: the counts of the visit are then not complete. */
 export const TEST_RUNS_MISSING_FILE = "test-runs.missing";
-/** Written by test-slot before a test command starts and removed once its line is in: left behind, the record is not known. */
+/**
+ * Written by test-slot before a test command starts and removed once its line is in: left behind, the record is not known.
+ * A pending file that test-slot finds before its own command makes it write `test-runs.missing` first, so a later command
+ * does not hide it.
+ */
 export const TEST_RUNS_PENDING_FILE = "test-runs.pending";
 const TEST_RUN_MARKERS = [TEST_RUNS_MISSING_FILE, TEST_RUNS_PENDING_FILE];
 const TEST_RUN_KINDS = ["full", "below", "reused", "alone"] as const;
