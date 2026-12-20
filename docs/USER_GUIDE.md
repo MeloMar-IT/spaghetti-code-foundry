@@ -4419,7 +4419,13 @@ Findings are kept in `monitor-findings.json` in the data folder and survive a re
 detector, a fingerprint (the same problem gives the same one), a severity, one sentence, the
 evidence, when it was first and last seen and how often. A finding not seen for 24 hours becomes
 *gone* (kept 30 days; at most 500 findings are kept, not counting those with a bug story or an
-owed one). A file that cannot be read is kept as `monitor-findings.json.broken`. If the monitor's
+owed one). Two detectors close a finding sooner. `queue-stalled` closes it at the first check, after
+jobs start again, where it could look and saw nothing. `dead-chain` closes it at the first check
+with a complete issue list of its repository where the blocking issue is closed or labelled. When a
+detector could not look (the server was asleep, a restart is pending, the list is missing or cut, the
+detector failed, or the run of the blocking issue cannot be read), its finding stays open, however
+old it is. A `dead-chain` finding of a repository that is no longer watched still goes gone after 24
+hours. The other detectors keep the 24-hour rule. A file that cannot be read is kept as `monitor-findings.json.broken`. If the monitor's
 own check fails, the health line says so. The monitor's card on the Watchers page shows what waits
 or is wrong with its bug stories, and lists the findings and the mutes (see
 [Mute a detector or a finding](#mute-a-detector-or-a-finding)). The
@@ -4787,7 +4793,7 @@ sidebar, then **Problems** under **Operations**.
 | came-back | came back: the problem was seen again after the fix |
 | needs-you | needs you: two stories did not fix it |
 | muted | muted by an admin (with the reason), or the story was closed as not planned |
-| gone | gone: not seen for 24 hours |
+| gone | gone: not seen for 24 hours, or closed at the next check where its detector judged it over (`queue-stalled`, `dead-chain`) |
 
 - **Repaired without you.** After the findings, a table with one row for the last 7 days and one for the last 30 days.
   **Failed or stopped** counts the runs whose first failure falls in the window. A run counts as failed when a step fails,

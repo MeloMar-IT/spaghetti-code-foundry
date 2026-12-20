@@ -17,7 +17,7 @@ import { parseInterval } from "../queue/interval.js";
 import type { TrackedIssue, WatcherStatus } from "../queue/watcher.js";
 import { TEST_TRIES, type UpdateState } from "../self-update-state.js";
 import type { SelfTests } from "../self-tests.js";
-import type { Evidence, FindingInput, Severity } from "./findings.js";
+import type { Evidence, Finding, FindingInput, Severity } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import type { RepairClass } from "./repairs.js";
 import type { RepairSubject } from "./repair-state.js";
@@ -73,6 +73,8 @@ export interface DetectorInput {
   unlisted?: WaitingUnlisted[];
   /** Saved issue lists of watched repositories; undefined: not known (then nothing is judged). */
   issueLists?: IssueListInput[];
+  /** True when a run.json changed since then (ms) cannot be used, so that run is missing from `runs` and from the lists. */
+  unreadableRunSince?: (since: number) => boolean;
   /** Set while the server waits to restart. */
   restart?: { why: "new_version" | "data_folder" | "settings" | "health"; since: string };
   /** test-times reports of runs on monitor.report_to in the last 7 days; undefined: not known (then nothing is judged). */
@@ -134,6 +136,8 @@ export interface IssueListInput {
   issues: IssueRecord[];
   /** Open issues with a trigger label, named as a dependency, whose newest run is parked. Sorted. */
   parked: number[];
+  /** Like `parked`, but the newest run could not be read, so it may be parked. Sorted. */
+  unknown?: number[];
   /** Issues of the monitor's own bug stories (their repair stories): never a waiting story. Sorted. */
   skip?: number[];
 }
@@ -158,6 +162,13 @@ export interface Detector {
   /** Required for class `ask`: one sentence, the change the bug story would make. */
   ask?: string;
   run(input: DetectorInput): FindingInput[];
+  /**
+   * True when this check judged the fingerprint (its inputs were known), so not finding it means the problem is over.
+   * A detector with this hook never expires an unjudged finding after 24 hours (unless `abandoned`).
+   */
+  clears?(input: DetectorInput, fingerprint: string, stored?: Finding): boolean;
+  /** True when no later check can judge the fingerprint any more, so the 24-hour rule applies to it again. */
+  abandoned?(input: DetectorInput, fingerprint: string): boolean;
   slo?: Slo;
 }
 
@@ -577,4 +588,35 @@ export function runDetectors(detectors: readonly DetectorLike[], input: Detector
     }
   }
   return out;
+}
+
+/** The open stored findings of detectors with `clears` that were not found: judged ones are over, the others are not known. */
+function judgeMissed(detectors: readonly DetectorLike[], stored: readonly Finding[], found: readonly FindingInput[], input: DetectorInput) {
+  const seen = new Set(found.map((f) => f.fingerprint));
+  const cleared = new Set<string>();
+  const unjudged = new Set<string>();
+  for (const d of detectors) {
+    if (!d.clears) continue;
+    const failed = seen.has(`detector-failed|${d.name}`);
+    for (const f of stored) {
+      if (f.detector !== d.name || f.gone || seen.has(f.fingerprint)) continue;
+      try {
+        if (!failed && d.clears(input, f.fingerprint, f)) cleared.add(f.fingerprint);
+        else if (!d.abandoned?.(input, f.fingerprint)) unjudged.add(f.fingerprint);
+      } catch {
+        unjudged.add(f.fingerprint); // a hook that throws judged nothing
+      }
+    }
+  }
+  return { cleared: [...cleared], unjudged: [...unjudged] };
+}
+
+/** Pure, never throws. The open stored findings whose detector judged them in this check and did not find them. */
+export function clearedFingerprints(detectors: readonly DetectorLike[], stored: readonly Finding[], found: readonly FindingInput[], input: DetectorInput): string[] {
+  return judgeMissed(detectors, stored, found, input).cleared;
+}
+
+/** Pure, never throws. The open stored findings whose detector could not judge them: they must not expire by age. */
+export function unjudgedFingerprints(detectors: readonly DetectorLike[], stored: readonly Finding[], found: readonly FindingInput[], input: DetectorInput): string[] {
+  return judgeMissed(detectors, stored, found, input).unjudged;
 }
