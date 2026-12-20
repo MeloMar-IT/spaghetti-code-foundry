@@ -175,6 +175,7 @@ describe("buildStory", () => {
     expect(body.match(/- \[ \]/g)).toHaveLength(2);
     expect(body).toContain("src/monitor/slo-detectors.ts");
     expect(body).not.toContain("src/monitor/detectors.ts");
+    expect(body).toContain("same model and effort");
     expect(hashIn(body)).toBe(markerHash(fp));
   });
 

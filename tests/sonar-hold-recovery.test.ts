@@ -1,13 +1,14 @@
 // Restart recovery of the release hold (#1620): the decision, left-over records, and a real stop in a child process.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addRepo, backfillSonarSwitch, getRepo, recoverSonarHold, reposPath, setRepoBudget, setRepoSettings } from "../src/auth/repos.js";
-import { type PendingHold, settlePendingHold, sonarHoldPath, sonarHoldPendingPath, sonarHoldUnresolvedPath, sonarOffPath } from "../src/auth/sonar-switch.js";
+import { type PendingHold, settlePendingHold, sonarHoldPath, sonarHoldPendingPath, sonarOffPath } from "../src/auth/sonar-switch.js";
 import { writeBundle } from "../src/data/bundle.js";
+import { importBundle } from "../src/data/import.js";
 import { DEFAULT_SELECTION } from "../src/data/selection.js";
 import { readTar } from "../src/data/tar.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -70,6 +71,9 @@ afterEach(() => {
 });
 
 const add = (name = "acme/widgets") => addRepo(ANN, name, OK).id;
+/** The records kept aside, each under its own name. */
+const unresolved = () => readdirSync(home).filter((n) => /^sonar-hold\.unresolved\.[0-9a-f-]{36}\.json$/.test(n));
+const unresolvedTexts = () => unresolved().map((n) => readFileSync(join(home, n), "utf8"));
 const holdFile = () => (JSON.parse(readFileSync(sonarHoldPath(), "utf8")) as { on: string[] }).on;
 const blockWrite = (path: string) => mkdirSync(join(`${path}.tmp`, "x"), { recursive: true });
 const unblockWrite = (path: string) => rmSync(`${path}.tmp`, { recursive: true });
@@ -200,7 +204,7 @@ describe("a save and its record", () => {
     writeFileSync(sonarOffPath(), JSON.stringify({ version: 1, off: [other] }));
     expect(backfillSonarSwitch()).toBe(true);
     expect(existsSync(sonarHoldPendingPath())).toBe(false);
-    expect(existsSync(sonarHoldUnresolvedPath())).toBe(false);
+    expect(unresolved()).toEqual([]);
     expect(holdFile()).toEqual([id]);
   });
 
@@ -211,7 +215,31 @@ describe("a save and its record", () => {
     expect(recoverSonarHold()).toBe("left");
     expect(holdFile()).toEqual([id]);
     expect(existsSync(sonarHoldPendingPath())).toBe(false);
-    expect(existsSync(sonarHoldUnresolvedPath())).toBe(true);
+    expect(unresolved()).toHaveLength(1);
+  });
+
+  it("keeps every unresolved record, and leaves one of an older version alone", () => {
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    writeFileSync(join(home, "sonar-hold.unresolved.json"), "old");
+    for (const text of ["{", "[1]"]) {
+      writeFileSync(sonarHoldPendingPath(), text);
+      expect(recoverSonarHold()).toBe("left");
+    }
+    expect(unresolvedTexts().sort((a, b) => (a < b ? -1 : 1))).toEqual(["[1]", "{"]);
+    expect(readFileSync(join(home, "sonar-hold.unresolved.json"), "utf8")).toBe("old");
+  });
+
+  it("keeps two unresolved changes in a row", () => {
+    const first = add();
+    const second = add("acme/b");
+    for (const id of [first, second]) {
+      cutOffEnable(id);
+      writeFileSync(reposPath(), `${readFileSync(reposPath(), "utf8")}\n`);
+      expect(recoverSonarHold()).toBe("left");
+    }
+    const afters = unresolvedTexts().map((t) => (JSON.parse(t) as PendingHold).after);
+    // the first repository stays held, so the second change ends with both
+    expect(afters.sort((a, b) => a.length - b.length)).toEqual([[first], [first, second].sort((a, b) => (a < b ? -1 : 1))]);
   });
 
   /** What a build without the record does: writes the same files again, each through a temporary file and a rename. */
@@ -250,6 +278,42 @@ describe("a save and its record", () => {
     expect(recoverSonarHold()).toBe("left");
     expect(holdFile()).toEqual([id]);
     expect(getRepo(id)?.settings).toEqual({ sonar_draft: "on", mainBranch: "main" });
+  });
+
+  /** Exports the data folder as another folder than the running one, so the export settles nothing, and imports it. */
+  async function exportAndImport(): Promise<string> {
+    const root = mkdtempSync(join(tmpdir(), "sonar-hold-copy-"));
+    const target = join(root, ".spaghetti-code-foundry");
+    const out = join(root, "bundle.tar");
+    process.env.FACTORY_HOME = join(root, "elsewhere");
+    try {
+      await writeBundle({ home, out, selection: DEFAULT_SELECTION, stateIncluded: true, now: Date.now(), foundry: { version: "1.2.3", commit: null }, host: "box" });
+      await importBundle({ bundle: out, home: target, userHome: root, version: "1.2.3" });
+    } finally {
+      process.env.FACTORY_HOME = home;
+    }
+    return target;
+  }
+  const inFolder = (folder: string) => ({
+    on: (JSON.parse(readFileSync(join(folder, "sonar-hold.json"), "utf8")) as { on: string[] }).on,
+    pending: existsSync(join(folder, "sonar-hold.pending.json")),
+    aside: readdirSync(folder).filter((n) => n.startsWith("sonar-hold.unresolved.")).length,
+  });
+
+  it("undoes a cut-off change through an export and an import, while repos.json is the save's own file", async () => {
+    cutOffEnable(add());
+    const target = await exportAndImport();
+    expect(inFolder(target)).toEqual({ on: [], pending: false, aside: 0 });
+    rmSync(join(target, ".."), { recursive: true, force: true });
+  });
+
+  it("keeps the hold through an export and an import when an older version wrote the same repos.json again", async () => {
+    const id = add();
+    cutOffEnable(id);
+    olderVersionRewrites(reposPath(), readFileSync(reposPath(), "utf8"));
+    const target = await exportAndImport();
+    expect(inFolder(target)).toEqual({ on: [id], pending: false, aside: 1 });
+    rmSync(join(target, ".."), { recursive: true, force: true });
   });
 
   it("keeps the record while repos.json cannot be read", () => {
@@ -300,9 +364,9 @@ describe("a save and its record", () => {
     const id = add();
     writeFileSync(sonarHoldPendingPath(), "{");
     expect(getRepo(id)?.settings).toBeUndefined();
-    expect(logged).toHaveBeenCalledWith("sonar: sonar-hold.pending.json was broken and is kept as sonar-hold.unresolved.json");
+    expect(logged).toHaveBeenCalledWith(`sonar: sonar-hold.pending.json was broken and is kept as ${unresolved()[0]}`);
     expect(recoverSonarHold()).toBe("none");
-    expect(readFileSync(sonarHoldUnresolvedPath(), "utf8")).toBe("{");
+    expect(unresolvedTexts()).toEqual(["{"]);
   });
 
   it("is settled before an export, also one without state", async () => {

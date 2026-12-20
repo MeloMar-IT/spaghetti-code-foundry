@@ -219,6 +219,15 @@ describe("scf data export --out", () => {
     expect(existsSync(out())).toBe(false);
   });
 
+  it("fails and names a recovery copy that cannot be read (#1666)", async () => {
+    mkdirSync(join(home, "sandbox-guard"));
+    writeFileSync(heldRunCopyFile(join(home, "runs/r1"), home), "{");
+    const r = await run({ selection: sel(), out: out() });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("sandbox-guard/");
+    expect(existsSync(out())).toBe(false);
+  });
+
   it("decides again whether state is taken, after the questions", async () => {
     put("queue.json", "[]");
     const r = await run({ out: out() }, (q) => {

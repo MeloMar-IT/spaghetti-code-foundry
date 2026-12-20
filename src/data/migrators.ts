@@ -8,6 +8,8 @@ import type { CatalogueItem } from "./catalogue.js";
 import { homeMove } from "./home-move.js";
 
 export class MigrateError extends Error {}
+/** The data is of a newer version than this Foundry knows. */
+export class NewerDataError extends MigrateError {}
 
 export interface MigrateContext {
   /** The time of the file in the bundle, ISO. */
@@ -34,7 +36,7 @@ export const FOLDER_MIGRATORS = [homeMove] as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-const newer = () => new MigrateError("it was written by a newer Foundry");
+const newer = () => new NewerDataError("it was written by a newer Foundry");
 
 function steps(item: CatalogueItem, doc: Record<string, unknown>, from: number, ctx: MigrateContext, migrators: typeof SCHEMA_MIGRATORS): Record<string, unknown> {
   let out = doc;

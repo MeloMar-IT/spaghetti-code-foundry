@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node
 import { dirname, join } from "node:path";
 import type { FixFailure } from "./breaker.js";
 import { findingsFile } from "./findings.js";
-import { describeEntry, wasLogged, writeLog } from "./guard.js";
+import { describeEntry, lookupLogged, writeLog } from "./guard.js";
 import { bugStoryFixFailed, recordRepair, repairRecorded } from "./repair-log.js";
 
 /**
@@ -91,15 +91,20 @@ export interface DeliverOptions {
 /**
  * Writes what is missing of one event. `onLogged` runs as soon as the monitor log has the line, so its receipt is saved
  * before anything else can stop (the log files rotate; the outbox keeps the receipt). Returns the same object when
- * nothing new is in either log.
+ * nothing new is in either log. While the monitor log cannot be read, its line waits: writing could repeat it.
  */
 function deliverOne(u: UnsentFixFailure, o: DeliverOptions, acted: string[], onLogged: (logged: UnsentFixFailure) => void): UnsentFixFailure {
   const entry = { event: "fix-failed" as const, detector: u.detector, fingerprint: u.fingerprint, repo: u.repo, issue: u.issue, count: u.count, id: u.id };
-  let logged = u.logged === true || wasLogged(entry.event, u.id, o.logFiles);
+  let logged = u.logged === true;
   if (!logged) {
-    writeLog(entry, { now: o.now, onError: o.onLogError, file: o.logFiles?.at(-1) });
-    logged = wasLogged(entry.event, u.id, o.logFiles); // read back: only a line that can be read counts
-    if (logged) acted.push(describeEntry(entry));
+    const before = lookupLogged(entry.event, u.id, o.logFiles);
+    if (before === "yes") logged = true;
+    else if (before === "unknown") o.onLogError?.("the monitor log could not be read: a fix-failed event is written at a later check");
+    else {
+      writeLog(entry, { now: o.now, onError: o.onLogError, file: o.logFiles?.at(-1) });
+      logged = lookupLogged(entry.event, u.id, o.logFiles) === "yes"; // read back: only a line that can be read counts
+      if (logged) acted.push(describeEntry(entry));
+    }
   }
   if (logged && u.logged !== true) onLogged({ ...u, logged: true });
   let repaired = u.repaired === true || o.ask(u.detector);

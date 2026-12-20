@@ -11,8 +11,8 @@ import { branchRed, redFixBlocked, redFixFailed } from "./branch-red.js";
 import { deadChains } from "./chains.js";
 import { redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
-import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput } from "./detectors.js";
-import type { FindingInput } from "./findings.js";
+import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
+import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
 import { SELF_TEST_DETECTORS } from "./self-test-detectors.js";
@@ -380,6 +380,7 @@ const queueStalled: Detector = {
   name: "queue-stalled",
   repair: "auto",
   description: "Jobs wait in the queue while a slot is free, and nothing starts. All new work stands still.",
+  clears: ({ asleep, lastStart, restart }) => !asleep && !!lastStart && !restart,
   run({ now, asleep, config, queue, lastStart, wokeAt, restart }) {
     if (asleep || !lastStart || restart) return [];
     const { ready, free } = readyWork(queue);
@@ -540,7 +541,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step often took much longer than usual, waits and test reuses aside: tests per full run, the time budget per test file (2 minutes on the whole visit), agents per visit. A tool, the network or the machine may be slower.",
+  description: "A step often took much longer than usual, waits and test reuses aside: per full test run, per test file (2 minutes on the whole visit), per agent visit with slower turns or tool calls. A tool, network or machine may be slower.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
@@ -602,12 +603,39 @@ const slowTestFile: Detector = {
   },
 };
 
+const DEAD_CHAIN_FP = /^dead-chain\|([^#|]+)#(\d+)$/;
+/** The repository (lower case) and issue of a dead-chain fingerprint. */
+function chainTarget(fingerprint: string): { repo: string; issue: number } | undefined {
+  const m = DEAD_CHAIN_FP.exec(fingerprint);
+  const repo = m?.[1];
+  return repo ? { repo: repo.toLowerCase(), issue: Number.parseInt(m[2] ?? "", 10) } : undefined;
+}
+
+/** True when whether the blocking issue is still parked cannot be told: its run, or a run changed lately, is unreadable. */
+function parkedUnsure(list: IssueListInput, issue: number, input: DetectorInput, stored: Finding | undefined): boolean {
+  if (list.unknown?.includes(issue)) return true;
+  if (stored?.evidence.deadEnd?.reason !== "parked") return false;
+  // An unreadable run is missing from the run list, so it looks like no run at all. Only an open labelled issue can be parked.
+  const open = list.issues.some((r) => r.number === issue && r.state === "open" && r.labels.some((l) => list.labels.includes(l)));
+  return open && input.unreadableRunSince?.(Date.parse(stored.lastSeen)) === true;
+}
+
 /** Open stories wait for an issue that will never be built: the chain behind it stands still. */
 const deadChain: Detector = {
   name: "dead-chain",
   repair: "ask",
   ask: "Build, label or close the issue the chain waits for, or take it out of the waiting stories' dependencies.",
   description: "Open stories with the trigger label wait, directly or through other issues, for an issue that will never be built. The whole chain stands still until someone builds, labels or closes that issue.",
+  clears(input, fingerprint, stored) {
+    const target = chainTarget(fingerprint);
+    const list = input.issueLists?.find((l) => l.repo.toLowerCase() === target?.repo && !l.cut);
+    return !!target && !!list && !parkedUnsure(list, target.issue, input, stored);
+  },
+  // No enabled issue watcher of the repository: no list will come for it again.
+  abandoned({ watchers }, fingerprint) {
+    const repo = chainTarget(fingerprint)?.repo;
+    return !repo || !watchers.some(({ cfg }) => cfg.enabled && cfg.source === "issues" && cfg.github_repo?.toLowerCase() === repo);
+  },
   run({ issueLists }) {
     const out: FindingInput[] = [];
     for (const list of issueLists ?? []) {

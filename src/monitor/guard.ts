@@ -404,14 +404,20 @@ export function writeLog(e: LogEntry, o: LogOptions = {}): void {
   });
 }
 
+/** "unknown": a log file could not be read, and no file that could be read has the line. */
+export type LogLookup = "yes" | "no" | "unknown";
+
 /** Is there a whole, readable line with this event and id in one of the log files? Never throws. */
-export function wasLogged(event: LogEntry["event"], id: string, files: string[] = [olderLogFile(), logFile()]): boolean {
-  return files.some((file) => {
+export function lookupLogged(event: LogEntry["event"], id: string, files: string[] = [olderLogFile(), logFile()]): LogLookup {
+  let unreadable = false;
+  const found = files.some((file) => {
     let text: string;
     try {
       text = readFileSync(file, "utf8");
-    } catch {
-      return false; // a missing or unreadable file has no lines
+    } catch (e) {
+      const { code } = e as NodeJS.ErrnoException;
+      if (code !== "ENOENT" && code !== "ENOTDIR") unreadable = true; // a missing file has no lines
+      return false;
     }
     return text.split("\n").some((line) => {
       if (!line.includes(id)) return false;
@@ -423,6 +429,13 @@ export function wasLogged(event: LogEntry["event"], id: string, files: string[] 
       }
     });
   });
+  if (found) return "yes";
+  return unreadable ? "unknown" : "no";
+}
+
+/** True only when a readable line is found (see lookupLogged). Never throws. */
+export function wasLogged(event: LogEntry["event"], id: string, files: string[] = [olderLogFile(), logFile()]): boolean {
+  return lookupLogged(event, id, files) === "yes";
 }
 
 // ── the switch ──

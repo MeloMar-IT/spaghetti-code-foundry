@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { excusedRefusal, ruleAllows } from "../src/agents/command-allow.js";
-import { analystSet, claudeIsolated, codexSandbox, readOnlyNote, sessionShellNote, sessionToResume } from "../src/agents/run.js";
+import { analystSet, claudeIsolated, codexSandbox, readOnlyNote, sessionShellNote, sessionToResume, withoutAgentTime } from "../src/agents/run.js";
 import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_VARS, needsClaudeSignIn, parseSpec, providerKeyVars, resolveTarget, riskAllows, riskRuleLine, routerRisks, stepRoute, stepRule, toTarget } from "../src/agents/targets.js";
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
 import { envAiTokenVar } from "../src/auth/ai-token.js";
@@ -449,6 +449,26 @@ steps:
     expect(rec.tools?.calls).toBe(1);
     expect(Number.isInteger(rec.tools?.totalMs)).toBe(true);
     expect(rec.contextTokens).toBe(1110);
+  });
+
+  it("keeps the timing of a try only when no try ran before it (#1681)", () => {
+    const timed = { ok: true, output: "", tools: { calls: 1, totalMs: 1, maxMs: 1 }, agentTime: { turns: 2, modelMs: 9, toolMs: 1, calls: 1 } };
+    // a time-out, then the fallback's success: the fallback's figures cover only itself, so they are dropped
+    expect(withoutAgentTime(timed)).not.toHaveProperty("agentTime");
+    expect(withoutAgentTime(timed).tools).toEqual(timed.tools);
+    expect(timed).toHaveProperty("agentTime");
+  });
+
+  it("records where the time of a successful Claude step went, from the stream to the record (#1681)", async () => {
+    const s = await start(`
+name: t
+workspace: inplace
+steps:
+  - {id: a, type: claude, prompt: "TIMED\\nWRITE a.txt x\\nWRITE b.txt y"}
+`, cfg());
+    const t = s.history[0]!.agentTime!;
+    expect(t).toMatchObject({ turns: 2, calls: 2 });
+    expect([t.modelMs, t.toolMs].every((ms) => Number.isSafeInteger(ms) && ms >= 0)).toBe(true);
   });
 
   it("pauses the run on a usage limit when no fallback is left, and resumes where it stopped", async () => {

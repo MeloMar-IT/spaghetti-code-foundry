@@ -208,6 +208,8 @@ describe("did the fix work? (Monitor and Reporter)", () => {
   let runs: Record<string, unknown>;
   let getLog: string[];
   let failGets: number;
+  /** Runs whose run.json can never be read. */
+  let unreadable: Set<string>;
   let logged: string[];
   let failChecks = false;
   let contains: boolean;
@@ -234,6 +236,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
       },
       get: (dir: string) => {
         getLog.push(dir);
+        if (unreadable.has(dir)) throw new Error("run.json cannot be read");
         if (failGets > 0) {
           failGets--;
           throw new Error("run.json cannot be read");
@@ -289,6 +292,7 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     runs = {};
     getLog = [];
     failGets = 0;
+    unreadable = new Set();
     logged = [];
     failChecks = false;
     contains = false;
@@ -465,6 +469,18 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     reads = [];
     await check(4);
     expect(reads).toEqual([]);
+  });
+
+  it("reads the older run for the story's fix commit when the newest stays unreadable (#1667)", async () => {
+    selfRepo = TARGET;
+    restart(0);
+    storyRun("old", `MAIN: ${SHA}`, 1);
+    storyRun("new", `MAIN: ${SHA}`, 2);
+    unreadable = new Set(["new"]);
+    await closedStory();
+    for (const h of [7, 13, 19, 25, 31]) await check(h);
+    expect([getLog.filter((d) => d === "new").length, getLog.filter((d) => d === "old").length]).toEqual([3, 1]);
+    expect(rep().fixCommit).toBe(SHA);
   });
 
   describe("fix commits of earlier stories that an older version dropped (#1616)", () => {

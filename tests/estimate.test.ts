@@ -570,3 +570,94 @@ describe("texts", () => {
     for (const k of ["queued", "dependency"] as const) expect("afterRun" in nextStep(k, base)).toBe(false);
   });
 });
+
+describe("agent visits with timing figures (#1681)", () => {
+  const agentFlow = { name: "f", steps: [{ id: "b", type: "claude", prompt: "p" }] };
+  /** 10 turns of 9 s each and 10 calls of 3 s each, whatever the visit took. */
+  const speed = { turns: 10, modelMs: 90_000, toolMs: 30_000, calls: 10 };
+  const agent = (min: number, extra: object = {}) => run({ flowDef: agentFlow, history: [rec("b", min, { type: "claude", agentTime: speed, ...extra })] });
+  const many = (n: number, min: number, extra: object = {}) => Array.from({ length: n }, () => agent(min, extra));
+  const only = <T>(o: Record<string, T>) => o["b#1"];
+  const judge = (usual: RunSummary[], visit: RunSummary) => stepVisits(visit, buildHistory(usual), 3, 10)[0]!;
+
+  it("keeps the whole time and the speed of each visit", () => {
+    const h = [...buildHistory([agent(2)]).values()][0]!;
+    expect(only(h.work)).toEqual([2 * MIN]);
+    expect(only(h.rates)).toEqual([{ total: 2 * MIN, turn: 9000, call: 3000 }]);
+  });
+
+  it.each([
+    ["a shell record", { type: "shell" }],
+    ["no figures", { agentTime: undefined }],
+    ["no turns", { agentTime: { ...speed, turns: 0 } }],
+    ["a broken time", { agentTime: { ...speed, modelMs: -1 } }],
+    ["a broken count", { agentTime: { ...speed, calls: 1.5 } }],
+    ["network loss", { netLostMs: 1000 }],
+    ["a wait for a lock", { lockWaitMs: 1000 }],
+    ["more than 2 minutes outside the measured session", { durationMs: 4.5 * MIN }],
+  ])("has no speed for a visit with %s", (_why, extra) => {
+    const h = [...buildHistory([agent(2, extra)]).values()][0]!;
+    expect(only(h.work)).toHaveLength(1);
+    expect(only(h.rates)).toBeUndefined();
+  });
+
+  /** 14 minutes of work at the usual speed. */
+  const more = { turns: 70, modelMs: 630_000, toolMs: 210_000, calls: 70 };
+  /** 14 minutes with model turns nine times slower. */
+  const slowModel = { ...speed, modelMs: 810_000 };
+  const noCalls = { turns: 10, modelMs: 90_000, toolMs: 0, calls: 0 };
+
+  it("is not slow when only its work grew, and slow when its turns or its calls did", () => {
+    const usual = many(10, 2);
+    expect(judge(usual, agent(14, { agentTime: more })).slow).toBe(false);
+    expect(judge(usual, agent(14, { agentTime: slowModel })).slow).toBe(true);
+    expect(judge(usual, agent(14, { agentTime: { ...speed, toolMs: 750_000 } })).slow).toBe(true);
+  });
+
+  it("uses the whole visit with fewer than 10 usual speeds", () => {
+    const usual = [...many(9, 2), agent(2, { agentTime: undefined })];
+    expect(judge(usual, agent(14, { agentTime: more })).slow).toBe(true);
+  });
+
+  it("counts a usual visit as slow only when it was long and slower", () => {
+    const usual = [...many(8, 2), agent(14, { agentTime: more }), agent(14, { agentTime: slowModel })];
+    expect(judge(usual, agent(2)).usualSlowShare).toBeCloseTo(0.1);
+  });
+
+  it("uses the whole visit when its tool calls have too few usual ones to compare with", () => {
+    const usual = [...many(5, 2, { agentTime: noCalls }), ...many(5, 2)];
+    // 10 calls of 60 s, twenty times slower than the 3 s of the few usual visits with calls
+    const visit = agent(11.5, { agentTime: { turns: 10, modelMs: 90_000, toolMs: 600_000, calls: 10 } });
+    expect(judge(usual, visit)).toMatchObject({ slow: true, usualSlowShare: 0 });
+    // a visit without calls needs no tool baseline
+    expect(judge(usual, agent(14, { agentTime: { ...more, toolMs: 0, calls: 0, turns: 93, modelMs: 837_000 } })).slow).toBe(false);
+  });
+
+  it("compares the tool time with the usual visits that made calls, not with the zero of the others", () => {
+    const usual = [...many(10, 2, { agentTime: noCalls }), ...many(10, 2)];
+    expect(judge(usual, agent(14, { agentTime: { turns: 93, modelMs: 837_000, toolMs: 1_000, calls: 1 } })).slow).toBe(false);
+    expect(judge(usual, agent(14, { agentTime: { turns: 87, modelMs: 783_000, toolMs: 60_000, calls: 1 } })).slow).toBe(true);
+  });
+
+  it("uses the whole visit when much of it was outside the measured session", () => {
+    // a normal 2-minute session inside a 14-minute visit
+    expect(judge(many(10, 2), agent(14)).slow).toBe(true);
+  });
+
+  it("does not let lock waits raise the usual tool time", () => {
+    // usual visits that waited for a lock inside a tool call: were they counted, 30 s a call would look usual
+    const waited = many(10, 7, { lockWaitMs: 5 * MIN, agentTime: { ...speed, toolMs: 330_000 } });
+    const visit = agent(11.5, { agentTime: { ...speed, toolMs: 600_000 } });
+    expect(judge([...waited, ...many(10, 2)], visit).slow).toBe(true);
+    expect(only([...buildHistory(waited).values()][0]!.rates)).toBeUndefined();
+  });
+
+  it("keeps the 2 minute floor", () => {
+    expect(judge(many(10, 0.5), agent(1.9, { agentTime: { ...speed, modelMs: 900_000 } })).slow).toBe(false);
+  });
+
+  it("judges a visit that lost time to the network by its whole time, without the tools of a failed try", () => {
+    const visit = agent(14, { netLostMs: 8 * MIN, tools: { calls: 40, totalMs: 7 * MIN, maxMs: MIN } });
+    expect(judge(many(10, 2), visit)).toMatchObject({ slow: true, perRunMs: 14 * MIN });
+  });
+});

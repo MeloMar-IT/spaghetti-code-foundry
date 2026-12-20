@@ -4,7 +4,7 @@
  * the data folder; only when all of them checked out does that folder take its place. `dryRun` does the same work and
  * writes nothing. Watchers, schedules and the queue of the new install wait for the owner (import-pause.ts).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync, closeSync, createReadStream, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmdirSync, rmSync, utimesSync, writeSync, existsSync,
 } from "node:fs";
@@ -21,9 +21,10 @@ import { rewriteJsonPaths } from "./home-move.js";
 import { writeImportPause } from "./import-pause.js";
 import { ensureInstall, isInstallId } from "./install.js";
 import { mapPath, plainPath, type PathContext } from "./import-paths.js";
+import { HOLD_FILES, settleCopiedHold } from "./import-sonar-hold.js";
 import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
 import { checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, printable, type Manifest } from "./manifest.js";
-import { MigrateError, upgradeFile } from "./migrators.js";
+import { MigrateError, NewerDataError, upgradeFile } from "./migrators.js";
 import { listFromData } from "./redo-gather.js";
 import { parseRedo, writeRedoList, type RedoEntry } from "./redo-list.js";
 import { groupOf, REDO } from "./selection.js";
@@ -264,6 +265,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
     const runIds = new Set<string>();
     const droppedRepos = new Set<string>();
     const deferred: Pending[] = [];
+    const holdFiles = new Map<string, Pending>();
     let files = 0;
     let bytes = 0;
     let records = new Map<string, Manifest["files"][number]>();
@@ -370,7 +372,8 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
         content = up.bytes;
       } catch (e) {
         if (!(e instanceof MigrateError)) throw e;
-        throw new ImportError(`${shown(path)}: ${e.message}`);
+        // a broken record of the release hold is kept aside below (#1663)
+        if (path !== "sonar-hold.pending.json" || e instanceof NewerDataError) throw new ImportError(`${shown(path)}: ${e.message}`);
       }
 
       const folder = runJsonFolder(path);
@@ -387,6 +390,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       const out = { path, bytes: content, mode: m.mode, mtime: m.mtime };
       // these depend on what the other files turn out to hold
       if (path === "queue.json" || path === "repo-watchers.json") deferred.push(out);
+      else if (HOLD_FILES.has(path)) holdFiles.set(path, out);
       else {
         const data = ctx.source.dataFolder;
         if (!folder && path.endsWith(".json") && !path.includes("/") && !VERBATIM_FILES.includes(path) && data && data !== home) {
@@ -408,6 +412,10 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       }
       emit(f);
     }
+    // the manifest's digest is that of `repos.json` before its paths were rewritten
+    const held = settleCopiedHold(holdFiles, records.get("repos.json")?.sha256, { id: randomUUID(), now });
+    if (held.check) report.check.push(held.check);
+    held.files.forEach((f) => emit(f));
     if (ctx.source.dataFolder && ctx.source.dataFolder !== home) report.change("the data folder", ctx.source.dataFolder, home);
     if (ctx.source.runsDir && mapPath(ctx, ctx.source.runsDir) !== ctx.source.runsDir) report.change("the runs folder", ctx.source.runsDir, join(home, "runs"));
 

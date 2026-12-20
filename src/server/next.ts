@@ -154,6 +154,14 @@ export function replacedRepeats(runs: RepeatRun[]): Set<string> {
   return new Set(runs.filter((r) => r.status === "failed" && (newest.get(repeatKey(r) ?? "") ?? "") > r.startedAt).map((r) => r.runId));
 }
 
+/** Every run for `replacedRepeats`, however old: the slim runs of the whole index (no run file is read) and the runs passed in (they win on the same id). */
+function repeatRuns(ctx: ApiContext, runs: RunSummary[] = []): RepeatRun[] {
+  const all = ctx.scheduler.slimRuns(Infinity);
+  if (!runs.length) return all;
+  const ids = new Set(runs.map((r) => r.runId));
+  return [...runs, ...all.filter((r) => !ids.has(r.runId))];
+}
+
 /** "Is this run's flow retired?", with the "flow file exists" answers (not the results) kept per repository folder and flow name. */
 function retiredCheck(): (run: RunSummary) => boolean {
   const seen = new Map<string, boolean>();
@@ -208,7 +216,7 @@ export function nextFor(ctx: ApiContext, runs?: RunSummary[], forUser = false): 
       const n = newestOf().get(workKey(v.github_repo, v.issue, v.pr, v.ci_run)!);
       superseded = !!n && n.runId !== run.runId && n.startedAt >= run.startedAt;
     } else if (run.status === "failed" && !queued) {
-      superseded = (repeats ??= replacedRepeats(load())).has(run.runId);
+      superseded = (repeats ??= replacedRepeats(repeatRuns(ctx, runs))).has(run.runId);
     }
     const title = tracked.flatMap((t) => t.issues.filter(() => t.watcher.github_repo === v.github_repo)).find((i) => String(i.issue) === v.issue)?.title;
     // The same test as `canAnswer` (api-runs.ts): the answer box is on the user's run page only.

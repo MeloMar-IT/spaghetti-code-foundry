@@ -118,6 +118,17 @@ describe("what the rest of the code knows about Copilot", () => {
     expect(await copilotStatus()).toMatchObject({ loggedIn: true });
   });
 
+  it("shows an unreadable secret store in the status and the readiness, without asking for a new token", async () => {
+    process.env.FACTORY_COPILOT_BIN = program(`readable-${n}`, "echo 1.0.0");
+    setCopilotToken(TOKEN);
+    kc.fail("find");
+    const status = await copilotStatus();
+    expect(status).toMatchObject({ loggedIn: false, detail: expect.stringContaining("secret store could not be read") });
+    const readiness = specReadiness("copilot", config, { setup: { items: [] }, providers: [], copilot: status });
+    expect(readiness).toMatchObject({ state: "signed-out", detail: status.detail });
+    expect(readiness.detail).not.toContain("set-copilot-token");
+  });
+
   it("starts nothing in the provider test without a token", async () => {
     expect((await testSpec("copilot", config)).error).toContain("scf auth set-copilot-token");
     expect(existsSync(started)).toBe(false);

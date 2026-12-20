@@ -6,7 +6,7 @@ import type { RunSummary, StepRecord } from "../src/engine/state.js";
 import type { EvidenceEvent } from "../src/evidence/schema.js";
 import { MEASURE_NAMES, MEASURES, measureRun, readRunEvents, runMeasuresTelemetry } from "../src/monitor/measures.js";
 import { detectorInfo } from "../src/monitor/work-detectors.js";
-import { streamMeter } from "../src/steps/claude.js";
+import { agentTimeOf, streamMeter } from "../src/steps/claude.js";
 import { TelemetryEventSchema, TelemetryMeasuresSchema } from "../src/telemetry/envelope.js";
 
 const T0 = Date.parse("2026-03-10T12:00:00.000Z");
@@ -312,5 +312,50 @@ describe("streamMeter", () => {
     const m = streamMeter({ now: clock(0, 1), onTool: () => { throw new Error("x"); } });
     m.line(use("a"));
     expect(() => m.line(result("a"))).not.toThrow();
+  });
+
+  describe("timing (#1681)", () => {
+    const init = { type: "system", subtype: "init" };
+    const final = { type: "result" };
+    const turn = (messageId: string | undefined, calls: string[] = [], parent?: string) => ({
+      type: "assistant",
+      ...(parent ? { parent_tool_use_id: parent } : {}),
+      message: { ...(messageId ? { id: messageId } : {}), content: calls.map((id) => ({ type: "tool_use", id, name: "Bash" })) },
+    });
+    const timingOf = (lines: unknown[], ...times: number[]) => {
+      const m = streamMeter({ now: clock(...times) });
+      for (const l of lines) m.line(l);
+      return m.end().timing;
+    };
+
+    it("counts two calls of one response as one turn and their overlap once", () => {
+      // start 100, calls at 200 and 250, results at 500 and 700, end 1000
+      expect(timingOf([init, turn("m1", ["a", "b"]), result("a"), result("b"), final], 100, 200, 250, 500, 700, 1000)).toEqual({ turns: 1, calls: 2, busyMs: 500, sessionMs: 900 });
+    });
+
+    it("counts lines with the same message id as one turn", () => {
+      expect(timingOf([init, turn("m1"), turn("m1", ["a"]), result("a"), turn("m2"), final], 0, 10, 30, 50)).toEqual({ turns: 2, calls: 1, busyMs: 20, sessionMs: 50 });
+    });
+
+    it("leaves the responses and calls of a sub-agent out", () => {
+      const lines = [init, turn("m1", ["task"]), turn("s1", ["sub"], "task"), result("sub"), result("task"), final];
+      expect(timingOf(lines, 0, 10, 20, 30, 40, 50)).toEqual({ turns: 1, calls: 1, busyMs: 30, sessionMs: 50 });
+    });
+
+    it.each([
+      ["a call has no result", [init, turn("m1", ["a"]), final]],
+      ["the start line is missing", [turn("m1"), final]],
+      ["the result line is missing", [init, turn("m1")]],
+      ["a response has no message id", [init, turn("m1"), turn(undefined), final]],
+      ["there is no response", [init, final]],
+    ])("gives none when %s", (_why, lines) => {
+      expect(timingOf(lines)).toBeUndefined();
+    });
+
+    it("takes a test-slot wait off the tool time, never below 0", () => {
+      const t = { turns: 2, calls: 1, busyMs: 400, sessionMs: 1000 };
+      expect(agentTimeOf(t, 100)).toEqual({ turns: 2, calls: 1, modelMs: 600, toolMs: 300 });
+      expect(agentTimeOf(t, 900).toolMs).toBe(0);
+    });
   });
 });

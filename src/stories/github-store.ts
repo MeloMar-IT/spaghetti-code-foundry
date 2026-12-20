@@ -3,7 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
-import type { ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
 
@@ -353,6 +353,9 @@ export class GitHubStore implements StoryStore {
   }
   changeState(pr: number, timeoutMs?: number): Promise<ChangeState> {
     return github.pullState(this.repo, pr, timeoutMs);
+  }
+  branchMerged(base: string, head: string, timeoutMs?: number): Promise<BranchMergeState> {
+    return github.branchMerged(this.repo, base, head, timeoutMs);
   }
   /** `--name=value`: a head, base or title that starts with "-" stays a value. The caller's runner starts gh. */
   openChangeWith<R>(o: { head: string; base: string; title: string; body: string; draft?: boolean }, run: GhRunner<R>): Promise<R> {

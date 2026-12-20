@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TIMED_OUT_NOTE } from "../src/agents/run.js";
-import { claudeProviderEnv, isAuthError, isLimitError, type Target } from "../src/agents/targets.js";
+import { claudeProviderEnv, isAuthError, isLimitError, isTransientError, type Target } from "../src/agents/targets.js";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow, type RunSummary } from "../src/engine/runner.js";
 import { liveLogFile } from "../src/engine/state.js";
@@ -155,6 +155,27 @@ describe("runCopilot", () => {
     process.env.COPILOT_GITHUB_TOKEN = STRAY;
     const r = await call("SAY hi");
     expect(r.error).toContain("GitHub Copilot is not signed in");
+    expect(r.error).toContain("scf auth set-copilot-token");
+    expect(isAuthError(r.error, r.output)).toBe(true);
+    expect(existsSync(started)).toBe(false);
+  });
+
+  it("says that the secret store could not be read, not that there is no token", async () => {
+    signIn();
+    kc.fail("find");
+    const r = await call("SAY hi");
+    expect(r).toMatchObject({ ok: false, noResult: true });
+    expect(r.error).toContain("secret store could not be read");
+    expect(r.error).not.toContain("there is no stored Copilot token");
+    expect([isAuthError, isTransientError, isLimitError].map((is) => is(r.error, r.output))).toEqual([false, false, false]);
+    expect(existsSync(started)).toBe(false);
+  });
+
+  it("says that a stored token is not valid, and waits as signed out", async () => {
+    signIn();
+    writeFileSync(kc.file, JSON.stringify(Object.fromEntries(Object.keys(kc.items()).map((k) => [k, "short"]))));
+    const r = await call("SAY hi");
+    expect(r.error).toContain("is not valid");
     expect(r.error).toContain("scf auth set-copilot-token");
     expect(isAuthError(r.error, r.output)).toBe(true);
     expect(existsSync(started)).toBe(false);
