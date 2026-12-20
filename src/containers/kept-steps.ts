@@ -10,7 +10,7 @@ import type { ContainerClient } from "./run-steps.js";
 
 const REQUEST_ID_RE = /^[0-9a-f]{32}$/;
 const MAX_STEP_ID = 200;
-const MAX_PLACE = 64;
+const PLACE_RE = /^[a-z][\w-]*$/; // the key rule of ConfigSchema.providers (src/config.ts)
 /** How long the questions to the container service are retried on resume, and the pause between two tries. */
 const WINDOW_MS = 30_000;
 const TRY_MS = 2000;
@@ -23,7 +23,7 @@ export function validKeptStep(x: unknown): x is KeptContainerStep {
   if (typeof x !== "object" || x === null || Array.isArray(x)) return false;
   const r = x as Record<string, unknown>;
   const bytes = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  const place = r.place === undefined || (typeof r.place === "string" && r.place.length > 0 && r.place.length <= MAX_PLACE);
+  const place = r.place === undefined || (typeof r.place === "string" && PLACE_RE.test(r.place));
   return typeof r.requestId === "string" && REQUEST_ID_RE.test(r.requestId) && typeof r.stepId === "string" && r.stepId.length > 0 && r.stepId.length <= MAX_STEP_ID && bytes(r.stdoutBytes) && bytes(r.stderrBytes) && place;
 }
 
@@ -165,4 +165,20 @@ export async function keptStepGone(
   } while (Date.now() < until);
   // no confirmed answer: the container may still run the step, so it is not removed and the step is not run again
   return { why: unsure, unknown: true };
+}
+
+/**
+ * Whether a kept step needs no model any more: it finished in its run container, or the container is gone. Only a confirmed
+ * answer counts; a refused or failed question means "not ended", so the place stays taken (#1657 review). Never throws.
+ */
+export async function keptStepEnded(client: ContainerClient, runId: string, kept: KeptContainerStep): Promise<boolean> {
+  try {
+    const s = await client.request({ op: "status", runId });
+    if (!s.ok) return false;
+    if (s.state !== "running") return true;
+    const r = await client.request({ op: "step", runId, stepId: kept.requestId });
+    return r.ok && r.step?.state === "finished";
+  } catch {
+    return false;
+  }
 }

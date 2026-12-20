@@ -9,6 +9,7 @@ import { markRunInterrupted, recoverHeldRunCopies, recoverHeldRunCopy } from "..
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
+import { Scheduler } from "../src/queue/scheduler.js";
 
 type Fault = "copy-write" | "copy-flush" | "folder-flush" | "run-write" | "run-flush" | "rundir-flush";
 const disk = vi.hoisted(() => ({ fault: undefined as string | undefined, fds: new Map<number, string>(), log: [] as string[] }));
@@ -246,6 +247,23 @@ describe("restoring", () => {
 });
 
 describe("resume after a cut-off write", () => {
+  it("is put back when a resume is queued, before the scheduler reads the run (#1657)", () => {
+    const stored = JSON.stringify({ runId: "r1", repo: "/nowhere", workspace: "default", vars: {} });
+    const runsDir = join(root, "runs");
+    writeFileSync(file, stored.slice(0, 20));
+    pending(stored, stored);
+    vi.stubEnv("FACTORY_HOME", data);
+    const scheduler = new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) });
+    try {
+      scheduler.drain(); // nothing starts
+      scheduler.submit({ kind: "resume", runId: "r1" });
+      expect(text()).toBe(stored);
+    } finally {
+      scheduler.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([
     ["damaged", () => {}],
     ["missing", (f: string) => rmSync(f)],
