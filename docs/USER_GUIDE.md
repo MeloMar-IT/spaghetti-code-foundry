@@ -5226,6 +5226,10 @@ Anyone who can put the build label on an issue can add this heading, the same as
   the tests failed before any change, lists the failing tests that are not named, and the log shows
   the rest. Add them to the heading and resume the run; a resume reads the issue again.
 - **No test is named:** the run stops and lists the failing tests.
+- **The record cannot be saved** (a full disk, for example): the failing tests are still printed in the run log. The
+  run log then says `stop record: not saved (<code>)` or `verdict file: not saved (<code>)`. The record and the
+  verdict file are written to a temporary file first and renamed into place, so a reader never sees a half-written
+  file. A stop whose record is not saved does not count toward a red branch (#1654).
 - **The tests pass before the change:** the run goes on as always. If the issue names tests, the
   report says that they already pass.
 

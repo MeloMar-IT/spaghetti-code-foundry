@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -66,6 +66,48 @@ describe("baseline-tests: the base branch facts", () => {
     report(["c"]); // an untracked report file is a change
     runWith(facts, "red", marker, runDir);
     expect(stop().clean).toBe(false);
+  });
+
+  const tmpFiles = () => readdirSync(runDir).filter((f) => f.endsWith(".tmp"));
+
+  it("leaves no temporary file", () => {
+    report(["c"]);
+    body("no names");
+    expect(runWith(facts, "red", marker, runDir).status).toBe(1);
+    expect(stop().failing).toEqual(["a.B.c"]);
+    expect(tmpFiles()).toEqual([]);
+  });
+
+  it("reports a stop record that cannot be saved and keeps the failures in the output", () => {
+    mkdirSync(join(runDir, "baseline-stop.json")); // the rename onto a folder fails
+    report(["c", "d"]);
+    body("no names");
+    const r = runWith(facts, "red", marker, runDir);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("BASELINE: stopped — the issue names no failing tests to fix");
+    expect(r.stdout).toContain("  - a.B.c\n  - a.B.d");
+    expect(r.stdout).toMatch(/stop record: not saved \([A-Z]+\)/);
+    expect(r.stdout).not.toContain(".tmp");
+    expect(r.stderr).not.toContain("Error"); // no uncaught error (git may say the folder is no repository)
+    expect(readFileSync(join(runDir, "baseline-verdict.txt"), "utf8")).toContain("a.B.c");
+    expect(tmpFiles()).toEqual([]);
+    expect(isKnownRedStop(asHistory(r.stdout))).toBe(false);
+  });
+
+  it.each(["red", "known-red"])("%s: still stops and prints the failures when neither file can be saved", (mode) => {
+    mkdirSync(join(runDir, "baseline-stop.json"));
+    mkdirSync(join(runDir, "baseline-verdict.txt"));
+    report(["c"]);
+    body("no names");
+    const env = { ...facts, FACTORY_RED_BASE: JSON.stringify({ branch: "develop", commit: SHA, failing: ["a.B.c"] }) };
+    const r = runWith(env, ...(mode === "red" ? [mode, marker, runDir] : [mode, runDir]));
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("  - a.B.c");
+    expect(r.stdout).toMatch(/stop record: not saved \([A-Z]+\)/);
+    expect(r.stdout).toMatch(/verdict file: not saved \([A-Z]+\)/);
+    expect(r.stdout).not.toContain(tmp);
+    expect(r.stderr).not.toContain("Error"); // no uncaught error (git may say the folder is no repository)
+    expect(tmpFiles()).toEqual([]);
   });
 
   it("writes no stop file when the run goes on", () => {
