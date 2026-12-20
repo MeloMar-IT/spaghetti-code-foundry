@@ -3966,9 +3966,19 @@ that a token is stored.
 - *A time limit, a stop or a usage limit* ends the run as it does for the other agents. How Copilot reports a
   usage limit is not yet confirmed on the real CLI, so check the first one you meet.
 - *A resumed session is gone.* The step fails with the reason and starts no new session.
+- *GitHub Copilot steps cannot run with Bash rules in allowed_tools.* The step is refused before it starts,
+  and the message says why. Remove the Bash rules, or run the step on Claude or Codex, which hold the rules.
+  The same applies to `allow_commands`.
+- *`⚠ blocked: shell: …` or `⚠ failed or refused: …` in the log.* Copilot tried a tool the step does not have
+  (a shell command, or a file write in a reviewer step). A command that ran and failed is not called blocked.
 
 A Copilot step is refused before it starts in a user's or team's run, in a run container, with `repo_ops`,
-and with `sandbox: true`. Copilot runs no shell commands and no MCP tools of its own.
+and with `sandbox: true`. Copilot runs no shell commands and no MCP tools of its own. Its settings are its
+own: a `COPILOT_*` setting in a flow or on the server is ignored, and the log names what was ignored.
+
+The token stays in the step's own `copilot-home` folder. Before and after each call the folder is checked for
+the token; a file that holds it is deleted and the log warns with its name. If the folder cannot be checked
+(for example a full disk or too many files), the step fails.
 
 **Training.** On individual GitHub plans, GitHub may use the inputs and outputs of Copilot to train its
 models unless you opt out in your account settings. Check that setting before you store the token.

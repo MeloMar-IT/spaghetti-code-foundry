@@ -118,13 +118,29 @@ export function sessionRecords(stepId: string, scope: Pick<Scope, "ctx" | "prefi
 /** The folder of a run that holds Copilot's settings and sessions. */
 export const COPILOT_HOME_DIR = "copilot-home";
 
-/** Why a Copilot step cannot start in this run; undefined when it may. Copilot is not held safely in these yet. */
+/** The shell rules of a step: its own `allowed_tools`, else the flow's defaults. */
+export function stepShellRules(step: Pick<ClaudeStep, "allowed_tools">, defaults: { allowed_tools?: string[] }): string[] {
+  return (step.allowed_tools ?? defaults.allowed_tools ?? []).filter((rule) => {
+    const text = rule.trim();
+    return text === "Bash" || text.startsWith("Bash(");
+  });
+}
+
+/**
+ * Why a Copilot step cannot start; undefined when it may. Copilot is not held safely in these runs yet, and it runs no
+ * shell commands, so a step that asks for them does not start. The text never quotes a rule: a word in it could look
+ * like a usage limit.
+ */
 export function copilotRefusal(step: ClaudeStep, scope: Pick<Scope, "flow">, engine: Pick<Engine, "summary" | "container" | "config">): string | undefined {
   const refused = (where: string) => `GitHub Copilot steps cannot run ${where} yet`;
   if (shortEnvRun(engine.summary.owner, engine.summary.workspace)) return refused("in a user's or a team's run");
   if (engine.container) return refused("in a run container");
   if (stepRepoOps(step)) return refused("with repo_ops");
   if (agentSandboxed(step, scope, engine)) return refused("with the agent's own sandbox (sandbox)");
+  const noShell = "GitHub Copilot runs no shell commands, so they cannot be held to the step's rules — run the step on Claude or Codex";
+  if (step.allow_commands?.length) return `${refused("with allow_commands")}: ${noShell}, or remove allow_commands`;
+  const shell = stepShellRules(step, scope.flow.defaults);
+  if (shell.length) return `${refused(`with Bash rules in allowed_tools (${shell.length})`)}: ${noShell}, or remove the Bash rules`;
   return undefined;
 }
 
@@ -450,6 +466,7 @@ async function runCopilotWith(t: Target, step: ClaudeStep, scope: Scope, engine:
     onProgress: (m) => engine.log(`    · ${m}`),
   });
   for (const d of r.denied ?? []) engine.log(`    ⚠ blocked: ${d}`);
+  for (const f of r.failed ?? []) engine.log(`    ⚠ failed or refused: ${f}`);
   if (r.premiumRequests !== undefined) engine.log(`    · GitHub Copilot premium requests: ${r.premiumRequests}`);
   // only time-out recovery may replace a lost session (see agentTries); every other resume ends here
   const gone = resumeId !== undefined && copilotSessionGone(resumeId, r.error);
