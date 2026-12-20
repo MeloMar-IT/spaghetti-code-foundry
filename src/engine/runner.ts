@@ -70,10 +70,10 @@ import { sweepHeldRun } from "./held-run.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
-import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, type HealedBy } from "../monitor/healing.js";
+import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
 import { releaseReservedPlace, reserveKeptPlace } from "../agents/model-places.js";
-import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
+import { lockRoot, markRunning, recoverRunBeforeRead,restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
@@ -287,7 +287,8 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const aiAccounts = aiAccountIdsOf(owner);
   const startedAt = new Date().toISOString();
   // a new run of a story goes on with the open failure of an earlier one (#1568)
-  const healing = opts.localTest || opts.evalRun ? undefined : healingForNewRun(opts.runsDir, { flow: flow.name, githubRepo: vars.github_repo, issue: vars.issue }, { at: startedAt, by: opts.envRestarts ? "rule" : "owner" });
+  const story = { flow: flow.name, githubRepo: vars.github_repo, issue: vars.issue };
+  const healing = opts.localTest || opts.evalRun || !storyKeyOf(story) ? undefined : await healingForNewRun(opts.runsDir, story, { at: startedAt, by: opts.envRestarts ? "rule" : "owner" });
   const summary: RunSummary = {
     runId,
     ...(healing ? { healing } : {}),
@@ -448,6 +449,7 @@ async function promotionRefused(summary: RunSummary, opts: RunOptions, config: C
 export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
+  recoverRunBeforeRead(opts.runsDir, opts.runId);
   const found = loadRun(opts.runsDir, opts.runId);
   if (!found) throw new Error(`run ${opts.runId} not found`);
   if (isInRunsArchive(opts.runsDir, opts.runId)) throw new Error(RUN_IN_ARCHIVE);
@@ -495,6 +497,9 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   const from = opts.from ?? summary.state.next ?? (containerServiceFailed(summary) ? dependencyResumePoint(summary) : undefined);
   if (!from) throw new Error("nothing to resume");
   if (!summary.flowDef.steps.some((s) => s.id === from)) throw new Error(`unknown step "${from}"`);
+  // read here: from the count of the time limits to the claim of the start below, nothing may wait
+  const healingAt = new Date().toISOString();
+  const beforeHeal = await healingBeforeResume(opts.runsDir, summary, healingAt);
   // With no checkout left, the run goes back to the step that clones: later steps need the files. Only for the usual resume.
   const cloneFrom = restored && !opts.from && !opts.decision && summary.flowDef.workspace === "empty" ? cloneStepBefore(summary.flowDef.steps, from) : undefined;
   if (restored) delete summary.workspaceRemovedAt;
@@ -521,7 +526,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   // before it saved the interruption (status "running", no driver); a malformed record is ignored (#1467)
   if (!(restartInterrupted(summary) || summary.status === "running") || !validKeptStep(summary.containerStep)) delete summary.containerStep;
   // going on after a planned pause is not a repair (#1568); a status "running" means the process died, which is one
-  if (!keepVisits || summary.status === "running") recordResume(opts, summary); // before the status below replaces the stored one
+  if (!keepVisits || summary.status === "running") recordResume(opts, summary, beforeHeal, healingAt); // before the status below replaces the stored one
   Object.assign(summary, { status: "running" as RunStatus, reason: undefined, failureNote: undefined, finishedAt: undefined, archivedAt: undefined, archivedBy: undefined, parkedAt: undefined, resumes: (summary.resumes ?? 0) + 1, ...(opts.envRestart ? { envRestarts: (summary.envRestarts ?? 0) + 1 } : {}), ...(opts.dependencyRetry ? { dependencyRetriedAt: new Date().toISOString() } : {}), resumeLog: [...(summary.resumeLog ?? []), { at: new Date().toISOString(), from }].slice(-50) });
   summary.pid = process.pid;
   summary.stepStartedAt = undefined; // an old step time must not show on the resumed run
@@ -561,9 +566,8 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
 }
 
 /** The healing record of a resume (#1568): an interruption nobody saved yet, then who started the run again. Saved with the resumed run. */
-function recordResume(opts: ResumeOptions, summary: RunSummary): void {
-  const at = new Date().toISOString();
-  let healing = healingBeforeResume(opts.runsDir, summary, at);
+function recordResume(opts: ResumeOptions, summary: RunSummary, before: RunHealing | undefined, at: string): void {
+  let healing = before;
   if (summary.status === "running") healing = noteFailure(healing, { cause: "interrupted", at: runUpdatedAt(summary.runDir) ?? at, runId: summary.runId });
   healing = noteStart(healing, { at, by: healerOfResume({ decision: !!opts.decision, healer: opts.healer, envRestart: !!opts.envRestart || !!opts.dependencyRetry, person: isPersonActor(opts.actor) }) });
   if (healing) summary.healing = healing;
@@ -1527,12 +1531,12 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
         engine.save();
         continue;
       }
-      return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" failed${res.error ? `: ${res.error}` : ""}`, ...here(), failedStep: identity, ...(res.envFailed ? { envFailed: true } : {}) };
+      return { outcome: "failed", reason: `step "${scope.prefix}${step.id}" failed${res.error ? `: ${res.error}` : ""}`, ...here(), failedStep: identity, ...(res.envFailed ? { envFailed: true } : {}), ...(res.problem ? { problem: res.problem } : {}) };
     }
     if (target === "stop") {
       if (top) summary.state.next = resumePoint(step, scope, engine);
       // a failed step that its own `on_failure: stop` ends is a failure in the record; a planned stop (the step succeeded) is not (#1568)
-      const failure = res.ok ? undefined : failureOf({ outcome: "failed", ...(res.envFailed ? { envFailed: true } : {}), failedStep: identity }, false);
+      const failure = res.ok ? undefined : res.problem ?? failureOf({ outcome: "failed", ...(res.envFailed ? { envFailed: true } : {}), failedStep: identity }, false);
       return { outcome: "stopped", reason: `stopped at step "${scope.prefix}${step.id}" — needs attention`, ...here(), ...(failure ? { problem: failure } : {}) };
     }
     idx = target === "next" ? sequential(idx + 1) : indexOf.get(target)!;

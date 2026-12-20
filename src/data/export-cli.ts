@@ -6,6 +6,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { UserIo } from "../auth/cli.js";
+import { recoverHeldRunCopies, unrestoredText } from "../engine/running.js";
 import { claimHomeWrite } from "../home.js";
 import { table } from "../remote/render.js";
 import { loadSession, sessionFile } from "../remote/session.js";
@@ -299,6 +300,9 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
   try {
     // the Foundry may have started work during the questions: whether state is taken is decided again, right before writing
     const before = selectedSize(choices, selection).stateIncluded;
+    // a run record that a cut-off write left damaged is restored before it is read (#1653)
+    const { failed } = recoverHeldRunCopies(o.home);
+    if (failed.length > 0) throw new BundleError(unrestoredText(failed));
     const found = await drainState(o.home, { runsDir: o.runsDir });
     // during a hold queued jobs are held, not running: only running and unreadable runs count
     const state = held ? { ...found, drained: !found.unknown && found.running === 0 } : found;

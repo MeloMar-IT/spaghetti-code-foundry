@@ -344,7 +344,9 @@ function healingSection(m) {
     month?.failed ? h("h3", {}, "What needed you (last 30 days)") : null,
     month?.failed ? needed() : null,
     healing.unrecorded ? note(`${healing.unrecorded} failed runs from older versions have no record and are not counted.`) : null,
-    healing.unreadable ? h("p", { class: "status bad" }, `${healing.unreadable} run records cannot be read: the figures are incomplete.`) : null);
+    healing.unreadable ? h("p", { class: "status bad" }, `${healing.unreadable} run records cannot be read: the figures are incomplete.`) : null,
+    healing.incompatible ? h("p", { class: "status bad" }, `${healing.incompatible} ${healing.incompatible === 1 ? "run was" : "runs were"} finished by an older version: the figures are incomplete.`) : null,
+    healing.stillReading ? h("p", { class: "status bad" }, "The run history is still being read: the figures are incomplete. Reload in a moment.") : null);
 }
 
 // The newest reload wins: an older answer that arrives later is dropped.
