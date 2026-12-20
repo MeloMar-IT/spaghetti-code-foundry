@@ -1,5 +1,5 @@
 // The healing history (#1653): read in batches without blocking, runs an older version finished, and sub-flow causes.
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -145,6 +145,26 @@ describe("reading the history", () => {
     await vi.waitFor(() => expect(pendingReads(runsDir)).toBe(0));
     put(runsDir, recent("a"));
     expect((await healingHistory(runsDir, [], now())).runs.map((r) => r.runId)).toEqual(["a"]);
+  });
+
+  it("saves a new run before it reads the history, so it can be looked up at once (#1666)", async () => {
+    const earlier = recent("a");
+    put(runsDir, earlier);
+    const repo = join(tmp, "repo");
+    mkdirSync(repo);
+    const flow = parseFlow('name: go\nworkspace: inplace\nsteps:\n  - {id: x, type: shell, run: "true"}');
+    const config = ConfigSchema.parse({ isolate_agents: false, protected_branches: [] });
+    const held = hold(runsDir);
+    const going = runFlow(flow, { task: "t", repo, runsDir, runId: "new", config, vars: { github_repo: story.githubRepo, issue: story.issue } });
+    try {
+      await held.entered;
+      const saved = JSON.parse(readFileSync(join(runsDir, "new", "run.json"), "utf8")) as RunSummary;
+      // what a process that stops here leaves: a start the figures link later
+      expect(saved.healing).toMatchObject({ cases: [], unlinked: { starts: [{ by: "owner" }] } });
+    } finally {
+      held.release();
+    }
+    expect((await going).healing!.cases).toMatchObject([{ id: (earlier.healing as RunHealing).cases[0]!.id }]);
   });
 
   it.each(["runs", "workspaces"])("reads the runs of a new run inside the deadline, also when the listing of %s is held (#1666)", async (where) => {

@@ -359,16 +359,18 @@ function listed(runsDir: string, now: Date, o: HistoryOptions): Promise<HealingH
 
 /**
  * The record a new run of a story starts with, when an earlier run of it left a case open. When none is seen but not all of
- * the history is known, the run keeps its starts as unlinked, for the figures to link later. Never rejects.
+ * the history is known, the run keeps its starts as unlinked, for the figures to link later. `run.runId` is the new run
+ * itself when it is saved already: it is not part of its own history. Never rejects.
  */
-export async function healingForNewRun(runsDir: string, run: { flow: string; githubRepo?: string; issue?: string }, start: { at: string; by: HealedBy }, o: HistoryOptions = {}): Promise<RunHealing | undefined> {
+export async function healingForNewRun(runsDir: string, run: { flow: string; githubRepo?: string; issue?: string; runId?: string }, start: { at: string; by: HealedBy }, o: HistoryOptions = {}): Promise<RunHealing | undefined> {
   const story = storyKeyOf(run);
   if (!story) return undefined;
   const unlinked: RunHealing = { cases: [], unlinked: { starts: [start] } };
   try {
     const history = await listed(runsDir, new Date(start.at), o);
-    const incomplete = history.unreadable > 0 || history.stillReading || history.runs.some((r) => storyKeyOf(r) === story && finishedByOlderVersion(r));
-    return inheritedHealing(history.runs, story, start) ?? (incomplete ? unlinked : undefined);
+    const runs = history.runs.filter((r) => r.runId !== run.runId);
+    const incomplete = history.unreadable > 0 || history.stillReading || runs.some((r) => storyKeyOf(r) === story && finishedByOlderVersion(r));
+    return inheritedHealing(runs, story, start) ?? (incomplete ? unlinked : undefined);
   } catch {
     return unlinked;
   }
