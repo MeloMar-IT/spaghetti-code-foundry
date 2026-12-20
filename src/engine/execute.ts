@@ -32,7 +32,7 @@ import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord }
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
-import { lockRoot } from "./running.js";
+import { lockRoot, type RestartPauseIntent } from "./running.js";
 import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
@@ -93,6 +93,8 @@ export interface LoopResult {
   envFailed?: boolean;
   /** The problem that stopped or ended the loop, for the run's healing record (#1568). Absent: a planned stop, or no problem. */
   problem?: HealingProblem;
+  /** The loop ended for a waiting restart before a step (#1588): a planned pause, not a failure. */
+  paused?: boolean;
 }
 
 export interface Engine {
@@ -121,6 +123,10 @@ export interface Engine {
   signal?: AbortSignal;
   /** Asked before each top-level step: a non-empty answer stops the run there with that reason (the step runs on resume). */
   stopBefore?: (stepId: string) => string | undefined;
+  /** Called after `stopBefore` answered RESTART_PAUSE and run.json is saved: queues the resume. False: not saved, do not pause. */
+  savePause?: (intent: RestartPauseIntent) => boolean;
+  /** Called when the pause was queued but run.json could not be written: takes the queued pause back. False: it is still queued. */
+  dropPause?: () => boolean;
   /**
    * The spending limit of the issue and the plugin checks (#786), asked before every step, also those inside a parallel step
    * and a sub-flow. A string stops the run there with that reason.

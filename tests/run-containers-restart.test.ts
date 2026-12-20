@@ -25,7 +25,7 @@ import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } 
 import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { engineHooksDir } from "../src/engine/guards.js";
 import { RunPolicy } from "../src/engine/policy-hooks.js";
-import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE } from "../src/engine/running.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
@@ -677,6 +677,17 @@ describe("a resume that cannot pick up the kept step (#1618)", () => {
     expect(liveLog()).toContain('could not be picked up (stopped for the test)');
     expect(stepExecs).toHaveLength(1);
     await expectPickedUp(client);
+  });
+
+  it("does not pause before the kept step for a waiting restart: it is picked up first (#1588)", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    release();
+    const done = await resume(client, { stopBefore: () => RESTART_PAUSE });
+    expect(done.history.map((h) => h.id)).toEqual(["wait", "wait"]);
+    expect(done.pausedForUpdate).toBeUndefined();
+    expect(stepExecs).toHaveLength(1);
+    expect(liveLog()).not.toContain('paused before "wait"');
   });
 
   it("keeps the else switch of a step whose pickup failed, and does not count the switch again on the next pickup", async () => {

@@ -10,6 +10,8 @@ export interface WordFacts {
   person?: boolean;
   /** Label of the schedule watcher's release, e.g. "17:00" (a release without a pull request). */
   releaseAt?: string;
+  /** `cancelled` / `restart`: a waiting restart paused the run before its next step. */
+  paused?: boolean;
   /** Issue numbers a dependency waits for; "owner/name#12" for an issue of another repository. */
   blockers?: (number | string)[];
   /** `dependency`: issues it waits for that were closed as not planned ("owner/name#12"). */
@@ -59,6 +61,10 @@ interface Words {
 
 const list = (f: WordFacts) => (f.blockers?.length ? f.blockers.map((n) => (typeof n === "number" ? `#${n}` : n)).join(", ") : "another story");
 const scheduled = (f: WordFacts) => !!f.releaseAt;
+
+// a run that a waiting restart paused has these words, as a cancelled run and as its queued resume (#1588)
+const PAUSED_STATUS = "paused for an update";
+const PAUSED_HELP = "The Foundry paused the run before its next step to install an update or to restart. Nothing to do — it goes on with that step by itself after the restart.";
 
 /**
  * The words the Foundry uses. Every help text is exactly two sentences: what it means, then what
@@ -182,8 +188,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   running: { status: "working", help: "The Foundry is working on it right now. Nothing to do — you can follow it on the run page." },
   interrupted: { status: "interrupted", help: "The run was cut off, for example by a restart of the server. A watched issue, and a chore, CI, pull request, release-build or pre-check run that a watcher started, resumes by itself at the next check; any other run you resume on its page." },
   cancelled: {
-    status: (f) => (f.ended ? "cancelled — nothing to do" : f.restart ? "stopped for an update or a restart" : "cancelled"),
-    help: (f) => (f.restart
+    status: (f) => (f.ended ? "cancelled — nothing to do" : f.paused ? PAUSED_STATUS : f.restart ? "stopped for an update or a restart" : "cancelled"),
+    help: (f) => (f.paused
+      ? PAUSED_HELP
+      : f.restart
       ? "The Foundry stopped the run to install an update or to restart. A watched issue goes on by itself after the restart, any other run you resume on its page if it did not go on."
       : f.ended
       ? "Someone cancelled the run while it was stopped, so nothing continues it. Nothing to do — resume it on its page if you still want the work."
@@ -222,7 +230,10 @@ const GLOSSARY: Record<NextKind, Words> = {
   closed_elsewhere: { status: "closed on GitHub, run still busy", help: "The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted." },
   issue_closed: { status: "issue closed", help: "The issue is closed on GitHub, so nothing is left to do for this run. Reopen the issue if you still want the work." },
   chore_late: { status: "schedule run late", help: "A daily schedule run such as the release has not started an hour after its time. The line says why, and it goes away when the run starts; a run that only waits for another schedule run that is working is listed after 6 hours." },
-  restart: { status: "restarting soon", help: "The server waits to restart and starts nothing new until then. Nothing to do — it restarts when the active runs are done." },
+  restart: {
+    status: (f) => (f.paused ? PAUSED_STATUS : "restarting soon"),
+    help: (f) => (f.paused ? PAUSED_HELP : "The server waits to restart and starts nothing new until then. Nothing to do — it restarts when the active runs are done."),
+  },
   superseded: { status: "replaced by a newer run", help: "A newer run took over the same work. Nothing to do with this run." },
   done: { status: "done", help: "The work is finished. Nothing to do." },
 };
