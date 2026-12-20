@@ -655,7 +655,7 @@ export class Monitor {
    * Finds the fix commit of the stories that wait for the update: the newest succeeded run that built the story and printed
    * one. At most one run is read per story and check. A story is `pending` while a run that might hold the commit is left,
    * so a restart does not start its clock too early. A run that could not be read in its first tries no longer holds the
-   * clock back, but is read again after a cooldown (see FixRunReads).
+   * clock back, but is read again after a cooldown, after the story's runs that still have tries (see FixRunReads, #1667).
    */
   private async fixCommits(findings: Finding[], storyRuns: RunBrief[], target: string, now: Date, waitDays: number): Promise<{ findings: Finding[]; pending: Set<string> }> {
     const pending = new Set<string>();
@@ -667,17 +667,17 @@ export class Monitor {
       out.push(f);
       if (!m || m.repo.toLowerCase() !== target.toLowerCase() || !m.closedAt || m.muted || m.clockAt || m.fixCommit) continue;
       if (now.getTime() - Date.parse(m.closedAt) >= waitDays * 24 * HOUR) continue; // the wait is over: the clock starts anyway
-      const left = fixRunsOf(m, storyRuns).filter((b) => this.reads.readable(b.dirName, nowMs));
+      const left = this.reads.toRead(fixRunsOf(m, storyRuns).map((b) => b.dirName), nowMs);
       const first = left[0];
       if (!first) continue;
       if (loads > 0 && loads % YIELD_EVERY === 0) await new Promise<void>((r) => setImmediate(r));
       loads++;
-      const commit = this.loadFixCommit(first.dirName, nowMs);
+      const commit = this.loadFixCommit(first, nowMs);
       if (commit) {
         out[out.length - 1] = { ...f, report: { ...m, fixCommit: commit } };
         continue;
       }
-      if (left.some((b) => this.reads.undecided(b.dirName))) pending.add(f.fingerprint);
+      if (left.some((d) => this.reads.undecided(d))) pending.add(f.fingerprint);
     }
     const recovered = await this.earlierCommits(out, storyRuns, target, nowMs);
     return { findings: await this.withChangedFiles(recovered, target, nowMs), pending };
@@ -691,14 +691,14 @@ export class Monitor {
   /**
    * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616) from the runs that built them. One run per
    * story and check, also when findings share the story, and at most EARLIER_COMMIT_READS runs per check: the stories never
-   * tried or tried longest ago first, so none starves (#1642). A run that waits out its cooldown is passed over for the next
-   * older one.
+   * tried or tried longest ago first, so none starves (#1642). A run that waits out its cooldown is passed over, and a run
+   * whose tries ran out goes after the story's runs not tried yet (#1667).
    */
   private earlierCommits(findings: Finding[], storyRuns: RunBrief[], target: string, nowMs: number): Promise<Finding[]> {
     return recoverEarlierCommits(
       findings,
       target,
-      (e) => fixRunsOf(e, storyRuns).filter((b) => this.reads.readable(b.dirName, nowMs)).map((b) => b.dirName),
+      (e) => this.reads.toRead(fixRunsOf(e, storyRuns).map((b) => b.dirName), nowMs),
       (dirName) => this.loadFixCommit(dirName, nowMs),
       {
         limit: EARLIER_COMMIT_READS,
