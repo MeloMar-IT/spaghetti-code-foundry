@@ -8,7 +8,7 @@ import { checkFields, commentLines, foundryIds, jsonText, pickFields, plainText,
 import { type FileStory, type FileStoryState, formatStoryFile, GITHUB_REPO_RE, GO_STATE, highestCommentId, nextCommentId, storyFileName, withCommentIds } from "./story-file.js";
 import { commitStory, type StoryChange } from "./story-commit.js";
 import { pidAlive, type StoryLockOptions, withStoryLock, withStoryLockSync } from "./story-lock.js";
-import type { StoryFileCopy, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, StoryFileCopy, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 import type { CheckRun } from "../delivery/handoff.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
@@ -547,6 +547,7 @@ export class LocalStore implements StoryStore {
   // pull requests: a local project has none
   async findChange(_branch: string): Promise<ChangeRef | undefined> { return noChanges(); }
   async changeState(_pr: number): Promise<ChangeState> { return noChanges(); }
+  async branchMerged(_base: string, _head: string): Promise<BranchMergeState> { return noChanges(); }
   async openChange(_o: { head: string; base?: string; title: string; body: string; draft?: boolean }): Promise<string> { return noChanges(); }
   async openChangeWith<R>(_o: { head: string; base: string; title: string; body: string; draft?: boolean }, _run: GhRunner<R>): Promise<R> { return noChanges(); }
   async updateChange(_pr: ChangeId, _o: { title?: string; body: string }): Promise<void> { return noChanges(); }
