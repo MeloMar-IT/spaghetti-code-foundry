@@ -108,8 +108,8 @@ describe("the pure functions", () => {
     expect(commitIdentity(ConfigSchema.parse({}), undefined)).toBeUndefined();
   });
 
-  it("tokenVarNames: the four, the bot's own and the twin prefix", () => {
-    expect(tokenVarNames(ConfigSchema.parse({}))).toEqual(["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]);
+  it("tokenVarNames: the GitHub and Copilot tokens, the bot's own and the twin prefix", () => {
+    expect(tokenVarNames(ConfigSchema.parse({}))).toEqual(["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "COPILOT_GITHUB_TOKEN"]);
     expect(tokenVarNames(ConfigSchema.parse({ bot: { gh_token_env: "X" } }))).toContain("X");
     expect(tokenVarNames(ConfigSchema.parse({ bot: { gh_token_env: "FACTORY_X" } }))).toEqual(expect.arrayContaining(["FACTORY_X", "SCF_X"]));
     expect(tokenVarNames(ConfigSchema.parse({ bot: { gh_token_env: "SCF_X" } }))).toEqual(expect.arrayContaining(["SCF_X", "FACTORY_X"]));

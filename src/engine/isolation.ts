@@ -13,7 +13,8 @@ export const IDENTITY_VARS = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMIT
 /** Names an `agent_env` may not set in an isolated step: the login, git settings, ssh and the config folders of the machine. */
 export const ISOLATED_AGENT_ENV = /^(GH_.*|GITHUB_.*|GIT_.*|SSH_.*|XDG_.*|LC_ALL)$/;
 
-const TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
+/** The GitHub tokens of the machine, with Copilot's own (only the stored Copilot token is used, #1661). */
+const TOKEN_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "COPILOT_GITHUB_TOKEN"];
 
 /** Is this a team's run (#785)? Any workspace but the default one. An invalid id counts as held, so the check fails closed. */
 export function heldWorkspace(workspace: string | undefined): boolean {
