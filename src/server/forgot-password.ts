@@ -317,8 +317,9 @@ async function sendClaimed(ctx: ApiContext, cfg: Config, claimed: ResetMail, opt
   const email = liveResetEmail(userId, linkId);
   if (email === undefined) return !(await dropResetMail(linkId));
   const token = await readResetMailToken(linkId);
+  if (opts.off?.()) return true; // retired during the read: the record and its token stay until activation
   if (token === undefined) return !(await dropResetMail(linkId));
-  // retirement and the link are checked again by sendLink, after the awaited token and password reads
+  // retirement is checked again by sendLink after the awaited password read, and the link after both reads
   const { left } = await sendLink(cfg, { userId, email, token }, { log: ctx.opts.log, send: opts.send, retryMs: opts.retryMs, start: liveStart(userId, linkId, opts.off) });
   return left;
 }

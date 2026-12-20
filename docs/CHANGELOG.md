@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Fixed (#1658, follow-up of the reliability review of #1623): a reset mail that is waiting when the install is retired while its token is being read is kept, with its stored token, until the install is active again. Before, it was deleted when the read found no token. Nothing changes while the install is active. Code: `src/server/forgot-password.ts` (`sendClaimed`). Tests: `tests/reset-mail-retries.test.ts` (a retired install: a token read that finds nothing, then activation). Docs: none; `docs/USER_GUIDE.md` already says the mails wait until the install is active again.
 - Fixed (#1659): the monitor no longer reports `test_budget_1` as a slow step only because a story changed more test files. The budget step records each test file it runs as `alone` in the step's `test-runs` record, and the slow-step rule compares such a visit's time per file, only with other per-file visits. The whole visit must still take more than 2 minutes. Visits without that record are judged as before, and per-file visits need 10 earlier ones before they are judged. Code: `src/estimate.ts`, `tools/test-budget.mjs`, `tools/test-slot`, `src/steps/slot-waits.ts`. Tests: `tests/estimate.test.ts`, `tests/monitor-work-detectors.test.ts`, `tests/test-counts.test.ts`, `tests/test-budget-step.test.ts`.
 
 - Documentation only: notes on running GitHub Copilot CLI without a person, tried with a real subscription (#1390): `docs/design/copilot/NOTES.md`. Verdict: go.

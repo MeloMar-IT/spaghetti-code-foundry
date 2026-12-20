@@ -322,6 +322,43 @@ describe("a retired install", () => {
     expect(readResetMails()).toHaveLength(1);
   });
 
+  it("keeps the record and its token when it retires during a token read that finds no token", async () => {
+    await account();
+    const token = await interrupted();
+    fromEarlierProcess();
+    let retired = false;
+    const { tokens, send } = recorder();
+    const opts = { send, off: () => retired, retryMs: 10 };
+    const bin = process.env.SCF_SECURITY_BIN as string;
+    const run = (args: string[], input?: string): SecurityResult => fakeSecurity(args, input ?? "");
+    setKeychainBackendForTests({
+      bin,
+      run,
+      runAsync: async (args, input) => {
+        if (args[0] === "find-generic-password" && args.join(" ").includes("reset-mail-")) {
+          retired = true;
+          return { status: 44, stdout: "" };
+        }
+        return run(args, input);
+      },
+    });
+    try {
+      await resumeResetMails(world.ctx, opts);
+      expect(tokens).toEqual([]);
+      expect(readResetMails()).toHaveLength(1);
+      expect(storedTokens(world.kc)).toHaveLength(1);
+
+      setKeychainBackendForTests({ bin, run });
+      retired = false;
+      await resumeResetMails(world.ctx, opts); // the loop of the first call is still waiting: its next pass sends
+      await vi.waitFor(() => expect(readResetMails()).toEqual([]), { timeout: 5000 });
+      expect(tokens).toEqual([token]);
+      expect(storedTokens(world.kc)).toEqual([]);
+    } finally {
+      setKeychainBackendForTests({ bin, run });
+    }
+  });
+
   it("sends its pending mail after the install is activated", async () => {
     await account();
     const token = await interrupted();
