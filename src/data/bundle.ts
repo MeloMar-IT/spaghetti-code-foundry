@@ -16,6 +16,7 @@ import { homedir, hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { settleSonarHoldForCopy } from "../auth/repos.js";
 import { matchItem, type CatalogueItem, type HistoryType } from "./catalogue.js";
 import { encryptStream } from "./crypt.js";
 import { cutDocument, CutError, cutKindOf, cutLines, cutTimeOf, dayNameInRange, DOCUMENT_BYTES, runFolderOf, type CutCount } from "./cut.js";
@@ -305,6 +306,7 @@ function checkCancel(signal?: AbortSignal): void {
 
 async function write(o: BundleOptions, out: string, tmp: string, own: () => void): Promise<BundleResult> {
   const taken = takenItem(o.selection, o.stateIncluded);
+  settleSonarHoldForCopy(o.home);
   const realHome = await realpath(o.home);
   const { passphrase } = o;
   const withSecrets = passphrase !== undefined;

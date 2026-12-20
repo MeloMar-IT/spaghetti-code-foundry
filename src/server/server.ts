@@ -94,7 +94,7 @@ import { epicRoutes } from "./api-epics.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
-import { backfillSonarSwitch, getRepo, listAllRepos } from "../auth/repos.js";
+import { backfillSonarSwitch, getRepo, listAllRepos, recoverSonarHold } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import { effectiveLimits } from "../auth/limits.js";
 import { type BlockedWatcher, effectiveRepoWatchers, listRepoWatchers, removeOrphanWatchers, repoWatchersMtime, watcherRepoProblem } from "../repos/watchers.js";
@@ -663,6 +663,13 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       }
     } catch (e) {
       log(`! repo-watchers: leftover watchers could not be removed: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
+    }
+    // A change of the release hold that a stop cut off is finished or undone (#1620).
+    try {
+      const recovered = recoverSonarHold();
+      if (recovered === "completed" || recovered === "undone") log(`repos: an unfinished change of the release hold was ${recovered === "completed" ? "finished" : "undone"}`);
+    } catch (e) {
+      log(`! repos: an unfinished change of the release hold could not be put right: ${e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error"}`);
     }
     // The SonarQube switch of an older install goes into repos.json too, so a rollback keeps those repositories off (#1409).
     try {
