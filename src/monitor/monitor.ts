@@ -18,7 +18,7 @@ import { detectAll, repairBlind } from "./blind.js";
 import { mergeKeepingUnknown, redReader, redStoryRuns, type RedUnsure } from "./branch-red.js";
 import { checkIncidents, type IncidentSources } from "./incident-check.js";
 import { checkPostmortems } from "./postmortem-check.js";
-import { ownerRepo, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
+import { clearedFingerprints, ownerRepo, unjudgedFingerprints, type ActiveRun, type AreaLock, type DetectorLike, type DetectorInput, type LogLine, type WaitingUnlisted } from "./detectors.js";
 import { loadUpdateState, type UpdateState } from "../self-update-state.js";
 import { loadMemoryRecord, markMemoryHanded, type MemoryRecord } from "../memory-watch.js";
 import { loadSelfTests, type SelfTests } from "../self-tests.js";
@@ -401,6 +401,7 @@ export class Monitor {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
       queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
+      unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
       update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
@@ -412,8 +413,9 @@ export class Monitor {
     // The monitor checks itself (blind.ts): a measure that stands still while no detector speaks is a finding of its own.
     const detectors = this.d.detectors ?? ALL_DETECTORS;
     const blindOpts = { everyMs: every, startedAt: this.status.startedAt, logKnown: !!this.d.serverLog };
+    let judged = input; // the inputs the findings come from: what is over is judged from the same ones
     const found = repairBlind(detectAll(detectors, input, blindOpts), {
-      detectors, input, blind: blindOpts, now: start,
+      detectors, input, blind: blindOpts, now: start, used: (i) => { judged = i; },
       again: () => ({ ...input, now: this.now(), queue: queueNow(), liveQueue: this.d.scheduler.queue(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`),
     });
@@ -424,10 +426,12 @@ export class Monitor {
       ...repairedSubjects(repairs).map((s) => `${REPAIR_FAILED}|${s}`),
       ...(this.d.botPrsResolved?.() ?? []),
       ...errorBudgetResolved(stored.findings, input.errorBudgets, this.d.budgetRepos?.() ?? new Set(seen.watchers.filter((w) => w.cfg.enabled && w.cfg.source === "issues").map((w) => w.cfg.github_repo.toLowerCase())), start),
+      ...clearedFingerprints(detectors, stored.findings, found, judged),
     ]);
+    const unjudged = new Set(unjudgedFingerprints(detectors, stored.findings, found, judged));
     const unsure = this.d.incidents?.redUnsure;
     const reds = { baseReds: input.baseReds, ciReds: input.ciReds, fixRuns: input.fixRuns, ...(unsure ? { unsure: (...a: Parameters<RedUnsure>) => unsure(...a, start) } : {}) };
-    const merged = mergeKeepingUnknown(stored.findings, keptSeverity(found, stored.findings, input.errorBudgets), reds, start, resolved);
+    const merged = mergeKeepingUnknown(stored.findings, keptSeverity(found, stored.findings, input.errorBudgets), reds, start, resolved, unjudged);
     let findings = merged.findings;
     // Only findings that appear now can lower a level; a broken file makes every finding look new, so nothing is marked then.
     const autoDemote = this.autoDemoteOn();
@@ -443,7 +447,7 @@ export class Monitor {
         const target = config.report_to;
         const contains = this.d.self && this.d.self.repo.toLowerCase() === target.toLowerCase() ? this.d.self.contains : undefined;
         const looked = contains ? await this.fixCommits(findings, storyRuns, target, start, config.fix_wait_days) : { findings, pending: new Set<string>() };
-        ({ findings, events: fixEvents } = checkFixes(looked.findings, { target, now: start, startedAt: guard.startedAt, waitDays: config.fix_wait_days, worked, contains, pending: looked.pending, unknown: merged.unknown }));
+        ({ findings, events: fixEvents } = checkFixes(looked.findings, { target, now: start, startedAt: guard.startedAt, waitDays: config.fix_wait_days, worked, contains, pending: looked.pending, unknown: new Set([...merged.unknown, ...unjudged]) }));
       }
       for (const m of expireMutes(start, { now: start, onLogError: guard.onLogError })) this.act(describeEntry({ event: "mute-ended", reason: "expired", detector: m.detector }));
       loaded = loadGuard();
