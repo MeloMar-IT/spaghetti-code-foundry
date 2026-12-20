@@ -523,8 +523,9 @@ export function tailAuditLocked(snap: AuditSnapshot, keep: (r: AuditRecord) => b
 /**
  * Gives every record of the log to `visit`, oldest first, read in chunks. A missing file has none; anything else that
  * cannot be read is a StoreError. Only inside withAuthLock, so the file is not replaced meanwhile. `chunk` is for tests.
+ * Only lines that hold `marker` are visited (default: AI account lines).
  */
-export function scanAuditLocked(visit: (r: AuditRecord) => void, chunk = 64 * 1024): void {
+export function scanAuditLocked(visit: (r: AuditRecord) => void, chunk = 64 * 1024, marker = '"ai-account-'): void {
   if (!authLockHeld()) throw new Error("scanAuditLocked must run inside withAuthLock");
   const file = auditPath();
   const unreadable = () => new StoreError("unreadable", file, "cannot be read");
@@ -536,10 +537,10 @@ export function scanAuditLocked(visit: (r: AuditRecord) => void, chunk = 64 * 10
     throw unreadable();
   }
   if (!regular) throw unreadable();
-  // only AI account lines are visited, so the other lines are not parsed at all
+  // lines without the marker are not parsed at all
   const take = (lines: Iterable<string>) => {
     for (const line of lines) {
-      if (!line.includes('"ai-account-')) continue;
+      if (!line.includes(marker)) continue;
       const r = recordOf(line);
       if (r) visit(r);
     }
