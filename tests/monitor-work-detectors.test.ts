@@ -914,6 +914,46 @@ describe("slow step", () => {
     });
   });
 
+  describe("a rare agent step (resolve_conflicts, #1692)", () => {
+    // Made-up figures built from the report (5 of 5 slow, usual 40%, usual 2 minutes, slowest 40): the run records were not available.
+    const gitFlow = flowDef([{ id: "implement", type: "claude", prompt: "p" }, { id: "resolve_conflicts", type: "claude", prompt: "p" }]);
+    /** About 7.5 s per model turn and 2.7 s per tool call, whatever the visit took. */
+    const atSpeed = (min: number) => ({ turns: 8 * min, modelMs: 1 * min * MIN, toolMs: 0.36 * min * MIN, calls: 8 * min });
+    const runOf = (resolve: { min: number; timed: boolean; modelFactor?: number } | undefined, endedMinAgo: number) =>
+      done(2, {
+        flowDef: gitFlow,
+        history: [
+          rec({ id: "implement", type: "claude", durationMs: 2 * MIN, agentTime: atSpeed(2), startedAt: ago((endedMinAgo + 60) * MIN) }),
+          ...(resolve
+            ? [rec({ id: "resolve_conflicts", type: "claude", durationMs: resolve.min * MIN, startedAt: ago((endedMinAgo + resolve.min) * MIN),
+              ...(resolve.timed ? { agentTime: { ...atSpeed(resolve.min), modelMs: atSpeed(resolve.min).modelMs * (resolve.modelFactor ?? 1) } } : {}) })]
+            : []),
+        ],
+      });
+    const baseline = buildHistory([
+      ...Array.from({ length: 10 }, () => runOf(undefined, 500)),
+      ...[2, 2, 2, 2, 2, 2, 15, 15, 15, 15].map((min) => runOf({ min, timed: false }, 500)),
+    ]);
+    const visitsOf = (timed: boolean, modelFactor = 1) => [14, 20, 28, 35, 40].map((min, i) => runOf({ min, timed, modelFactor }, 10 + 10 * i));
+
+    it("does not report long visits that ran at the usual speed of the flow's other agent visits", () => {
+      expect(find("slow-step", { runs: visitsOf(true), history: baseline })).toEqual([]);
+    });
+
+    it("reports the same visits without the timing figures, as before", () => {
+      const f = find("slow-step", { runs: visitsOf(false), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40 });
+    });
+
+    it("reports visits with model turns much slower than the other agent visits", () => {
+      const f = find("slow-step", { runs: visitsOf(true, 5), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
+    });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);
