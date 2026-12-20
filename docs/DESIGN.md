@@ -496,11 +496,17 @@ a leftover lock stays until someone deletes it.
 
 A generator from before `.flow-pack-lock` existed knows only the `.generation-lock-<pid>` files. So `prepack` also
 writes `.generation-lock-<npm pid>` into each flow folder (`flows/` and `tests/fixtures/flows/`), and `postpack`
-removes them again; when the npm process cannot be told, the file is `.generation-lock-0`, which always counts as
-running. The owner is looked up with `ps`, retried up to three times. `postpack` compares the owner with the one that
-`prepack` recorded in the lock, so a failing `ps` in only one hook does not make a healthy pack fail. `postpack` accepts
-a recorded owner that is alive only when it is the hook's parent, or the grandparent on Linux. If neither hook can tell
-the owner, a replacement lock that also has no owner is still accepted, as before.
+removes them again. npm's pid reaches both hooks as their second argument (`$PPID` in `package.json`), so a shell
+kept between npm and the hook does not matter. `ps` is only a fallback for a missing or unusable pid, retried up to
+three times, and it is not used when the hook gets the pid. `postpack` compares the owner with the one that `prepack`
+recorded in the lock.
+
+When the npm process cannot be told, the file is `.generation-lock-0`. A `0` lock counts as running only while
+`.flow-pack-lock` holds; once that lock is gone, the next generator or pack removes it. A generator takes
+`.flow-pack-lock` for the moment it removes a `0` lock, so no pack can start in that window. A pack that starts
+while the lock is held is refused and must be run again. Recovery after an interrupted pack is: delete
+`.flow-pack-lock` once no pack runs, then run `npm run flows` (or pack again), which removes the leftover generation
+locks.
 
 **Guarded reads.** Every place that runs a flow reads its file through `readFlowText` in `src/flow/load.ts`, which
 refuses a folder whose generation did not finish (`IncompleteGenerationError`). This covers `loadFlow`, the admin run
