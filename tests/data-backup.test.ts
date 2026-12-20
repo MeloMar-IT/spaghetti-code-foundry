@@ -12,6 +12,7 @@ import { backupStateFile, backupStatus, drillState, readBackupState, type Backup
 import { decryptStream } from "../src/data/crypt.js";
 import { importBundle } from "../src/data/import.js";
 import { MANIFEST_NAME, type Manifest } from "../src/data/manifest.js";
+import { heldRunCopyFile } from "../src/engine/held-run.js";
 import { DEFAULT_SELECTION, writeSelection } from "../src/data/selection.js";
 import { readTar } from "../src/data/tar.js";
 import { checkIncidents } from "../src/monitor/incident-check.js";
@@ -181,6 +182,33 @@ describe("the copy", () => {
     const r = await copy({ afterCopy: () => appendFileSync(join(home, "audit.jsonl"), `${JSON.stringify({ time: iso(NOW) })}\n{"half`) });
     expect(r.changed).toEqual(["audit.jsonl"]);
     expect(copied("audit.jsonl").endsWith("}\n")).toBe(true);
+  });
+});
+
+describe("a run record that a write cut off", () => {
+  const whole = JSON.stringify({ runId: "done", status: "failed", startedAt: iso(NOW - DAY) });
+  const cutOff = () => {
+    const runDir = join(home, "runs/done");
+    const next = JSON.stringify({ version: 1, runDir, old: "", next: whole });
+    mkdirSync(join(home, "sandbox-guard"), { recursive: true });
+    writeFileSync(heldRunCopyFile(runDir, home), next);
+    put("runs/done/run.json", whole.slice(0, 12));
+  };
+
+  it("is restored before the backup copies it", async () => {
+    cutOff();
+    const after = await runBackup(options());
+    expect(after.backup?.ok).toBe(true);
+    expect((await read(join(folder, bundles()[0]!))).files.get("runs/done/run.json")).toBe(whole);
+  });
+
+  it("fails the backup and names the run when it cannot be restored", async () => {
+    cutOff();
+    rmSync(join(home, "runs/done/run.json"));
+    mkdirSync(join(home, "runs/done/run.json"));
+    const after = await runBackup(options());
+    expect(after.backup?.why).toContain("cannot be restored: done");
+    expect(bundles()).toEqual([]);
   });
 });
 

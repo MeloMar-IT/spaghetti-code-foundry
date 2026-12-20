@@ -2125,7 +2125,7 @@ Runs survive restarts: if the Foundry stops mid-run, the run is marked *interrup
 resumed. A run is never left as *running* when nothing drives it any more. At start-up, and then
 every minute, the server saves each stored *running* run whose process is gone as interrupted. The
 run's stored status is `failed` with the reason "interrupted by a restart of the server — resume it
-to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it.
+to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it. A run's `run.json` that a crash or a full disk left cut off or damaged while a sandboxed step was running is restored from its recovery copy (in `sandbox-guard/` in the data folder) at the next server start, sweep, resume or backup, before the run is read. If it cannot be restored, the resume or backup stops and names the run.
 
 A run container keeps a step that was in flight through a restart. If that step has not been picked up yet and the run cannot go on for a reason of its own — the credential store cannot be read, a stop or budget check ends the run first — the run is also marked *interrupted*, not *failed*, and the container and the step are kept. The next resume picks the step up without running it again. A step that was picked up never starts over, even when the credentials it started with can no longer be read.
 
@@ -4765,7 +4765,10 @@ sidebar, then **Problems** under **Operations**.
   from the investigator" for your repairs that came after one. If the record starts less than 30 days ago, the page says
   when it starts; older runs are not counted. The record is the `healing` field of each run's `run.json`: there is no
   separate file. A run record from an older version has no such field and is not counted, and a run record that cannot
-  be read marks the figures as incomplete.
+  be read marks the figures as incomplete. A run that an older version finished while one of its cases was still open is
+  left out of the open and repaired counts (whether it was repaired is not known), and the page says the figures are
+  incomplete. While the run history is still being read (it is read in batches, and a read that takes over 10 seconds
+  goes on in the background), the page says so too, and the figures are incomplete until the read ends.
 - **Actions.** **Switch bug-fix changes off** / **Switch bug-fix changes on** (the same as on the Watchers page; while bug-fix
   changes are off the monitor still records problems, but makes no bug story and writes no comment). **Turn the monitor off** /
   **Turn the monitor on** switch the whole monitor (`monitor.enabled`; a confirmation asks first when you turn it off). **Mute** and
@@ -6572,7 +6575,7 @@ The digest also has a **Repaired without you** section (left out when nothing fa
 record could be read). It has one line for the last 7 days and one for the last 30 days, with the same counts as the
 [Problems page](#the-problems-page) (by a fixed rule, by the investigator, by you, still open, and the share without you),
 then the causes that needed you: at most 5, then "and N more causes". It also says when some run records cannot be read,
-or come from an older version and are not counted, so the figures are then incomplete. The figures come from the run
+or come from an older version and are not counted, so the figures are then incomplete. Runs that an older version finished with an open case, and a history that is still being read, also make the figures incomplete. The figures come from the run
 records (`run.json`), not from the lines of the other repair logs.
 
 #### Self-update

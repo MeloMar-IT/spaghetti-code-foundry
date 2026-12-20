@@ -159,7 +159,7 @@ export const monitorRoutes: Route = async (ctx, req, res, seg, method, user) => 
     } catch {
       raw = {};
     }
-    return send(res, 200, { ...view(ctx), ...lists(ctx, fromFile), settings: monitorSettings(fromFile ?? ctx.config().monitor, fromFile ? raw : {}), healing: healingReport(ctx.opts.runsDir, ctx.scheduler.briefs().map(healingRunOfBrief), new Date()) }), true;
+    return send(res, 200, { ...view(ctx), ...lists(ctx, fromFile), settings: monitorSettings(fromFile ?? ctx.config().monitor, fromFile ? raw : {}), healing: await healingReport(ctx.opts.runsDir, ctx.scheduler.briefs().map(healingRunOfBrief), new Date(), { maxAgeMs: 60_000 }) }), true;
   }
   if (seg[1] === "mutes") {
     if (seg.length === 2 && method === "POST") {

@@ -9,6 +9,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { redactText } from "../credentials/redact.js";
+import { recoverHeldRunCopies, unrestoredText } from "../engine/running.js";
 import { pidAlive } from "../home-migrate.js";
 import { BundleError, writeBundle, type BundleResult } from "./bundle.js";
 import { backupStateFile, readBackupState, saveBackupState, type BackupFile, type BackupState, type DrillRun } from "./backup-state.js";
@@ -115,6 +116,9 @@ async function write(o: BackupOptions, home: string, folder: string): Promise<Bu
   const passphrase = o.settings.passphrase_file ? passphraseOf(o.settings.passphrase_file, home, folder) : undefined;
   const selection = readSelection(join(home, SELECTION_FILE)) ?? DEFAULT_SELECTION;
   removeLeftovers(home, folder);
+  // a run record that a cut-off write left damaged is restored before it is copied (#1653)
+  const { failed } = recoverHeldRunCopies(home);
+  if (failed.length > 0) throw new BundleError(unrestoredText(failed));
   const id = (ensureInstall(home)?.id ?? "").replace(/[^0-9a-f]/g, "").slice(0, 8).padEnd(8, "0");
   const out = join(folder, `scf-backup-${id}-${stampOf(o.now)}.tar${passphrase ? ".enc" : ""}`);
   if (existsSync(out)) throw new BundleError("a backup of this second is there already");
