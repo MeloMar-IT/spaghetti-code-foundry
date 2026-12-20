@@ -4627,7 +4627,11 @@ monitor:
 - **Never a story about a story.** A run that builds a bug story of the monitor is never a finding,
   whether it fails, hangs, is slow, loops, holds a lock or its label is wrong. This also holds for a
   story that a newer one replaced. A failed run of a bug story is written on the finding as "the
-  fix failed" (how often and when) and in the log.
+  fix failed" (how often and when) and in the log. The log line and the repair record are written
+  from `monitor-unsent.json` in the data folder: an event stays there until both have it, and a check
+  that stopped in between writes what is missing at the next check, so nothing is lost and nothing is
+  written twice. An older version does not read that file; its events are written when this version
+  runs again.
 
 *Unexplained* is strict: no rule in the Foundry's failure rules matched (an AI's summary does not
 count). An ordinary failing command (`exit code 1`) is explained. The request-limit numbers come
