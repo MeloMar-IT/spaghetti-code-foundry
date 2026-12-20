@@ -117,8 +117,8 @@ async function write(o: BackupOptions, home: string, folder: string): Promise<Bu
   const selection = readSelection(join(home, SELECTION_FILE)) ?? DEFAULT_SELECTION;
   removeLeftovers(home, folder);
   // a run record that a cut-off write left damaged is restored before it is copied (#1653)
-  const { failed } = recoverHeldRunCopies(home);
-  if (failed.length > 0) throw new BundleError(unrestoredText(failed));
+  const { failed, unreadable } = recoverHeldRunCopies(home);
+  if (failed.length > 0 || unreadable.length > 0) throw new BundleError(unrestoredText(failed, unreadable));
   const id = (ensureInstall(home)?.id ?? "").replace(/[^0-9a-f]/g, "").slice(0, 8).padEnd(8, "0");
   const out = join(folder, `scf-backup-${id}-${stampOf(o.now)}.tar${passphrase ? ".enc" : ""}`);
   if (existsSync(out)) throw new BundleError("a backup of this second is there already");

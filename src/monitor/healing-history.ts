@@ -1,7 +1,8 @@
 import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import { allRunsDirs, listRunBriefs, runFile, runsArchiveDir, runsArchiveIn, WORKSPACES_DIR, type RunSummary } from "../engine/state.js";
+import { RunIndex } from "../engine/run-index.js";
+import { allRunsDirsAsync, runFile, runsArchiveDir, runsArchiveInAsync, WORKSPACES_DIR, type RunSummary } from "../engine/state.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { readHeal } from "../help/self-heal.js";
 import { askedRuns, finishedByOlderVersion, healingFigures, healingOf, healingRunOf, healingRunOfBrief, healingRunOfRecord, healingWellFormed, hasOpenCase, inheritedHealing, settled, storyKeyOf, type HealedBy, type HealingFigures, type HealingRun, type RunHealing } from "./healing.js";
@@ -9,6 +10,8 @@ import { askedRuns, finishedByOlderVersion, healingFigures, healingOf, healingRu
 /**
  * The runs the figures and a new run look at (#1568): the listed ones plus the recent ones of runs-archive. Read without
  * blocking the event loop, in batches (#1653): the archive can hold many runs. The whole read is bounded by a deadline.
+ * A read that outlives its deadline goes on, so each part of it runs at most once at a time per runs directory (#1666):
+ * the scan of the active runs folders, the pass of the run index and the scan of the archive.
  */
 
 /** A run.json not written for this long holds nothing that is in a window. */
@@ -41,6 +44,11 @@ export interface HealingHistory {
   stillReading?: true;
 }
 
+interface Part {
+  runs: HealingRun[];
+  unreadable: number;
+}
+
 /** A filesystem error that means "not there". Every other one means the history could not be read now. */
 const isAbsent = (e: unknown): boolean => e instanceof Error && "code" in e && (e.code === "ENOENT" || e.code === "ENOTDIR");
 
@@ -53,8 +61,8 @@ async function namesIn(dir: string): Promise<string[] | "unreadable"> {
 }
 
 /**
- * How many places `allRunsDirs` and `runsArchiveIn` may have left out because they could not be looked at: both skip
- * them without saying so.
+ * How many places `allRunsDirsAsync` and `runsArchiveInAsync` may have left out because they could not be looked at: both
+ * skip them without saying so.
  */
 async function hiddenFolders(runsDir: string): Promise<number> {
   let hidden = 0;
@@ -126,6 +134,47 @@ async function readFolder(base: string, ids: readonly string[], now: Date, archi
   }
 }
 
+interface ActiveScan {
+  runs: Map<string, Found>;
+  /** The folders that could not be looked at or listed. */
+  unreadable: number;
+}
+
+/** The recent runs of every active runs folder; on a duplicate id the first folder wins. Never rejects. */
+async function scanActive(runsDir: string, now: Date): Promise<ActiveScan> {
+  const runs = new Map<string, Found>();
+  const seen = new Set<string>();
+  let unreadable = 0;
+  try {
+    unreadable += await hiddenFolders(runsDir);
+    for (const base of await allRunsDirsAsync(runsDir)) {
+      const names = await namesIn(base);
+      if (names === "unreadable") unreadable++;
+      else
+        await readFolder(base, names, now, false, seen, (id, run) => {
+          seen.add(id);
+          runs.set(id, run);
+        });
+    }
+  } catch {
+    unreadable++;
+  }
+  return { runs, unreadable };
+}
+
+/** The one scan of the active runs folders that may be at work on each runs directory. */
+const actives = new Map<string, Promise<ActiveScan>>();
+
+/** The scan that is at work, or a new one. Never rejects. */
+function activeScan(runsDir: string, now: Date): Promise<ActiveScan> {
+  let scan = actives.get(runsDir);
+  if (!scan) {
+    scan = scanActive(runsDir, now).finally(() => actives.delete(runsDir));
+    actives.set(runsDir, scan);
+  }
+  return scan;
+}
+
 interface ArchiveIndex {
   at: number;
   runs: Map<string, Found>;
@@ -141,7 +190,7 @@ async function scanArchive(runsDir: string, now: Date): Promise<ArchiveIndex> {
   const runs = new Map<string, Found>();
   let unreadable = 0;
   try {
-    const archive = runsArchiveIn(runsDir);
+    const archive = await runsArchiveInAsync(runsDir);
     const names = archive ? await namesIn(archive) : [];
     if (names === "unreadable") unreadable++;
     else if (archive) await readFolder(archive, names, now, true, new Set(), (id, run) => runs.set(id, run));
@@ -165,8 +214,31 @@ function archiveIndex(runsDir: string, now: Date, o: HistoryOptions): Promise<Ar
   return e.scan;
 }
 
+/** The run index of each runs directory, and the one pass that may be at work on it. It has no timer: a history read refreshes it. */
+const indexes = new Map<string, { index: RunIndex; pass?: Promise<void>; built: boolean }>();
+
+function indexOf(runsDir: string): { index: RunIndex; pass?: Promise<void>; built: boolean } {
+  let entry = indexes.get(runsDir);
+  if (!entry) indexes.set(runsDir, (entry = { index: new RunIndex(runsDir, { listDirs: allRunsDirsAsync }), built: false }));
+  return entry;
+}
+
+/** Waits for the pass that is at work, or starts one. */
+function refreshListed(runsDir: string): Promise<void> {
+  const e = indexOf(runsDir);
+  if (!e.pass) {
+    const pass = e.built ? e.index.refresh() : e.index.build();
+    e.built = true;
+    e.pass = pass.finally(() => delete e.pass);
+  }
+  return e.pass;
+}
+
+/** The runs of the index after a refresh, without those the refresh could not confirm. Reads nothing. */
+const listedRuns = (runsDir: string): HealingRun[] => indexOf(runsDir).index.confirmedBriefs().map(healingRunOfBrief);
+
 /** The runs the caller already has, and the ones of them that cannot be read. Reads nothing. */
-function listedPart(known: readonly HealingRun[]): { runs: HealingRun[]; unreadable: number } {
+function listedPart(known: readonly HealingRun[]): Part {
   const runs: HealingRun[] = [];
   let unreadable = 0;
   // a listed run whose healing record is malformed is incomplete history, as an unreadable file is
@@ -178,25 +250,23 @@ function listedPart(known: readonly HealingRun[]): { runs: HealingRun[]; unreada
 }
 
 /** The whole read: the listed runs, the runs folders and the archive. Never rejects. */
-async function readHistory(runsDir: string, known: readonly HealingRun[], listed: { runs: HealingRun[]; unreadable: number }, now: Date, o: HistoryOptions): Promise<HealingHistory> {
+async function readHistory(runsDir: string, known: readonly HealingRun[], listed: Part, now: Date, o: HistoryOptions): Promise<HealingHistory> {
   const runs = [...listed.runs];
   let unreadable = listed.unreadable;
   const seen = new Set(known.map((r) => r.runId));
   const take = (id: string, run: Found) => {
+    if (seen.has(id)) return;
     seen.add(id);
     if (run === "unreadable") unreadable++;
     else runs.push(run);
   };
   try {
-    unreadable += await hiddenFolders(runsDir);
-    for (const base of allRunsDirs(runsDir)) {
-      const names = await namesIn(base);
-      if (names === "unreadable") unreadable++;
-      else await readFolder(base, names, now, false, seen, take);
-    }
+    const active = await activeScan(runsDir, now);
+    unreadable += active.unreadable;
+    for (const [id, run] of active.runs) take(id, run);
     const archive = await archiveIndex(runsDir, now, o);
     unreadable += archive.unreadable;
-    for (const [id, run] of archive.runs) if (!seen.has(id)) take(id, run);
+    for (const [id, run] of archive.runs) take(id, run);
   } catch {
     unreadable++; // the listed runs are still counted
   }
@@ -204,28 +274,68 @@ async function readHistory(runsDir: string, known: readonly HealingRun[], listed
 }
 
 /**
- * `known` plus every recent run that is not in it (archived ones), and how many recent records cannot be read — a write
- * into a held run.json that stopped halfway leaves such a record. The read is bounded by `waitMs`: a read that is not
- * finished by then goes on in the background, and the caller gets the listed runs marked as still being read. Never rejects.
+ * The reads that callers still wait for, per runs directory. A read that outlives its callers' deadlines keeps its
+ * continuations until it ends, so new callers stop joining once this many are pending (#1666 review).
  */
-export async function healingHistory(runsDir: string, known: readonly HealingRun[], now: Date, o: HistoryOptions = {}): Promise<HealingHistory> {
-  const listed = listedPart(known);
-  const work = readHistory(runsDir, known, listed, now, o).catch((): HealingHistory => ({ runs: listed.runs, unreadable: listed.unreadable + 1 }));
+const MAX_PENDING_READS = 16;
+const pending = new Map<string, number>();
+
+/** How many reads of a runs directory have a caller still waiting for them (bounded by MAX_PENDING_READS). */
+export function pendingReads(runsDir: string): number {
+  return pending.get(runsDir) ?? 0;
+}
+
+/** Counts `work` as pending until it settles. */
+function track(runsDir: string, work: Promise<HealingHistory>): Promise<HealingHistory> {
+  pending.set(runsDir, pendingReads(runsDir) + 1);
+  return work.finally(() => {
+    const left = pendingReads(runsDir) - 1;
+    if (left > 0) pending.set(runsDir, left);
+    else pending.delete(runsDir);
+  });
+}
+
+/**
+ * Starts the read with `start` and waits for it up to `waitMs`. A read that is not finished by then goes on in the
+ * background, and the caller gets `fallback` marked as still being read. When too many reads are pending, no new one
+ * is started. Never rejects.
+ */
+async function bounded(runsDir: string, start: () => Promise<HealingHistory>, fallback: () => Part, o: HistoryOptions): Promise<HealingHistory> {
+  const stillReading = (): HealingHistory => ({ ...fallback(), stillReading: true });
+  if (pendingReads(runsDir) >= MAX_PENDING_READS) return stillReading();
+  const safe = track(
+    runsDir,
+    Promise.resolve()
+      .then(start)
+      .catch((): HealingHistory => {
+        const part = fallback();
+        return { runs: part.runs, unreadable: part.unreadable + 1 };
+      }),
+  );
   const waitMs = o.waitMs ?? READ_WAIT_MS;
   if (waitMs <= 0) {
     // the read goes on, and what it finds serves the next caller that waits
-    void work;
-    return { ...listed, stillReading: true };
+    void safe;
+    return stillReading();
   }
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<undefined>((done) => {
     timer = setTimeout(() => done(undefined), waitMs);
   });
   try {
-    return (await Promise.race([work, late])) ?? { ...listed, stillReading: true };
+    return (await Promise.race([safe, late])) ?? stillReading();
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * `known` plus every recent run that is not in it (archived ones), and how many recent records cannot be read — a write
+ * into a held run.json that stopped halfway leaves such a record. The read is bounded by `waitMs`. Never rejects.
+ */
+export async function healingHistory(runsDir: string, known: readonly HealingRun[], now: Date, o: HistoryOptions = {}): Promise<HealingHistory> {
+  const listed = listedPart(known);
+  return bounded(runsDir, () => readHistory(runsDir, known, listed, now, o), () => listed, o);
 }
 
 export async function healingReport(runsDir: string, known: readonly HealingRun[], now: Date, o: HistoryOptions = {}): Promise<HealingFigures> {
@@ -233,7 +343,19 @@ export async function healingReport(runsDir: string, known: readonly HealingRun[
   return healingFigures(history.runs, askedRuns(readHeal()), now, history.unreadable, history.stillReading === true);
 }
 
-const listed = (runsDir: string, now: Date, o: HistoryOptions): Promise<HealingHistory> => healingHistory(runsDir, listRunBriefs(runsDir).map(healingRunOfBrief), now, o);
+/**
+ * The history with the runs of the index as the listed ones. The refresh of the index is inside the deadline (#1666). A
+ * caller that does not wait for it gets none of them: a cached entry may be of a record that is gone or damaged by now.
+ */
+function listed(runsDir: string, now: Date, o: HistoryOptions): Promise<HealingHistory> {
+  let confirmed: readonly HealingRun[] = [];
+  const start = () =>
+    refreshListed(runsDir).then(() => {
+      confirmed = listedRuns(runsDir);
+      return readHistory(runsDir, confirmed, listedPart(confirmed), now, o);
+    });
+  return bounded(runsDir, start, () => listedPart(confirmed), o);
+}
 
 /**
  * The record a new run of a story starts with, when an earlier run of it left a case open. When none is seen but not all of

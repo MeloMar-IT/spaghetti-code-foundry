@@ -216,24 +216,38 @@ export function restoreHeldRunCopy(runDir: string, data: string): HeldRecovery {
   }
 }
 
-/** The run folders that have a recovery copy. A copy whose name does not match its folder is ignored. Never throws. */
-export function pendingRunCopies(data: string): string[] {
+export interface PendingCopies {
+  runDirs: string[];
+  /** What could not be looked at or used, relative to the data folder: the folder itself or single copies. */
+  unreadable: string[];
+}
+
+/**
+ * The run folders that have a recovery copy, and the copies that cannot be used (#1666): a cut-off write they stand for
+ * would go unnoticed. A whole copy whose name does not match its folder is ignored. Never throws.
+ */
+export function pendingRunCopies(data: string): PendingCopies {
+  const out: PendingCopies = { runDirs: [], unreadable: [] };
   let names: string[];
   try {
     names = readdirSync(join(data, "sandbox-guard"));
-  } catch {
-    return [];
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") out.unreadable.push("sandbox-guard");
+    return out;
   }
-  return names.filter((n) => /^[0-9a-f]{32}\.run\.json$/.test(n)).flatMap((name) => {
+  for (const name of names.filter((n) => /^[0-9a-f]{32}\.run\.json$/.test(n))) {
+    const copy = join(data, "sandbox-guard", name);
     try {
-      const copy = join(data, "sandbox-guard", name);
       const bytes = readBytes(copy);
-      const runDir = bytes && pendingWriteOf(bytes)?.runDir;
-      return runDir && heldRunCopyFile(runDir, data) === copy ? [runDir] : [];
+      if (!bytes) continue; // gone meanwhile: its write was confirmed
+      const runDir = pendingWriteOf(bytes)?.runDir;
+      if (runDir === undefined) out.unreadable.push(`sandbox-guard/${name}`);
+      else if (heldRunCopyFile(runDir, data) === copy) out.runDirs.push(runDir);
     } catch {
-      return [];
+      out.unreadable.push(`sandbox-guard/${name}`);
     }
-  });
+  }
+  return out;
 }
 
 /** Removes a file or a folder a step made, also with modes it set to keep us out. A link is removed, never followed. */

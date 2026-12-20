@@ -301,8 +301,8 @@ export async function exportCommand(o: ExportOptions): Promise<number> {
     // the Foundry may have started work during the questions: whether state is taken is decided again, right before writing
     const before = selectedSize(choices, selection).stateIncluded;
     // a run record that a cut-off write left damaged is restored before it is read (#1653)
-    const { failed } = recoverHeldRunCopies(o.home);
-    if (failed.length > 0) throw new BundleError(unrestoredText(failed));
+    const { failed, unreadable } = recoverHeldRunCopies(o.home);
+    if (failed.length > 0 || unreadable.length > 0) throw new BundleError(unrestoredText(failed, unreadable));
     const found = await drainState(o.home, { runsDir: o.runsDir });
     // during a hold queued jobs are held, not running: only running and unreadable runs count
     const state = held ? { ...found, drained: !found.unknown && found.running === 0 } : found;

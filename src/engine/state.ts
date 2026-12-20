@@ -4,7 +4,7 @@ import type { RunRefusal } from "../governance/refusals.js";
 import { randomBytes } from "node:crypto";
 import { isHeldRunDir, writeHeldRun } from "./held-run.js";
 import { appendFileSync, chmodSync, existsSync, lstatSync,mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, sep } from "node:path";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import type { RunPlanCheck, RunSkillCarry } from "./plan-carry.js";
@@ -1322,6 +1322,39 @@ export function allRunsDirs(runsDir: string): string[] {
   return [runsDir, ...workspaceDirsIn(runsDir).map((w) => join(w.dir, "runs")).filter(isRealDir)];
 }
 
+/**
+ * allRunsDirs with fs/promises, by the same rules (#1666): a caller with a deadline must not be held by slow storage
+ * before its timer runs. Never rejects.
+ */
+export async function allRunsDirsAsync(runsDir: string): Promise<string[]> {
+  const out = [runsDir];
+  try {
+    const data = dirname(runsDir);
+    const container = join(data, WORKSPACES_DIR);
+    const [real, root] = await Promise.all([realpath(container), realpath(data)]);
+    if (real !== root && !real.startsWith(root + sep)) return out;
+    const ids = (await readdir(container, { withFileTypes: true }))
+      .filter((d) => d.isDirectory() && validWorkspaceId(d.name) && d.name !== DEFAULT_WORKSPACE)
+      .map((d) => d.name)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const id of ids) {
+      const dir = join(container, id, "runs");
+      if (await isRealDirAsync(dir)) out.push(dir);
+    }
+  } catch {
+    // no workspaces folder, or one that cannot be listed
+  }
+  return out;
+}
+
+async function isRealDirAsync(p: string): Promise<boolean> {
+  try {
+    return (await lstat(p)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /** Ids of runs with a run.json in every runs folder, newest first. On a duplicate id the first folder (the given runs folder) wins. */
 export function listAllRunIds(runsDir: string): { id: string; runsDir: string }[] {
   const seen = new Map<string, string>();
@@ -1356,6 +1389,11 @@ export const runsArchiveDir = (runsDir: string): string => join(dirname(runsDir)
 export function runsArchiveIn(runsDir: string): string | undefined {
   const a = runsArchiveDir(runsDir);
   return isRealDir(a) ? a : undefined;
+}
+
+export async function runsArchiveInAsync(runsDir: string): Promise<string | undefined> {
+  const a = runsArchiveDir(runsDir);
+  return (await isRealDirAsync(a)) ? a : undefined;
 }
 
 /** True when the run is found in runs-archive and nowhere else. Never throws. */

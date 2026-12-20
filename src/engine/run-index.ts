@@ -12,6 +12,8 @@ export interface RunIndexOptions {
   batch?: number;
   /** Gives the event loop a turn (default: setImmediate). */
   yieldTurn?: () => Promise<void>;
+  /** The runs folders of a pass (default: allRunsDirs, which lists them synchronously). */
+  listDirs?: (runsDir: string) => string[] | Promise<string[]>;
 }
 
 const defaultYield = (): Promise<void> => new Promise<void>((r) => setImmediate(r));
@@ -32,6 +34,9 @@ export class RunIndex {
   /** Set by the last complete pass: every folder was listed and every listed run.json was read (#1611). */
   private allRead = true;
   private unread: readonly string[] = [];
+  /** The runs folders the last complete pass could not list. */
+  private unlisted: readonly string[] = [];
+  private readonly listDirs: (runsDir: string) => string[] | Promise<string[]>;
   private building?: Promise<void>;
   private running = false;
   private stopped = false;
@@ -43,6 +48,7 @@ export class RunIndex {
     this.batch = o.batch ?? RUN_INDEX_BATCH;
     this.refreshMs = o.refreshMs ?? RUN_INDEX_REFRESH_MS;
     this.yieldTurn = o.yieldTurn ?? defaultYield;
+    this.listDirs = o.listDirs ?? allRunsDirs;
     this.dirs = [runsDir];
   }
 
@@ -107,7 +113,8 @@ export class RunIndex {
     if (this.running || this.stopped) return;
     this.running = true;
     try {
-      const dirs = allRunsDirs(this.runsDir);
+      const dirs = await this.listDirs(this.runsDir);
+      const unlisted: string[] = [];
       const wanted: { dir: string; id: string }[] = [];
       const seenIds = new Set<string>();
       const seenFiles = new Set<string>();
@@ -117,7 +124,10 @@ export class RunIndex {
         try {
           names = await readdir(dir);
         } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== "ENOENT") complete = false;
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+            complete = false;
+            unlisted.push(dir);
+          }
           continue;
         }
         for (const id of names) {
@@ -145,6 +155,7 @@ export class RunIndex {
       if (this.stopped) return;
       this.allRead = unread.length === 0 && complete;
       this.unread = unread;
+      this.unlisted = unlisted;
       // A folder that could not be listed is not treated as empty: its runs stay as they were.
       if (complete) {
         for (const [file, slot] of before) {
@@ -203,6 +214,16 @@ export class RunIndex {
 
   briefs(): RunBrief[] {
     return this.entries().map((e) => e.brief);
+  }
+
+  /**
+   * The briefs without those the last complete pass could not confirm: a run.json it could not read, or one in a folder
+   * it could not list. Their entries are kept from an earlier read and may be out of date (#1666).
+   */
+  confirmedBriefs(): RunBrief[] {
+    const unread = new Set(this.unreadRuns);
+    const kept = (e: RunIndexEntry): boolean => this.unlisted.some((d) => indexSlotOf(d, e.brief.dirName)?.entry === e);
+    return this.entries().filter((e) => !unread.has(e.brief.dirName) && !kept(e)).map((e) => e.brief);
   }
 
   /** Total spend of runs that started today (local time): the rule of state.spentToday. */
