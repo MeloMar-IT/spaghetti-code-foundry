@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { heldRunCopyFile, holdRunFiles, pendingRunCopies, restoreHeldRunCopy, sweepHeldRun, writeHeldRun } from "../src/engine/held-run.js";
-import { markRunInterrupted, recoverHeldRunCopies, recoverHeldRunCopy } from "../src/engine/running.js";
+import { markRunInterrupted, recoverHeldRunCopies, recoverHeldRunCopy, recoveryLogLines, unrestoredText } from "../src/engine/running.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -204,9 +204,9 @@ describe("restoring", () => {
     pending(record(), record({ status: "failed" }));
     disk.fault = "run-write";
     sweepHeldRun(runDir, data);
-    expect(recoverHeldRunCopies(data)).toEqual({ restored: [], failed: ["r1"] });
+    expect(recoverHeldRunCopies(data)).toEqual({ restored: [], failed: ["r1"], unreadable: [] });
     disk.fault = undefined;
-    expect(recoverHeldRunCopies(data)).toEqual({ restored: ["r1"], failed: [] });
+    expect(recoverHeldRunCopies(data)).toEqual({ restored: ["r1"], failed: [], unreadable: [] });
   });
 
   it("is done before a run is marked interrupted", () => {
@@ -237,12 +237,48 @@ describe("restoring", () => {
 
   it("finds the copies by themselves, ignores a misnamed one and drops that of a removed run", () => {
     pending(record(), record(), join(root, "runs", "other"), runDir);
-    expect(pendingRunCopies(data)).toEqual([]);
+    expect(pendingRunCopies(data)).toEqual({ runDirs: [], unreadable: [] });
     const gone = join(root, "runs", "gone");
     pending(record(), record(), gone);
-    expect(pendingRunCopies(data)).toEqual([gone]);
+    expect(pendingRunCopies(data).runDirs).toEqual([gone]);
     expect(recoverHeldRunCopy(gone, data)).toBe("dropped");
-    expect(pendingRunCopies(data)).toEqual([]);
+    expect(pendingRunCopies(data).runDirs).toEqual([]);
+  });
+});
+
+describe("recovery copies that cannot be used (#1666)", () => {
+  const named = (runId: string) => `sandbox-guard/${heldRunCopyFile(join(root, "runs", runId), data).split("/").at(-1)!}`;
+
+  it("reports a damaged copy and one that is not a plain file, next to the good ones", () => {
+    pending(record(), record());
+    writeFileSync(join(data, named("damaged")), "{");
+    mkdirSync(join(data, named("folder")));
+    const got = pendingRunCopies(data);
+    expect(got.runDirs).toEqual([runDir]);
+    expect([...got.unreadable].sort((a, b) => a.localeCompare(b))).toEqual([named("damaged"), named("folder")].sort((a, b) => a.localeCompare(b)));
+    expect(recoverHeldRunCopies(data).unreadable).toEqual(got.unreadable);
+  });
+
+  it("reports a folder of copies that cannot be listed, and nothing when there is none", () => {
+    expect(pendingRunCopies(data)).toEqual({ runDirs: [], unreadable: [] });
+    mkdirSync(data);
+    writeFileSync(join(data, "sandbox-guard"), "not a folder");
+    expect(pendingRunCopies(data)).toEqual({ runDirs: [], unreadable: ["sandbox-guard"] });
+  });
+
+  it("is named in the server log once, and again when the list changes", () => {
+    const found = (unreadable: string[]) => ({ restored: [], failed: [], unreadable });
+    const first = recoveryLogLines(found(["sandbox-guard/a"]), "");
+    expect(first.lines).toEqual([expect.stringMatching(/^! .*sandbox-guard\/a/)]);
+    expect(recoveryLogLines(found(["sandbox-guard/a"]), first.lastUnreadable).lines).toEqual([]);
+    expect(recoveryLogLines(found(["sandbox-guard/a", "sandbox-guard/b"]), first.lastUnreadable).lines).toHaveLength(1);
+    expect(recoveryLogLines(found([]), first.lastUnreadable)).toEqual({ lines: [], lastUnreadable: "" });
+  });
+
+  it("is part of why a backup stops", () => {
+    expect(unrestoredText(["r1"])).toBe("the record of these runs was cut off while it was written and cannot be restored: r1");
+    expect(unrestoredText(["r1"], ["sandbox-guard/a"])).toMatch(/cannot be restored: r1; .*cannot be read.*sandbox-guard\/a$/);
+    expect(unrestoredText([], ["sandbox-guard"])).not.toContain("cannot be restored");
   });
 });
 

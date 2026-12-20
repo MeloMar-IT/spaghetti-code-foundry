@@ -28,7 +28,7 @@ import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
 import { releaseEndedReservations, releaseStaleReservations } from "../agents/model-places.js";
-import { recoverHeldRunCopies, runAwaitsResume, RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
+import { recoverHeldRunCopies, recoveryLogLines, runAwaitsResume, RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
 import { settleDeadRuns } from "./dead-runs.js";
 import { cleanLine } from "../errors.js";
 import { BREAK_GLASS_WATCH_MS, breakGlassWatch } from "../engine/policy-break-glass.js";
@@ -400,10 +400,11 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
   };
   let startSweep: StaleSweep = { markers: [], locks: [] };
+  let lastUnreadableCopies = "";
   const recoverRuns = (o: { ownPidDead?: boolean } = {}) => {
-    const { restored, failed } = recoverHeldRunCopies(process.env.FACTORY_HOME ?? factoryHome(), o);
-    if (restored.length > 0) log(`run record(s) restored after a cut-off write: ${restored.join(", ")}`);
-    if (failed.length > 0) log(`! run record(s) cut off while written cannot be restored yet: ${failed.join(", ")}`);
+    const said = recoveryLogLines(recoverHeldRunCopies(process.env.FACTORY_HOME ?? factoryHome(), o), lastUnreadableCopies);
+    lastUnreadableCopies = said.lastUnreadable;
+    for (const line of said.lines) log(line);
   };
   /** What a start writes before the queue exists. */
   const writeBeforeQueue = () => {

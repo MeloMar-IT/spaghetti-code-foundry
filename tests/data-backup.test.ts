@@ -224,6 +224,14 @@ describe("a run record that a write cut off", () => {
     expect(after.backup?.why).toContain("cannot be restored: done");
     expect(bundles()).toEqual([]);
   });
+
+  it("fails the backup and names a recovery copy that cannot be read (#1666)", async () => {
+    cutOff();
+    writeFileSync(heldRunCopyFile(join(home, "runs/done"), home), "{");
+    const after = await runBackup(options());
+    expect(after.backup?.why).toContain("sandbox-guard/");
+    expect(bundles()).toEqual([]);
+  });
 });
 
 describe("the restore drill", () => {

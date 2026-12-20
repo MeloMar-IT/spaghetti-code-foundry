@@ -1,24 +1,30 @@
 // The healing history (#1653): read in batches without blocking, runs an older version finished, and sub-flow causes.
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
+import type { RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
-import { healingForNewRun, healingHistory, healingReport } from "../src/monitor/healing-history.js";
-import { healingDigestLines, noteFailure, type HealingRun, type RunHealing } from "../src/monitor/healing.js";
+import { healingBeforeResume, healingForNewRun, healingHistory, healingReport, pendingReads } from "../src/monitor/healing-history.js";
+import { healingDigestLines, noteFailure, noteSuccess, type HealingRun, type RunHealing } from "../src/monitor/healing.js";
 
 const listings = vi.hoisted(() => [] as string[]);
-// a read of `gate.dir` waits for `gate.wait` (set by a test), so a read can be held open on purpose
-const gate = vi.hoisted(() => ({ dir: "", wait: undefined as Promise<void> | undefined }));
+// a read of `gate.dir` waits for `gate.wait` (set by a test), so a read can be held open on purpose; `entered` says that a
+// read arrived there. A listing of `gate.denied` fails as one without permission does
+const gate = vi.hoisted(() => ({ dir: "", denied: "", wait: undefined as Promise<void> | undefined, entered: undefined as (() => void) | undefined }));
 vi.mock("node:fs/promises", async (orig) => {
   const real = await orig<typeof import("node:fs/promises")>();
   return {
     ...real,
     readdir: (async (path: string, o?: never) => {
       listings.push(String(path));
-      if (gate.wait && String(path) === gate.dir) await gate.wait;
+      if (String(path) === gate.denied) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+      if (gate.wait && String(path) === gate.dir) {
+        gate.entered?.();
+        await gate.wait;
+      }
       return real.readdir(path, o);
     }) as typeof real.readdir,
   };
@@ -88,6 +94,156 @@ describe("reading the history", () => {
       gate.dir = "";
       release();
     }
+  });
+
+  /** Holds the listing of `dir` until `release`. `entered` resolves when a read arrives there. */
+  const hold = (dir: string): { entered: Promise<void>; release: () => void } => {
+    let release = (): void => {};
+    const entered = new Promise<void>((done) => {
+      gate.entered = done;
+    });
+    gate.dir = dir;
+    gate.wait = new Promise<void>((done) => {
+      release = () => {
+        gate.dir = "";
+        gate.wait = undefined;
+        gate.entered = undefined;
+        done();
+      };
+    });
+    return { entered, release };
+  };
+
+  it("shares one scan of the runs folders while it is blocked (#1666)", async () => {
+    const held = hold(runsDir);
+    try {
+      const first = healingHistory(runsDir, [], now(), { waitMs: 1 });
+      await held.entered;
+      const more = [1, 2, 3, 4].map(() => healingHistory(runsDir, [], now(), { waitMs: 1 }));
+      for (const h of await Promise.all([first, ...more])) expect(h.stillReading).toBe(true);
+      expect(listings.filter((p) => p === runsDir)).toHaveLength(1);
+    } finally {
+      held.release();
+    }
+    await healingHistory(runsDir, [], now()); // joins the held scan, so it has ended
+    put(runsDir, recent("a"));
+    expect((await healingHistory(runsDir, [], now())).runs.map((r) => r.runId)).toEqual(["a"]);
+  });
+
+  it("stops taking callers into a read that stalls, so pending reads stay bounded (#1666 review)", async () => {
+    const held = hold(runsDir);
+    try {
+      const first = healingHistory(runsDir, [], now(), { waitMs: 1 });
+      await held.entered;
+      const more = Array.from({ length: 40 }, () => healingHistory(runsDir, [], now(), { waitMs: 1 }));
+      for (const h of await Promise.all([first, ...more])) expect(h.stillReading).toBe(true);
+      expect(pendingReads(runsDir)).toBeLessThanOrEqual(16);
+      expect(listings.filter((p) => p === runsDir)).toHaveLength(1);
+    } finally {
+      held.release();
+    }
+    await vi.waitFor(() => expect(pendingReads(runsDir)).toBe(0));
+    put(runsDir, recent("a"));
+    expect((await healingHistory(runsDir, [], now())).runs.map((r) => r.runId)).toEqual(["a"]);
+  });
+
+  it("saves a new run before it reads the history, so it can be looked up at once (#1666)", async () => {
+    const earlier = recent("a");
+    put(runsDir, earlier);
+    const repo = join(tmp, "repo");
+    mkdirSync(repo);
+    const flow = parseFlow('name: go\nworkspace: inplace\nsteps:\n  - {id: x, type: shell, run: "true"}');
+    const config = ConfigSchema.parse({ isolate_agents: false, protected_branches: [] });
+    const held = hold(runsDir);
+    const going = runFlow(flow, { task: "t", repo, runsDir, runId: "new", config, vars: { github_repo: story.githubRepo, issue: story.issue } });
+    try {
+      await held.entered;
+      const saved = JSON.parse(readFileSync(join(runsDir, "new", "run.json"), "utf8")) as RunSummary;
+      // what a process that stops here leaves: a start the figures link later
+      expect(saved.healing).toMatchObject({ cases: [], unlinked: { starts: [{ by: "owner" }] } });
+    } finally {
+      held.release();
+    }
+    expect((await going).healing!.cases).toMatchObject([{ id: (earlier.healing as RunHealing).cases[0]!.id }]);
+  });
+
+  it.each(["runs", "workspaces"])("reads the runs of a new run inside the deadline, also when the listing of %s is held (#1666)", async (where) => {
+    const base = where === "runs" ? runsDir : join(tmp, "workspaces", "team", "runs");
+    mkdirSync(base, { recursive: true });
+    put(base, recent("a"));
+    const start = { at: now().toISOString(), by: "rule" as const };
+    const held = hold(join(tmp, where));
+    try {
+      // the open case on disk is not seen: nothing was read before the deadline
+      expect(await healingForNewRun(runsDir, story, start, { waitMs: 1 })).toEqual({ cases: [], unlinked: { starts: [start] } });
+    } finally {
+      held.release();
+    }
+    expect(await healingForNewRun(runsDir, story, start)).toMatchObject({ cases: [{ cause: "code" }] });
+  });
+
+  /** A run.json that was read before and cannot be read now: a folder where the file goes. */
+  const spoil = (base: string, id: string) => {
+    rmSync(join(base, id, "run.json"));
+    mkdirSync(join(base, id, "run.json"));
+  };
+  const start = () => ({ at: now().toISOString(), by: "rule" as const });
+
+  it("does not inherit from a run it read before and cannot read now (#1666)", async () => {
+    put(runsDir, recent("a"));
+    expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [{ cause: "code" }] });
+    spoil(runsDir, "a");
+    expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [], unlinked: {} });
+  });
+
+  it("does not inherit from a folder it listed before and cannot list now (#1666)", async () => {
+    put(runsDir, recent("a"));
+    expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [{ cause: "code" }] });
+    gate.denied = runsDir;
+    try {
+      expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [], unlinked: {} });
+    } finally {
+      gate.denied = "";
+    }
+  });
+
+  /** A failed run `a` with an open case that the later run `b` closed, and the summary a resume of `a` starts from. */
+  const closedByLater = (): RunSummary => {
+    const a = recent("a");
+    put(runsDir, a);
+    put(runsDir, { ...recent("b"), healing: noteSuccess(a.healing as RunHealing, now().toISOString()), status: "succeeded" });
+    return { runId: "a", flow: story.flow, status: "failed", startedAt: a.startedAt, vars: { github_repo: story.githubRepo, issue: story.issue }, healing: a.healing } as unknown as RunSummary;
+  };
+
+  it.each([
+    ["is gone", (base: string, id: string) => rmSync(join(base, id), { recursive: true })],
+    ["cannot be read", spoil],
+  ])("uses no cached run while the refresh is blocked and the record %s (#1666 review)", async (_name, damage) => {
+    const summary = closedByLater();
+    // the cache is filled: the case is closed from it
+    expect((await healingBeforeResume(runsDir, summary, now().toISOString()))!.cases[0]!.endedAt).toBeDefined();
+    damage(runsDir, "b");
+    const held = hold(runsDir);
+    try {
+      for (const waitMs of [0, 1]) {
+        const resumed = await healingBeforeResume(runsDir, summary, now().toISOString(), { waitMs });
+        expect(resumed!.cases[0]!.endedAt).toBeUndefined();
+        const at = start();
+        expect(await healingForNewRun(runsDir, story, at, { waitMs })).toEqual({ cases: [], unlinked: { starts: [at] } });
+      }
+    } finally {
+      held.release();
+    }
+    await vi.waitFor(() => expect(pendingReads(runsDir)).toBe(0));
+  });
+
+  it("does not close a resumed run's case from a record it cannot read any more (#1666)", async () => {
+    const summary = closedByLater();
+    const before = await healingBeforeResume(runsDir, summary, now().toISOString());
+    expect(before!.cases[0]!.endedAt).toBeDefined();
+    spoil(runsDir, "b");
+    const after = await healingBeforeResume(runsDir, summary, now().toISOString());
+    expect(after!.cases[0]!.endedAt).toBeUndefined();
   });
 
   it("says the history is still being read when the scan is not waited for, and keeps a new run unlinked", async () => {
