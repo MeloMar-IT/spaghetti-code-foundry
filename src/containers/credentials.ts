@@ -173,7 +173,7 @@ function walkCodexTargets(flow: Flow, config: Config, repo: string, load: typeof
 }
 
 const kindText = (t: Target): string => `${t.agent} (${t.providerName})`;
-const LOGIN_VARS: Record<Agent, readonly string[]> = { claude: CLAUDE_LOGIN_VARS, codex: CODEX_LOGIN_VARS };
+const LOGIN_VARS: Record<Agent, readonly string[]> = { claude: CLAUDE_LOGIN_VARS, codex: CODEX_LOGIN_VARS, copilot: [] };
 
 /** The sign-in values of one target: [source text, values]. Never throws; `note` is a line when the sign-in cannot be found. */
 function signInOf(t: Target, d: CredentialDeps, env: NodeJS.ProcessEnv): { values: string[]; note?: string } {
@@ -251,6 +251,7 @@ export async function runCredentials(d: CredentialDeps): Promise<ChosenCredentia
     if (done.has(key)) continue;
     done.add(key);
     if (LOCAL_KINDS.includes(t.provider.kind)) continue; // a local provider needs no sign-in
+    if (t.agent === "copilot") continue; // a Copilot step is refused in a run container
     let found: ReturnType<typeof signInOf>;
     try {
       found = signInOf(t, d, env);

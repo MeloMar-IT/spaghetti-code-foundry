@@ -10,7 +10,7 @@ import { getRepo } from "../auth/repos.js";
 import { API_CODER_REFUSED, CONFIG_PATH, configVersion, editConfigText, parseConfigText, readConfigText, STALE_CONFIG, type Config } from "../config.js";
 import { writeAtomic } from "../engine/policy-store.js";
 import { CODEX_CONTAINER_DEFAULT_MODEL } from "../agents/codex-model.js";
-import { providerStatuses } from "../agents/health.js";
+import { copilotStatus, providerStatuses } from "../agents/health.js";
 import { specReadiness, type ReadinessFacts, type SpecReadiness } from "../agents/readiness.js";
 import { AGENT_ROLES } from "../flow/schema.js";
 import { sharedSetupCheck } from "../setup-check.js";
@@ -56,7 +56,8 @@ const MAX_SPEC = 200;
 const MAX_LOCAL_MODELS = 10;
 
 /** The warning for one agent in both roles. */
-export const sameAgentWarning = (agent: Agent): string => `Coder and reviewer are both ${agent === "claude" ? "Claude" : "Codex"}: the review is less independent.`;
+const WARNING_NAMES: Record<Agent, string> = { claude: "Claude", codex: "Codex", copilot: "GitHub Copilot" };
+export const sameAgentWarning = (agent: Agent): string => `Coder and reviewer are both ${WARNING_NAMES[agent]}: the review is less independent.`;
 
 const bad = (msg: string): HttpError => new HttpError(400, msg);
 
@@ -239,10 +240,10 @@ export function applyRolesChange(o: { text: string; change: RolesChange; reposit
   return { text: out.text, before, config: out.config, changed: out.text !== o.text };
 }
 
-/** The setup check (Claude Code, Codex) and the provider probes, together. */
+/** The setup check (Claude Code, Codex), the provider probes and the Copilot check, together. */
 export async function readinessFacts(ctx: Parameters<Route>[0], config: Config): Promise<ReadinessFacts> {
-  const [setup, providers] = await Promise.all([sharedSetupCheck({ claudeBin: ctx.opts.claudeBin }), providerStatuses(config)]);
-  return { setup, providers };
+  const [setup, providers, copilot] = await Promise.all([sharedSetupCheck({ claudeBin: ctx.opts.claudeBin }), providerStatuses(config), copilotStatus()]);
+  return { setup, providers, copilot };
 }
 
 function configOf(text: string): Config {

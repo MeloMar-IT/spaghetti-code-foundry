@@ -14,7 +14,7 @@
 Spaghetti Code Foundry runs **flows**: YAML files describing a pipeline of steps that is executed
 headlessly on the user's machine, against a git repository. Steps are:
 
-- **agent steps** (`type: claude`) — run a coding agent (Claude Code, or OpenAI's Codex CLI)
+- **agent steps** (`type: claude`) — run a coding agent (Claude Code, OpenAI's Codex CLI, or GitHub Copilot CLI)
   with a prompt, in the run's workspace. The agent can read and edit files.
 - **shell steps** (`type: shell`) — run a shell command (`sh -c`) in the workspace. Exit code 0
   is success.
@@ -40,7 +40,7 @@ one_per_repo: true            # optional: only one run of this flow (and other s
                               #   set it for flows that change code, leave it out for read-only flows
 defaults:                     # optional, apply to every agent step unless the step overrides them
   model: claude-sonnet-5-5
-  agent: claude               # claude | codex
+  agent: claude               # claude | codex | copilot
   provider: anthropic
   agent_role: coder           # coder | reviewer: the agent set for that role in the config
   effort: high                # low | medium | high | xhigh | max
@@ -199,7 +199,7 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
     Implement this: {{task}}
     Add tests. Do not commit.
   model: claude-sonnet-5-5          # optional; see "Models" below
-  agent: codex                      # optional: claude (default) or codex
+  agent: codex                      # optional: claude (default), codex or copilot
   provider: ollama                  # optional: a provider name (anthropic, openai, ollama, lmstudio, or the user's own)
   agent_role: reviewer              # optional: coder or reviewer; takes the model set in config.yaml (roles.*) unless model, agent or provider is set
   skip_if_signed_out: true          # optional: when the agent is signed out, fail the step (follow on_failure) instead of pausing
@@ -274,8 +274,19 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
 | `codex:gpt-5` | Codex with a specific model |
 | `ollama:qwen3-coder` | Claude Code on a local Ollama model |
 | `codex:ollama:gpt-oss:20b` | Codex on a local Ollama model |
+| `copilot` | GitHub Copilot CLI with its default model |
+| `copilot:gpt-5` | Copilot with a specific model (`copilot:github:gpt-5` names the provider too) |
 
 Leave `model` out to use the flow default / the user's routing rules.
+
+**GitHub Copilot steps (`agent: copilot`): limits of this version.**
+
+- Copilot needs the Copilot CLI installed and a stored token (`scf auth set-copilot-token`, see the user guide). Without a token the step waits as signed out, or with `skip_if_signed_out: true` it fails and follows `on_failure`.
+- A Copilot step is refused before it starts in a user's or team's run, in a run container, with `repo_ops`, and with `sandbox: true`.
+- Copilot runs no shell commands and no MCP tools. Its file tools are limited by operation, and it has no sandbox of its own.
+- `effort` is not passed; the run log says so. No cost or token counts are recorded; premium requests are logged.
+- `resume:` continues the session of an earlier Copilot step in the same run. When that session cannot be continued (it is gone, the earlier step kept no session id, or this step has `skills: off` or `catalog`), the step fails with the reason and starts no new session. A step that goes on after its own time limit starts a new session only when the old one is gone.
+- Resuming a step that ran on another agent, or on the `else` model of a routing rule, gives the earlier answer as context, as for other agents.
 
 ### `shell` — a command
 

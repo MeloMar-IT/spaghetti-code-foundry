@@ -265,9 +265,12 @@ function validTimeZone(tz: string): boolean {
   }
 }
 
-export const PROVIDER_KINDS = ["anthropic", "openai", "ollama", "lmstudio", "anthropic-compatible"] as const;
+export const PROVIDER_KINDS = ["anthropic", "openai", "ollama", "lmstudio", "anthropic-compatible", "github"] as const;
 
-/** Where an agent's model runs. anthropic/anthropic-compatible serve Claude Code, openai serves Codex, local ones serve both. */
+/**
+ * Where an agent's model runs. anthropic/anthropic-compatible serve Claude Code, openai serves Codex, local ones serve both,
+ * github serves GitHub Copilot and needs no key or base_url.
+ */
 const ProviderSchema = z
   .object({
     kind: z.enum(PROVIDER_KINDS),
