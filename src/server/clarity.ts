@@ -88,7 +88,7 @@ export function candidatesFor(ctx: ApiContext, now = new Date()): Candidate[] {
 }
 
 /** Takes one sample and saves it. Returns the new state; undefined when the file is from a newer version (not touched). */
-export function sampleClarity(ctx: ApiContext, now = new Date(), turn: Pick<ReturnType<typeof turnFor>, "all" | "data"> = turnFor(ctx, now)): ClarityState | undefined {
+export function sampleClarity(ctx: ApiContext, now = new Date(), turn: Pick<ReturnType<typeof turnFor>, "all" | "data" | "unbuilt"> = turnFor(ctx, now)): ClarityState | undefined {
   const prev = readState();
   if (!prev) return undefined;
   const acted = new Set((turn.data.continuing ?? []).map((i) => i.key));
@@ -98,7 +98,7 @@ export function sampleClarity(ctx: ApiContext, now = new Date(), turn: Pick<Retu
     acted: acted.has(i.key), dismissed: !acted.has(i.key) && !shown.has(i.key),
   }));
   const unsettled = new Set(ctx.watchers.tracked().filter((t) => !t.status.lastOk).map((t) => t.watcher.id));
-  const state = sampleState(prev, { items, missing: missing(candidatesFor(ctx, now), turn.all), unsettled }, now);
+  const state = sampleState(prev, { items, missing: missing(candidatesFor(ctx, now), [...turn.all, ...turn.unbuilt]), unsettled }, now);
   writeState(state);
   return state;
 }

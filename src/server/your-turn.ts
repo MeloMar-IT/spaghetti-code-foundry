@@ -20,11 +20,12 @@ import { askText, isAskDetector } from "../monitor/work-detectors.js";
 import { activeRefusals } from "../governance/refusals.js";
 import { isWatcherReleaseBuild } from "../release/auto-build.js";
 import { hiddenRuns } from "../release/superseded.js";
-import { nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
+import { asksOwner, nextStep, releaseWatchersFor, trackingWatcher, type NextData, type NextStep } from "../next-step.js";
+import { knownIssueState } from "../issue-states.js";
 import { homeChangeLine, homeChangeSummary, homeChangeTitle, homeNotices } from "../test-home.js";
-import { buildTurn, runOrigin, soonest, type ReleaseTime, type TurnSource, type YourTurn } from "../your-turn.js";
+import { buildTurn, listedIssues, runOrigin, soonest, type ReleaseTime, type TurnSource, type YourTurn } from "../your-turn.js";
 import { HttpError, readJson, send, str } from "./http.js";
-import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry } from "./next.js";
+import { collectNext, indexReady, knownRuns, ownerInfo, runSince, type Entry, type IssueEntry } from "./next.js";
 import type { ApiContext, Route } from "./server.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
@@ -204,12 +205,39 @@ export function heldGapStories(watcher: string): TurnSource[] {
   });
 }
 
-/** Every current item (dismissed ones too) and the page. */
+/** Running and queued work: the run ids, and the issues ("repo#issue", lower case) they are for. */
+interface LiveWork { runs: Set<string>; issues: Set<string> }
+
+function liveWork(q: ReturnType<ApiContext["scheduler"]["queue"]>, briefs: ReturnType<ApiContext["scheduler"]["briefs"]>): LiveWork {
+  const runs = new Set([...q.active.map((a) => a.runId), ...q.pending.map((p) => p.runId)]);
+  const issues = new Set<string>();
+  const add = (repo: string | undefined, issue: string | undefined) => {
+    if (repo && issue) issues.add(`${repo}#${issue}`.toLowerCase());
+  };
+  for (const p of q.pending) add(p.githubRepo, p.issue);
+  for (const b of briefs) if (runs.has(b.runId)) add(b.githubRepo, b.issue);
+  return { runs, issues };
+}
+
+/**
+ * A question or approval of an issue the Foundry will not build (#1677): the issue is closed, or it is listed only because
+ * of a waiting label (`extra`: no build label) and no run of it is running or queued. It is not an item under Your turn.
+ */
+function unbuiltQuestion(e: IssueEntry, live: LiveWork): boolean {
+  if (e.next.issue === undefined || !asksOwner(e.next.kind)) return false;
+  if (knownIssueState(e.next.repo, e.next.issue) === "closed") return true;
+  return !!e.extra && !(e.runId && live.runs.has(e.runId)) && !live.issues.has(e.key.toLowerCase());
+}
+
+/** Every current item (dismissed ones too) and the page. `unbuilt` are the questions left off it, see unbuiltQuestion. */
 export function turnFor(ctx: ApiContext, now = new Date()) {
   const cfg = ctx.config();
   const list = knownRuns(ctx);
   const tracked = ctx.watchers.tracked();
   const c = collectNext(ctx, list);
+  const q = ctx.scheduler.queue();
+  const briefs = ctx.scheduler.briefs();
+  const work = liveWork(q, briefs);
 
   const fromEntry = (e: Entry): TurnSource => {
     const error = e.next.kind === "watcher_error";
@@ -221,7 +249,8 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   // A refusal that would happen again is one item (#922): it speaks for its refused runs and for every story that waits for it.
   const refusals = activeRefusals(ctx.scheduler.refusedRuns?.() ?? [], { config: () => cfg });
   const refusedRuns = new Set(refusals.flatMap((r) => r.runIds));
-  const entries = [...c.watchers, ...c.issues];
+  const hiddenIssues = c.issues.filter((e) => unbuiltQuestion(e, work));
+  const entries = [...c.watchers, ...c.issues.filter((e) => !hiddenIssues.includes(e))];
   const sources: TurnSource[] = entries
     .filter((e) => e.next.kind !== "decision" && !(e.next.kind === "failed" && e.next.runId && refusedRuns.has(e.next.runId)))
     .map(fromEntry);
@@ -279,14 +308,12 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   }
 
   // An issue closed on GitHub while its run is busy is no longer tracked: the watcher's hold is all there is.
-  const q = ctx.scheduler.queue();
-  const live = new Set([...q.active.map((a) => a.runId), ...q.pending.map((p) => p.runId)]);
   for (const t of tracked) {
     for (const h of t.status.holds ?? []) {
       const id = h.next.runId;
       if (h.next.kind !== "closed_elsewhere" || h.issue === undefined || !id || t.issues.some((i) => i.issue === h.issue)) continue;
       const run = list.find((r) => r.runId === id) ?? ctx.scheduler.slimOf(id);
-      if (!live.has(id) && run?.status !== "waiting") continue; // the run is over: nothing is left to cancel
+      if (!work.runs.has(id) && run?.status !== "waiting") continue; // the run is over: nothing is left to cancel
       const since = h.since ?? (run ? runSince(run) : h.seen);
       // A queued run has no run page yet: the Runs page lists the queue, where it can be cancelled.
       const next = run ? h.next : { ...h.next, where: { label: "Runs page", url: "#/runs" } };
@@ -305,7 +332,6 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     .filter((i) => i.extra || (t.status.holds ?? []).some((h) => h.issue === i.issue && h.byLabel))
     .map((i) => `${t.watcher.github_repo}#${i.issue}`.toLowerCase())));
   const cutoff = now.getTime() - RECENT_MS;
-  const briefs = ctx.scheduler.briefs();
   let evalIds: Set<string> | undefined;
   for (const b of briefs) {
     const recent = Date.parse(b.finishedAt ?? b.startedAt) >= cutoff;
@@ -344,7 +370,17 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   const shown = foldSignIn(sources.filter((s) => !s.next.runId || !hidden.has(s.next.runId)));
   const who = ownerInfo(ctx, list);
   for (const s of shown) Object.assign(s, who(s.next.runId));
-  return { ...buildTurn(shown, { dismissed: readStore(), acted: actedNow(ctx, now), building: stories.size, releaseAt: release?.at }), building: stories.size, release };
+  return { ...buildTurn(shown, { dismissed: readStore(), acted: actedNow(ctx, now), building: stories.size, releaseAt: release?.at }), building: stories.size, release, unbuilt: hiddenIssues.map(fromEntry) };
+}
+
+/**
+ * Every issue Your turn speaks for, the questions left off it included: the monitor reads this, so such an issue is not
+ * reported as "waiting label, not listed".
+ */
+export function turnIssues(ctx: ApiContext, now = new Date()): { repo: string; issue: number }[] {
+  const t = turnFor(ctx, now);
+  const unbuilt = t.unbuilt.flatMap((s) => (s.next.issue === undefined ? [] : [{ repo: s.next.repo, issue: s.next.issue }]));
+  return [...listedIssues(t.all), ...unbuilt];
 }
 
 export function yourTurn(ctx: ApiContext): YourTurn {
@@ -356,10 +392,11 @@ export function yourTurn(ctx: ApiContext): YourTurn {
  * 30 days (the holds live in memory, so right after a restart they are not there yet).
  */
 export function dismissTurn(ctx: ApiContext, key: string, now = new Date()) {
-  const { all } = turnFor(ctx, now);
+  const { all, unbuilt } = turnFor(ctx, now);
   const item = all.find((i) => i.key === key);
   if (!item || !item.dismissable) throw new HttpError(404, "no such item");
-  const current = new Set(all.map((i) => i.key));
+  // A question left off the page can come back: its dismissal is kept like that of a current item.
+  const current = new Set([...all, ...unbuilt].map((i) => i.key));
   const store: Store = {};
   for (const [k, e] of Object.entries(readStore())) {
     if (current.has(k) || now.getTime() - Date.parse(e.at) <= (e.aside ? ASIDE_KEEP_MS : KEEP_MS)) store[k] = e;
