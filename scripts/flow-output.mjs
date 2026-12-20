@@ -6,16 +6,19 @@
 //                            be a mix of old and new, and src/flow/load.ts refuses them
 //   .generation-lock-<pid>   one for each running generator. A pack holds one too, in flows/ and tests/fixtures/flows/:
 //                            a generator of an older version does not know the pack lock, only these. It is named after
-//                            the npm process, or 0 (always "running", so only postpack or a person removes it) when
-//                            that process cannot be told.
+//                            the npm process, or 0 when that process cannot be told. A 0 lock counts as running while
+//                            the pack lock holds; once that lock is gone, the next generator or pack removes it.
+//                            (A generator of an older version always takes 0 for running.)
 //
 // And one in the repository root:
 //   .flow-pack-lock          held from npm's prepack to its postpack, so no generator writes while the archive is made.
 //                            It names the npm process that packs, and holds as long as that process runs. When the
 //                            process cannot be told (Windows, no `ps`), it holds until someone deletes it. No age ends it.
+//                            A generator takes it for a moment to remove a left-over 0 lock, so no pack starts then.
 //
 // Run as a script: `prepack` takes the pack lock, `postpack` checks and drops it, and without an argument it fails when
-// an output folder holds an unfinished generation.
+// an output folder holds an unfinished generation. Both hooks get npm's pid as a second argument (the hook shell's
+// $PPID); `ps` is only used when that is not there.
 import { execFileSync } from "node:child_process";
 import { closeSync, fsyncSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 // Syncing a folder makes its entries (new, renamed or removed files) durable. Windows cannot open a folder for this.
@@ -136,7 +139,7 @@ export function unfinished(dirs, io) {
 
 // Every generator makes its own lock file first and then looks for the others, so of two that overlap at least one
 // sees the other and stops. The file of a process that no longer runs is removed; no one else uses that name.
-function lock(dirs, io, pid, held) {
+function lock(dirs, io, pid, held, packPath) {
   for (const dir of dirs) {
     const own = join(dir, `.generation-lock-${pid}`);
     io.writeFile(own, "");
@@ -144,8 +147,11 @@ function lock(dirs, io, pid, held) {
     for (const name of io.list(dir)) {
       const other = Number(LOCK_RE.exec(name)?.[1] ?? pid);
       if (other === pid) continue;
-      if (io.alive(other)) throw new Error(`build-flows: another run is writing the flows (process ${other}); no flow was changed. If no such run exists, delete ${join(dir, name)}`);
-      io.remove(join(dir, name));
+      const path = join(dir, name);
+      // 0 is no process: such a lock belongs to a pack, and is left over when no pack stands behind it.
+      const running = other === 0 ? !removeLeftovers([path], packPath, io, pid) : io.alive(other);
+      if (running) throw new Error(`build-flows: another run is writing the flows (process ${other}); no flow was changed. If no such run exists, delete ${path}`);
+      if (other !== 0) io.remove(path);
     }
   }
 }
@@ -165,12 +171,36 @@ function lockInfo(text) {
 }
 
 // Only a lock whose npm process is known to be gone is ignored. An empty or half-written lock holds.
-function refusePack(path, io) {
-  const text = io.read(path);
-  if (text === undefined) return;
+function packHolds(text, io) {
+  if (text === undefined) return false;
   const owner = lockInfo(text)?.owner;
-  if (owner !== undefined && !io.alive(owner)) return;
-  throw new Error(`build-flows: a package is being made (npm pack or npm publish); no flow was changed. If none runs, delete ${path}`);
+  return owner === undefined || io.alive(owner);
+}
+
+function refusePack(path, io) {
+  if (!packHolds(io.read(path), io)) return;
+  throw new Error(`build-flows: a package is being made (npm pack or npm publish); no flow was changed. If none runs, delete ${path}; the next npm run flows removes the generation locks it left`);
+}
+
+// Removes generation locks of a pack that is over, or returns false when a pack may stand behind them. No pack may
+// start between that check and the removal, or its own lock would be removed: the pack lock is taken for that time.
+function removeLeftovers(paths, packPath, io, pid) {
+  const remove = () => {
+    for (const path of paths) io.remove(path);
+    return true;
+  };
+  if (!io.create(packPath)) {
+    // A lock that names a gone process is never replaced, so no pack can start while it is there. A lock that has just
+    // gone says nothing: another pack may take it at once.
+    const text = io.read(packPath);
+    return text === undefined || packHolds(text, io) ? false : remove();
+  }
+  try {
+    io.writeFile(packPath, `${JSON.stringify({ owner: pid, at: new Date().toISOString() })}\n`);
+    return remove();
+  } finally {
+    io.remove(packPath);
+  }
 }
 
 function replaceAll(outputs, dirs, io, pid) {
@@ -224,7 +254,7 @@ export function commitOutputs(outputs, io, pid, packLock) {
   const packPath = packLock ?? join(ROOT, PACK_LOCK);
   try {
     try {
-      lock(dirs, files, own, locks);
+      lock(dirs, files, own, locks, packPath);
     } catch (e) {
       // A pack holds generation locks too, and its own message is clearer.
       refusePack(packPath, files);
@@ -328,6 +358,12 @@ function ancestors() {
   return [process.ppid, procParent(process.ppid)].filter((pid) => pid > 1);
 }
 
+/** The process that packs: the pid npm's hook shell passes as $PPID, else what `discover` (ps) says. */
+export function hookOwner(arg, discover = packOwner) {
+  const pid = /^\d{1,10}$/.test(arg ?? "") ? Number.parseInt(arg, 10) : 0;
+  return pid > 1 ? pid : discover();
+}
+
 /** Takes the pack lock (npm's prepack). Returns why the package cannot be made, or undefined. */
 export function startPack(root, io, owner, mine = ancestors) {
   if (owner === NO_ANSWER) {
@@ -337,7 +373,7 @@ export function startPack(root, io, owner, mine = ancestors) {
   const path = join(root, PACK_LOCK);
   // Only one of two can make the file, and a lock that is there is never replaced.
   if (!files.create(path)) {
-    return `build-flows: another package is being made, or one stopped halfway; if none runs, delete ${path}`;
+    return `build-flows: another package is being made, or one stopped halfway; if none runs, delete ${path}; the next pack or npm run flows then removes the generation locks it left`;
   }
   const held = [];
   let problem;
@@ -345,6 +381,8 @@ export function startPack(root, io, owner, mine = ancestors) {
     // Without an owner the lock keeps the processes around this one, so that postpack can still know it as its own.
     const near = owner === undefined ? mine() : undefined;
     files.writeFile(path, `${JSON.stringify({ owner, near, at: new Date().toISOString() })}\n`);
+    // We hold the pack lock, so a 0 lock here is left over from a pack without an owner.
+    if (owner !== undefined) releaseHolds(root, files, 0);
     holdForPack(root, files, owner ?? 0, held);
     problem = packProblem(root, files) ?? runningGenerator(root, files, owner);
   } catch (e) {
@@ -375,14 +413,14 @@ export function endPack(root, io, owner, mine = ancestors) {
   if (text === undefined) {
     // No pack holds the lock, so a generation lock without a process is left over too.
     if (own !== undefined) releaseHolds(root, files, own);
-    releaseHolds(root, files, 0);
+    removeLeftovers(packDirs(root).map((dir) => holdPath(dir, 0)), path, files, process.pid);
     return "build-flows: the pack lock was removed while the package was made, so a flow generation may have run; do not use this package, make it again";
   }
   const lock = lockInfo(text);
   // The lock of another pack stays, with its generation locks: it still protects that one.
   if (!isOurs(lock, owner, mine)) {
     if (own !== undefined) releaseHolds(root, files, own);
-    return `build-flows: the pack lock belongs to another package, so a flow generation may have run; do not use this package, make it again. If none runs, delete ${path}`;
+    return `build-flows: the pack lock belongs to another package, so a flow generation may have run; do not use this package, make it again. If none runs, delete ${path}; the next pack or npm run flows then removes the generation locks it left`;
   }
   const problem = packProblem(root, files);
   releaseHolds(root, files, lock.owner ?? 0);
@@ -391,7 +429,7 @@ export function endPack(root, io, owner, mine = ancestors) {
 }
 
 function runScript(step) {
-  const owner = () => (process.platform === "win32" ? undefined : packOwner());
+  const owner = () => (process.platform === "win32" ? undefined : hookOwner(process.argv[3]));
   if (step === "prepack") return startPack(ROOT, realIo, owner());
   if (step === "postpack") return endPack(ROOT, realIo, owner());
   return packProblem(ROOT);

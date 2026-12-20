@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { commitOutputs as commitWithLock, endPack,leftoverTemps, MARKER, NO_ANSWER, PACK_LOCK, packOwner, packProblem, realIo, startPack, tempPathOf, unfinished, type FlowOutput, type OutputIo } from "../scripts/flow-output.mjs";
+import { commitOutputs as commitWithLock, endPack,hookOwner, leftoverTemps, MARKER, NO_ANSWER, PACK_LOCK, packOwner, packProblem, realIo, startPack, tempPathOf, unfinished, type FlowOutput, type OutputIo } from "../scripts/flow-output.mjs";
 import { commitOutputs as oldCommit } from "./fixtures/flow-output-before-1613.mjs";
 import { IncompleteGenerationError, INCOMPLETE_MARKER,listFlows, loadFlow, readFlowText } from "../src/flow/load.js";
 
@@ -204,8 +204,8 @@ describe("an unfinished generation", () => {
     writeFileSync(join(dirs[0]!, MARKER), "");
     expect(packProblem(tmp)).toContain(MARKER);
     const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
-    expect(scripts.prepack).toBe("node scripts/flow-output.mjs prepack");
-    expect(scripts.postpack).toBe("node scripts/flow-output.mjs postpack");
+    expect(scripts.prepack).toBe("node scripts/flow-output.mjs prepack $PPID");
+    expect(scripts.postpack).toBe("node scripts/flow-output.mjs postpack $PPID");
   });
 
   it("is not left in this repository (run `npm run flows`)", () => {
@@ -369,9 +369,104 @@ describe("the pack lock", () => {
     expect(holds()).toEqual([]);
   });
 
-  it("keeps the lock when the npm shell is retained and neither ps nor /proc can name npm (macOS)", () => {
-    // npm runs each hook in its own shell, so the shell of postpack is not the one of prepack. Without ps, npm's pid
-    // cannot be read back, so the recorded owner is not confirmed; the lock is kept rather than trusting a live pid.
+  it("passes a healthy pack and cleans up when npm keeps its shell and ps fails in postpack (macOS)", () => {
+    expect(startPack(tmp, realIo, hookOwner(String(OWNER), () => NO_ANSWER), () => [4001])).toBeUndefined();
+    expect(endPack(tmp, realIo, hookOwner(String(OWNER), () => NO_ANSWER), () => [4002])).toBeUndefined();
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(holds()).toEqual([]);
+  });
+
+  it("recovers from an interrupted pack without an owner: delete the pack lock, then generate", () => {
+    const second = join(tmp, "tests", "fixtures", "flows");
+    mkdirSync(second, { recursive: true });
+    expect(startPack(tmp, realIo, undefined, () => [])).toBeUndefined();
+    fill();
+    const next = [out(dirs[0]!, "a"), out(second, "d")];
+    expect(() => commitOutputs(next)).toThrow(`If none runs, delete ${lockPath()}; the next npm run flows removes the generation locks`);
+    expect(oldFlows()).toEqual(["a", "b", "c"]);
+    rmSync(lockPath());
+    expect(commitOutputs(next).written).toHaveLength(2);
+    expect(holds()).toEqual([]);
+    expect(readdirSync(second)).toEqual(["d.yaml"]);
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(oldCommit(outputs, realIo, PID).written).toHaveLength(3);
+  });
+
+  it("removes the generation lock an interrupted pack without an owner left, when a pack with one runs", () => {
+    startPack(tmp, realIo, undefined, () => []);
+    rmSync(lockPath());
+    expect(startPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(holds()).toEqual([`.generation-lock-${OWNER}`]);
+    expect(endPack(tmp, realIo, OWNER)).toBeUndefined();
+    expect(holds()).toEqual([]);
+  });
+
+  it("removes a generation lock without an owner when the pack lock names a process that is gone", () => {
+    held(OWNER);
+    writeFileSync(hold(0), "");
+    expect(commitOutputs(outputs, { ...realIo, alive: (p) => p !== OWNER }, PID).written).toHaveLength(3);
+    expect(holds()).toEqual([]);
+    expect(readdirSync(tmp)).toContain(PACK_LOCK);
+  });
+
+  // A left-over 0 lock and a pack without an owner that starts while a generator removes it. Only flows/ exists.
+  it("keeps the lock of a pack that started just before the generator removes a left-over one", () => {
+    writeFileSync(hold(0), "");
+    let pack: string | undefined = "not started";
+    const io: OutputIo = {
+      ...realIo,
+      create: (path) => {
+        pack = startPack(tmp, { ...realIo, alive: () => false }, undefined, () => []);
+        return realIo.create(path);
+      },
+    };
+    fill();
+    expect(() => commitOutputs(outputs, io, PID)).toThrow("a package is being made");
+    expect(pack).toBeUndefined();
+    expect(holds()).toEqual([".generation-lock-0"]);
+    expect(() => oldCommit(outputs, realIo, PID)).toThrow("(process 0)");
+    expect(oldFlows()).toEqual(["a", "b", "c"]);
+  });
+
+  it("lets no pack start while the generator removes a left-over lock", () => {
+    writeFileSync(hold(0), "");
+    let pack: string | undefined;
+    const io: OutputIo = {
+      ...realIo,
+      remove: (path) => {
+        if (path === hold(0)) pack = startPack(tmp, realIo, undefined, () => []);
+        realIo.remove(path);
+      },
+    };
+    expect(commitOutputs(outputs, io, PID).written).toHaveLength(3);
+    expect(pack).toContain("another package is being made");
+    expect(holds()).toEqual([]);
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+  });
+
+  it("keeps a left-over lock when the pack lock goes away while it is looked at", () => {
+    writeFileSync(hold(0), "");
+    expect(() => commitOutputs(outputs, { ...realIo, create: () => false }, PID)).toThrow("(process 0)");
+    expect(holds()).toEqual([".generation-lock-0"]);
+  });
+
+  it("removes the pack lock it took when it cannot be written", () => {
+    writeFileSync(hold(0), "");
+    const full: OutputIo = {
+      ...realIo,
+      writeFile: (path, t) => {
+        if (path === lockPath()) throw Object.assign(new Error("simulated"), { code: "ENOSPC" });
+        realIo.writeFile(path, t);
+      },
+    };
+    expect(() => commitOutputs(outputs, full, PID)).toThrow("simulated");
+    expect(readdirSync(tmp)).not.toContain(PACK_LOCK);
+    expect(holds()).toEqual([".generation-lock-0"]);
+  });
+
+  it("keeps the lock when the hook gets no npm pid, npm's shell stays and ps does not answer", () => {
+    // The script run by hand, without the pid: the shell of postpack is not the one of prepack, so the recorded owner
+    // is not confirmed; the lock is kept rather than trusting a live pid.
     expect(startPack(tmp, realIo, OWNER)).toBeUndefined();
     expect(endPack(tmp, realIo, NO_ANSWER, () => [4002])).toContain("belongs to another package");
     expect(readdirSync(tmp)).toContain(PACK_LOCK);
@@ -386,6 +481,20 @@ describe("the pack lock", () => {
     writeFileSync(lockPath(), content);
     expect(endPack(tmp, alive, owner, () => [OWNER])).toContain("belongs to another package");
     expect(readFileSync(lockPath(), "utf8")).toBe(content);
+  });
+});
+
+describe("hookOwner", () => {
+  it("takes the pid of the hook shell without asking anything else", () => {
+    let asked = 0;
+    expect(hookOwner("4001", () => ++asked)).toBe(4001);
+    expect(asked).toBe(0);
+  });
+
+  it.each([undefined, "", "$PPID", "0", "1", "-5", "12x", "99999999999"])("asks ps when the argument is %j", (arg) => {
+    let asked = 0;
+    expect(hookOwner(arg, () => (asked++, NO_ANSWER))).toBe(NO_ANSWER);
+    expect(asked).toBe(1);
   });
 });
 
