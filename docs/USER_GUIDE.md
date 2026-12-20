@@ -4323,7 +4323,7 @@ log; none calls an AI or GitHub.
 | Queue not moving | jobs are queued, slots are free, and nothing started | critical | 15 minutes |
 | Restart overdue | a new version is installed and the server has not restarted; or a restart or drain holds ready work and a slot is free, and nothing started for `monitor.monitor_blind.minutes` (the stand-still rule is shared with Blind monitor) | major | more than 2 hours, or the blind-monitor limit (60 minutes by default) |
 | Develop is red | the tests after merges into develop failed for several different stories in a row, and those failures share a test file or cannot be named (a story that fails on different, named tests does not count toward the same cause) | critical | 2 different stories in a row, looking back 24 hours |
-| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step (the times kept for estimates; needs 3 earlier runs and more than 2 minutes) | minor | more than 3 times, 3 times in 24 hours |
+| Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step, which is also slow only when its time per model turn or per tool call is that much longer (the times kept for estimates; needs 3 earlier runs and more than 2 minutes; the turn and tool rule needs 10 usual visits with timing figures) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
@@ -4400,6 +4400,12 @@ Notes:
   own do not make it slower (#1592). A `test_budget_1` or `test_budget_2` visit that ran test files
   one at a time is compared per test file, and only with other such visits; its whole visit must
   still take more than 2 minutes, so a story that only changes more test files is not slow (#1659).
+  An agent visit is slow only when, besides its whole working time, its time per model turn or per tool
+  call is also more than `factor` times the usual one (#1681). The usual figures come from the visits
+  that recorded them (the step record's `agentTime`: turns, model time, tool time and tool calls, from
+  the final try only). With fewer than 10 such usual visits, or for a visit that lost time to the
+  network, a lock wait or with figures that do not add up, the rule is the same as before: the whole
+  working time decides. Older runs and shell steps are judged as before.
   Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.

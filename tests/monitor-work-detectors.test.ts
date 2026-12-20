@@ -870,6 +870,50 @@ describe("slow step", () => {
     });
   });
 
+  describe("an agent step with more work (#1681)", () => {
+    // Made-up figures built from the report (8 of 25 slow, usual 16%, usual 2 minutes, slowest 14): turns and calls were not in it.
+    const agentFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "claude", prompt: "p" }]);
+    interface Visit { min: number; agentTime: NonNullable<StepRecord["agentTime"]> }
+    const short: Visit = { min: 2, agentTime: { turns: 12, modelMs: 1.5 * MIN, toolMs: 0.5 * MIN, calls: 11 } };
+    const heavy = (min: number): Visit => ({ min, agentTime: { turns: 84, modelMs: 11 * MIN, toolMs: 3 * MIN, calls: 83 } });
+    const times = (count: number, v: Visit) => Array.from({ length: count }, () => v);
+    const runsOf = (visits: Visit[], timed = true) =>
+      visits.map(({ min, agentTime }, i) =>
+        done(min, { flowDef: agentFlow, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", type: "claude", durationMs: min * MIN, ...(timed ? { agentTime } : {}), startedAt: ago((10 + i + min) * MIN) })] }));
+    const baseline = [...times(32, short), ...times(5, heavy(14)), heavy(15)];
+    const window = [...times(17, short), ...times(8, heavy(14))];
+
+    it("does not report long visits that only had more turns and calls", () => {
+      expect(find("slow-step", { runs: runsOf(window), history: buildHistory(runsOf(baseline)) })).toEqual([]);
+    });
+
+    it("reports the same visits without the timing figures, as before", () => {
+      const f = find("slow-step", { runs: runsOf(window, false), history: buildHistory(runsOf(baseline, false)) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14 });
+    });
+
+    it.each([
+      ["model turns", { modelMs: 7.5 * MIN }],
+      ["tool calls", { toolMs: 6.5 * MIN }],
+    ])("reports an agent step with slower %s", (_what, slower) => {
+      const slow: Visit = { min: 8, agentTime: { ...short.agentTime, ...slower } };
+      const f = find("slow-step", { runs: runsOf(times(3, slow)), history: buildHistory(runsOf(times(10, short))) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ slow_visits: 3, visits: 3, usual_minutes: 2, slowest_minutes: 8 });
+    });
+
+    it("gives at most one finding, in whole visits, for old and new records together", () => {
+      const slower: Visit = { min: 8, agentTime: { ...short.agentTime, modelMs: 7.5 * MIN } };
+      const history = buildHistory([...runsOf(times(10, short)), ...runsOf(times(10, short), false)]);
+      const f = find("slow-step", { runs: [...runsOf(times(3, slower)), ...runsOf(times(3, slower), false), ...runsOf([heavy(14)])], history });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
+      expect(f[0]!.summary).toContain("Step b of flow issue-gitflow took more than 3 times its usual time, 6 of 7 times");
+      expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 2, slowest_minutes: 8 });
+    });
+  });
+
   it("does not count a visit outside the window, and needs a history", () => {
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(25 * 60)], history })).toEqual([]);
     expect(find("slow-step", { runs: [slow(10), slow(20), slow(30)] })).toEqual([]);

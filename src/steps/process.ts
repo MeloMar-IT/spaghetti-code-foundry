@@ -29,6 +29,8 @@ export interface ProcessResult {
   slotWait?: { waitedMs: number; countedMs: number; capped: boolean; pausedMs?: number };
   /** A container step: Docker's file sharing stopped (#1572). */
   dockerSharing?: true;
+  /** A step picked up after a restart of the server (#1467): its earlier output was read again, so when a line arrived says nothing. */
+  pickedUp?: true;
 }
 
 /** Filled by runProcess whenever it settles, also when it rejects: how long the process ran and how many bytes it printed. */
@@ -699,7 +701,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
       }
       log.end((err?: Error | null) => {
         if (err || logError) return reject(new Error(`could not write the log file (${(err as NodeJS.ErrnoException | null | undefined)?.code ?? logError?.code ?? "error"})`));
-        resolve({ exitCode: code, ...collected(stdout, stderr), timedOut, aborted, ...(slotWait ? { slotWait } : {}), ...(dockerSharing ? { dockerSharing: true as const } : {}) });
+        resolve({ exitCode: code, ...collected(stdout, stderr), timedOut, aborted, ...(slotWait ? { slotWait } : {}), ...(dockerSharing ? { dockerSharing: true as const } : {}), ...(kept ? { pickedUp: true as const } : {}) });
       });
     };
 
