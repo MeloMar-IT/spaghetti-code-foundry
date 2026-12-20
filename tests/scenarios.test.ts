@@ -150,7 +150,7 @@ describe("details", () => {
     // Your turn dropped it: the measure counts the omission.
     const ctx = scenarioCtx(queued);
     const turn = turnFor(ctx, NOW);
-    const cut = { all: [] as typeof turn.all, data: { ...turn.data, count: 0, groups: [], continuing: [] } };
+    const cut = { ...turn, all: [] as typeof turn.all, data: { ...turn.data, count: 0, groups: [], continuing: [] } };
     sampleClarity(ctx, NOW, cut);
     expect(sampleClarity(ctx, new Date(NOW.getTime() + 60_000), cut)!.missed).toBe(1);
   });

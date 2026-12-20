@@ -32,6 +32,8 @@ export interface World {
   active?: string[];
   /** Run ids queued without a run file yet. */
   pending?: string[];
+  /** Queued jobs with the repository and issue they are for (as a job of a run has them). */
+  pendingJobs?: { runId: string; githubRepo: string; issue: string }[];
   restart?: { why: "new_version" | "data_folder"; since: string };
 }
 
@@ -56,7 +58,13 @@ export function scenarioCtx(w: World): ApiContext {
       whenIndexReady: async () => {},
       ownerOf: (id: string) => w.runs.find((r) => r.runId === id)?.owner,
       briefs: () => briefsOf(w.runs),
-      queue: () => ({ pending: (w.pending ?? []).map((runId) => ({ runId, kind: "run", enqueuedAt: ago(0.01) })), active: (w.active ?? []).map((runId) => ({ runId })) }),
+      queue: () => ({
+        pending: [
+          ...(w.pending ?? []).map((runId) => ({ runId, kind: "run", enqueuedAt: ago(0.01) })),
+          ...(w.pendingJobs ?? []).map((j) => ({ runId: j.runId, kind: "run", githubRepo: j.githubRepo, issue: j.issue, enqueuedAt: ago(0.01) })),
+        ],
+        active: (w.active ?? []).map((runId) => ({ runId })),
+      }),
       isActive: (id: string) => (w.active ?? []).includes(id),
     },
     watchers: { tracked: () => w.tracked, statuses: () => [] },
