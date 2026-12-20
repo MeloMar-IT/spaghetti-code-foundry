@@ -136,8 +136,7 @@ import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRu
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
-import { turnFor, yourTurnRoutes } from "./your-turn.js";
-import { listedIssues } from "../your-turn.js";
+import { turnIssues, yourTurnRoutes } from "./your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
 import { turnActionRoutes } from "./turn-actions.js";
 import { turnChangeRoutes } from "./turn-change.js";
@@ -585,7 +584,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let budgetFor: ReturnType<typeof budgetService> | undefined;
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
-    needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
+    needsYou: () => { try { return turnIssues(ctx); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
         reliabilityBudget: (repo, signal) => (budgetFor ??= budgetService(ctx))(repo, signal),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),

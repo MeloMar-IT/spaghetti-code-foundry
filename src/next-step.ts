@@ -384,6 +384,11 @@ function blockerClause(b: BlockerInfo): string {
 /** Kinds of a blocker that need the owner (an answer or a decision). */
 const NEEDS_YOU = new Set<NextKind>(["questions", "planner_questions", "owner_action", "approve_plan", "approve_split", "approval"]);
 
+/** Does a record of this kind ask the owner something: an answer, an action only they can do, or a decision? */
+export function asksOwner(kind: NextKind): boolean {
+  return NEEDS_YOU.has(kind);
+}
+
 /** The blockers that hold everything up: down every "waits for another story", each issue once. */
 function rootBlockers(bs: BlockerInfo[] | undefined, seen = new Set<string>()): BlockerInfo[] {
   const out: BlockerInfo[] = [];
