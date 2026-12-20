@@ -55,6 +55,8 @@ export interface StepRecord {
   tools?: { calls: number; totalMs: number; maxMs: number };
   /** The largest input of one model turn (input + cache read + cache creation tokens), the largest over all tries. Claude steps only; absent on Codex, shell and older runs. */
   contextTokens?: number;
+  /** Where the time of the final, successful Claude try went (#1681): model responses, time without and with an open tool call (whole ms, test-slot waits taken off) and tool calls. Absent when the figures are not complete, after an earlier try, on a step picked up after a restart, and on failed, Codex, shell and older records. */
+  agentTime?: { turns: number; modelMs: number; toolMs: number; calls: number };
   /** Time (ms) the step waited for a test slot, over all its tries; the time limit does not count it. Absent on older runs and on steps that did not wait. */
   slotWaitMs?: number;
   /** Time (ms) the step waited in tools/area-lock for a lock another run held, over all its tries; its time limit still counts it. Absent on older runs and steps that did not wait. */

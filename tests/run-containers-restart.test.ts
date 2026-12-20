@@ -864,6 +864,24 @@ describe("a resume that cannot pick up the kept step (#1618)", () => {
     expect(stepExecs).toHaveLength(2);
   });
 
+  it("records no timing for a claude step picked up after a restart: its output is read again, not as it happened (#1681)", async () => {
+    const prompt = "TIMED\nWRITE a.txt x\nHOLD go\nSAY done";
+    const yaml = JSON.stringify({ name: "look", workspace: "empty", steps: [{ id: "look", type: "claude", prompt }] });
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(yaml, client, { signal: controller.signal });
+    await until("the step", () => existsSync(join(workspace(), "go.started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    release();
+    const done = await resume(client);
+    expect(done.status, done.reason).toBe("succeeded");
+    expect(stepExecs).toHaveLength(1);
+    // the replayed session did make its call: only the timing is left out
+    expect(done.history.at(-1)!.tools?.calls).toBe(1);
+    expect(done.history.at(-1)!.agentTime).toBeUndefined();
+  });
+
   it("picks up a kept claude step when its AI account cannot be read", async () => {
     const prompt = "HOLD go\nSAY done";
     const yaml = JSON.stringify({ name: "look", workspace: "empty", steps: [{ id: "look", type: "claude", permission_mode: "plan", prompt }] });
