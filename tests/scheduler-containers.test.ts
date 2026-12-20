@@ -68,6 +68,22 @@ describe("the queue without the run container service", () => {
     expect(started).toEqual(["resume"]);
   });
 
+  it("holds the retry after an outage like a new run, also until an old answer is checked again (#1600)", async () => {
+    const runId = "20261001-120000-bbbb";
+    mkdirSync(join(tmp, "runs", runId));
+    writeFileSync(join(tmp, "runs", runId, "run.json"), JSON.stringify({ runId, flow: "f", flowDef: FLOW, repo: tmp, status: "failed", startedAt: new Date().toISOString(), vars: {}, history: [], totalCostUsd: 0 }));
+    let why: string | undefined;
+    let answer: () => void = () => {};
+    const asked = new Promise<void>((r) => (answer = r));
+    make(down(() => why, { stale: () => true, recheck: () => asked }));
+    s.submit({ kind: "resume", runId, dependencyRetry: true }, { source: "retry" });
+    expect(started).toEqual([]); // the answer is too old to start on
+    why = DOWN;
+    answer();
+    await vi.waitFor(() => expect(limitOf(runId)).toBe("containers"));
+    expect(started).toEqual([]);
+  });
+
   it("asks again by itself on a fake clock and starts the held run once the service answers", async () => {
     vi.useFakeTimers();
     try {

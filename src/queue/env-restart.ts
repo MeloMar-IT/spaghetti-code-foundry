@@ -1,5 +1,5 @@
 import { connect } from "node:net";
-import { isEnvironmentFailure, notAFixOf } from "../failure.js";
+import { containerServiceFailed, isEnvironmentFailure, notAFixOf } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 
 /** A run that failed because of its environment (a cut network) is restarted at most this many times. */
@@ -37,6 +37,8 @@ export type RestartCause = "network" | "setup" | "limit";
  * started (setup), or it hit a usage limit. A test that was red before the change (`baseline`) has its own hold. Pure.
  */
 export function restartCause(run: Planned): RestartCause | undefined {
+  // A container service that did not answer has its own single retry (#1600): no restart of this kind, and no try used.
+  if (containerServiceFailed(run)) return undefined;
   const k = notAFixOf(run);
   // A run with no step records is restarted only when its workspace failed: a refusal (policy, autonomy, governance) is a decision.
   if (k === "setup" && !run.history?.length && !run.workspaceFailed) return undefined;
@@ -70,6 +72,22 @@ export function limitRestart(run: Pick<RunSummary, "startedAt" | "finishedAt" | 
   const ended = Date.parse(run.finishedAt ?? run.startedAt);
   const at = (Number.isFinite(ended) ? ended : 0) + (LIMIT_BACKOFF_MS[tries] ?? 0);
   return now >= at ? { kind: "due", tries } : { kind: "wait", at, tries };
+}
+
+/** The marker of the comment after the last retry on a usage limit. */
+export function limitSpentMarker(runId: string): string {
+  return `<!-- claude-factory run=${runId} limit-spent -->`;
+}
+
+/** The comment after the last retry on a usage limit failed too. */
+export function limitSpentComment(runId: string): string {
+  return `${envSpentSentence("limit")}\n\n${limitSpentMarker(runId)}`;
+}
+
+/** Does the issue show that comment already? Also in the form it had before it got a marker of its own. */
+export function hasLimitSpentNote(comments: readonly { body: string }[], runId: string): boolean {
+  const before = `<!-- claude-factory run=${runId} -->`;
+  return comments.some((c) => c.body.includes(limitSpentMarker(runId)) || (c.body.includes(before) && c.body.includes(envSpentSentence("limit"))));
 }
 
 /** The sentence of the comment when the tests were still red before the change after the last new try. */

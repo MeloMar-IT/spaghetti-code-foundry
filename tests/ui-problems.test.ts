@@ -18,6 +18,7 @@ let sent: { method: string; url: string }[];
 let bodies: any[];
 let state: any;
 let fails: Record<string, string>;
+let answers: Record<string, object>;
 let failStatus: Record<string, number>;
 let details: any;
 let config: any;
@@ -60,6 +61,7 @@ beforeEach(() => {
   sent = [];
   bodies = [];
   fails = {};
+  answers = {};
   failStatus = {};
   state = base();
   details = { evidence: ["Flows: issue-gitflow"], stories: [{ issue: 12, url: "https://github.com/o/a/issues/12", current: true }, { issue: 9, url: "http://x/9", current: false }], runs: [{ id: "run-1", status: "failed", startedAt: iso(9) }] };
@@ -77,7 +79,7 @@ beforeEach(() => {
     if (url.startsWith("/api/monitor/findings/")) return reply(details);
     if (url === "/api/monitor/story") return reply({ story: { made: true, issue: 31, url: "https://github.com/o/a/issues/31" } });
     if (url === "/api/config") return reply(config);
-    return reply({});
+    return reply(answers[`${init.method} ${url}`] ?? {});
   };
 });
 afterEach(() => {
@@ -106,6 +108,32 @@ const modalRoot = () => (globalThis as any).document.getElementById("modal-root"
 const rowOf = (main: FakeElement, text: string) => main.all("tr").find((r) => r.textContent.includes(text))!;
 const labels = (row: FakeElement) => row.all("button").map((b) => b.textContent);
 const disabled = (b: FakeElement | undefined) => b?.attrs.disabled !== undefined;
+
+describe("Repaired without you", () => {
+  const week = { days: 7, failed: 2, rule: 1, investigator: 0, owner: 1, open: 0, withoutOwnerPercent: 50, afterQuestion: 0 };
+  const healing = (month: Record<string, unknown> = {}) => ({
+    windows: [week, { ...week, days: 30, failed: 4, open: 2, afterQuestion: 1, ...month }],
+    causes: [{ cause: "A problem in the code (step run_tests)", count: 1 }], unrecorded: 3, unreadable: 0,
+  });
+
+  it("shows the table of both periods, the investigator sentence and what needed you", async () => {
+    state.healing = healing();
+    const main = await draw();
+    expect(rowOf(main, "last 7 days").all("td").map((c) => c.textContent)).toEqual(["last 7 days", "2", "1", "0", "1", "0", "50%"]);
+    expect(rowOf(main, "last 30 days").all("td").map((c) => c.textContent)).toEqual(["last 30 days", "4", "1", "0", "1", "2", "50%"]);
+    expect(main.textContent).toContain("The investigator only asks you questions so far");
+    expect(main.textContent).toContain("1 of your repairs came after a question from the investigator.");
+    expect(main.textContent).toContain("A problem in the code (step run_tests): 1");
+    expect(main.textContent).toContain("3 failed runs from older versions");
+  });
+
+  it("says when nothing failed, and draws nothing without figures", async () => {
+    state.healing = healing({ failed: 0, afterQuestion: 0 });
+    expect((await draw()).textContent).toContain("No failed or stopped runs in the last 30 days.");
+    delete state.healing;
+    expect((await draw()).textContent).not.toContain("Repaired without you");
+  });
+});
 
 describe("the switch for the whole monitor (monitor.enabled)", () => {
   const enabled = (value: boolean) => S("monitor.enabled", "Monitor on", { kind: "boolean", default: true, value, stored: !value });
@@ -464,6 +492,17 @@ describe("the page", () => {
     expect(sent.map((s) => `${s.method} ${s.url}`)).toEqual(["POST /api/settings/reset", "GET /api/monitor"]);
     expect(bodies[0]).toEqual({ key: "monitor.restart_loop.resumes" });
     expect(putVersions).toEqual(["v1"]);
+  });
+
+  it("Back to default says so when the change is not confirmed on disk", async () => {
+    state.settings[0].stored = true;
+    answers["POST /api/settings/reset"] = { key: "monitor.restart_loop.resumes", removed: true, warning: "it could not be confirmed on disk: after a power cut the old settings may come back" };
+    const r = rowOf((await draw()).all("table").at(-1)!, "restart-loop");
+    button(r, "Back to default (5)")!.click();
+    await wait();
+    const toastText = document.getElementById("toast")!.textContent;
+    expect(toastText).toContain("but it could not be confirmed on disk: after a power cut the old settings may come back");
+    expect(toastText).not.toBe("");
   });
 
   it("a refused reset shows its message and does not reload", async () => {

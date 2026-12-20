@@ -333,7 +333,9 @@ describe("the daily budgets", () => {
     const c = cfg({ daily_budget_usd: 1, max_cost_usd_per_turn: 5 });
     const paid = { free: false };
     expect(callCap(c, paid, { unrecorded: 0 }, { now })).toBeCloseTo(1, 6);
-    expect(callCap(c, paid, { unrecorded: 0.4 }, { now })).toBeCloseTo(0.6, 6);
+    expect(callCap(c, paid, { unrecorded: 0, held: 0.4 }, { now })).toBeCloseTo(0.6, 6);
+    // what is the account's alone does not count for the Foundry: the holds do
+    expect(callCap(c, paid, { unrecorded: 0.4 }, { now })).toBeCloseTo(1, 6);
     expect(callCap(cfg({ max_cost_usd_per_turn: 5 }), paid, { unrecorded: 0.4, account: { budget: 0.5, spent: 0.05 } }, { now })).toBeCloseTo(0.05, 6);
     expect(callCap(c, paid, { unrecorded: 0, account: { budget: undefined, spent: 9 } }, { now })).toBeCloseTo(1, 6);
     expect(callCap(c, { free: true }, { unrecorded: 0.4 }, { now })).toBeUndefined();

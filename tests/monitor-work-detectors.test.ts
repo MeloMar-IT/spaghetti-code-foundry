@@ -81,6 +81,12 @@ describe("stuck run", () => {
     expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN)] })).toHaveLength(1);
   });
 
+  it("leaves out a run whose step waits for a local model, not one that stopped waiting", () => {
+    const modelWait = { step: "build", provider: "ollama", target: "claude:ollama:q", since: ago(5 * HOUR) };
+    expect(find("stuck-run", { active: [stuck(5 * HOUR, { modelWait })] })).toEqual([]);
+    expect(find("stuck-run", { active: [stuck(5 * HOUR)] })).toHaveLength(1);
+  });
+
   it("is quiet when asleep, counts from the wake-up, and ignores runs that are not running", () => {
     const old = stuck(5 * HOUR);
     expect(find("stuck-run", { active: [old], asleep: true })).toEqual([]);
@@ -802,6 +808,35 @@ describe("slow step", () => {
     expect(find("slow-step", { runs: visits(1, false), history: mixed })).toEqual([]);
   });
 
+  describe("time budget per file (#1659)", () => {
+    // The figures are made up from the evidence of the issue: the usual time was about 0 min, the slowest 4 min.
+    const budgetFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "test_budget_1", type: "shell", run: "x" }]);
+    const visit = (sec: number, testRuns: object, endedMinAgo = 40) =>
+      done(0, { flowDef: budgetFlow, testRecording: 1, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "test_budget_1", durationMs: sec * 1000, testRuns, startedAt: ago(endedMinAgo * MIN + sec * 1000) })] });
+    const usual = (sec: number, files: number) => Array.from({ length: 10 }, () => visit(sec, { alone: files }));
+    const seven = (sec: number, files: number) => Array.from({ length: 7 }, (_, i) => visit(sec, { alone: files }, 10 * (i + 1)));
+    const none = Array.from({ length: 30 }, () => visit(0.1, {}));
+
+    it("does not report a story that only changed more test files", () => {
+      expect(find("slow-step", { runs: seven(240, 5), history: buildHistory(usual(24, 1)) })).toEqual([]);
+      expect(find("slow-step", { runs: seven(240, 5), history: buildHistory([...usual(24, 1), ...none]) })).toEqual([]);
+    });
+
+    it("reports the same minutes when they are for one file", () => {
+      const f = find("slow-step", { runs: seven(240, 1), history: buildHistory(usual(24, 1)) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|test_budget_1");
+    });
+
+    it("reports files that all got slower, up to the time limit", () => {
+      expect(find("slow-step", { runs: seven(300, 5), history: buildHistory(usual(20, 5)) })).toHaveLength(1);
+    });
+
+    it("leaves a visit under 2 minutes alone, also with one slow file among fast ones", () => {
+      expect(find("slow-step", { runs: seven(76, 5), history: buildHistory(usual(20, 5)) })).toEqual([]);
+    });
+  });
+
   it("reports the slowest visit per full test run, not the whole visit (#1441 review)", () => {
     const usual = buildHistory(Array.from({ length: 10 }, () => done(10)));
     const twoRuns = [10, 20, 30].map((end) =>
@@ -1257,8 +1292,9 @@ describe("repair classes", () => {
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(21);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(21);
+    expect(REPAIRS).toHaveLength(22);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(22);
+    expect(REPAIRS.find((r) => r.name === "self-heal-action")).toMatchObject({ repair: "auto", where: "src/server/help-self-heal-act.ts" });
     expect(REPAIRS.find((r) => r.name === "ask-foundry-action")).toMatchObject({ repair: "auto", where: "src/server/help-alone.ts" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });

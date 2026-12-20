@@ -2,6 +2,8 @@ import { parse } from "yaml";
 import { describeSettings, settingValue } from "../settings/describe.js";
 import { configVersion, parseConfigText, readConfigText, type MonitorConfig } from "../config.js";
 import { storyKey } from "../monitor/breaker.js";
+import { healingRunOfBrief } from "../monitor/healing.js";
+import { healingReport } from "../monitor/healing-history.js";
 import { evidenceLines, readFindings, saveFindings, type Finding, type StoryRef } from "../monitor/findings.js";
 import { fixState, tryAgain, waitsForPerson } from "../monitor/fix.js";
 import { buildingStories, byUrgency, findingState, madeToday } from "../monitor/state.js";
@@ -157,7 +159,7 @@ export const monitorRoutes: Route = async (ctx, req, res, seg, method, user) => 
     } catch {
       raw = {};
     }
-    return send(res, 200, { ...view(ctx), ...lists(ctx, fromFile), settings: monitorSettings(fromFile ?? ctx.config().monitor, fromFile ? raw : {}) }), true;
+    return send(res, 200, { ...view(ctx), ...lists(ctx, fromFile), settings: monitorSettings(fromFile ?? ctx.config().monitor, fromFile ? raw : {}), healing: healingReport(ctx.opts.runsDir, ctx.scheduler.briefs().map(healingRunOfBrief), new Date()) }), true;
   }
   if (seg[1] === "mutes") {
     if (seg.length === 2 && method === "POST") {

@@ -1,13 +1,19 @@
 // Run containers 8 (#1467): a step in a run container goes on when the server restarts. The container service is the real one
 // (handleRequest) over an in-memory docker whose `run` starts the step runner in this process; "the restart" is an abort with
 // RESTART_INTERRUPT and a second run of resumeRun with the same service, the same container and the same run folder.
+// test-budget: every case is a real run through the service, the step runner and a resume, with child processes; together they take about a minute.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { modelPlaces } from "../src/agents/model-places.js";
+import { compareModels } from "../src/analyst/compare.js";
 import { addRepo } from "../src/auth/repos.js";
 import { createUser } from "../src/auth/users.js";
 import { heavySteps, heavyWaitLine, isPlaceWaiting, type HeavySlot } from "../src/containers/heavy-steps.js";
+import { KEPT_SIGN_IN_LINE } from "../src/containers/kept-steps.js";
+import { resetRedactCache } from "../src/credentials/redact.js";
+import { addCredential } from "../src/credentials/store.js";
 import { clearTokenCache } from "../src/github-app.js";
 import { type FakeGithubApp, fakeGithubApp } from "./helpers/github-app.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -18,7 +24,8 @@ import type { ContainerClient } from "../src/containers/run-steps.js";
 import { type DockerExec, type ServiceOptions, handleRequest, newServiceState } from "../src/containers/service.js";
 import { resetSandboxCache } from "../src/engine/os-sandbox.js";
 import { engineHooksDir } from "../src/engine/guards.js";
-import { RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../src/engine/running.js";
+import { RunPolicy } from "../src/engine/policy-hooks.js";
+import { RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE } from "../src/engine/running.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import { cancelStep, runStep, startStepRunner, writeCredentials } from "../tools/containers/step-runner.mjs";
@@ -319,6 +326,9 @@ describe("a restart while a step runs on the else model of its routing rule (#15
     expect(resumed?.agent).toMatch(/^codex:openai/);
     expect(resumed).toMatchObject({ ok: true, switched: { to: "codex:openai", why: "gave no verdict line" } });
     expect(resumed?.output).toMatch(/^VERDICT: OK/); // read by the Codex parser
+    // two records, one switch: the comparison per model counts one visit (#1585)
+    expect([interrupted?.continuesSwitch, resumed?.continuesSwitch]).toEqual([undefined, true]);
+    expect(compareModels([done], { since: "2000-01-01T00:00:00.000Z", now: new Date() }).rows).toMatchObject([{ ran: 1, elseTookOver: { count: 1, of: 1 } }]);
     expect(resumed?.earlierCostUsd).toBeUndefined();
     expect(done.totalCostUsd).toBeCloseTo(0.01 + (interrupted?.costUsd ?? 0) + (resumed?.costUsd ?? 0));
     expect(runJson().elseTry).toBeUndefined();
@@ -347,6 +357,49 @@ describe("a restart while a step runs on the else model of its routing rule (#15
     expect(last.agent).toMatch(/^codex:openai/);
     expect(last.switched).toEqual({ from: "claude:anthropic:haiku", to: "claude:anthropic:opus", why: "ended without a result", rule: 1 });
     expect(runJson().elseTry).toBeUndefined();
+  });
+});
+
+describe("a restart while a step holds a place of a local model (#1584)", () => {
+  const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"] });
+  // Codex: a local model needs no sign-in in a run container
+  const prompt = "RUN touch started; i=0; while [ ! -f go ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done\nSAY done";
+  const yaml = JSON.stringify({ name: "local", workspace: "empty", steps: [{ id: "code", type: "claude", model: "codex:ollama:qwen3-coder", prompt }] });
+
+  async function restartLocalStep(client: ContainerClient) {
+    const controller = new AbortController();
+    const first = go(yaml, client, { config, signal: controller.signal });
+    await until("the agent", () => existsSync(join(workspace(), "started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep).toMatchObject({ stepId: "code", place: "ollama" });
+  }
+
+  it("takes the place of the surviving step at the resume, so no other run gets it", async () => {
+    const client = startService();
+    await restartLocalStep(client);
+    const done = resume(client, { config });
+    expect(modelPlaces.tryTake("ollama", 1)).toBeUndefined();
+    release();
+    expect((await done).status).toBe("succeeded");
+    expect(stepExecs).toHaveLength(1);
+    expect(modelPlaces.inUse("ollama")).toBe(0);
+  });
+
+  it("does not wait behind its own reservation when the container is gone and the step runs again", async () => {
+    const client = startService();
+    await restartLocalStep(client);
+    await client.request({ op: "stop", runId: "rc1" });
+    release();
+    const stop = new AbortController();
+    // a step that waits behind itself would never end: cancel it then, so the test fails on the status
+    const onUpdate = (s: { modelWait?: unknown }) => {
+      if (s.modelWait) stop.abort();
+    };
+    const done = await resume(client, { config, signal: stop.signal, onUpdate });
+    expect(done.status).toBe("succeeded");
+    expect(stepExecs).toHaveLength(2);
+    expect(modelPlaces.inUse("ollama")).toBe(0);
   });
 });
 
@@ -556,5 +609,194 @@ describe("a restart of the server (#1467)", () => {
       boxes.clear();
       rmSync(join(workspace(), "go"), { force: true });
     }
+  });
+});
+
+describe("a resume that cannot pick up the kept step (#1618)", () => {
+  let kc: FakeKeychain;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    saved = process.env.FACTORY_HOME;
+    process.env.FACTORY_HOME = join(tmp, "home");
+    kc = fakeKeychain();
+    addCredential({ userId: "11111111-1111-4111-8111-111111111111", type: "token", name: "gh", secret: "fake-restart-token-0001" }, { ownerOk: () => true });
+  });
+  afterEach(() => {
+    kc.remove();
+    resetRedactCache();
+    if (saved === undefined) delete process.env.FACTORY_HOME;
+    else process.env.FACTORY_HOME = saved;
+  });
+
+  const breakStore = (): void => {
+    resetRedactCache();
+    kc.fail("find");
+  };
+  const mendStore = (): void => {
+    kc.fail();
+    resetRedactCache();
+  };
+  /** What a resume that could not pick up the step leaves: an interrupted run with its container and record. */
+  const expectKept = (failed: { status: string; reason?: string }): void => {
+    expect(failed.status).toBe("failed");
+    expect(failed.reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep).toMatchObject({ stepId: "wait" });
+    expect(dockerOps()).toEqual(["run"]);
+    expect(requests.some((q) => q.op === "cancel")).toBe(false);
+  };
+  const expectPickedUp = async (client: ContainerClient): Promise<void> => {
+    release();
+    const done = await resume(client);
+    // the interrupted attempt and the pickup: a resume that could not pick the step up records nothing
+    expect(done.history.map((h) => h.id)).toEqual(["wait", "wait"]);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    expect(stepExecs).toHaveLength(1);
+    expect(dockerOps()).toEqual(["run", "rm"]);
+    expect(runJson().containerStep).toBeUndefined();
+  };
+
+  it("keeps the step and its container when the stored credentials cannot be read at the resume", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    const kept = runJson().containerStep.requestId;
+    breakStore();
+    expectKept(await resume(client));
+    expect(runJson().containerStep.requestId).toBe(kept); // the same step and output: nothing is started again
+    mendStore();
+    await expectPickedUp(client);
+  });
+
+  it("keeps them when a stop before the step ends the resume before the pickup (a gate, not a failure)", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    const failed = await resume(client, { stopBefore: (id: string) => (id === "wait" ? "stopped for the test" : undefined) });
+    expect(failed.reason).toBe(RESTART_INTERRUPTED);
+    expect(runJson().containerStep).toMatchObject({ stepId: "wait" });
+    expect(dockerOps()).toEqual(["run"]);
+    expect(liveLog()).toContain('could not be picked up (stopped for the test)');
+    expect(stepExecs).toHaveLength(1);
+    await expectPickedUp(client);
+  });
+
+  it("does not pause before the kept step for a waiting restart: it is picked up first (#1588)", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    release();
+    const done = await resume(client, { stopBefore: () => RESTART_PAUSE });
+    expect(done.history.map((h) => h.id)).toEqual(["wait", "wait"]);
+    expect(done.pausedForUpdate).toBeUndefined();
+    expect(stepExecs).toHaveLength(1);
+    expect(liveLog()).not.toContain('paused before "wait"');
+  });
+
+  it("keeps the else switch of a step whose pickup failed, and does not count the switch again on the next pickup", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "fake-openai-key-value");
+    vi.stubEnv("CODEX_API_KEY", "");
+    try {
+      const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"], cost_limits: false, router: { rules: [{ step: "^review$", model: "haiku", else: "codex" }] } });
+      const prompt = "Check it. End with one line VERDICT: OK\nSAY VERDICT: OK\nMODEL haiku SAY looks fine\nRUN touch started; i=0; while [ ! -f go ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done";
+      const yaml = JSON.stringify({ name: "review", workspace: "empty", steps: [{ id: "review", type: "claude", permission_mode: "plan", prompt }] });
+      const client = startService();
+      const controller = new AbortController();
+      const first = go(yaml, client, { config, signal: controller.signal });
+      await until("the else try", () => existsSync(join(workspace(), "started")));
+      controller.abort(RESTART_INTERRUPT);
+      expect((await first).reason).toBe(RESTART_INTERRUPTED);
+      // the store fails inside the loop, after the try has saved its switch and before the kept step is collected
+      const failed = await resume(client, { config, stopBefore: () => (breakStore(), undefined) });
+      expect(failed.reason).toBe(RESTART_INTERRUPTED);
+      expect(runJson().containerStep).toMatchObject({ stepId: "review" });
+      expect(runJson().elseTry).toMatchObject({ step: "review", recorded: true }); // the switch was already counted
+      mendStore();
+      release();
+      const done = await resume(client, { config });
+      expect(done.status).toBe("succeeded");
+      expect(done.history.at(-1)).toMatchObject({ ok: true, continuesSwitch: true });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("keeps them when the store fails only after the run has reused its container", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    const failing: ContainerClient = {
+      request: (req, o) => {
+        if (req.op === "step") breakStore(); // asked after the run-start check, before the step
+        return client.request(req, o);
+      },
+    };
+    const failed = await resume(failing);
+    expectKept(failed);
+    expect(failed.history).toHaveLength(1); // only the interrupted attempt: the step is not recorded again
+    mendStore();
+    release();
+    const done = await resume(client);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    expect(stepExecs).toHaveLength(1);
+    expect(dockerOps()).toEqual(["run", "rm"]);
+  });
+
+  it("keeps them when the policy refuses the step at step.before", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    // no rule of a shipped or own pack can deny a contained shell step here, so the policy's answer is replaced
+    const at = RunPolicy.prototype.at;
+    const spy = vi.spyOn(RunPolicy.prototype, "at").mockImplementation(function (this: RunPolicy, boundary, facts, step) {
+      return boundary === "step.before" ? { decisions: [], denied: { reason: "denied by the test policy" } } : at.call(this, boundary, facts, step);
+    });
+    try {
+      expectKept(await resume(client));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(liveLog()).toContain("could not be picked up (denied by the test policy)");
+    release();
+    const done = await resume(client);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    expect(stepExecs).toHaveLength(1);
+  });
+
+  it("keeps them when the bot token cannot be had at the start of the run", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    const config = ConfigSchema.parse({ containers: { runs: "on", image: TEST_IMAGE }, protected_branches: ["main"], bot: { gh_token_env: "SCF_TEST_UNSET_BOT_VAR" } });
+    expectKept(await resume(client, { config }));
+    expect(liveLog()).toContain("SCF_TEST_UNSET_BOT_VAR");
+    release();
+    const done = await resume(client);
+    expect(done.history.at(-1)?.error).toMatch(/3/);
+    expect(stepExecs).toHaveLength(1);
+  });
+
+  it("runs the step again when the container is gone by the next resume, and says why", async () => {
+    const client = startService();
+    await restartDuringStep(WAIT, client);
+    breakStore();
+    expectKept(await resume(client));
+    await client.request({ op: "stop", runId: "rc1" }); // what the deadline of the container does
+    mendStore();
+    release();
+    await resume(client);
+    expect(liveLog()).toContain('the step "wait" runs again: the run container is gone');
+    expect(stepExecs).toHaveLength(2);
+  });
+
+  it("picks up a kept claude step when its AI account cannot be read", async () => {
+    const prompt = "HOLD go\nSAY done";
+    const yaml = JSON.stringify({ name: "look", workspace: "empty", steps: [{ id: "look", type: "claude", permission_mode: "plan", prompt }] });
+    const client = startService();
+    const controller = new AbortController();
+    const first = go(yaml, client, { signal: controller.signal });
+    await until("the step", () => existsSync(join(workspace(), "go.started")));
+    controller.abort(RESTART_INTERRUPT);
+    expect((await first).reason).toBe(RESTART_INTERRUPTED);
+    writeFileSync(join(runsDir, "rc1", "run.json"), JSON.stringify({ ...runJson(), aiAccounts: { unreadable: true } }));
+    release();
+    const done = await resume(client);
+    expect(done.status, done.reason).toBe("succeeded");
+    expect(stepExecs).toHaveLength(1);
+    expect(liveLog()).toContain(KEPT_SIGN_IN_LINE);
   });
 });

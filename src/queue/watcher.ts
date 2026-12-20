@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync } from "node:fs";
+import type { LocalStoryFacts } from "../stories/local-store.js";
 import { join } from "node:path";
 import { getRepo } from "../auth/repos.js";
 import { watcherOwner } from "../auth/run-owner.js";
@@ -9,7 +10,8 @@ import { errorLine, explainError, isRestartStop, isSignInStop } from "../errors.
 import { activeRefusals, refusalFor, refusalLifted, refusalOf, type ActiveRefusal, type RefusalCheck } from "../governance/refusals.js";
 import { signInRetry } from "../auth/ai-sign-in.js";
 import { ActorSchema, RepositorySchema } from "../evidence/identity.js";
-import { watcherRef } from "../telemetry/envelope.js";
+import { WATCHER_SOURCES, watcherRef } from "../telemetry/envelope.js";
+import type { Flow } from "../flow/schema.js";
 import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { loadFlow } from "../flow/load.js";
 import { isSkillGapStop } from "../skills/gap-issues.js";
@@ -19,8 +21,9 @@ import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from ".
 import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
-import { failedIndex, failureSummary, isBaselineStop } from "../failure.js";
-import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
+import { dependencyTriesFor } from "./dependency-tries.js";
+import { dependencyRetryDue, failedIndex, failureSummary, isBaselineStop } from "../failure.js";
+import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, hasLimitSpentNote, limitSpentComment,limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
 import { LABEL_WORDS } from "../words.js";
@@ -112,6 +115,17 @@ export function watcherFlowName(cfg: Pick<WatcherConfig, "flow" | "source">): st
   return f;
 }
 
+/**
+ * The flow a watcher runs, loaded the way a run loads it ("default" is the flow of its source). Throws when it cannot be loaded.
+ * The source is checked here: the settings checks call this with settings that did not pass the schema.
+ */
+export function loadWatcherFlow(w: { flow: string; source: string }, repo: string): Flow {
+  if (w.flow !== "default") return loadFlow(w.flow, repo).flow;
+  const source = WATCHER_SOURCES.find((s) => s === w.source);
+  if (!source) throw new Error("unknown watcher source: there is no default flow for it");
+  return loadFlow(watcherFlowName({ flow: w.flow, source }), repo).flow;
+}
+
 export { parseInterval } from "./interval.js";
 
 /** The newest run per issue or pull request number. */
@@ -158,6 +172,8 @@ export interface WatcherDeps {
   envBackoffMs?: readonly number[];
   /** Can GitHub be reached? Asked before a restart: when not, the restart waits and no try is used up. Default: a connection to github.com. */
   reachable?: () => Promise<boolean>;
+  /** Is the run container service answering again (asked fresh)? Without it, a run that failed on it is never resumed here. */
+  containersUp?: () => Promise<boolean>;
 }
 
 export interface WatcherStatus {
@@ -250,6 +266,10 @@ const FILE_CHECK_MS = 30_000;
 const OVERRULE_GH_MS = 30_000;
 /** The limit of the label write that corrects a finished run's label while another story holds the lock. */
 const LABEL_FIX_MS = 30_000;
+const NOTE_WRITE_MS = 30_000;
+/** What `correctStatusLabel` did; "possible": a dry look found something to correct. */
+export type LabelCorrection = "done" | "not-done" | "unconfirmed" | "not-needed" | "refused" | "possible";
+
 /** Thrown by the guard of a label write when the issue was seen closed while the write waited (#1337); never leaves the watcher. */
 class ClosedMeanwhile extends Error {
   constructor() { super("the issue was closed meanwhile"); }
@@ -333,6 +353,12 @@ export class Watcher {
   commentReadMs = 15_000;
   /** Time limit of every label write in an issue's label order (#1255, #1384). */
   labelFixMs = LABEL_FIX_MS;
+  /** How long the write of the used-up usage limit comment may take. */
+  noteWriteMs = NOTE_WRITE_MS;
+  /** Runs whose used-up usage limit comment the issue shows. In memory only: the issue's comments are the record. */
+  private limitNoted = new Set<string>();
+  /** Runs whose used-up usage limit comment is being written: a later check does not write it a second time. */
+  private limitPosting = new Set<string>();
   /** Time all comment reads of one check share. */
   commentBudgetMs = 120_000;
   /** Issues whose comment read used its whole time limit, and until when they are not read again. */
@@ -1134,6 +1160,38 @@ export class Watcher {
     }
   }
 
+  /** Did this run stop on a usage limit, with all its retries used up? */
+  private limitSpent(run: RunSummary): boolean {
+    return this.cfg.restart_on_environment_failure && run.status === "stopped" && /usage limit reached/.test(run.reason ?? "") &&
+      !isSignInStop(run.reason) && limitRestart(run, (this.d.now ?? Date.now)()).kind === "spent";
+  }
+
+  /**
+   * The comment after the last retry on a usage limit: written once, and tried again on every check until the issue shows
+   * it. The comments are read first, so a comment GitHub took although the call failed is not written again.
+   */
+  private async noteLimitSpent(n: number, run: RunSummary, read: () => Promise<Comment[] | undefined>, alive: () => void): Promise<void> {
+    const id = run.runId;
+    if (this.limitNoted.has(id) || this.limitPosting.has(id)) return;
+    const comments = await read();
+    alive();
+    // Asked again: another check may have started the write while this one read.
+    if (!comments || this.limitPosting.has(id)) return;
+    if (hasLimitSpentNote(comments, id)) {
+      this.limitNoted.add(id);
+      return;
+    }
+    this.limitPosting.add(id);
+    try {
+      await this.store.comment(n, limitSpentComment(id), this.noteWriteMs);
+      this.limitNoted.add(id);
+    } catch (e) {
+      this.d.log(`[${this.cfg.id}] ! #${n} comment on the used up usage limit retries: ${errorLine(e instanceof Error ? e.message : String(e))}; a later check posts it`);
+    } finally {
+      this.limitPosting.delete(id);
+    }
+  }
+
   /** Update labels when a run we started finishes (the next tick would also reconcile). */
   private labelWhenDone(issue: number, runId: string) {
     if (this.waitingFor.has(runId)) return;
@@ -1309,12 +1367,12 @@ export class Watcher {
   }
 
   /** Queues the resume. False, and nothing queued, when another process drives the run: it is left to that process. */
-  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false): boolean {
+  private resume(issue: number, runId: string, why: string, decision?: { approved: boolean; by: string; note?: string }, labelled = false, first?: { storyAt?: string }, from?: string, asNewRun = false, envRestartTry = false, byPerson = false, dependencyTry = false): boolean {
     if (this.drivenElsewhere(runId)) {
       this.act(`#${issue} run ${runId} is driven by another process → left to it`);
       return false;
     }
-    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}) }, first, asNewRun);
+    this.submit(issue, "issue", { kind: "resume", runId, ...(from ? { from } : {}), decision, ...(envRestartTry ? { envRestart: true as const } : {}), ...(dependencyTry ? { dependencyRetry: true as const } : {}), ...(byPerson ? { healer: "owner" as const } : {}) }, first, asNewRun);
     this.act(`#${issue} ${why} → resuming run ${runId}${labelled ? ` · label → ${jobLabel(this.d.scheduler.isActive(runId) ? "active" : "queued", this.L)}` : ""}`);
     return true;
   }
@@ -1652,7 +1710,24 @@ export class Watcher {
     return true;
   }
 
-  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; skipIf?: () => boolean }) {
+  /** No job of the run waits or runs, and the wait after an earlier try of its retry has passed (#1630). */
+  private mayQueueDependencyRetry(runId: string): boolean {
+    const { scheduler, now = Date.now } = this.d;
+    return !scheduler.isActive(runId) && !scheduler.isQueued(runId) && dependencyTriesFor(scheduler).mayTry(runId, now());
+  }
+
+  /** `stillResumable`, and the run was not parked, archived or retried since. */
+  private stillRetryable(n: number, was: RunSummary, mark: number): boolean {
+    if (!this.stillResumable(n, was, mark)) return false;
+    const now = this.d.scheduler.get(was.runId);
+    return !!now && dependencyRetryDue(now);
+  }
+
+  /**
+   * `skipIf` is asked after the wait for the issue's order and, for a local story, under its lock with the story as it is then.
+   * `fresh` reads the story again after that wait, right before `skipIf` and the write; false writes nothing.
+   */
+  private async correctLabel(n: number, label: string | undefined, runId: string, remove: string[], o?: { timeoutMs?: number; alive?: () => void; fresh?: () => Promise<boolean>; skipIf?: (story?: LocalStoryFacts) => boolean }) {
     const repair = { repo: this.repo, issue: n, label, runId, at: new Date().toISOString() };
     let givenUp = false;
     let skipped = false;
@@ -1661,14 +1736,15 @@ export class Watcher {
       // before the write: a check given up while it waited for the order or for the lock writes nothing.
       const alive = o?.alive;
       const checked = alive ? () => { try { alive(); } catch (e) { givenUp = true; throw e; } } : undefined;
-      const guard = () => {
+      const guard = (story?: LocalStoryFacts) => {
         checked?.();
-        if (o?.skipIf?.()) throw new ClosedMeanwhile(); // closed while the write waited for the story lock (#1337)
+        if (o?.skipIf?.(story)) throw new ClosedMeanwhile(); // closed or changed while the write waited for the story lock (#1337)
       };
-      await inOrder(this.labelKey(n), () => {
+      await inOrder(this.labelKey(n), async () => {
         checked?.();
-        if (o?.skipIf?.()) { skipped = true; return Promise.resolve(); } // the issue was seen closed while this waited: no write (#1261)
-        return this.store.setLabels(n, label, remove, o?.timeoutMs ?? this.labelFixMs, guard);
+        // the read comes first: what skipIf says must still hold when the write starts
+        if ((o?.fresh && !(await o.fresh())) || o?.skipIf?.()) { skipped = true; return; } // closed or changed while this waited: no write (#1261)
+        await this.store.setLabels(n, label, remove, o?.timeoutMs ?? this.labelFixMs, guard);
       });
     } catch (e) {
       if (e instanceof ClosedMeanwhile) skipped = true;
@@ -1679,6 +1755,76 @@ export class Watcher {
     }
     if (skipped) return; // nothing was written, so nothing is recorded as done
     recordRepair(labelCorrected(repair, "done"));
+  }
+
+  /**
+   * The one label correction self-healing may make (#1603): an open story whose newest run is this failed run, and that
+   * wears exactly the working or the queued label while nothing of it runs or waits, gets the failed label. A story with
+   * no status label is left alone: the next check could start a new run for it. `dryRun` only says whether there is
+   * something to correct. `may` is asked again right before the write.
+   */
+  async correctStatusLabel(issue: number, runId: string, o: { may: () => boolean; dryRun?: boolean }): Promise<LabelCorrection> {
+    if (this.retired || this.cfg.source !== "issues") return "refused";
+    return this.asRepo(async (): Promise<LabelCorrection> => {
+      const mark = closedMark();
+      /** The status labels of the story; undefined when it is not an open story (no epic, no pull request). */
+      const wornNow = async (): Promise<string[] | undefined> => {
+        const got = await this.store.get(issue, this.labelFixMs);
+        if (!got || String(got.state).toLowerCase() !== "open" || (got as { pull_request?: unknown }).pull_request) return undefined;
+        const names = (got.labels ?? []).map((l) => (typeof l === "string" ? l : (l.name ?? "")));
+        if (isTrackingEpic({ number: issue, body: got.body, labels: names })) return undefined;
+        const lower = names.map((n) => n.toLowerCase());
+        return this.allStatus.filter((s) => lower.includes(s.toLowerCase()));
+      };
+      const fits = async (): Promise<boolean> => {
+        const worn = await wornNow();
+        return worn?.length === 1 && isBusyLabel(worn[0], this.L);
+      };
+      /** Synchronous: it also runs right before the write. */
+      const idle = (): boolean => {
+        const newest = this.d.scheduler.briefs().find((b) => b.githubRepo === this.repo && b.issue === String(issue));
+        if (this.retired || seenClosedAfter(this.repo, issue, mark) || newest?.dirName !== runId) return false;
+        let run: RunSummary | undefined;
+        try {
+          run = this.d.scheduler.get(runId);
+        } catch {
+          return false;
+        }
+        return !!run && run.status === "failed" && labelFor(run, this.L) === this.L.failed && !this.issueBusy(issue, run);
+      };
+      /** Exactly one status label, and it is the working or the queued one. */
+      const fitting = (names: readonly string[]): boolean => {
+        const lower = names.map((n) => n.toLowerCase());
+        const worn = this.allStatus.filter((s) => lower.includes(s.toLowerCase()));
+        return worn.length === 1 && isBusyLabel(worn[0], this.L);
+      };
+      if (!idle() || !(await fits())) return "not-needed";
+      if (o.dryRun) return o.may() ? "possible" : "refused";
+      let refused = false;
+      try {
+        // asked again after the wait for the order and, for a local story, under its lock with the labels it has then
+        await this.correctLabel(issue, this.L.failed, runId, this.allStatus, {
+          // GitHub has no story lock: read the story again inside the order; a failed read writes nothing
+          fresh: async () => {
+            const ok = await fits().catch(() => false);
+            refused ||= !ok;
+            return ok;
+          },
+          skipIf: (story) => (refused = !o.may() || !idle() || (!!story && (story.state !== "open" || !fitting(story.labels)))),
+        });
+      } catch {
+        // a write can fail after the label was changed: the story says what happened
+      }
+      if (refused) return "refused";
+      try {
+        const worn = await wornNow();
+        if (worn?.length !== 1 || worn[0] !== this.L.failed) return "not-done";
+      } catch {
+        return "unconfirmed";
+      }
+      this.act(`#${issue} label → ${this.L.failed} (self-healing)`);
+      return "done";
+    });
   }
 
   /** A status label write in the issue's label order, skipped when the issue was seen closed since `mark` (#1261, #1337). True when written. */
@@ -1871,6 +2017,7 @@ export class Watcher {
     // A queued resume of a run that ended in another process (e.g. `scf resume` in a terminal) is not needed any more.
     for (const b of this.d.scheduler.dropEndedResumes((x) => x.githubRepo === this.repo && !!x.issue)) this.act(`#${b.issue} run ${b.runId} ended (${b.status}) outside this server → its queued resume is dropped`);
     const runs = this.latestRuns("issue");
+    dependencyTriesFor(this.d.scheduler).prune(this.d.runsDir);
     const redFlow = this.redFlow();
     if (redFlow) {
       const own = [...(this.cfg.exclude_labels ?? [])];
@@ -2093,7 +2240,9 @@ export class Watcher {
       // A run that waits for a code area is not working, though it holds a slot.
       const job: JobState = running && !(run!.status === "running" && this.d.areaWait?.(run!)) ? "active"
         : running || queuedId !== undefined || (!!run && this.d.scheduler.isQueued(run.runId)) ? "queued" : undefined;
-      const off = worn.map((l) => labelLies(l, job, run, this.L)).find((x) => x !== undefined);
+      // The failed label of a story whose usage limit retries are used up is right, though its run only says "stopped".
+      const gaveUp = !job && !!run && status === this.L.failed && this.limitSpent(run);
+      const off = gaveUp ? undefined : worn.map((l) => labelLies(l, job, run, this.L)).find((x) => x !== undefined);
       if (off) {
         const checks = (this.labelOff.get(n) ?? 0) + 1;
         offNow.set(n, checks);
@@ -2223,7 +2372,7 @@ export class Watcher {
                 track.runId = runId;
                 await this.followJob(n, runId, this.L.queued);
               } else {
-                if (!this.resume(n, run.runId, `overruled by @${by}`, undefined, true, first, action.replan)) continue;
+                if (!this.resume(n, run.runId, `overruled by @${by}`, undefined, true, first, action.replan, false, false, true)) continue;
                 this.plannedAgain(n, run.runId, accepted);
                 await this.followJob(n, run.runId, this.L.queued);
               }
@@ -2488,7 +2637,7 @@ export class Watcher {
         if (limit?.kind === "spent") {
           if (!this.stillResumable(n, run, closedFrom)) continue;
           await this.labelUnlessClosed(n, this.L.failed, this.allStatus, closedFrom, alive);
-          if (this.cfg.comment_on_failure) await this.store.comment(n, `${envSpentSentence("limit")}\n\n<!-- claude-factory run=${run.runId} -->`).catch(() => {});
+          if (this.cfg.comment_on_failure) await this.noteLimitSpent(n, run, () => reads.read(n), alive);
           this.act(`#${n} stopped on a usage limit again after ${limit.tries} tries → label → ${this.L.failed}`);
           holds.push(this.failedHold(issue, run, run.reason));
           continue;
@@ -2555,7 +2704,7 @@ export class Watcher {
           if (overLimit(isFirst)) holds.push(limited(issue, run.runId));
           else {
             if (!this.stillResumable(n, run, closedFrom)) continue;
-            if (!this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first)) continue;
+            if (!this.resume(n, run.runId, why(n, `answered by @${answers[0]!.author.login}`), undefined, false, first, undefined, false, false, true)) continue;
             await this.followJob(n, run.runId, status);
             started++;
             if (isFirst) firstStarted++;
@@ -2581,7 +2730,7 @@ export class Watcher {
           // Resumable, but max_per_tick is used up: only the per-check limit is in the way.
           holds.push(limited(issue, run.runId));
         }
-      } else if (run && status !== this.L.done && labelFor(run, this.L) !== status) {
+      } else if (run && status !== this.L.done && !gaveUp && labelFor(run, this.L) !== status) {
         // Reconcile: the label does not match the newest run (e.g. approved in the UI, or the
         // server restarted meanwhile). A done label is left alone.
         const label = labelFor(run, this.L);
@@ -2614,7 +2763,7 @@ export class Watcher {
           if (!this.stillResumable(n, run, closedFrom)) continue;
           await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
           if (!this.stillResumable(n, run, closedFrom)) continue;
-          if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first)) continue;
+          if (!this.resume(n, run.runId, why(n, owner ? owner.met : auto ? "answered with the recommendations (auto_defaults)" : `answered by @${answers[0]!.author.login}`), undefined, true, first, undefined, false, false, !!owner || answers.length > 0)) continue;
           await this.followJob(n, run.runId, this.L.queued);
           // Written only after the resume went out: a failed resume must not use up the note limit.
           if (owner) {
@@ -2676,7 +2825,7 @@ export class Watcher {
           const from = refusalOf(run)?.step?.split("/")[0];
           // Refused before its first step, or its workspace is gone: a new run.
           if (from && run.workdir && existsSync(run.workdir)) {
-            if (!this.resume(n, run.runId, "the refusal is lifted", undefined, true, first, from)) continue;
+            if (!this.resume(n, run.runId, "the refusal is lifted", undefined, true, first, from, false, false, true)) continue;
             await this.followJob(n, run.runId, this.L.queued);
           } else {
             const runId = this.startNew(issue, first);
@@ -2719,8 +2868,35 @@ export class Watcher {
           }
           started++;
           if (isFirst) firstStarted++;
+        } else if (run && this.d.containersUp && this.mayQueueDependencyRetry(run.runId) && dependencyRetryDue(run)) {
+          // The container service did not answer (#1600): the story goes on by itself, once, when it answers again.
+          if (holdForRed(issue, run.runId) || (await holdForDeps(issue, run.runId))) continue;
+          if (paused) { holds.push(this.held("release", issue, { pr: paused })); continue; }
+          if (!budgetLeft) { holds.push(this.held("daily_budget", issue, { runId: run.runId })); continue; }
+          if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
+          if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
+          if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          alive();
+          const up = await this.d.containersUp().catch(() => false);
+          alive();
+          if (!up) {
+            holds.push(this.failedHold(issue, run, run.reason));
+            continue;
+          }
+          if (!this.stillRetryable(n, run, closedFrom)) continue;
+          await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
+          // The label write waited: the run is read again before the resume.
+          if (!this.stillRetryable(n, run, closedFrom)) continue;
+          if (!this.resume(n, run.runId, "the run container service answers again: it goes on once", undefined, true, first, undefined, false, false, false, true)) continue;
+          const tries = dependencyTriesFor(this.d.scheduler);
+          const tryNo = tries.queued(run.runId, (this.d.now ?? Date.now)());
+          if (tryNo > 1) this.act(`#${n} the retry of run ${run.runId} did not start: queued again (try ${tryNo} of ${tries.max})`);
+          await this.followJob(n, run.runId, this.L.queued);
+          started++;
+          if (isFirst) firstStarted++;
         } else {
-          holds.push(this.failedHold(issue, run, run?.status === "failed" ? run.reason : undefined));
+          if (run && gaveUp && this.cfg.comment_on_failure) await this.noteLimitSpent(n, run, () => reads.read(n), alive);
+          holds.push(this.failedHold(issue, run, run?.status === "failed" || gaveUp ? run?.reason : undefined));
         }
       }
     }

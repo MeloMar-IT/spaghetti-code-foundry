@@ -338,6 +338,50 @@ describe("slow visits count per full test run", () => {
   });
 });
 
+describe("visits that ran test files alone are compared per file (#1659)", () => {
+  const visit = (min: number, testRuns: object, extra: object = {}) =>
+    done(min, { testRecording: 1, history: [rec("a", 5), rec("b", min, { testRuns, ...extra }), rec("c", 10)] });
+  const history = buildHistory([1, 2, 3].map(() => visit(40, { alone: 4 })));
+  const judged = (r: RunSummary, h = history) => stepVisits(r, h).find((v) => v.id === "b");
+  const samples = (r: RunSummary) => [...buildHistory([r]).values()][0]!;
+
+  it("keeps the time per file apart from the other times", () => {
+    const h = [...history.values()][0]!;
+    expect(h.alone["b#1"]).toEqual(Array.from({ length: 3 }, () => ({ each: 10 * MIN, total: 40 * MIN })));
+    expect(h.work["b#1"]).toBeUndefined();
+  });
+
+  it("judges the time per file", () => {
+    expect(judged(visit(50, { alone: 5 }))).toMatchObject({ slow: false, perRunMs: 10 * MIN, durationMs: 50 * MIN });
+    expect(judged(visit(200, { alone: 5 }))).toMatchObject({ slow: true, perRunMs: 40 * MIN, usualMs: 10 * MIN });
+    expect(judged(visit(50, { alone: 1 }))!.slow).toBe(true);
+  });
+
+  it("does not judge a per-file visit without per-file usual times", () => {
+    expect(judged(visit(50, { alone: 1 }), buildHistory(five()))).toBeUndefined();
+  });
+
+  it("does not divide a visit with a full run or an agent visit by its files", () => {
+    for (const r of [visit(40, { full: 1, alone: 4 }), visit(40, { alone: 4 }, { type: "claude" })]) {
+      expect(samples(r).work["b#1"]).toEqual([40 * MIN]);
+      expect(samples(r).alone["b#1"]).toBeUndefined();
+    }
+  });
+
+  it("takes an invalid file count as an ordinary visit", () => {
+    for (const alone of [0, -1, 2.5, Number.NaN, "x", null]) {
+      expect(samples(visit(40, { alone })).work["b#1"]).toEqual([40 * MIN]);
+      expect(samples(visit(40, { alone })).alone["b#1"]).toBeUndefined();
+    }
+  });
+
+  it("leaves out a visit with incomplete counts", () => {
+    const missing = visit(50, { alone: 1 }, { testRunsMissing: true });
+    expect(samples(missing).alone["b#1"]).toBeUndefined();
+    expect(judged(missing)).toBeUndefined();
+  });
+});
+
 describe("agent steps are judged on their whole visit (#1592)", () => {
   const def = (type: string) => ({ name: "f", steps: [sh("a"), sh("b", { type }), sh("c")] });
   const agentRun = (min: number, extra: object = {}, over: Record<string, unknown> = {}, type = "claude") =>

@@ -118,6 +118,12 @@ describe("a paused run", () => {
     expect(r.state.visits.a).toBe(1);
   });
 
+  it("is not a failure in the healing record", async () => {
+    const s = await start(shell(["a", "b"]), { stopBefore: pauseBefore("b") });
+    expect(s.healing).toBeUndefined();
+    expect((await resume(s.runId)).healing).toBeUndefined();
+  });
+
   it("is the only stop that keeps the visit counts", async () => {
     const s = await start(shell(["a", "b"]), { stopBefore: (id) => (id === "b" ? "overruled" : undefined) });
     const r = await resume(s.runId);

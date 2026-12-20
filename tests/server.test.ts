@@ -12,6 +12,7 @@ let close: () => void;
 let ctx: import("../src/server/server.js").ApiContext;
 let session: TestSession;
 
+// test-budget: this file starts one real server in beforeAll and runs about 50 end-to-end cases against it (about 25 s alone). The new case adds one request; splitting the file is a separate change.
 beforeAll(async () => {
   tmp = mkdtempSync(join(tmpdir(), "factory-srv-"));
   process.env.FACTORY_HOME = join(tmp, "home"); // read at import time, so import afterwards
@@ -77,6 +78,18 @@ describe("ui server", () => {
     expect((await json("DELETE", "/api/flows/used-by-watcher")).status).toBe(200);
     expect((await json("DELETE", "/api/flows/parent")).status).toBe(200);
     expect((await json("DELETE", "/api/flows/used-by-step")).status).toBe(200);
+  });
+
+  it("refuses to start a saved flow while its folder is being generated", async () => {
+    const dir = join(tmp, "half-gen");
+    mkdirSync(dir);
+    const path = join(dir, "half.yaml");
+    writeFileSync(path, FLOW.replace("name: mine", "name: half"));
+    writeFileSync(join(dir, ".generation-incomplete"), "");
+    const res = await json("POST", "/api/runs", { flow: path, task: "t" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain("were not all generated");
+    expect(JSON.stringify(await (await json("GET", "/api/runs")).json())).not.toContain('"half"');
   });
 
   it.each(["refine-brief", "refine-round"])("won't delete %s: refinement uses it", async (name) => {

@@ -120,7 +120,7 @@ export interface KeychainTestBackend {
   bin: string;
   run(args: string[], input?: string): SecurityResult;
   /** Answers `securityAsync`; without it `run` does. */
-  runAsync?(args: string[]): Promise<SecurityResult>;
+  runAsync?(args: string[], input?: string): Promise<SecurityResult>;
 }
 
 let testBackend: KeychainTestBackend | undefined;
@@ -162,15 +162,25 @@ function limited(call: Promise<SecurityResult>, timeoutMs: number): Promise<Secu
   });
 }
 
-/** Like `security()` without input, but it does not block the event loop. The tool is killed after the time limit. */
-export async function securityAsync(args: string[], opts: SecurityOptions = {}): Promise<SecurityResult> {
+/**
+ * Like `security()`, but it does not block the event loop. `input` goes to the tool's stdin. The tool is killed after
+ * the time limit.
+ */
+export async function securityAsync(args: string[], opts: SecurityOptions & { input?: string } = {}): Promise<SecurityResult> {
   const { bin, full } = prepareCall(args);
   const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
-  if (testBackend?.bin === bin) return testBackend.runAsync ? limited(testBackend.runAsync(full), timeoutMs) : testBackend.run(full);
+  const { input } = opts;
+  if (testBackend?.bin === bin) return testBackend.runAsync ? limited(testBackend.runAsync(full, input), timeoutMs) : testBackend.run(full, input);
   spawnObserver?.(bin);
   const maxBuffer = opts.maxBuffer ?? ASYNC_MAX_BUFFER;
   return new Promise((done, fail) => {
-    const child = spawn(bin, full, { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+    const child =
+      input === undefined
+        ? spawn(bin, full, { detached: true, stdio: ["ignore", "pipe", "ignore"] })
+        : spawn(bin, full, { detached: true, stdio: ["pipe", "pipe", "ignore"] });
+    // a tool that ends without reading its input (EPIPE) is told by its exit code
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
     const chunks: Buffer[] = [];
     let size = 0;
     let problem: string | undefined;
@@ -199,14 +209,15 @@ export async function securityAsync(args: string[], opts: SecurityOptions = {}):
 
 /**
  * Runs the tool. `detached` gives it no controlling terminal, so a password prompt reads stdin.
- * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set.
+ * The arguments never hold the key (it goes through stdin). Storing is refused while `SCF_KEYCHAIN` is set. After the
+ * time limit the tool is killed (SIGKILL), so one that ignores SIGTERM cannot hang the call.
  */
 export function security(args: string[], input?: string, opts: SecurityOptions = {}): SecurityResult {
   const { bin, full } = prepareCall(args);
   if (testBackend?.bin === bin) return testBackend.run(full, input);
   spawnObserver?.(bin);
   // `detached` is honoured by spawnSync but missing from its type
-  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
+  const options = { input, encoding: "utf8", detached: true, timeout: opts.timeoutMs ?? TIMEOUT_MS, killSignal: "SIGKILL", ...(opts.maxBuffer !== undefined && { maxBuffer: opts.maxBuffer }), stdio: ["pipe", "pipe", "pipe"] } as SpawnSyncOptionsWithStringEncoding;
   const r = spawnSync(bin, full, options);
   if (r.error) throw cannotRun((r.error as NodeJS.ErrnoException).code ?? "error");
   return r;
@@ -244,21 +255,58 @@ function itemOutput(r: SecurityResult, problem: string): string | undefined {
   return r.stdout ?? "";
 }
 
+const addArgs = (service: string, account: string) => ["add-generic-password", "-U", "-s", service, "-a", account, "-w"];
+const addInput = (value: string) => `${value}\n${value}\n`;
+const deleteArgs = (service: string, account: string) => ["delete-generic-password", "-s", service, "-a", account];
+
+/** The tool did not finish (for example a timeout): the item may have changed. */
+function unfinishedWrite(e: unknown): never {
+  if (e instanceof KeyError && e.code === "failed") throw new KeyWriteUnconfirmed(e.message);
+  throw e;
+}
+
+function checkWritten(r: SecurityResult, problem: string): void {
+  // no exit code (the tool was ended by a signal) may mean the item was written: unconfirmed, not refused
+  if (r.status === null) throw new KeyWriteUnconfirmed(problem);
+  // a non-zero exit is a refusal: nothing was written
+  if (r.status !== 0) throw new KeyError("failed", problem);
+}
+
+/** The tool did not finish (for example a timeout): the item may be gone. */
+function unfinishedRemove(e: unknown): never {
+  if (e instanceof KeyError && e.code === "failed") throw new KeyRemoveUnconfirmed(e.message);
+  throw e;
+}
+
+function checkRemoved(r: SecurityResult, problem: string): boolean {
+  // no exit code (the tool was ended by a signal) may mean the item was removed: unconfirmed, not refused
+  if (r.status === null) throw new KeyRemoveUnconfirmed(problem);
+  if (r.status === NOT_FOUND) return false;
+  if (r.status !== 0) throw new KeyError("failed", problem);
+  return true;
+}
+
 /** Adds or replaces an item. `-w` is last, so the tool asks for the value (twice) and reads it from stdin. */
 function writeItem(service: string, account: string, value: string, problem: string): void {
   if (secretBackend() === "file") return fileBackend().add(service, account, value);
   let r: SecurityResult;
   try {
-    r = security(["add-generic-password", "-U", "-s", service, "-a", account, "-w"], `${value}\n${value}\n`);
+    r = security(addArgs(service, account), addInput(value));
   } catch (e) {
-    // the tool did not finish (for example a timeout): the item may have changed
-    if (e instanceof KeyError && e.code === "failed") throw new KeyWriteUnconfirmed(e.message);
-    throw e;
+    unfinishedWrite(e);
   }
-  // no exit code (the tool was ended by a signal) may mean the item was written: unconfirmed, not refused
-  if (r.status === null) throw new KeyWriteUnconfirmed(problem);
-  // a non-zero exit is a refusal: nothing was written
-  if (r.status !== 0) throw new KeyError("failed", problem);
+  checkWritten(r, problem);
+}
+
+async function writeItemAsync(service: string, account: string, value: string, problem: string, opts: SecurityOptions): Promise<void> {
+  if (secretBackend() === "file") return fileBackend().add(service, account, value);
+  let r: SecurityResult;
+  try {
+    r = await securityAsync(addArgs(service, account), { ...opts, input: addInput(value) });
+  } catch (e) {
+    unfinishedWrite(e);
+  }
+  checkWritten(r, problem);
 }
 
 /**
@@ -269,17 +317,11 @@ function removeItem(service: string, account: string, problem: string): boolean 
   if (secretBackend() === "file") return fileBackend().remove(service, account);
   let r: SecurityResult;
   try {
-    r = security(["delete-generic-password", "-s", service, "-a", account]);
+    r = security(deleteArgs(service, account));
   } catch (e) {
-    // the tool did not finish (for example a timeout): the item may be gone
-    if (e instanceof KeyError && e.code === "failed") throw new KeyRemoveUnconfirmed(e.message);
-    throw e;
+    unfinishedRemove(e);
   }
-  // no exit code (the tool was ended by a signal) may mean the item was removed: unconfirmed, not refused
-  if (r.status === null) throw new KeyRemoveUnconfirmed(problem);
-  if (r.status === NOT_FOUND) return false;
-  if (r.status !== 0) throw new KeyError("failed", problem);
-  return true;
+  return checkRemoved(r, problem);
 }
 
 const UNREADABLE = "the Keychain could not be read (is the login keychain locked?)";
@@ -312,20 +354,29 @@ function itemValue(out: string | undefined): string | undefined {
 }
 
 const READ_BACK_FAILED = "the stored value could not be read back";
+const NOT_ACCEPTED = "the Keychain did not accept the value";
+const NOT_REMOVED = "the Keychain did not remove the item";
+
+function checkOneLine(value: string): void {
+  if (!value || /[\r\n]/.test(value)) throw new KeyError("failed", "the Keychain can only be given a value of one line");
+}
+
+/** The write is done: whatever went wrong with the read back, it is not known what the store holds. */
+const notReadBack = (e: unknown) => new KeyWriteUnconfirmed(e instanceof KeyError ? e.message : READ_BACK_FAILED);
+const mismatch = () => new KeyError("failed", "the Keychain item does not hold the value that was written");
 
 /**
  * Stores a one-line value and reads it back; an item that does not hold it is removed again.
  * Throws `KeyWriteUnconfirmed` when the item may hold the value but that could not be checked.
  */
 export function addItem(service: string, account: string, value: string): void {
-  if (!value || /[\r\n]/.test(value)) throw new KeyError("failed", "the Keychain can only be given a value of one line");
-  writeItem(service, account, value, "the Keychain did not accept the value");
+  checkOneLine(value);
+  writeItem(service, account, value, NOT_ACCEPTED);
   let held: string | undefined;
   try {
     held = findItem(service, account);
   } catch (e) {
-    // the write is done: whatever went wrong now, it is not known what the store holds
-    throw new KeyWriteUnconfirmed(e instanceof KeyError ? e.message : READ_BACK_FAILED);
+    throw notReadBack(e);
   }
   if (held !== value) {
     try {
@@ -333,13 +384,45 @@ export function addItem(service: string, account: string, value: string): void {
     } catch {
       // best effort
     }
-    throw new KeyError("failed", "the Keychain item does not hold the value that was written");
+    throw mismatch();
+  }
+}
+
+/** Like `addItem`, but the calls to the tool do not block the event loop. */
+export async function addItemAsync(service: string, account: string, value: string, opts: SecurityOptions = {}): Promise<void> {
+  checkOneLine(value);
+  await writeItemAsync(service, account, value, NOT_ACCEPTED, opts);
+  let held: string | undefined;
+  try {
+    held = await findItemAsync(service, account, opts);
+  } catch (e) {
+    throw notReadBack(e);
+  }
+  if (held !== value) {
+    try {
+      await deleteItemAsync(service, account, opts);
+    } catch {
+      // best effort
+    }
+    throw mismatch();
   }
 }
 
 /** Removes an item: true when it did, false when there was none. */
 export function deleteItem(service: string, account: string): boolean {
-  return removeItem(service, account, "the Keychain did not remove the item");
+  return removeItem(service, account, NOT_REMOVED);
+}
+
+/** Like `deleteItem`, but the call to the tool does not block the event loop. */
+export async function deleteItemAsync(service: string, account: string, opts: SecurityOptions = {}): Promise<boolean> {
+  if (secretBackend() === "file") return fileBackend().remove(service, account);
+  let r: SecurityResult;
+  try {
+    r = await securityAsync(deleteArgs(service, account), opts);
+  } catch (e) {
+    unfinishedRemove(e);
+  }
+  return checkRemoved(r, NOT_REMOVED);
 }
 
 /** The key (64 hex digits) of an item, or undefined when there is no such item. */

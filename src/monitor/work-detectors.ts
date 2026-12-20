@@ -86,7 +86,8 @@ const stuckRun: Detector = {
     const { extra_minutes, no_timeout_minutes } = config.stuck_run;
     const groups = new Map<string, { flow: string; step: string; repo: string; runs: number; quiet: number; since: number[] }>();
     for (const { run, lastWrite } of active ?? []) {
-      if (run.status !== "running") continue;
+      // a step that waits for a local model is meant to be quiet (#1584)
+      if (run.status !== "running" || run.modelWait) continue;
       const timeout = stepTimeoutSec(run);
       if (timeout === "unknown") continue;
       const step = currentStep(run)!;
@@ -539,7 +540,7 @@ const ROUNDING = 1e-9;
 const slowStep: Detector = {
   name: "slow-step",
   repair: "auto",
-  description: "A step often took much longer than usual, without waits, pauses or short reuses of a test pass; a test step per full test run, an agent step over its whole visit. A tool, the network or the machine may be slower.",
+  description: "A step often took much longer than usual, waits and test reuses aside: tests per full run, the time budget per test file (2 minutes on the whole visit), agents per visit. A tool, the network or the machine may be slower.",
   run({ now, config, runs, history }) {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;

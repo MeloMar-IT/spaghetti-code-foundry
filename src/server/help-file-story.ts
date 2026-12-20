@@ -6,12 +6,12 @@ import { DraftSchema, TEXT_MAX, sameAbout, type RepoAbout } from "../help/contra
 import { grantsOf, sameBinding, textDigest, type Grant, type GrantBinding } from "../help/grants.js";
 import { scrub, type GuardOptions } from "../help/guard.js";
 import { OutcomeSchema, type Outcome, type OutcomeResult, type Seen } from "../help/outcome.js";
-import { HelpError, addOutcome, getConversation, isFiled, releaseFiling, reserveFiling } from "../help/store.js";
+import { HelpError } from "../help/store.js";
 import { issueUrl } from "../refinement/publish.js";
 import { StoryCommitError } from "../stories/story-commit.js";
 import { storyFileName } from "../stories/story-file.js";
 import { isLocalRepoName, storeFor } from "../stories/store.js";
-import { ActionRefused, ConfirmBody, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, defOf, refusalOf, replyAction, type ActionDeps, type Preview } from "./help-actions.js";
+import { ActionRefused, ConfirmBody, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, defOf, proposalsOf, refusalOf, type ActionDeps, type Preview } from "./help-actions.js";
 import { GH_TIMEOUT_MS, signIn } from "./help-story-actions.js";
 import { HttpError } from "./http.js";
 import { authorize, findRule } from "./permissions.js";
@@ -52,10 +52,10 @@ function checked(text: string, max: number, guard: GuardOptions): string {
 }
 
 /** What would be filed from a draft; undefined when its title or text is empty after the checks. Throws when it cannot be checked for secrets. */
-export function filedText(draft: { title: string; text: string }, guard: GuardOptions): FiledText | undefined {
+export function filedText(draft: { title: string; text: string }, guard: GuardOptions, footer = FILE_FOOTER): FiledText | undefined {
   const title = checked(draft.title.replace(/\s+/g, " "), TEXT_MAX.label, guard);
   const text = checked(draft.text, TEXT_MAX.draft, guard);
-  return title && text ? { title, body: `${text}\n\n${FILE_FOOTER}` } : undefined;
+  return title && text ? { title, body: `${text}\n\n${footer}` } : undefined;
 }
 
 const notFound = () => new ActionRefused("not-owner", 404, "repository not found");
@@ -83,12 +83,13 @@ export function repoWatcherFor(ctx: ApiContext, account: User, repo: string): Wa
 }
 
 /** The draft a proposed action points at, with the text that would be filed from it. */
-function textOf(ctx: ApiContext, owner: string, conversation: string, message: string, draft: number | undefined): { draft: number; text: FiledText } {
-  const stored = DraftSchema.safeParse(draft === undefined ? undefined : getConversation(owner, conversation).messages.find((m) => m.id === message)?.reply?.drafts[draft]);
+function textOf(ctx: ApiContext, deps: ActionDeps, owner: string, conversation: string, message: string, draft: number | undefined): { draft: number; text: FiledText } {
+  const source = proposalsOf(deps);
+  const stored = DraftSchema.safeParse(draft === undefined ? undefined : source.draft(owner, conversation, message, draft));
   if (draft === undefined || !stored.success) throw new ActionRefused("not-found", 404, "no such action in this answer");
   let text: FiledText | undefined;
   try {
-    text = filedText(stored.data, { patterns: ctx.config().help.sensitive_patterns ?? [] });
+    text = filedText(stored.data, { patterns: ctx.config().help.sensitive_patterns ?? [] }, source.footer);
   } catch {
     throw new ActionRefused("error", 502, "the draft could not be checked for secrets, so nothing is filed");
   }
@@ -108,17 +109,17 @@ export async function prepareFileStory(ctx: ApiContext, user: User, conversation
   // a filing takes no step and no text of the asker
   if (!parsed.success || parsed.data.step !== undefined || parsed.data.text !== undefined) throw bad();
   const { message, index } = parsed.data;
-  const proposed = replyAction(user.id, conversation, message, index);
+  const proposed = proposalsOf(deps).action(user.id, conversation, message, index);
   const def = defOf(proposed.id);
   const about = proposed.about;
   if (about.kind !== "repo" || def.about !== "repo") throw new ActionRefused("not-found", 404, "no such action in this answer");
   checkRole(def, fresh);
   const cfg = repoWatcherFor(ctx, fresh, about.repo);
-  if (proposed.draft !== undefined && isFiled(user.id, conversation, message, proposed.draft)) throw new ActionRefused("not-applies", 409, FILED_ALREADY);
+  if (proposed.draft !== undefined && proposalsOf(deps).isFiled(user.id, conversation, message, proposed.draft)) throw new ActionRefused("not-applies", 409, FILED_ALREADY);
   const session = await signIn(ctx, cfg, fresh.role === "admin");
   // again: the sign-in can take a while
   const watcher = repoWatcherFor(ctx, checkSwitches(ctx, asAsker(user), deps), about.repo);
-  const { text } = textOf(ctx, user.id, conversation, message, proposed.draft);
+  const { text } = textOf(ctx, deps, user.id, conversation, message, proposed.draft);
   const repo = watcher.github_repo;
   const preview: Preview = {
     action: def.id,
@@ -198,9 +199,9 @@ export async function confirmFileStory(ctx: ApiContext, user: User, conversation
     const fresh = checkSwitches(ctx, asAsker(user), deps);
     checkRole(defOf(grant.action), fresh);
     const cfg = repoWatcherFor(ctx, fresh, about.repo);
-    const proposed = replyAction(user.id, conversation, grant.message, grant.index);
+    const proposed = proposalsOf(deps).action(user.id, conversation, grant.message, grant.index);
     if (proposed.id !== grant.action || !sameAbout(proposed.about, grant.about)) throw wrongToken();
-    const { draft, text } = textOf(ctx, user.id, conversation, grant.message, proposed.draft);
+    const { draft, text } = textOf(ctx, deps, user.id, conversation, grant.message, proposed.draft);
     if (fileVersion(cfg, session, text) !== grant.version) throw new ActionRefused("stale", 409, "The repository or the draft changed since the preview. Ask for a new preview.");
     return { cfg, draft, text };
   };
@@ -241,7 +242,7 @@ export async function confirmFileStory(ctx: ApiContext, user: User, conversation
     ready = check(grant, about, session);
     let reserved: boolean;
     try {
-      reserved = reserveFiling(user.id, conversation, grant.message, ready.draft);
+      reserved = proposalsOf(deps).reserveFiling(user.id, conversation, grant.message, ready.draft);
     } catch (e) {
       if (e instanceof HelpError) throw e;
       throw new ActionRefused("error", 500, "Ask Foundry could not record the filing, so nothing was created");
@@ -258,7 +259,7 @@ export async function confirmFileStory(ctx: ApiContext, user: User, conversation
   } catch (e) {
     // the check under the lock refused: nothing was written, so the draft is free again
     try {
-      releaseFiling(user.id, conversation, grant.message, ready.draft);
+      proposalsOf(deps).releaseFiling(user.id, conversation, grant.message, ready.draft);
     } catch {
       ctx.diagLog?.("help: the reservation of a draft could not be taken back");
     }
@@ -277,7 +278,7 @@ export async function confirmFileStory(ctx: ApiContext, user: User, conversation
   });
   let stored = true;
   try {
-    addOutcome(user.id, conversation, grant.message, outcome);
+    proposalsOf(deps).addOutcome(user.id, conversation, grant.message, outcome);
   } catch {
     stored = false;
     ctx.diagLog?.("help: an outcome could not be stored");

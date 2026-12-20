@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { actorOf } from "../evidence/record.js";
 import { CANNOT_READ, redactedJson } from "../credentials/redact.js";
 import { supersededRuns } from "../stats.js";
@@ -19,7 +19,7 @@ import { AnswerRefused, effectiveVars } from "../engine/runner.js";
 import { heldMessage, RunHeldError } from "../engine/run-driver.js";
 import { ANSWER_MAX_CHARS, answerRoom, runDirOf, RUN_IN_ARCHIVE, WORKSPACE_REMOVED, type RunSummary } from "../engine/state.js";
 import { CHECK_MARKS, addRunCheck, checkMarksOf, checksRevision, cleanCheckPart, publicChecks, setRunCheckMark, type CheckMarkValue } from "../engine/plan-checks.js";
-import { parseFlow, resolveFlowPath } from "../flow/load.js";
+import { parseFlow, readFlowText, resolveFlowPath } from "../flow/load.js";
 import { isPublished, userVars } from "../flow/publish.js";
 import { isVarName, type Flow } from "../flow/schema.js";
 import { guardedRepos } from "./api-repos.js";
@@ -252,7 +252,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
       if (!existsSync(repo)) throw new HttpError(400, `repo not found: ${repo}`);
       flow = typeof body.yaml === "string"
         ? parseFlow(body.yaml)
-        : parseFlow(readFileSync(resolveFlowPath(str(body, "flow"), opts.repo), "utf8"));
+        : parseFlow(readFlowText(resolveFlowPath(str(body, "flow"), opts.repo)));
     } else {
       // A user (or an admin who starts like one) starts a published, saved flow in the server's default folder, on one of their own repositories.
       const name = str(body, "flow");
@@ -262,7 +262,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
       const listing = publishedFlows(opts.repo).find((f) => f.name === name);
       if (!listing) throw new HttpError(404, "flow not found");
       try {
-        flow = parseFlow(readFileSync(listing.path, "utf8"), listing.path);
+        flow = parseFlow(readFlowText(listing.path), listing.path);
       } catch {
         throw new HttpError(404, "flow not found"); // the message of a failure holds a file path
       }

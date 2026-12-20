@@ -17,7 +17,8 @@ import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
-import { isRefinementRun } from "../auth/run-owner.js";
+import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
+import { aiAccountIdsOf, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { projectDailyBudget as storedProjectBudget } from "../auth/repos.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -37,6 +38,7 @@ import { stepIs, type QueueLimit } from "../next-step.js";
 import { needsClaudeSignIn, roleSpecs, runRoles } from "../agents/targets.js";
 import type { Actor } from "../evidence/identity.js";
 import { actorOf } from "../evidence/record.js";
+import { healerOfQueued, type HealedBy } from "../monitor/healing.js";
 
 const MAX_LOG_LINES = 5000;
 /** How often the queue looks again while a helper's cap holds new runs back: a cap ends without any event. */
@@ -44,7 +46,13 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner"; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
+
+/** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
+function healerOption(jobHealer: "owner" | undefined, source: string | undefined): { healer?: HealedBy } {
+  const healer = healerOfQueued(jobHealer, actorOf(source).kind === "watcher");
+  return healer ? { healer } : {};
+}
 
 export interface QueuedJob {
   runId: string;
@@ -220,6 +228,8 @@ export interface SchedulerOptions {
   areaRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
+  /** Test hook: the AI accounts of a person (default: aiAccountIdsOf). Must not block. */
+  aiAccountsOf?: (owner: string | undefined) => RunAiAccounts | undefined;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
   /** Called once the finished run has left the active list (after onFinished); errors are ignored. */
   onSettled?: (summary: RunSummary, job: QueuedJob) => void;
@@ -914,6 +924,17 @@ export class Scheduler {
     // #1453: the computer's budget counts every active job, so a pending job of any kind waits while it is full
     const hostFull = budget !== undefined && this.active.size >= budget;
     const bugsFull = this.bugShareFull(Math.min(concurrency, cap));
+    const choreRun = [...this.active.values()].find((a) => isChoreRun(a.queued.source))?.queued.runId;
+    // Asked for schedule runs only, at the time of the call. An account that cannot be read holds, as in pump().
+    const accountHeld = (q: QueuedJob): boolean => {
+      const id = queuerOf(q);
+      if (id === undefined || !this.o.accountActive) return false;
+      try {
+        return !this.o.accountActive(id);
+      } catch {
+        return true;
+      }
+    };
     return {
       pending: this.pending.map(({ runId, lockKey, repoLock, source, enqueuedAt, job, priority, asNewRun }, i) => {
         const limit = this.limited.get(runId);
@@ -921,6 +942,8 @@ export class Scheduler {
         // The lock owner: an active job, else an earlier job in the queue that holds the same lock.
         const blocker = [...this.active.values()].find((a) => same(a.queued))?.queued ?? this.pending.slice(0, i).find(same);
         const vars = job.kind === "run" ? job.vars : undefined;
+        // a cap of 0, the computer's budget or the account holds a schedule run even while it waits for a lock (no `capped` or `limit` says so)
+        const choreHeld = isChoreRun(source) && (zero || hostFull || accountHeld(this.pending[i]!));
         return {
           runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
           ...(this.paused ? { draining: true as const } : {}),
@@ -928,6 +951,9 @@ export class Scheduler {
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
           ...((capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) || hostFull) && !blocker && !limit ? { capped: true as const } : {}),
+          // one schedule run at a time on the machine: this one waits for the one that is working (not while something else holds it too)
+          ...(choreRun && isChoreRun(source) && !blocker && !choreHeld ? { afterChore: choreRun } : {}),
+          ...(choreHeld ? { choreHeld: true as const } : {}),
           ...(!priority && !limit && this.priorityAhead(i, bugsFull) ? { behindPriority: true as const } : {}),
           // the queue's watchdog saw that it does not start, and no reason is known (#913)
           ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
@@ -1744,10 +1770,15 @@ export class Scheduler {
       let needs = claudeJobs.get(q.runId);
       if (needs === undefined) {
         try {
-          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
-          else {
+          // Claude steps with a shared AI account (#1378) do not use the Foundry's own sign-in
+          if (q.job.kind === "run") {
+            // the owner as runFlow picks it
+            const owner = q.owner ?? (isRefinementRun(q.source) ? undefined : defaultOwner());
+            needs = !(this.o.aiAccountsOf ?? aiAccountIdsOf)(owner)?.claude
+              && needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
+          } else {
             const run = loadRun(this.o.runsDir, q.runId);
-            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
+            needs = !!run?.flowDef && !run.aiAccounts?.claude && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
           }
         } catch {
           needs = false;
@@ -1779,7 +1810,9 @@ export class Scheduler {
       }
       return containersWhy;
     };
-    const containersHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!containersDown();
+    // The one retry after an outage (#1600) is held like a new run: started during another outage, it would be used up.
+    const needsService = (q: QueuedJob): boolean => q.job.kind === "run" || !!q.job.dependencyRetry;
+    const containersHold = (q: QueuedJob): boolean => needsService(q) && !!containersDown();
     // The last answer is too old to start on: new runs wait, without a named limit, for the check asked here.
     let stale = false;
     try {
@@ -1787,7 +1820,7 @@ export class Scheduler {
     } catch {
       stale = false;
     }
-    const checkWait = (q: QueuedJob): boolean => stale && q.job.kind === "run" && !containersDown();
+    const checkWait = (q: QueuedJob): boolean => stale && needsService(q) && !containersDown();
     if (this.pending.some(checkWait)) this.askContainers();
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
       if (diskHold(q)) return "disk";
@@ -1796,7 +1829,8 @@ export class Scheduler {
       const acc = accountOf(q);
       if (acc && this.o.userLimits) {
         const l = limitsOf(acc);
-        if (valid(l.maxConcurrent) && activeOf(acc) >= l.maxConcurrent) return "concurrent";
+        // a schedule run is not held by the account's runs at once (the chore lane starts it anyway): reporting it would hide the real hold
+        if (!isChoreRun(q.source) && valid(l.maxConcurrent) && activeOf(acc) >= l.maxConcurrent) return "concurrent";
         if (countable(q) && valid(l.maxRunsPerDay) && todayCount(acc) >= l.maxRunsPerDay) return "per_day";
         const cap = this.userDailyBudget(acc);
         if (cap !== undefined && spent(acc) >= cap) return "budget";
@@ -2204,7 +2238,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.pause ? { pause: j.pause } : {}) });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.dependencyRetry ? { dependencyRetry: true } : {}), ...(j.pause ? { pause: j.pause } : {}), ...healerOption(j.healer, q.source) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {

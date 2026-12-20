@@ -1,9 +1,10 @@
+// test-budget: the file already runs many whole flows with fake agents; the shell-note cases here are pure calls.
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { excusedRefusal, ruleAllows } from "../src/agents/command-allow.js";
-import { analystSet, claudeIsolated, codexSandbox, readOnlyNote, sessionToResume } from "../src/agents/run.js";
+import { analystSet, claudeIsolated, codexSandbox, readOnlyNote, sessionShellNote, sessionToResume } from "../src/agents/run.js";
 import { isAuthError, isQuotaError, isSignInError, isTransientError, KNOWN_KEY_VARS, needsClaudeSignIn, parseSpec, providerKeyVars, resolveTarget, riskAllows, riskRuleLine, routerRisks, stepRoute, stepRule, toTarget } from "../src/agents/targets.js";
 import { aiSignIn, resetAiSignIn } from "../src/auth/ai-sign-in.js";
 import { envAiTokenVar } from "../src/auth/ai-token.js";
@@ -90,6 +91,31 @@ describe("read-only note", () => {
     expect(readOnlyNote(step({ permission_mode: "plan" }), {}, ["Bash(git diff*)"])).toBeUndefined();
   });
 
+});
+
+describe("session shell note", () => {
+  const step = (over: Partial<ClaudeStep>) => ({ id: "r", type: "claude", prompt: "p", ...over }) as ClaudeStep;
+  const writing = step({ permission_mode: "acceptEdits" });
+  const readOnly = step({ permission_mode: "dontAsk" });
+  const readNote = "you have no shell of your own";
+
+  it("gives a read-only step without a shell rule the read-only note, whatever the sandbox and tools", () => {
+    for (const o of [{ sandboxed: false }, { sandboxed: true }, { sandboxed: false, tools: ["Read"] }]) {
+      expect(sessionShellNote(readOnly, {}, ["Read"], o)).toContain(readNote);
+    }
+  });
+
+  it("lists the rules of a step with a limited shell", () => {
+    expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: false })).toContain("`npm *`");
+    expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: false, tools: ["Read", "Bash"] })).toContain("`npm *`");
+    expect(sessionShellNote(readOnly, {}, ["Bash(git diff*)"], { sandboxed: false })).toContain("`git diff*`");
+  });
+
+  it("lists nothing in Claude's sandbox or when Bash is not one of the tools", () => {
+    expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: true })).toBeUndefined();
+    expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: false, tools: ["Read"] })).toBeUndefined();
+    expect(sessionShellNote(readOnly, {}, ["Bash(git diff*)"], { sandboxed: true })).toBeUndefined();
+  });
 });
 
 describe("providerKeyVars", () => {

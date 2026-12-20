@@ -7,7 +7,7 @@ risky_paths:
     paths: [src/supervise.ts, src/supervisor-start.ts, src/services/]
     chain_tests: [tests/self-update.test.ts, tests/services-supervisor.test.ts]
   - name: release-flow
-    paths: [src/release/, tools/release-build, tools/release-upload, flows/release-, scripts/build-flows.mjs]
+    paths: [src/release/, tools/release-build, tools/release-upload, flows/release-, scripts/build-flows.mjs, scripts/flow-output.mjs]
     chain_tests: [tests/release-build-flow.test.ts]
   - name: monitor
     paths: [src/monitor/]
@@ -43,7 +43,7 @@ affected_tests:
     - files: [flows/*.yaml]
       tests: [tests/schema.test.ts, tests/flow-check*.test.ts]
       mentions: true
-    - files: [blocks/**, scripts/build-flows.mjs]
+    - files: [blocks/**, scripts/build-flows.mjs, scripts/flow-output.mjs]
       tests: [tests/schema.test.ts, tests/blocks.test.ts, tests/flow-check*.test.ts, tests/*-flow*.test.ts, tests/gitflow*.test.ts, "tests/*-step*.test.ts"]
     - files: [tools/*, tools/**/*]
       tests: ["tests/{name}*.test.ts"]

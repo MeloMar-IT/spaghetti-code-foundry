@@ -130,6 +130,12 @@ describe("GET /api/monitor for the Problems page", () => {
     expect(typeof m.lastCheck).toBe("string");
   });
 
+  it("gives the repair figures of 7 and 30 days", async () => {
+    const { healing } = await get();
+    expect(healing.windows.map((w: { days: number }) => w.days)).toEqual([7, 30]);
+    expect(healing.windows[1].investigator).toBe(0);
+  });
+
   it("madeToday follows the log", async () => {
     const line = JSON.stringify({ at: iso(), event: "story-made", fingerprint: "x" });
     writeFileSync(join(home(), "monitor-log.jsonl"), `${line}\n${line}\n`);
@@ -194,7 +200,8 @@ describe("GET /api/monitor for the Problems page", () => {
     expect(d("restart-loop").repair).toBe("auto");
     expect(d("detector-failed").repair).toBe("auto");
     expect(d("skill-source-check").repair).toBe("ask");
-    expect(m.repairs).toHaveLength(21);
+    expect(m.repairs).toHaveLength(22);
+    expect(m.repairs.find((r: { name: string }) => r.name === "self-heal-action")).toMatchObject({ repair: "auto", where: "src/server/help-self-heal-act.ts" });
     expect(m.repairs.find((r: { name: string }) => r.name === "memory-restart")).toMatchObject({ repair: "auto" });
     expect(m.repairs.find((r: { name: string }) => r.name === "correct-labels")).toMatchObject({ repair: "auto", description: expect.any(String) });
     expect(m.repairs.find((r: { name: string }) => r.name === "restart-wedged-server")).toMatchObject({ repair: "auto", where: "src/ops/watchdog.ts" });

@@ -206,6 +206,7 @@ async function markRunning(file: string): Promise<boolean> {
   const next: Record<string, unknown> = { ...run, status: "failed", reason: RUNNING_REASON, finishedAt: run.finishedAt ?? st.mtime.toISOString() };
   delete next.pid;
   delete next.stepStartedAt;
+  delete next.modelWait;
   delete next.waiting;
   await writeFile(file, JSON.stringify(next, null, 2));
   await utimes(file, st.atime, st.mtime);

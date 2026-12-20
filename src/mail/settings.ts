@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { appendAuditLocked, auditAction, prepareAuditLocked } from "../auth/audit.js";
 import { StoreError, withAuthLock } from "../auth/store.js";
 import type { Config } from "../config.js";
-import { addItem, deleteItem, findItem, hasItem, KeyError } from "../credentials/keychain.js";
+import { addItem, deleteItem, findItemAsync, hasItem, KeyError } from "../credentials/keychain.js";
 import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { hideValueSource } from "../credentials/redact.js";
 import { beginMailIntentLocked, endMailIntentLocked, intentRef, withMailLock } from "./intents.js";
@@ -110,9 +110,9 @@ export function clearSmtpPassword(by = "cli", log?: Log): boolean {
 }
 
 /** The stored password; `missing` when there is none, `unreadable` when it cannot be told or is not valid. */
-function readSmtpPassword(log?: Log): { value: string } | "missing" | "unreadable" {
+async function readSmtpPassword(log?: Log): Promise<{ value: string } | "missing" | "unreadable"> {
   try {
-    const value = findItem(SMTP_PASSWORD_SERVICE, SMTP_PASSWORD_ACCOUNT);
+    const value = await findItemAsync(SMTP_PASSWORD_SERVICE, SMTP_PASSWORD_ACCOUNT);
     if (value === undefined) return "missing";
     hide(value);
     checkSmtpPassword(value);
@@ -132,18 +132,25 @@ export function setSmtpTransportForTests(opts: SendMailOptions | undefined): voi
   testTransport = opts;
 }
 
-export type TestMailResult = { sent: true; to: string } | { sent: false; error: string; unconfirmed?: true };
+/** Asked just before a mail starts: `go`, or why it must not start (`retired`, or `dead`: its link was replaced or ran out). */
+export type StartVerdict = "go" | "retired" | "dead";
+
+export type TestMailResult = { sent: true; to: string } | { sent: false; error: string; unconfirmed?: true; notStarted?: Exclude<StartVerdict, "go"> };
 
 async function trySend(
   cfg: Config,
   message: { to: string; subject: string; text: string },
   log: Log | undefined,
   opts: SendMailOptions | undefined,
+  start?: () => StartVerdict,
 ): Promise<TestMailResult> {
   const settings = smtpSettings(cfg);
   if (!settings) return { sent: false, error: "e-mail is off: no mail server is set" };
-  const stored = readSmtpPassword(log);
+  const stored = await readSmtpPassword(log);
   if (stored === "unreadable") return { sent: false, error: "the stored password could not be read; see the server log" };
+  // checked after the awaited read and right before the connection: nothing that changed during the read is sent
+  const verdict = start?.() ?? "go";
+  if (verdict !== "go") return { sent: false, error: `not sent: ${verdict === "retired" ? "the install is retired" : "the link is no longer live"}`, notStarted: verdict };
   try {
     await sendMail({ ...settings, from: settings.from ?? "" }, stored === "missing" ? undefined : stored.value, message, opts);
     return { sent: true, to: message.to };
@@ -205,7 +212,7 @@ export async function sendNoticeMail(cfg: Config, to: string, msg: { subject: st
       log?.("mail: not ready");
       return "failed";
     }
-    const stored = readSmtpPassword(log);
+    const stored = await readSmtpPassword(log);
     if (stored === "unreadable") return "failed";
     try {
       await sendMail({ ...settings, from: settings.from }, stored === "missing" ? undefined : stored.value, { to, subject: msg.subject, text: msg.text }, opts);
@@ -225,11 +232,11 @@ export async function sendNoticeMail(cfg: Config, to: string, msg: { subject: st
 }
 
 /** Sends the password reset link (#1374) to `to`. No audit line here: the caller writes `password-reset-mail`. The link is never logged. */
-export async function sendResetMail(cfg: Config, to: string, link: string, log?: Log, opts: SendMailOptions | undefined = testTransport): Promise<TestMailResult> {
+export async function sendResetMail(cfg: Config, to: string, link: string, log?: Log, opts: SendMailOptions | undefined = testTransport, start?: () => StartVerdict): Promise<TestMailResult> {
   const text =
     "Someone asked to reset the password of your Spaghetti Code Foundry account.\n" +
     "To choose a new password, open this link. It works once, for 24 hours:\n\n" +
     `${link}\n\n` +
     "If you did not ask for this, ignore this e-mail. Your password stays as it is.\n";
-  return trySend(cfg, { to, subject: "Reset your Spaghetti Code Foundry password", text }, log, opts);
+  return trySend(cfg, { to, subject: "Reset your Spaghetti Code Foundry password", text }, log, opts, start);
 }

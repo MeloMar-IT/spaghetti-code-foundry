@@ -9,6 +9,7 @@
 //   Env: FACTORY_VAR_TEST_FILE_BUDGET_SEC (default 20, 0 = off), FACTORY_VAR_PROPOSE_TESTING_DOC (no = off),
 //        FACTORY_VAR_GITHUB_REPO and FACTORY_VAR_DEVELOP_BRANCH (local projects), FACTORY_TOOLS.
 //   Exit 0 always (the check never stops a story); exit 2 on bad usage.
+//   Each file run is recorded as `alone` in the step's test-runs record, so the monitor can compare the time per file.
 //
 // A file's time comes from the report of its own run (written after it started, and naming it). Without one, the time of
 // the command counts, unless the command does more than run tests (` && `) or is Gradle or Maven (they may skip the run,
@@ -282,6 +283,7 @@ function measure({ runDir, slotsDir, cmd, focused, target, kind, index, limit, w
         FACTORY_TEST_SLOT_WAIT_SEC: String(wait),
         FACTORY_TEST_SLOT_STARTED_FILE: started,
         FACTORY_TEST_REPORT_DIR: dir,
+        FACTORY_TEST_SLOT_KIND: "alone",
       },
     });
   } finally {
