@@ -13871,7 +13871,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
-| `restarts.drain_limit_minutes` | **Longest wait for a restart (minutes):** When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop and resume after the restart; 0 waits for the runs as before. | `60` | whole number from 0 to 10080 | at once | Settings |
+| `restarts.drain_limit_minutes` | **Longest wait for a restart (minutes):** When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop before their next step and go on after the restart; 0 waits without a limit. | `60` | whole number from 0 to 10080 | at once | Settings |
 
 ### Settings: delivery
 
