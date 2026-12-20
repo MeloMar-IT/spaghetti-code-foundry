@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+// test-budget: most cases start a real server (the clean-up, the reader and the start replay), each a few seconds; the file takes about 90 s alone. Its cases need the server, so it is not split into unit tests.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -434,6 +435,20 @@ describe("the clean-up in the server", () => {
     expect(text()).toBe(fresh + "\n");
     const admin = await signInAs(s.base);
     expect((await fetch(`${s.base}/api/config`, { headers: admin.headers() })).status).toBe(200);
+    s.close();
+  });
+
+  it("writes the missing line of an interrupted AI account removal at start (#1614)", async () => {
+    const account = "11111111-1111-4111-8111-111111111111";
+    const time = new Date().toISOString();
+    const s = await start({}, (home) => {
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "ai-accounts-pending.json"), JSON.stringify({ version: 1, by: "cli", time, account, kind: "anthropic-api-key", cleared: [] }));
+    });
+    const removals = () => text().split("\n").filter((l) => l.includes('"ai-account-remove"') && l.includes(account));
+    expect(await until(() => existsSync(auditPath()) && removals().length > 0)).toBe(true);
+    expect(removals()).toHaveLength(1);
+    expect(existsSync(join(process.env.FACTORY_HOME!, "ai-accounts-pending.json"))).toBe(false);
     s.close();
   });
 

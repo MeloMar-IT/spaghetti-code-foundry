@@ -66,6 +66,12 @@ describe("watcherOptions", () => {
     for (const s of helps) expect(s.textContent).toContain("Default:");
     expect(helps.map((s) => s.textContent)).toContain("The Foundry answers its own questions with its recommendations, at most twice per GitHub issue; after that a person answers. Default: off.");
   });
+  it("gives the waits of a restart, also those of a usage limit", () => {
+    const x = mod.watcherOptions({}, []);
+    const help = walk(x.el).filter((e) => e.tag === "small").map((s) => s.textContent).find((t) => t.includes("usage limit"));
+    expect(help).toContain("after 5, 15 and 45 minutes");
+    expect(help).toContain("usage limit is tried again after 30 minutes, 2 hours and 6 hours. At most 3 times.");
+  });
   it("shows defaults for a watcher without the keys, and stored values otherwise", () => {
     const d = mod.watcherOptions({}, []);
     expect(d.controls.priority_labels.value).toBe("bug");

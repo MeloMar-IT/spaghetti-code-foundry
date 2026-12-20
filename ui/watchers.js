@@ -1,5 +1,5 @@
 import { api, configVersion } from "./api.js";
-import { confirmDialog, h, mount, table, timeAgo, toast } from "./dom.js";
+import { confirmDialog, h, mount, saveToast, table, timeAgo, toast } from "./dom.js";
 import { pageHeader } from "./kit/product.js";
 import { confirmUnreadable, monitorLists } from "./monitor.js";
 import { emptyState, errorState, explainError, loadingState, staleNote } from "./states.js";
@@ -67,8 +67,8 @@ export function storiesRow(m, reload, { readOnly = false } = {}) {
 async function saveConfig(mutate, okMsg, version) {
   const config = await api.config();
   mutate(config);
-  await api.saveConfig(config, version);
-  toast(okMsg);
+  const answer = await api.saveConfig(config, version);
+  saveToast(answer, okMsg);
 }
 
 /** The watcher's own state with its "?". */

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -23,6 +23,8 @@ export interface ServiceHost {
   domain: string;
   /** Returns stdout; throws on failure. */
   launchctl(args: string[]): string;
+  /** Like `launchctl`, but the event loop stays free and `signal` ends it. Without it, `launchctl` is used. */
+  launchctlAsync?(args: string[], signal?: AbortSignal): Promise<string>;
   writeFile(path: string, data: string): void;
   removeFile(path: string): void;
   /** Linux: how to reach systemd. Not set means the real machine; tests put a fake `systemctl` on PATH instead. */
@@ -81,6 +83,15 @@ export function macHost(timeoutMs: number = LAUNCHCTL_TIMEOUT_MS): ServiceHost {
         throw launchctlError(e, args, timeoutMs);
       }
     },
+    launchctlAsync: (args, signal) =>
+      new Promise((done, fail) => {
+        execFile("launchctl", args, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", ...(signal ? { signal } : {}) }, (err, stdout, stderr) => {
+          if (!err) return done(stdout);
+          // the timeout kills the child and leaves no code: say it the way the sync call does
+          if (err.killed && !signal?.aborted) return fail(new LaunchctlTimeoutError(args[0] ?? "", timeoutMs));
+          fail(Object.assign(err, { status: err.code, stderr }));
+        });
+      }),
     writeFile: (path, data) => replaceFile(path, data),
     removeFile: (path) => rmSync(path),
   };

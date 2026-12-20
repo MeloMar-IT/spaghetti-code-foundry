@@ -24,7 +24,7 @@ import { startProgress } from "./start-progress.js";
 import { previewsOf } from "./server/api-preview.js";
 import { withServicesStopped } from "./services/supervisor.js";
 import { confirmHeldStart, recordSafeRestart, settingsRestartFor, START_HELD_LINE, stayAfterHandover, type SettingsRestart } from "./server/api-restart.js";
-import { otherRestartIdle, restartIdle, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
+import { otherRestartIdle, restartIdle, restartPauseFor, safeRestartFor, uncuttableRuns, watcherResumes, type SafeRestart } from "./safe-restart.js";
 import { createRestartHandover, pinLazyModules } from "./restart-handover.js";
 import { stopForContainer, stopGrace, stopsInContainer } from "./container.js";
 import { inContainer } from "./platform/setup.js";
@@ -40,7 +40,7 @@ import { problemText, validateWatcherSettings } from "./repos/watcher-settings.j
 import { cleanRuns } from "./clean.js";
 import { controlsReportText, runEval, runSafetyEvals } from "./evals.js";
 import { Scheduler } from "./queue/scheduler.js";
-import { DEFAULT_FLOWS, Watcher } from "./queue/watcher.js";
+import { DEFAULT_FLOWS, Watcher, loadWatcherFlow } from "./queue/watcher.js";
 import { currentPlatform } from "./platform/index.js";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
@@ -170,7 +170,7 @@ Usage:
   scf containers install [--tcp host:port] | uninstall  Keep the container service running across restarts (launchd or systemd)
   scf containers [--tcp host:port]                Start the container service (the only part that talks to Docker; runs use it when containers.runs is on); --tcp also listens for a Foundry in a container
   scf images build [--from-source]              Build the local run image (the published base, or with --from-source the base built from this code, plus Claude Code at this release's version); never pushed
-  scf analyst run|report|install|uninstall|status|auto on|off|reset
+  scf analyst run|report|compare|install|uninstall|status|auto on|off|reset
                                                  Every 6 hours: how each model does per step, and where another level fits;
                                                  with \`auto on\` it tries that level by itself and puts it back when worse
   scf governor|flaky|limits|blockage|digest|housekeeping|watchdog run|report|install|uninstall|status
@@ -371,6 +371,7 @@ async function main(argv: string[]): Promise<number> {
       simple: { type: "boolean" },
       need: { type: "string", multiple: true },
       day: { type: "string" },
+      since: { type: "string" },
       delete: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -398,7 +399,8 @@ async function main(argv: string[]): Promise<number> {
   // `scf data import` writes a folder next to the data folder and switches to it itself (a move first would make an empty install hold data).
   // `scf data export` only reads too; the selection file it may save goes through claimHomeWrite, and --out is written outside the data folder.
   // `scf watch --preview` only reads: it saves nothing and starts nothing.
-  if (!(cmd === "watch" && values.preview) && cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
+  // `scf analyst compare` only reads the run files: no migration.
+  if (!(cmd === "watch" && values.preview) && !(cmd === "analyst" && arg === "compare") &&cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
       const pending = dataHomePending();
@@ -588,7 +590,7 @@ async function main(argv: string[]): Promise<number> {
       // the preview gives the verdict the save would give, so it applies the rules between settings too (the flow's variables first)
       const rules = values.preview ? await loadSettingsRules((w) => {
         try {
-          return effectiveVars(loadFlow(w.flow, repo).flow, repo);
+          return effectiveVars(loadWatcherFlow(w, repo), repo);
         } catch {
           return undefined;
         }
@@ -609,14 +611,14 @@ async function main(argv: string[]): Promise<number> {
         rules,
         describe: (w) => {
           try {
-            return loadFlow(w.flow, repo).flow.var_info;
+            return loadWatcherFlow(w, repo).var_info;
           } catch {
             return undefined; // the run reports a flow that cannot be loaded, as before
           }
         },
       });
       if (values.preview) {
-        const flow = previewFlowVars(() => effectiveVars(loadFlow(settings.flow, repo).flow, repo));
+        const flow = previewFlowVars(() => effectiveVars(loadWatcherFlow(settings, repo), repo));
         const problems = [...(checked.ok ? [] : checked.problems), ...(flow.problem ? [flow.problem] : [])];
         process.stdout.write(watchPreviewText(settings, flow.vars, problems));
         return problems.length ? 1 : 0;
@@ -861,6 +863,8 @@ async function main(argv: string[]): Promise<number> {
       // waits only for push, merge and release steps and for the updater (this restart also installs a tested update); the health checks ask for it
       const safeRestart: SafeRestart = safeRestartFor(ctx, { busy: () => updater.busy(), blocked: () => handover.held(), refused: () => handover.broken() || !!ctx.stopping, handOff: () => updater.waitsToInstall(), hold: () => updater.holdsRestart(), onRequest: (r) => updater.restartDue(r), beforeExit: () => { safeRestart.stop(); settingsRestart.stop(); beforeExit(); }, log });
       ctx.safeRestart = safeRestart;
+      // while any restart waits, runs pause at their next step instead of being waited for (#1588)
+      ctx.scheduler.setRestartPause(restartPauseFor(ctx, { supervised: () => safeRestart.available() }));
       // a restart that waits too long for the runs switches to the safe restart (#963)
       new DrainLimit({ restart: () => ctx.restart, limitMinutes: () => ctx.config().restarts.drain_limit_minutes, safeRestart, log }).start();
       new MemoryWatch({
@@ -1011,7 +1015,7 @@ async function main(argv: string[]): Promise<number> {
     }
     case "analyst": {
       const { analystCommand } = await import("./analyst/cli.js");
-      return analystCommand(positionals.slice(1), { cliPath: fileURLToPath(import.meta.url), noWeb: values["no-web"] }, (line) => void process.stdout.write(line + "\n"));
+      return analystCommand(positionals.slice(1), { cliPath: fileURLToPath(import.meta.url), noWeb: values["no-web"], since: values.since, json: values.json }, (line) => void process.stdout.write(line + "\n"));
     }
 
     case "governor":

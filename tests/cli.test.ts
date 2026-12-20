@@ -122,6 +122,23 @@ describe("scf command", () => {
     }
   });
 
+  it("scf watch default refuses a bad variable of the flow the run uses, before any GitHub call", () => {
+    const home = mkdtempSync(join(tmpdir(), "cli-watch-vars-"));
+    const gh = fakeGithub(); // if the check is lost, --once reaches only the fake
+    try {
+      const r = spawnSync(process.execPath, [resolve("dist/cli.js"), "watch", "default", "--var", "github_repo=acme/app", "--var", "risk_threshold=abc", "--once"], {
+        encoding: "utf8", timeout: 15_000, cwd: home, env: { ...process.env, FACTORY_HOME: home, SCF_HOME: home, HOME: home },
+      });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain("invalid watcher settings");
+      expect(r.stderr).toContain("vars.risk_threshold");
+      expect(gh.ghLog()).toBe("");
+    } finally {
+      gh.restore();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("UI hints are exact commands", () => {
     expect(readFileSync("ui/dashboard.js", "utf8")).toContain('"scf eval evals/example.yaml"');
   });

@@ -1,9 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 // @ts-expect-error -- plain JavaScript tool, no types
 import { commandReading } from "../tools/test-command.mjs";
 import { WatcherSchema } from "../src/config.js";
 import type { VarInfo } from "../src/flow/schema.js";
 import { intervalProblem, parseInterval } from "../src/queue/interval.js";
+import { loadWatcherFlow } from "../src/queue/watcher.js";
 import { RepoWatcherError } from "../src/repos/watchers.js";
 import { changedWatcherProblems, problemText, problemsSummary, validateWatcherSettings } from "../src/repos/watcher-settings.js";
 import { guardedWatchers } from "../src/server/api-repos.js";
@@ -107,6 +111,40 @@ describe("validateWatcherSettings", () => {
     expect(repo(w, { named: ["enabled"], describe }).ok).toBe(true);
     expect(problems(repo(w, { named: ["every"], describe })).map((p) => p.path)).toEqual(["every"]);
     expect(problems(repo(w, { named: ["flow"], describe })).map((p) => p.path)).toEqual(["vars.risk"]);
+  });
+});
+
+describe("loadWatcherFlow", () => {
+  // an empty repository: only the built-in flows are found
+  let dir: string;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "watcher-flow-"));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('loads the flow of the source for "default"', () => {
+    const flow = loadWatcherFlow({ flow: "default", source: "issues" }, dir);
+    expect(flow.name).toBe("issue-gitflow");
+    expect(flow.var_info?.risk_threshold?.kind).toBe("number");
+  });
+
+  it("loads a named flow by its name, whatever the source", () => {
+    expect(loadWatcherFlow({ flow: "issue-gitflow", source: "schedule" }, dir).name).toBe("issue-gitflow");
+  });
+
+  it("throws for a source without a default flow", () => {
+    expect(() => loadWatcherFlow({ flow: "default", source: "pr-feedback" }, dir)).toThrow("must name its flow");
+  });
+
+  it.each(["nope", "toString", "__proto__", ""])("throws for the unknown source %j", (source) => {
+    expect(() => loadWatcherFlow({ flow: "default", source }, dir)).toThrow("unknown watcher source");
+  });
+
+  it('gives the variable check the flow of "default"', () => {
+    const check = (risk_threshold: string) =>
+      file({ ...base, source: "issues", flow: "default", vars: { risk_threshold } }, { describe: (w: { flow: string; source: string }) => loadWatcherFlow(w, dir).var_info });
+    expect(problems(check("abc")).map((p) => p.path)).toEqual(["vars.risk_threshold"]);
+    expect(check("60").ok).toBe(true);
   });
 });
 

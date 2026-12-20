@@ -163,6 +163,28 @@ describe("ensureWatcher", () => {
     const other = fakeApi({ addRepoWatcher: vi.fn(async () => { throw Object.assign(new Error("no"), { status: 400 }); }) });
     await expect(plan.ensureWatcher(other, ID, yes)).rejects.toThrow();
   });
+
+  const lateAdd = () => vi.fn(async () => { throw Object.assign(new Error("late"), { late: true }); });
+
+  it("reads again after a late add and uses the watcher that was written", async () => {
+    const rows = [{ id: "guide-11111111", source: "issues", enabled: true }];
+    const a = fakeApi({ repoWatchers: vi.fn().mockResolvedValueOnce([]).mockResolvedValue(rows), addRepoWatcher: lateAdd() });
+    expect((await plan.ensureWatcher(a, ID, yes)).id).toBe("guide-11111111");
+    expect(a.tickWatcher).toHaveBeenCalledWith("guide-11111111");
+    expect(a.addRepoWatcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["is not listed", () => vi.fn(async () => [])],
+    ["is listed but off", () => vi.fn().mockResolvedValueOnce([]).mockResolvedValue([{ id: "guide-11111111", source: "issues", enabled: false }])],
+    ["cannot be read", () => vi.fn().mockResolvedValueOnce([]).mockRejectedValue(new Error("read failed"))],
+  ])("keeps the late error, and writes nothing more, when the watcher %s", async (_name, repoWatchers) => {
+    const a = fakeApi({ repoWatchers: repoWatchers(), addRepoWatcher: lateAdd() });
+    await expect(plan.ensureWatcher(a, ID, yes)).rejects.toThrow("late");
+    expect(a.addRepoWatcher).toHaveBeenCalledTimes(1);
+    expect(a.saveRepoWatcher).not.toHaveBeenCalled();
+    expect(a.tickWatcher).not.toHaveBeenCalled();
+  });
 });
 
 describe("step 6 in the guide", () => {

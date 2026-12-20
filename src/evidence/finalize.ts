@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ranInContainer, recordedBase, recordedCommitPatch } from "../containers/workspace-record-read.js";
+import { storedFlowDef } from "../agents/role-target.js";
+import { ranInContainer,recordedBase, recordedCommitPatch } from "../containers/workspace-record-read.js";
 import { redactText, secretRedactor, type Redactor } from "../credentials/redact.js";
 import { cleanEnv, pathsBaseOf, SAFE_OPTIONS } from "../engine/diff.js";
 import { appendLiveLog, type RunSummary } from "../engine/state.js";
@@ -119,6 +120,24 @@ export function flowDefinitionHash(flowDef: unknown): string {
   return canonicalHash(JSON.parse(JSON.stringify(flowDef ?? null)));
 }
 
+/**
+ * The hash of the flow definition run.json holds for this run. That is the saved form (roles written out, #1422), or,
+ * for a record an older version saved and nothing has saved since, the flow as it is in memory.
+ */
+function storedFlowHash(run: RunSummary): string {
+  const plain = flowDefinitionHash(run.flowDef);
+  const saved = flowDefinitionHash(storedFlowDef(run).flowDef);
+  if (plain === saved) return saved;
+  try {
+    const bytes = readPlainBytes(join(run.runDir, "run.json"));
+    const onDisk = bytes ? (JSON.parse(bytes.toString("utf8")) as { flowDef?: unknown } | null)?.flowDef : undefined;
+    if (flowDefinitionHash(onDisk) === plain) return plain;
+  } catch {
+    // no readable record: the saved form
+  }
+  return saved;
+}
+
 /** Writes a file of the run folder in one step: beside it first, then moved over it (a link there is replaced, not followed). */
 function writeWhole(file: string, text: string): void {
   const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
@@ -226,7 +245,7 @@ export function finalizeRunEvidence(run: RunSummary, o: FinalizeOptions = {}): F
     if (status !== run.status) throw new NotFinalizable("the events end in another status than the run");
     // the base of a run in a container is the one the record was made from (validated there), else the run's own
     const containerBase = ranInContainer(run) ? recordedBase(run.runDir, pathsBaseOf(run)) : undefined;
-    const first = buildRunEvidence(chain.events, { terminalHash: chain.terminalHash, flowSha256: flowDefinitionHash(run.flowDef), finalizedAt: chain.events.at(-1)!.time, ...(containerBase ? { base: containerBase } : {}) });
+    const first = buildRunEvidence(chain.events, { terminalHash: chain.terminalHash, flowSha256: storedFlowHash(run), finalizedAt: chain.events.at(-1)!.time, ...(containerBase ? { base: containerBase } : {}) });
     const diff = storeRunDiff(run, first.git.base, first.git.final, o.gitBin);
     // never before the end of the run, also when the clock was set back in between
     const now = (o.now ?? (() => new Date()))().getTime();

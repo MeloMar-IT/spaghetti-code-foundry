@@ -5,13 +5,13 @@ import { withGhEnv, type GhSession } from "../github.js";
 import { aboutOf, sameAbout, type ActionDef, type StoryAbout } from "../help/contract.js";
 import { grantsOf, sameBinding, textDigest, type Grant, type GrantBinding } from "../help/grants.js";
 import { OutcomeSchema, type Outcome, type OutcomeResult, type Seen } from "../help/outcome.js";
-import { HelpError, addOutcome } from "../help/store.js";
+import { HelpError } from "../help/store.js";
 import type { Asker } from "../help/turn.js";
 import { isTrackingEpic } from "../queue/issue-list.js";
 import { labelNames } from "../queue/watcher.js";
 import type { LocalStore, LocalStoryFacts } from "../stories/local-store.js";
 import { isLocalRepoName, storeFor } from "../stories/store.js";
-import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, refusalOf, replyAction, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
+import { ActionRefused, ConfirmBody, OUTCOME_WORDS, PrepareBody, asAsker, auditOf, bad, checkRole, checkSwitches, confirmAction, defOf, prepareAction, proposalsOf, refusalOf, type ActionDeps, type Preview, type StoryDetail } from "./help-actions.js";
 import { currentAccount } from "./help-context.js";
 import { confirmFileStory, prepareFileStory } from "./help-file-story.js";
 import { confirmRepoChange, prepareRepoChange } from "./help-repo-change.js";
@@ -235,7 +235,7 @@ export async function prepareStoryAction(ctx: ApiContext, user: User, conversati
   const parsed = PrepareBody.safeParse(body);
   if (!parsed.success || parsed.data.step !== undefined || parsed.data.shown !== undefined) throw bad();
   const { message, index, text } = parsed.data;
-  const proposed = replyAction(user.id, conversation, message, index);
+  const proposed = proposalsOf(deps).action(user.id, conversation, message, index);
   const def = defOf(proposed.id);
   const about = proposed.about;
   if (about.kind !== "story" || def.about !== "story") throw new ActionRefused("not-found", 404, "no such action in this answer");
@@ -265,7 +265,7 @@ export async function prepareStoryAction(ctx: ApiContext, user: User, conversati
   let version = storyVersion(watcher, facts);
   if (hint) {
     if (text === undefined) return { preview };
-    checkHint(text, now.name);
+    checkHint(text, deps.signer ?? now.name);
   }
   if (question) {
     if (text === undefined) return { preview };
@@ -383,7 +383,7 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     const hint = peeked.action === "retry-hint";
     const answer = peeked.action === "answer-question";
     if (hint || answer) {
-      comment = hint ? checkHint(text, account.name) : checkAnswer(text, account.name);
+      comment = hint ? checkHint(text, deps.signer ?? account.name) : checkAnswer(text, account.name);
       typed = text;
       // claimed before the gate and the reads, so a second confirm cannot act on facts from before this one's writes
       release = claimStory(ctx, about);
@@ -405,7 +405,7 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     const taken = grants.take(token, bind);
     if (!taken.ok) throw usedToken();
     grant = taken.grant;
-    const proposed = replyAction(user.id, conversation, message, index);
+    const proposed = proposalsOf(deps).action(user.id, conversation, message, index);
     if (proposed.id !== grant.action || !sameAbout(proposed.about, grant.about)) throw wrongToken();
     ({ cfg, names } = check(grant, about, before));
     if (question) checkRecommendation(question, comment);
@@ -431,7 +431,7 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
       }
       let written: HintWrite;
       try {
-        written = await writeHint({ session, about, failed: names.remove[0]!, body: comment, action,check: (s) => void check(grant, about, factsOf(about.issue, s)), read: () => readStory(about), diag: ctx.diagLog });
+        written = await writeHint({ session, about, failed: names.remove[0]!, body: comment, action,check: (s) => void check(grant, about, factsOf(about.issue, s)), read: () => readStory(about), diag: ctx.diagLog, before: deps.beforeWrite });
       } catch (e) {
         return refuse(e);
       }
@@ -451,7 +451,7 @@ export async function confirmStoryAction(ctx: ApiContext, user: User, conversati
     const outcome: Outcome = OutcomeSchema.parse({ action, about: { ...about }, result, ...said, seen, at: (deps.now ?? (() => new Date()))().toISOString() });
     let stored = true;
     try {
-      addOutcome(user.id, conversation, grant.message, outcome);
+      proposalsOf(deps).addOutcome(user.id, conversation, grant.message, outcome);
     } catch {
       stored = false;
       ctx.diagLog?.("help: an outcome could not be stored");
@@ -478,7 +478,7 @@ export async function prepareAnyAction(ctx: ApiContext, user: User, conversation
     let kind: string | undefined;
     let id: string | undefined;
     try {
-      ({ id, about: { kind } } = replyAction(user.id, conversation, parsed.data.message, parsed.data.index));
+      ({ id, about: { kind } } = proposalsOf(deps).action(user.id, conversation, parsed.data.message, parsed.data.index));
     } catch {
       kind = undefined; // refused with the same words below
     }

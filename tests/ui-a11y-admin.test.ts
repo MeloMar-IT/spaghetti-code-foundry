@@ -62,7 +62,8 @@ beforeEach(() => {
     const failed = failures[key]?.shift();
     if (failed) return { ok: false, status: failed.status, statusText: "x", json: async () => ({ error: failed.error }) };
     const found = key in routes ? key : key.split("?")[0]!;
-    // the "Promoted versions" card of Settings loads by itself; these tests are about other things
+    // the "Promoted versions" and "Recent changes" cards of Settings load by themselves; these tests are about other things
+    if (found === "GET /api/settings/backups" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => [] };
     if (found === "GET /api/promotions" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ components: [], problems: [] }) };
     if (found === "GET /api/plugins" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ apiVersion: "0.1", plugins: [], problems: [] }) };
     if (found === "GET /api/admin/components" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ components: [], problems: [] }) };

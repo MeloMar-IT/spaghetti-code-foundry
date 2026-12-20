@@ -7,7 +7,7 @@ import type { RepoAccess } from "../src/auth/repos.js";
 import { ConfigSchema } from "../src/config.js";
 import { RunPolicy } from "../src/engine/policy-hooks.js";
 import {
-  REF_FETCH_FAILED, REF_NO_ACCESS, REF_NO_SANDBOX, REF_PRIVATE, checkedReferences, clearVisibilityCache, githubVisibility, newestBatch, prepareReferences, referenceHold, referencePrompt, removeReferences, targetVisibility, type ReferenceDeps,
+  REF_FETCH_FAILED, REF_IN_CONTAINER, REF_NO_ACCESS, REF_NO_SANDBOX, REF_PRIVATE, checkedReferences, clearVisibilityCache, githubVisibility, newestBatch, prepareReferences, referenceHold, referencePrompt, removeReferences, targetVisibility, type ReferenceDeps,
 } from "../src/engine/reference-repos.js";
 import type { ReferenceHold, RunSummary } from "../src/engine/state.js";
 import { parsePolicyPack } from "../src/policy/parse.js";
@@ -120,6 +120,22 @@ describe("prepareReferences", { timeout: 30_000 }, () => {
     ]);
     expect(lines).toHaveLength(2);
     expect(lines[0]).toMatch(/^! reference acme\/lib: skipped — this run has no OS sandbox/);
+  });
+
+  it("makes no copy in a run container, also with a hold: each reference is skipped with that reason (#1574)", async () => {
+    let cloned = 0;
+    const s = summary({ repos: ["acme/lib", "acme/api"] });
+    const lines: string[] = [];
+    await prepareReferences(s, config, { log: (l) => void lines.push(l), hold: "file modes", container: true }, deps({ clone: async () => (cloned++, { ok: false, reason: "checkout-failed", detail: "x" }) }));
+    expect(cloned).toBe(0);
+    expect(existsSync(join(runDir, "reference"))).toBe(false);
+    expect(s.references!.map((r) => [r.repo, r.ok, r.reason])).toEqual([
+      ["acme/lib", false, REF_IN_CONTAINER],
+      ["acme/api", false, REF_IN_CONTAINER],
+    ]);
+    expect(lines[0]).toBe(`! reference acme/lib: skipped — ${REF_IN_CONTAINER}`);
+    expect(referencePrompt(s)?.text).toContain("Not available in this run: acme/lib, acme/api.");
+    expect(referencePrompt(s)?.dirs).toEqual([]);
   });
 
   it("does nothing without references, and never throws for a bad list", async () => {

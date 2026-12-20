@@ -117,6 +117,17 @@ export async function claudeSignInState(o: { probe?: Probe; claudeBin?: string }
   }
 }
 
+/** What `codex login status` says. Never throws. */
+export async function codexSignInState(o: { probe?: Probe; codexBin?: string } = {}): Promise<"ok" | "signed-out" | "unknown"> {
+  try {
+    const l = await (o.probe ?? createProbe())(o.codexBin ?? resolveCodexBin(), ["login", "status"]);
+    if (l.code === null) return "unknown";
+    return l.code !== 0 || /not logged in/i.test(l.out) ? "signed-out" : "ok";
+  } catch {
+    return "unknown";
+  }
+}
+
 export interface SetupCheckOptions {
   probe?: Probe;
   platform?: NodeJS.Platform;
@@ -236,10 +247,7 @@ export async function setupCheck(o: SetupCheckOptions = {}): Promise<SetupReport
     items.push(item);
   }
   if (codexState === "ok") {
-    const l = await probe(codexBin, ["login", "status"]);
-    const item: SetupItem = { id: "codex-sign-in", name: "Codex sign-in", needed: false, state: "ok", explain: "" };
-    if (l.code === null) item.state = "unknown";
-    else if (l.code !== 0 || /not logged in/i.test(l.out)) item.state = "signed-out";
+    const item: SetupItem = { id: "codex-sign-in", name: "Codex sign-in", needed: false, state: await codexSignInState({ probe, codexBin }), explain: "" };
     if (item.state === "signed-out") {
       item.explain = "Codex is not signed in. Type this in a terminal and sign in with your ChatGPT account in the window that opens.";
       item.command = `${bare(codexBin, "codex")} login`;

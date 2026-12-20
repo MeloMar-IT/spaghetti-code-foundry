@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { changedPaths, checkoutRoot, ensurePathsBase, runChangedPaths } from "../src/engine/diff.js";
+import { changedPaths, checkoutRoot, ensurePathsBase, runChangedPaths, workState } from "../src/engine/diff.js";
 import type { RunSummary } from "../src/engine/state.js";
 
 let tmp: string;
@@ -324,5 +324,33 @@ describe("runChangedPaths and ensurePathsBase", () => {
     expect(await Promise.all([a, b])).toEqual([undefined, undefined]);
     expect(s.pathsBaseSha).toBe(first);
     expect(readFileSync(log, "utf8").trim().split("\n").length).toBe(1);
+  });
+});
+
+describe("workState (#1583)", () => {
+  it("stays the same until a file that is not ignored changes or a commit is made", async () => {
+    const dir = repoWithCommit();
+    writeFileSync(join(dir, ".gitignore"), "*.log\n");
+    const start = await workState(dir);
+    expect(start).toMatch(/^[0-9a-f]{64}$/);
+    writeFileSync(join(dir, "x.log"), "ignored\n");
+    expect(await workState(dir)).toBe(start);
+    writeFileSync(join(dir, "a.txt"), "two\n");
+    const edited = await workState(dir);
+    expect(edited).not.toBe(start);
+    writeFileSync(join(dir, "new.txt"), "n\n");
+    const added = await workState(dir);
+    expect(added).not.toBe(edited);
+    commitAll(dir);
+    expect(await workState(dir)).not.toBe(added);
+  });
+
+  it("answers for a branch with no commit, and not at all outside a checkout or when git is too slow", async () => {
+    const fresh = join(tmp, "fresh");
+    mkdirSync(fresh);
+    expect(await workState(fresh)).toBeUndefined();
+    git(fresh, "init", "-q");
+    expect(await workState(fresh)).toMatch(/^[0-9a-f]{64}$/);
+    expect(await workState(fresh, { budgetMs: 0 })).toBeUndefined();
   });
 });

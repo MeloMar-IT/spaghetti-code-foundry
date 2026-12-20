@@ -5,6 +5,8 @@ import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../config.js";
 import { listAllRunIds, listRunIds, loadRun, pidAlive, runsArchiveDir, type RunSummary } from "../engine/state.js";
+import { healingDigestLines, healingRunOf } from "../monitor/healing.js";
+import { healingReport } from "../monitor/healing-history.js";
 import { digestRepairLines, repairsSince } from "../monitor/repair-log.js";
 import { sendDesktop } from "../notify.js";
 import { storeFor } from "../stories/store.js";
@@ -323,6 +325,7 @@ export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; onl
     part("Error budget", () => backLines(budgetFile(o.home), o.now)),
     part("Weekly reliability report", () => weekDigestLines(weekFile(o.home), o.now)),
     part("Automatic repairs", () => digestRepairLines(repairsSince(o.now.getTime() - 86_400_000, { file: join(o.home, "monitor-repairs.jsonl") }))),
+    part("Repaired without you", () => healingDigestLines(healingReport(join(o.home, "runs"), (o.allRuns ?? o.runs).map(healingRunOf), o.now))),
   ];
   const text = digestReport({ ...facts, extra }, o.now);
   const dir = join(o.home, "digest");

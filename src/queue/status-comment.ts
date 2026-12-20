@@ -2,6 +2,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { RunSummary } from "../engine/state.js";
 import { errorLine } from "../errors.js";
+import { actedFor, readActs } from "../help/self-heal-acts.js";
+import { askedFor, readHeal } from "../help/self-heal.js";
 import { factoryHome } from "../flow/load.js";
 import { sameBody, STATUS_MARKER, withGhEnv } from "../github.js";
 import { storeFor } from "../stories/store.js";
@@ -37,8 +39,18 @@ function whereText(n: NextStep, issueUrl: string, appUrl?: string): string {
   return `the ${plain(label)} in the Foundry app`;
 }
 
-/** The text of the status comment for a record. `issueUrl` is the issue's own address. */
-export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string, install?: string): string {
+/** A code block whose fence is longer than any run of backticks in the text, so the text stays literal. */
+function fenced(text: string): string[] {
+  const longest = (text.match(/`+/g) ?? []).reduce((n, run) => Math.max(n, run.length), 0);
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return [fence, text, fence];
+}
+
+/**
+ * The text of the status comment for a record. `issueUrl` is the issue's own address. `block` is text that is not the
+ * Foundry's own: it is shown literally, in a code block.
+ */
+export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, note?: string, install?: string, block?: string): string {
   let detail = plain(next.text);
   if (!needsYou(next)) {
     const prefix = `${next.why.replace(/(?<![.!?])[.!?]+$/, "")} — `;
@@ -53,6 +65,7 @@ export function statusBody(next: NextStep, issueUrl: string, appUrl?: string, no
     `- **Where:** ${whereText(next, issueUrl, appUrl)}`,
     ...(note ? [`- **Note:** ${plain(note)}`] : []),
     "",
+    ...(block ? [...fenced(block), ""] : []),
     STATUS_NOTE,
     "",
     ...(install ? [installMarker(install)] : []),
@@ -122,6 +135,8 @@ export interface StatusTarget {
 export function statusTargets(repo: string, views: StatusView[], known: ReadonlyMap<number, { owners: string[] }>, all: boolean, appUrl?: string, install?: string): StatusTarget[] {
   const best = new Map<number, StatusTarget>();
   const quiet = new Set(views.flatMap((v) => v.quiet ?? []));
+  const healed = readHeal();
+  const acted = readActs();
   for (const v of views) {
     const { pending, active } = v.scheduler.queue();
     // a hold for a bug story is checked against the queue now
@@ -181,7 +196,10 @@ export function statusTargets(repo: string, views: StatusView[], known: Readonly
         const next = live && !run && !job
           ? nextStep("running", base, data) // a run that just started has no file yet
           : issueRecord({ base, data: job ? { ...data, forUser: true } : data, run, live, queuedJob: job, hold: hold && holdRecord(hold), done: t?.done, nextOf: runRecord }).next;
-        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, t?.note ?? batchNote(run), install), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
+        // what self-healing did by itself, else its question: both go first, so another note does not hide them
+        const asked = run ? (actedFor(acted, run) ?? askedFor(healed, run)) : undefined;
+        const note = asked ? [asked.lead, t?.note ?? batchNote(run)].filter(Boolean).join(" ") : (t?.note ?? batchNote(run));
+        cand = { issue: n, body: statusBody(next, issueUrl, appUrl, note, install, asked?.block), create: !!t, urgent: needsYou(next), final: false, rank: issueRank(live, !!t?.done) };
       } else {
         const finished = run?.status === "succeeded" && run.history.at(-1)?.id !== "create_split";
         cand = { issue: n, body: finished ? statusBody(nextStep("done", base, data), issueUrl, appUrl, batchNote(run), install) : leftBody(v.label, install), create: false, urgent: false, final: true, rank: 3 };

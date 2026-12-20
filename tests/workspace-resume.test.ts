@@ -59,7 +59,7 @@ describe("a run whose workspace the clean-up removed", () => {
     // ten days later the clean-up removes the workspace
     const later = Date.now() + 10 * 86_400_000;
     const r = await cleanWorkspaces({
-      runsDir, days: () => 3, now: () => later, isBusy: () => false, holders: () => new Set(), yieldTurn: async () => {},
+      runsDir, days: () => 3, now: () => later, isBusy: () => false, isScheduled: () => false, holders: () => new Set(), yieldTurn: async () => {},
       candidates: (m) => listRunBriefs(runsDir).filter(m),
     });
     expect(r.removed).toEqual([failed.runId]);
@@ -77,6 +77,39 @@ describe("a run whose workspace the clean-up removed", () => {
     expect(done.workspaceRemovedAt).toBeUndefined();
     expect(loadRun(runsDir, failed.runId)!.workspaceRemovedAt).toBeUndefined();
     expect(readFileSync(join(done.runDir, "live.log"), "utf8")).toContain("removed to free disk space");
+  });
+
+  it("can be resumed while the old workspace is still being deleted", async () => {
+    writeFileSync(gate, "");
+    const config = ConfigSchema.parse({ protected_branches: [] });
+    const failed = await runFlow(flow(), { task: "t", repo: source, runsDir, config });
+    const workspace = join(failed.runDir, "workspace");
+    let started!: () => void;
+    let finish!: () => void;
+    const deleting = new Promise<void>((r) => (started = r));
+    const released = new Promise<void>((r) => (finish = r));
+    const later = Date.now() + 10 * 86_400_000;
+    const cleaning = cleanWorkspaces({
+      runsDir, days: () => 3, now: () => later, isBusy: () => false, isScheduled: () => false, holders: () => new Set(), yieldTurn: async () => {},
+      candidates: (m) => listRunBriefs(runsDir).filter(m),
+      remove: async (dir) => {
+        started();
+        await released;
+        rmSync(dir, { recursive: true, force: true });
+      },
+    });
+    try {
+      await deleting;
+      rmSync(gate);
+      expect((await resumeRun({ runId: failed.runId, runsDir, config })).status).toBe("succeeded");
+      expect(readFileSync(join(workspace, "hello.txt"), "utf8")).toBe("hello");
+    } finally {
+      finish();
+      await cleaning;
+    }
+    expect(readFileSync(join(workspace, "hello.txt"), "utf8")).toBe("hello");
+    expect(existsSync(join(failed.runDir, "workspace.removing"))).toBe(false);
+    expect(loadRun(runsDir, failed.runId)!.workspaceRemovedAt).toBeUndefined();
   });
 
   it("restoreWorkspace makes only the run's own workspace folder", () => {

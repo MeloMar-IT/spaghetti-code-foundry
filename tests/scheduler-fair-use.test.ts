@@ -2,8 +2,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createUser } from "../src/auth/users.js";
-import { ConfigSchema, type Config } from "../src/config.js";
+import { createUser, usersPath } from "../src/auth/users.js";
+import { ConfigSchema, WatcherSchema, type Config } from "../src/config.js";
+import { accountActive } from "../src/server/account-work.js";
+import { health } from "../src/server/health.js";
+import type { ApiContext } from "../src/server/server.js";
 import { parseFlow } from "../src/flow/load.js";
 import { Scheduler, type Job, type SchedulerOptions } from "../src/queue/scheduler.js";
 import { setCap } from "../src/ops/caps.js";
@@ -114,13 +117,15 @@ describe("scheduler fair use", () => {
       const story2 = s.submit(job(), { source: "story-2", owner: A });
       expect(active()).toEqual(["story-1"]);
       // every story slot is taken and the cap is reached: the release starts anyway, ahead of the queued story
-      s.submit(job(), { source: "watcher rel-a schedule", owner: A, lockKey: "acme/a#chore:rel-a" });
+      const relA = s.submit(job(), { source: "watcher rel-a schedule", owner: A, lockKey: "acme/a#chore:rel-a" });
       expect(active()).toEqual(["story-1", "watcher rel-a schedule"]);
       expect(pending().map((p) => p.runId)).toEqual([story2]);
       // a second chore waits for the first one (one at a time on the whole machine) and is not marked as capped
       const rel2 = s.submit(job(), { source: "watcher rel-b schedule", owner: B, lockKey: "acme/b#chore:rel-b" });
       expect(pending().find((p) => p.runId === rel2)).not.toHaveProperty("capped");
       expect(active()).not.toContain("watcher rel-b schedule");
+      expect(pending().find((p) => p.runId === rel2)).toMatchObject({ afterChore: relA });
+      expect(pending().find((p) => p.runId === story2)).not.toHaveProperty("afterChore");
       // the chore does not take the story's place: when story-1 ends, story-2 starts although the chore still runs
       await finish("story-1");
       setCap("load", undefined);
@@ -128,6 +133,7 @@ describe("scheduler fair use", () => {
       // when the first chore ends, the next one starts
       await finish("watcher rel-a schedule");
       await waitFor(() => active().includes("watcher rel-b schedule"));
+      expect(pending().filter((p) => "afterChore" in p)).toEqual([]);
     } finally {
       setCap("load", undefined);
     }
@@ -144,6 +150,43 @@ describe("scheduler fair use", () => {
     s.submit(job(), { source: "watcher rel-a schedule", owner: A });
     expect(active()).toEqual(["watcher rel-a schedule"]);
     expect(s.isQueued(held)).toBe(true);
+    expect(pending().find((p) => p.runId === held)).toMatchObject({ limit: "budget" });
+  });
+
+  it("a chore of an account at its concurrency limit and over budget is reported as held by the budget", () => {
+    let spentB = 0;
+    mk({ spentTodayBy: (id) => (id === B ? spentB : 0) });
+    limits[B] = { maxConcurrent: 1, dailyBudgetUsd: 1 };
+    concurrency = 3;
+    s.submit(job(), { source: "story-b", owner: B });
+    expect(active()).toEqual(["story-b"]);
+    // the account is now at its concurrency limit and over its budget: the budget is what holds the chore
+    spentB = 5;
+    const held = s.submit(job(), { source: "watcher rel-b schedule", owner: B });
+    expect(s.isQueued(held)).toBe(true);
+    expect(pending().find((p) => p.runId === held)).toMatchObject({ limit: "budget" });
+  });
+
+  it("health lists a release held by an unreadable account store while another chore works, not one that only waits", () => {
+    mk({ accountActive });
+    concurrency = 3;
+    s.submit(job(), { source: "watcher rel-a schedule", owner: A, queuedBy: A, lockKey: "acme/a#chore:rel-a" });
+    const waiting = s.submit(job(), { source: "watcher rel-b schedule", owner: B, queuedBy: B, lockKey: "acme/b#chore:rel-b" });
+    const relB = WatcherSchema.parse({ id: "rel-b", github_repo: "acme/b", source: "schedule", flow: "release-daily", at: "00:00", timezone: "UTC", task: "release" });
+    const ctx = { opts: {}, config: cfg, scheduler: s, watchers: { tracked: () => [], statuses: () => [relB] } } as unknown as ApiContext;
+    // two hours after it was queued: past the late threshold, well inside the six hours
+    const late = () => health(ctx, new Date(Date.parse(pending()[0]!.enqueuedAt) + 2 * 60 * 60_000)).problems.filter((p) => p.kind === "chore_late");
+    expect(late()).toEqual([]);
+    const users = readFileSync(usersPath(), "utf8");
+    try {
+      writeFileSync(usersPath(), "not json");
+      expect(pending().find((p) => p.runId === waiting)).toMatchObject({ choreHeld: true });
+      expect(pending().find((p) => p.runId === waiting)).not.toHaveProperty("afterChore");
+      expect(late()).toMatchObject([{ runId: waiting }]);
+    } finally {
+      writeFileSync(usersPath(), users);
+    }
+    expect(late()).toEqual([]);
   });
 
   it("starts no chore with a concurrency of 0", () => {

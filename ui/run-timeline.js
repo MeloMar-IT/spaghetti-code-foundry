@@ -70,6 +70,13 @@ export function pausedText(p) {
   return `paused: machine overloaded since ${t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }
 
+/** "waits for the model ollama:qwen since 10:42" for a step that waits for a place (`s.modelWait`; a user gets no `target`); "" otherwise. */
+export function modelWaitText(w) {
+  const t = w?.since ? new Date(w.since) : null;
+  if (!t || Number.isNaN(t.getTime())) return "";
+  return `waits for the model${w.target ? ` ${w.target}` : ""} since ${t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+}
+
 /** The milestones of a run in time order. Pure. `key` is `step:<index>` for a history entry, so a second visit is its own entry. */
 export function milestones(s) {
   if (!s) return [];
@@ -86,7 +93,10 @@ export function milestones(s) {
     }
   }
   if (s.status === "waiting" && s.waiting) out.push({ key: "waiting", kind: "waiting", at: s.waiting.since, label: "Waiting for approval", text: String(s.waiting.message ?? ""), depth: 0 });
-  if (s.status === "running" && s.state?.next) out.push({ key: "current", kind: "current", at: s.stepStartedAt, label: `Running ${stepLabel(s, s.state.next)}`, ...(pausedText(s.paused) ? { text: pausedText(s.paused) } : {}), depth: 0 });
+  if (s.status === "running" && s.state?.next) {
+    const text = [modelWaitText(s.modelWait), pausedText(s.paused)].filter(Boolean).join(" · ");
+    out.push({ key: "current", kind: "current", at: s.stepStartedAt, label: `Running ${stepLabel(s, s.state.next)}`, ...(text ? { text } : {}), depth: 0 });
+  }
   if (s.status !== "running" && s.status !== "waiting") {
     out.push({ key: "end", kind: "end", at: s.finishedAt, label: END[s.status] ?? `Run ended (${s.status})`, ok: s.status === "succeeded", depth: 0 });
   }

@@ -110,6 +110,31 @@ export function retryEntry(flow: Pick<Flow, "steps">, history: readonly StepReco
   return { next: stepId };
 }
 
+/** Steps that push a story to develop and give its code areas back, when they delivered (their `COMMIT:` line). */
+const AREA_PUSH_STEPS: readonly string[] = ["push_develop", "sonar_deliver_push"];
+
+/** True for a record after which the run no longer holds its code areas. A push that only asks for a retry keeps them. */
+function releasedAreas(h: StepRecord): boolean {
+  if (!h.ok) return false;
+  if (h.id === "hotfix_done") return true;
+  return AREA_PUSH_STEPS.includes(h.id) && /^COMMIT: \S/m.test(h.output ?? "");
+}
+
+/**
+ * Where a run that was paused before `stepId` starts again (#1588). Its area locks went when it ended, so a run that
+ * claimed areas and has not delivered them takes them again through `claim_areas` and then goes on at the step.
+ * Unlike retryEntry, the step is not in the history yet, so the last record counts too.
+ */
+export function pauseEntry(flow: Pick<Flow, "steps">, history: readonly StepRecord[], stepId: string): { next: string; retryStep?: string } {
+  if (stepId === "claim_areas" || !flow.steps.some((s) => s.id === "claim_areas")) return { next: stepId };
+  const top = history.filter((h) => !h.parent);
+  const claim = top.map((h) => h.id).lastIndexOf("claim_areas");
+  const c = top[claim];
+  if (!c?.ok || /^WAIT_AREA\s*$/m.test(c.output ?? "")) return { next: stepId };
+  if (top.slice(claim + 1).some(releasedAreas)) return { next: stepId };
+  return { next: "claim_areas", retryStep: stepId };
+}
+
 /** On a resume: remembers when a retry began (once), or drops `retryStep` when the resume starts somewhere else. */
 export function markRetryStart(s: RunSummary, from: string, at: string): void {
   if (from !== s.state.next) {

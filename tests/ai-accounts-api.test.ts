@@ -1,10 +1,13 @@
 // The AI account routes (#1376): one server for all cases; no answer, log line or audit line may hold a secret.
+// test-budget: about 30 s alone, mostly the one-time transform of the server code it starts; the cases themselves take a few seconds.
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AI_ACCOUNTS_OWNER } from "../src/auth/ai-accounts.js";
 import { auditPath } from "../src/auth/audit.js";
+import { oldKeysLeft } from "../src/credentials/store.js";
 import { neverGranted } from "../src/server/permissions.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
@@ -17,6 +20,10 @@ vi.mock("../src/auth/audit.js", async (original) => {
     ...real,
     prepareAuditLocked: (by: string, event: Parameters<typeof real.prepareAuditLocked>[1]) => {
       const log = real.prepareAuditLocked(by, event);
+      return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
+    },
+    prepareAuditBatchLocked: (by: string, events: Parameters<typeof real.prepareAuditBatchLocked>[1], time?: string) => {
+      const log = real.prepareAuditBatchLocked(by, events, time);
       return failWrite.on ? { write: () => { throw new Error("no space"); }, close: () => log.close() } : log;
     },
   };
@@ -120,6 +127,46 @@ describe("the AI account routes", () => {
     expect(audit).toContain(annId);
   });
 
+  it("gives the id and a retry by id when old keys stay after removing by name (#1523)", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Leftover", kind: "claude-oauth-token", secret })).body.id as string;
+    const retry = `scf admin ai-account-remove ${id}`;
+    const partial = { status: 500, body: { id, retry, error: expect.stringContaining(retry) } };
+    kc.fail("delete");
+    try {
+      expect(await call(admin, "DELETE", "/api/admin/ai-accounts/Leftover")).toEqual(partial);
+      expect(await call(admin, "DELETE", "/api/admin/ai-accounts/Leftover")).toEqual({ status: 404, body: { error: 'no AI account with the name "Leftover"' } });
+      expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).toEqual(partial);
+    } finally {
+      kc.fail();
+    }
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).toEqual({ status: 200, body: { ok: true } });
+    expect(kc.items()).toEqual({});
+    expect((await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).status).toBe(404);
+  });
+
+  it("names a UUID-shaped account with name: (#1523)", async () => {
+    const name = randomUUID();
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name, kind: "claude-oauth-token", secret })).body.id as string;
+    expect(await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: `name:${name}` })).toMatchObject({ status: 200, body: { claude: { id, name } } });
+    expect((await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: name })).status).toBe(404); // read as an unknown id
+    await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: null });
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${encodeURIComponent(`name:${name}`)}`)).toEqual({ status: 200, body: { ok: true } });
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body.map((a: { id: string }) => a.id)).not.toContain(id);
+  });
+
+  it("never assigns or removes an account literally named name:<uuid> when <uuid> is asked for (#1523)", async () => {
+    const uuid = randomUUID();
+    const name = `name:${uuid}`;
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name, kind: "claude-oauth-token", secret })).body.id as string;
+    const keys = kc.items();
+    const missing = { status: 404, body: { error: `no AI account with the name "${uuid}"` } };
+    expect(await call(admin, "PUT", `/api/users/${annId}/ai-account`, { claude: name })).toEqual(missing);
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${encodeURIComponent(name)}`)).toEqual(missing);
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body).toContainEqual(expect.objectContaining({ id, ready: true, assigned: [] }));
+    expect(kc.items()).toEqual(keys);
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${encodeURIComponent(`name:${name}`)}`)).toEqual({ status: 200, body: { ok: true } });
+  });
+
   it("refuses a name with a slash in the path, so that Team/ never reads as Team (#1515)", async () => {
     const team = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Team", kind: "claude-oauth-token", secret })).body.id as string;
     const slashed = await call(admin, "POST", "/api/admin/ai-accounts", { name: "Team/", kind: "claude-oauth-token", secret });
@@ -149,6 +196,41 @@ describe("the AI account routes", () => {
     } finally {
       failWrite.on = false;
     }
+  });
+
+  it("keeps the old-key warning and the id when the removal is not in the audit log (#1597)", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Unlogged Leftover", kind: "claude-oauth-token", secret })).body.id as string;
+    const retry = `scf admin ai-account-remove ${id}`;
+    const byName = "/api/admin/ai-accounts/Unlogged%20Leftover";
+    kc.fail("delete");
+    failWrite.on = true;
+    try {
+      const r = await call(admin, "DELETE", byName);
+      expect(r).toEqual({ status: 500, body: { id, retry, error: expect.stringContaining(retry) } });
+      expect(r.body.error).toContain("is not in the audit log");
+      expect(await call(admin, "DELETE", byName)).toEqual({ status: 404, body: { error: 'no AI account with the name "Unlogged Leftover"' } });
+    } finally {
+      kc.fail();
+      failWrite.on = false;
+    }
+    expect(await call(admin, "DELETE", `/api/admin/ai-accounts/${id}`)).toEqual({ status: 200, body: { ok: true } });
+    // other accounts of this file still exist, so the current key stays; no old key does
+    expect(oldKeysLeft()).toBe(0);
+    expect(Object.keys(kc.items())).toHaveLength(1);
+    const lines = readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines).toContainEqual(expect.objectContaining({ action: "ai-account-remove", result: "ok", target: id }));
+  });
+
+  it("gives the id when a removal without leftovers is not in the audit log (#1597)", async () => {
+    const id = (await call(admin, "POST", "/api/admin/ai-accounts", { name: "Unlogged Remove", kind: "claude-oauth-token", secret })).body.id as string;
+    failWrite.on = true;
+    try {
+      const r = await call(admin, "DELETE", "/api/admin/ai-accounts/Unlogged%20Remove");
+      expect(r).toEqual({ status: 500, body: { error: "the AI account change was made but is not in the audit log", id } });
+    } finally {
+      failWrite.on = false;
+    }
+    expect((await call(admin, "GET", "/api/admin/ai-accounts")).body.map((a: { id: string }) => a.id)).not.toContain(id);
   });
 
   it("is never granted to a service account", () => {

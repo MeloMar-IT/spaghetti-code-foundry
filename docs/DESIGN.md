@@ -480,7 +480,31 @@ is how untrusted text travels: as environment variables, never pasted into a com
 
 **Shipped flows are generated.** `scripts/build-flows.mjs` builds `flows/*.yaml` from shared
 pieces (plan phase, test-and-fix loop, review loop, merge). The YAML files are never edited by
-hand.
+hand. The generator makes and checks every flow before it writes any file, then renames each
+file into place from a temporary file in the same folder. A `.generation-incomplete` marker in
+the folder covers the time between the first and the last rename; the flow loader refuses the
+folder while it is there, and a second `npm run flows` finishes the job. `scripts/flow-output.mjs`
+holds this logic and the lock that keeps two generators from running at once.
+
+**Packing waits for generation, and the reverse.** `npm pack` runs `prepack` (`scripts/flow-output.mjs prepack`),
+which creates `.flow-pack-lock` in the repository root with `wx`, so only one pack can hold it. The file names the npm
+process that made it. Inside that window a generator refuses to write, and `prepack` refuses when a generator is
+running or a generation is unfinished. `postpack` checks that the lock is still its own, that no generation was
+interrupted during the pack, and removes the lock. The lock has no time limit: it holds while the npm process that
+made it runs. A generator ignores it only when that process is gone, and on Windows, where the owner cannot be told,
+a leftover lock stays until someone deletes it.
+
+A generator from before `.flow-pack-lock` existed knows only the `.generation-lock-<pid>` files. So `prepack` also
+writes `.generation-lock-<npm pid>` into each flow folder (`flows/` and `tests/fixtures/flows/`), and `postpack`
+removes them again; when the npm process cannot be told, the file is `.generation-lock-0`, which always counts as
+running. The owner is looked up with `ps`, retried up to three times. `postpack` compares the owner with the one that
+`prepack` recorded in the lock, so a failing `ps` in only one hook does not make a healthy pack fail. `postpack` accepts
+a recorded owner that is alive only when it is the hook's parent, or the grandparent on Linux. If neither hook can tell
+the owner, a replacement lock that also has no owner is still accepted, as before.
+
+**Guarded reads.** Every place that runs a flow reads its file through `readFlowText` in `src/flow/load.ts`, which
+refuses a folder whose generation did not finish (`IncompleteGenerationError`). This covers `loadFlow`, the admin run
+start in `src/server/api-runs.ts`, the architect and the gitflow upgrade of a saved run.
 
 ### Run containers (#1451)
 
@@ -2382,8 +2406,11 @@ folder (the mirror path and the address); it is removed once `origin` is set. `r
 `issue-plan`, under the lock) empties a destination only when its record exists and `origin` is not the address the
 clone was made for. Without a record (#1394) it also empties a checkout whose `origin` is a mirror folder of this
 repository (`mirrorCheckout()`), unless the checkout holds local work (`hasLocalWork()`: changes, ignored files, or a
-commit no origin ref has; then it exits 1). The cleanup writes `.git/scf-cut-off` first and removes `.git` last, so an
-interrupted cleanup is finished by the next try. `feature_branch` calls `recover .` before its own checkout also when
+commit no origin ref has; then it exits 1). Before anything is removed, the cleanup writes a clone record (when a mirror id
+is set, in the format older versions read) and two markers: `.git/scf-cut-off` and `.scf-cut-off` next to `.git`. The
+outer marker is removed last, after `.git`, so a cleanup stopped at any point is finished by the next try, and an empty
+`.git` with the outer marker still counts as a cut-off clone (#1456). A marker or `.git` that is a symlink is never
+written through or followed. `feature_branch` calls `recover .` before its own checkout also when
 no mirror id is set. The default branch of the mirror is kept in `head-pending` during a fetch and HEAD moves only after
 the fetch worked; the next run repairs HEAD from that file. A fetch or `ls-remote` ended by the tool's deadline is
 treated as "GitHub cannot be reached" (exit 10 when the mirror is filled), and HEAD is repaired from `head-pending` before
@@ -2729,7 +2756,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help.json` | The Ask Foundry conversations of every account (mode 0600) |
 | `help-stats.json` | The Ask Foundry quality numbers: one row per UTC day of counts and latency buckets, no account or text (`src/help/telemetry.ts`) |
 | `telemetry/` | `events-YYYY-MM-DD.jsonl`, one value-free lifecycle event per line per UTC day (0700 folder, 0600 files); old days are removed after `telemetry.keep_days` (`src/telemetry/`) |
-| `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept; a broken file reads as no state (`src/red-base.ts`) |
+| `red-base.json` | The red base branch state (`version: 1`): per repository and branch, the failing tests of the red commit, the prior commits, the fix story and a `pending` entry. Written in one synchronous step with a rename, so another repository's entry is kept. Only a missing file is no state: a file that cannot be read, parsed or checked (version, shape, a repository entry that is not a map) stops the check and the write, and is left as it is. The readers that never throw (`readRed`, `redBranchOf`, `redUnsure`) read it as no state (`src/red-base.ts`) |
 | `ci-watch.json` | The GitHub CI state (`version: 1`), keyed by repository: per workflow the red branches, the streak's first run, the branches a story names, the story (or a `pending` create or a `closing` entry), the time of the last read and any problem. Written in one synchronous step with a temporary file and a rename, so another repository's entry is kept; a file that cannot be read stops the check and is never overwritten (`src/ci-watch.ts`) |
 | `issue-states/` | One file per watched repository: open or closed for each issue with an unfinished run |
 | `issue-lists/` | One file per watched repository: the last full issue list read by the watchers (number, title, state, labels, links, dependencies; no issue text), with `readAt` and `cut`. Written atomically; removed when no watcher is left for the repository |
@@ -3324,6 +3351,15 @@ refinement flows and `src/server/generate.ts`: no flow, no run folder, no schedu
   tokens. A file without `usage` (the first version) reads as none. The per-turn cap and
   `help.daily_budget_usd` use these rows, not the run budget. `GET /api/help/usage` is the
   administrators' view; `forRole` and `hideNames` keep model, provider, cost and tokens from users.
+- **Holds (#1619).** Before a question's model call, `holdSpend` writes its reservation as an optional `held` list of
+  `help.json`; when the call ends, `settleSpend` adds its cost to the usage row of the day of the end and removes the
+  hold in one write. A hold that is gone is not added again, so a repeated settle is harmless. At start-up,
+  `settleInterrupted` charges the leftover holds to their owner on the day of the recovery. `questionCostInFlight` sums the
+  holds of the day (and the cost of a usage write that failed, kept in memory and tried again by
+  `retryQuestionUsage`); `callCap` subtracts it from the Foundry's daily budget, so parallel questions see each
+  other. An investigation's entry in `help-self-heal.json` has an optional `spentAt`: the day it counts on is that of
+  its last model call. Older versions reject a `help.json` with `held` and a self-heal file with `spentAt`.
+  Tests: `tests/help-question-spend.test.ts`.
 
 Tests: `tests/help-turn.test.ts` (the service with a replaced model call, and the fake agent for
 the arguments) and `tests/help-turn-api.test.ts` (the routes with the fake agent).

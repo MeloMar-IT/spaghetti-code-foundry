@@ -28,15 +28,19 @@ function masked(path: string[], watcher: boolean): boolean {
   return watcher && (MASKED_WATCHER_OPTIONS as readonly string[]).includes(joined);
 }
 
+/** True when the value at this path of the settings is never shown or kept. */
+export const maskedPath = (path: string[]): boolean => masked(path, false);
+
 const CONTROL_ALL = /[\u0000-\u001f\u007f-\u009f]/g;
 const CONTROL_HIGH = /[\u007f-\u009f]/g;
 
 /** The path as shown, complete: control characters in each name become `?`. */
-function shown(path: string[]): string {
+export function shownPath(path: string[]): string {
   return path.map((s) => s.replace(CONTROL_ALL, "?")).join(".");
 }
 
-function render(v: unknown, max: number): string {
+/** A value as shown: JSON, cut to `max` characters. */
+export function shownValue(v: unknown, max = VALUE_MAX): string {
   if (v === undefined) return "(not set)";
   const s = (JSON.stringify(v) ?? String(v)).replace(CONTROL_HIGH, "?");
   return s.length > max ? `${s.slice(0, max)}…` : s;
@@ -50,8 +54,8 @@ function diff(before: unknown, after: unknown, watcher: boolean, path: string[],
     return;
   }
   if (isDeepStrictEqual(before, after)) return;
-  const p = shown([...head, ...path]);
-  out.push(masked(path, watcher) ? { path: p } : { path: p, old: render(before, max), new: render(after, max) });
+  const p = shownPath([...head, ...path]);
+  out.push(masked(path, watcher) ? { path: p } : { path: p, old: shownValue(before, max), new: shownValue(after, max) });
 }
 
 const bySortedPath = (a: SettingChange, b: SettingChange) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);

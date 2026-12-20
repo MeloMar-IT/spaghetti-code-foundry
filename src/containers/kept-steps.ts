@@ -10,6 +10,7 @@ import type { ContainerClient } from "./run-steps.js";
 
 const REQUEST_ID_RE = /^[0-9a-f]{32}$/;
 const MAX_STEP_ID = 200;
+const MAX_PLACE = 64;
 /** How long the questions to the container service are retried on resume, and the pause between two tries. */
 const WINDOW_MS = 30_000;
 const TRY_MS = 2000;
@@ -22,7 +23,8 @@ export function validKeptStep(x: unknown): x is KeptContainerStep {
   if (typeof x !== "object" || x === null || Array.isArray(x)) return false;
   const r = x as Record<string, unknown>;
   const bytes = (v: unknown): boolean => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
-  return typeof r.requestId === "string" && REQUEST_ID_RE.test(r.requestId) && typeof r.stepId === "string" && r.stepId.length > 0 && r.stepId.length <= MAX_STEP_ID && bytes(r.stdoutBytes) && bytes(r.stderrBytes);
+  const place = r.place === undefined || (typeof r.place === "string" && r.place.length > 0 && r.place.length <= MAX_PLACE);
+  return typeof r.requestId === "string" && REQUEST_ID_RE.test(r.requestId) && typeof r.stepId === "string" && r.stepId.length > 0 && r.stepId.length <= MAX_STEP_ID && bytes(r.stdoutBytes) && bytes(r.stderrBytes) && place;
 }
 
 /** What the step process (steps/process.ts) and the engine share about the step in flight. */
@@ -37,7 +39,7 @@ export interface StepKeeper {
   kept(rec: Omit<KeptContainerStep, "stepId">): boolean;
 }
 
-export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { current: () => string | undefined; save: () => void; restartReason: unknown; log?: (line: string) => void }): StepKeeper {
+export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { current: () => string | undefined; place?: () => string | undefined; save: () => void; restartReason: unknown; log?: (line: string) => void }): StepKeeper {
   return {
     current: o.current,
     keeps: (reason) => reason === o.restartReason && o.current() !== undefined,
@@ -49,7 +51,8 @@ export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { c
     kept(rec) {
       const stepId = o.current();
       if (stepId === undefined) return false;
-      summary.containerStep = { requestId: rec.requestId, stepId, stdoutBytes: rec.stdoutBytes, stderrBytes: rec.stderrBytes };
+      const place = o.place?.();
+      summary.containerStep = { requestId: rec.requestId, stepId, stdoutBytes: rec.stdoutBytes, stderrBytes: rec.stderrBytes, ...(place ? { place } : {}) };
       try {
         o.save();
         return true;
@@ -61,6 +64,25 @@ export function runStepKeeper(summary: Pick<RunSummary, "containerStep">, o: { c
     },
   };
 }
+
+/** Whether this try of `stepId` picks up the step that went on through a restart: it starts no process (#1618). */
+export function keptPickup(engine: { container?: unknown; keptStepId?: string; summary: Pick<RunSummary, "containerStep"> }, stepId: string): boolean {
+  return Boolean(engine.container) && engine.keptStepId === stepId && engine.summary.containerStep?.stepId === stepId;
+}
+
+/** Whether a top-level step ended while the record still names it: the step goes on in the container and nobody collected it (#1618). */
+export function keptStepUncollected(summary: Pick<RunSummary, "containerStep">, stepId: string | null, o: { top: boolean; inContainer: boolean; aborted: boolean }): boolean {
+  return o.top && o.inContainer && !o.aborted && stepId !== null && summary.containerStep?.stepId === stepId;
+}
+
+const MAX_WHY = 200;
+
+export function keptStepWaitsLine(stepId: string, why: string): string {
+  const short = (why.trim().split("\n")[0] ?? "").trim().slice(0, MAX_WHY);
+  return `the step "${stepId}" that went on through the restart could not be picked up (${short}); the run container and the step are kept, resume the run to pick it up`;
+}
+
+export const KEPT_SIGN_IN_LINE = "the step that went on through the restart is picked up with the sign-in it started with";
 
 const REPLAY_CHUNK = 64 * 1024;
 

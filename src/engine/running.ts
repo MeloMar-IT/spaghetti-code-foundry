@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { factoryHome } from "../flow/load.js";
+import { healingOf, noteFailure } from "../monitor/healing.js";
 import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { validKeptStep } from "../containers/kept-steps.js";
@@ -58,6 +59,15 @@ export function markRunning(runId: string, ws?: string): string | undefined {
       // nothing to clean
     }
     return undefined;
+  }
+}
+
+/** True while the run has its running marker: its area locks still count. */
+export function markedRunning(runId: string, ws?: string): boolean {
+  try {
+    return existsSync(join(lockRoot(ws), ".running", markerName(runId)));
+  } catch {
+    return false;
   }
 }
 
@@ -156,6 +166,14 @@ function sweepRunningIn(root: string, runsDir: string): void {
 export const RUNNING_SWEEP_MS = 60_000;
 /** The abort reason the scheduler uses for a restart. */
 export const RESTART_INTERRUPT = "scf:restart-interrupt";
+/** What `stopBefore` answers while a restart waits: the run ends as interrupted before that step (#1588). */
+export const RESTART_PAUSE = "scf:restart-pause";
+/** Where a paused run goes on. It is queued with its resume before run.json is written, so a crash in between loses nothing (#1588). */
+export interface RestartPauseIntent {
+  step: string;
+  next: string;
+  retryStep?: string | undefined;
+}
 export const RESTART_INTERRUPTED = "interrupted by a restart of the server — resume it to continue";
 
 /** A run that a restart or the end of its process interrupted, as it is stored. */
@@ -224,7 +242,9 @@ export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bo
     const mtimeMs = lstatSync(runFile(runDir)).mtimeMs;
     if (s.status !== "running" || ownerState(s, mtimeMs, bootMs, o.ownPidDead === true) === "live") return undefined;
     const next: Record<string, unknown> = { ...s, status: "failed", reason: RESTART_INTERRUPTED, finishedAt: s.finishedAt ?? new Date(Math.round(mtimeMs)).toISOString() };
+    next.healing = noteFailure(healingOf(s.healing), { cause: "interrupted", at: String(next.finishedAt), runId: typeof s.runId === "string" ? s.runId : basename(runDir) });
     delete next.stepStartedAt;
+    delete next.modelWait;
     delete next.waiting;
     return next;
   };

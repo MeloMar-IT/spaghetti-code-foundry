@@ -1,5 +1,5 @@
 import { aiAccountSignIn, CLAUDE_LOGIN_VARS, CODEX_LOGIN_VARS } from "../agents/ai-account-env.js";
-import { fallbackTargets, LOCAL_KINDS, resolveTarget, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
+import { fallbackTargets, LOCAL_KINDS, resolveTarget, routerRisks, stepElse, type Agent, type RoleSpecs, type Target } from "../agents/targets.js";
 import { codexModelStop, knownWrongCodexModel } from "../agents/codex-model.js";
 import { readAiToken } from "../auth/ai-token.js";
 import type { RunAiAccounts } from "../auth/ai-accounts.js";
@@ -91,7 +91,7 @@ export async function containerRepoVisibility(summary: Pick<RunSummary, "vars" |
 /** How deep sub-flows are looked into (the engine's own limit). */
 const SUB_FLOW_DEPTH = 5;
 
-/** Every target an agent step of this flow, or of a sub-flow, can run on: for each visit the router tells apart, and the fallbacks. */
+/** Every target an agent step of this flow, or of a sub-flow, can run on: for each visit and plan risk the router tells apart, and the fallbacks. */
 export function flowAgentTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles?: RoleSpecs, seen: ReadonlySet<string> = new Set(), depth = 0): Target[] {
   const visits = [...new Set([1, ...config.router.rules.map((r) => r.min_visit ?? 1)])];
   const out: Target[] = [];
@@ -101,10 +101,19 @@ export function flowAgentTargets(flow: Flow, config: Config, repo: string, load:
       if (step.type === "claude") {
         agentStep = true;
         for (const visit of visits) {
-          try {
-            out.push(resolveTarget(step, flow, config, visit, roles));
-          } catch {
-            // a target that cannot be worked out reports its own error when the step runs
+          for (const risk of routerRisks(config)) {
+            try {
+              out.push(resolveTarget(step, flow, config, visit, roles, risk));
+            } catch {
+              // a target that cannot be worked out reports its own error when the step runs
+            }
+            try {
+              // the step may switch to the rule's `else` model (#1583): the container needs its tool, sign-in and host
+              const other = stepElse(step, flow, config, visit, roles, risk);
+              if (other) out.push(other);
+            } catch {
+              // a bad `else` is logged when the step runs
+            }
           }
         }
       } else if (step.type === "flow" && depth < SUB_FLOW_DEPTH) {
@@ -121,7 +130,7 @@ export function flowAgentTargets(flow: Flow, config: Config, repo: string, load:
 }
 
 /**
- * The targets of the Codex steps that need an API key in a run container (#1511): every router visit (as flowAgentTargets walks them)
+ * The targets of the Codex steps that need an API key in a run container (#1511): every router visit and plan risk (as flowAgentTargets walks them)
  * of each step of the flow and of its sub-flows. A step with `skip_if_signed_out`, a fallback target and a local provider do not
  * count. Never throws.
  */
@@ -142,11 +151,13 @@ function walkCodexTargets(flow: Flow, config: Config, repo: string, load: typeof
       if (step.type === "claude") {
         if (step.skip_if_signed_out && !includeSkippable) continue;
         for (const visit of visits) {
-          try {
-            const t = resolveTarget(step, flow, config, visit, roles);
-            if (t.agent === "codex" && !LOCAL_KINDS.includes(t.provider.kind)) out.push(t);
-          } catch {
-            // a target that cannot be worked out reports its own error when the step runs
+          for (const risk of routerRisks(config)) {
+            try {
+              const t = resolveTarget(step, flow, config, visit, roles, risk);
+              if (t.agent === "codex" && !LOCAL_KINDS.includes(t.provider.kind)) out.push(t);
+            } catch {
+              // a target that cannot be worked out reports its own error when the step runs
+            }
           }
         }
       } else if (step.type === "flow" && depth < SUB_FLOW_DEPTH) {

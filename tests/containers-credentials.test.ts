@@ -1,6 +1,6 @@
 // The credentials a run container gets (#1452): which ones, from where, and that no value reaches a line. Unit tests: every source is injected.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { containerRepoVisibility, type CredentialDeps,flowAgentTargets, releaseRunCredentials, runCredentials, runTools } from "../src/containers/credentials.js";
+import { codexStepTargets, containerRepoVisibility, type CredentialDeps,flowAgentTargets,releaseRunCredentials, runCredentials, runTools } from "../src/containers/credentials.js";
 import { redactText } from "../src/credentials/redact.js";
 import { containerSignInEnv } from "../src/engine/short-env.js";
 import { ConfigSchema, type Config } from "../src/config.js";
@@ -90,6 +90,21 @@ describe("the agent sign-in of a run container", () => {
     expect(ids(await runCredentials(deps({ config: fallback, env: { OPENAI_API_KEY: OPENAI } }).d))).toContain("codex");
 
     expect(flowAgentTargets(flow("  - {id: a, type: flow, flow: loop}"), cfg(), "/repo", load)).toEqual([]);
+  });
+
+  it("counts both a max_risk rule's model and the step's own, before a run has a score", async () => {
+    const config = cfg({ router: { rules: [{ step: "a", max_risk: 30, model: "codex" }] } });
+    const c = await runCredentials(deps({ config, env: { OPENAI_API_KEY: OPENAI } }).d);
+    expect(ids(c)).toEqual(expect.arrayContaining(["claude", "codex"]));
+    expect(codexStepTargets(CLAUDE, config, "/repo", load).map((t) => t.label)).toEqual(["codex:openai"]);
+  });
+
+  it("counts the else model of the rule that matches a step, and keeps the rule's model when `else` is bad", () => {
+    const config = cfg({ router: { rules: [{ step: "^a$", model: "ollama:q", else: "codex" }] } });
+    expect(flowAgentTargets(CLAUDE, config, "/repo", load).map((t) => t.label)).toEqual(expect.arrayContaining(["claude:ollama:q", "codex:openai"]));
+    expect(runTools({ flow: CLAUDE, config, repo: "/repo", load })).toContain("codex");
+    const bad = cfg({ router: { rules: [{ step: "^a$", model: "ollama:q", else: "claude:openai" }] } });
+    expect(flowAgentTargets(CLAUDE, bad, "/repo", load).map((t) => t.label)).toEqual(["claude:ollama:q"]);
   });
 
   it("gives a local provider nothing, and a provider with api_key_env its own variable", async () => {

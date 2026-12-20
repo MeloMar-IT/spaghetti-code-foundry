@@ -101,6 +101,8 @@ export async function writeHint(o: {
   diag?: (m: string) => void;
   /** The action named in the diagnostic lines. */
   action?: "retry-hint" | "answer-question";
+  /** Asked right before each write; it throws an `ActionRefused` to write nothing more. */
+  before?: () => void;
 }): Promise<HintWrite> {
   const { repo, issue } = o.about;
   const unclean = `help: action ${o.action ?? "retry-hint"} did not end cleanly`;
@@ -125,7 +127,7 @@ export async function writeHint(o: {
     };
     let post: HintWrite["post"];
     try {
-      const done = await retryWrites({ repo, issue, failed: o.failed, body: o.body, posted: there, onPosted: () => void (saved = true), guard, timeoutMs: GH_TIMEOUT_MS });
+      const done = await retryWrites({ repo, issue, failed: o.failed, body: o.body, posted: there, onPosted: () => void (saved = true), guard, before: o.before, timeoutMs: GH_TIMEOUT_MS });
       post = done.comment === "before" ? "before" : "posted";
       if (done.uncommitted || done.labelError) o.diag?.(unclean);
     } catch (e) {

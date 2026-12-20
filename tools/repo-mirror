@@ -10,7 +10,7 @@
 //                                2  wrong usage
 //   repo-mirror recover <dest> empties <dest> when this tool started a clone into it that was cut off; run it before <dest> is
 //                              used again. Without a record (#1394, also with another or no mirror id) it also empties a checkout
-//                              whose origin is a mirror folder of this repository, if it holds no local work (else exit 1, so that nothing resets it). Exit 0: nothing to do, or done; 1: could not tell or could not empty it; 2: usage.
+//                              whose origin is a mirror folder of this repository, if it holds no local work (else exit 1, so that nothing resets it); it keeps .scf-cut-off (with a mirror id also a record) until <dest> is empty (#1456); with no mirror id .git leaves in one rename or stays (#1594). Exit 0: nothing to do, or done; 1: could not tell or could not empty it; 2: usage.
 //   repo-mirror path           prints the mirror folder (exit 3 when there is none)
 //
 // The mirror is <data>/mirrors/<owner>/<name>/<FACTORY_MIRROR_ID>/repo.git. The server makes the id from the run owner and the
@@ -34,7 +34,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { endGroups, holderFile, processStart, signalGroup, stateOf, writeHolder } from "./repo-mirror-lock.mjs";
-import { CUT_OFF_MARK, cleanupVerdict, dropClone, emptyFolder, hasLocalWork, headRepair, locate, mirrorCheckout, readRecord, recordOf, repoParts, urlProblem } from "./repo-mirror-names.mjs";
+import { cleanupStarted, cleanupVerdict, dropClone, emptyUnrecorded, hasLocalWork, headRepair, locate, markCleanup, mirrorCheckout, readRecord, recordOf, repoParts, urlProblem, writeCleanupRecord } from "./repo-mirror-names.mjs";
 
 const NOT_USED = 3, OFFLINE = 10;
 const PENDING = "head-pending"; // the default branch a fetch is about to move HEAD to (see update())
@@ -323,10 +323,10 @@ const isCurrentMirror = (idDir, origin) => !!idDir && typeof origin === "string"
 
 /**
  * Whether dest is a clone that was cut off (#1394), found without a clone record: its origin is a mirror folder of this
- * repository. A cleanup that was already started (the marker in .git) may also have lost its config; it goes on. Undefined: leave it.
+ * repository. A cleanup that was already started (cleanupStarted) may also have lost its config; it goes on. Undefined: leave it.
  */
 async function cutOffOrigin(dest, parts) {
-  const resuming = existsSync(join(dest, ".git", CUT_OFF_MARK));
+  const resuming = cleanupStarted(dest);
   let c;
   try {
     c = await checkoutOrigin(dest, dest);
@@ -344,6 +344,7 @@ async function recoverUnrecorded(idDir, dest) {
   const first = await cutOffOrigin(dest, parts);
   if (!first) return 0;
   const lock = !!idDir && (first.resuming || isCurrentMirror(idDir, first.origin));
+  if (lock) mkdirSync(idDir, { recursive: true, mode: 0o700 }); // an id never used before has no folder yet (#1594)
   if (lock && !(await acquire(idDir)).got) throw new Error("waited too long for another run");
   try {
     const now = lock ? await cutOffOrigin(dest, parts) : first; // read again under the lock
@@ -354,12 +355,15 @@ async function recoverUnrecorded(idDir, dest) {
         say("a checkout with local work is left as it is");
         return 1;
       }
-      // the marker goes in before anything is removed: an interrupted cleanup then finishes on the next try
-      writeFileSync(join(dest, ".git", CUT_OFF_MARK), "");
     }
-    emptyFolder(dest);
+    // the record (read by every version of this tool, #1456) and the markers go in before anything is removed
+    const record = idDir ? writeCleanupRecord(idDir, dest, now.origin ?? join(idDir, "repo.git"), process.env.FACTORY_REPO_URL ?? "") : "";
+    markCleanup(dest);
+    let leftover = "";
+    if (record) dropClone(dest, record); else leftover = emptyUnrecorded(dest);
     if (readdirSync(dest).length > 0) throw new Error("the folder could not be emptied");
     say("a clone that was cut off is removed");
+    if (leftover) say(`a copy of .git could not be deleted; remove it by hand: ${leftover}`);
     return 0;
   } finally {
     if (lock) release();

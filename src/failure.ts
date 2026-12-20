@@ -1,4 +1,4 @@
-import { explainError, isTimedOut, matchesRule } from "./errors.js";
+import { explainError, isContainerServiceDown, isTimedOut, matchesRule } from "./errors.js";
 import { OWNER_FIX_STEP, type RunSummary, type StepRecord } from "./engine/state.js";
 
 /** Why a run did not finish: the code, the Foundry (or its environment), a limit, or a person's decision. */
@@ -297,6 +297,56 @@ export function isEnvironmentFailure(run: Pick<RunSummary, "status" | "reason" |
   return f.what === NETWORK_WHAT || (run.failureNote?.kind === "environment" && f.what === run.failureNote.why);
 }
 
+// The wrappers the engine puts around the error of a step (see runner.ts and execute.ts), and the two errors of #1598.
+const STEP_FAILED_RE = /^step "([\w./-]{1,200})" failed: /;
+// A flow name may hold colons (any one-line text), so the name runs up to the first " failed: " after it.
+const SUB_FLOW_FAILED_RE = /^sub-flow .{1,200}? failed: /;
+// Five sub-flow levels (MAX_FLOW_DEPTH) make ten wrappers, and a parallel step adds one more per level: a bound that a
+// reason which quotes itself (a record that names its own error) can never pass.
+const WRAPPER_DEPTH = 24;
+const CONTAINER_DOWN_AT_START_RE = /^(?:the run container could not be started: |the run container could not be replaced \()?(?:the run container service did not answer|Cannot reach the container service)\b/;
+
+/**
+ * Does `text` say that the container service did not answer? Only at its start, after the engine's own wrappers, so text a
+ * step only quotes never counts. A parallel step counts when every branch it names failed for this (see its records).
+ */
+function containerDownText(text: string, history: readonly StepRecord[], prefix: string, depth: number): boolean {
+  if (depth > WRAPPER_DEPTH) return false;
+  if (CONTAINER_DOWN_AT_START_RE.test(text)) return true;
+  const step = STEP_FAILED_RE.exec(text);
+  if (step) return containerDownText(text.slice(step[0].length), history, step[1]!.slice(0, step[1]!.lastIndexOf("/") + 1), depth + 1);
+  const flow = SUB_FLOW_FAILED_RE.exec(text);
+  if (flow) return containerDownText(text.slice(flow[0].length), history, prefix, depth + 1);
+  if (!text.startsWith("failed: ")) return false;
+  const names = text.slice("failed: ".length).split(" — ", 1)[0]!.split(", ");
+  return names.every((name) => {
+    const rec = history.filter((r) => r.id === prefix + name).at(-1);
+    return !!rec && !rec.ok && containerDownText(rec.error ?? "", history, `${prefix}${name}/`, depth + 1);
+  });
+}
+
+/** Did this run fail because the run container service did not answer (#1600), in any step or before the first one? Pure. */
+export function containerServiceFailed(run: Pick<RunSummary, "status" | "reason" | "history">): boolean {
+  return run.status === "failed" && containerDownText(run.reason ?? "", Array.isArray(run.history) ? run.history : [], "", 0);
+}
+
+/**
+ * The step a resume of such a run starts at: the one it was at, or the first step when it failed before any step ran.
+ * `undefined`: there is none. Pure.
+ */
+export function dependencyResumePoint(run: Pick<RunSummary, "history" | "state" | "flowDef">): string | undefined {
+  if (run.state?.next) return run.state.next;
+  return run.history?.length ? undefined : run.flowDef?.steps.find((s) => !s.jump_only)?.id;
+}
+
+/**
+ * Is this run resumed once by itself when the container service answers again (#1600)? Not when it was already, or when
+ * it is parked or archived. Who tracks it and what kind of run it is, the caller decides. Pure.
+ */
+export function dependencyRetryDue(run: Pick<RunSummary, "status" | "reason" | "history" | "state" | "flowDef" | "dependencyRetriedAt" | "parkedAt" | "archivedAt">): boolean {
+  return !run.dependencyRetriedAt && !run.parkedAt && !run.archivedAt && containerServiceFailed(run) && dependencyResumePoint(run) !== undefined;
+}
+
 /** The kinds of failed run that were no real try at a fix: they neither count for the circuit breaker nor reset it. */
 export type NotAFix = "setup" | "baseline" | "network" | "limit";
 
@@ -311,6 +361,7 @@ export function notAFixOf(run: Pick<RunSummary, "status" | "reason" | "history">
   if (run.status !== "failed") return undefined;
   const history = Array.isArray(run.history) ? run.history : [];
   if (isBaselineStop(history)) return "baseline";
+  if (containerServiceFailed(run)) return "setup";
   const rec = history[failedIndex(history)];
   if (rec?.unreachable) return "network";
   if (rec?.limited) return "limit";
@@ -348,6 +399,7 @@ function rulesFailure(run: Pick<RunSummary, "status" | "reason" | "history">): F
     if (history && history[failedIndex(history)]?.error === "rejected") return { cause: "decision" };
     return (history && hint(history)) || { cause: "code" };
   }
+  if (isContainerServiceDown(reason)) return factory("the run container service is not running", "start it: run `scf containers install`, or `scf containers`");
   if (/^internal error:/.test(reason) || /^unknown step "/.test(reason)) return factory(oneLine(reason), "restart or update the Foundry");
   if (reason && !reason.startsWith('step "')) {
     const fix = /^bot\.gh_token_env/.test(reason) ? "set that environment variable or change bot.gh_token_env in the config"

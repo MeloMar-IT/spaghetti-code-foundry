@@ -19,9 +19,10 @@ import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
-import { hideAiAccounts } from "../auth/ai-accounts.js";
+import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
+import { startDependencySweep } from "./dependency-sweep.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
@@ -36,7 +37,7 @@ import { reportDockerApi } from "../test-env-report.js";
 import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
-import { RESET_DRAIN_MS, closeResets } from "./forgot-password.js";
+import { RESET_DRAIN_MS, closeResets, resumeResetMails } from "./forgot-password.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
@@ -110,10 +111,12 @@ import { startProjectBudgetSweep } from "./project-budget-sweep.js";
 import { refinementBacklogRoutes } from "./api-refinement-backlog.js";
 import { HELP_SWEEP_MS, helpRoutes, helpSweeper, helpTurnsOf } from "./api-help.js";
 import { RunWatches } from "./help-watch.js";
+import { SelfHeal } from "./help-self-heal.js";
 import { previewsOf } from "./api-preview.js";
 import { refinementPublishRoutes } from "./api-refinement-publish.js";
 import { auditRoutes } from "./api-audit.js";
 import { settingBackupRoutes } from "./api-setting-backups.js";
+import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
@@ -124,7 +127,11 @@ import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.j
 import { watchServiceConfig } from "../services/watch.js";
 import { auditNetworkRefusal, auditRefused, checkServiceRepos, clientLabel, newServiceCall, serviceBearer, serviceCaller, serviceOk, serviceStillAllowed, type ServiceCall } from "./service-requests.js";
 import { logRing, readAllAreaLocks } from "../monitor/monitor.js";
-import { diskIsLow, diskWatch, gbText, readFreeSpace, underGb, type FreeSpace } from "../disk.js";
+import { diskIsLow, diskWatch, readFreeSpace, type FreeSpace } from "../disk.js";
+import { runContainersOn, socketClient } from "../containers/run-steps.js";
+import { containerTarget } from "../containers/requests.js";
+import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
+import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRuns, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
 import { authorize, findRule, ruleKey } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
@@ -194,6 +201,10 @@ export interface ServerOptions {
   afterListenMaxMs?: number;
   /** Reads the free space of a disk (default: the real one; off when FACTORY_NO_DISK_CHECK=1). A test passes its own. */
   freeSpace?: FreeSpace;
+  /** How often a new run held for the run container service is looked at again, in ms (default 30000). A test makes it short. */
+  containersRecheckMs?: number;
+  /** The self-repair (#1599) with its own service control and waits. Tests only: without it, FACTORY_NO_SELF_REPAIR=1 turns the repair off. */
+  repair?: { service: ServiceControl; waitMs?: number; pollMs?: number };
   /** The clock of the workspace clean-up (default: the real one; the clean-up is off when FACTORY_NO_WORKSPACE_CLEANUP=1 unless a clock is given). A test passes its own. */
   cleanupNow?: () => number;
   /**
@@ -266,7 +277,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -434,15 +445,40 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   // Free space: the monitor warns under `monitor.disk_low.percent`, and no new run starts under `limits.min_free_gb`.
   const freeSpace: FreeSpace | undefined = opts.freeSpace ?? (process.env.FACTORY_NO_DISK_CHECK === "1" ? undefined : readFreeSpace);
   const dataDir = process.env.FACTORY_HOME ?? factoryHome();
+  // One look at the disk, shared by the queue and the health report.
+  const disk = () => diskState(freeSpace, dataDir, effective.limits.min_free_gb);
+  // Health of what runs depend on (#1598): new runs wait while the container service or its Docker is down.
+  let wake: (() => void) | undefined;
+  // Self-repair and notices (#1599), fed by every health check once it exists.
+  let repairs: DependencyRepair | undefined;
+  let kickDependencySweep: () => void = () => {};
+  const health = new DependencyHealth({
+    checks: serverDependencyChecks({ home: dataDir, env: process.env, containersOn: () => runContainersOn(effective), disk, claudeBin: opts.claudeBin }),
+    onChange: (why) => {
+      wake?.();
+      if (!why) kickDependencySweep();
+    },
+    onChecked: (entries) => {
+      if (!warming && !retired()) repairs?.observe(entries);
+    },
+    log,
+  });
+  /** Asks the container service again: a resume is not held by the queue, so it goes only on a fresh answer (#1600). */
+  const containersUp = async () => {
+    await health.refreshContainers();
+    return health.containersUp();
+  };
+  if (!warming) await health.waitForContainers(); // before the queue exists; a warm-up start asks in begin()
   const scheduler = new Scheduler({
     importPaused: queueWaits,
     lowDisk: freeSpace
       ? () => {
-          const gb = effective.limits.min_free_gb;
-          const d = gb > 0 ? freeSpace(dataDir) : undefined;
-          return d && underGb(d, gb) ? `only ${gbText(d.freeBytes)} are free on the disk of the data folder, under the limit of ${gb} GB (limits.min_free_gb)` : undefined;
+          const d = disk();
+          return d.state === "down" ? d.reason : undefined;
         }
       : undefined,
+    containerService: { down: () => health.containersDown(), dockerDown: () => health.dockerDown(), stale: () => health.containersStale(), recheck: () => health.refreshContainers() },
+    containersRecheckMs: opts.containersRecheckMs,
     aiSignIn: { missing: () => aiSignIn().missing, recheck: () => void recheckAiSignIn() },
     runIndex,
     runsDir: opts.runsDir,
@@ -461,6 +497,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // A new succeeded run is a new sample: the next estimate must see it.
       if (s.status === "succeeded") forgetHistory(ctx);
       ctx.feed?.kick();
+      // while something is down, every finished run is a chance to see it came back
+      if (s.status === "failed" || repairs?.hasOpen()) checkHealth();
       // A run that stopped for a missing skill may be the reason for a skill gap issue.
       if (s.status === "stopped" && s.skillPlan?.action === "stop") gapSweep?.kick();
       // The architect's read for a refinement session: the session takes in the end; no watcher has anything to do with it.
@@ -476,6 +514,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     },
   });
   if (held) scheduler.holdUntil(held);
+  wake = () => scheduler.recheck();
+  /** The full report, in the background. It does not reject; the catch keeps that true for a later change. */
+  const checkHealth = () => void health.refresh().catch(() => undefined);
+  if (!warming) checkHealth();
   // Ended runs lose their workspace folder after `limits.workspace_keep_days` (sooner while the disk is nearly full):
   // once at start, then at most once an hour.
   const workspaceCleaner = process.env.FACTORY_NO_WORKSPACE_CLEANUP === "1" && !opts.cleanupNow
@@ -486,6 +528,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         diskLow: freeSpace ? () => diskIsLow(freeSpace, dataDir, effective.monitor.disk_low.percent) : undefined,
         candidates: (match) => scheduler.newestWhere(match, Number.MAX_SAFE_INTEGER),
         isBusy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+        isScheduled: (id) => scheduler.isActive(id) || scheduler.isQueued(id),
         holders: () => new Set(readAllAreaLocks().flatMap((l) => [l.runId, resolve(l.runDir)])),
         ready: () => runIndex.whenReady(),
         now: opts.cleanupNow,
@@ -531,7 +574,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   };
   opts.onStartStage?.("watchers");
   let budgetFor: ReturnType<typeof budgetService> | undefined;
-  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld,
+  const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return listedIssues(turnFor(ctx).all); } catch { return undefined; } },
     disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
@@ -562,6 +605,27 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     plugins,
     ...(opts.startHeld ? { startHeld: { since: new Date().toISOString() } } : {}),
   };
+  if (opts.repair || process.env.FACTORY_NO_SELF_REPAIR !== "1") {
+    repairs = new DependencyRepair({
+      periodsFile: join(dataDir, PERIODS_FILE),
+      runsDir: opts.runsDir,
+      service: opts.repair?.service ?? containerServiceControl({ env: process.env }),
+      ...(opts.repair?.waitMs === undefined ? {} : { waitMs: opts.repair.waitMs }),
+      ...(opts.repair?.pollMs === undefined ? {} : { pollMs: opts.repair.pollMs }),
+      containersOn: () => runContainersOn(effective),
+      recheck: async () => {
+        await health.refreshContainers();
+        return health.entries().find((e) => e.id === "container-service")?.state;
+      },
+      staleRuns: (skip) => indexedStaleRuns(runIndex, skip),
+      busy: (id) => scheduler.isActive(id) || scheduler.isQueued(id) || !!scheduler.heldBy(id),
+      client: () => socketClient(containerTarget(dataDir, process.env)),
+      notify: (alerts) => sendAlerts(ctx, alerts),
+      log,
+    });
+    // what the check before the queue found
+    if (!warming && !retired()) repairs.observe(health.entries());
+  }
   ctx.importConfirmed = () => {
     syncStored();
     scheduler.kick();
@@ -572,6 +636,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     syncStored();
     scheduler.kick();
     void (ctx.services as ServiceSupervisor | undefined)?.update(retired() ? [] : wantedServices);
+    // pending reset mails wait while the install is retired
+    if (!warming && !retired()) void resumeResetMails(ctx, { off: retired });
   };
   const gone = retiredState(process.env.FACTORY_HOME ?? factoryHome());
   if (gone) log(`! this install is ${retiredText(gone)}: nothing starts and the data is read-only (\`scf admin activate\` is the way back)`);
@@ -583,6 +649,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let auditSweep: () => void = () => {};
   let stopProjectSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
+  let stopDependencySweep: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
   };
@@ -622,11 +689,18 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
       opts.signInSweepMs,
     );
-    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days));
+    // Runs that failed because the run container service did not answer go on once by themselves when it answers again (#1600).
+    const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
+    stopDependencySweep = dependencySweep.stop;
+    kickDependencySweep = () => void dependencySweep.kick();
+    helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    // before the clean-up, so it sees the lines a removal that stopped partway left behind
+    resolvePendingAiAudit(ctx.diagLog);
     auditSweep();
     resolveMailIntents(ctx.diagLog);
+    void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
   else refreshStored(); // only reads
@@ -838,6 +912,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopBackups: (() => void) | undefined;
   let notifier: TurnNotifier | undefined;
   let runWatches: RunWatches | undefined;
+  let selfHeal: SelfHeal | undefined;
   let metrics: MetricsPusher | undefined;
   let clarity: ClarityRecorder | undefined;
   let feed: FeedRecorder | undefined;
@@ -979,6 +1054,9 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // "Watch it" of Ask Foundry: tells a conversation how its watched run ended.
     runWatches = new RunWatches(ctx, { turns: () => helpTurnsOf(ctx), baseUrl: localUrl(listen, opts.port) });
     runWatches.start(undefined, retired);
+    // Self-healing of Ask Foundry: investigates failed runs that no rule explains (`help.self_heal`, off by default).
+    selfHeal = new SelfHeal(ctx, { claudeBin: opts.claudeBin });
+    selfHeal.start(undefined, retired);
     weekTimer = startWeekReport(ctx, log);
     stopBackups = startBackups(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
@@ -1008,6 +1086,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // the reads come first: when one fails, nothing is written and the new listener is closed
       await untilReady(runIndex);
       ctx.reloadConfig();
+      await health.waitForContainers(); // with the settings as they are now, before the queue is released
       scheduler.reload();
     } catch (e) {
       result.close();
@@ -1022,6 +1101,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     writeAfterQueue();
     warming = false;
     live();
+    checkHealth();
     result.url = localUrl(listen, opts.port);
     result.port = opts.port;
     result.notifier = notifier;
@@ -1037,6 +1117,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // still warming: nothing was started, and nothing may be written
       if (warming) {
         scheduler.close();
+        health.close();
+        repairs?.close();
         runIndex.stop();
         plugins.dispose?.();
         server.close();
@@ -1051,8 +1133,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(refinementTimer);
       stopProjectSweep();
       stopSignInSweep();
+      stopDependencySweep();
       clearInterval(helpTimer);
       runWatches?.stop();
+      selfHeal?.stop();
       helpTurnsOf(ctx).stopAll();
       void previewsOf(ctx).stopAll();
       servicesWatch?.stop();
@@ -1073,6 +1157,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       metrics?.stop();
       clearTimeout(retryTimer);
       scheduler.close();
+      health.close();
+      repairs?.close();
       workspaceCleaner?.stop();
       ctx.queueWatch?.stop();
       runIndex.stop();

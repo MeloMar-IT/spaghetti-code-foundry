@@ -5,6 +5,7 @@ import {
   APP_BROKEN_RUN, APP_FAILED_RUN, APP_NOT_INSTALLED_RUN, APP_NOT_SET_UP_RUN, APP_RATE_LIMIT_RUN, APP_REFUSED_RUN, APP_TOKEN_EXPIRED, APP_UNREACHABLE_RUN,
   DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, NO_COMMIT_IDENTITY, SIGN_IN_NOT_REMOVED,
 } from "../src/engine/guards.js";
+import { RUN_CONTAINER_HINT } from "../src/containers/run-steps.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { errorLine, explainError, isCantReachGitHub, isRestartStop, isTemporaryGitHubError, isTimedOut, matchesRule, outputErrorLines, type ErrorAbout } from "../src/errors.js";
 
@@ -145,9 +146,40 @@ const rows: Row[] = [
   ['invalid interval "soon" (use e.g. 30s, 5m, 1h, 7d)', "The watcher cannot start", "watcher", "its check interval is not a valid time"],
   ["interval must be at least 10s", "The watcher cannot start", "watcher", "its check interval is outside what is allowed"],
   ["internal error: x is not a function", "The run failed", "run", "the Foundry hit an error of its own"],
+  ["the run container service did not answer: Cannot reach the container service: connect ENOENT /x", "The run failed", "run", "the run container service is not running"],
+  ['step "plan" failed: Cannot reach the container service: connect ECONNREFUSED 127.0.0.1:4780', "The step plan failed", "run", "the run container service is not running"],
   ["boom", "The run failed", "run", WHY_GENERAL],
   ["boom", "The watcher has an error", "watcher", WHY_GENERAL],
 ];
+
+describe("a run container service that does not answer (#1598)", () => {
+  it.each(["the run container service did not answer: x", 'step "a" failed: Cannot reach the container service: x'])("has a fixed rule for %s", (reason) => {
+    expect(matchesRule(reason)).toBe(true);
+    expect(explainError(reason).todo).toBe("Start it: run `scf containers install`, or `scf containers`");
+    expect(explainError(reason, "run", true).todo).toBe("Ask the administrator");
+  });
+});
+
+describe("a lost connection to the run container service (#1610)", () => {
+  const SERVICE_DOWN = "the run container service is not running";
+  const LOST = ["The container service did not answer in time.", "The container service closed the connection."];
+  const reasons = LOST.flatMap((text): [string, string][] => [
+    [`the run container could not be started: ${text}; ${RUN_CONTAINER_HINT}`, "The run failed"],
+    [`the run container service did not answer: ${text}; ${RUN_CONTAINER_HINT}`, "The run failed"],
+    [`step "plan" failed: ${text}`, "The step plan failed"],
+  ]);
+
+  it.each(reasons)("is explained as the service not running: %s", (reason, what) => {
+    expect(matchesRule(reason)).toBe(true);
+    expect(explainError(reason)).toMatchObject({ what, why: SERVICE_DOWN, todo: "Start it: run `scf containers install`, or `scf containers`" });
+    expect(explainError(reason, "run", true).todo).toBe("Ask the administrator");
+  });
+
+  it("does not read another failed start, or a watcher error, that way", () => {
+    expect(explainError(`the run container could not be started: docker failed: no image; ${RUN_CONTAINER_HINT}`).why).not.toBe(SERVICE_DOWN);
+    expect(explainError("The container service closed the connection.", "watcher").why).not.toBe(SERVICE_DOWN);
+  });
+});
 
 describe("temporary GitHub errors", () => {
   it("HTTP 499 is explained as a connection problem the watcher tries again", () => {

@@ -310,4 +310,13 @@ describe("send_back and the prompts", () => {
     const force = flowOf("issue-gitflow").steps.find((x) => x.id === "force_split")!;
     expect(force.routes).toContainEqual({ if: "^PLAN_STATUS: NEEDS_INFO\\s*$", goto: "send_back" });
   });
+
+  it("stops when gh does not answer in time", () => {
+    const slow = join(home, "slow-gh");
+    writeFileSync(slow, "#!/bin/sh\nexec sleep 30\n");
+    chmodSync(slow, 0o755);
+    const r = family([{ number: 5 }], 5, { FACTORY_GH_BIN: slow, FACTORY_GH_TIMEOUT_MS: "300" });
+    expect(r.status).toBe(1);
+    expect(r.err).toContain("did not answer within");
+  });
 });

@@ -12,7 +12,7 @@ import type { RunNextOptions } from "../src/next-step.js";
 import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
-import { failureComment, finishedLine, labelLies } from "../src/queue/watcher.js";
+import { failureComment, finishedLine, labelLies, labelNote, labelWriteError } from "../src/queue/watcher.js";
 import { cancelledForGood, labelFor } from "../src/queue/status-labels.js";
 
 const run = (over: Partial<RunSummary> = {}) =>
@@ -797,6 +797,23 @@ describe("a run the Foundry stopped for an update or a restart", () => {
     expect(finishedLine(7, run({ status: "failed", totalCostUsd: 0 }), undefined, "x: y")).toBe("#7 → failed (x: y) · $0.000 · label → none");
     expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done")).toBe("#7 → succeeded · $0.000 · label → factory:done");
   });
+
+  it("the log line does not claim a label that was not written (#1577)", () => {
+    expect(finishedLine(7, run({ status: "succeeded", totalCostUsd: 0 }), "factory:done", undefined, false))
+      .toBe("#7 → succeeded · $0.000 · label → factory:done not written (the next check tries again)");
+    expect(labelNote(undefined, false)).toBe("label → none not written (the next check tries again)");
+    expect(finishedLine(7, stopped, labels.working, "x: y", false))
+      .toBe("#7 → stopped for an update or a restart; it goes on after the restart · $1.500 · label → factory:working not written (the next check tries again)");
+  });
+
+  it("says why a label write failed, whatever was thrown (#1591)", () => {
+    expect(labelWriteError(Object.assign(new Error("Command failed: gh issue edit"), { killed: true }), 1000)).toBe("gh did not answer within 1 s");
+    expect(labelWriteError(new Error("HTTP 502\nmore"), 1000)).toBe("HTTP 502");
+    expect(labelWriteError("boom", 1000)).toBe("boom");
+    expect(labelWriteError(null, 1000)).toBe("null");
+    expect(labelWriteError({}, 1000)).toBe("[object Object]");
+    expect(labelWriteError({ message: 42 }, 1000)).toBe("[object Object]");
+  });
 });
 
 describe("runNextStep", () => {
@@ -1279,8 +1296,8 @@ describe("waiting for develop", () => {
   const wait = { runId: "r2", areas: "@develop", issue: 7, since };
   const at = (next: string, over: Partial<RunSummary> = {}) => run({ status: "running", state: { next, steps: {}, visits: {} }, ...over } as Partial<RunSummary>);
 
-  it("a run at merge_develop or merge_back that waits for develop is an area_lock with the holder named", () => {
-    for (const step of ["merge_develop", "merge_back"]) {
+  it("a run in a merge step or its wait that waits for develop is an area_lock with the holder named", () => {
+    for (const step of ["merge_develop", "wait_develop", "merge_back", "wait_back"]) {
       const n = runNextStep(at(step), { areaWait: wait, timeZone: "UTC" });
       expect(n.kind).toBe("area_lock");
       expect(n.status).toBe("waiting for develop");
@@ -1319,6 +1336,8 @@ describe("developWait", () => {
     write(file);
     expect(developWait(r("merge_develop"))).toEqual({ runId: "r2", areas: "@develop", issue: 7, since: file.since });
     expect(developWait(r("merge_back"))?.runId).toBe("r2");
+    expect(developWait(r("wait_develop"))?.runId).toBe("r2");
+    expect(developWait(r("wait_back"))?.runId).toBe("r2");
   });
 
   it("is nothing for a stale file, another step, another status, a bad id, other areas or junk", () => {

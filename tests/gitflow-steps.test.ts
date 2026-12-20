@@ -313,4 +313,32 @@ describe("handoff of release-daily", () => {
     expect(red.exitCode, red.output).toBe(0);
     expect(red.output).toContain("checks failed — could not mark PR #99 as a draft");
   });
+
+  // A held release (#1536), with the real tools/story against the fake gh: the open, ready pull request must become a draft.
+  const held = () => {
+    writeFileSync(`${process.env.FAKE_GH_LOG}.prs.json`, JSON.stringify([{ number: 99, headRefName: "develop", state: "OPEN", isDraft: false }]));
+    return runShellStepAlone({
+      flow: flowOf("release-daily"), stepId: "handoff", workspace: work, runDir, runId: "r1",
+      vars: { github_repo: "acme/app", release_pr_waits: "0 0" },
+      outputs: [["verify", "CHECKS: yes"], ["release_pr", "PR: 99\nTITLE: Release"], ["sonar_draft", "SONAR HOLD: held — 1 new Blocker or High findings"]],
+    });
+  };
+  const isDraft = () => (JSON.parse(readFileSync(`${process.env.FAKE_GH_LOG}.prs.json`, "utf8")) as Array<{ isDraft: boolean }>)[0].isDraft;
+
+  it("tries the switch of a held release to a draft again after a short failure", async () => {
+    process.env.FAKE_GH_PR_READY_FAILS = "2";
+    const r = await held();
+    delete process.env.FAKE_GH_PR_READY_FAILS;
+    expect(r.exitCode, r.output).toBe(0);
+    expect(r.output).toContain("PR #99 is a draft");
+    expect(isDraft()).toBe(true);
+  });
+
+  it("fails when a held release cannot be made a draft, so it is not reported as done", async () => {
+    process.env.FAKE_GH_FAIL_ON = "pr ready";
+    const r = await held();
+    expect(r.exitCode, r.output).toBe(1);
+    expect(r.output).toContain("PR #99 could not be made a draft");
+    expect(isDraft()).toBe(false);
+  });
 });

@@ -1,11 +1,17 @@
 import type { WatcherConfig } from "./config.js";
+import { isPlaceWaiting } from "./containers/heavy-steps.js";
+import { waitingRestart } from "./drain-limit.js";
 import { stepIs } from "./next-step.js";
-import type { Scheduler } from "./queue/scheduler.js";
+import type { RunSummary } from "./engine/state.js";
+import type { RestartPause, Scheduler } from "./queue/scheduler.js";
 import type { RestartState } from "./server/next.js";
 import type { ApiContext } from "./server/server.js";
 import { RESTART_CODE } from "./supervise.js";
 
-/** Steps of the built-in flows that must not be cut: cutting one can leave a branch or a release half-done. */
+/**
+ * Steps of the built-in flows that must not be cut: cutting one can leave a branch or a release half-done. A wait for the
+ * merge turn (`wait_develop`, `wait_back`) is not one: a restart cuts it, and the run waits again after the restart.
+ */
 export const UNCUTTABLE_STEPS: readonly string[] = ["push", "push_feature", "merge_develop", "push_develop", "merge_main", "push_main", "merge_back", "push_back", "release_pr", "publish", "sonar_deliver_merge", "sonar_deliver_push"];
 
 /** How long a restart at a safe moment waits for the self-updater (`hold`). The tests of an update take 19 to 31 minutes. */
@@ -18,11 +24,14 @@ export function mustNotCut(stepId: string | null | undefined): boolean {
 
 export type StepScheduler = Pick<Scheduler, "queue" | "currentStep" | "interrupt" | "retryResumes">;
 
-/** Active runs in a step that must not be cut, with the step. */
+/**
+ * Active runs in a step that must not be cut, with the step. A run that only waits for a place for heavy steps before its
+ * step (a step with a GitHub token) is not held: the step is not started yet, so nothing is merged or pushed.
+ */
 export function uncuttableRuns(s: Pick<Scheduler, "queue" | "currentStep">): { runId: string; step: string }[] {
   return s.queue().active.flatMap(({ runId }) => {
     const step = s.currentStep(runId);
-    return step && mustNotCut(step) ? [{ runId, step }] : [];
+    return step && mustNotCut(step) && !isPlaceWaiting(runId) ? [{ runId, step }] : [];
   });
 }
 
@@ -37,6 +46,26 @@ export function restartIdle(s: Pick<Scheduler, "queue" | "draining" | "retryResu
 export function watcherResumes(source: string | undefined, watchers: readonly Pick<WatcherConfig, "id" | "enabled">[]): boolean {
   const id = /^watcher (\S+) issue #\d+$/.exec(source ?? "")?.[1];
   return id !== undefined && watchers.some((w) => w.id === id && w.enabled);
+}
+
+/** True when a hotfix run closed its own issue after it pushed main: no watcher looks at a closed issue any more. */
+export function closedOwnIssue(run: Pick<RunSummary, "history"> | undefined): boolean {
+  return !!run?.history?.some((h) => stepIs(h.id, ["push_main"]) && h.ok && /^closed #\d+$/m.test(h.output ?? ""));
+}
+
+/**
+ * The pause of a waiting restart (#1588): active only under the supervisor, which starts the server again. A run that no
+ * enabled watcher resumes gets a saved resume job. `ctx` is read at each question.
+ */
+export function restartPauseFor(
+  ctx: Pick<ApiContext, "config"> & { restart?: RestartState; opts?: { watchers?: boolean } },
+  o?: { supervised?: () => boolean },
+): RestartPause {
+  const supervised = o?.supervised ??(() => process.env.FACTORY_SUPERVISED === "1");
+  return {
+    active: () => ctx.restart !== undefined && supervised(),
+    resume: (job, run) => closedOwnIssue(run) || !(ctx.opts?.watchers !== false && watcherResumes(job.source, ctx.config().watchers)),
+  };
 }
 
 /**
@@ -220,7 +249,7 @@ export function safeRestartFor(
     ...o,
     scheduler: ctx.scheduler,
     drain: () => {
-      ctx.restart = { why: "health", since: new Date().toISOString() };
+      ctx.restart = waitingRestart(ctx.restart, "health"); // a restart that already waits keeps its start
       ctx.scheduler.drain(); // the watchers keep running; nothing they queue starts before the restart
     },
   });

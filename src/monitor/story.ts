@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { markRefusedLines } from "../stories/refused-lines.js";
 import { isMemorySample, type Finding } from "./findings.js";
 import { budgetTargetOf } from "./budget-story.js";
+import { causeMarkerFor, causeOf } from "./cause.js";
 import { namedWordIn, type Names } from "./clean.js";
 import { buildableSections, triedBeforeSection, type BuildableParts } from "./story-shape.js";
 import { triedBeforeLines, type Attempt } from "./attempts.js";
@@ -226,6 +227,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the red base branch or GitHub CI section of the repository named on the Problems page.", "Read the stored reason why no fix story was made or started.", "Check the labels of the trigger, the autonomy level of the flow, and whether the fix story was closed while the branch is still red."],
     where: ["`src/red-base.ts` and `src/ci-watch.ts` (where the reason is set)", "the run settings and labels of the repository"],
   },
+  "red-fix-failed": {
+    title: "The fix story of a red branch failed",
+    happened: "A develop or main branch of a watched repository is red, and the newest run of the story that should fix it failed. The evidence names the story, the failed step and its error.",
+    effect: "The branch stays red until a person acts, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "A fix story that fails is noticed at once and started again or replaced, so the branch is green within the hour.",
+    reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the failed step and its log.", "Run the failing tests on the newest commit of the branch."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the code or tests that fail on the branch"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
@@ -422,6 +431,13 @@ export function fenced(lines: string[]): string {
   return ["````", ...safe, "````"].join("\n");
 }
 
+/** What each measure of `monitor-blind` counts, by the second part of its fingerprint. */
+const BLIND_MEASURES: ReadonlyMap<string, string> = new Map([
+  ["runs-started", "runs started (jobs could start and a slot is free)"],
+  ["watcher-checks", "watcher checks"],
+  ["log-lines", "lines in the server log"],
+]);
+
 /**
  * The text of a bug story, from a fixed template per detector. Values of the finding are checked one by one
  * (a name, a count, a time) and left out when they are not what they should be; the raw summary and fingerprint never appear.
@@ -444,6 +460,8 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
 
   const budget = budgetTargetOf(f);
   const evidence: string[] = budget ? [budget.evidence] : [];
+  const measure = f.detector === "monitor-blind" ? BLIND_MEASURES.get(f.fingerprint.split("|")[1] ?? "") : undefined;
+  if (measure) evidence.push(`Measure: ${measure}`);
   if (flowName) evidence.push(`Flow: ${flowName}`);
   if (stepText) evidence.push(`Step: ${stepText}`);
   evidence.push(...counts);
@@ -486,10 +504,13 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
   const watches = flowName ? [`The detector watches flow ${flowName}${stepText ? `, ${stepText}` : ""}.`] : [];
   const lookAt = [...(budget ? [budget.where] : []), ...t.where].map((w) => `Look at ${w}.`);
   const tried = triedBeforeLines(o.attempts ?? [], o.names);
+  // The hidden lines at the end, with no blank line between them: the cause (when there is one), then the story's marker.
+  const cause = causeOf(f);
+  const markers = [...(cause ? [causeMarkerFor(cause)] : []), markerFor(f.fingerprint)].join("\n");
   if (o.buildable) {
     const observed = [...(o.previous !== undefined ? [`An earlier story, #${o.previous}, was closed, and the problem occurs again.`] : []), t.happened, ...(since ? [since] : [])];
     const text = buildableSections(o.buildable, { observed, evidence: evidenceText, scope: [...watches, ...lookAt], steps: t.reproduce, ...(tried.length ? { tried } : {}) });
-    return { title: plain(o.buildable.title), body: markRefusedLines([text, markerFor(f.fingerprint)].join("\n\n")).text };
+    return { title: plain(o.buildable.title), body: markRefusedLines([text, markers].join("\n\n")).text };
   }
   const where = watches.concat(lookAt);
   const steps = t.reproduce;
@@ -513,7 +534,7 @@ export function buildStory(f: Finding, o: StoryOptions): { title: string; body: 
     (t.criteria ?? ["The symptom no longer occurs.", "A test covers the situation."]).map((c) => `- [ ] ${c}`).join("\n"),
     "## About this story",
     "The monitor of the Foundry wrote this story from a fixed template. It checked its text and left out names of other repositories, people, folders and keys.",
-    markerFor(f.fingerprint),
+    markers,
   ].join("\n\n");
   // A criterion that asks for a refused action gets the person mark (#1087).
   body = markRefusedLines(body).text;

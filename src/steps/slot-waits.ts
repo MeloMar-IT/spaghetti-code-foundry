@@ -164,7 +164,7 @@ export function lockWaitLine(ms: number): string {
 }
 
 /**
- * The test runs of one step visit, one word per line: `full`, `below` (quick or failed-first tests) or `reused` (an earlier pass).
+ * The test runs of one step visit, one word per line: `full`, `below` (quick or failed-first tests), `reused` (an earlier pass) or `alone` (one test file, by the time budget).
  * test-slot and the test steps of the flows append to it.
  */
 export const TEST_RUNS_FILE = "test-runs";
@@ -173,7 +173,7 @@ export const TEST_RUNS_MISSING_FILE = "test-runs.missing";
 /** Written by test-slot before a test command starts and removed once its line is in: left behind, the record is not known. */
 export const TEST_RUNS_PENDING_FILE = "test-runs.pending";
 const TEST_RUN_MARKERS = [TEST_RUNS_MISSING_FILE, TEST_RUNS_PENDING_FILE];
-const TEST_RUN_KINDS = ["full", "below", "reused"] as const;
+const TEST_RUN_KINDS = ["full", "below", "reused", "alone"] as const;
 export type TestRuns = Partial<Record<(typeof TEST_RUN_KINDS)[number], number>>;
 
 /**

@@ -337,8 +337,8 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
       mir=no; off=no
-      # A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id).
-      if [ -n "$FACTORY_MIRROR_ID" ] || { [ -d .git ] && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi
+      # A clone from the mirror that was cut off is removed first, so that .git is never one that still points at the mirror (#1394: also with another or no mirror id, or a cleanup marker, #1456).
+      if [ -n "$FACTORY_MIRROR_ID" ] || { { [ -d .git ] || [ -e .scf-cut-off ]; } && command -v node >/dev/null 2>&1; }; then node "$FACTORY_TOOLS/repo-mirror" recover . || { echo "could not clean up a clone that was cut off"; exit 1; }; fi
       if [ -d .git ]; then git reset -q --hard && git clean -qfd; "$FACTORY_TOOLS/git-retry" git fetch -q origin || { echo "could not fetch origin"; exit 1; }; elif [ -n "$FACTORY_LOCAL_REPO_DIR" ]; then git clone -q -- "$FACTORY_LOCAL_REPO_DIR" .; else m=3; if [ -n "$FACTORY_MIRROR_ID" ]; then node "$FACTORY_TOOLS/repo-mirror" clone .; m=$?; fi; if [ "$m" -eq 0 ]; then mir=yes; elif [ "$m" -eq 10 ]; then mir=yes; off=yes; elif [ -n "$FACTORY_REPO_URL" ]; then "$FACTORY_TOOLS/git-retry" git clone -q -- "$FACTORY_REPO_URL" .; else "$FACTORY_TOOLS/git-retry" gh repo clone "$FACTORY_VAR_GITHUB_REPO" . -- -q; fi; fi
       # After a clone from the mirror the refs of origin are as fresh as the mirror: no second download. Offline (off=yes) there is no GitHub to ask.
       has_remote() { if [ "$mir" = yes ]; then git rev-parse -q --verify "refs/remotes/origin/$1" >/dev/null 2>&1; else git ls-remote --exit-code --heads origin "$1" >/dev/null 2>&1; fi; }
@@ -443,6 +443,7 @@ steps:
       gh_out=""; gh_code=2
       [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
       [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -eq 1 ]; then echo "github tests: failed on GitHub before any change — running the tests here, so the failing tests can be named"; gh_code=2; fi
       if [ -n "$key" ] && [ -f "$passed_dir/$key" ]; then
         code=0; echo "not run again: this exact code already passed these tests ($(cat "$passed_dir/$key"))"
         [ -z "$FACTORY_TEST_SLOT_WAIT_DIR" ] || { echo reused >> "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs"; } 2>/dev/null || true
@@ -499,8 +500,9 @@ steps:
         if [ "$code" -eq 0 ] && [ -n "$key" ] && st=$(git status --porcelain 2>/dev/null) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}" 2>/dev/null) && [ "$after_tree" = "$tree" ]; then mkdir -p "$passed_dir" && printf 'run %s, %s, checked %s\n' "$FACTORY_RUN_ID" "$(date -u +%Y-%m-%dT%H:%MZ)" "$tree" > "$passed_dir/$key"; fi
       fi
       if [ -z "$alone_left$excused_run" ]; then
+      base_green=""
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
-      else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
+      else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       fi
       rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
       if [ "$code" -eq 0 ]; then
@@ -519,6 +521,7 @@ steps:
         if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
+      printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
       exit "$code"
     on_failure: baseline_failed
     description: Tests must pass before we change anything, unless every failing test is one the issue names to fix (a failing run is tried once more)
@@ -550,6 +553,7 @@ steps:
       gh_out=""; gh_code=2
       [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
       [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -eq 1 ]; then echo "github tests: failed on GitHub before any change — running the tests here, so the failing tests can be named"; gh_code=2; fi
       if [ "$gh_code" -le 1 ]; then
         if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
         printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
@@ -565,8 +569,9 @@ steps:
       { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
       node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || exit 1
+      base_green=""
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
-      else node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}" || true; fi
+      else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       if [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi
       rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
       if [ "$code" -eq 0 ]; then
@@ -585,6 +590,7 @@ steps:
         if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
+      printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
       exit "$code"
     on_failure: baseline_failed
     description: "Hotfix: the tests must pass on the newest main before we change anything"
@@ -3203,16 +3209,21 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
-    max_visits: 10
-    timeout_sec: 28800
+    max_visits: 20
+    timeout_sec: 3600
     description: Merge the feature branch into develop (one merge at a time); conflicts go to an agent
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A new merge is never pushed on the strength of an earlier test.
       rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge"
-      # While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).
-      node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true
-      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000 >/dev/null || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }
+      # This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.
+      out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?
+      if [ "$code" -ne 0 ]; then
+        printf '%s\n' "$out"; printf '%s\n' "$out" | grep -q "^TIMEOUT:" || { echo "could not take the merge turn of develop"; exit 1; }
+        # While it waits, the story ahead may test this one together with its own (tools/develop-batch.mjs).
+        node "$FACTORY_TOOLS/develop-batch.mjs" offer "{{run.dir}}" || true
+        echo "WAIT_DEVELOP"; exit 0
+      fi
       node "$FACTORY_TOOLS/develop-batch.mjs" withdraw "{{run.dir}}" || true
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; f=$(git rev-parse --abbrev-ref HEAD); [ "$f" = "$dev" ] && f=$(cat "{{run.dir}}/feature-branch")
       echo "$f" > "{{run.dir}}/feature-branch"
@@ -3238,12 +3249,26 @@ steps:
       : > "{{run.dir}}/batch-never" # a story with merge conflicts is never batched
       echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0
     routes:
+      - if: ^WAIT_DEVELOP\s*$
+        goto: wait_develop
       - if: ^CONFLICTS\s*$
         goto: resolve_conflicts
       - if: ^BATCH_LANDED\s*$
         goto: push_develop
     on_success: test_develop
     jump_only: true
+  - id: wait_develop
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 100
+    timeout_sec: 28800
+    description: Wait for the merge turn of develop (one merge at a time); a restart may stop this step, and the run waits again after it
+    run: |-
+      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 28000; code=$?
+      [ "$code" -ne 1 ] || { echo "develop stayed locked for 8 hours — another run holds the merge turn and does not finish; look at that run"; exit 1; }
+      [ "$code" -eq 0 ] || { echo "could not take the merge turn of develop"; exit 1; }
+    on_success: merge_develop
   - id: resolve_conflicts
     type: claude
     jump_only: true
@@ -3966,8 +3991,8 @@ steps:
     type: shell
     repo_access: true
     jump_only: true
-    max_visits: 4
-    timeout_sec: 7200
+    max_visits: 8
+    timeout_sec: 3600
     description: "Hotfix: merge main into develop (one merge at a time); conflicts go to an agent"
     run: |-
       [ -f "{{run.dir}}/hotfix" ] || { echo "this run is not a hotfix — nothing is merged into $FACTORY_VAR_MAIN_BRANCH"; exit 1; }
@@ -3975,7 +4000,12 @@ steps:
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"
       behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
       rm -f "{{run.dir}}/develop-behind" "{{run.dir}}/back-red" "{{run.dir}}/back-unresolved" "{{run.dir}}/back-tested" "{{run.dir}}/merge-conflicts"
-      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000 >/dev/null || behind "$dev stayed locked too long"
+      # This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_back does.
+      out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?
+      if [ "$code" -ne 0 ]; then
+        printf '%s\n' "$out"; printf '%s\n' "$out" | grep -q "^TIMEOUT:" || behind "could not take the merge turn of $dev"
+        echo "WAIT_DEVELOP"; exit 0
+      fi
       git merge --abort >/dev/null 2>&1 || true
       git fetch -q origin || behind "cannot fetch from GitHub"
       git rev-parse -q --verify "origin/$dev" >/dev/null || behind "there is no $dev branch"
@@ -3987,6 +4017,8 @@ steps:
       git diff -z --name-only --diff-filter=U | tr '\0' '\n' > "{{run.dir}}/merge-conflicts"
       echo "CONFLICTS merging $main into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0
     routes:
+      - if: ^WAIT_DEVELOP\s*$
+        goto: wait_back
       - if: ^CONFLICTS\s*$
         goto: resolve_back
       - if: "^UP_TO_DATE:"
@@ -3994,6 +4026,25 @@ steps:
       - if: "^DEVELOP_BEHIND:"
         goto: hotfix_done
     on_success: test_back
+  - id: wait_back
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 20
+    timeout_sec: 7200
+    description: "Hotfix: wait for the merge turn of develop; a restart may stop this step, and the run waits again after it"
+    run: |-
+      [ -f "{{run.dir}}/hotfix" ] || { echo "this run is not a hotfix — nothing is merged into $FACTORY_VAR_MAIN_BRANCH"; exit 1; }
+      [ "$FACTORY_HOTFIX" = on ] || { echo "hotfixes to $FACTORY_VAR_MAIN_BRANCH are not allowed for this run (the setting is off, or the flow is a changed copy) — nothing was pushed"; exit 1; }
+      dev="$FACTORY_VAR_DEVELOP_BRANCH"
+      behind() { echo "$1" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $1"; exit 0; }
+      "$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 7000; code=$?
+      [ "$code" -ne 1 ] || behind "$dev stayed locked too long"
+      [ "$code" -eq 0 ] || behind "could not take the merge turn of $dev"
+    routes:
+      - if: "^DEVELOP_BEHIND:"
+        goto: hotfix_done
+    on_success: merge_back
   - id: resolve_back
     type: claude
     jump_only: true

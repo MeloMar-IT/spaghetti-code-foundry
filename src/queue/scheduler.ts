@@ -9,14 +9,16 @@ import { knownWorkspace, limitsOf as workspaceLimitsOf, workspaceForJob } from "
 import { DEFAULT_WORKSPACE, validWorkspaceId, type WorkspaceLimits } from "../workspaces/list.js";
 import type { RunInputFile } from "../engine/workspace.js";
 import { AnswerRefused, cancelStoppedRun, cancelWaitingRun, effectiveVars, newRunId, resumeRun, runFlow, saveAnswer, skillWriteRefused } from "../engine/runner.js";
-import { markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED } from "../engine/running.js";
+import { markedRunning, markRunInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent } from "../engine/running.js";
+import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots } from "../engine/state.js";
+import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
-import { isRefinementRun } from "../auth/run-owner.js";
+import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
+import { aiAccountIdsOf, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { projectDailyBudget as storedProjectBudget } from "../auth/repos.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
 import { runAutonomyAtStart } from "../governance/run-autonomy.js";
@@ -31,11 +33,12 @@ export const choreWatcherOf = (source?: string): string | undefined => /^watcher
 import { isChoreRun, ownLane } from "./lanes.js";
 export { isChoreRun, ownLane };
 import { runIdsStartedToday } from "./usage.js";
-import { MERGE_GUARD, mergeStarted } from "./overrule.js";
+import { inOpenSequence, MERGE_GUARD, mergeStarted } from "./overrule.js";
 import { stepIs, type QueueLimit } from "../next-step.js";
 import { needsClaudeSignIn, roleSpecs, runRoles } from "../agents/targets.js";
 import type { Actor } from "../evidence/identity.js";
 import { actorOf } from "../evidence/record.js";
+import { healerOfQueued, type HealedBy } from "../monitor/healing.js";
 
 const MAX_LOG_LINES = 5000;
 /** How often the queue looks again while a helper's cap holds new runs back: a cap ends without any event. */
@@ -43,7 +46,13 @@ const CAP_RECHECK_MS = 30_000;
 
 export type Job =
   | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
-  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true };
+  | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner"; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
+
+/** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
+function healerOption(jobHealer: "owner" | undefined, source: string | undefined): { healer?: HealedBy } {
+  const healer = healerOfQueued(jobHealer, actorOf(source).kind === "watcher");
+  return healer ? { healer } : {};
+}
 
 export interface QueuedJob {
   runId: string;
@@ -69,6 +78,8 @@ export interface QueuedJob {
   flowId?: string;
   /** A resume that is a retry after a time limit (auto_retry.timeouts): it waits for a helper's cap like a new run, it is not a run of the day, and a cancel ends the run. */
   asNewRun?: boolean;
+  /** A resume of a paused run that stepped aside for a code area (#1588): it waits until that run no longer works. */
+  afterRun?: string;
   /** The workspace (#816), decided when the job was queued. Absent: "default". */
   workspace?: string;
   /** The level the run had when the job was queued (#968), for its start line only; the run works its level out again when it starts. Absent: a resume, an older entry, or a store that could not be read. */
@@ -89,7 +100,19 @@ function levelAtQueue(job: Job): AutonomyLevel | undefined {
 /** The workspace of a queued job; "default" when it has none (also older entries). */
 export const queuedWorkspace = (q: Pick<QueuedJob, "workspace">): string => (validWorkspaceId(q.workspace) ? q.workspace : DEFAULT_WORKSPACE);
 
-export interface JobMeta { workspace?: string; lockKey?: string; source?: string; owner?: string; queuedBy?: string; priority?: boolean; storyAt?: string; outsideShare?: boolean; asNewRun?: boolean }
+export interface JobMeta { workspace?: string; lockKey?: string; source?: string; owner?: string; queuedBy?: string; priority?: boolean; storyAt?: string; outsideShare?: boolean; asNewRun?: boolean; afterRun?: string }
+
+/** How often the queue looks again while a resume waits for another run's code area (#1588). */
+const AREA_RECHECK_MS = 30_000;
+
+/**
+ * A waiting restart pauses the runs (#1588). While `active()`, each active run stops before its next top-level step;
+ * `resume` picks the runs that no watcher resumes: they get a saved resume job.
+ */
+export interface RestartPause {
+  active: () => boolean;
+  resume: (job: QueuedJob, run: RunSummary | undefined) => boolean;
+}
 
 /** The time a priority job is ordered by: the issue's creation time, else when it was queued. */
 const storyTime = (q: QueuedJob): number => {
@@ -123,6 +146,10 @@ interface Active {
   requeue?: boolean;
   /** Its resume is in the queue already, while the run is still active. */
   savedAhead?: boolean;
+  /** The pause of a waiting restart, once its resume is queued (#1588). */
+  pause?: RestartPauseIntent;
+  /** The pause saved the resume itself (it was not saved ahead before): a failed pause takes it out again. */
+  pauseOwnsSave?: boolean;
 }
 
 /** Which per-user limit holds a job back. */
@@ -133,6 +160,8 @@ export type HoldReason = "lock" | "limit" | "cap" | "account" | "none";
 /** How often the queue looks again while a missing AI sign-in holds jobs back: a token set by another process sends no event. */
 const SIGN_IN_RECHECK_MS = 30_000;
 const DISK_RECHECK_MS = 60_000;
+/** How often a new run held for the container service is looked at again (#1598). */
+const CONTAINERS_RECHECK_MS = 30_000;
 
 export interface SchedulerOptions {
   runsDir: string;
@@ -187,8 +216,20 @@ export interface SchedulerOptions {
   lowDisk?: () => string | undefined;
   /** Test hook: milliseconds between two looks while a low disk holds new runs back. */
   diskRecheckMs?: number;
+  /**
+   * The run container service and Docker (#1598): while `down()` gives a reason, new runs wait; a resume and a run that
+   * works go on. `stale()`: the cached answer is too old, so a new run waits until `recheck()` has asked again. `down`
+   * and `stale` must not block. Without it (CLI, evals), nothing is held.
+   */
+  containerService?: { down: () => string | undefined; dockerDown?: () => boolean; stale?: () => boolean; recheck: () => Promise<unknown> };
+  /** Test hook: milliseconds between two looks while the container service holds new runs back. */
+  containersRecheckMs?: number;
+  /** Test hook: milliseconds between two looks while a resume waits for another run's code area. */
+  areaRecheckMs?: number;
   /** Test hook: milliseconds between two looks while a missing sign-in holds jobs back. */
   signInRecheckMs?: number;
+  /** Test hook: the AI accounts of a person (default: aiAccountIdsOf). Must not block. */
+  aiAccountsOf?: (owner: string | undefined) => RunAiAccounts | undefined;
   onFinished?: (summary: RunSummary, job: QueuedJob) => void;
   /** Called once the finished run has left the active list (after onFinished); errors are ignored. */
   onSettled?: (summary: RunSummary, job: QueuedJob) => void;
@@ -586,7 +627,7 @@ export class Scheduler {
     if (i >= 0) {
       const [job] = this.pending.splice(i, 1);
       this.persist();
-      if (job?.asNewRun) this.cancelStopped(runId, by); // a queued retry after a time limit: the cancel ends the run for good
+      if (job?.asNewRun || job?.afterRun) this.cancelStopped(runId, by); // a queued retry, or a paused run that waits for its area: the cancel ends the run for good
       else if (job?.job.kind === "resume") this.cancelWaiting(runId, by); // a queued approval: the run no longer waits. A queued answer of a stopped run is only dropped: its answer stays and the run still waits for one
       return true;
     }
@@ -668,7 +709,7 @@ export class Scheduler {
     a.savedAhead = true;
     this.unsavedResumes.set(runId, a.queued);
     this.enqueue({
-      runId, job: { kind: "resume", runId }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
+      runId, job: a.pause ? { kind: "resume", runId, pause: a.pause } : { kind: "resume", runId }, lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, repoLock,
       enqueuedAt: new Date().toISOString(),
     });
     this.saveResumes();
@@ -716,8 +757,8 @@ export class Scheduler {
       try {
         if (this.isQueued(runId)) this.persist(); // put() queues the job before it writes the file
         else {
-          const { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace } = q;
-          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace });
+          const { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, afterRun } = q;
+          this.put({ kind: "resume", runId }, { lockKey, source, owner, queuedBy, priority, storyAt, outsideShare, asNewRun, workspace, ...(afterRun ? { afterRun } : {}) });
         }
       } catch (e) {
         // another process drives the run now: it is left to that process, and the restart does not wait for it
@@ -883,6 +924,17 @@ export class Scheduler {
     // #1453: the computer's budget counts every active job, so a pending job of any kind waits while it is full
     const hostFull = budget !== undefined && this.active.size >= budget;
     const bugsFull = this.bugShareFull(Math.min(concurrency, cap));
+    const choreRun = [...this.active.values()].find((a) => isChoreRun(a.queued.source))?.queued.runId;
+    // Asked for schedule runs only, at the time of the call. An account that cannot be read holds, as in pump().
+    const accountHeld = (q: QueuedJob): boolean => {
+      const id = queuerOf(q);
+      if (id === undefined || !this.o.accountActive) return false;
+      try {
+        return !this.o.accountActive(id);
+      } catch {
+        return true;
+      }
+    };
     return {
       pending: this.pending.map(({ runId, lockKey, repoLock, source, enqueuedAt, job, priority, asNewRun }, i) => {
         const limit = this.limited.get(runId);
@@ -890,6 +942,8 @@ export class Scheduler {
         // The lock owner: an active job, else an earlier job in the queue that holds the same lock.
         const blocker = [...this.active.values()].find((a) => same(a.queued))?.queued ?? this.pending.slice(0, i).find(same);
         const vars = job.kind === "run" ? job.vars : undefined;
+        // a cap of 0, the computer's budget or the account holds a schedule run even while it waits for a lock (no `capped` or `limit` says so)
+        const choreHeld = isChoreRun(source) && (zero || hostFull || accountHeld(this.pending[i]!));
         return {
           runId, lockKey, repoLock, source, enqueuedAt, kind: job.kind, waitingFor: blocker?.runId,
           ...(this.paused ? { draining: true as const } : {}),
@@ -897,6 +951,9 @@ export class Scheduler {
           ...(limit ? { limit } : {}),
           // nothing but a helper's cap keeps this new run waiting: on purpose, not a queue that stands still
           ...((capFull && (job.kind === "run" || asNewRun) && (zero || !ownLane(source)) || hostFull) && !blocker && !limit ? { capped: true as const } : {}),
+          // one schedule run at a time on the machine: this one waits for the one that is working (not while something else holds it too)
+          ...(choreRun && isChoreRun(source) && !blocker && !choreHeld ? { afterChore: choreRun } : {}),
+          ...(choreHeld ? { choreHeld: true as const } : {}),
           ...(!priority && !limit && this.priorityAhead(i, bugsFull) ? { behindPriority: true as const } : {}),
           // the queue's watchdog saw that it does not start, and no reason is known (#913)
           ...(this.stuck.has(runId) && !this.paused && !blocker && !limit ? { stuck: true as const } : {}),
@@ -1262,6 +1319,160 @@ export class Scheduler {
     this.stopCapTimer();
   }
 
+  private restartPause?: RestartPause;
+
+  /** While `p.active()`, each active run stops before its next top-level step; `p.resume` picks the runs that get a saved resume job. */
+  setRestartPause(p: RestartPause | undefined): void {
+    this.restartPause = p;
+    this.areaWaitsUnread = p !== undefined;
+    this.pump();
+  }
+
+  /** Set until the stopped runs were read once for lost area waits. */
+  private areaWaitsUnread = false;
+
+  /**
+   * At start: a process that died after it saved a paused run as waiting for its code area, but before it queued the
+   * resume, left nothing that goes on with the run (#1588). That resume is queued again from the stopped record. Called by
+   * pump(), so never while the queue file belongs to another server (a held start).
+   */
+  private recoverAreaWaits(): void {
+    const report = this.o.onProblem ?? ((l: string) => console.error(l));
+    for (const b of this.briefs()) {
+      if (b.status !== "stopped" || b.archived || this.active.has(b.runId) || this.isQueued(b.runId)) continue;
+      try {
+        const run = this.get(b.runId);
+        // a removed workspace is read-only: a resume of it could never be saved, and would hold every restart
+        if (!run || !knownWorkspace(queuedWorkspace(run))) continue;
+        const { runId, source, owner, workspace } = run;
+        this.resumeAfterArea({ runId, job: { kind: "resume", runId }, source, owner, workspace, enqueuedAt: new Date().toISOString() }, run, report);
+      } catch (e) {
+        report(`✘ could not look whether run ${b.runId} still waits for its code area: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+  }
+
+  /** The `stopBefore` answer of a waiting restart, or undefined: the run goes on. Writes nothing. */
+  private pauseAt(a: Active, stepId: string, first: boolean): string | undefined {
+    // an approval decision is used before the run may be paused
+    if (!this.restartPause || a.controller.signal.aborted || (first && a.queued.job.kind === "resume" && a.queued.job.decision)) return undefined;
+    try {
+      return this.restartPause.active() && !inOpenSequence(a.summary, stepId) ? RESTART_PAUSE : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Queues the resume of a run that is about to be paused, with the pause, when no watcher resumes it (#1588). It is queued
+   * before run.json is written: a process that dies in between resumes the paused run from this job. False: not queued.
+   */
+  private savePause(a: Active, intent: RestartPauseIntent): boolean {
+    try {
+      if (!this.restartPause?.resume(a.queued, a.summary)) return true;
+    } catch {
+      return false;
+    }
+    const { runId } = a.queued;
+    const before = a.savedAhead === true;
+    a.pause = intent;
+    if (before) {
+      this.setPauseOnJob(runId, intent);
+      this.unsavedResumes.set(runId, a.queued);
+    } else {
+      a.pauseOwnsSave = true;
+      this.saveAhead(a);
+    }
+    if (this.unsavedResumes.has(runId) && !this.saveResumes()) {
+      this.forgetPause(a); // the pause did not happen, and its write did not reach the file: only memory has it
+      return false;
+    }
+    a.requeue = true;
+    return true;
+  }
+
+  /** Takes a pause whose queue write failed out of memory again. */
+  private forgetPause(a: Active): void {
+    a.pause = undefined;
+    a.requeue = false;
+    if (a.pauseOwnsSave) {
+      a.pauseOwnsSave = false;
+      this.dropSavedAhead(a);
+    } else {
+      this.setPauseOnJob(a.queued.runId, undefined);
+    }
+  }
+
+  /**
+   * Takes a pause that was queued for a run out of the queue file again, because run.json could not be written. False when
+   * the file could not be written: nothing is changed then, and the run must stay paused, or a later start would apply the
+   * old pause to a run that went on.
+   */
+  private dropPause(a: Active): boolean {
+    if (!a.pause) return true;
+    const { runId } = a.queued;
+    const saved = this.pending;
+    if (a.pauseOwnsSave) this.pending = saved.filter((p) => p.runId !== runId || p.job.kind !== "resume");
+    else {
+      this.pending = [...saved];
+      this.setPauseOnJob(runId, undefined);
+    }
+    try {
+      this.persist();
+    } catch {
+      this.pending = saved;
+      return false;
+    }
+    if (a.pauseOwnsSave) a.savedAhead = false;
+    this.unsavedResumes.delete(runId);
+    a.pauseOwnsSave = false;
+    a.pause = undefined;
+    a.requeue = false; // the run goes on, so an interruption later must not queue its resume again
+    return true;
+  }
+
+  /** Sets (or clears) the pause of the queued resume of a run, in memory and in the next save of the queue. */
+  private setPauseOnJob(runId: string, pause: RestartPauseIntent | undefined): void {
+    const i = this.pending.findIndex((p) => p.runId === runId && p.job.kind === "resume");
+    const job = this.pending[i]?.job;
+    if (job?.kind === "resume") this.pending[i] = { ...this.pending[i]!, job: { ...job, pause } };
+  }
+
+  /**
+   * A paused run that no watcher resumes found its code area taken: queue its resume for when the other run is done.
+   * Without this nothing would ever go on with it.
+   */
+  private resumeAfterArea(q: QueuedJob, run: RunSummary, log: (line: string) => void): void {
+    const holder = steppedAsideFor(run);
+    try {
+      if (!holder || !isPausedForUpdate(run) || !this.restartPause?.resume(q, run)) return;
+    } catch {
+      return;
+    }
+    if (this.isQueued(q.runId)) return;
+    this.unsavedResumes.set(q.runId, { ...q, job: { kind: "resume", runId: q.runId }, afterRun: holder });
+    if (!this.saveResumes()) log(`✘ the resume after the other run is not saved yet; a restart waits until it is`);
+  }
+
+  /** Does the run that a resume waits for still work (and so hold its code area)? */
+  private stillHolds(q: QueuedJob): boolean {
+    const id = q.afterRun;
+    if (!id) return false;
+    if (this.active.has(id) || markedRunning(id, queuedWorkspace(q))) return true;
+    try {
+      return loadRun(this.o.runsDir, id)?.status === "running";
+    } catch {
+      return false;
+    }
+  }
+
+  private areaTimer?: NodeJS.Timeout;
+
+  private stopAreaTimer(): void {
+    if (this.areaTimer) clearTimeout(this.areaTimer);
+    this.areaTimer = undefined;
+  }
+
   /** Set by close(): the scheduler starts nothing and holds no timer any more. */
   private closed = false;
   private capTimer?: NodeJS.Timeout;
@@ -1270,6 +1481,12 @@ export class Scheduler {
   private diskTimer?: NodeJS.Timeout;
   /** The last reason a low disk held new runs, so the server log says it once per change. */
   private diskSaid?: string;
+  private containersTimer?: NodeJS.Timeout;
+  private containersSaid?: string;
+  /** A check of the container service that new runs wait for is out. */
+  private containersAsking = false;
+  /** Set for the pump right after that check: its answer is used, however slow the computer is, so the queue moves. */
+  private containersChecked = false;
 
   /** The server shuts down: nothing starts from now on, and no timer is left. Active jobs and the queue file are not touched. */
   close(): void {
@@ -1280,10 +1497,13 @@ export class Scheduler {
   private stopCapTimer(): void {
     if (this.capTimer) clearTimeout(this.capTimer);
     this.capTimer = undefined;
+    this.stopAreaTimer();
     this.stopMonthTimer();
     this.stopSignInTimer();
     if (this.diskTimer) clearTimeout(this.diskTimer);
     this.diskTimer = undefined;
+    if (this.containersTimer) clearTimeout(this.containersTimer);
+    this.containersTimer = undefined;
   }
 
   private stopSignInTimer(): void {
@@ -1327,6 +1547,10 @@ export class Scheduler {
 
   private pump() {
     if (this.paused || this.closed || this.holding || this.o.importPaused?.()) return;
+    if (this.areaWaitsUnread) {
+      this.areaWaitsUnread = false;
+      this.recoverAreaWaits();
+    }
     // Helper processes (load governor, limit forecaster) may lower the number for a while. Their cap holds back new
     // runs only: a run that already started may hold the turn to merge or a file area that the others wait for, so
     // keeping it out of a slot would stop everything. Resumes are bound by the configured number alone. A cap of 0
@@ -1546,10 +1770,15 @@ export class Scheduler {
       let needs = claudeJobs.get(q.runId);
       if (needs === undefined) {
         try {
-          if (q.job.kind === "run") needs = needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
-          else {
+          // Claude steps with a shared AI account (#1378) do not use the Foundry's own sign-in
+          if (q.job.kind === "run") {
+            // the owner as runFlow picks it
+            const owner = q.owner ?? (isRefinementRun(q.source) ? undefined : defaultOwner());
+            needs = !(this.o.aiAccountsOf ?? aiAccountIdsOf)(owner)?.claude
+              && needsClaudeSignIn(q.job.flow, this.o.config(), q.job.repo, undefined, undefined, undefined, roleSpecs(this.o.config(), q.job.vars.github_repo));
+          } else {
             const run = loadRun(this.o.runsDir, q.runId);
-            needs = !!run?.flowDef && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
+            needs = !!run?.flowDef && !run.aiAccounts?.claude && needsClaudeSignIn(run.flowDef, this.o.config(), run.repo, undefined, undefined, undefined, runRoles(run));
           }
         } catch {
           needs = false;
@@ -1570,13 +1799,38 @@ export class Scheduler {
       return diskWhy;
     };
     const diskHold = (q: QueuedJob): boolean => q.job.kind === "run" && !!lowDisk();
+    // The run container service or Docker is down: a new run would fail. Asked once per pump.
+    let containersWhy: string | undefined | null = null;
+    const containersDown = (): string | undefined => {
+      if (containersWhy !== null) return containersWhy;
+      try {
+        containersWhy = this.o.localTest ? undefined : this.o.containerService?.down();
+      } catch {
+        containersWhy = undefined;
+      }
+      return containersWhy;
+    };
+    // The one retry after an outage (#1600) is held like a new run: started during another outage, it would be used up.
+    const needsService = (q: QueuedJob): boolean => q.job.kind === "run" || !!q.job.dependencyRetry;
+    const containersHold = (q: QueuedJob): boolean => needsService(q) && !!containersDown();
+    // The last answer is too old to start on: new runs wait, without a named limit, for the check asked here.
+    let stale = false;
+    try {
+      stale = !this.o.localTest && !this.containersChecked && !!this.o.containerService?.stale?.();
+    } catch {
+      stale = false;
+    }
+    const checkWait = (q: QueuedJob): boolean => stale && needsService(q) && !containersDown();
+    if (this.pending.some(checkWait)) this.askContainers();
     const limitOf = (q: QueuedJob): UserLimit | undefined => {
       if (diskHold(q)) return "disk";
+      if (containersHold(q)) return this.o.containerService?.dockerDown?.() ? "docker" : "containers";
       if (signInHold(q)) return "sign_in";
       const acc = accountOf(q);
       if (acc && this.o.userLimits) {
         const l = limitsOf(acc);
-        if (valid(l.maxConcurrent) && activeOf(acc) >= l.maxConcurrent) return "concurrent";
+        // a schedule run is not held by the account's runs at once (the chore lane starts it anyway): reporting it would hide the real hold
+        if (!isChoreRun(q.source) && valid(l.maxConcurrent) && activeOf(acc) >= l.maxConcurrent) return "concurrent";
         if (countable(q) && valid(l.maxRunsPerDay) && todayCount(acc) >= l.maxRunsPerDay) return "per_day";
         const cap = this.userDailyBudget(acc);
         if (cap !== undefined && spent(acc) >= cap) return "budget";
@@ -1584,6 +1838,8 @@ export class Scheduler {
       return wsHold(q) ?? (installOver() ? "install_budget" : undefined) ?? (projectOver(q) ? "project" : undefined);
     };
     const locked = (q: QueuedJob) => {
+      // a saved resume never starts while its run is still active, nor while the run it waits for works
+      if (this.active.has(q.runId) || this.stillHolds(q)) return true;
       const active = [...this.active.values()].map((a) => a.queued);
       return !!((q.lockKey && active.some((a) => a.lockKey === q.lockKey)) || (q.repoLock && active.some((a) => a.repoLock === q.repoLock)));
     };
@@ -1604,7 +1860,7 @@ export class Scheduler {
     // Architect runs first: they take no slot (see slotsInUse), only their lock, the account's state and its limits hold them
     // (and a cap of 0, for a new one).
     for (const q of this.pending.filter((p) => isRefinementRun(p.source))) {
-      if (!safely(q, () => !(locked(q) || held(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run") || hostFull()) continue;
+      if (!safely(q, () => !(locked(q) || held(q) || checkWait(q) || limitOf(q))) || (capped < 1 && q.job.kind === "run") || hostFull()) continue;
       const account = accountOf(q);
       const group = account ?? "";
       this.pending.splice(this.pending.indexOf(q), 1);
@@ -1616,7 +1872,7 @@ export class Scheduler {
     // takes no story slot and does not wait for stories or a helper's cap; only its lock, the account's state and the
     // account's daily budget hold it. A concurrency of 0 (nothing starts) holds it too, and so does a cap of 0 for a new one.
     if (limit >= 1 && !hostFull() && ![...this.active.values()].some((a) => isChoreRun(a.queued.source))) {
-      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !diskHold(p) && !wsHold(p) && !installOver() && !projectOver(p)));
+      const q = this.pending.find((p) => isChoreRun(p.source) && !(capped < 1 && p.job.kind === "run") && safely(p, () => !locked(p) && !held(p) && !signInHold(p) && limitOf(p) !== "budget" && !diskHold(p) && !containersHold(p) && !checkWait(p) && !wsHold(p) && !installOver() && !projectOver(p)));
       if (q) {
         const account = accountOf(q);
         this.pending.splice(this.pending.indexOf(q), 1);
@@ -1627,7 +1883,7 @@ export class Scheduler {
 
     while (this.slotsInUse() < limit && !hostFull()) {
       const full = this.slotsInUse() >= capped;
-      const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !limitOf(q)));
+      const ready = this.pending.filter((q) => !ownLane(q.source) && !(full && (q.job.kind === "run" || q.asNewRun)) && safely(q, () => !locked(q) && !held(q) && !checkWait(q) && !limitOf(q)));
       if (!ready.length) break;
       // Bug stories that have their share leave the slot to other work. With nothing else ready, a bug takes it.
       const others = this.bugShareFull(Math.min(limit, capped)) ? ready.filter((q) => !newBug(q)) : [];
@@ -1672,7 +1928,7 @@ export class Scheduler {
       }
     }
     this.limited = new Map();
-    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || (this.pending.length > 0 && !!lowDisk()) || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
+    if (this.o.userLimits || this.o.projectDailyBudget || this.o.workspaceLimits || installOver() || noSignIn() || (this.pending.length > 0 && (!!lowDisk() || !!containersDown())) || this.pending.some((q) => queuedWorkspace(q) !== DEFAULT_WORKSPACE)) {
       for (const q of this.pending) {
         const l = safely(q, () => (held(q) ? undefined : limitOf(q)), undefined);
         if (l) this.limited.set(q.runId, l);
@@ -1754,8 +2010,61 @@ export class Scheduler {
       clearTimeout(this.diskTimer);
       this.diskTimer = undefined;
     }
+    // A run of another process (or a marker that is left over) frees its area without an event: look again.
+    if (this.pending.some((q) => q.afterRun)) {
+      if (!this.areaTimer) {
+        this.areaTimer = setTimeout(() => {
+          this.areaTimer = undefined;
+          try {
+            this.pump();
+          } catch {
+            // the next queue change writes the file again
+          }
+        }, this.o.areaRecheckMs ?? AREA_RECHECK_MS);
+        this.areaTimer.unref();
+      }
+    } else this.stopAreaTimer();
+    // The container service comes back without an event of the queue: ask it again from time to time.
+    const down = this.pending.length ? containersDown() : undefined;
+    if (down !== this.containersSaid) {
+      this.containersSaid = down;
+      if (down) (this.o.onProblem ?? ((l) => console.error(l)))(`✘ no new run starts: ${down}`);
+    }
+    if ([...this.limited.values()].some((l) => l === "containers" || l === "docker")) {
+      if (!this.containersTimer) {
+        this.containersTimer = setTimeout(() => {
+          this.containersTimer = undefined;
+          this.askContainers();
+        }, this.o.containersRecheckMs ?? CONTAINERS_RECHECK_MS);
+        this.containersTimer.unref();
+      }
+    } else if (this.containersTimer) {
+      clearTimeout(this.containersTimer);
+      this.containersTimer = undefined;
+    }
     this.pumpedAt = new Date().toISOString();
     this.persist();
+  }
+
+  /** Asks the container service again, then looks at the queue. One question at a time. */
+  private askContainers(): void {
+    const service = this.o.containerService;
+    if (!service || this.containersAsking) return;
+    this.containersAsking = true;
+    const again = () => {
+      this.containersAsking = false;
+      this.containersChecked = true;
+      try {
+        this.pump();
+      } catch {
+        // the next queue change writes the file again
+      } finally {
+        this.containersChecked = false;
+      }
+    };
+    void Promise.resolve()
+      .then(() => service.recheck())
+      .then(again, again);
   }
 
   /** The daily budget of an account, or undefined: no limits source, cost limits off, no valid value. Never throws. */
@@ -1895,7 +2204,10 @@ export class Scheduler {
       queuedAt: q.enqueuedAt,
       cancelledBy: () => a.cancelledBy,
       // a stop request (an overrule) ends the run before this step, never once a merge started
+      savePause: (intent: RestartPauseIntent) => this.savePause(a, intent),
+      dropPause: () => this.dropPause(a),
       stopBefore: (stepId: string) => {
+        const first = a.step === undefined;
         a.step = stepId;
         const refused = this.passGate();
         if (refused) return refused;
@@ -1903,9 +2215,8 @@ export class Scheduler {
         this.stopRequests.delete(q.runId);
         if (stepIs(stepId, MERGE_GUARD) || (a.summary && mergeStarted(a.summary, 0))) {
           a.merging = true;
-          return undefined;
-        }
-        return why;
+        } else if (why) return why;
+        return this.pauseAt(a, stepId, first);
       },
     };
     const j = q.job;
@@ -1927,7 +2238,7 @@ export class Scheduler {
             ...(q.autonomy !== undefined ? { queuedAutonomy: q.autonomy } : {}),
             ...(this.o.localTest ? { localTest: true } : { flowId: q.flowId ?? flowFileId(j.flow, j.repo) }),
           })
-        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}) });
+        : resumeRun({ ...common, runId: j.runId, from: j.from, decision: j.decision, ...(j.envRestart ? { envRestart: true } : {}), ...(j.dependencyRetry ? { dependencyRetry: true } : {}), ...(j.pause ? { pause: j.pause } : {}), ...healerOption(j.healer, q.source) });
     let ended: RunSummary | undefined;
     a.done = promise
       .then((summary) => {
@@ -1947,6 +2258,7 @@ export class Scheduler {
         if (a.requeue && ended?.status === "cancelled" && ended.reason === RESTART_INTERRUPTED) this.requeueInterrupted(q, common.log);
         // a saved resume goes only when the run ended with an outcome: a failed engine promise may have left its state unwritten
         else if (a.savedAhead && ended && ended.status !== "running") this.dropSavedAhead(a);
+        if (ended?.status === "stopped") this.resumeAfterArea(q, ended, common.log);
         this.recent.set(q.runId, a);
         setTimeout(() => this.recent.delete(q.runId), 10 * 60_000).unref();
         try {

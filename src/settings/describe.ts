@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -165,6 +165,8 @@ export const SETTING_TEXTS: Record<string, Text> = {
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
+  "local_models.places": N("Steps at once per local model", "How many agent steps run at once on each local provider (Ollama, LM Studio); the others wait their turn, and the wait does not count against their time limit; 0 means no limit."),
+  "local_models.wait_minutes": N("Longest wait for a local model (minutes)", "A step that waits longer than this for a local model runs on the else model of its routing rule, when the rule has one; 0 means it always waits."),
   "containers.runs": G("Run every step in a container", "on: every step of a run runs in a container of its own that the container service (scf containers) starts for the run and removes when it ends or waits; off: steps run as before."),
   "containers.image": G("Run container image", "The Docker image of a run container; the default (node:22-slim) means the local run image of this version (build it with scf images build), and any other value is used as it is."),
   "containers.allowed_images": G("Allowed repository run images", "The run images repositories may name as their own, each by its digest (name@sha256:…); a repository's image is used only when it is in this list and Run every step in a container is on."),
@@ -217,7 +219,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "controller.per_day": G("Changes per repository a day", "The most changes the controller makes by itself in one repository in 24 hours; a change an admin approves is not counted."),
   "controller.same_setting_hours": G("Hours before the same setting again", "How long the controller waits before it changes the same watcher setting again, also after it rolled that setting back."),
   "controller.max_factor": G("Largest step", "How far the controller moves a whole-number setting at once: 2 means at most double or half."),
-  "restarts.drain_limit_minutes": G("Longest wait for a restart (minutes)", "When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop and resume after the restart; 0 waits for the runs as before."),
+  "restarts.drain_limit_minutes": G("Longest wait for a restart (minutes)", "When a restart for a new version, a self-update, a changed setting or a moved data folder waits longer than this for active runs, the server restarts at a safe moment: push, merge and release steps finish first, the other runs stop before their next step and go on after the restart; 0 waits without a limit."),
   "promotion.enforce": N("Use only promoted versions", "Whether a new run checks that its flow, sub-flows, policy packs, model routes and tool profile are promoted (scf promote): off does not check, warn logs what is not promoted, on refuses the run, and scf run --local-test is always allowed."),
   "simple.help_contact": G("Help contact", "Who people in the Simple view can ask, shown as plain text on their Help page, for example a name and an e-mail address; empty hides the line."),
   "simple.hidden_starters": G("Hidden starters", "Ids of built-in starters that are not offered for a new project, where an own starter of yours is always offered and an empty list offers all."),
@@ -240,6 +242,12 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "help.investigate.max_rounds": G("Most look-ups per question", "After this many look-ups one last model call has to answer."),
   "help.investigate.max_seconds": G("Most time per question (seconds)", "When this time is used up, no more look-ups are made and one last model call has to answer."),
   "help.investigate.max_cost_usd": G("Most cost per question ($)", "When this is used up, one last model call has to answer; the daily budgets apply to every call, and without cost limits or for a model without a price this is not applied."),
+  "help.self_heal.enabled": G("Investigate failed runs by itself", "Ask Foundry looks into each failed story run that no rule explains, once, and asks the owner one question; when Ask Foundry may also take actions and act alone, it may carry out one safe repair by itself."),
+  "help.self_heal.model": G("Self-healing model", "The model that investigates, a Claude Code target; not set means the Ask Foundry model, then the default model."),
+  "help.self_heal.max_rounds": G("Most look-ups per failed run", "After this many look-ups one last model call has to answer."),
+  "help.self_heal.max_seconds": G("Most time per failed run (seconds)", "The whole investigation of one failed run is stopped after this time."),
+  "help.self_heal.per_run_usd": G("Most cost per failed run ($)", "The most the investigation of one failed run may cost; not applied for a model without a price."),
+  "help.self_heal.per_day_usd": G("Most cost of self-healing per day ($)", "The cost per failed run is set aside from this before each investigation, counted in UTC."),
   "monitor.wait_hours": M("Long wait (hours)", "A story that waited longer than this without starting is reported, with what it waits for."),
   "monitor.restart_loop.resumes": M("Resumes before a restart loop", "The same run resumed more than this many times within the time below is reported."),
   "monitor.restart_loop.within_minutes": M("Restart loop window (minutes)", "The time in which the resumes of one run are counted."),
@@ -415,7 +423,7 @@ export const ITEM_SETTINGS: Record<string, ItemSettingText> = {
     label: "Routing rules",
     help: "The first rule that matches a step picks its model.",
     effect: "new-runs",
-    fields: on("models.js", ["step", "flow", "min_visit", "agent", "model"]),
+    fields: on("models.js", ["step", "flow", "min_visit", "agent", "max_risk", "model", "else"]),
   },
 };
 

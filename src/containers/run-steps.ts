@@ -1,9 +1,10 @@
 import { inContainer } from "../platform/setup.js";
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Config } from "../config.js";
+import { CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { engineHooksDir } from "../engine/guards.js";
 import { heldWorkspace } from "../engine/isolation.js";
 import { packageCacheEnv } from "../engine/os-sandbox.js";
@@ -12,6 +13,9 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { proxyEnv } from "../engine/egress.js";
 import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS, GITHUB_BOX } from "./args.js";
 import { containerRequest } from "./client.js";
+import { CONTEXT_IN_CONTAINER } from "./context-files.js";
+import type { DependencyFolder } from "./deps-volume.js";
+import { HEARTBEAT_STALE_MS, forgetRunHeartbeat, readHeartbeat, readSmall, sharingStopped, watchRunHeartbeat } from "./heartbeats.js";
 import { giveRunFiles, loadState, prepareRunFiles, takeRunFiles, type RunFilesState } from "./run-files.js";
 import { hideValueSource } from "../credentials/redact.js";
 import { KeptStepUnknownError, keptStepGone, type StepKeeper } from "./kept-steps.js";
@@ -104,8 +108,12 @@ export interface StepContainer {
   readonly relayScript: string;
   /** The container service: it runs the steps, and tells the exit code that Docker reported (#1466). */
   readonly client: ContainerClient;
-  /** How often a step's state and the container's state are asked, how long the service may stay silent, and how long the last look waits for Docker's code. Only tests shorten them. */
-  readonly pollMs?: { step?: number; status?: number; lost?: number; final?: number };
+  /**
+   * How often a step's state and the container's state are asked, how long the service may stay silent, and how long the last look
+   * waits for Docker's code. `stale`, `sample`, `hold` and `every` are the waits around a stopped heartbeat (heartbeats.ts).
+   * Only tests shorten them.
+   */
+  readonly pollMs?: { step?: number; status?: number; lost?: number; final?: number; stale?: number; sample?: number; hold?: number; every?: number };
   /**
    * The run's credentials: value -> id. A step's environment value that equals one is not written to the request file;
    * the request names the id and the step runner fills the value in. A Map, so a stray JSON.stringify shows `{}`.
@@ -131,6 +139,8 @@ export interface StepContainer {
   readonly files?: RunFilesState;
   /** The GitHub container (#1522): the step's request gets no AI sign-in, and the service starts it there. */
   readonly github?: boolean;
+  /** The dependency folders that are volumes of this container (#1573). Undefined: its image has no such volumes. */
+  readonly deps?: readonly DependencyFolder[];
 }
 
 /** The clean Codex folder of a Codex step in a run container (the runner has the same path). */
@@ -180,6 +190,8 @@ export interface StartDeps {
   /** The wait for the step runner (default 20 s) and the pause between looks; only tests shorten them. */
   readyMs?: number;
   pollMs?: number;
+  /** Only tests shorten the other waits of the container (see StepContainer.pollMs). */
+  waits?: StepContainer["pollMs"];
   /** Saves the run record (#1462): called as soon as the service has named the image of a new container. */
   save?: () => void;
   /** Tests that run the step runner on this machine keep the program paths as given. */
@@ -199,6 +211,8 @@ export interface StartDeps {
   tools?: readonly RunTool[];
   /** The run image the run's repository names as its own (#1464), by its digest; the service uses it only when an administrator allowed it. */
   repoImage?: string;
+  /** The dependency folders that should be volumes (#1573); `[]` only asks whether the image can have them. */
+  deps?: readonly DependencyFolder[];
   /** Called with the image and the base version the service found on it (#1464); the engine records it on the repository for that image only. */
   onImageBase?: (ref: string, version: string) => void;
   /** The step that the resumed run starts at, and the keeper of the step in flight (#1467): a step kept through a restart is reused. */
@@ -210,9 +224,23 @@ export interface StartDeps {
 
 const box = (runDir: string): string => join(runDir, "container");
 
+// `container` goes last: a removal that stops halfway leaves the folder every version looks for (#1624)
 function removeBox(runDir: string): void {
-  rmSync(box(runDir), { recursive: true, force: true }); // does not follow links
-  rmSync(join(runDir, GITHUB_BOX), { recursive: true, force: true });
+  rmSync(join(runDir, GITHUB_BOX), { recursive: true, force: true }); // does not follow links
+  rmSync(box(runDir), { recursive: true, force: true });
+}
+
+/** Whether a run still has one of its exchange folders. */
+export function hasRunContainerFolder(runDir: string): boolean {
+  return existsSync(box(runDir)) || existsSync(join(runDir, GITHUB_BOX));
+}
+
+/**
+ * Removes the exchange folders of a run. Only for a container the service has confirmed is gone. A caller that must be
+ * sure checks `hasRunContainerFolder` and tries again.
+ */
+export function removeRunContainerFolder(runDir: string): void {
+  removeBox(runDir);
 }
 
 /** Asks the service to remove the container, and whether it is gone: `status` first, then `stop`. Never throws. */
@@ -233,29 +261,6 @@ async function removeContainer(client: ContainerClient, runId: string): Promise<
     why = message(e);
   }
   return { gone: false, why };
-}
-
-/** A plain file of at most `max` bytes that the container wrote, or undefined. Links, pipes and other things are not read. */
-function readSmall(dir: string, name: string, max: number): string | undefined {
-  try {
-    const d = lstatSync(dir);
-    if (!d.isDirectory() || d.isSymbolicLink()) return undefined;
-    const file = join(dir, name);
-    const st = lstatSync(file);
-    if (!st.isFile() || st.isSymbolicLink()) return undefined;
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const fst = fstatSync(fd);
-      if (!fst.isFile() || fst.ino !== st.ino || fst.dev !== st.dev) return undefined;
-      const buf = Buffer.alloc(Math.min(max, fst.size));
-      const n = readSync(fd, buf, 0, buf.length, 0);
-      return buf.subarray(0, n).toString("utf8");
-    } finally {
-      closeSync(fd);
-    }
-  } catch {
-    return undefined;
-  }
 }
 
 const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
@@ -320,13 +325,15 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
   let image: RunImage | undefined;
   let imageGone: RunImage | undefined;
   let imageBase: { ref: string; version: string } | undefined;
+  let deps: readonly DependencyFolder[] | undefined;
   try {
     const serverVersion = releaseVersion();
-    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}), ...(d.repoImage ? { repoImage: d.repoImage } : {}) }, { signal: d.signal });
+    const r = await client.request({ op: "start", runId: summary.runId, ...(serverVersion ? { serverVersion } : {}), ...(d.credentials?.length ? { credentials: d.credentials } : {}), ...(d.docker ? { docker: true as const } : {}), ...(d.hosts ? { hosts: d.hosts } : {}), ...(d.tools?.length ? { tools: [...d.tools] } : {}), ...(d.repoImage ? { repoImage: d.repoImage } : {}), ...(d.deps ? { deps: [...d.deps] } : {}) }, { signal: d.signal });
     if (!r.ok) throw new Error(r.error);
     image = r.image;
     imageGone = r.imageGone;
     imageBase = r.imageBase;
+    deps = r.deps;
   } catch (e) {
     await undo();
     if (d.signal?.aborted) throw new Error("cancelled while the run container started");
@@ -397,6 +404,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     }
     return [...new Set([p, real])];
   };
+  watchRunHeartbeat(summary.runId, resultsDir);
   return {
     runId: summary.runId,
     runDir,
@@ -409,6 +417,8 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
       // the run folder is the files folder in the container (#1522); the workspace above is the longer path and wins
       ...hosts(runDir).flatMap((host) => [
         { host, target: MOUNTS.files.target },
+        // the context files are copied into the read-only request folder (#1574)
+        { host: join(host, CONTEXT_SOURCES_DIR), target: CONTEXT_IN_CONTAINER },
         // flows name two folders of the data folder from the run folder; a container has its own, gone with it
         { host: `${host}/../../test-slots`, target: "/tmp/scf-test-slots" },
         { host: `${host}/../../tested-v2`, target: "/tmp/scf-tested" },
@@ -418,14 +428,30 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
     relayScript: join(tools, "containers", "step-runner.mjs"),
     client,
     // only tests give a short poll: the steps then follow the service as fast as the start did
-    ...(d.pollMs === undefined ? {} : { pollMs: { step: d.pollMs, status: d.pollMs * 10 } }),
+    ...(d.pollMs === undefined && !d.waits ? {} : { pollMs: { ...(d.pollMs === undefined ? {} : { step: d.pollMs, status: d.pollMs * 10 }), ...d.waits } }),
     credentialRefs: new Map((d.credentials ?? []).map((c) => [c.value, c.id])),
     keyVars: d.keyVars ?? KNOWN_KEY_VARS,
     commands: d.commands ?? "name",
     docker: d.docker === true,
+    ...(deps ? { deps } : {}),
     proxy: { host: EGRESS_ALIAS, port: EGRESS_PORT },
     ...(d.keeper ? { restart: d.keeper } : {}),
   };
+}
+
+/**
+ * Replaces the run container between two steps (#1573): the old one must be gone before the new one is made. Mounts are fixed
+ * when a container starts, so this is how a checkout that appeared gets its dependency volume.
+ */
+export async function replaceRunContainer(d: StartDeps): Promise<StepContainer> {
+  // the old container stops beating on purpose: other runs must not count it as stopped (#1572); the new start watches again
+  forgetRunHeartbeat(d.summary.runId);
+  const { gone, why } = await removeContainer(d.client, d.summary.runId);
+  if (!gone) throw new Error(`the run container could not be replaced (${why || "unknown reason"}); ${RUN_CONTAINER_HINT}`);
+  removeBox(d.summary.runDir);
+  const { resumeAt: dropped, ...rest } = d;
+  void dropped;
+  return startRunContainer(rest);
 }
 
 /**
@@ -435,6 +461,7 @@ export async function startRunContainer(d: StartDeps): Promise<StepContainer> {
  */
 export async function stopRunContainer(d: { client: ContainerClient; summary: Pick<RunSummary, "runId" | "runDir">; log: (line: string) => void }): Promise<void> {
   releaseRunCredentials(d.summary.runId);
+  forgetRunHeartbeat(d.summary.runId);
   let why = "";
   let gone = false;
   try {
@@ -574,6 +601,8 @@ export interface StepOutcome {
   code: number | null;
   /** Set when the end marker could not be written: the relay would wait for it for ever, so the caller stops it and fails the step. */
   failed?: string;
+  /** Docker's file sharing stopped: this container and the others stopped beating together (#1572). */
+  sharing?: true;
 }
 
 export interface StepFollower {
@@ -585,9 +614,10 @@ export interface StepFollower {
   done: Promise<StepOutcome>;
   /**
    * The step's exit code once the relay ended with `relayCode`: when the relay copied everything (0) it is Docker's code; any other
-   * relay result is the step's result, and the follower stops. Never rejects.
+   * relay result is the step's result, and the follower stops. A failed relay with a stopped heartbeat is looked at once more
+   * (`sharing`, #1572); `signal` ends that look. Never rejects.
    */
-  result(relayCode: number | null): Promise<StepOutcome>;
+  result(relayCode: number | null, signal?: AbortSignal): Promise<StepOutcome>;
 }
 
 const STEP_POLL_MS = 250;
@@ -652,7 +682,19 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
     const r = await ask({ op: "status", runId: c.runId }, wait.signal);
     return r?.ok ? r : undefined;
   };
+  // the server's own view of the heartbeat: what a step prints never decides why it failed (#1572)
+  let beatText: string | undefined;
+  let beatAt = Date.now();
+  const lookBeat = (): void => {
+    const text = readHeartbeat(c.resultsDir);
+    if (text === undefined || text === beatText) return;
+    beatText = text;
+    beatAt = Date.now();
+  };
+  // the reason of the end marker the follower wrote (none when the code was known or the marker was not written)
+  let endedWhy: EndReason | undefined;
   const end = (code: number, why?: EndReason): StepOutcome => {
+    endedWhy = why;
     // a detached follower leaves the step to the next process: an end marker would fail the step that goes on (#1467)
     if (detached) return { code: null };
     try {
@@ -692,6 +734,7 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
   };
 
   const follow = async (): Promise<StepOutcome> => {
+    lookBeat();
     // a step that went on through a restart is running already: no `exec`
     if (!o.attached) {
       const started = await ask({ op: "exec", ...base, ...inBox }, wait.signal);
@@ -703,6 +746,7 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
     let statusAt = heardAt;
     while (!halted) {
       const s = await lookStep();
+      lookBeat();
       let now = Date.now();
       if (s === "lost") return finish(undefined, true);
       if (s) {
@@ -736,15 +780,27 @@ export function followContainerStep(c: StepContainer, id: string, o: { attached?
       wait.abort();
     },
     done,
-    async result(relayCode) {
+    async result(relayCode, signal) {
       if (relayCode === 0) {
         const o = await done;
         return o.failed ? { code: RELAY_FAILED, failed: o.failed } : o;
       }
+      lookBeat();
+      // A container the service reports gone or out of memory explains its own end. "lost" (or no reason) is what a silent service or a
+      // cancel that finished during the relay's wait leaves: the heartbeat decides then, as the relay's own forced failure did (#1572).
+      const selfExplained = endedWhy !== undefined && endedWhy !== "lost";
+      // a GitHub container is not compared
+      const stale = relayCode === RELAY_FAILED && !selfExplained && !c.github && !detached && Date.now() - beatAt >= (c.pollMs?.stale ?? HEARTBEAT_STALE_MS);
       stop();
       halted = true;
       wait.abort();
-      return { code: relayCode };
+      if (!stale) return { code: relayCode };
+      try {
+        const sharing = await sharingStopped({ client: c.client, runId: c.runId, sampleMs: c.pollMs?.sample, signal });
+        return { code: relayCode, ...(sharing ? { sharing: true as const } : {}) };
+      } catch {
+        return { code: relayCode };
+      }
     },
   };
 }

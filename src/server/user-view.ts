@@ -82,6 +82,8 @@ export interface UserRun {
   canAnswer?: true;
   /** Present only while the run is running and its test runs are paused by the load governor: since when (ISO time). */
   paused?: { since: string };
+  /** Present only while a step waits for a place on a local model (#1584): since when (ISO time). No model or provider. */
+  modelWait?: { since: string };
   /** What was decided about the skills of the plan, when some could not be used: the sentences the run itself wrote, no paths. */
   /** The skills of the run for its page: built by `runSkillView` with `admin: false`. */
   skillView?: RunSkillView;
@@ -273,6 +275,7 @@ export function userRun(s: RunSummary & { next?: NextStep; superseded?: boolean;
     ...(s.outputs && Object.keys(s.outputs).length ? { outputs: s.outputs } : {}),
     ...(s.canAnswer ? { canAnswer: true as const } : {}),
     ...(typeof s.paused?.since === "string" ? { paused: { since: s.paused.since } } : {}),
+    ...(typeof s.modelWait?.since === "string" ? { modelWait: { since: s.modelWait.since } } : {}),
     ...(userSkills(s) ? { skills: userSkills(s) } : {}),
     ...(s.skillView ? { skillView: s.skillView } : {}),
     ...(userPlanPoints(s) ? { planPoints: userPlanPoints(s) } : {}),

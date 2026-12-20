@@ -105,7 +105,9 @@ describe("accounts and administration", () => {
     expect(blocked.out).toMatch(/^status: +blocked$/m);
     expect(blocked.out).toMatch(/^cancelled: /m);
     expect(cmd("users", "block").help).toContain("e-mail");
-    expect(cmd("users", "ai-account").flags!.claude!.help).toContain("name");
+    expect(cmd("users", "ai-account").flags!.claude!.help).toContain("name:");
+    expect(cmd("users", "ai-account").flags!.codex!.help).toContain("name:");
+    expect(cmd("admin", "ai-account-remove").help).toContain("name:");
     expect(parseCmd(cmd("users", "block"), ["u1", "--stop-work"]).call).toEqual({ method: "POST", path: "users/u1/block", body: { stopWork: true } });
     expect((await scf(["users", "unblock", ann])).out).toMatch(/^status: +active$/m);
     expect((await scf(["users", "unlock", ann])).out).toMatch(/^email: +ann@example\.com$/m);

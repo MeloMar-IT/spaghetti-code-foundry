@@ -1,8 +1,9 @@
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { STEP_RETRY_WAIT_MS, STEP_TRIES, runWithTries } from "../src/self-update-step-tries.js";
-import { mergeInPlace, rollBack, startGuard, type GitRun, type StepResult } from "../src/self-update-state.js";
+import { gitErrorLine, loadUpdateState, mergeInPlace, rollBack, startGuard, type GitRun, type StepResult } from "../src/self-update-state.js";
 import { V1, STEPS, fixture, git, installV2, removeFixtures, updater } from "./helpers/self-update.js";
 
 const FAIL: StepResult = { ok: false, output: "no" };
@@ -133,6 +134,33 @@ describe("runWithTries", () => {
   });
 });
 
+describe("gitErrorLine", () => {
+  it("joins the lines and removes colour codes and control characters", () => {
+    expect(gitErrorLine("\u001b[31mfatal: no\u001b[0m\n\n  second\tline\u0007  \r\n")).toBe("fatal: no / second line");
+  });
+
+  it("masks credentials in URLs and token-looking strings", () => {
+    const token = `ghp_${"x".repeat(12)}`;
+    const line = gitErrorLine(`fatal: https://user:fake-password@example.invalid/repo refused ${token}`);
+    expect(line).toBe("fatal: https://***@example.invalid/repo refused <token>");
+  });
+
+  it("cuts to 200 characters, after masking", () => {
+    expect(gitErrorLine("a".repeat(1000))).toHaveLength(200);
+    const line = gitErrorLine(`${"a ".repeat(96)}ghp_${"x".repeat(20)}`);
+    expect(line.length).toBeLessThanOrEqual(200);
+    expect(line).not.toContain("ghp_");
+    expect(line).not.toContain("xx");
+    const redacted = gitErrorLine(`${"a".repeat(195)} hidden-value`, (t) => t.replaceAll("hidden-value", "***"));
+    expect(redacted).not.toContain("hidd");
+  });
+
+  it("says so when there is no text or the redactor fails", () => {
+    expect(gitErrorLine(" \n ")).toBe("no error text");
+    expect(gitErrorLine("fatal: no", () => { throw new Error("broken"); })).toBe("the output is not shown");
+  });
+});
+
 describe("self-update steps are tried again", () => {
   // one checkout for the real-chain merge case; the build case below makes its own
   let real: ReturnType<typeof fixture>;
@@ -179,6 +207,27 @@ describe("self-update steps are tried again", () => {
     expect(logs).toContain(`self-update: the merge of ${v2.slice(0, 7)}: try 2 of 3`);
     expect(t.exits.length).toBe(1);
   });
+
+  it("logs and records git's error when the in-place merge fails for good (real checkout)", async () => {
+    const f = fixture();
+    const lock = join(f.install, ".git", "index.lock");
+    f.publish({ "app.txt": "v2\n" });
+    const t: ReturnType<typeof updater> = updater(f, {
+      busyChanged: () => { if (t.u.busy()) writeFileSync(lock, ""); },
+      // the lock stays for all 3 tries of the merge, and is gone for the go-back
+      log: (m) => { t.logs.push(m); if (m.includes("failed (try 3 of 3)")) rmSync(lock, { force: true }); },
+    });
+    try {
+      t.idle = false;
+      await t.u.tick(true);
+      t.idle = true;
+      await t.u.tick(true);
+    } finally {
+      rmSync(lock, { force: true });
+    }
+    expect(t.logs.join("\n")).toContain("git merge --ff-only failed:");
+    expect(f.state().failed?.lines?.join("\n")).toContain("git merge --ff-only failed:");
+  });
 });
 
 describe("the in-place merge is tried again (fake git)", () => {
@@ -187,8 +236,8 @@ describe("the in-place merge is tried again (fake git)", () => {
   const OTHER = "d".repeat(40);
 
   // Scripted git: `merges` gives the result of each merge call in order; a successful merge moves HEAD to NEW.
-  function fakeGit(merges: StepResult[], probeFails = 0) {
-    const st = { head: FROM, merges: 0, probeFails };
+  function fakeGit(merges: StepResult[], probeFails = 0, statusFails = 0) {
+    const st = { head: FROM, merges: 0, probeFails, statusFails };
     const run: GitRun = async (_dir, args) => {
       if (args[0] === "rev-parse" && st.probeFails > 0) {
         st.probeFails--;
@@ -196,6 +245,10 @@ describe("the in-place merge is tried again (fake git)", () => {
       }
       if (args[0] === "rev-parse") return { ok: true, out: st.head };
       if (args[0] === "symbolic-ref") return { ok: true, out: "main" };
+      if (args[0] === "--no-optional-locks" && st.statusFails > 0) {
+        st.statusFails--;
+        return { ok: false, out: "fatal: bad index file" };
+      }
       if (args[0] === "--no-optional-locks") return { ok: true, out: "" };
       if (args[0] === "merge") {
         const r = merges[Math.min(st.merges++, merges.length - 1)] as StepResult;
@@ -230,7 +283,7 @@ describe("the in-place merge is tried again (fake git)", () => {
     expect(r.moved).toBe(false);
     expect(st.merges).toBe(3);
     expect(r.logs).toContain("failed (try 3 of 3); no more tries");
-    expect(r.output).toBe("no");
+    expect(r.output).toBe("git merge --ff-only failed: no");
   });
 
   it("makes no try when the checkout changed before a retry", async () => {
@@ -258,7 +311,15 @@ describe("the in-place merge is tried again (fake git)", () => {
     expect(r.moved).toBe(false);
     expect(st.merges).toBe(0);
     expect(r.logs).toContain("failed (try 3 of 3); no more tries");
-    expect(r.output).toBe("git could not read the checkout");
+    expect(r.output).toBe("git rev-parse HEAD failed: fatal: unable to read the index");
+  });
+
+  it("names a failed status check", async () => {
+    const { st, run } = fakeGit([PASS], 0, 99);
+    const r = await merge(run);
+    expect(r.output).toBe("git status --porcelain failed: fatal: bad index file");
+    expect(r.moved).toBe(false);
+    expect(st.merges).toBe(0);
   });
 
   it("starts no second try after a stop", async () => {
@@ -342,12 +403,12 @@ describe("self-update going back is tried again", () => {
   });
 
   const lockOf = () => join(f.install, ".git", "index.lock");
-  const resetCase = async (onLog: (m: string) => void, stopped?: () => boolean) => {
+  const resetCase = async (onLog: (m: string) => void, stopped?: () => boolean, lines?: string[]) => {
     const { from, to } = twoCommits();
     const logs: string[] = [];
     writeFileSync(lockOf(), "");
     try {
-      const ok = await rollBack({ why: "apply", pending: { from, to, phase: "apply" }, log: (m) => { logs.push(m); onLog(m); }, dir: f.install, file: f.file, steps: STEPS, stepRetryWaitMs: 0, stopped });
+      const ok = await rollBack({ why: "apply", pending: { from, to, phase: "apply" }, log: (m) => { logs.push(m); onLog(m); }, dir: f.install, file: f.file, steps: STEPS, stepRetryWaitMs: 0, stopped, lines });
       return { ok, from, to, logs: logs.join("\n") };
     } finally {
       rmSync(lockOf(), { force: true });
@@ -364,12 +425,17 @@ describe("self-update going back is tried again", () => {
   });
 
   it("stops trying the reset after 3 tries", async () => {
-    const { ok, to, logs } = await resetCase(() => {});
+    const { ok, to, logs } = await resetCase(() => {}, undefined, ["the cause"]);
     expect(ok).toBe(false);
     expect(git(f.install, "rev-parse", "HEAD")).toBe(to);
     expect(logs).toContain("failed (try 3 of 3); no more tries");
-    expect(logs).toContain("git could not reset the checkout");
+    expect(logs).toContain("git could not reset the checkout: git reset --hard failed:");
+    expect(logs).toContain("index.lock");
     expect(f.state().failed).toMatchObject({ commit: to, backOk: false });
+    const [cause, reset] = f.state().failed?.lines ?? [];
+    expect(cause).toBe("the cause");
+    expect(reset).toMatch(/^git could not reset the checkout: git reset --hard failed: .*'…\/\.git\/index\.lock'/);
+    expect(logs).not.toContain(f.install); // the folder of the checkout is not named
   });
 
   it("a stop after the first failed reset starts no second try", async () => {
@@ -408,5 +474,71 @@ describe("self-update going back is tried again", () => {
     expect(await guard.rollBack("timeout", { from, to, phase: "apply" }, () => true)).toBe(false);
     expect(logs.join("\n")).not.toContain("try 2 of 3");
     expect(f.state().pending?.phase).toBe("apply");
+  });
+});
+
+describe("the reset's detail (fake git, no commits)", () => {
+  const FROM = "a".repeat(40);
+  const TO = "b".repeat(40);
+  let dir = "";
+  let file = "";
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "scf-reset-detail-"));
+    file = join(dir, "self-update.json");
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  // Git as a script: HEAD is `to` on main with a clean tree, `reset` fails with `resetOut`. `head` answers each rev-parse call.
+  function fakeGit(resetOut: string, head: (n: number) => { ok: boolean; out: string } = () => ({ ok: true, out: TO })) {
+    const calls: string[] = [];
+    let revs = 0;
+    const run: GitRun = async (_dir, args) => {
+      calls.push(args[0] ?? "");
+      if (args[0] === "rev-parse") return head(++revs);
+      if (args[0] === "symbolic-ref") return { ok: true, out: "main" };
+      if (args[0] === "--no-optional-locks") return { ok: true, out: "" };
+      if (args[0] === "reset") return { ok: false, out: resetOut };
+      throw new Error(`unexpected git call: ${args.join(" ")}`);
+    };
+    return { run, calls };
+  }
+
+  async function reset(run: GitRun, lines?: string[], redact?: (text: string) => string) {
+    const logs: string[] = [];
+    const ok = await rollBack({ why: "apply", pending: { from: FROM, to: TO, phase: "apply" }, log: (m) => logs.push(m), dir, file, steps: [], stepRetryWaitMs: 0, run, lines, redact });
+    const state = loadUpdateState(file).state;
+    return { ok, logs: logs.join("\n"), failed: state.failed, pending: state.pending };
+  }
+
+  it("keeps 5 lines in the record: the last 4 causes and the reset line", async () => {
+    const { run } = fakeGit("fatal: no");
+    const { failed } = await reset(run, ["one", "two", "three", "four", "five"]);
+    expect(failed?.lines).toHaveLength(5);
+    expect(failed?.lines?.slice(0, 4)).toEqual(["two", "three", "four", "five"]);
+    expect(failed?.lines?.[4]).toBe("git could not reset the checkout: git reset --hard failed: fatal: no");
+  });
+
+  it("redacts git's error before it is logged or stored", async () => {
+    const { run } = fakeGit("fatal: cannot use hidden-part here");
+    const { logs, failed } = await reset(run, undefined, (t) => t.replaceAll("hidden-part", "***"));
+    expect(logs).toContain("git could not reset the checkout: git reset --hard failed: fatal: cannot use *** here");
+    expect(logs).not.toContain("hidden-part");
+    expect(failed?.lines?.join("\n")).not.toContain("hidden-part");
+  });
+
+  it("names the last unreadable check, keeps the record, and no reset runs", async () => {
+    // the first rev-parse finds HEAD on `to`; every check of the three tries then fails
+    const { run, calls } = fakeGit("unused", (n) => (n === 1 ? { ok: true, out: TO } : { ok: false, out: `fatal: broken ${n}` }));
+    const { ok, logs, failed, pending } = await reset(run);
+    // the tries make the rev-parse calls 2, 3 and 4; the third try reports "broken 4"
+    const line = "the checkout could not be read, so going back is left for the next start: git rev-parse HEAD failed: fatal: broken 4";
+    expect(ok).toBe(false);
+    expect(logs).toContain(line);
+    expect(logs).not.toContain("the checkout changed");
+    expect(pending).toMatchObject({ from: FROM, to: TO, phase: "apply" });
+    expect(failed).toBeUndefined();
+    expect(calls).not.toContain("reset");
   });
 });

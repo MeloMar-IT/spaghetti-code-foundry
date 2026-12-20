@@ -2,11 +2,12 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "no
 import { inGithubContainer, safeGitEnv } from "../containers/github-box.js";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
+import type { HealingProblem } from "../monitor/healing.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
 import { deliveryAfterStep, deliveryKeyEnv } from "../delivery/write.js";
-import { heavySteps } from "../containers/heavy-steps.js";
+import { heavySteps, markPlaceWait, withHeavySlot } from "../containers/heavy-steps.js";
 import { recordWorkspace } from "../containers/workspace-record.js";
 import { factoryHome } from "../home.js";
 import { loadFlow } from "../flow/load.js";
@@ -15,6 +16,7 @@ import { refusedCommandReason } from "../agents/command-allow.js";
 import type { CommandRefusal } from "../steps/claude.js";
 import { runAgentStep } from "../agents/run.js";
 import type { Target } from "../agents/targets.js";
+import type { DependencyFolder } from "../containers/deps-volume.js";
 import { containerStepRefusal, runsTests, withTestLimits, type StepContainer } from "../containers/run-steps.js";
 import type { ProcessMeter } from "../steps/process.js";
 import { runShell } from "../steps/shell.js";
@@ -30,8 +32,8 @@ import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord }
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
 import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, autonomyRefuses, type AutonomyAction } from "../governance/autonomy.js";
-import { lockRoot } from "./running.js";
-import { sonarStepEnv } from "./sonar-step.js";
+import { lockRoot, type RestartPauseIntent } from "./running.js";
+import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
 import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
@@ -89,6 +91,10 @@ export interface LoopResult {
   failedStep?: StepIdentity;
   /** The loop ended at a step whose test environment could not be used (see StepRecord.envFailed). */
   envFailed?: boolean;
+  /** The problem that stopped or ended the loop, for the run's healing record (#1568). Absent: a planned stop, or no problem. */
+  problem?: HealingProblem;
+  /** The loop ended for a waiting restart before a step (#1588): a planned pause, not a failure. */
+  paused?: boolean;
 }
 
 export interface Engine {
@@ -117,6 +123,10 @@ export interface Engine {
   signal?: AbortSignal;
   /** Asked before each top-level step: a non-empty answer stops the run there with that reason (the step runs on resume). */
   stopBefore?: (stepId: string) => string | undefined;
+  /** Called after `stopBefore` answered RESTART_PAUSE and run.json is saved: queues the resume. False: not saved, do not pause. */
+  savePause?: (intent: RestartPauseIntent) => boolean;
+  /** Called when the pause was queued but run.json could not be written: takes the queued pause back. False: it is still queued. */
+  dropPause?: () => boolean;
   /**
    * The spending limit of the issue and the plugin checks (#786), asked before every step, also those inside a parallel step
    * and a sub-flow. A string stops the run there with that reason.
@@ -124,6 +134,8 @@ export interface Engine {
   stepGate?: (step: Pick<Step, "id" | "type">, scope: Scope, visit: number) => Promise<string | undefined>;
   /** A stop inside a parallel step or a sub-flow: the loop above ends the run with this reason and does not follow `on_failure`. */
   nestedStop?: string;
+  /** The problem behind `nestedStop`, when it is one (#1568). */
+  nestedProblem?: HealingProblem;
   /** The plugin check lines that were written for this run start already (an allow is logged once). */
   pluginSeen?: Set<string>;
   /** Set once a budget is used up and a free fallback exists: all agent steps run there. */
@@ -153,8 +165,20 @@ export interface Engine {
   deliverySettings?: () => Config["delivery"];
   /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
   container?: StepContainer;
+  /** #1573: makes a new run container with these folders as volumes, and puts it in `container`. */
+  replaceContainer?: (folders: DependencyFolder[]) => Promise<void>;
+  /** #1573: how many `parallel` steps run now: the container is never replaced then. */
+  parallel?: number;
+  /** #1573: what this process already tried or said about dependency folders. */
+  depsSeen?: Set<string>;
+  /** #1573: the dependencies could not be installed again: each loop up to the top one fails the run with this reason. */
+  depsFailed?: string;
   /** The top-level claude or shell step that runs now and may go on in the run container through a restart of the server (#1467). */
   keptStepId?: string;
+  /** #1618: the step that went on through a restart and could not be picked up: its container and record stay. */
+  keptUncollected?: string;
+  /** The provider whose local-model place the running try holds (#1584), so a restart can keep it for the step. */
+  heldPlace?: string;
 }
 
 export interface ApprovalDecision {
@@ -163,7 +187,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -172,6 +196,8 @@ export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode"
   refusals?: CommandRefusal[];
   /** The allow rules the session was given. Not stored. */
   allowRules?: string[];
+  /** Docker's file sharing stopped (#1572): a retry waits for Docker. Not stored. */
+  dockerSharing?: boolean;
 };
 
 /** Position (1-based) of each step's latest record in the run history, for the steps of `scope` (keys without the scope prefix). */
@@ -291,6 +317,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
     codex_home: res.codexHome ?? "",
     agent: res.agent ?? "",
     skills_digest: res.skills?.digest ?? "",
+    switched: res.switched ? "yes" : "",
     visit,
   };
   if (!scope.prefix) {
@@ -560,8 +587,24 @@ async function runParallel<T>(branches: (() => Promise<T>)[], oneByOne: boolean)
   return out;
 }
 
-/** Execute a claude, shell, parallel or flow step (approvals are handled by the loop). */
-export async function executeStep(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter): Promise<StepResult> {
+const heavyLimit = (engine: Engine) => ({ slots: heavySteps, limit: engine.config.containers.heavy_steps });
+
+/** The built-in steps that only wait for the merge turn (#1590). */
+const TURN_WAITS: ReadonlySet<string> = new Set(["wait_develop", "wait_back"]);
+
+/**
+ * A step that only waits for the merge turn takes no place for heavy steps: the run that holds the turn may need that very
+ * place to test and push, and neither would ever go on.
+ */
+export function waitsForTurn(step: Pick<Step, "id">, scope: Pick<Scope, "depth" | "flow">): boolean {
+  return scope.depth === 0 && scope.flow.name === "issue-gitflow" && TURN_WAITS.has(step.id);
+}
+
+/**
+ * Execute a claude, shell, parallel or flow step (approvals are handled by the loop). `placed`: the step already holds its
+ * place for heavy steps (only this function passes it).
+ */
+export async function executeStep(step: Step, scope: Scope, engine: Engine, logFile: string, meter?: ProcessMeter, placed = false): Promise<StepResult> {
   const d = scope.flow.defaults;
   const timeoutSec = step.timeout_sec ?? d.timeout_sec;
   const timeoutMs = timeoutSec ? timeoutSec * 1000 : undefined;
@@ -573,7 +616,28 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       return runAgentStep(step, scope, engine, logFile, timeoutMs, meter);
 
     case "shell": {
-      if (step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
+      // First, before this step takes a place for heavy steps: the helper is a step of its own that needs one too.
+      if (!placed && step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
+      // The App's token lives one hour from when it is made: a step that gets one waits for its place for heavy steps first.
+      if (!placed && engine.container && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
+        // While it waits, the run is not held by a restart (safe-restart reads isPlaceWaiting); once the place is granted the step is held again.
+        const runId = engine.summary.runId;
+        const cancelled = (): StepResult => ({ ok: false, output: "", error: "cancelled" });
+        markPlaceWait(runId, true);
+        try {
+          return await withHeavySlot(
+            heavyLimit(engine),
+            { logFile, signal: engine.signal },
+            () => {
+              markPlaceWait(runId, false);
+              return executeStep(step, scope, engine, logFile, meter, true);
+            },
+            cancelled,
+          );
+        } finally {
+          markPlaceWait(runId, false);
+        }
+      }
       // a step with its own Docker image needs the host's Docker, which a run container does not have: it fails at once
       const own = containerStepRefusal({ type: step.type, sandbox: step.sandbox }, shellImage(scope, engine), Boolean(engine.container));
       if (own) return { ok: false, output: own, error: own };
@@ -625,6 +689,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // The SonarQube grant (#1224): only the step sonar_scan of the unchanged built-in release-daily, at the top level.
       const sonar = await sonarStepEnv(step, scope.depth, scope.flow, engine.summary, engine.config, engine.log);
       if (sonar) Object.assign(env, sonar);
+      // The release hold (#1536): the built-in step sonar_draft gets the switch and the scan records as a file of the run folder.
+      const hold = sonarHoldBefore(step, scope.depth, scope.flow, engine.summary, engine.config, engine.summary.runDir, engine.log);
       // The GitHub App: a new token limited to this repository, for this step only (never stored).
       let tokenAccess = access?.kind === "token" ? access : undefined;
       let appExpires: number | undefined;
@@ -739,7 +805,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           signal: engine.signal,
           dockerImage: step.sandbox ? image : undefined,
           container: engine.container,
-          heavy: engine.container ? { slots: heavySteps, limit: engine.config.containers.heavy_steps } : undefined,
+          heavy: engine.container && !placed && !waitsForTurn(step, scope) ? heavyLimit(engine) : undefined,
           dockerEnv,
           dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
@@ -803,7 +869,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const spent = shellStepCost(r.output);
       // only a command that ended with a failure code: a time limit or a cancel keeps its own reason
       const noEnv = !r.ok && r.error?.startsWith("exit code") ? readEnvStop(envStop) : undefined;
-      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error,exitCode: r.exitCode, ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
+      if (hold && r.ok) sonarHoldAfter(hold, engine.summary.runDir, engine.log);
+      return { ok: r.ok, output: r.output, ...(noEnv ? { envFailed: true } : {}), error: noEnv ?? r.error, exitCode: r.exitCode, ...(r.dockerSharing ? { dockerSharing: true } : {}), ...(spent > 0 ? { costUsd: spent } : {}), ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
     }
 
     case "parallel": {
@@ -812,6 +879,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // A team's steps on Linux run one after another: what a sandboxed step makes of the server's files is only removed when
       // that step ends (held-run.ts), so no other step of the run may work meanwhile.
       const oneByOne = process.platform === "linux" && !engine.container && heldWorkspace(engine.summary.workspace);
+      engine.parallel = (engine.parallel ?? 0) + 1;
       const results = await runParallel(
         step.steps.map((id) => async () => {
           const sub = byId.get(id)!;
@@ -846,11 +914,16 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           if (engine.container && sub.type !== "approval") await recordWorkspace(engine, scope.prefix + id);
           res = { ...res, ok: rec.ok, error: rec.error, held: rec.held, limited: rec.limited };
           // a step that still needs a refused command stops the run, not only this branch
-          if (res.refusedCommand) engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);
+          if (res.refusedCommand) {
+            if (engine.nestedStop === undefined) engine.nestedProblem = { cause: "refused-command", step: scope.prefix + sub.id };
+            engine.nestedStop ??= res.error ?? refusedCommandReason(sub.id, res.refusedCommand);
+          }
           return { id, res };
         }),
         oneByOne,
-      );
+      ).finally(() => {
+        engine.parallel = (engine.parallel ?? 1) - 1;
+      });
       const failed = results.filter((r) => !r.res.ok).map((r) => r.id);
       // A hold needs a person at this step; inside a parallel step it cannot be kept, so the run ends here (on_failure is not followed).
       if (results.some((r) => r.res.held)) {

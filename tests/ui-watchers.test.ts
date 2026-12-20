@@ -1053,6 +1053,70 @@ describe("the preview before a save (#1309)", () => {
     }
   });
 
+  /** `run` with the time limits in hand: `expire()` passes the latest one. A save answers nothing until then. */
+  const withLimits = async (run: (expire: () => Promise<void>) => Promise<void>) => {
+    const limits: AbortController[] = [];
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const c = new AbortController();
+      limits.push(c);
+      return c.signal;
+    });
+    saveReply = (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+    try {
+      await run(async () => {
+        limits[limits.length - 1]!.abort(new DOMException("late", "TimeoutError"));
+        await flush();
+      });
+    } finally {
+      timeout.mockRestore();
+    }
+  };
+  const closeButton = () => walk(root()).find((e) => e.attrs["aria-label"] === "Close");
+
+  it.each([["an edit", true], ["an add", false]])("closing the dialog after a late save of %s answers true", (_name, editing) => withLimits(async (expire) => {
+    const done = form.repoWatcherDialog({ repos, flows: [], existing: editing ? stored() : null });
+    if (!editing) inputOf(root(), "Id").value = "new-one";
+    await press1("Save watcher");
+    await press1("Confirm and save");
+    await expire();
+    press(closeButton());
+    expect(await done).toBe(true);
+  }));
+
+  it("closing the dialog without a save answers undefined", async () => {
+    const done = form.repoWatcherDialog({ repos, flows: [], existing: stored() });
+    press(closeButton());
+    expect(await done).toBeUndefined();
+  });
+
+  it("the watcher page reads the watchers again when the dialog is closed after a late save", () => withLimits(async (expire) => {
+    watchers = [stored()];
+    const main = await drawDetail("w");
+    press(button(main, "Edit"));
+    await flush();
+    await press1("Save watcher");
+    await press1("Confirm and save");
+    await expire();
+    watchers = [stored({ label: "written-late" })];
+    expect(main.textContent).not.toContain("written-late");
+    press(closeButton());
+    await flush();
+    expect(main.textContent).toContain("written-late");
+  }));
+
+  it("a late add or save is marked, and a late read of a repository's watchers says so", () => withLimits(async (expire) => {
+    const { api, SAVE_LATE_TEXT } = (await import("../ui/api.js" as string)) as any;
+    for (const start of [() => api.saveRepoWatcher("r1", "w", {}, "s"), () => api.addRepoWatcher("r1", {}, "s")]) {
+      const late = expect(start()).rejects.toMatchObject({ message: SAVE_LATE_TEXT, late: true });
+      await expire();
+      await late;
+    }
+    globalThis.fetch = ((_url: string, init: { signal: AbortSignal }) => saveReply!(init.signal)) as any;
+    const read = expect(api.repoWatchers("r1")).rejects.toThrow("did not load in time");
+    await expire();
+    await read;
+  }));
+
   it("Disable shows the change first, and Cancel saves nothing", async () => {
     watchers = [stored()];
     const main = await drawDetail("w");

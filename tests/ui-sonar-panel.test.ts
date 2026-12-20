@@ -285,6 +285,17 @@ describe("the SonarQube token panel", () => {
     expect(root.textContent).not.toContain("was not removed");
   });
 
+  it("says that an unconfirmed removal may have worked", async () => {
+    answer = SET;
+    const root = sonarPanel();
+    await shown(root, "Token: set on 2026-12-10");
+    const unconfirmed = { ok: false, status: 500, statusText: "x", json: async () => ({ error: "x", removed: "unknown" }) };
+    override((key) => (key === "DELETE /api/admin/sonar/token" ? Promise.resolve(unconfirmed) : undefined));
+    await removeToken(root);
+    await shown(root, "The token may have been removed. The Keychain could not confirm it.");
+    expect(root.textContent).not.toContain("was not removed");
+  });
+
   it("keeps the plain wording for a complete 500 answer", async () => {
     const root = sonarPanel();
     await shown(root, "Token: not set");

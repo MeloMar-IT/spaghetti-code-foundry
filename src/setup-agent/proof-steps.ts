@@ -63,7 +63,7 @@ steps:
     timeout_sec: 1800
     run: |
       cmd="$(cat "{{run.dir}}/test-cmd")"
-      if [ -n "$FACTORY_VAR_TEST_CMD" ] && [ "$FACTORY_VAR_TEST_CMD" != auto ] && [ -f package.json ] && [ ! -d node_modules ]; then
+      if [ -n "$FACTORY_VAR_TEST_CMD" ] && [ "$FACTORY_VAR_TEST_CMD" != auto ] && [ -f package.json ] && [ -z "$(ls -A node_modules 2>/dev/null)" ]; then
         inst="$(node "$FACTORY_TOOLS/setup-proof.mjs" install)"
         if ! sh -c "$inst" > "{{run.dir}}/proof-install.log" 2>&1; then
           echo "PROOF: fail tests: the dependencies could not be installed in a fresh checkout. Check the lockfile and the package.json, install in a fresh clone yourself, then try again."

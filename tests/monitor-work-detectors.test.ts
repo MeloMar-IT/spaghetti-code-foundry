@@ -81,6 +81,12 @@ describe("stuck run", () => {
     expect(find("stuck-run", { active: [at(60 * MIN + 11 * MIN)] })).toHaveLength(1);
   });
 
+  it("leaves out a run whose step waits for a local model, not one that stopped waiting", () => {
+    const modelWait = { step: "build", provider: "ollama", target: "claude:ollama:q", since: ago(5 * HOUR) };
+    expect(find("stuck-run", { active: [stuck(5 * HOUR, { modelWait })] })).toEqual([]);
+    expect(find("stuck-run", { active: [stuck(5 * HOUR)] })).toHaveLength(1);
+  });
+
   it("is quiet when asleep, counts from the wake-up, and ignores runs that are not running", () => {
     const old = stuck(5 * HOUR);
     expect(find("stuck-run", { active: [old], asleep: true })).toEqual([]);
@@ -588,6 +594,29 @@ describe("restart overdue", () => {
     });
   });
 
+  describe("starts that stand still while a restart waits", () => {
+    const restart = { why: "new_version" as const, since: ago(30 * MIN) };
+    const job = (over: object = {}) => ({ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const, ...over });
+    const queue = (pending: object[] = [job()], active: object[] = []) => ({ pending, active, concurrency: 1 }) as never;
+    const stall = { restart, queue: queue(), lastStart: ago(60 * MIN) };
+
+    it("is found at the monitor-blind limit, not before", () => {
+      const f = find("restart-overdue", stall);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 30, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
+      expect(f[0]!.summary).toContain("1 job could start in 1 free slot but nothing started for 60 minutes");
+      expect(find("restart-overdue", { ...stall, lastStart: ago(59 * MIN) })).toEqual([]);
+    });
+
+    it("needs ready work, a free slot, a last start, an awake monitor and the limit", () => {
+      expect(find("restart-overdue", { ...stall, queue: queue([job()], [{ runId: "a0" }]) })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, queue: queue([job({ waitingFor: "a" }), job({ limit: "per_day" }), job({ capped: true })]) })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, lastStart: undefined })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, asleep: true })).toEqual([]);
+      expect(find("restart-overdue", { ...stall, lastStart: ago(90 * MIN), config: withConfig({ monitor_blind: { minutes: 120 } }) })).toEqual([]);
+    });
+  });
+
   it("makes the watcher-silent detector quiet while a restart waits", () => {
     const watchers = [{ cfg: WatcherSchema.parse({ id: "w", github_repo: "acme/app", every: "5m" }), status: { id: "w", lastActions: [], lastTick: ago(5 * HOUR) } }];
     const silent = ALL_DETECTORS.find((d) => d.name === "watcher-silent")!;
@@ -779,6 +808,35 @@ describe("slow step", () => {
     expect(find("slow-step", { runs: visits(1, false), history: mixed })).toEqual([]);
   });
 
+  describe("time budget per file (#1659)", () => {
+    // The figures are made up from the evidence of the issue: the usual time was about 0 min, the slowest 4 min.
+    const budgetFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "test_budget_1", type: "shell", run: "x" }]);
+    const visit = (sec: number, testRuns: object, endedMinAgo = 40) =>
+      done(0, { flowDef: budgetFlow, testRecording: 1, history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "test_budget_1", durationMs: sec * 1000, testRuns, startedAt: ago(endedMinAgo * MIN + sec * 1000) })] });
+    const usual = (sec: number, files: number) => Array.from({ length: 10 }, () => visit(sec, { alone: files }));
+    const seven = (sec: number, files: number) => Array.from({ length: 7 }, (_, i) => visit(sec, { alone: files }, 10 * (i + 1)));
+    const none = Array.from({ length: 30 }, () => visit(0.1, {}));
+
+    it("does not report a story that only changed more test files", () => {
+      expect(find("slow-step", { runs: seven(240, 5), history: buildHistory(usual(24, 1)) })).toEqual([]);
+      expect(find("slow-step", { runs: seven(240, 5), history: buildHistory([...usual(24, 1), ...none]) })).toEqual([]);
+    });
+
+    it("reports the same minutes when they are for one file", () => {
+      const f = find("slow-step", { runs: seven(240, 1), history: buildHistory(usual(24, 1)) });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|test_budget_1");
+    });
+
+    it("reports files that all got slower, up to the time limit", () => {
+      expect(find("slow-step", { runs: seven(300, 5), history: buildHistory(usual(20, 5)) })).toHaveLength(1);
+    });
+
+    it("leaves a visit under 2 minutes alone, also with one slow file among fast ones", () => {
+      expect(find("slow-step", { runs: seven(76, 5), history: buildHistory(usual(20, 5)) })).toEqual([]);
+    });
+  });
+
   it("reports the slowest visit per full test run, not the whole visit (#1441 review)", () => {
     const usual = buildHistory(Array.from({ length: 10 }, () => done(10)));
     const twoRuns = [10, 20, 30].map((end) =>
@@ -786,6 +844,30 @@ describe("slow step", () => {
     const f = find("slow-step", { runs: twoRuns, history: usual });
     expect(f).toHaveLength(1);
     expect(f[0]!.evidence.counts).toMatchObject({ usual_minutes: 10, slowest_minutes: 50 });
+  });
+
+  describe("agent step (#1592)", () => {
+    // Synthetic numbers: the real run times of the report were not available.
+    const agentFlow = flowDef([{ id: "a", type: "shell", run: "x" }, { id: "b", type: "claude", prompt: "p" }]);
+    const agentRun = (minutes: number, testRuns: object, endedMinAgo: number) =>
+      done(minutes, {
+        flowDef: agentFlow, testRecording: 1,
+        history: [rec({ id: "a", durationMs: 5 * MIN }), rec({ id: "b", type: "claude", durationMs: minutes * MIN, ...testRuns, startedAt: ago((endedMinAgo + minutes) * MIN) })],
+      });
+    const usual = buildHistory(Array.from({ length: 10 }, () => agentRun(30, { testRuns: { full: 5 } }, 40)));
+    const visits = (minutes: number, testRuns: object) => [10, 20, 30].map((end) => agentRun(minutes, testRuns, end));
+
+    it("an agent step that ran fewer full suites is not reported (implement, #1592)", () => {
+      expect(find("slow-step", { runs: visits(30, { testRuns: { full: 1 } }), history: usual })).toEqual([]);
+      expect(find("slow-step", { runs: visits(30, {}), history: usual })).toEqual([]);
+    });
+
+    it("still reports an agent step that really got slower", () => {
+      const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+    });
   });
 
   it("does not count a visit outside the window, and needs a history", () => {
@@ -1205,13 +1287,14 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
   it("the repair list has unique names, one-sentence descriptions and sources that exist", () => {
-    expect(REPAIRS).toHaveLength(21);
-    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(21);
+    expect(REPAIRS).toHaveLength(22);
+    expect(new Set(REPAIRS.map((r) => r.name)).size).toBe(22);
+    expect(REPAIRS.find((r) => r.name === "self-heal-action")).toMatchObject({ repair: "auto", where: "src/server/help-self-heal-act.ts" });
     expect(REPAIRS.find((r) => r.name === "ask-foundry-action")).toMatchObject({ repair: "auto", where: "src/server/help-alone.ts" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-clean")).toMatchObject({ repair: "auto", where: "scripts/build-flows.mjs" });
     expect(REPAIRS.find((r) => r.name === "conflict-tree-left")).toMatchObject({ repair: "ask", where: "scripts/build-flows.mjs" });
@@ -1236,8 +1319,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(40); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(40);
+    expect(info).toHaveLength(41); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(41);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

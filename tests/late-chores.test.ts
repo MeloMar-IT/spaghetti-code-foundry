@@ -87,10 +87,62 @@ describe("lateChores: queued", () => {
     expect(other.where.url).toBe("#/runs/blocker");
     const owner = waitOf({}, { limit: "budget" });
     expect(owner).toMatchObject({ who: "A time limit", until: "tomorrow" });
-    const chore = waitOf({ active: [{ runId: "a1", source: "watcher x schedule" }] });
+    const chore = waitOf({ active: [{ runId: "a1", source: "watcher x schedule" }], now: at("2026-07-02T00:01:00") });
     expect(chore.why).toContain("another schedule run is working");
     expect(chore.where.url).toBe("#/runs/a1");
     expect(waitOf({}).why).toContain("queued but was not started");
+  });
+});
+
+describe("lateChores: waiting for a working schedule run", () => {
+  const active = [{ runId: "a1", source: "watcher x schedule" }];
+  const run = (now: string, p: Record<string, unknown> = {}, o: Partial<LateChoreInput> = {}) =>
+    lateChores(input({ pending: [job(p)], active, now: at(now), ...o }));
+
+  it("is quiet for 6 hours, then listed with a link to the working run", () => {
+    expect(run("2026-07-01T19:00:00")).toEqual([]);
+    expect(run("2026-07-01T23:00:00")).toEqual([]);
+    const r = run("2026-07-01T23:01:00");
+    expect(r).toHaveLength(1);
+    expect(r[0]!.why).toContain("another schedule run is working");
+    expect(r[0]!.where.url).toBe("#/runs/a1");
+  });
+  it("counts from the queue time when that is after the slot", () => {
+    const late = { enqueuedAt: "2026-07-01T20:00:00Z" };
+    expect(run("2026-07-02T01:30:00", late)).toEqual([]);
+    expect(run("2026-07-02T02:01:00", late)).toHaveLength(1);
+  });
+  it("counts from the slot when the queue time cannot be read", () => {
+    expect(run("2026-07-01T23:00:00", { enqueuedAt: "garbage" })).toEqual([]);
+    expect(run("2026-07-01T23:01:00", { enqueuedAt: "garbage" })).toHaveLength(1);
+  });
+  it("is quiet for a lock held by a working schedule run only", () => {
+    const why = (waitingFor: string, o: Partial<LateChoreInput> = {}) => run("2026-07-01T19:00:00", { waitingFor }, o)[0]?.why ?? "";
+    expect(why("a1")).toBe("");
+    expect(run("2026-07-01T23:01:00", { waitingFor: "a1" })[0]!.why).toContain("another run it waits for");
+    expect(why("p0")).toContain("another run it waits for");
+    expect(why("a1", { active: [{ runId: "a1", source: "ui" }] })).toContain("another run it waits for");
+  });
+  it("still warns when something else holds it", () => {
+    const why = (p: Record<string, unknown>, o: Partial<LateChoreInput> = {}) => run("2026-07-01T19:00:00", p, o)[0]?.why ?? "";
+    expect(why({}, { waitsToRestart: true })).toContain("restart");
+    expect(why({}, { concurrency: 0 })).toContain("no run may start");
+    expect(why({ limit: "budget" })).toContain("owner's daily budget");
+    expect(why({ limit: "budget", waitingFor: "a1" })).toContain("owner's daily budget");
+    for (const limit of ["workspace_budget", "install_budget", "workspace", "project", "disk", "containers", "docker", "sign_in"]) {
+      expect(why({ limit }), limit).toContain("another schedule run is working");
+    }
+    expect(why({ capped: true })).toContain("another schedule run is working");
+    expect(why({ limit: "disk", waitingFor: "a1" })).toContain("another run it waits for");
+    expect(why({}, { active: [] })).toContain("queued but was not started");
+  });
+  it("still warns for a helper's cap of 0 while it waits for the working run", () => {
+    const why = (p: Record<string, unknown>) => run("2026-07-01T19:00:00", p)[0]?.why ?? "";
+    expect(why({ waitingFor: "a1", choreHeld: true })).toContain("another run it waits for");
+    expect(why({ choreHeld: true })).toContain("another schedule run is working");
+  });
+  it("does not hide a run that was never queued", () => {
+    expect(lateChores(input({ active }))[0]!.why).toContain("did not queue it");
   });
 });
 
