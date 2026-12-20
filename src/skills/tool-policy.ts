@@ -1,5 +1,4 @@
 import { AGENTS, type ClaudeStep } from "../flow/schema.js";
-import type { Agent } from "../agents/role-target.js";
 import { UNRESOLVED_LIMITS } from "./resolve-rules.js";
 import type { SkillPackage, StepSkillMode, StepSkillRole, ToolPolicy } from "./schema.js";
 
@@ -103,7 +102,7 @@ export function sessionTools(o: {
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const lead = (spec: unknown): Agent | undefined => {
+const lead = (spec: unknown): (typeof AGENTS)[number] | undefined => {
   if (typeof spec !== "string") return undefined;
   const first = spec.trim().split(":")[0]?.trim();
   return AGENTS.find((a) => a === first);
