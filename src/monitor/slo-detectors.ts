@@ -90,13 +90,15 @@ const evidenceFinalization: Detector = {
 
 type Group = { flow: string; step: string; repo: string; visits: StepVisit[] };
 
-function groupVisits(input: DetectorInput, hours: number, keep: (v: StepVisit) => boolean, byRepo: boolean): Map<string, Group> {
+/** `bySetup` also splits the groups by model and effort (`""` when a visit has none). */
+function groupVisits(input: DetectorInput, hours: number, keep: (v: StepVisit) => boolean, byRepo: boolean, bySetup = false): Map<string, Group> {
   const groups = new Map<string, Group>();
   for (const m of input.measures ?? []) {
     for (const v of m.visits) {
       if (!inWindow(v.at, input.now, hours) || !keep(v)) continue;
       const repo = byRepo ? (v.repo ?? "") : "";
-      const key = `${repo}|${v.flow}|${v.step}`;
+      const setup = bySetup ? `|${v.agent ?? ""}|${v.effort ?? ""}` : "";
+      const key = `${repo}|${v.flow}|${v.step}${setup}`;
       const g = groups.get(key) ?? { flow: v.flow, step: v.step, repo, visits: [] };
       g.visits.push(v);
       groups.set(key, g);
@@ -197,39 +199,43 @@ const MIN_ABNORMAL_VISITS = 2;
 const abnormalOutput: Detector = {
   name: "abnormal-output",
   repair: "auto",
-  description: "At least 2 visits of a step in one repository wrote far more output than is usual for that step. It may loop or have a task that is too wide.",
+  description: "At least 2 visits of a step in one repository wrote far more output than is usual for that step on the same model and effort. It may loop or have a task that is too wide.",
   slo: {
     owner: "repository owner",
-    threshold: (c) => `output above ${c.abnormal_output.factor} × the median of the step and above ${c.abnormal_output.min_tokens} tokens (median of at least ${plural(c.abnormal_output.min_samples, "visit")}), in at least ${MIN_ABNORMAL_VISITS} visits in one repository`,
+    threshold: (c) => `output above ${c.abnormal_output.factor} × the median of the step on the same model and effort and above ${c.abnormal_output.min_tokens} tokens (median of at least ${plural(c.abnormal_output.min_samples, "visit")}), in at least ${MIN_ABNORMAL_VISITS} visits in one repository`,
     window: (c) => hours(c.abnormal_output.within_hours),
     action: "Read the step's transcript for a loop or a task that is too wide, then narrow the prompt or route the step to another model.",
   },
   run(input) {
     const { factor, min_tokens, min_samples, within_hours } = input.config.abnormal_output;
-    // The median is per flow + step across all repositories; the findings are per repository.
-    const all = groupVisits(input, within_hours, (v) => v.tokensOut !== undefined, false);
+    // The median is per flow + step + model + effort across all repositories; the findings are per repository + flow + step.
+    const all = groupVisits(input, within_hours, (v) => v.tokensOut !== undefined, false, true);
     const out: FindingInput[] = [];
-    const found = new Map<string, { flow: string; step: string; repo: string; visits: StepVisit[]; median: number }>();
+    // `largest` is the biggest abnormal visit, `median` the one of its setup.
+    const found = new Map<string, { flow: string; step: string; repo: string; visits: StepVisit[]; largest: number; median: number }>();
     for (const g of all.values()) {
       if (g.visits.length < min_samples) continue;
       const mid = median(g.visits.map((v) => v.tokensOut!));
       for (const v of g.visits) {
         if (v.tokensOut! <= factor * mid || v.tokensOut! <= min_tokens) continue;
         const key = `${v.repo ?? ""}|${g.flow}|${g.step}`;
-        const f = found.get(key) ?? { flow: g.flow, step: g.step, repo: v.repo ?? "", visits: [], median: mid };
+        const f = found.get(key) ?? { flow: g.flow, step: g.step, repo: v.repo ?? "", visits: [], largest: 0, median: mid };
         f.visits.push(v);
+        if (v.tokensOut! > f.largest) {
+          f.largest = v.tokensOut!;
+          f.median = mid;
+        }
         found.set(key, f);
       }
     }
     for (const [key, f] of found) {
       if (f.visits.length < MIN_ABNORMAL_VISITS) continue;
-      const biggest = Math.max(...f.visits.map((v) => v.tokensOut!));
       out.push({
         detector: "abnormal-output",
         fingerprint: `abnormal-output|${key}`,
         severity: "minor",
-        summary: `Step ${f.step} of flow ${f.flow} had ${plural(f.visits.length, "visit")} with more than ${factor} times its usual output${f.repo ? ` in ${f.repo}` : ""}.`,
-        evidence: { counts: { visits: f.visits.length, largest_tokens: biggest, median_tokens: Math.round(f.median) }, times: latest(f.visits.map((v) => v.at)), steps: [f.step], flows: [f.flow], ...(f.repo ? { repos: [f.repo] } : {}) },
+        summary: `Step ${f.step} of flow ${f.flow} had ${plural(f.visits.length, "visit")} with more than ${factor} times its usual output on the same model and effort${f.repo ? ` in ${f.repo}` : ""}.`,
+        evidence: { counts: { visits: f.visits.length, largest_tokens: f.largest, median_tokens: Math.round(f.median) }, times: latest(f.visits.map((v) => v.at)), steps: [f.step], flows: [f.flow], ...(f.repo ? { repos: [f.repo] } : {}) },
         about: "project",
         ...(f.repo ? { repo: f.repo } : {}),
       });

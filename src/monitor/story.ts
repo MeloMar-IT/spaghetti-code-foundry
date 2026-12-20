@@ -363,7 +363,7 @@ const TEMPLATES: Record<string, Template> = {
   },
   "abnormal-output": {
     title: "A step writes far more output than usual, visit after visit",
-    happened: "At least 2 visits of a step in one repository wrote more output tokens than the monitor's limit: more than the factor times the usual (median) output of that flow and step, and more than the least tokens.",
+    happened: "At least 2 visits of a step in one repository wrote more output tokens than the monitor's limit: more than the factor times the usual (median) output of that flow and step on the same model and effort, and more than the least tokens.",
     effect: "The step uses more tokens and time than it should; it may loop or have a task that is too wide.",
     expected: "The output of the step's visits stays below the monitor's limit.",
     reproduce: ["Open the Problems page and read the step, the flow, the largest and the median tokens.", "Open the newest runs of that flow and read the transcript of the step's largest visits.", "Look for a loop, or a task or prompt that is too wide."],
