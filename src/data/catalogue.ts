@@ -230,6 +230,8 @@ const JOBS: CatalogueItem[] = [
   item("state", "*.lost", "empty marks that history of a record was lost, for the reliability targets"),
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
   item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
+  item("state", "monitor-unsent.json", "failed fixes not yet written to the monitor's logs", VERSIONED),
+  item("state", "monitor-unsent.json.broken", "a file of unsent failed fixes that could not be read"),
   item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),
   item("state", "monitor-guard.json.broken*", "a guard file that could not be read", PERSONAL),
   item("state", "monitor-alarm.json", "since when the monitor has been off or silent"),

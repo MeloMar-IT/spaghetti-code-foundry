@@ -25,11 +25,12 @@ import { loadSelfTests, type SelfTests } from "../self-tests.js";
 import { fixCommitsOf, recoverEarlierCommits, withChanged } from "./attempts.js";
 import { type Seen, decideBreaker, failedFixes, forgetSkip, isStoryRun, keepEarlier, storyKeys,withoutStoryRuns, type FixFailure } from "./breaker.js";
 import { checkFixes, fixRunsOf, type FixEvent } from "./fix.js";
+import { deliverFixFailures, outboxFile, queueFixFailures } from "./fix-outbox.js";
 import { FixRunReads } from "./fix-reads.js";
 import { findingsFile, loadFindings, readFindings, type Finding, saveFindings } from "./findings.js";
 import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, writeLog, type Loaded } from "./guard.js";
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
-import { bugStoryFixFailed, recordRepair, repairsSince } from "./repair-log.js";
+import { repairsSince } from "./repair-log.js";
 import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
 import type { Reporter, StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
@@ -451,22 +452,21 @@ export class Monitor {
     }
     // A story the self-update filed is known from here on. Last: the marks above are set on the merged objects themselves.
     if (config.report_to) findings = adoptUpdateStories(findings, update.state, config.report_to);
+    // Before the counts: a stop in between counts the same runs again, as the same events (#1641).
+    const outbox = outboxFile(file);
+    queueFixFailures(failed, outbox);
     saveFindings(findings, file);
     // A success is needed until its repair-failed finding is gone (the check above saw it); then it is dropped.
     pruneRepairSubjects(repairStateFile(), openRepairSubjects(findings));
     // Acknowledged only once saved (a failed check keeps them). A notice that came in during the check has a newer number and stays.
     for (const [r, n] of freedNow) if (this.freed.get(r) === n) this.freed.delete(r);
+    // A stop before here delivers the queued "fix failed" events at the next check.
+    for (const a of deliverFixFailures({ file: outbox, now: start, ask: isAskDetector, onLogError: guard?.onLogError })) this.act(a);
     this.applyAutoDemotions(findings, allActive, file, autoDemote);
     const githubCalls = await checkIncidents({
       now: start, briefs, load: (dir) => this.d.scheduler.get(dir), update, findings, sources: this.d.incidents ?? {},
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),
     });
-    for (const x of failed) {
-      writeLog({ event: "fix-failed", detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count }, { now: start, onError: guard?.onLogError });
-      this.act(describeEntry({ event: "fix-failed", detector: x.finding.detector, issue: x.issue, count: x.count }));
-      // A finding that asks first never shows in the daily digest.
-      if (!isAskDetector(x.finding.detector)) recordRepair(bugStoryFixFailed({ detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.repo, issue: x.issue, count: x.count, at: x.finding.fixFailed?.at }));
-    }
     for (const x of fixEvents) {
       const entry = { event: x.event, detector: x.finding.detector, fingerprint: x.finding.fingerprint, repo: x.finding.report?.repo, issue: x.issue, ...(x.reason ? { reason: x.reason } : {}), ...(x.count !== undefined ? { count: x.count } : {}) };
       writeLog(entry, { now: start, onError: guard?.onLogError });

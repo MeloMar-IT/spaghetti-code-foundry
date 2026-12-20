@@ -8,7 +8,7 @@ import { loadFindings } from "../src/monitor/findings.js";
 import type { Names } from "../src/monitor/clean.js";
 import {
   currentState, describeEntry, guardFile, loadGuard, logFile, logLine, lockDir, HARD_LOG_BYTES, MAX_LINE_BYTES, MAX_LOG_BYTES, olderLogFile, saveGuard, storiesState,
-  breakerNow, openBreaker, storiesVerdict, switchStories, withMonitorLock, writeLog, type LogEntry, type Verdict,
+  breakerNow, openBreaker, storiesVerdict, switchStories, wasLogged, withMonitorLock, writeLog,type LogEntry, type Verdict,
 } from "../src/monitor/guard.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
@@ -306,6 +306,23 @@ describe("the log", () => {
     writeFileSync(join(home, "plain"), "x");
     writeLog({ event: "on" }, { file: join(home, "plain", "log.jsonl"), onError: (m) => errors.push(m) });
     expect(errors.length).toBeGreaterThan(0);
+  });
+
+  it("wasLogged finds an event by its id in either file, past a broken line", () => {
+    expect(wasLogged("fix-failed", "0123456789abcdef")).toBe(false);
+    writeFileSync(olderLogFile(), '{"id":"0123456789abcdef"\n' + logLine({ event: "fix-failed", id: "0123456789abcdef" }, new Date()) + "\n");
+    expect(wasLogged("fix-failed", "0123456789abcdef")).toBe(true);
+    expect(wasLogged("fixed", "0123456789abcdef")).toBe(false);
+    expect(wasLogged("fix-failed", "fedcba9876543210")).toBe(false);
+  });
+
+  it("a line after a cut one stays readable", () => {
+    writeFileSync(logFile(), '{"at":"cut');
+    writeLog({ event: "on" });
+    writeLog({ event: "off" });
+    const lines = readFileSync(logFile(), "utf8").split("\n");
+    expect(lines.slice(1, 3).map((l) => (JSON.parse(l) as { event: string }).event)).toEqual(["on", "off"]);
+    expect(lines).toHaveLength(4);
   });
 
   it("describes entries in plain words", () => {
