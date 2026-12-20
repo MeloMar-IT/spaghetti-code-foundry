@@ -83,6 +83,22 @@ describe("FixRunReads", () => {
     expect(lines[0]).toContain("no such run");
   });
 
+  it("lastTry gives the time of the last failed read, 0 when never read or after a read that worked", () => {
+    const { reads } = setup();
+    expect(reads.lastTry("r1")).toBe(0);
+    reads.load("r1", broken, T);
+    expect(reads.lastTry("r1")).toBe(T);
+    reads.load("r1", broken, T + 5);
+    expect(reads.lastTry("r1")).toBe(T + 5);
+    reads.load("r1", broken, T + 6);
+    reads.load("r1", broken, T + COOL + 6);
+    expect(reads.lastTry("r1")).toBe(T + COOL + 6);
+    reads.load("r1", withCommit, T + 2 * COOL + 6);
+    expect(reads.lastTry("r1")).toBe(0);
+    reads.load("r2", noCommit, T);
+    expect(reads.lastTry("r2")).toBe(0);
+  });
+
   it("takes its own number of tries and cooldown", () => {
     const { reads } = setup(2, 1000);
     reads.load("r1", broken, T);
