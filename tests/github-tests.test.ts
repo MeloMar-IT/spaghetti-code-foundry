@@ -161,6 +161,26 @@ describe("scripts/github-tests.mjs", () => {
     expect(f.calls).toEqual(["npm test"]);
   });
 
+  it.each([
+    ["passed", "darwin", 0, [`npx vitest run ${MAC_TESTS.join(" ")}`]],
+    ["passed", "linux", 0, []],
+    ["failed", "darwin", 1, []],
+    ["none", "darwin", 0, ["npm test"]],
+    ["another commit", "darwin", 0, ["npm test"]],
+    ["no file", "darwin", 0, ["npm test"]],
+  ])("takes a handed-over answer (%s, %s) without a push", async (status, platform, code, here) => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const file = join(mkdtempSync(join(tmpdir(), "gh-given-")), "github-tests.json");
+    const sha = status === "another commit" ? "0000" : "abcdef0123456789";
+    if (status !== "no file") writeFileSync(file, JSON.stringify({ sha, status: status === "another commit" ? "passed" : status, report: "FAIL the report" }));
+    const f = fake();
+    expect(await f.go({ GITHUB_TESTS_RESULT: file }, platform)).toBe(code);
+    expect(f.here()).toEqual(here);
+    expect(f.calls.filter((c) => c.startsWith("git push") || c.startsWith("gh "))).toEqual([]);
+    expect(log.mock.calls.flat().includes("FAIL the report")).toBe(status === "failed");
+    if (here.length && here[0]!.startsWith("npx")) expect(f.localEnv()).not.toHaveProperty("GITHUB_TESTS_RESULT");
+  });
+
   it("takes a test slot for the tests here only when the flow took none", () => {
     const data = mkdtempSync(join(tmpdir(), "gh-data-"));
     const runDir = join(data, "runs", "r1");

@@ -4500,6 +4500,8 @@ write("release-daily", {
     "                                   no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end",
     "                                   full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
+    "                                   (github_tests: a trusted step sends the commit to GitHub first; a pass or a failure there counts and the",
+    "                                   full tests do not run here; scripts/github-tests.mjs as the test command still runs the macOS-only tests)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
     "                                   → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)",
@@ -4520,7 +4522,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes" },
   steps: [
     clone,
     SONAR_SKILL_PENDING,
@@ -4561,7 +4563,12 @@ write("release-daily", {
       id: "verify",
       type: "shell",      description: "Full tests and build on develop",
       timeout_sec: 90000, // the engine backstop: two slot waits of 6 h (tests, slow tests) + 12 h largest limit + 1 h; the real limit is verify_timeout_min
+      // The engine's trusted helper sends the commit to GitHub before this step; this step only reads the answer.
+      // Its text names GITHUB_TESTS_RESULT, so the helper also answers for a test command that names github-tests.
+      github_tests: true,
       run: [
+        // Set only below, from the answer file of this commit.
+        'unset GITHUB_TESTS_RESULT',
         // The full tests never run without a test slot (strict): the other test runs count them, and the load governor's
         // limit on test runs holds for them too. They wait up to 90 minutes; with no slot then, the check is postponed to the
         // next daily run. A wait that is set stays. The wait does not count against the time limit. test_slots 0 would skip
@@ -4602,9 +4609,30 @@ write("release-daily", {
         'fi',
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
         'timed=""; bnote=""; used=0; t0=$(date +%s)',
+        // gh_used: GitHub's answer counts for this commit (no record is written then). gh_local: the test command runs here.
+        'gh_used=""; gh_local=yes; gh_code=2; gh_out=""; gh_here=""',
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
         MARK_REUSED,
         'else',
+        // Tests on GitHub: only on a clean tree and with github_tests on, so a file left from earlier in the run does not count.
+        // Every line of the report is printed with a prefix, so none of them can route or be read by a later step. A long report
+        // shows the failed jobs (its start) and the end of the log.
+        '  if [ -n "$sha0" ]; then case "$FACTORY_VAR_GITHUB_TESTS" in [Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) ;; *)',
+        '    gh_raw=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}"); gh_code=$?',
+        '    case "$gh_code" in 0|1) gh_used=yes ;; *) gh_code=2 ;; esac',
+        '    if [ -n "$gh_raw" ]; then',
+        '      gh_out=$(printf \'%s\\n\' "$gh_raw" | sed \'s/^/  | /\')',
+        '      if [ "$(printf \'%s\\n\' "$gh_out" | wc -l)" -gt 40 ]; then gh_short=$(printf \'%s\\n\' "$gh_out" | head -n 8; echo "  | …"; printf \'%s\\n\' "$gh_out" | tail -n 30); else gh_short=$gh_out; fi',
+        '      printf \'%s\\n\' "$gh_short"',
+        '    fi',
+        // A command that uses GitHub itself gets the answer and does not push; after a pass it runs what GitHub cannot run.
+        '    case "$cmd" in',
+        '      *github-tests*) if [ "$gh_code" -eq 1 ]; then gh_local=""',
+        '        elif [ -f "{{run.dir}}/github-tests.json" ]; then export GITHUB_TESTS_RESULT="{{run.dir}}/github-tests.json"; [ "$gh_code" -ne 0 ] || echo "only the tests GitHub cannot run are run here"; fi ;;',
+        '      *) [ "$gh_code" -eq 2 ] || gh_local="" ;;',
+        '    esac ;;',
+        '  esac; fi',
+        '  if [ -n "$gh_local" ]; then',
         CHECK_TESTS,
         // Postponed: test-slot exited 75 and never started the tests (no started file). Nothing is recorded, no CHECKS: line
         // is printed and the route goes to the end. The wait is read from test-slot's own lines, not from the started file,
@@ -4618,8 +4646,13 @@ write("release-daily", {
         '    exit 0',
         '  fi',
         '  if [ -s "$started" ]; then n=$(sed -n \'s/^test-slot: got a slot after \\([0-9][0-9]*\\) s$/\\1/p\' "{{run.dir}}/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi',
+        '  gh_here=$ok; unset GITHUB_TESTS_RESULT',
+        '  else envnote=""; printf \'%s\\n\' "$gh_out" > "{{run.dir}}/tests.log"; [ "$gh_code" -ne 1 ] || ok=no',
+        '  fi',
         'fi',
-        'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
+        'clean=no; if [ -n "$tree" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then clean=yes; fi',
+        // A record means "the full tests ran on this computer" (self-update relies on it): never after an answer of GitHub.
+        'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$cmd" ] && [ -z "$gh_used" ] && [ "$clean" = yes ]; then record=yes; fi',
         CHECK_BUILD,
         'if [ "$record" = yes ] && [ -z "$timed" ]; then',
         '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)',
@@ -4631,7 +4664,11 @@ write("release-daily", {
         '  fi',
         'fi',
         // Read before the slow tests run, so their reports are not counted as reports of the full tests.
-        '[ -n "$hit" ] || "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"',
+        'if [ -n "$hit" ]; then :',
+        'elif [ "$gh_code" -eq 1 ]; then { echo "FAILED on GitHub"; printf \'%s\\n\' "$gh_short"; } > "{{run.dir}}/tests.summary"',
+        'elif [ -n "$gh_used" ] && [ -z "$gh_local" ]; then echo "passed on GitHub — not run here" > "{{run.dir}}/tests.summary"',
+        'elif [ -n "$gh_used" ]; then { echo "passed on GitHub; run here: the tests GitHub cannot run"; if [ "$gh_here" = yes ]; then echo "PASSED"; else echo "FAILED"; fi; "$FACTORY_TOOLS/test-summary" "$marker"; } > "{{run.dir}}/tests.summary"',
+        'else "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"; fi',
         CHECK_SLOW,
         '{ echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo \'```\'; echo "\\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else cat "{{run.dir}}/tests.summary"; fi',
         CHECK_BUILD_LINE,
@@ -4639,8 +4676,8 @@ write("release-daily", {
         "  echo '```'; " + CHECK_TIMED_LINE + '; } > "{{run.dir}}/checks.md"',
         'cat "{{run.dir}}/checks.md"',
         // TESTED: the commit that passed. Only when the tree was clean before the tests (and after them, or a reuse hit),
-        // HEAD did not move and nothing timed out.
-        'if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi',
+        // HEAD did not move and nothing timed out. The tests ran here (a record), passed before (a hit) or passed on GitHub.
+        'if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ] || { [ -n "$gh_used" ] && [ "$clean" = yes ]; }; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi',
         'echo "CHECKS: $ok"',
       ].join("\n"),
       routes: [{ if: "^POSTPONED:", goto: "end" }],
