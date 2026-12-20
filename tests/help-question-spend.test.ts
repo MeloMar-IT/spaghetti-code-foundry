@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema, type Config } from "../src/config.js";
-import { getConversation, readHolds, readUsage, usageToday, type SpendHold } from "../src/help/store.js";
+import { getConversation, holdSpend, readHolds,readUsage, usageToday, type SpendHold } from "../src/help/store.js";
 import { CALL_NOT_STARTED, HelpTurns, callCost, questionCostInFlight, retryQuestionUsage, type HelpDeps } from "../src/help/turn.js";
 import type { ClaudeRunOptions, ClaudeRunResult } from "../src/steps/claude.js";
 
@@ -74,10 +74,18 @@ describe("the spending of a question", () => {
     });
     const turn = s.ask(ANN, QUESTION);
     await s.idle();
-    expect(held).toMatchObject([{ owner: ANN.id, message: turn.reply.id, usd: offered }]);
+    // the time limit of the call plus the grace to stop it
+    const until = new Date(DAY1.getTime() + config.help.timeout_seconds * 1000 + 60_000).toISOString();
+    expect(held).toMatchObject([{ owner: ANN.id, message: turn.reply.id, usd: offered, until }]);
     expect(inFlight).toBe(offered);
     expect(readHolds()).toEqual([]);
     expect(usageToday(ANN.id, { now }).costUsd).toBe(0.1);
+  });
+
+  it("no longer counts a hold whose call could only run on an earlier day", () => {
+    holdSpend(ANN.id, BOB.id, 0.5, { now, timeoutMs: 1000 }); // until 00:00:31 of the next day
+    expect(questionCostInFlight(new Date("2026-03-02T12:00:00.000Z"))).toBe(0.5);
+    expect(questionCostInFlight(new Date("2026-03-03T00:00:00.000Z"))).toBe(0);
   });
 
   it("is the whole hold when a call times out without a cost", async () => {
@@ -103,10 +111,13 @@ describe("the spending of a question", () => {
 
   it("makes no call when the hold cannot be stored", async () => {
     let calls = 0;
-    const s = svc(async () => (calls++, done(0.1)), { evidence: () => (breakStore(), []) });
+    const holds = join(home, "help-holds.json.tmp");
+    // both files: the hold cannot be written, and the failure of the turn cannot either
+    const s = svc(async () => (calls++, done(0.1)), { evidence: () => (breakStore(), mkdirSync(holds), []) });
     const turn = s.ask(ANN, QUESTION);
     await s.idle();
     mendStore();
+    rmSync(holds, { recursive: true });
     expect(calls).toBe(0);
     // the failure could not be stored either: the start of the server marks the turn
     expect(getConversation(ANN.id, turn.conversation.id, { now }).messages[1]!.status).toBe("pending");

@@ -2769,6 +2769,8 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `self-update.json` | The self-update record: `pending` (an install not confirmed yet), `tested`, `retry` (a staging failure waiting for the next try: commit, tries, time, and the optional `stage` (`setup`, `install`, `build` or `test`; no `stage` means the tests of older records) and `mixed`), `failed` (with `tries` and the failing `tests` after the last try, the optional `setup` and `mixed` flags), `updated`, `reports` (up to 20 commits given up after three tries with the last one failing in the tests, each kept until its bug story exists, with `mixed`, `errors`, `nextAt` and the `story` once filed), `underLoad` (the last commit whose failing tests passed when run again alone, with their names; `src/self-update-rerun.ts`, which uses `tools/load-check.mjs`) |
 | `flows/` | Your own flows (repository flows live in `<repo>/.claude-factory/flows`) |
 | `help-alone.json` | Which runs and stories Ask Foundry acted on without a press |
+| `help-holds.json` | The Ask Foundry holds (#1646, `version: 1`): per model call its owner, message, reserved cost, `at` and `until`, and a `settle` with the day and the usage once it is known (`src/help/hold-file.ts`) |
+| `help-self-heal-spend.json` | What each self-healing investigation spent per UTC day (`days`) and what its running call may still cost (`pendingUsd`), keyed like `help-self-heal.json` (`version: 1`; `src/help/self-heal.ts`) |
 | `quarantine.json` | Tests quarantined for failing only on a busy machine (per workspace) |
 | `reliability-week.json`, `reliability-alerts.json` | The weekly reliability report, and the urgent alerts already sent |
 | `backup-state.json` | The last backup and restore drill, and the backup files this install made |
@@ -3357,14 +3359,18 @@ refinement flows and `src/server/generate.ts`: no flow, no run folder, no schedu
   tokens. A file without `usage` (the first version) reads as none. The per-turn cap and
   `help.daily_budget_usd` use these rows, not the run budget. `GET /api/help/usage` is the
   administrators' view; `forRole` and `hideNames` keep model, provider, cost and tokens from users.
-- **Holds (#1619).** Before a question's model call, `holdSpend` writes its reservation as an optional `held` list of
-  `help.json`; when the call ends, `settleSpend` adds its cost to the usage row of the day of the end and removes the
-  hold in one write. A hold that is gone is not added again, so a repeated settle is harmless. At start-up,
-  `settleInterrupted` charges the leftover holds to their owner on the day of the recovery. `questionCostInFlight` sums the
-  holds of the day (and the cost of a usage write that failed, kept in memory and tried again by
+- **Holds (#1619, #1646).** Before a question's model call, `holdSpend` writes its reservation to `help-holds.json`
+  (`hold-file.ts`), with `until`: the call's time limit plus 60 s. `settleSpend` journals the usage in the hold first
+  (`settle`, with the day of the end and the SHA-256 of the `help.json` that will hold it), then `save` writes `help.json`
+  and removes the hold. A usage is in `help.json` exactly when that file has the named hash, so it is added once, also
+  after a stop or a failed write. At start-up, `settleInterrupted` journals the leftover holds on the last day they could
+  still run (`until`, never later than the recovery; a hold without `until` counts on the recovery day). `questionCostInFlight`
+  sums the holds of the day (and the cost of a usage write that failed, kept in memory and tried again by
   `retryQuestionUsage`); `callCap` subtracts it from the Foundry's daily budget, so parallel questions see each
-  other. An investigation's entry in `help-self-heal.json` has an optional `spentAt`: the day it counts on is that of
-  its last model call. Older versions reject a `help.json` with `held` and a self-heal file with `spentAt`.
+  other. An investigation's spending is in `help-self-heal-spend.json` (`entries[key]`: `days`, the cost per UTC day,
+  and `pendingUsd`, what its running model call may still cost); `help-self-heal.json` keeps no new field. `merged`
+  reads an older `spentAt` as its whole cost on that day. Older versions reject a `help.json` with `held` and a
+  self-heal file with `spentAt`, so neither is written any more; the new files are ignored by older versions.
   Tests: `tests/help-question-spend.test.ts`.
 
 Tests: `tests/help-turn.test.ts` (the service with a replaced model call, and the fake agent for

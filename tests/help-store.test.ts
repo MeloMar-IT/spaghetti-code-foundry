@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { StoreError } from "../src/auth/store.js";
+import { StoreError, withAuthLock } from "../src/auth/store.js";
 import { createUser, deleteUser, listUsers, usersPath } from "../src/auth/users.js";
 import type { Check } from "../src/help/actions.js";
 import { ReplySchema, checkReply, type Reply } from "../src/help/contract.js";
@@ -37,8 +37,10 @@ import {
   listConversations,
   restoreConversation,
   retryTurn,
+  addUsage,
   holdSpend,
   readHolds,
+  removeHelpLocked,
   readUsage,
   settleInterrupted,
   settleSpend,
@@ -313,15 +315,122 @@ describe("a turn that fails or is interrupted", () => {
     expect(retryTurn(ANN, one.conversation.id, at).conversation.messages).toHaveLength(2);
   });
 
-  it("charges a hold left behind on the day of the recovery, also across midnight, and keeps a live one", () => {
-    const left = "33333333-3333-4333-8333-333333333333";
-    const live = "44444444-4444-4444-8444-444444444444";
-    // started yesterday, recovered today: its call may have spent after midnight
-    holdSpend(ANN, left, 0.5, { now: () => new Date(t - DAY) });
-    holdSpend(BOB, live, 0.25, at);
-    expect(settleInterrupted(new Set([live]), at)).toBe(0);
-    expect(readUsage()).toMatchObject([{ day: new Date(t).toISOString().slice(0, 10), owner: ANN, costUsd: 0.5 }]);
-    expect(readHolds()).toMatchObject([{ owner: BOB, message: live, usd: 0.25 }]);
+  const LEFT = "33333333-3333-4333-8333-333333333333";
+  const LIVE = "44444444-4444-4444-8444-444444444444";
+
+  it("charges a hold left behind on the last day its call could run, and keeps a live one", () => {
+    const made = Date.parse("2026-02-26T23:50:00.000Z"); // recovered more than two days later
+    holdSpend(ANN, LEFT, 0.5, { now: () => new Date(made), timeoutMs: 120_000 });
+    holdSpend(BOB, LIVE, 0.25, at);
+    expect(readHolds()).toMatchObject([{ until: "2026-02-26T23:53:00.000Z" }, { owner: BOB }]);
+    expect(settleInterrupted(new Set([LIVE]), at)).toBe(0);
+    expect(readUsage()).toMatchObject([{ day: "2026-02-26", owner: ANN, costUsd: 0.5 }]);
+    expect(readHolds()).toMatchObject([{ owner: BOB, message: LIVE, usd: 0.25 }]);
+  });
+
+  it("charges a deadline past midnight on the next day, and a hold without one on the day of the recovery", () => {
+    holdSpend(ANN, LEFT, 0.5, { now: () => new Date("2026-02-26T23:59:00.000Z"), timeoutMs: 120_000 });
+    holdSpend(BOB, LIVE, 0.25, { now: () => new Date("2026-02-20T10:00:00.000Z") });
+    settleInterrupted(new Set(), at);
+    expect(readUsage().map((u) => [u.day, u.owner, u.costUsd])).toEqual([["2026-02-27", ANN, 0.5], ["2026-03-01", BOB, 0.25]]);
+    expect(readHolds()).toEqual([]);
+  });
+
+  const holdsFile = () => join(home, "help-holds.json");
+  const helpKeys = () => Object.keys(JSON.parse(raw()) as object).filter((k) => !["version", "conversations", "usage", "filed"].includes(k));
+
+  it("writes no field into help.json that an older build does not know", () => {
+    ask();
+    const one = holdSpend(ANN, LEFT, 0.5, { ...at, timeoutMs: 1000 });
+    holdSpend(BOB, LIVE, 0.25, at);
+    settleSpend(one, ANN, { costUsd: 0.2 }, at);
+    settleInterrupted(new Set(), at);
+    expect(helpKeys()).toEqual([]);
+    expect(readUsage().map((u) => u.costUsd)).toEqual([0.2, 0.25]);
+  });
+
+  it.each([
+    ["a write of help.json", () => addUsage(ANN, { turns: 1 }, at), 0, 1],
+    ["the next start", () => settleInterrupted(new Set(), at), 0.5, 0],
+  ])("reads the holds an earlier build left in help.json, and moves them at %s", (_name, write, cost, turns) => {
+    const old = { id: "55555555-5555-4555-8555-555555555555", owner: ANN, message: LEFT, usd: 0.5, at: "2026-02-26T10:00:00.000Z" };
+    writeFileSync(helpPath(), JSON.stringify({ version: 1, conversations: [], usage: [], held: [old] }));
+    expect(readHolds()).toEqual([old]);
+    write();
+    expect(helpKeys()).toEqual([]);
+    expect(readUsage().reduce((n, u) => n + u.costUsd, 0)).toBe(cost);
+    expect(readUsage().reduce((n, u) => n + u.turns, 0)).toBe(turns);
+    expect(readHolds()).toEqual(cost ? [] : [old]);
+  });
+
+  it("adds a settlement once when the write of help.json fails, also after a restart", () => {
+    const hold = holdSpend(ANN, LEFT, 0.5, at);
+    mkdirSync(`${helpPath()}.tmp`);
+    expect(() => settleSpend(hold, ANN, { costUsd: 0.2 }, at)).toThrow();
+    expect(() => settleInterrupted(new Set(), at)).toThrow();
+    rmSync(`${helpPath()}.tmp`, { recursive: true });
+    // the real cost, not the reservation, and on the day of the call
+    t += 3 * DAY;
+    settleInterrupted(new Set(), at);
+    settleInterrupted(new Set(), at);
+    settleSpend(hold, ANN, { costUsd: 0.2 }, at);
+    expect(readUsage()).toMatchObject([{ day: "2026-03-01", costUsd: 0.2 }]);
+    expect(readHolds()).toEqual([]);
+  });
+
+  it("adds a settlement once when the hold could not be removed after its usage was written", () => {
+    const hold = holdSpend(ANN, LEFT, 0.5, at);
+    mkdirSync(`${helpPath()}.tmp`);
+    expect(() => settleSpend(hold, ANN, { costUsd: 0.2 }, at)).toThrow();
+    // the usage is not stored, and the hold waits for it
+    expect(readUsage()).toEqual([]);
+    expect(readHolds()).toMatchObject([{ id: hold }]);
+    const journaled = readFileSync(holdsFile(), "utf8");
+    rmSync(`${helpPath()}.tmp`, { recursive: true });
+    // the retry writes help.json with the usage and then removes the hold
+    settleSpend(hold, ANN, { costUsd: 0.2 }, at);
+    expect(readHolds()).toEqual([]);
+    // as if the last write of the holds file had not happened: the hold is in help.json already
+    writeFileSync(holdsFile(), journaled);
+    expect(readHolds()).toEqual([]);
+    addUsage(BOB, { turns: 1 }, at);
+    settleSpend(hold, ANN, { costUsd: 0.2 }, at);
+    settleInterrupted(new Set(), at);
+    expect(readUsage().find((u) => u.owner === ANN)?.costUsd).toBe(0.2);
+    expect(readFileSync(holdsFile(), "utf8")).not.toContain(hold);
+  });
+
+  it("adds a settlement after a stop, and a rewrite of help.json by another build, once", () => {
+    const hold = holdSpend(ANN, LEFT, 0.5, at);
+    mkdirSync(`${helpPath()}.tmp`);
+    expect(() => settleSpend(hold, ANN, { costUsd: 0.2 }, at)).toThrow();
+    rmSync(`${helpPath()}.tmp`, { recursive: true });
+    // the process stops here; an older build rewrites help.json before this one starts again
+    writeFileSync(helpPath(), JSON.stringify({ version: 1, conversations: [], usage: [] }, null, 4));
+    expect(readHolds()).toMatchObject([{ id: hold }]);
+    settleInterrupted(new Set(), at);
+    expect(readUsage()).toMatchObject([{ day: "2026-03-01", owner: ANN, costUsd: 0.2 }]);
+    expect(readHolds()).toEqual([]);
+  });
+
+  it("changes nothing when the hold cannot be journaled", () => {
+    const hold = holdSpend(ANN, LEFT, 0.5, at);
+    mkdirSync(`${holdsFile()}.tmp`);
+    expect(() => settleSpend(hold, ANN, { costUsd: 0.2 }, at)).toThrow();
+    rmSync(`${holdsFile()}.tmp`, { recursive: true });
+    expect(readUsage()).toEqual([]);
+    expect(readHolds()).toMatchObject([{ id: hold, usd: 0.5 }]);
+  });
+
+  it("removes the holds of a deleted account, also one with usage that waits", () => {
+    const hold = holdSpend(ANN, LEFT, 0.5, at);
+    holdSpend(BOB, LIVE, 0.25, at);
+    mkdirSync(`${helpPath()}.tmp`);
+    expect(() => settleSpend(hold, ANN, { costUsd: 0.2 }, at)).toThrow();
+    rmSync(`${helpPath()}.tmp`, { recursive: true });
+    withAuthLock(() => removeHelpLocked(ANN));
+    expect(readUsage()).toEqual([]);
+    expect(readHolds()).toMatchObject([{ owner: BOB }]);
   });
 
   it("adds the usage of a hold once, also when it is settled again", () => {
