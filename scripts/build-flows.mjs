@@ -80,6 +80,7 @@ const VAR_INFO = {
   sonar_fix_size: { label: "Findings per fix batch", help: "How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.", kind: "number", min: 1, max: 50 },
   sonar_learn_size: { label: "Learned SonarQube rules to keep", help: "The most lines the Foundry's section of learned SonarQube rules in CLAUDE.md (or AGENTS.md) holds. The rules fixed most often stay. 1 to 100.", kind: "number", min: 1, max: 100 },
   release_pr_waits: { label: "Release pull request retry waits (seconds)", help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180.", kind: "text" },
+  release_pr_sign_in: { label: "Release pull request sign-in", help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token that the owner of the run stored with the credentials API (see the user guide): only the release pull request step signs in with it. The GitHub App is never used instead.", kind: "text" },
   hotfix_prefix: { label: "Hotfix branch prefix", help: "Hotfix branches start with this text, followed by the issue.", kind: "text" },
   branch_prefix: { label: "Branch prefix", help: "The day's branch starts with this text, followed by the date.", kind: "text" },
   timezone: { label: "Time zone", help: "The time zone that decides which day a run belongs to, for example Europe/Berlin.", kind: "text" },
@@ -3911,8 +3912,49 @@ const RELEASE_PR_CREATE = [
   '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
   // the failed call may have made the pull request: never make a second one
   OPEN_RELEASE_PR,
-  '    if [ -n "$pr" ]; then created=yes; echo "the pull request #$pr was created in spite of the failure"; break; fi',
+  '    if [ -n "$pr" ]; then',
+  // with the release sign-in (#1688) a pull request that turns up here counts only when its account made it
+  '      if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ]; then',
+  '        release_pr_author',
+  '        [ "$who" = mine ] || { echo "the release pull request #$pr by $author appeared while this one was being made, so it is not changed. Resume the run from release_pr."; exit 1; }',
+  '      fi',
+  '      created=yes; echo "the pull request #$pr was created in spite of the failure"; break',
+  '    fi',
   '  done',
+].join("\n");
+
+// The release sign-in (#1688, var release_pr_sign_in): who opened the pull request #$pr? Sets $me (the login of the token), $author
+// and $who: mine, bot or other. A login is printed only when it looks like one. Leaves the step with exit 1 when it cannot tell.
+const RELEASE_PR_AUTHOR = [
+  'me=""',
+  'release_pr_author() {',
+  '  if [ -z "$me" ]; then',
+  '    me=$(node "$FACTORY_TOOLS/story" login) && [ -n "$me" ] || { echo "the account of the release sign-in could not be read, so the release pull request #$pr is not changed. Resume the run from release_pr."; exit 1; }',
+  '  fi',
+  '  found=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
+  '    | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const [n,me]=process.argv.slice(1);const p=JSON.parse(d||"[]").find((x)=>String(x.number)===n);if(!p)process.exit(1);const a=p.author||{},l=String(a.login||"");const who=l.toLowerCase()===me.toLowerCase()?"mine":a.is_bot===true||l.startsWith("app/")||l.endsWith("[bot]")?"bot":"other";const ok=/^(?:app\\/)?[A-Za-z0-9][A-Za-z0-9-]{0,99}(?:\\[bot\\])?$/.test(l);process.stdout.write(who+" "+(ok?l:"(unknown)"))})\' "$pr" "$me") \\',
+  '    || { echo "the author of the release pull request #$pr could not be read, so it is not changed. Resume the run from release_pr."; exit 1; }',
+  '  who=${found%% *}; author=${found#* }',
+  '}',
+].join("\n");
+
+// An open release pull request found before the create, with the release sign-in set. A bot's (the App's) is closed first, so that a
+// failing close never piles up comments; $pr is then empty and a new one is made. Another person's is never touched.
+const RELEASE_PR_TAKE_OVER = [
+  'if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ] && [ -n "$pr" ]; then',
+  '  release_pr_author',
+  '  case "$who" in',
+  '    mine) ;;',
+  '    bot)',
+  '      node "$FACTORY_TOOLS/story" pr-close "$pr" >/dev/null || { echo "the release pull request #$pr by $author could not be closed, so no new one is made. Close it, or give the token of the release sign-in the right to, then resume the run from release_pr."; exit 1; }',
+  '      echo "closed the release pull request #$pr by $author; a new one is opened by $me"',
+  '      { echo "$FACTORY_FIRST_INFO"; echo',
+  '        echo "Closed by the Spaghetti Code Foundry: the release pull request is now opened by $me (setting release_pr_sign_in)."; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release-sign-in -->"; } \\',
+  '        | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null 2>&1 || echo "the comment on PR #$pr could not be posted"',
+  '      pr="" ;;',
+  '    *) echo "the release pull request #$pr was opened by $author, not by $me (the account of the release sign-in). It is not changed and no second one is made: close it, or empty release_pr_sign_in, then run the release again."; exit 1 ;;',
+  '  esac',
+  'fi',
 ].join("\n");
 
 // The pull request of a skill branch (#1484, #1498), in sonar_skill_pr and sonar_skill_pending. `skill_pr <branch> <body-file>` returns
@@ -4522,7 +4564,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes" },
   steps: [
     clone,
     SONAR_SKILL_PENDING,
@@ -4812,7 +4854,9 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
+        RELEASE_PR_AUTHOR,
         OPEN_RELEASE_PR,
+        RELEASE_PR_TAKE_OVER,
         'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
         'else',
         RELEASE_PR_CREATE,

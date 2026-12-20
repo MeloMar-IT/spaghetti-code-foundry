@@ -45,6 +45,7 @@ vars:
   test_slots: "2"
   trigger_label: ""
   release_pr_waits: 120 180
+  release_pr_sign_in: ""
   sonar_fix: yes
   sonar_fix_size: "10"
   sonar_learn_size: "30"
@@ -100,6 +101,10 @@ var_info:
   release_pr_waits:
     label: Release pull request retry waits (seconds)
     help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180."
+    kind: text
+  release_pr_sign_in:
+    label: Release pull request sign-in
+    help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token that the owner of the run stored with the credentials API (see the user guide): only the release pull request step signs in with it. The GitHub App is never used instead."
     kind: text
   sonar_fix:
     label: Fix SonarQube findings
@@ -1284,8 +1289,32 @@ steps:
       if printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi
       held=no; if printf '%s\n' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi
       created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi
+      me=""
+      release_pr_author() {
+        if [ -z "$me" ]; then
+          me=$(node "$FACTORY_TOOLS/story" login) && [ -n "$me" ] || { echo "the account of the release sign-in could not be read, so the release pull request #$pr is not changed. Resume the run from release_pr."; exit 1; }
+        fi
+        found=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
+          | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const [n,me]=process.argv.slice(1);const p=JSON.parse(d||"[]").find((x)=>String(x.number)===n);if(!p)process.exit(1);const a=p.author||{},l=String(a.login||"");const who=l.toLowerCase()===me.toLowerCase()?"mine":a.is_bot===true||l.startsWith("app/")||l.endsWith("[bot]")?"bot":"other";const ok=/^(?:app\/)?[A-Za-z0-9][A-Za-z0-9-]{0,99}(?:\[bot\])?$/.test(l);process.stdout.write(who+" "+(ok?l:"(unknown)"))})' "$pr" "$me") \
+          || { echo "the author of the release pull request #$pr could not be read, so it is not changed. Resume the run from release_pr."; exit 1; }
+        who=${found%% *}; author=${found#* }
+      }
       pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
         | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev")
+      if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ] && [ -n "$pr" ]; then
+        release_pr_author
+        case "$who" in
+          mine) ;;
+          bot)
+            node "$FACTORY_TOOLS/story" pr-close "$pr" >/dev/null || { echo "the release pull request #$pr by $author could not be closed, so no new one is made. Close it, or give the token of the release sign-in the right to, then resume the run from release_pr."; exit 1; }
+            echo "closed the release pull request #$pr by $author; a new one is opened by $me"
+            { echo "$FACTORY_FIRST_INFO"; echo
+              echo "Closed by the Spaghetti Code Foundry: the release pull request is now opened by $me (setting release_pr_sign_in)."; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release-sign-in -->"; } \
+              | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null 2>&1 || echo "the comment on PR #$pr could not be posted"
+            pr="" ;;
+          *) echo "the release pull request #$pr was opened by $author, not by $me (the account of the release sign-in). It is not changed and no second one is made: close it, or empty release_pr_sign_in, then run the release again."; exit 1 ;;
+        esac
+      fi
       if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null
       else
         set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"
@@ -1302,7 +1331,13 @@ steps:
           echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift
       pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
         | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev")
-          if [ -n "$pr" ]; then created=yes; echo "the pull request #$pr was created in spite of the failure"; break; fi
+          if [ -n "$pr" ]; then
+            if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ]; then
+              release_pr_author
+              [ "$who" = mine ] || { echo "the release pull request #$pr by $author appeared while this one was being made, so it is not changed. Resume the run from release_pr."; exit 1; }
+            fi
+            created=yes; echo "the pull request #$pr was created in spite of the failure"; break
+          fi
         done
       fi
       case "$pr" in ''|*[!0-9]*) echo "the release pull request has no number — nothing was created"; exit 1;; esac

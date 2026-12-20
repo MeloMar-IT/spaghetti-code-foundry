@@ -127,6 +127,8 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
+  /** The login the store acts as (`gh api user`). */
+  stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
   stepCheckout(pr: ChangeId): Promise<number>;
   stepMerge(branch: string): Promise<number>;
