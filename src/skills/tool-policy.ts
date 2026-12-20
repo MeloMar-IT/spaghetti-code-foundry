@@ -1,4 +1,5 @@
-import type { ClaudeStep } from "../flow/schema.js";
+import { AGENTS, type ClaudeStep } from "../flow/schema.js";
+import type { Agent } from "../agents/role-target.js";
 import { UNRESOLVED_LIMITS } from "./resolve-rules.js";
 import type { SkillPackage, StepSkillMode, StepSkillRole, ToolPolicy } from "./schema.js";
 
@@ -102,10 +103,10 @@ export function sessionTools(o: {
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const lead = (spec: unknown): "claude" | "codex" | undefined => {
+const lead = (spec: unknown): Agent | undefined => {
   if (typeof spec !== "string") return undefined;
   const first = spec.trim().split(":")[0]?.trim();
-  return first === "claude" || first === "codex" ? first : undefined;
+  return AGENTS.find((a) => a === first);
 };
 
 /** Which agent runs a step, without config or router rules (so a step routed to Codex at run time still counts as Claude here). */

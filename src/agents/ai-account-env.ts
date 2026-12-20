@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { AiAccountError, readAiAccount, type AiAccountKind, type AiAgent, type RunAiAccounts } from "../auth/ai-accounts.js";
 import { AI_TOKEN_VARS } from "../auth/ai-token.js";
 import { pause, transientWaits } from "../engine/transient-retry.js";
-import type { Target } from "./targets.js";
+import type { Agent, Target } from "./targets.js";
 
 /**
  * How an agent step signs in with the shared AI account of the run's owner (#1378). The ids are recorded in run.json at
@@ -19,16 +19,16 @@ export const ENDPOINT_VARS = ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"] as const;
 /** Claude Code's switches to another cloud (Bedrock, Vertex, Foundry): they use that cloud's own credentials, not the account's key. */
 export const CLAUDE_CLOUD_VARS = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"] as const;
 
-const NAMES: Record<AiAgent, string> = { claude: "Claude", codex: "Codex" };
+const NAMES: Record<Agent, string> = { claude: "Claude", codex: "Codex", copilot: "GitHub Copilot" };
 
-export const aiAccountUnreadable = (agent: AiAgent): string =>
+export const aiAccountUnreadable = (agent: Agent): string =>
   `The AI account assigned to the owner of this run for its ${NAMES[agent]} steps was removed or cannot be read. An admin must check it (Administration → AI accounts); this run does not fall back to the owner's sign-in.`;
 
 /** A passing problem: the words make it a brief outage (retried, then a pause), never a sign-in error. */
-export const aiAccountBusy = (agent: AiAgent): string =>
+export const aiAccountBusy = (agent: Agent): string =>
   `The AI account for the ${NAMES[agent]} steps could not be read: the credential store is temporarily unavailable (another scf process holds it). The step is tried again.`;
 
-export const aiAccountRefused = (agent: AiAgent): string =>
+export const aiAccountRefused = (agent: Agent): string =>
   `The ${NAMES[agent]} service refused the AI account assigned to the owner of this run (signed out or a wrong key). An admin must check that account; this run does not fall back to the owner's sign-in.`;
 
 export const aiAccountSettingsConflict = (): string =>
@@ -36,7 +36,8 @@ export const aiAccountSettingsConflict = (): string =>
 
 /** The account id of a step, "unreadable" when the snapshot was broken, undefined when the step uses no account. */
 export function accountIdFor(accounts: RunAiAccounts | undefined, t: Pick<Target, "agent" | "provider">): string | undefined {
-  if (!accounts) return undefined;
+  // GitHub Copilot has no AI accounts: it signs in with the stored Copilot token
+  if (!accounts || t.agent === "copilot") return undefined;
   if (t.agent === "claude" ? t.provider.kind !== "anthropic" : t.provider.kind !== "openai") return undefined;
   if (accounts.unreadable) return "unreadable";
   return accounts[t.agent];
@@ -66,6 +67,7 @@ export type AiAccountReader = (id: string, agent: AiAgent) => { id: string; name
 
 /** The env overrides of a step that signs in with its account, a refusal, or undefined when the step uses no account. */
 export function aiAccountSignIn(accounts: RunAiAccounts | undefined, t: Pick<Target, "agent" | "provider">, read: AiAccountReader = readAiAccount): AccountSignIn | undefined {
+  if (t.agent === "copilot") return undefined;
   const id = accountIdFor(accounts, t);
   if (id === undefined) return undefined;
   const refused = { refused: aiAccountUnreadable(t.agent) };

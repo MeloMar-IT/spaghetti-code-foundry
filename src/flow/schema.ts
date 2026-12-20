@@ -18,7 +18,7 @@ export const PERMISSION_MODES = [
 ] as const;
 
 /** Coding agent CLI that runs a claude-type step. */
-export const AGENTS = ["claude", "codex"] as const;
+export const AGENTS = ["claude", "codex", "copilot"] as const;
 
 /** How hard the agent thinks; more effort = better answers, more tokens. */
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -178,9 +178,9 @@ export const ClaudeStepSchema = z
     prompt: z.string().min(1),
     /** Where to go when the agent ends without a result (no result event, or out of time); other failures follow on_failure. */
     on_no_result: z.string().optional(),
-    /** Model spec: sonnet · codex · codex:gpt-5 · ollama:qwen3-coder · codex:ollama:gpt-oss:20b */
+    /** Model spec: sonnet · codex · codex:gpt-5 · copilot:gpt-5 · ollama:qwen3-coder · codex:ollama:gpt-oss:20b */
     model: z.string().optional(),
-    /** claude (Claude Code, default) or codex (OpenAI Codex CLI). */
+    /** claude (Claude Code, default), codex (OpenAI Codex CLI) or copilot (GitHub Copilot CLI). */
     agent: z.enum(AGENTS).optional(),
     /** Provider name from config (anthropic, openai, ollama, lmstudio, or your own). */
     provider: z.string().optional(),

@@ -6,6 +6,7 @@ import { lineForCommand } from "../stories/refused-lines.js";
 import { ALLOW_COMMAND_SETS, type AllowCommandSet, type ClaudeStep } from "../flow/schema.js";
 import { MAX_REFUSALS, MAX_REFUSAL_CHARS, SESSION_DENY_RULES, type CommandRefusal } from "../steps/claude.js";
 import { ghGateScript, gitGateScript, quote, readOnlyGhRules, readOnlyGitRules } from "./read-only-set.js";
+import type { Agent } from "./targets.js";
 
 // `allow_commands` on a claude step: named sets of commands the step may run on top of its tools.
 //   images           magick, sips, cwebp, dwebp, pngquant and qlmanage -t, only the ones installed, only through tools/image-gate.mjs
@@ -436,15 +437,15 @@ function markedCommand(output: string): string | undefined {
 /**
  * The command a step needs and was refused, or undefined.
  * Claude: the marker counts only with a real refusal of the same command or program that was not excused; without a marker only an
- * image-tool refusal counts. Codex: the marker alone counts.
+ * image-tool refusal counts. Codex and GitHub Copilot: the marker alone counts.
  */
-export function refusedCommand(o: { output: string; refusals?: readonly CommandRefusal[]; agent: "claude" | "codex"; allowRules?: readonly string[] }): string | undefined {
+export function refusedCommand(o: { output: string; refusals?: readonly CommandRefusal[]; agent: Agent; allowRules?: readonly string[] }): string | undefined {
   const bash = (o.refusals ?? []).filter((r) => r.tool === "Bash" && !excusedRefusal(r, o.allowRules));
   const named = markedCommand(o.output);
   if (named) {
     const found = matchingRefusal(bash, named, o.agent === "claude" && allowedCommand(named, o.allowRules));
     if (found) return found;
-    if (o.agent === "codex") return named;
+    if (o.agent !== "claude") return named;
   }
   if (o.agent !== "claude") return undefined;
   return bash.find((r) => commandParts(r.command).some((p) => GATED_IMAGE.has(commandProgram(p) ?? "")))?.command;
@@ -492,7 +493,7 @@ export function refusedCommandReason(stepId: string, command: string, line?: str
  * A step with `allow_commands` that was really blocked by a refused command does not count as done, even when it answered "ok".
  * Returns the result unchanged, or a failed result with `refusedCommand` set (the loop stops the run there).
  */
-export function refusedCommandStop(step: ClaudeStep, engine: Pick<Engine, "log" | "signal">, res: StepResult, agent: "claude" | "codex", story?: () => string): StepResult {
+export function refusedCommandStop(step: ClaudeStep, engine: Pick<Engine, "log" | "signal">, res: StepResult, agent: Agent, story?: () => string): StepResult {
   if (!step.allow_commands?.length || res.limited || res.held || engine.signal?.aborted) return res;
   if (/timed out/i.test(res.error ?? "")) return res;
   const command = refusedCommand({ output: res.output, refusals: res.refusals, agent, allowRules: res.allowRules });

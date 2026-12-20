@@ -81,7 +81,7 @@ type Refusal = { refused: string; event: StepProfiledFields };
 /** Counts in text and logs stop at 99. */
 export const countText = (n: number): string => (n <= 99 ? String(n) : "many");
 
-const AGENT_NAMES = { claude: "Claude Code", codex: "Codex" } as const;
+const AGENT_NAMES = { claude: "Claude Code", codex: "Codex", copilot: "GitHub Copilot" } as const;
 const shaOf = (s: ToolSession): string => s.ref.sha256.slice(0, 12);
 const gapText = (g: FitGap): string => `${g.kind} ${g.restriction}`;
 
@@ -217,6 +217,9 @@ export function gateTarget(t: Pick<Target, "agent" | "via">, p: StepProfile, o: 
   if (t.agent === "claude") {
     const personalSetup = !claudeIsolated(o.engine.config.isolate_agents, o.isolated, isolationSkills(o.skills, o.check), o.step.skill_role === "reviewer");
     fit = adapterFit(session, { agent: "claude", personalSetup, mapping });
+  } else if (t.agent === "copilot") {
+    // every run has its own COPILOT_HOME: the personal setup is never loaded
+    fit = adapterFit(session, { agent: "copilot", personalSetup: false, mapping });
   } else {
     const clean = codexIsolated({ source: o.engine.summary.source, isolateAgents: o.engine.config.isolate_agents, isolated: o.isolated, skills: o.draft ? undefined : o.skills });
     fit = adapterFit(session, {

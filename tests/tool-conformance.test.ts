@@ -14,8 +14,8 @@ import {
 } from "../src/tool-profile/session.js";
 import { ToolProfileSchemaError } from "../src/tool-profile/version.js";
 
-type Agent = "claude" | "codex";
-const AGENTS: Agent[] = ["claude", "codex"];
+type Agent = "claude" | "codex" | "copilot";
+const AGENTS: Agent[] = ["claude", "codex", "copilot"];
 
 const settings = (over: Partial<LegacyToolSettings> = {}): LegacyToolSettings => ({ permissionMode: "acceptEdits", allowedTools: [], sandbox: false, boxed: false, noTools: false, mcpServers: false, credential: "none", ...over });
 const grant = (kind: ToolKind, operation: string, targets: string[] = ["*"], more: Partial<OperationGrant> = {}): OperationGrant => ({
@@ -34,26 +34,28 @@ const todayOf = (s: LegacyToolSettings): SessionMapping => ({
 
 function factsFor(agent: Agent, s: ToolSession, today: SessionMapping, over: Partial<AgentFacts> = {}): AgentFacts {
   const mapping = mapSessionSettings(s, today);
-  return agent === "claude"
+  return agent !== "codex"
     ? { agent, personalSetup: false, mapping, ...over }
     : { agent, personalSetup: false, mapping, codex: { sandbox: mapping.codexSandbox, shellFilesystem: codexShellFilesystem(mapping.codexSandbox, s.settings.boxed), noNetwork: false }, ...over };
 }
 const fit = (agent: Agent, s: ToolSession, today = todayOf(s.settings), over: Partial<AgentFacts> = {}): AdapterFit => adapterFit(s, factsFor(agent, s, today, over));
 const text = (gaps: { kind: string; restriction: string }[]) => gaps.map((g) => `${g.kind} ${g.restriction}`);
 
-const GENERATED: { name: string; settings: LegacyToolSettings; claude: { outcome: string; gaps: string[] }; codex: { outcome: string; gaps: string[] }; unmapped?: number }[] = (() => {
+const GENERATED: { name: string; settings: LegacyToolSettings; claude: { outcome: string; gaps: string[] }; codex: { outcome: string; gaps: string[] }; copilot: { outcome: string; gaps: string[] }; unmapped?: number }[] = (() => {
   const codexAll = ["files limit-targets", "shell deny-kind", "git deny-kind", "github deny-kind", "web deny-kind"];
   const viaShell = ["git deny-kind", "github deny-kind"];
+  const copilot = { outcome: "partial", gaps: ["files limit-targets", "web deny-kind"] };
   return [
-    { name: "acceptEdits", settings: settings(), claude: { outcome: "enforced", gaps: [] }, codex: { outcome: "partial", gaps: codexAll } },
-    { name: "plan", settings: settings({ permissionMode: "plan" }), claude: { outcome: "enforced", gaps: [] }, codex: { outcome: "partial", gaps: codexAll } },
+    { name: "acceptEdits", settings: settings(), claude: { outcome: "enforced", gaps: [] }, codex: { outcome: "partial", gaps: codexAll }, copilot },
+    { name: "plan", settings: settings({ permissionMode: "plan" }), claude: { outcome: "enforced", gaps: [] }, codex: { outcome: "partial", gaps: codexAll }, copilot },
     {
       name: "dontAsk + Bash(npm test:*)",
       settings: settings({ permissionMode: "dontAsk", allowedTools: ["Bash(npm test:*)"] }),
       claude: { outcome: "partial", gaps: viaShell },
       codex: { outcome: "partial", gaps: ["files limit-targets", "shell limit-targets", "git deny-kind", "github deny-kind", "web deny-kind"] },
+      copilot: { outcome: "partial", gaps: ["files limit-targets", "shell limit-targets", "git deny-kind", "github deny-kind", "web deny-kind"] },
     },
-    { name: "bypassPermissions", settings: settings({ permissionMode: "bypassPermissions" }), claude: { outcome: "partial", gaps: viaShell }, codex: { outcome: "partial", gaps: viaShell } },
+    { name: "bypassPermissions", settings: settings({ permissionMode: "bypassPermissions" }), claude: { outcome: "partial", gaps: viaShell }, codex: { outcome: "partial", gaps: viaShell }, copilot: { outcome: "partial", gaps: viaShell } },
   ];
 })();
 
@@ -62,7 +64,7 @@ describe("generated profiles are only recorded", () => {
     it(`${c.name}: the same profile for both agents, never refused`, () => {
       const s = toolSession(c.settings);
       const today = todayOf(c.settings);
-      const got = { claude: fit("claude", s, today), codex: fit("codex", s, today) };
+      const got = { claude: fit("claude", s, today), codex: fit("codex", s, today), copilot: fit("copilot", s, today) };
       for (const a of AGENTS) {
         expect({ outcome: got[a].outcome, gaps: text(got[a].unsupported) }, a).toEqual(c[a]);
         expect(got[a].held).toEqual([]);
@@ -378,6 +380,8 @@ describe("what a refusal says", () => {
     const codex = gate(reviewer(), "codex");
     expect(codex?.refused).toMatch(/^tools: the declared tool profile [0-9a-f]{12} cannot be held on Codex: Codex cannot hold files limit-targets/);
     expect(codex?.event).toMatchObject({ agent: "codex", outcome: "refused", source: "declared" });
+    expect(gate(undefined, "copilot")?.line).toMatch(/^tools: generated profile [0-9a-f]{12} on GitHub Copilot: partial — GitHub Copilot cannot hold /);
+    expect(gate(reviewer(), "copilot")?.refused).toMatch(/^tools: the declared tool profile [0-9a-f]{12} cannot be held on GitHub Copilot: /);
     gate(reviewer("public"), "claude");
     gate({ ...reviewer(), x: 1 }, "claude");
     const personal = { ...engine, config: ConfigSchema.parse({ protected_branches: [], isolate_agents: false }) };

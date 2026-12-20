@@ -116,7 +116,7 @@ export interface ProfileUse {
   /** The step's full identity: its id, with its sub-flow path (`build/code`) when it has one. */
   step: string;
   sha12: string;
-  agent?: "claude" | "codex";
+  agent?: Flow["defaults"]["agent"];
   /** Undefined: the profile could not be rebuilt. */
   resolved?: { grants: { kind: ToolKind; operations: string[] }[]; sandboxed: boolean };
 }
@@ -212,7 +212,8 @@ function resolveProfile(e: Extract<EvidenceEvent, { type: "step.profiled" }>, ru
         const today = { claudeSandbox: settings.sandbox, codexSandbox: codexSandbox(step, { flow }, settings.sandbox) };
         const mapping = mapSessionSettings(session, today);
         const codexOk = mapping.codexSandbox !== "danger-full-access";
-        const sandboxed = boxed || (e.agent === "claude" ? mapping.claudeSandbox : e.agent === "codex" ? codexOk : mapping.claudeSandbox && codexOk);
+        // Copilot has no sandbox of its own
+        const sandboxed = boxed || (e.agent === "claude" ? mapping.claudeSandbox : e.agent === "codex" ? codexOk : e.agent !== "copilot" && mapping.claudeSandbox && codexOk);
         return { grants: session.profile.grants.map((g) => ({ kind: g.kind, operations: [...g.operations] })), sandboxed };
       } catch {
         // this candidate cannot be built; try the next

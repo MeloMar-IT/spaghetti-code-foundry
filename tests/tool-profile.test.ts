@@ -6,7 +6,7 @@ import { REASON_CODES } from "../src/policy/reasons.js";
 import { CREDENTIALS, FactsSchema } from "../src/policy/schema.js";
 import { SkillToolProfileSchema } from "../src/skills/schema.js";
 import { sessionTools } from "../src/skills/tool-policy.js";
-import { ADAPTER_CAPABILITIES, canEnforce, CLAUDE_CODE_CAPABILITIES, CODEX_CAPABILITIES, unenforceable } from "../src/tool-profile/adapters.js";
+import { ADAPTER_CAPABILITIES, canEnforce, CLAUDE_CODE_CAPABILITIES, CODEX_CAPABILITIES, COPILOT_CAPABILITIES, unenforceable } from "../src/tool-profile/adapters.js";
 import { LEGACY_PROFILE_IDENTITY, legacyToolProfile, meetsSkillToolProfile, skillCapabilitiesOf, type LegacyToolSettings } from "../src/tool-profile/legacy.js";
 import { parseAdapterCapabilities, parseToolProfile } from "../src/tool-profile/parse.js";
 import {
@@ -410,6 +410,10 @@ describe("adapter capabilities", () => {
     expect(gaps(named, CLAUDE_CODE_CAPABILITIES)).toEqual(["git:deny-kind", "github:deny-kind"]);
   });
 
+  it("Copilot can deny shell commands, but not its web and built-in tools", () => {
+    expect(gaps(readOnly, COPILOT_CAPABILITIES)).toEqual(["web:deny-kind", "builtin:deny-kind"]);
+  });
+
   it("a profile that restricts nothing has no gap with any adapter", () => {
     for (const agent of AGENTS) expect(unenforceable(EVERYTHING, ADAPTER_CAPABILITIES[agent])).toEqual([]);
   });
@@ -434,7 +438,9 @@ describe("adapter capabilities", () => {
     expect(gaps(strict, CLAUDE_CODE_CAPABILITIES)).toEqual(["shell:require-approval", "shell:timeout", "shell:concurrency", "shell:output-cap", "shell:sandbox-filesystem", "shell:sandbox-network"]);
     expect(gaps(strict)).toEqual(["shell:require-approval", "shell:timeout", "shell:concurrency", "shell:output-cap", "shell:sandbox-network"]);
     const workspace = edit(strict, (p) => Object.assign(p.grants.at(-1), { ...open, sandbox: { filesystem: "workspace-write", network: "unrestricted" } }));
-    for (const agent of AGENTS) expect(unenforceable(workspace, ADAPTER_CAPABILITIES[agent])).toEqual([]);
+    for (const agent of AGENTS.filter((a) => a !== "copilot")) expect(unenforceable(workspace, ADAPTER_CAPABILITIES[agent])).toEqual([]);
+    // Copilot has no sandbox of its own
+    expect(gaps(workspace, COPILOT_CAPABILITIES)).toEqual(["shell:sandbox-filesystem"]);
     // an adapter that can only run commands read-only holds every wider level too
     const tight = edit(CODEX_CAPABILITIES, (c) => (c.sandbox.filesystem = ["read-only"]));
     expect(unenforceable(workspace, tight)).toEqual([]);

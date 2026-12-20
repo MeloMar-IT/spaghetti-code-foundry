@@ -3942,13 +3942,34 @@ Claude Code and Codex.*
 
 ### Agents
 
-Agent steps run on one of two command-line agents:
+Agent steps run on one of three command-line agents:
 
 - **Claude Code** — uses your Claude login (or an API key).
 - **Codex** — OpenAI's Codex CLI with your ChatGPT login. Install it with
   `npm i -g @openai/codex` (or use the one inside the ChatGPT desktop app) and run `codex login`.
+- **GitHub Copilot** — GitHub's Copilot CLI with a token that you store, not a login. Install it with
+  `npm install -g @github/copilot`, then run `scf auth set-copilot-token` (chapter 7). A step chooses it
+  with `agent: copilot` or a `copilot` model spec.
 
-The **Coding agents** panel shows whether each is installed and logged in.
+The **Coding agents** panel shows whether each is installed and logged in. For Copilot, "logged in" means
+that a token is stored.
+
+**What the Copilot messages mean.**
+
+- *GitHub Copilot CLI not found.* Install it with the command in the message, or set `FACTORY_COPILOT_BIN`
+  to the program's path.
+- *Not signed in: there is no stored Copilot token.* The run waits, and continues by itself once a token is
+  stored. A step with `skip_if_signed_out: true` fails instead and follows its `on_failure`.
+- *Not signed in: it refused the stored token.* Run `scf auth set-copilot-token` with a new token.
+- *A time limit, a stop or a usage limit* ends the run as it does for the other agents. How Copilot reports a
+  usage limit is not yet confirmed on the real CLI, so check the first one you meet.
+- *A resumed session is gone.* The step fails with the reason and starts no new session.
+
+A Copilot step is refused before it starts in a user's or team's run, in a run container, with `repo_ops`,
+and with `sandbox: true`. Copilot runs no shell commands and no MCP tools of its own.
+
+**Training.** On individual GitHub plans, GitHub may use the inputs and outputs of Copilot to train its
+models unless you opt out in your account settings. Check that setting before you store the token.
 
 ### Coder and reviewer
 
@@ -4018,6 +4039,7 @@ Wherever you can pick a model — a step, a flow's defaults, a routing rule, an 
 | `codex:gpt-5` | Codex with a specific model |
 | `ollama:qwen3-coder:30b` | Claude Code on a local Ollama model |
 | `codex:ollama:gpt-oss:20b` | Codex on a local Ollama model |
+| `copilot`, `copilot:<model>`, `copilot:github:<model>` | GitHub Copilot CLI, its default model or the named one, with the stored token (see "Agents") |
 | `lmstudio:<model>` | Claude Code on LM Studio |
 | `api:anthropic:<model>`, `api:openai:<model>` | One read-only call through the provider's API; no Claude Code or Codex needed (reviewer only) |
 
@@ -10073,7 +10095,7 @@ scf auth set-copilot-token     # asks for the token on a terminal, or reads its 
 scf auth clear-copilot-token   # removes the item
 ```
 
-Use a fine-grained GitHub token that has only the Copilot Requests permission. `set-copilot-token` takes no operand or option. The item is a generic password, service `spaghetti-code-foundry`, account `copilot-github-token`. The token must be 8 to 4096 characters with no spaces or control characters, and it is not trimmed. `scf auth status` shows `copilot token: stored` when one is set, and never the value. Each set and clear writes one audit line without the value. Only the Copilot process gets the token, as `COPILOT_GITHUB_TOKEN`. A `COPILOT_GITHUB_TOKEN` in the server's own environment is ignored: no step, Codex check or provider key gets it. Flows cannot choose Copilot yet; that is the second part of #1391.
+Use a fine-grained GitHub token that has only the Copilot Requests permission. `set-copilot-token` takes no operand or option. The item is a generic password, service `spaghetti-code-foundry`, account `copilot-github-token`. The token must be 8 to 4096 characters with no spaces or control characters, and it is not trimmed. `scf auth status` shows `copilot token: stored` when one is set, and never the value. Each set and clear writes one audit line without the value. Only the Copilot process gets the token, as `COPILOT_GITHUB_TOKEN`. A `COPILOT_GITHUB_TOKEN` in the server's own environment is ignored: no step, Codex check or provider key gets it. A flow step chooses Copilot with `agent: copilot` (chapter 5, "Agents").
 
 **When the AI sign-in is missing.** Claude steps need a token, or Claude Code's own login on this Mac (`claude /login`). When neither works, the Foundry does not fail the runs. AI jobs wait in the queue, shell-only flows still run, and **Your turn** shows one item for admins, **AI sign-in**: "The Foundry has no AI sign-in", with the two steps `claude setup-token`, then `scf auth set-token`. Every run that stopped on the sign-in is listed under that one item. A user's own waiting run says "waiting for the sign-in" and shows no steps; an admin must set the token. The sign-in is treated as missing only when no token and no key variable is set, and Claude Code's start check says it is signed out, or a step stopped on a sign-in error (`Failed to refresh OAuth token`, `can't save to the Keychain`, `OAuth token has expired`). An install that works with Claude Code's own login is not held. A sign-in error from a user's run stops only that run and does not hold the queue for everyone.
 

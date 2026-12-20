@@ -16,9 +16,11 @@ export const SERVER_SETUP_ENV: readonly string[] = ["FACTORY_HOME", "FACTORY_LOC
 export const AGENT_ENV: Record<Agent, { own: readonly string[]; other: readonly string[] }> = {
   claude: { own: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"], other: ["CLAUDE_CONFIG_DIR"] },
   codex: { own: ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"], other: ["CODEX_HOME"] },
+  // nothing is inherited: the Copilot token comes only from the secret store, in runCopilot
+  copilot: { own: [], other: [] },
 };
 
-const OWN_KIND: Record<Agent, ProviderConfig["kind"]> = { claude: "anthropic", codex: "openai" };
+const OWN_KIND: Record<Agent, ProviderConfig["kind"]> = { claude: "anthropic", codex: "openai", copilot: "github" };
 
 export type AgentNeed = { agent: Agent; kind: ProviderConfig["kind"] };
 

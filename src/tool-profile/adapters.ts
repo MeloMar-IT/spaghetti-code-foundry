@@ -112,5 +112,25 @@ export const CODEX_CAPABILITIES: AdapterCapabilities = parseAdapterCapabilities(
   sandbox: { filesystem: ["read-only", "workspace-write", "unrestricted"], network: ["unrestricted"] },
 });
 
+/**
+ * What the GitHub Copilot adapter (`src/steps/copilot.ts`) can hold with the options it passes: writing files is allowed or
+ * denied as a whole, shell commands are always denied, and the built-in MCP servers are switched off.
+ * It has no list of tools, paths, hosts or web and built-in tools to take away, and no sandbox of its own.
+ */
+export const COPILOT_CAPABILITIES: AdapterCapabilities = parseAdapterCapabilities({
+  version: 1,
+  agent: "copilot",
+  kinds: {
+    files: { through: "own-tools", controls: ["limit-operations"] },
+    shell: { through: "own-tools", controls: ["deny-kind"] },
+    git: { through: "shell", controls: [] },
+    github: { through: "shell", controls: [] },
+    web: { through: "own-tools", controls: [] },
+    mcp: { through: "own-tools", controls: ["deny-kind"] },
+    builtin: { through: "own-tools", controls: [] },
+  },
+  sandbox: { filesystem: ["unrestricted"], network: ["unrestricted"] },
+});
+
 /** The capabilities of every agent program there is. A new agent does not build until it has an entry here. */
-export const ADAPTER_CAPABILITIES: Record<(typeof AGENTS)[number], AdapterCapabilities> = { claude: CLAUDE_CODE_CAPABILITIES, codex: CODEX_CAPABILITIES };
+export const ADAPTER_CAPABILITIES: Record<(typeof AGENTS)[number], AdapterCapabilities> = { claude: CLAUDE_CODE_CAPABILITIES, codex: CODEX_CAPABILITIES, copilot: COPILOT_CAPABILITIES };

@@ -1,10 +1,15 @@
 // The Copilot runner against the fake CLI (tests/fixtures/fake-copilot.mjs), and the stray variable that must stay away.
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { TIMED_OUT_NOTE } from "../src/agents/run.js";
 import { claudeProviderEnv, isAuthError, isLimitError, type Target } from "../src/agents/targets.js";
+import { ConfigSchema } from "../src/config.js";
+import { resumeRun, runFlow, type RunSummary } from "../src/engine/runner.js";
+import { liveLogFile } from "../src/engine/state.js";
+import { parseFlow } from "../src/flow/load.js";
 import { setCopilotToken } from "../src/auth/copilot-token.js";
 import { tokenVarNames } from "../src/engine/isolation.js";
 import {
@@ -268,6 +273,110 @@ describe("readCopilotEvent", () => {
     const state = newCopilotState();
     for (const line of ['{"type":"something.new","data":null}', '{"type":"tool.execution_complete","data":null}']) readCopilotEvent(line, state);
     expect(state).toMatchObject({ malformed: false, denied: [] });
+  });
+});
+
+describe("a flow run on GitHub Copilot", () => {
+  const config = ConfigSchema.parse({ isolate_agents: false, protected_branches: [] });
+  const codexBin = resolve("tests/fixtures/fake-codex.mjs");
+  const runsDir = () => join(dir, `runs-${n}`);
+  const run = (steps: string) => {
+    const repo = join(dir, `repo-${n}`);
+    mkdirSync(repo, { recursive: true });
+    return runFlow(parseFlow(`name: t\nworkspace: inplace\nsteps:\n${steps}`), { task: "t", repo, runsDir: runsDir(), codexBin, config });
+  };
+  const again = (runId: string, from: string) => resumeRun({ runId, runsDir: runsDir(), codexBin, config, from });
+  const last = (s: RunSummary, id: string) => s.history.filter((h) => h.id === id).at(-1)!;
+  const liveLog = (s: RunSummary) => readFileSync(liveLogFile(s.runDir), "utf8");
+  const starts = () => readFileSync(started, "utf8").trim().split("\n").length;
+  /** Changes a step's record in run.json, as an older or damaged run would hold it. */
+  const edit = (s: RunSummary, id: string, change: Record<string, unknown>) => {
+    const file = join(s.runDir, "run.json");
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    saved.state.steps[id] = { ...saved.state.steps[id], ...change };
+    writeFileSync(file, JSON.stringify(saved));
+  };
+
+  it("follows the verdict, resumes the session and keeps the token from other steps", async () => {
+    signIn();
+    process.env.COPILOT_GITHUB_TOKEN = STRAY;
+    const codexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = join(dir, `codex-${n}`);
+    try {
+      const s = await run(`
+  - {id: first, type: claude, agent: copilot, prompt: "SAY one"}
+  - {id: review, type: claude, agent: copilot, resume: first, permission_mode: plan, prompt: "SAY VERDICT: APPROVE", routes: [{if: "^VERDICT: APPROVE\\\\s*$", goto: probe}]}
+  - {id: skipped, type: shell, run: "echo skipped"}
+  - {id: probe, type: claude, agent: codex, prompt: "SHOWALLENV"}
+  - {id: env, type: shell, run: "env"}
+`);
+      expect(s.status, s.reason).toBe("succeeded");
+      expect(s.history.map((h) => h.id)).not.toContain("skipped");
+      const first = last(s, "first");
+      expect(first.agent).toBe("copilot:github");
+      expect(first.sessionId).toMatch(/^[0-9a-f-]{36}$/);
+      expect(last(s, "review").output).toBe("VERDICT: APPROVE");
+      expect(last(s, "review").sessionId).toBe(first.sessionId);
+      expect(liveLog(s)).toContain("GitHub Copilot premium requests: 1");
+      expect(last(s, "probe").output).toContain("env: ");
+      const seen = [last(s, "probe").output, last(s, "env").output, readFileSync(join(s.runDir, "run.json"), "utf8"), liveLog(s)];
+      for (const text of seen) {
+        expect(text).not.toContain(TOKEN);
+        expect(text).not.toContain(STRAY);
+      }
+      for (const text of seen.slice(0, 2)) expect(text).not.toContain("COPILOT_GITHUB_TOKEN");
+
+      const reloaded = await again(s.runId, "review");
+      expect(reloaded.status, reloaded.reason).toBe("succeeded");
+      expect(last(reloaded, "review").sessionId).toBe(first.sessionId);
+
+      edit(s, "first", { session_id: "gone-session" });
+      const before = starts();
+      const lost = await again(s.runId, "review");
+      expect(lost.status).toBe("failed");
+      expect(last(lost, "review").error).toContain("is not there");
+      expect(starts()).toBe(before + 1);
+      expect(liveLog(lost)).not.toContain("is gone: starting a new session");
+    } finally {
+      if (codexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = codexHome;
+    }
+  });
+
+  it("continues its session after its time limit, and starts a new one when that is gone", async () => {
+    signIn();
+    const s = await run(`
+  - {id: slow, type: claude, agent: copilot, timeout_sec: 2, prompt: "SLEEP_ONCE"}
+  - {id: after, type: claude, agent: copilot, prompt: "SAY done"}
+`);
+    expect(s.status).toBe("failed");
+    const slow = last(s, "slow");
+    expect(slow.error).toContain("timed out");
+    expect(slow.sessionId).toBeTruthy();
+
+    const recovered = await again(s.runId, "slow");
+    expect(recovered.status, recovered.reason).toBe("succeeded");
+    expect(last(recovered, "slow").output).toContain(`resumed ${slow.sessionId}`);
+    expect(last(recovered, "slow").output).toContain(TIMED_OUT_NOTE);
+
+    edit(s, "after", { error: "timed out", session_id: "gone-session" });
+    const fresh = await again(s.runId, "after");
+    expect(fresh.status, fresh.reason).toBe("succeeded");
+    expect(last(fresh, "after").sessionId).not.toBe("gone-session");
+    expect(liveLog(fresh)).toContain("is gone: starting a new session");
+  });
+
+  it("stops at a usage limit", async () => {
+    signIn();
+    const s = await run(`  - {id: a, type: claude, agent: copilot, prompt: "LIMIT"}\n`);
+    expect(s.reason).toContain("usage limit reached");
+  });
+
+  it("stops as signed out without a stored token, and starts nothing", async () => {
+    const s = await run(`  - {id: a, type: claude, agent: copilot, prompt: "SAY hi"}\n`);
+    expect(s.reason).toMatch(/^signed out — GitHub Copilot is not signed in/);
+    expect(s.reason).toContain("scf auth set-copilot-token");
+    expect(existsSync(started)).toBe(false);
   });
 });
 

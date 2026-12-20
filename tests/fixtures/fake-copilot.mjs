@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+const COMMANDS = new Set(["SAY", "WRITE", "SHELL", "NAMELESS", "LIMIT", "ERROR", "SLEEP", "SLEEP_ONCE", "MALFORMED", "MALFORMED_ONLY", "ECHO_TOKEN", "TOKEN_HASH", "SHOWENV", "ARGS"]);
+
 const argv = process.argv.slice(2);
 let prompt = "";
 let resume;
@@ -54,20 +56,24 @@ function run() {
   const previous = resume ? readFileSync(join(folder, "prompt.txt"), "utf8") : undefined;
   writeFileSync(join(folder, "prompt.txt"), prompt);
 
-  if (prompt.startsWith("MALFORMED_ONLY")) return bad();
+  // the engine puts instructions in front of the step's own prompt: the last line with a command word counts
+  const command = prompt.split("\n").findLast((l) => COMMANDS.has(l.split(" ")[0])) ?? prompt.split("\n")[0];
+  if (command === "MALFORMED_ONLY") return bad();
   event("session.start", { sessionId: id });
   event("assistant.message", { content: "working", phase: "commentary" });
 
   let answer = previous === undefined ? "OK" : `resumed ${id} after: ${previous}`;
   let exitCode = 0;
-  const [word, first, ...rest] = prompt.split(" ");
+  const [word, first, ...rest] = command.split(" ");
   if (word === "SAY") answer = [first, ...rest].join(" ");
   if (word === "WRITE") tool("write", allow.has("write") && !deny.has("write"), () => writeFileSync(first, rest.join(" ")));
   if (word === "SHELL") tool("shell", !deny.has("shell"), () => writeFileSync(first, "ran"));
   if (word === "NAMELESS") event("tool.execution_complete", { success: false });
   if (word === "LIMIT") return error(id, "429 Too Many Requests: rate limit reached");
   if (word === "ERROR") return error(id, "something broke");
-  if (word === "SLEEP") {
+  // sleeps in a new session; a resumed one answers at once, with its prompt
+  if (word === "SLEEP_ONCE" && resume) answer = `resumed ${id}; prompt: ${prompt}`;
+  if (word === "SLEEP" || (word === "SLEEP_ONCE" && !resume)) {
     tool("view", true, () => {});
     // more lines, so the reader has the first one for sure
     for (let i = 0; i < 3; i++) event("assistant.message_delta", { content: "." });
