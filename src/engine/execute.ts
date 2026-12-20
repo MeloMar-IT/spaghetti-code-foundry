@@ -28,6 +28,7 @@ import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./iso
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { stepMirror } from "./repo-mirror.js";
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
+import { RELEASE_SIGN_IN_VAR, releaseSignInAccess, releaseSignInRefused, wantsReleaseSignIn } from "./release-sign-in.js";
 import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
@@ -621,7 +622,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // First, before this step takes a place for heavy steps: the helper is a step of its own that needs one too.
       if (!placed && step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
       // The App's token lives one hour from when it is made: a step that gets one waits for its place for heavy steps first.
-      if (!placed && engine.container && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
+      if (!placed && engine.container && !wantsReleaseSignIn(step, scope.depth, scope.flow.name, ctx.vars) && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
         // While it waits, the run is not held by a restart (safe-restart reads isPlaceWaiting); once the place is granted the step is held again.
         const runId = engine.summary.runId;
         const cancelled = (): StepResult => ({ ok: false, output: "", error: "cancelled" });
@@ -662,7 +663,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       clearEnvStop(envStop);
       env.FACTORY_ENV_STOP_FILE = envStop;
       // The stored token of the repository, looked up now, only for a step with repo_access (or the old grant by name).
-      const access = stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars);
+      // The release sign-in (#1688) takes its place for release_pr of the built-in release-daily: the owner's token, or a refusal.
+      const release = releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);
+      const access = release ?? stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars);
       // A step that cannot sign in ends the run there: `on_failure` is not followed.
       const refuse = (reason: string): StepResult => {
         engine.accessFailed = true;
@@ -864,7 +867,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       if (noGh) return refuse(DEPLOY_KEY_NO_GH);
       if (denied) {
         const expired = appExpires !== undefined && Date.now() >= appExpires;
-        const reason = keyAccess ? KEY_REFUSED_RUN : access?.kind === "app" ? (expired ? APP_TOKEN_EXPIRED : APP_REFUSED_RUN) : refinement ? TOKEN_REFUSED_REASON : TOKEN_REFUSED_RUN;
+        const reason = release ? releaseSignInRefused(ctx.vars[RELEASE_SIGN_IN_VAR] ?? "") : keyAccess ? KEY_REFUSED_RUN : access?.kind === "app" ? (expired ? APP_TOKEN_EXPIRED : APP_REFUSED_RUN) : refinement ? TOKEN_REFUSED_REASON : TOKEN_REFUSED_RUN;
         engine.accessFailed = true;
         return { ok: false, output: r.output, error: reason, exitCode: r.exitCode, ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
       }

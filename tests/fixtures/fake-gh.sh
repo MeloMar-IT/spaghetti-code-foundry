@@ -405,6 +405,7 @@ fi
 # $FAKE_GH_GRAPHQL_MISSING="7 9": those aliases are null with a NOT_FOUND error, as gh prints it (exit 1). $FAKE_GH_GRAPHQL_MAX=<n>: a query with more aliases is refused.
 # $FAKE_GH_GRAPHQL_FAIL_AFTER=<n>: the calls after the first n fail. $FAKE_GH_GRAPHQL_LOG=<file>: every request body (query and variables) is appended there, one JSON per line.
 # "pr close <n|url>" appends its argument to $FAKE_GH_LOG.prclosed.
+# "pr create" records the author of the PR: $FAKE_GH_PR_AUTHOR (another account got there first), else $FAKE_GH_LOGIN, default foundry-owner.
 # "api graphql … editor{login} …": the author and last editor of an issue, as "<author> <editor>".
 # $FAKE_GH_ISSUE_AUTHOR (default foundry-owner; "fail" = the call prints an error on stdout and fails with HTTP 502), $FAKE_GH_ISSUE_EDITOR (default none).
 # An Issue has no field lastEditedBy: like GitHub, the fake answers it with the error (on stdout too) and exit 1.
@@ -557,7 +558,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
   "pr create")   echo "--- pr body:" >> "$FAKE_GH_LOG"; cat > "$FAKE_GH_LOG.lastbody"; cat "$FAKE_GH_LOG.lastbody" >> "$FAKE_GH_LOG"
                  head=""; title=""; prev=""; for a in "$@"; do [ "$prev" = "--head" ] && head="$a"; [ "$prev" = "--title" ] && title="$a"; prev="$a"; done
                  # Remember created PRs (pr list returns them): number, head branch, state OPEN.
-                 node -e 'const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const n=99+l.length;l.push({number:n,headRefName:process.argv[2],state:"OPEN",createdAt:new Date(Date.UTC(2026,5,1)+n*60000).toISOString(),url:"https://github.com/owner/repo/pull/"+n});fs.writeFileSync(f,JSON.stringify(l));const b=process.argv[5];const m=fs.existsSync(b)?JSON.parse(fs.readFileSync(b,"utf8")):{};m[l.at(-1).url]={title:process.argv[3],body:fs.readFileSync(process.argv[4],"utf8")};fs.writeFileSync(b,JSON.stringify(m));console.log(l.at(-1).url)' "$FAKE_GH_LOG.prs.json" "$head" "$title" "$FAKE_GH_LOG.lastbody" "$FAKE_GH_LOG.bodies.json" | tee "$FAKE_GH_LOG.pr"
+                 node -e 'const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const n=99+l.length;l.push({number:n,headRefName:process.argv[2],state:"OPEN",author:{login:process.env.FAKE_GH_PR_AUTHOR||process.env.FAKE_GH_LOGIN||"foundry-owner",is_bot:false},createdAt:new Date(Date.UTC(2026,5,1)+n*60000).toISOString(),url:"https://github.com/owner/repo/pull/"+n});fs.writeFileSync(f,JSON.stringify(l));const b=process.argv[5];const m=fs.existsSync(b)?JSON.parse(fs.readFileSync(b,"utf8")):{};m[l.at(-1).url]={title:process.argv[3],body:fs.readFileSync(process.argv[4],"utf8")};fs.writeFileSync(b,JSON.stringify(m));console.log(l.at(-1).url)' "$FAKE_GH_LOG.prs.json" "$head" "$title" "$FAKE_GH_LOG.lastbody" "$FAKE_GH_LOG.bodies.json" | tee "$FAKE_GH_LOG.pr"
                  # $FAKE_GH_CREATE_THEN_FAIL=1: the PR above is recorded, then the call fails like gh does when it dies after creating it.
                  if [ -n "$FAKE_GH_CREATE_THEN_FAIL" ]; then printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; fi ;;
   "pr view")
@@ -590,7 +591,11 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
   "run list")    case "$*" in *workflowName*) printf '%s' "${FAKE_GH_RUNS:-[]}" ;; *) echo 123 ;; esac ;;
   "run view")    echo "FAIL src/app.test.js: expected 2, got 3" ;;
   "pr merge")    echo "merged" ;;
-  "pr close")    echo "$3" >> "$FAKE_GH_LOG.prclosed" ;;
+  "pr close")    echo "$3" >> "$FAKE_GH_LOG.prclosed"
+                 # a PR of $FAKE_GH_LOG.prs.json is closed there too
+                 if [ -f "$FAKE_GH_LOG.prs.json" ]; then
+                   node -e 'const fs=require("fs"),[f,n]=process.argv.slice(1);const l=JSON.parse(fs.readFileSync(f,"utf8"));for(const p of l)if(String(p.number)===n)p.state="CLOSED";fs.writeFileSync(f,JSON.stringify(l))' "$FAKE_GH_LOG.prs.json" "$3"
+                 fi ;;
   "pr checkout") git fetch -q origin "factory/pr-$3" && git checkout -q -B "factory/pr-$3" FETCH_HEAD && git branch -q --set-upstream-to="origin/factory/pr-$3" 2>/dev/null; git config "branch.factory/pr-$3.remote" origin; git config "branch.factory/pr-$3.merge" "refs/heads/factory/pr-$3" ;;
   "api "*)       if [ "$FAKE_GH_PERMISSION" = fail ]; then case "$2" in *permission*) echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1 ;; esac; fi
                  case "$2" in user) echo "${FAKE_GH_LOGIN:-foundry-owner}" ;; *permission*) l=${2#*collaborators/}; l=${l%/permission}

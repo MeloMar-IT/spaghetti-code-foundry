@@ -46,7 +46,9 @@ describe("tools/story sends the gh call of the old shell line", () => {
     [["pr-find", "feat"], "gh pr view feat --repo o/r --json url -q .url"],
     [["pr-find", ""], "gh pr view  --repo o/r --json url -q .url"],
     [["pr-review-decision", "feat"], "gh pr view feat --repo o/r --json reviewDecision -q .reviewDecision"],
-    [["pr-list", "--head", "dev", "--base", "main"], "gh pr list --repo o/r --head dev --base main --state open --json number,headRefName,state,isDraft"],
+    [["pr-list", "--head", "dev", "--base", "main"], "gh pr list --repo o/r --head dev --base main --state open --json number,headRefName,state,isDraft,author"],
+    [["pr-close", "5"], "gh pr close 5 --repo o/r"],
+    [["login"], "gh api user --jq .login"],
     [["pr-ready", "5"], "gh pr ready 5 --repo o/r"],
     [["pr-ready", "5", "--undo"], "gh pr ready 5 --repo o/r --undo"],
     [["pr-comment", "5"], "gh pr comment 5 --repo o/r --body-file -"],
@@ -175,6 +177,9 @@ describe("bad input is refused before gh runs", () => {
     [["pr-open", "--head", "a b", "--title", "T"], {}],
     [["pr-open", "--head", "a"], {}],
     [["pr-edit", "5"], {}],
+    [["pr-close"], {}],
+    [["pr-close", "abc"], {}],
+    [["login", "extra"], {}],
     [["title"], { FACTORY_VAR_ISSUE: "x" }],
     [["title", "extra"], {}],
     [["constructor"], {}],
@@ -234,7 +239,7 @@ describe("steps of the blocks and flows", () => {
 describe("tools/story below the autonomy level delivery-handoff", () => {
   const SENTENCE = "autonomy guarded-write does not allow a pull request; next step: promote the repository or flow";
 
-  it.each<[string[]]>([[["pr-open", "--head", "feat", "--title", "T"]], [["pr-merge", "feat"]]])("%j exits 1 with no gh call and notes the refusal", (args) => {
+  it.each<[string[]]>([[["pr-open", "--head", "feat", "--title", "T"]], [["pr-merge", "feat"]], [["pr-close", "5"]]])("%j exits 1 with no gh call and notes the refusal", (args) => {
     const pushLog = join(tmp, "pushes.log");
     const r = run(args, { input: "x", env: { FACTORY_NO_PUSH: "guarded-write", FACTORY_PUSH_LOG: pushLog } });
     expect(r.status).toBe(1);

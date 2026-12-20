@@ -58,6 +58,7 @@ const SETUP_ERRORS: { re: RegExp; what: string; fix: string }[] = [
   { re: /^skill selection is blocked: \S+ does not fit the skill context budget/, what: "a mandatory skill does not fit the skill context budget", fix: "raise skills.selection.max_tokens, then resume the run" },
   { re: /^skill selection is blocked: /, what: "a mandatory skill cannot be used", fix: "pin the skill or change skills.selection.include, then resume the run" },
   { re: /^skill tools: /, what: "a skill of this run needs a tool or connector the run may not use", fix: "allow it under skills.tools, or set skills.tools.missing: degrade, then resume the run" },
+  { re: /^(?:the release sign-in|GitHub refused the release sign-in)\b/, what: "the release pull request sign-in could not be used", fix: "store the GitHub token as the owner of the run and set release_pr_sign_in to its name (see the user guide), then resume the run" },
   { re: SIGN_IN_USED, what: "the repository's sign-in could not be used", fix: "reconnect the repository under My repositories, or ask an admin" },
   { re: SIGN_IN_LATER, what: "the repository's sign-in was not available for the step", fix: "resume the run" },
   { re: /^the account that owns this run could not be found/, what: "the account that owns the run is gone", fix: "set the bot name and e-mail in Settings, then resume the run" },

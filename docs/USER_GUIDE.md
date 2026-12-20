@@ -3142,6 +3142,27 @@ validator checks the delivery contract and nothing else.
 
 The step `release_pr` of `release-daily` opens the pull request develop → main. When GitHub answers with a short failure (an HTTP 5xx, "Something went wrong while executing your query", a time-out), the step waits and tries again: after 2 minutes, then after 3 more, so three tries in about 5 minutes. Before each new try it looks for the pull request, because the failed call may have made it; it never makes a second one. If the third try fails too, the step fails with a message that says GitHub is failing, and the run shows up under **Needs you** as a failed run. Resume it from `release_pr` when GitHub works again. A refusal (HTTP 401, 403, 404, 422, or a rate limit) is not tried again. The step never ends with an empty `PR:` line.
 
+### Opening the release pull request with your own sign-in
+
+By default `release_pr` opens the pull request develop → main with the repository's sign-in, which can be the GitHub App. Some repositories accept a pull request to `main` only from the owner, so the App's pull request fails that check and has to be opened again by hand. To have the Foundry open it with your own GitHub token:
+
+1. Store the token as the owner of the run (the account that starts the release, or that the watcher belongs to), with the credentials API: `POST /api/credentials` with `{"type": "token", "name": "release", "secret": "<token>"}`. The token needs Pull requests and Issues (read and write) and Contents (read) on the repository.
+2. Set the flow variable `release_pr_sign_in` to that name (here `release`), on the schedule watcher of the repository or, for one run, with `--var release_pr_sign_in=release`.
+
+What happens then:
+
+- **Empty (the default):** nothing changes, the repository's sign-in opens the pull request as before.
+- **Only `release_pr`.** The token is used by that one step of the built-in `release-daily` flow as it ships. A renamed copy of the flow ignores the setting and uses the repository's sign-in; a changed copy that keeps the name `release-daily` stops with a message.
+- **Never the App instead.** If the name is not one of your stored tokens, the token cannot be read, or GitHub refuses it, the step stops at once. The message names the setting and what to store; nothing falls back. The run then shows under **Needs you** as a failed run. Fix the token or the setting, then resume the run from `release_pr`.
+- **An open release pull request for the same branches** is handled, so there is never a second one:
+  - opened by your account: it is edited, as before;
+  - opened by a bot (the App, from before the setting): the Foundry closes it with a comment that says the release pull request is now opened by your account, and opens a new one;
+  - opened by another person: the step stops and changes nothing. Close that pull request, or empty `release_pr_sign_in`, then run the release again.
+- **A short GitHub failure during the create** is retried as described above. When the failed call did make a pull request, it counts only if your account made it; otherwise the step stops and changes nothing.
+- **Secrecy.** The token is never written to logs, step output, API responses or agent environments.
+
+The release has not been checked against a real GitHub repository with this setting yet. Before you rely on it, run one release with a stored token and check that the owner-only pull request check passes.
+
 ### Delivery handoff of the release pull request
 
 The daily release flow (`release-daily`) ends with a step `handoff`. It checks the latest delivery contract
