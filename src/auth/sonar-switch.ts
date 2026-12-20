@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
@@ -32,7 +33,7 @@ export function writeSonarOffLocked(ids: Iterable<string>): void {
  */
 export const sonarHoldPath = (): string => join(dataHome(), "sonar-hold.json");
 
-const HoldSchema = z.object({ version: z.literal(1), on: z.array(z.string().min(1).max(100)).max(100_000) });
+export const HoldSchema =z.object({ version: z.literal(1), on: z.array(z.string().min(1).max(100)).max(100_000) });
 
 export function readSonarHold(): Set<string> {
   return new Set(readJsonFile(sonarHoldPath(), HoldSchema, { version: 1 as const, on: [] }).on);
@@ -69,12 +70,13 @@ export function writeSonarHoldLocked(ids: Iterable<string>): void {
  * whether the change happened. (A change of the hold alone is one atomic write and needs no record.)
  */
 export const sonarHoldPendingPath = (): string => join(dataHome(), "sonar-hold.pending.json");
-/** A left-over record that the files do not prove either way is kept here, for a person to look at. */
-export const sonarHoldUnresolvedPath = (): string => join(dataHome(), "sonar-hold.unresolved.json");
+/** A left-over record that the files do not prove either way is kept for a person to look at, each under its own name (#1663). */
+export const sonarHoldUnresolvedName = (id: string): string => `sonar-hold.unresolved.${id}.json`;
+export const sonarHoldUnresolvedPath = (id: string): string => join(dataHome(), sonarHoldUnresolvedName(id));
 
 const Ids = z.array(z.string().min(1).max(100)).max(100_000);
 const Sha = z.string().regex(/^[0-9a-f]{64}$/);
-const PendingSchema = z.object({
+export const PendingSchema = z.object({
   version: z.literal(1),
   /** The hold ids before the save; null: the file was unreadable. */
   before: Ids.nullable(),
@@ -92,6 +94,11 @@ const PendingSchema = z.object({
    */
   reposFileBefore: z.string().max(100),
   reposFileAfter: z.string().max(100).optional(),
+  /**
+   * Set only in a copy (export or backup, #1663): `repos.json` was still the file named for the save's start or end when it
+   * was copied. An import cannot check a file's identity itself. The live recovery does not read it.
+   */
+  copyOf: z.enum(["before", "after"]).optional(),
 });
 
 /** What `repos.json` is now. */
@@ -119,13 +126,16 @@ export function clearSonarHoldPendingLocked(): void {
   }
 }
 
-export function setAsideSonarHoldPendingLocked(): void {
+/** Moves the record to a new name, never over an earlier one; returns that file name. */
+export function setAsideSonarHoldPendingLocked(): string {
   if (!authLockHeld()) throw new Error("setAsideSonarHoldPendingLocked must run inside withAuthLock");
+  const id = randomUUID();
   try {
-    renameSync(sonarHoldPendingPath(), sonarHoldUnresolvedPath());
+    renameSync(sonarHoldPendingPath(), sonarHoldUnresolvedPath(id));
   } catch (e) {
     throw new StoreError("cannot-write", sonarHoldPendingPath(), `cannot be moved (${(e as NodeJS.ErrnoException).code ?? "error"})`);
   }
+  return sonarHoldUnresolvedName(id);
 }
 
 /** `waiting`: `repos.json` cannot be read now, so the record stays. `left`: the files prove nothing; nothing is changed. */
