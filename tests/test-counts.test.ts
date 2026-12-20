@@ -92,12 +92,46 @@ describe("tools/test-slot: the record of test runs (test-runs)", () => {
     const r = go({ FACTORY_TEST_SLOT_KIND: "full" }, ["sh", "-c", `touch "${ran}"`], { records });
     expect(r.status).toBe(75);
     expect(existsSync(ran)).toBe(false);
+    expect(existsSync(join(records, "test-runs.missing"))).toBe(false);
   });
 
   it("leaves no pending record behind a command that started and finished", () => {
     const r = go({ FACTORY_TEST_SLOT_KIND: "full" }, ["true"]);
     expect(r.text).toBe("full\n");
     expect(existsSync(join(r.records, "test-runs.pending"))).toBe(false);
+    expect(existsSync(join(r.records, "test-runs.missing"))).toBe(false);
+  });
+
+  it("keeps a pending record left by an earlier command as not known (#1660)", () => {
+    const records = folder();
+    writeFileSync(join(records, "test-runs.pending"), "full\n");
+    expect(go({ FACTORY_TEST_SLOT_KIND: "full" }, ["true"], { records }).status).toBe(0);
+    expect(readFileSync(join(records, "test-runs"), "utf8")).toBe("full\n");
+    expect(existsSync(join(records, "test-runs.missing"))).toBe(true);
+    expect(existsSync(join(records, "test-runs.pending"))).toBe(false);
+    expect(readTestRuns(records)).toBeUndefined();
+  });
+
+  it("stays not known after the next command, once the disk has room again (#1660)", () => {
+    const records = folder();
+    mkdirSync(join(records, "test-runs"));
+    mkdirSync(join(records, "test-runs.missing"));
+    expect(go({ FACTORY_TEST_SLOT_KIND: "full" }, ["true"], { records }).status).toBe(0);
+    rmSync(join(records, "test-runs"), { recursive: true });
+    rmSync(join(records, "test-runs.missing"), { recursive: true });
+    expect(go({ FACTORY_TEST_SLOT_KIND: "full" }, ["true"], { records }).status).toBe(0);
+    expect(readTestRuns(records)).toBeUndefined();
+  });
+
+  it("does not run the command when a left pending record cannot be marked (#1660)", () => {
+    const records = folder();
+    writeFileSync(join(records, "test-runs.pending"), "below\n");
+    mkdirSync(join(records, "test-runs.missing"));
+    const ran = join(tmp, "ran");
+    const r = go({ FACTORY_TEST_SLOT_KIND: "full" }, ["sh", "-c", `touch "${ran}"`], { records });
+    expect(r.status).toBe(75);
+    expect(existsSync(ran)).toBe(false);
+    expect(readFileSync(join(records, "test-runs.pending"), "utf8")).toBe("below\n");
   });
 });
 
