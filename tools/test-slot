@@ -40,7 +40,9 @@
 //        does not get the variable). When the command starts, one line with that word ("full" for an agent's full run) is added
 //        to <FACTORY_TEST_SLOT_WAIT_DIR>/test-runs;
 //        nothing for a command that cannot start, a narrow agent run or a test-slot inside another one. When the line cannot
-//        be added, test-runs.missing is made instead),
+//        be added, test-runs.missing is made instead. A test-runs.pending that an earlier command left behind is first turned
+//        into test-runs.missing; when that cannot be written, the command does not run (exit 75). This covers commands that
+//        run one after another: two that run at the same time in one folder share the pending record),
 //      FACTORY_TEST_SLOT_PGID_FILE (the id of the command's process group is written here; the command does not get the variable),
 //      FACTORY_TEST_SLOT_TRACK_MS (how often the processes are noted while a limit or a track file is set; default 2000).
 //      FACTORY_TEST_SLOT_AGENT (set by the test gate of agent steps; the command does not get the variable; any other value
@@ -76,7 +78,7 @@
 // this process exits is continued first. No pause with FACTORY_VAR_TEST_SLOTS=0 or a slots folder that cannot be used.
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync,rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { getPriority } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 
@@ -614,6 +616,8 @@ const more = Math.min(nice, 19) - have;
 // The record of the run comes before the command. `test-runs.pending` says a run of this kind may be coming: its line
 // replaces it once the process exists (settleRun), and a command that cannot start removes it again (dropRun). When the
 // pending file cannot be written nothing runs (exit 75): a run that is not recorded must never look like none.
+// A pending file that is already there may be the only sign of a lost line: test-runs.missing is made before it is
+// overwritten, and when that fails nothing runs either.
 // With `nice` the process is `nice` itself, which starts even when the command is not there: the command must be a program too.
 const runnable = (file) => {
   try {
@@ -631,8 +635,19 @@ const program = (name) => (name.includes("/") ? name : (onPath(name) ?? name));
 const found = () => (cmd.includes("/") ? runnable(cmd) : onPath(cmd) !== undefined);
 const recordRun = Boolean(waitDir && kind) && (more <= 0 || found());
 const pendingFile = join(waitDir, "test-runs.pending");
+const missingFile = join(waitDir, "test-runs.missing");
+/** True when an earlier command left its pending record (not a folder): its line may never have come. */
+function leftPending() {
+  try {
+    const st = lstatSync(pendingFile, { throwIfNoEntry: false });
+    return Boolean(st && !st.isDirectory());
+  } catch {
+    return true; // cannot tell: count it as left behind
+  }
+}
 if (recordRun) {
   try {
+    if (leftPending()) writeFileSync(missingFile, "");
     writeFileSync(pendingFile, `${kind}\n`);
   } catch {
     release();
@@ -646,7 +661,7 @@ function settleRun() {
   try {
     appendFileSync(join(waitDir, "test-runs"), `${kind}\n`);
   } catch {
-    try { writeFileSync(join(waitDir, "test-runs.missing"), ""); } catch { return; } // the pending file stays: not known
+    try { writeFileSync(missingFile, ""); } catch { return; } // the pending file stays: not known
   }
   try { rmSync(pendingFile, { force: true }); } catch { /* stays: not known */ }
 }

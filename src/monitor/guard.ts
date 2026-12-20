@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { factoryHome } from "../flow/load.js";
 import { acquireLock, releaseLock } from "../home-migrate.js";
@@ -221,6 +221,8 @@ export interface LogEntry {
   fingerprint?: string;
   repo?: string;
   issue?: number;
+  /** fix-failed: names the event, so a delivery after a stop finds its line (#1641). */
+  id?: string;
 }
 
 const cut = (s: unknown, n: number): string => String(s).slice(0, n);
@@ -308,6 +310,7 @@ export function logLine(e: LogEntry, at: Date): string {
   if (e.issue !== undefined && Number.isInteger(e.issue)) o.issue = e.issue;
   if (e.count !== undefined && Number.isInteger(e.count)) o.count = e.count;
   if (e.minutes !== undefined && Number.isInteger(e.minutes)) o.minutes = e.minutes;
+  if (e.id !== undefined) o.id = cut(e.id, 40);
   let line = JSON.stringify(o);
   if (Buffer.byteLength(line) >= MAX_LINE_BYTES) {
     delete o.fingerprint;
@@ -329,7 +332,22 @@ export interface AppendOptions {
   onError?: (msg: string) => void;
 }
 
-/** Appends one line (with its line end) to a capped log. Past maxBytes the file moves to `older`. Never throws; true when written. */
+/** Does the file end in the middle of a line (a write that stopped halfway: a full disk, a stopped process)? */
+function endsMidLine(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, "r");
+    const { size } = fstatSync(fd);
+    const last = Buffer.alloc(1);
+    return size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a;
+  } catch {
+    return false; // no file, or it cannot be read: nothing to close
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Appends one line (with its line end) to a capped log.Past maxBytes the file moves to `older`. Never throws; true when written. */
 export function appendCapped(file: string, line: string, o: AppendOptions): boolean {
   const max = o.maxBytes ?? MAX_LOG_BYTES;
   const label = o.label ?? "the monitor log";
@@ -361,7 +379,8 @@ export function appendCapped(file: string, line: string, o: AppendOptions): bool
         return false;
       }
     }
-    appendFileSync(file, line, { mode: 0o600 });
+    // A cut line is closed first: the new one would be joined to it and could not be read.
+    appendFileSync(file, endsMidLine(file) ? `\n${line}` : line, { mode: 0o600 });
     return true;
   } catch (err) {
     o.onError?.(`${label} could not be written (${(err as NodeJS.ErrnoException).code ?? "error"})`);
@@ -382,6 +401,27 @@ export function writeLog(e: LogEntry, o: LogOptions = {}): void {
   appendCapped(file, line, {
     older: join(dirname(file), "monitor-log.1.jsonl"), lock: join(dirname(file), "monitor-log.lock"),
     maxBytes: MAX_LOG_BYTES, hardBytes: HARD_LOG_BYTES, onError: o.onError,
+  });
+}
+
+/** Is there a whole, readable line with this event and id in one of the log files? Never throws. */
+export function wasLogged(event: LogEntry["event"], id: string, files: string[] = [olderLogFile(), logFile()]): boolean {
+  return files.some((file) => {
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      return false; // a missing or unreadable file has no lines
+    }
+    return text.split("\n").some((line) => {
+      if (!line.includes(id)) return false;
+      try {
+        const e = JSON.parse(line) as { event?: unknown; id?: unknown } | null;
+        return e?.event === event && e.id === id;
+      } catch {
+        return false; // a broken line is not an entry
+      }
+    });
   });
 }
 

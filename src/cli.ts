@@ -7,8 +7,8 @@ import { mirrorEnvPrefixes } from "./engine/template.js";
 import { effectiveVars, resumeRun, runFlow, type RunSummary } from "./engine/runner.js";
 import { previewFlowVars, watchPreviewText } from "./repos/watcher-preview.js";
 import { loadSettingsRules } from "./repos/settings-rules.js";
+import { recoverRunBeforeRead } from "./engine/running.js";
 import { loadRun } from "./engine/state.js";
-import { recoverRunById } from "./engine/running.js";
 import { getRepo, listAllRepos } from "./auth/repos.js";
 import { getUser } from "./auth/users.js";
 import { effectiveRepoWatchers, listRepoWatchers } from "./repos/watchers.js";
@@ -487,7 +487,7 @@ async function main(argv: string[]): Promise<number> {
       const runsDir = resolve(values["runs-dir"] ?? join(factoryHome(), "runs"));
       if (!values.force) {
         // A missing run is reported by resumeRun.
-        recoverRunById(runsDir, arg);
+        recoverRunBeforeRead(runsDir, arg);
         const run = loadRun(runsDir, arg);
         if (run) {
           const config = loadConfig();

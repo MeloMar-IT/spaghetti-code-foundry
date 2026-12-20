@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "no
 import { inGithubContainer, safeGitEnv } from "../containers/github-box.js";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
-import type { HealingProblem } from "../monitor/healing.js";
+import { failureOf, type HealingProblem } from "../monitor/healing.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
 import { recordStepStat, stepStatOf } from "../monitor/step-stats.js";
@@ -188,6 +188,8 @@ export interface ApprovalDecision {
 }
 
 export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+  /** Why a `flow` step's sub-flow failed or stopped, for the run's healing record (#1653). Not stored. */
+  problem?: HealingProblem;
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
   oversize?: boolean;
   /** A step with `allow_commands` needed a command that was refused (the command): the loop stops the run there. Not stored. */
@@ -277,7 +279,7 @@ export function recordStep(step: Step, scope: Scope, engine: Engine, res: StepRe
   // only the attempt that cleared the report may read it: a refused or denied one never does
   const risky = engine.riskyAttempt === logFile ? riskyStepRecord(engine.summary.runDir, res.output ?? "") : undefined;
   if (risky?.failure) res = { ...res, ok: false, error: res.ok || !res.error ? risky.failure : `${res.error}; ${risky.failure}` };
-  const { oversize: _oversize, refusedCommand: _refused, refusals: _refusals, allowRules: _allowRules, ...stored } = res;
+  const { problem: _problem, oversize: _oversize, refusedCommand: _refused,refusals: _refusals, allowRules: _allowRules, ...stored } = res;
   // What test-slot reported about processes the tests left behind, over every try of this visit.
   const reports = slotWaitDirOf(engine.summary.runDir, logFile);
   const leftovers = readLeftovers(reports);
@@ -960,7 +962,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const r = await engine.runLoop(subScope, null);
       const ok = r.outcome === "succeeded";
       // a limit or plugin stop inside the sub-flow sets engine.nestedStop: the parent loop ends the run there, `on_failure` is not followed
-      return { ...(!ok && r.envFailed ? { envFailed: true } : {}), ok, output: r.lastOutput,error: ok ? undefined : `sub-flow ${flow.name} ${r.outcome}${r.reason ? `: ${r.reason}` : ""}` };
+      // the cause goes on to the parent step: the loop's own problem (a loop limit, say), else the inner failed step
+      const problem = ok ? undefined : r.problem ?? (r.failedStep ? failureOf({ outcome: "failed", failedStep: r.failedStep, ...(r.envFailed ? { envFailed: true } : {}) }, false) : undefined);
+      return { ...(!ok && r.envFailed ? { envFailed: true } : {}), ...(problem ? { problem } : {}), ok,output: r.lastOutput,error: ok ? undefined : `sub-flow ${flow.name} ${r.outcome}${r.reason ? `: ${r.reason}` : ""}` };
     }
 
     case "approval":

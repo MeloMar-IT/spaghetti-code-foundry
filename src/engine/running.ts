@@ -3,10 +3,10 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, open
 import { basename, join } from "node:path";
 import { factoryHome } from "../flow/load.js";
 import { healingOf, noteFailure } from "../monitor/healing.js";
-import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
+import { heldRunCopyFile, isHeldRunDir, pendingRunCopies, restoreHeldRunCopy, type HeldRecovery } from "./held-run.js";
+import { bootTime, runDirCandidates, runDriverHolder, RunStateBusyError, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { validKeptStep } from "../containers/kept-steps.js";
-import { hasHeldCopy, heldCopyRunDirs, restoreHeldCopy } from "./held-run.js";
 import { allRunsDirs, appendLiveLog, pidAlive, RUN_ID_RE, rewriteRunMark, runDirOf, runFile, saveRun, workspaceFolderIn, workspaceFoldersIn, type RunSummary } from "./state.js";
 
 /**
@@ -206,34 +206,6 @@ export function runAwaitsResume(runsDir: string, runId: string): boolean {
   }
 }
 
-/**
- * Puts back the copy a cut-off save left of a run.json that was written during a sandboxed step (#1657, held-run.ts). Nothing
- * while a live process drives the run, or while its state lock is busy (the next resume or start tries again). Never throws.
- */
-export function recoverRunFile(runDir: string, data: string = process.env.FACTORY_HOME ?? factoryHome()): boolean {
-  try {
-    if (!hasHeldCopy(runDir, data) || runDriverHolder(runDir)) return false;
-    return withRunStateLock(runDir, () => runDriverHolder(runDir) === undefined && restoreHeldCopy(runDir, data), 0);
-  } catch {
-    return false;
-  }
-}
-
-/** The same for one run by its id, before the run is read. Never throws. */
-export function recoverRunById(runsDir: string, runId: string): void {
-  try {
-    const dir = runDirOf(runsDir, runId);
-    if (dir) recoverRunFile(dir);
-  } catch {
-    // the read that follows reports what is wrong
-  }
-}
-
-/** The same for every copy that is left (server start); gives the run folders that were put back. Never throws. */
-export function recoverRunFiles(data: string = process.env.FACTORY_HOME ?? factoryHome()): string[] {
-  return heldCopyRunDirs(data).filter((dir) => recoverRunFile(dir, data));
-}
-
 export interface FreedLock {
   runId: string;
   repo: string;
@@ -255,6 +227,50 @@ export { bootTime, withRunStateLock };
 /** The first save of a resumed run: from here on it has a live process again. */
 export function saveResumedRun(run: RunSummary, waitMs?: number): void {
   withRunStateLock(run.runDir, () => saveRun(run), waitMs);
+}
+
+const dataHome = (): string => process.env.FACTORY_HOME ?? factoryHome();
+
+export type RunRecovery = HeldRecovery | "busy";
+
+/**
+ * Finishes a write of a held run.json that was cut off (held-run.ts), under the run's state lock and only when no live
+ * process drives the run ("busy" otherwise). The copy of a run folder that is gone is dropped. Never throws.
+ */
+export function recoverHeldRunCopy(runDir: string, data: string, o: { ownPidDead?: boolean; bootMs?: number } = {}): RunRecovery {
+  try {
+    if (isHeldRunDir(runDir)) return "busy";
+    const copy = heldRunCopyFile(runDir, data);
+    if (!existsSync(copy)) return "none";
+    if (!lstatSync(runDir, { throwIfNoEntry: false })) {
+      rmSync(copy, { force: true });
+      return "dropped";
+    }
+    return withRunStateLock(runDir, () => (runDriverHolder(runDir, o) ? "busy" : restoreHeldRunCopy(runDir, data)), 0);
+  } catch (e) {
+    return e instanceof RunStateBusyError ? "busy" : "failed";
+  }
+}
+
+/** Recovers every pending copy of the data folder. Gives the ids of the runs that were restored and that could not be. Never throws. */
+export function recoverHeldRunCopies(data: string, o: { ownPidDead?: boolean; bootMs?: number } = {}): { restored: string[]; failed: string[] } {
+  const out: { restored: string[]; failed: string[] } = { restored: [], failed: [] };
+  for (const runDir of pendingRunCopies(data)) {
+    const done = recoverHeldRunCopy(runDir, data, o);
+    if (done === "restored") out.restored.push(basename(runDir));
+    else if (done === "failed") out.failed.push(basename(runDir));
+  }
+  return out;
+}
+
+/** Why a backup or export stops. */
+export const unrestoredText = (runIds: string[]): string => `the record of these runs was cut off while it was written and cannot be restored: ${runIds.join(", ")}`;
+
+/** Before a run is read by its id (its record may be damaged or missing): recovers it. Throws when that fails. */
+export function recoverRunBeforeRead(runsDir: string, runId: string): void {
+  for (const dir of runDirCandidates(runsDir, runId)) {
+    if (recoverHeldRunCopy(dir, dataHome()) === "failed") throw new Error(`run ${runId}: its run.json was cut off while it was written and cannot be restored yet (is the disk full?)`);
+  }
 }
 
 /**
@@ -279,7 +295,11 @@ export function markRunInterrupted(runDir: string, o: { ownPidDead?: boolean; bo
   };
   try {
     if (held()) return false;
-    const done = withRunStateLock(runDir, () => rewriteRunMark(runDir, change, o.hooks), 0);
+    const done = withRunStateLock(runDir, () => {
+      // a write that was cut off is finished first: the record may not parse
+      if (!held() && !isHeldRunDir(runDir)) restoreHeldRunCopy(runDir, dataHome());
+      return rewriteRunMark(runDir, change, o.hooks);
+    }, 0);
     if (done) appendLiveLog(runDir, "■ interrupted: its process was gone, so the server saved it as interrupted");
     return done;
   } catch {

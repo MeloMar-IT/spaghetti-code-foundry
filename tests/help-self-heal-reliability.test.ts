@@ -7,7 +7,7 @@ import { withAuthLock } from "../src/auth/store.js";
 import type { RunSummary } from "../src/engine/state.js";
 import "../src/help/store.js"; // loads before the guard: the store, the guard and the credentials import each other
 import { parseFlow } from "../src/flow/load.js";
-import { claimHeal, finishHeal, healAttemptId, healCostToday, healKey, healPath, healSpentToday, noteHealSpend, readStore, settleRunning, type HealEntry } from "../src/help/self-heal.js";
+import { claimHeal, finishHeal, healAttemptId, healCostToday, healKey, healPath, healSpendPath, healSpentToday,noteHealSpend, readStore, settleRunning, type HealEntry } from "../src/help/self-heal.js";
 import { addUsage, readUsage } from "../src/help/store.js";
 import type { ToolRunner } from "../src/help/tools.js";
 import { HelpTurns, callCap, questionCostInFlight, retryQuestionUsage } from "../src/help/turn.js";
@@ -45,7 +45,7 @@ beforeEach(() => {
   clock = { t: NOW.getTime() };
 });
 afterEach(() => {
-  for (const file of [healPath(), `${healPath()}.tmp`, auditPath(), join(home, "help.json")]) rmSync(file, { recursive: true, force: true });
+  for (const file of [healPath(), `${healPath()}.tmp`, healSpendPath(), `${healSpendPath()}.tmp`, auditPath(), join(home, "help.json"), join(home, "help-holds.json")]) rmSync(file, { recursive: true, force: true });
   env.close();
 });
 
@@ -227,11 +227,11 @@ describe("the shared daily budget", () => {
     budget(3);
     claim("running");
     expect(cap()).toBe(3);
-    noteHealSpend(healKey("running", "a"), 0.7);
-    noteHealSpend(healKey("running", "a"), Number.NaN);
+    const today = "2026-03-01";
+    noteHealSpend(healKey("running", "a"), [{ day: today, usd: 0.5 }], 0.2);
     expect(cap()).toBeCloseTo(2.3);
-    expect(healSpentToday(entries(), NOW)).toBe(2);
-    noteHealSpend(healKey("running", "a"), 2.5);
+    expect(healSpentToday(entries(), NOW)).toBe(2); // 0.5 spent and the rest of the reservation
+    noteHealSpend(healKey("running", "a"), [{ day: today, usd: 0.5 }, { day: today, usd: Number.NaN }], 2);
     expect(healSpentToday(entries(), NOW)).toBe(2.5);
     settleRunning();
     expect(entries()[0]).toMatchObject({ result: "failed", costUsd: 2.5 });
@@ -253,7 +253,7 @@ describe("the shared daily budget", () => {
     const results = [answered(0.4, { tool: "github_status" }), answered(0.4)];
     await healer({
       run: async (o: ClaudeRunOptions) => {
-        during.push(entries()[0]!.costUsd);
+        during.push(healCostToday(entries(), NOW));
         offered.push(o.maxBudgetUsd!);
         return results.shift()!;
       },
@@ -266,7 +266,7 @@ describe("the shared daily budget", () => {
   it("makes no call whose cost cannot be stored", async () => {
     failed("nostore-1");
     let calls = 0;
-    await healer({ tools: async () => (breakStore(), { note: "read", sources: [] }), run: async () => (calls++, answered()) }).check();
+    await healer({ tools: async () => (mkdirSync(`${healSpendPath()}.tmp`, { recursive: true }), { note: "read", sources: [] }), run: async () => (calls++, answered()) }).check();
     expect(calls).toBe(0);
   });
 
@@ -301,7 +301,7 @@ describe("the shared daily budget", () => {
     await healer({
       run: async () => {
         healCalls++;
-        committed = entries()[0]!.costUsd;
+        committed = healCostToday(entries(), NOW);
         // asked while the investigation's call runs: its committed cost is not offered again
         turns.ask({ id: env.ann.id, role: "user" }, { question: "What happened?" });
         await waitFor(() => offered.length === 1);
@@ -347,30 +347,99 @@ describe("the shared daily budget", () => {
   const next = new Date("2026-03-02T00:01:00.000Z");
   const capAt = (now: Date) => callCap(env.config, { free: false }, { unrecorded: 0 }, { now: () => now });
 
-  it("counts an investigation on the day of its last call, also while it runs", () => {
-    budget(3);
-    claim("night", late);
-    noteHealSpend(healKey("night", "a"), 1, next);
-    expect(capAt(next)).toBe(2);
-    expect(healSpentToday(entries(), next)).toBe(2);
-    finishHeal(healKey("night", "a"), { result: "asked", costUsd: 1, spentAt: next.toISOString() });
-    expect(healCostToday(entries(), next)).toBe(1);
-    expect(healCostToday(entries(), late)).toBe(0);
+  const DAY_LATE = "2026-03-01";
+  const DAY_NEXT = "2026-03-02";
+
+  it("charges each day only what was spent on it, over two calls across midnight", async () => {
+    budget(20);
+    clock.t = late.getTime() - 60_000;
+    failed("two-1", late.toISOString());
+    const during: number[][] = [];
+    const offered: number[] = [];
+    const results = [answered(1, { tool: "github_status" }), answered(0.1)];
+    await healer({
+      run: async (o: ClaudeRunOptions) => {
+        offered.push(o.maxBudgetUsd!);
+        if (offered.length === 1) clock.t = late.getTime();
+        else {
+          during.push([healCostToday(entries(), late), healCostToday(entries(), next)]);
+          clock.t = next.getTime();
+        }
+        return results.shift()!;
+      },
+    }).check();
+    // while the second call runs: the first on its day, and what the second may cost
+    expect(during[0]![0]).toBeCloseTo(1 + offered[1]!);
+    expect([healCostToday(entries(), late), healCostToday(entries(), next)]).toEqual([1, 0.1]);
+    expect(healSpentToday(entries(), next)).toBe(0.1);
   });
 
-  it("counts a call a restart cut off past midnight on the new day", () => {
-    budget(3);
+  it("offers a call after midnight the shared budget of the new day", async () => {
+    budget(3, { per_run_usd: 3 });
+    clock.t = late.getTime();
+    failed("offer-1", late.toISOString());
+    const offered: number[] = [];
+    const results = [answered(1, { tool: "github_status" }), answered(0.05)];
+    await healer({
+      // midnight passes between the two calls, while the look-up runs
+      tools: async (_asker, call) => {
+        if (call.tool === "github_status") {
+          clock.t = next.getTime();
+          addUsage(env.ann.id, { costUsd: 1.5 }, { now: () => next });
+        }
+        return { note: "read", sources: [] };
+      },
+      run: async (o: ClaudeRunOptions) => (offered.push(o.maxBudgetUsd!), results.shift()!),
+    }).check();
+    // 3 of the new day, less the questions of that day; the 1 of the old day is not taken off again
+    expect(offered[1]).toBeCloseTo(1.5);
+  });
+
+  it("holds the rest of a running reservation on each day, and what was spent on its own", () => {
+    claim("night", late);
+    noteHealSpend(healKey("night", "a"), [{ day: DAY_LATE, usd: 1.5 }], 0.2);
+    expect(healSpentToday(entries(), late)).toBe(1.5 + 0.5);
+    expect(healSpentToday(entries(), next)).toBe(0.5);
+    expect(healCostToday(entries(), next)).toBe(0.2);
+  });
+
+  it("charges only the unknown rest after a restart, on the latest day it can be of", () => {
     claim("cut", late);
-    noteHealSpend(healKey("cut", "a"), 2, late);
-    settleRunning(next, 600_000);
-    expect(entries()[0]).toMatchObject({ result: "failed", costUsd: 2, spentAt: next.toISOString() });
-    expect(capAt(next)).toBe(1);
+    noteHealSpend(healKey("cut", "a"), [{ day: DAY_LATE, usd: 0.5 }], 0.3);
+    settleRunning(new Date("2026-03-05T12:00:00.000Z"), 600_000);
+    expect(entries()[0]).toMatchObject({ result: "failed", costUsd: 2, days: [{ day: DAY_LATE, usd: 0.5 }, { day: DAY_NEXT, usd: 1.5 }] });
+    expect(healCostToday(entries(), new Date("2026-03-05T12:00:00.000Z"))).toBe(0);
   });
 
   it("does not move an old cut-off investigation to the day of a late restart", () => {
     claim("old", new Date("2026-02-20T10:00:00.000Z"));
     settleRunning(next, 600_000);
     expect(healCostToday(entries(), next)).toBe(0);
+    expect(entries()[0]?.days).toEqual([{ day: "2026-02-20", usd: 2 }]);
+  });
+
+  it.each([
+    ["finished", () => finishHeal(healKey("twice", "a"), { result: "asked", costUsd: 1, days: [{ day: DAY_LATE, usd: 1 }] }), 1],
+    ["settled", () => settleRunning(next), 2],
+  ])("adds nothing twice when it is %s again after a failed write", (_name, end, cost) => {
+    claim("twice", late);
+    noteHealSpend(healKey("twice", "a"), [{ day: DAY_LATE, usd: 1 }], 0.5);
+    breakStore();
+    expect(end).toThrow();
+    // the spending is stored although the result is not
+    expect(healCostToday(entries(), late)).toBeGreaterThanOrEqual(1);
+    mendStore();
+    end();
+    end();
+    expect(entries()[0]).toMatchObject({ costUsd: cost });
+    expect((entries()[0]?.days ?? []).reduce((n, d) => n + d.usd, 0)).toBe(cost);
+  });
+
+  it("charges the rest of the reservation on the day a call of unknown cost ended", async () => {
+    clock.t = late.getTime();
+    failed("unknown-1", late.toISOString());
+    await healer({ run: async () => ({ ok: true, output: JSON.stringify(ANSWER) }) as ClaudeRunResult }).check();
+    expect(entries()[0]).toMatchObject({ costUsd: 2, days: [{ day: DAY_LATE, usd: 2 }] });
   });
 
   it("dates an investigation whose call ends after midnight", async () => {
@@ -382,7 +451,7 @@ describe("the shared daily budget", () => {
         return answered();
       },
     }).check();
-    expect(entries()[0]).toMatchObject({ costUsd: 0.5, spentAt: next.toISOString() });
+    expect(entries()[0]).toMatchObject({ costUsd: 0.5, days: [{ day: DAY_NEXT, usd: 0.5 }] });
     expect(healCostToday(entries(), next)).toBe(0.5);
   });
 });

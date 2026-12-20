@@ -2127,7 +2127,7 @@ Runs survive restarts: if the Foundry stops mid-run, the run is marked *interrup
 resumed. A run is never left as *running* when nothing drives it any more. At start-up, and then
 every minute, the server saves each stored *running* run whose process is gone as interrupted. The
 run's stored status is `failed` with the reason "interrupted by a restart of the server — resume it
-to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it.
+to continue"; the run list and the digest show it as interrupted, and `runs cancel` and the lists agree on it. A live run is never touched. A run that another live process drives (an `scf resume` in a terminal) is not saved as interrupted either: it stays *running* until that process ends it. A run's `run.json` that a crash or a full disk left cut off or damaged while a sandboxed step was running is restored from its recovery copy (in `sandbox-guard/` in the data folder) at the next server start, sweep, resume or backup, before the run is read. If it cannot be restored, the resume or backup stops and names the run.
 
 A run container keeps a step that was in flight through a restart. If that step has not been picked up yet and the run cannot go on for a reason of its own — the credential store cannot be read, a stop or budget check ends the run first — the run is also marked *interrupted*, not *failed*, and the container and the step are kept. The next resume picks the step up without running it again. A step that was picked up never starts over, even when the credentials it started with can no longer be read.
 
@@ -4604,7 +4604,7 @@ monitor:
   story is made and the finding goes to a person (the item says so). The new story has a
   **Tried before** section with the facts and the line it takes. **Needs you** shows one line per
   earlier story with what it tried. Changed files are read from the fix commit; a commit that
-  cannot be read in time is retried later: after 3 failed reads the monitor tries again every 6 hours, and the log says once that the tries ran out. A run read without a fix commit is not read again.
+  cannot be read in time is retried later: after 3 failed reads the monitor tries again every 6 hours, and the log says once that the tries ran out. A run read without a fix commit is not read again. At most 10 such commits are read per check: the stories never tried come first, then those tried longest ago, so a story whose run cannot be read does not keep the others from being read.
 - **Two tries, then a person.** The monitor counts the bug stories it made for a finding. After
   two that did not fix it, it makes no third: the finding *needs you*, the log says so once
   (`story-skipped`, reason `two_tries`), and **Needs you** on **Today** shows one item for it. A story that
@@ -4629,7 +4629,11 @@ monitor:
 - **Never a story about a story.** A run that builds a bug story of the monitor is never a finding,
   whether it fails, hangs, is slow, loops, holds a lock or its label is wrong. This also holds for a
   story that a newer one replaced. A failed run of a bug story is written on the finding as "the
-  fix failed" (how often and when) and in the log.
+  fix failed" (how often and when) and in the log. The log line and the repair record are written
+  from `monitor-unsent.json` in the data folder: an event stays there until both have it, and a check
+  that stopped in between writes what is missing at the next check, so nothing is lost and nothing is
+  written twice. An older version does not read that file; its events are written when this version
+  runs again.
 
 *Unexplained* is strict: no rule in the Foundry's failure rules matched (an AI's summary does not
 count). An ordinary failing command (`exit code 1`) is explained. The request-limit numbers come
@@ -4767,7 +4771,10 @@ sidebar, then **Problems** under **Operations**.
   from the investigator" for your repairs that came after one. If the record starts less than 30 days ago, the page says
   when it starts; older runs are not counted. The record is the `healing` field of each run's `run.json`: there is no
   separate file. A run record from an older version has no such field and is not counted, and a run record that cannot
-  be read marks the figures as incomplete.
+  be read marks the figures as incomplete. A run that an older version finished while one of its cases was still open is
+  left out of the open and repaired counts (whether it was repaired is not known), and the page says the figures are
+  incomplete. While the run history is still being read (it is read in batches, and a read that takes over 10 seconds
+  goes on in the background), the page says so too, and the figures are incomplete until the read ends.
 - **Actions.** **Switch bug-fix changes off** / **Switch bug-fix changes on** (the same as on the Watchers page; while bug-fix
   changes are off the monitor still records problems, but makes no bug story and writes no comment). **Turn the monitor off** /
   **Turn the monitor on** switch the whole monitor (`monitor.enabled`; a confirmation asks first when you turn it off). **Mute** and
@@ -5228,6 +5235,10 @@ Anyone who can put the build label on an issue can add this heading, the same as
   the tests failed before any change, lists the failing tests that are not named, and the log shows
   the rest. Add them to the heading and resume the run; a resume reads the issue again.
 - **No test is named:** the run stops and lists the failing tests.
+- **The record cannot be saved** (a full disk, for example): the failing tests are still printed in the run log. The
+  run log then says `stop record: not saved (<code>)` or `verdict file: not saved (<code>)`. The record and the
+  verdict file are written to a temporary file first and renamed into place, so a reader never sees a half-written
+  file. A stop whose record is not saved does not count toward a red branch (#1654).
 - **The tests pass before the change:** the run goes on as always. If the issue names tests, the
   report says that they already pass.
 
@@ -6574,7 +6585,7 @@ The digest also has a **Repaired without you** section (left out when nothing fa
 record could be read). It has one line for the last 7 days and one for the last 30 days, with the same counts as the
 [Problems page](#the-problems-page) (by a fixed rule, by the investigator, by you, still open, and the share without you),
 then the causes that needed you: at most 5, then "and N more causes". It also says when some run records cannot be read,
-or come from an older version and are not counted, so the figures are then incomplete. The figures come from the run
+or come from an older version and are not counted, so the figures are then incomplete. Runs that an older version finished with an open case, and a history that is still being read, also make the figures incomplete. The figures come from the run
 records (`run.json`), not from the lines of the other repair logs.
 
 #### Self-update
@@ -12395,8 +12406,9 @@ The answer stops looking things up after the limits of `help.investigate` (defau
 The per-call cost and time limits (`timeout_seconds`, `max_cost_usd_per_turn`) and the daily budget
 (`daily_budget_usd`) apply to every model call of an answer, and they are checked again before each one. Questions
 that run at the same time share the daily budget: each one's cap leaves out what the others hold for their calls. A
-call that a restart interrupts is charged its reserved amount on the day of the restart, unless it never started; a
-call whose cost cannot be stored is tried to store again. When the
+call that a restart interrupts is charged its reserved amount on the last day it could still have run (its time limit
+plus a minute), never later than the restart, unless it never started; a call whose cost cannot be stored is tried to
+store again. When the
 daily budget is used up, the question ends with the message that the budget for Ask Foundry is used up; no further call is made. A pause or a
 stop ends the answer at once, and nothing that is still being looked up is accepted.
 
@@ -12983,8 +12995,8 @@ changes without you. It does one of these, and no more than one per failure:
   Ask Foundry model is used.
   The investigations and the questions share `help.daily_budget_usd`. Before each model call, an investigation
   stores what that call may cost, and a question counts what the investigations spent today and what they hold
-  in a call in progress. An investigation's spending counts on the day of its last model call; a running
-  investigation counts for today. Questions go first: an investigation's reservation that is not used yet does not hold
+  in a call in progress. Each model call's cost counts on the UTC day it ended; a running investigation's
+  reservation counts for today. Questions go first: an investigation's reservation that is not used yet does not hold
   back a question. While questions still running may use the rest of the budget, a new failure waits for a later
   look. If the record of
   self-healing cannot be read while that budget is set, questions are refused instead of counted as free.
@@ -13202,6 +13214,8 @@ read their history until you switch it on again.
 **Going back to an older build.** An older build refuses `help.json` once a rating is stored, and it
 refuses the `help` keys `paused` and `pilot_accounts` and `audience: pilot`. Before you go back, export the
 conversations you want to keep, delete the rated ones, and take those keys out of `config.yaml`.
+The open call holds (`help-holds.json`) and the self-healing spending by day (`help-self-heal-spend.json`) are
+separate files that an older build does not read: a cost still open in them at the rollback is not counted there.
 
 ### Who may ask, what is kept, and what is logged
 

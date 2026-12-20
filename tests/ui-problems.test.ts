@@ -127,6 +127,13 @@ describe("Repaired without you", () => {
     expect(main.textContent).toContain("3 failed runs from older versions");
   });
 
+  it("says why the figures are incomplete", async () => {
+    state.healing = { ...healing(), incompatible: 1, stillReading: true };
+    const text = (await draw()).textContent;
+    expect(text).toContain("1 run was finished by an older version: the figures are incomplete.");
+    expect(text).toContain("The run history is still being read");
+  });
+
   it("says when nothing failed, and draws nothing without figures", async () => {
     state.healing = healing({ failed: 0, afterQuestion: 0 });
     expect((await draw()).textContent).toContain("No failed or stopped runs in the last 30 days.");

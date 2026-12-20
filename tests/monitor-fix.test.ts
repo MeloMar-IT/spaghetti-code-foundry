@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { changedFiles } from "../src/monitor/attempts.js";
 import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import type { RunBrief } from "../src/engine/state.js";
@@ -12,6 +12,7 @@ import { logFile, type LogEntry, type Mute, type Verdict } from "../src/monitor/
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
 import { FIXED_MARKER, markerFor } from "../src/monitor/story.js";
+import { FixRunReads } from "../src/monitor/fix-reads.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 
@@ -567,6 +568,43 @@ describe("did the fix work? (Monitor and Reporter)", () => {
       expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts"] });
       saveFindings(loadFindings(file).findings, file);
       expect(stored().earlier![0]).toMatchObject({ fixCommit: SHA, changed: ["src/a.ts"] });
+    });
+
+    it("gets an eleventh story back while ten runs before it stay unreadable, through the real scheduler (#1642)", async () => {
+      const unreadable = Array.from({ length: 10 }, (_, i) => 501 + i);
+      setup([rolledBack("a", unreadable, 102), rolledBack("b", [511], 103)]);
+      const runsDir = join(gh.tmp, "runs");
+      const written = new Date("2026-01-01T00:00:00Z");
+      const write = (issue: number, text: string) => {
+        const runJson = join(runsDir, `r${issue}`, "run.json");
+        writeFileSync(runJson, text);
+        utimesSync(runJson, written, written);
+      };
+      const good = (issue: number) => JSON.stringify({
+        runId: `r${issue}`, flow: "issue-gitflow", status: "succeeded", startedAt: iso(-30), finishedAt: iso(-29), runDir: join(runsDir, `r${issue}`),
+        vars: { github_repo: TARGET, issue: String(issue) }, history: [{ id: "hotfix_done", type: "shell", visit: 1, ok: true, output: `MAIN: ${SHA}` }],
+      });
+      for (const issue of [...unreadable, 511]) {
+        mkdirSync(join(runsDir, `r${issue}`), { recursive: true });
+        write(issue, good(issue));
+      }
+      const real = new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) });
+      expect(real.briefs()).toHaveLength(11);
+      for (const issue of unreadable) write(issue, "#".repeat(good(issue).length));
+      // Only the reads for a fix commit: the monitor also reads runs for other things.
+      const load = vi.spyOn(FixRunReads.prototype, "load");
+      monitor = newMonitor(at(0), real);
+      // Six hours apart: every cooldown is over at the next check, so all ten can be read again each time.
+      const perCheckReads: number[] = [];
+      for (const h of [2, 8, 14, 20]) {
+        load.mockClear();
+        await check(h);
+        perCheckReads.push(load.mock.calls.length);
+      }
+      load.mockRestore();
+      expect(perCheckReads).toEqual([10, 10, 10, 10]);
+      expect(stored(1).earlier![0]).toMatchObject({ issue: 511, fixCommit: SHA, changed: ["src/a.ts"] });
+      expect(stored(0).earlier!.filter((e) => e.fixCommit)).toEqual([]);
     });
   });
 

@@ -164,7 +164,7 @@ export function releaseStaleReservations(stillWaits: (runId: string) => boolean)
   return released;
 }
 
-export const waitsForPlace =(t: Pick<Target, "provider">): boolean => LOCAL_KINDS.includes(t.provider.kind);
+export const waitsForPlace = (t: Pick<Target, "provider">): boolean => LOCAL_KINDS.includes(t.provider.kind);
 
 export const MODEL_WAIT_CANCELLED = "cancelled while waiting for the model";
 

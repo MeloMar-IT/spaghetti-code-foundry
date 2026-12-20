@@ -5,7 +5,7 @@ import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { loadConfig } from "../config.js";
 import { listAllRunIds, listRunIds, loadRun, pidAlive, runsArchiveDir, type RunSummary } from "../engine/state.js";
-import { healingDigestLines, healingRunOf } from "../monitor/healing.js";
+import { healingDigestLines, healingRunOf, type HealingFigures } from "../monitor/healing.js";
 import { healingReport } from "../monitor/healing-history.js";
 import { digestRepairLines, repairsSince } from "../monitor/repair-log.js";
 import { sendDesktop } from "../notify.js";
@@ -279,7 +279,7 @@ export function loadAllRuns(runsDir: string): RunSummary[] {
   });
 }
 
-export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; only the "Archived by itself" section reads them (default: `runs`). */ allRuns?: RunSummary[]; home: string; now: Date; alive?: (pid: unknown) => boolean; /** The configured runs at once: with it the digest says how long the governor held them below. */ configured?: number }): { text: string; line: string } {
+export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; only the "Archived by itself" section reads them (default: `runs`). */ allRuns?: RunSummary[]; home: string; now: Date; alive?: (pid: unknown) => boolean; /** The configured runs at once: with it the digest says how long the governor held them below. */ configured?: number; /** The figures of "Repaired without you" (read by the caller: the history is read without blocking). */ healing?: HealingFigures }): { text: string; line: string } {
   const facts = digestFacts(o.runs, o.now, 24, o.alive);
   const since = new Date(o.now.getTime() - 86_400_000).toISOString();
   /** The last result of a helper, or nothing when it is old (the helper is not installed any more, or stopped). */
@@ -325,7 +325,7 @@ export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; onl
     part("Error budget", () => backLines(budgetFile(o.home), o.now)),
     part("Weekly reliability report", () => weekDigestLines(weekFile(o.home), o.now)),
     part("Automatic repairs", () => digestRepairLines(repairsSince(o.now.getTime() - 86_400_000, { file: join(o.home, "monitor-repairs.jsonl") }))),
-    part("Repaired without you", () => healingDigestLines(healingReport(join(o.home, "runs"), (o.allRuns ?? o.runs).map(healingRunOf), o.now))),
+    part("Repaired without you", () => (o.healing ? healingDigestLines(o.healing) : [])),
   ];
   const text = digestReport({ ...facts, extra }, o.now);
   const dir = join(o.home, "digest");
@@ -397,7 +397,10 @@ export async function opsCommand(name: string, positionals: string[], cliPath: s
         out(`${now.toISOString()} report written: ${join(dir, "report.md")}`);
       } else if (name === "blockage") runBlockage({ runs: loadRuns(), dir, serviceLog: logTail(), repos: knownWatcherRepos(), limit: runLimit(configured(), now, capsPath(dataDir())), now }), out(`${now.toISOString()} report written: ${join(dir, "report.md")}`);
       else {
-        const r = runDigest({ runs: loadRuns(), allRuns: loadAllRuns(join(dataDir(), "runs")), home: dataDir(), now, configured: configured() });
+        const allRuns = loadAllRuns(join(dataDir(), "runs"));
+        // figures that cannot be made leave that section out, not the whole digest
+        const healing = await healingReport(join(dataDir(), "runs"), allRuns.map(healingRunOf), now).catch(() => undefined);
+        const r = runDigest({ runs: loadRuns(), allRuns, home: dataDir(), now, configured: configured(), ...(healing ? { healing } : {}) });
         await sendDesktop({ title: "Foundry digest", message: r.line });
         out(`${now.toISOString()} ${r.line} — ${join(dir, "report.md")}`);
       }
