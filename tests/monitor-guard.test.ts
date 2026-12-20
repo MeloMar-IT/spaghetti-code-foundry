@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { loadFindings } from "../src/monitor/findings.js";
 import type { Names } from "../src/monitor/clean.js";
 import {
   currentState, describeEntry, guardFile, loadGuard, logFile, logLine, lockDir, HARD_LOG_BYTES, MAX_LINE_BYTES, MAX_LOG_BYTES, olderLogFile, saveGuard, storiesState,
-  breakerNow, openBreaker, storiesVerdict, switchStories, wasLogged, withMonitorLock, writeLog,type LogEntry, type Verdict,
+  breakerNow, openBreaker, storiesVerdict, switchStories, lookupLogged, wasLogged,withMonitorLock, writeLog,type LogEntry, type Verdict,
 } from "../src/monitor/guard.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { Reporter } from "../src/monitor/report.js";
@@ -314,6 +314,30 @@ describe("the log", () => {
     expect(wasLogged("fix-failed", "0123456789abcdef")).toBe(true);
     expect(wasLogged("fixed", "0123456789abcdef")).toBe(false);
     expect(wasLogged("fix-failed", "fedcba9876543210")).toBe(false);
+  });
+
+  it("lookupLogged says no for missing files", () => {
+    expect(lookupLogged("fix-failed", "0123456789abcdef")).toBe("no");
+    writeFileSync(join(home, "plain"), "x");
+    expect(lookupLogged("fix-failed", "0123456789abcdef", [join(home, "plain", "x.jsonl")])).toBe("no");
+  });
+
+  it("lookupLogged says unknown for a file it cannot read, unless the other file has the event", () => {
+    mkdirSync(olderLogFile());
+    writeFileSync(logFile(), "");
+    expect(lookupLogged("fix-failed", "0123456789abcdef")).toBe("unknown");
+    expect(wasLogged("fix-failed", "0123456789abcdef")).toBe(false);
+    writeFileSync(logFile(), logLine({ event: "fix-failed", id: "0123456789abcdef" }, new Date()) + "\n");
+    expect(lookupLogged("fix-failed", "0123456789abcdef")).toBe("yes");
+    expect(wasLogged("fix-failed", "0123456789abcdef")).toBe(true);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("lookupLogged says unknown for a log without read permission", () => {
+    writeFileSync(logFile(), logLine({ event: "fix-failed", id: "0123456789abcdef" }, new Date()) + "\n");
+    chmodSync(logFile(), 0o200);
+    expect(lookupLogged("fix-failed", "0123456789abcdef")).toBe("unknown");
+    chmodSync(logFile(), 0o600);
+    expect(lookupLogged("fix-failed", "0123456789abcdef")).toBe("yes");
   });
 
   it("a line after a cut one stays readable", () => {

@@ -171,12 +171,33 @@ export const TEST_RUNS_FILE = "test-runs";
 /** Made by test-slot when it could not add its line: the counts of the visit are then not complete. */
 export const TEST_RUNS_MISSING_FILE = "test-runs.missing";
 /**
- * Written by test-slot before a test command starts and removed once its line is in: left behind, the record is not known.
- * A pending file that test-slot finds before its own command makes it write `test-runs.missing` first, so a later command
- * does not hide it.
+ * The shared pending marker of older test-slot versions, still read as a marker. test-slot now also makes it, with
+ * TEST_RUNS_LEGACY_CONTENT, so that an older Foundry (after a rollback) never takes a step's counts as complete; it never
+ * removes it. With that content it is no marker here: the own files of the commands tell.
  */
 export const TEST_RUNS_PENDING_FILE = "test-runs.pending";
+/** See tools/test-slot, which writes this content. */
+export const TEST_RUNS_LEGACY_CONTENT = "see test-runs.*.pending\n";
+/**
+ * test-slot's own pending marker, `test-runs.<startMs>-<pid>.pending`: written before a test command starts and removed once
+ * its line is in; left behind, the record is not known. One per command, so commands running at the same time in one folder
+ * never remove each other's (see tools/test-slot, which writes this name).
+ */
+export const TEST_RUNS_PENDING_NAME = /^test-runs\.\d+-\d+\.pending$/;
 const TEST_RUN_MARKERS = [TEST_RUNS_MISSING_FILE, TEST_RUNS_PENDING_FILE];
+/** True for a file name that says the test run record is not complete. */
+export function isTestRunMarker(name: string): boolean {
+  return TEST_RUN_MARKERS.includes(name) || TEST_RUNS_PENDING_NAME.test(name);
+}
+/** The marker names in `dir`. Throws when the folder cannot be listed. */
+const testRunMarkers = (dir: string): string[] => readdirSync(dir).filter((n) => isTestRunMarker(n));
+/** True when this marker file says the record is not complete. Throws when it cannot be read. */
+function saysIncomplete(dir: string, name: string): boolean {
+  if (name !== TEST_RUNS_PENDING_FILE) return true;
+  const file = join(dir, name);
+  const st = lstatSync(file);
+  return !st.isFile() || st.size !== TEST_RUNS_LEGACY_CONTENT.length || readFileSync(file, "utf8") !== TEST_RUNS_LEGACY_CONTENT;
+}
 const TEST_RUN_KINDS = ["full", "below", "reused", "alone"] as const;
 export type TestRuns = Partial<Record<(typeof TEST_RUN_KINDS)[number], number>>;
 
@@ -187,7 +208,7 @@ export type TestRuns = Partial<Record<(typeof TEST_RUN_KINDS)[number], number>>;
 export function readTestRuns(dir: string): TestRuns | undefined {
   try {
     if (!lstatSync(dir).isDirectory()) return undefined;
-    if (TEST_RUN_MARKERS.some((m) => lstatSync(join(dir, m), { throwIfNoEntry: false }))) return undefined;
+    if (testRunMarkers(dir).some((n) => saysIncomplete(dir, n))) return undefined;
     const file = join(dir, TEST_RUNS_FILE);
     const st = lstatSync(file, { throwIfNoEntry: false });
     if (!st) return {};
@@ -208,7 +229,7 @@ export function readTestRuns(dir: string): TestRuns | undefined {
 export function removeTestRuns(dir: string): void {
   try {
     if (!lstatSync(dir).isDirectory()) return;
-    for (const n of [TEST_RUNS_FILE, ...TEST_RUN_MARKERS]) rmSync(join(dir, n), { recursive: true, force: true });
+    for (const n of [TEST_RUNS_FILE, ...testRunMarkers(dir)]) rmSync(join(dir, n), { recursive: true, force: true });
   } catch {
     // nothing to remove
   }
@@ -216,20 +237,31 @@ export function removeTestRuns(dir: string): void {
 
 /**
  * True when a folder of this run that no history record names (a step that did not finish before the run stopped, or a
- * parallel sibling whose record was lost) holds test run records. The totals of such a run are then not known.
- * `known` are the log files of the history. Never throws.
+ * parallel sibling whose record was lost) holds test run records, or cannot be looked into. The totals of such a run are
+ * then not known. `known` are the log files of the history. Never throws.
  */
 export function unrecordedTestRuns(runDir: string, known: string[]): boolean {
   const root = join(runDir, SLOT_WAITS_DIR);
-  let names: string[];
-  try {
-    names = readdirSync(root);
-  } catch {
-    return false;
-  }
   const named = new Set(known.map((l) => basename(l).replace(/\.log$/, "")));
-  const files = [TEST_RUNS_FILE, ...TEST_RUN_MARKERS];
-  return names.some((n) => !named.has(n) && files.some((f) => lstatSync(join(root, n, f), { throwIfNoEntry: false })));
+  try {
+    return readdirSync(root).some((n) => !named.has(n) && holdsTestRuns(join(root, n)));
+  } catch (e) {
+    return !isNoFolder(e);
+  }
+}
+
+/** Nothing there, or not a folder: there are no records. Any other error means they cannot be inspected. */
+function isNoFolder(e: unknown): boolean {
+  const code = e instanceof Error && "code" in e ? e.code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function holdsTestRuns(dir: string): boolean {
+  try {
+    return readdirSync(dir).some((f) => f === TEST_RUNS_FILE || (isTestRunMarker(f) && saysIncomplete(dir, f)));
+  } catch (e) {
+    return !isNoFolder(e);
+  }
 }
 
 /**
@@ -242,7 +274,7 @@ export function clearForNewTry(dir: string): void {
   if (!st.isDirectory()) return rmSync(dir, { force: true });
   for (const n of readdirSync(dir)) {
     const path = join(dir, n);
-    const keep = n === TRACK_FILE_NAME || n === TEST_RUNS_FILE || TEST_RUN_MARKERS.includes(n) || LEFTOVERS_NAME.test(n) || LOCK_WAIT_NAME.test(n);
+    const keep = n === TRACK_FILE_NAME || n === TEST_RUNS_FILE || isTestRunMarker(n) ||LEFTOVERS_NAME.test(n) || LOCK_WAIT_NAME.test(n);
     if (keep && lstatSync(path).isFile()) continue;
     rmSync(path, { recursive: true, force: true });
   }

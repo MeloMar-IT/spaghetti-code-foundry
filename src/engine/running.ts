@@ -252,10 +252,18 @@ export function recoverHeldRunCopy(runDir: string, data: string, o: { ownPidDead
   }
 }
 
+export interface HeldRecoveries {
+  restored: string[];
+  failed: string[];
+  /** Recovery copies (or their folder) that cannot be read, relative to the data folder. */
+  unreadable: string[];
+}
+
 /** Recovers every pending copy of the data folder. Gives the ids of the runs that were restored and that could not be. Never throws. */
-export function recoverHeldRunCopies(data: string, o: { ownPidDead?: boolean; bootMs?: number } = {}): { restored: string[]; failed: string[] } {
-  const out: { restored: string[]; failed: string[] } = { restored: [], failed: [] };
-  for (const runDir of pendingRunCopies(data)) {
+export function recoverHeldRunCopies(data: string, o: { ownPidDead?: boolean; bootMs?: number } = {}): HeldRecoveries {
+  const { runDirs, unreadable } = pendingRunCopies(data);
+  const out: HeldRecoveries = { restored: [], failed: [], unreadable };
+  for (const runDir of runDirs) {
     const done = recoverHeldRunCopy(runDir, data, o);
     if (done === "restored") out.restored.push(basename(runDir));
     else if (done === "failed") out.failed.push(basename(runDir));
@@ -264,7 +272,25 @@ export function recoverHeldRunCopies(data: string, o: { ownPidDead?: boolean; bo
 }
 
 /** Why a backup or export stops. */
-export const unrestoredText = (runIds: string[]): string => `the record of these runs was cut off while it was written and cannot be restored: ${runIds.join(", ")}`;
+export function unrestoredText(runIds: string[], unreadable: readonly string[] = []): string {
+  const parts: string[] = [];
+  if (runIds.length > 0) parts.push(`the record of these runs was cut off while it was written and cannot be restored: ${runIds.join(", ")}`);
+  if (unreadable.length > 0) parts.push(`these recovery copies in the data folder cannot be read, so a cut-off run record may be missed: ${unreadable.join(", ")}`);
+  return parts.join("; ");
+}
+
+/**
+ * What the server logs about a recovery. The unreadable copies are named only when they differ from `lastUnreadable` (the
+ * value the call before gave back), so the sweep does not repeat them every minute.
+ */
+export function recoveryLogLines(r: HeldRecoveries, lastUnreadable: string): { lines: string[]; lastUnreadable: string } {
+  const lines: string[] = [];
+  if (r.restored.length > 0) lines.push(`run record(s) restored after a cut-off write: ${r.restored.join(", ")}`);
+  if (r.failed.length > 0) lines.push(`! run record(s) cut off while written cannot be restored yet: ${r.failed.join(", ")}`);
+  const unreadable = r.unreadable.join(", ");
+  if (unreadable && unreadable !== lastUnreadable) lines.push(`! recovery copies that cannot be read (a cut-off run record may not be restored): ${unreadable}; check them in the data folder`);
+  return { lines, lastUnreadable: unreadable };
+}
 
 /** Before a run is read by its id (its record may be damaged or missing): recovers it. Throws when that fails. */
 export function recoverRunBeforeRead(runsDir: string, runId: string): void {

@@ -12,6 +12,34 @@ const MIN = 60_000;
 interface VisitTime { readonly each: number; readonly total: number }
 /** The rule for a slow visit: its figure is more than `factor` times the usual figure, and the whole visit more than 2 minutes. */
 const slowBy = ({ each, total }: VisitTime, usualMs: number, factor: number) => each > factor * usualMs && total > SLOW_FLOOR_MS;
+/** An agent visit of the history: its whole working time, and its time per model turn and per tool call (0 without calls). */
+interface VisitRate { readonly total: number; readonly turn: number; readonly call: number }
+
+/**
+ * The speed of an agent visit (#1681). Undefined for every other step, for a record without complete and valid figures,
+ * and when the figures do not describe the visit: time lost to the network (they cover the final try only), a wait for a
+ * lock (it is inside the tool time, at an unknown call), or more than 2 minutes of the visit outside the measured session.
+ */
+function ratesOf(r: Pick<StepRecord, "type" | "agentTime" | "netLostMs" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs">): { turn: number; call: number } | undefined {
+  const t = r.agentTime;
+  if (r.type !== "claude" || !t || (validMs(r.netLostMs) && r.netLostMs > 0) || (validMs(r.lockWaitMs) && r.lockWaitMs > 0)) return undefined;
+  if (!Number.isSafeInteger(t.turns) || t.turns < 1 || !Number.isSafeInteger(t.calls) || t.calls < 0 || !validMs(t.modelMs) || !validMs(t.toolMs)) return undefined;
+  if (workMs(r) - t.modelMs - t.toolMs > SLOW_FLOOR_MS) return undefined;
+  return { turn: t.modelMs / t.turns, call: t.calls ? t.toolMs / t.calls : 0 };
+}
+
+/**
+ * True when a visit's time per model turn or per tool call is more than `factor` times the usual median. The tool-time median
+ * counts only the usual visits that made a call (a tool-free visit has no tool time); without `minSamples` of them, the tool
+ * time is not compared at all.
+ */
+function slowerThan(usual: VisitRate[], factor: number, minSamples: number): (v: { turn: number; call: number }) => boolean {
+  const turn = quantile(usual.map((v) => v.turn).sort((x, y) => x - y), 0.5);
+  const calls = usual.filter((v) => v.call > 0).map((v) => v.call).sort((x, y) => x - y);
+  const call = calls.length >= minSamples ? quantile(calls, 0.5) : undefined;
+  return (v) => v.turn > factor * turn || (call !== undefined && v.call > 0 && v.call > factor * call);
+}
+
 /** Steps that only split an issue into smaller ones; the run still ends as succeeded. */
 const SPLIT_STEPS = ["create_split", "force_split"];
 
@@ -29,6 +57,8 @@ export interface FlowHistory {
   scaled: Record<string, number>;
   /** Per-file visits ("id#visit", see aloneFiles), which are not in `work`: the time per test file and the whole working time, sorted by the time per file. */
   alone: Record<string, VisitTime[]>;
+  /** Agent visits of `work` with complete timing and no network loss ("id#visit"), see ratesOf. */
+  rates: Record<string, VisitRate[]>;
   /** Time from the start of a step visit ("id#visit") to the end of the run. */
   left: Record<string, number[]>;
   /** Time after a step visit has ended, to the end of the run. */
@@ -142,7 +172,7 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
     if (!key) continue;
     const recs = counted(run);
     if (!recs.length || !recs.every((r) => validMs(r.durationMs))) continue;
-    const h = out.get(key) ?? { totals: [], built: [], ms: {}, work: {}, scaled: {}, alone: {}, left: {}, after: {} };
+    const h = out.get(key) ?? { totals: [], built: [], ms: {}, work: {}, scaled: {}, alone: {}, rates: {}, left: {}, after: {} };
     out.set(key, h);
     const total = recs.reduce((a, r) => a + r.durationMs, 0);
     h.totals.push(total);
@@ -157,6 +187,8 @@ export function buildHistory(runs: RunSummary[]): DurationHistory {
         else {
           push(h.work, `${r.id}#${visit}`, judgedWorkMs(r));
           if (judgedRuns(r) > 1) h.scaled[`${r.id}#${visit}`] = (h.scaled[`${r.id}#${visit}`] ?? 0) + 1;
+          const rates = ratesOf(r);
+          if (rates) (h.rates[`${r.id}#${visit}`] ??= []).push({ total: workMs(r), ...rates });
         }
       }
       push(h.left, `${r.id}#${visit}`, total - done);
@@ -263,7 +295,11 @@ export interface SlowVisit { id: string; visit: number; endedAt: number; duratio
 
 /** A visit of a step compared with the usual times of the same visit. */
 export interface StepVisit extends SlowVisit {
-  /** More than `factor` times the median of the usual times, and more than 2 minutes. A per-file visit: the time per file for the first, the whole visit for the 2 minutes. */
+  /**
+   * More than `factor` times the median of the usual times, and more than 2 minutes. A per-file visit: the time per file for the first, the whole visit for the 2 minutes.
+   * An agent visit with timing figures, against enough usual visits with them: its time per model turn or per tool call must be that much longer too.
+   * Not when it made tool calls and too few usual visits did (see ratesOf for the visits without usable figures).
+   */
   slow: boolean;
   /** Share (0–1) of the usual times of this visit that were slow by the same rule. */
   usualSlowShare: number;
@@ -296,12 +332,19 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
     const started = Date.parse(r.startedAt);
     if (!Number.isFinite(started)) continue;
     const usualMs = quantile(usual.map((s) => s.each), 0.5);
-    out.push({
-      id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs),
-      slow: slowBy({ each: perRun, total: perFile ? took : perRun }, usualMs, factor),
-      usualSlowShare: usual.filter((s) => slowBy(s, usualMs, factor)).length / usual.length,
-      perRunMs: perRun,
-    });
+    let slow = slowBy({ each: perRun, total: perFile ? took : perRun }, usualMs, factor);
+    let usualSlowShare = usual.filter((s) => slowBy(s, usualMs, factor)).length / usual.length;
+    // A long agent visit that only had more to do is not slow (#1681): its turns or tool calls must be slower too.
+    const rates = ratesOf(r);
+    const usualRates = h.rates[`${r.id}#${visit}`];
+    // Tool calls with too few usual ones to compare with: their speed is unknown, so the whole visit decides.
+    const callsKnown = !rates?.call || (usualRates?.filter((s) => s.call > 0).length ?? 0) >= minSamples;
+    if (rates && callsKnown && usualRates && usualRates.length >= minSamples) {
+      const slower = slowerThan(usualRates, factor, minSamples);
+      slow &&= slower(rates);
+      usualSlowShare = usualRates.filter((s) => slowBy({ each: s.total, total: s.total }, usualMs, factor) && slower(s)).length / usualRates.length;
+    }
+    out.push({ id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs), slow, usualSlowShare, perRunMs: perRun });
   }
   return out;
 }

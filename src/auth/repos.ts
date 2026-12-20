@@ -274,16 +274,16 @@ function recoverHoldLocked(): HoldRecovery {
     pending = readSonarHoldPending();
   } catch (e) {
     if (!(e instanceof StoreError) || e.kind === "unreadable") throw e;
-    setAsideSonarHoldPendingLocked();
-    console.error("sonar: sonar-hold.pending.json was broken and is kept as sonar-hold.unresolved.json");
+    const kept = setAsideSonarHoldPendingLocked();
+    console.error(`sonar: sonar-hold.pending.json was broken and is kept as ${kept}`);
     return "left";
   }
   if (!pending) return "none";
   const { outcome, ids } = settlePendingHold(pending, tryReadSonarHold(), reposNow());
   if (outcome === "waiting") return outcome;
   if (outcome === "left") {
-    setAsideSonarHoldPendingLocked();
-    console.error("sonar: an unfinished change of the release hold does not match the files; nothing was changed, see sonar-hold.unresolved.json");
+    const kept = setAsideSonarHoldPendingLocked();
+    console.error(`sonar: an unfinished change of the release hold does not match the files; nothing was changed, see ${kept}`);
     return outcome;
   }
   writeSonarHoldLocked(ids ?? []);

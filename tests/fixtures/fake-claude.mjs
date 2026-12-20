@@ -110,6 +110,8 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+// "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
+if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
   // With `--tools ""` the real CLI has no tools: nothing is written or refused.
   const noTools = args.includes("--tools") && args[args.indexOf("--tools") + 1] === "";
@@ -121,7 +123,7 @@ for (const line of prompt.split("\n")) {
     const id = `toolu_w${writes}`;
     const usage = { input_tokens: 100, cache_read_input_tokens: 1000 * (writes + 1), cache_creation_input_tokens: 10, output_tokens: 5 };
     writes++;
-    emit({ type: "assistant", message: { usage, content: [{ type: "tool_use", id, name: "Write", input: { file_path: w[1] } }] } });
+    emit({ type: "assistant", message: { id: `msg_w${writes}`, usage, content: [{ type: "tool_use", id, name: "Write", input: { file_path: w[1] } }] } });
     writeFileSync(w[1], w[2]);
     emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id }] } });
   }

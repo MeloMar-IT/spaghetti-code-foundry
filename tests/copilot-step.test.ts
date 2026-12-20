@@ -207,7 +207,9 @@ describe("runCopilot", () => {
     const written = await call(`WRITE ${file} text`, { write: true });
     expect(written.denied).toBeUndefined();
     expect(readFileSync(file, "utf8")).toBe("text");
-    expect((await call("NAMELESS")).denied).toEqual(["unknown tool"]);
+    const nameless = await call("NAMELESS");
+    expect(nameless.failed).toEqual(["unknown tool"]);
+    expect(nameless.denied).toBeUndefined();
   });
 
   it("always passes the safety flags, and the fake fails a call that lacks one", async () => {

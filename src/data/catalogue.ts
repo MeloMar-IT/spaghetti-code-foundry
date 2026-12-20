@@ -87,7 +87,9 @@ const ACCOUNTS: CatalogueItem[] = [
   item("essential", "sonar-hold.json", "repositories whose daily release is held on new serious SonarQube findings", VERSIONED),
   // essential: it belongs to sonar-hold.json and repos.json, so it never stays behind when they are copied
   item("essential", "sonar-hold.pending.json", "an unfinished change of the release hold, put right at the next start or settings change", VERSIONED),
-  item("state", "sonar-hold.unresolved.json", "an unfinished change of the release hold that did not match the files, kept to be looked at", VERSIONED),
+  // kept as opaque evidence: a record that did not parse may have any version field, so it is copied as it is (#1663)
+  item("state", "sonar-hold.unresolved.json", "an unfinished change of the release hold that did not match the files, as an older version kept it"),
+  item("state", "sonar-hold.unresolved.*.json", "an unfinished change of the release hold that did not match the files, kept to be looked at (one file each)"),
   item("essential", "controller-off.json", "repositories where the controller changes nothing", VERSIONED),
   item("essential", "run-docker.json", "repositories whose run containers get a Docker of their own for tests", VERSIONED),
   item("essential", "run-images.json", "the run image each repository names as its own, and the base version its last run found", VERSIONED),
@@ -155,6 +157,7 @@ const SERVER: CatalogueItem[] = [
   item("state", "reliability-alerts.json", "the urgent reliability alerts that were sent, so none is sent twice", VERSIONED),
   item("state", "ci-watch.json", "GitHub CI of the watched repositories and its bug stories"),
   item("state", "docker-api-stories.json", "stories made about the Docker API"),
+  item("state", "hand-merged.json", "stories whose work was merged on GitHub by hand", VERSIONED),
   item("state", "quarantine.json", "tests quarantined for failing only on a busy machine", { scope: "workspace", ...VERSIONED }),
   tree("lock", "quarantine.json.lock", "held while the quarantined tests are changed", { scope: "workspace" }),
   item("state", "split-links.json", "links between split stories"),

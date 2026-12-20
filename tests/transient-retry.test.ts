@@ -334,11 +334,11 @@ steps:
     expect(log).toContain("no retry left");
   });
 
-  // The real chain: the engine's step folder, tools/test-slot and its refusal (a folder where its pending record goes).
+  // The real chain: the engine's step folder, tools/test-slot and its refusal (a file where its record folder goes).
   describe("a step whose test run test-slot cannot record", () => {
     const slotRun = (command: string) =>
       `FACTORY_IN_TEST_SLOT= FACTORY_TEST_SLOT_KIND=full FACTORY_VAR_TEST_SLOTS=0 ${JSON.stringify(resolve("tools/test-slot"))} ${JSON.stringify(join(tmp, "slots"))} ${command}`;
-    const block = 'mkdir -p "$FACTORY_TEST_SLOT_WAIT_DIR/test-runs.pending"';
+    const block = 'rm -rf "$FACTORY_TEST_SLOT_WAIT_DIR" && : > "$FACTORY_TEST_SLOT_WAIT_DIR"';
     const firstTime = () => `[ ! -f ${JSON.stringify(join(tmp, "once"))} ] && touch ${JSON.stringify(join(tmp, "once"))}`;
     const start = async (x: string) => {
       const f = parseFlow(`

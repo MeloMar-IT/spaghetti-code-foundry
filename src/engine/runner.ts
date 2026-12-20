@@ -286,12 +286,13 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const referenceRepos = checkedReferences(opts.references);
   const aiAccounts = aiAccountIdsOf(owner);
   const startedAt = new Date().toISOString();
-  // a new run of a story goes on with the open failure of an earlier one (#1568)
+  // a new run of a story goes on with the open failure of an earlier one (#1568). The history is read once the run is saved:
+  // a started run is visible at once, however long the read takes (#1666). Until then its start counts as not linked yet
   const story = { flow: flow.name, githubRepo: vars.github_repo, issue: vars.issue };
-  const healing = opts.localTest || opts.evalRun || !storyKeyOf(story) ? undefined : await healingForNewRun(opts.runsDir, story, { at: startedAt, by: opts.envRestarts ? "rule" : "owner" });
+  const healingStart: { at: string; by: HealedBy } | undefined = opts.localTest || opts.evalRun || !storyKeyOf(story) ? undefined : { at: startedAt, by: opts.envRestarts ? "rule" : "owner" };
   const summary: RunSummary = {
     runId,
-    ...(healing ? { healing } : {}),
+    ...(healingStart ? { healing: { cases: [], unlinked: { starts: [healingStart] } } } : {}),
     autonomy: autonomy.autonomy,
     pathsTracked: true,
     testRecording: 1,
@@ -328,6 +329,12 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   });
   const driver = takeRunDriver(runDir);
   try {
+    if (healingStart) {
+      const healing = await healingForNewRun(opts.runsDir, { ...story, runId }, healingStart);
+      if (healing) summary.healing = healing;
+      else delete summary.healing;
+      saveRun(summary);
+    }
     return await startClaimed(flow, { ...opts, driver }, config, summary, autonomy, refused);
   } finally {
     driver.release();

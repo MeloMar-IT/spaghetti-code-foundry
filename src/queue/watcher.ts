@@ -51,6 +51,7 @@ import { bugStoryLive, runIsLive, stampHolds, waitStarts } from "./wait-reason.j
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
 import { notCodeStop, parkedComment, wantsPark } from "./park.js";
+import { handMergedFile, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, sourceText, type HandMergeFound, type HandMergeSource, type HandMergeState } from "./hand-merged.js";
 import { ackedNotPlanned, acceptedComment, codeMerged, findOverrules, FOLLOWUP_SEARCH_LIMIT, followUpComment, followUpSince, hasPlanStep, noteComment, overruleAction, parseOverrule, PLANNED_LINE, plannedKeys, type Overrule } from "./overrule.js";
 import { filesToCheck, idleAnswers, openOwnerAsk, OWNER_FILE_MARK } from "./owner-action.js";
 import { validBranchName } from "../auth/repo-settings.js";
@@ -262,6 +263,9 @@ const AUTO_DEFAULTS_MAX = 2;
 const OWNER_FILE_MAX = 2;
 const FILE_CHECKS_PER_TICK = 20;
 const FILE_CHECK_MS = 30_000;
+/** Reading pull requests and branches for hand merges (#1679): one read, and all reads of one check. */
+const HAND_MERGE_READ_MS = 20_000;
+const HAND_MERGE_MS = 60_000;
 /** Time limit of one permission lookup and of one ack or note post for an /overrule. */
 const OVERRULE_GH_MS = 30_000;
 /** The limit of the label write that corrects a finished run's label while another story holds the lock. */
@@ -373,6 +377,8 @@ export class Watcher {
   private readMemo = new Map<number, { at: number; ok: boolean; open?: { questions: number; since?: string } }>();
   /** /overrule: per issue, the updatedAt of the last check that handled its overrules completely. */
   private overruleSeen = new Map<number, string>();
+  private handMergeReads = new HandMergeReads();
+  private handMergeRecord?: HandMergeRecord;
   /** /overrule: per comment key, may its author overrule? At most 5000 entries. */
   private overrulePerm = new Map<string, "ok" | "denied">();
   /** /overrule: acks posted whose run is not submitted yet, per issue (at most 5000 issues); rebuilt from GitHub and the run log when lost. */
@@ -701,6 +707,88 @@ export class Watcher {
     } catch {
       return { main }; // unknown flow: no gitflow
     }
+  }
+
+  private handMerges(): HandMergeRecord {
+    return (this.handMergeRecord ??= new HandMergeRecord(handMergedFile(this.d.runsDir), (m) => this.d.log(`[${this.cfg.id}] ! ${m}`)));
+  }
+
+  /**
+   * Stories whose work a person merged on GitHub by hand (#1679), by issue number. Read before the issue loop, so the cap
+   * on reads is shared fairly. Only issues that carry a status label and have no work. A failed read never fails the check.
+   */
+  private async readHandMerges(issues: Issue[], excluded: ReadonlySet<string>, alive: () => void): Promise<Map<number, HandMergeFound>> {
+    const out = new Map<number, HandMergeFound>();
+    if (this.access.local) return out;
+    this.handMerges().flush(); // a record that a failed write kept is tried again, even when nothing new was found
+    const runs = this.latestRuns("issue"); // its own cache: the loop reads each run again at its turn
+    const { develop } = this.ciBranches();
+    const main = mainBranchOf(this.cfg);
+    let olderIdx: Map<string, string> | undefined;
+    const candidates: { runId: string; rev: string; issue: number; sources: HandMergeSource[] }[] = [];
+    for (const issue of issues) {
+      const n = issue.number;
+      const names = issue.labels.map((l) => l.name);
+      if (names.some((l) => excluded.has(l)) || !names.some((l) => this.allStatus.includes(l))) continue;
+      let run = runs.get(String(n));
+      if (!run) {
+        const dir = (olderIdx ??= this.olderIndex()).get(String(n));
+        const found = dir ? this.d.scheduler.get(dir) : undefined;
+        if (found && found.runId === dir) run = found;
+      }
+      if (!run) continue;
+      const sources = handMergeSources(run, { repo: this.repo, develop, main });
+      if (!sources.length || this.issueHasWork(n, run)) continue;
+      const rev = handMergeRevision(run);
+      const known = this.handMerges().get(this.repo, run.runId, rev);
+      if (known) out.set(n, { runId: run.runId, rev, source: known });
+      else candidates.push({ runId: run.runId, rev, issue: n, sources });
+    }
+    const until = Date.now() + HAND_MERGE_MS;
+    const read = async (s: HandMergeSource, c: { issue: number }): Promise<HandMergeState> => {
+      // The round stops at the deadline before it starts a read (see HandMergeReads.next), so time is left here.
+      const limit = Math.max(1, Math.min(HAND_MERGE_READ_MS, until - Date.now()));
+      let state: string;
+      try {
+        state = s.kind === "pr" ? await this.store.changeState(s.pr, limit) : await this.store.branchMerged(s.base, s.head, limit);
+      } catch (e) {
+        alive();
+        this.d.log(`[${this.cfg.id}] ! #${c.issue} hand merge check: ${errorLine((e as Error).message)}`);
+        return "unknown";
+      }
+      alive();
+      if (state === "merged") return "merged";
+      return state === "unknown" ? "unknown" : "not_merged";
+    };
+    for (const { candidate: c, source } of await this.handMergeReads.next(candidates, read, undefined, () => Date.now() >= until)) {
+      const found = { runId: c.runId, rev: c.rev, source };
+      this.handMerges().set(this.repo, found); // kept before the label is written: a restart finds it again
+      out.set(c.issue, found);
+    }
+    return out;
+  }
+
+  /**
+   * The done label for a story merged by hand. False when the run changed or work started since it was read: nothing is
+   * written then, and the normal rules go on. The run itself is not touched.
+   */
+  private async takeHandMerge(issue: Issue, found: HandMergeFound, closed: () => boolean, alive: () => void): Promise<boolean> {
+    const n = issue.number;
+    const still = () => {
+      const now = this.d.scheduler.get(found.runId);
+      return !!now && handMergeRevision(now) === found.rev && !this.issueHasWork(n, now);
+    };
+    if (!still()) return false;
+    const worn = issue.labels.map((l) => l.name).filter((l) => this.allStatus.includes(l));
+    if (worn.length === 1 && worn[0] === this.L.done) return true;
+    let stale = false;
+    await this.correctLabel(n, this.L.done, found.runId, [...this.allStatus, ...this.cfg.remove_on_done], {
+      alive, timeoutMs: this.labelFixMs, skipIf: () => (stale = closed() || !still()),
+    });
+    alive();
+    if (stale) return false;
+    this.act(`#${n} its work was merged on GitHub by hand (${sourceText(found.source)}) → label → ${this.L.done}; run ${found.runId} is kept`);
+    return true;
   }
 
   /** The runs of this repository that match, whatever the flow, newest first. Only these are read in full. */
@@ -2206,6 +2294,9 @@ export class Watcher {
       };
     };
 
+    const handMerged = await this.readHandMerges(issues, excluded, alive);
+    alive();
+
     // Bug stories first, the oldest issue first (its creation time; the number only breaks a tie or fills a gap).
     const age = (i: Issue) => { const t = Date.parse(i.createdAt ?? ""); return Number.isNaN(t) ? undefined : t; };
     const byAge = (a: Issue, b: Issue) => { const x = age(a), y = age(b); return x !== undefined && y !== undefined ? x - y : 0; };
@@ -2275,6 +2366,16 @@ export class Watcher {
         }
         offNow.delete(n); delete track.labelOff;
         holds.push(this.held("epic", issue));
+        continue;
+      }
+
+      // Merged on GitHub by hand (#1679): the story is done; nothing is resumed or restarted for it.
+      const merged = handMerged.get(n);
+      if (merged && !job && queuedId === undefined && run?.runId === merged.runId
+        && await this.takeHandMerge(issue, merged, closedNow(n), alive)) {
+        track.done = true;
+        offNow.delete(n); delete track.labelOff;
+        holds.push(this.held("done", issue, { runId: merged.runId }));
         continue;
       }
 

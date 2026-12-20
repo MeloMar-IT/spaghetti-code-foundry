@@ -1,9 +1,9 @@
 // A fake GitHub Copilot CLI (see docs/design/copilot/NOTES.md). Words in the prompt say what it does.
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
-const COMMANDS = new Set(["SAY", "WRITE", "SHELL", "NAMELESS", "LIMIT", "ERROR", "SLEEP", "SLEEP_ONCE", "MALFORMED", "MALFORMED_ONLY", "ECHO_TOKEN", "TOKEN_HASH", "SHOWENV", "ARGS"]);
+const COMMANDS = new Set(["SAY", "WRITE", "SHELL", "NAMELESS", "LIMIT", "ERROR", "SLEEP", "SLEEP_ONCE", "MALFORMED", "MALFORMED_ONLY", "ECHO_TOKEN", "TOKEN_HASH", "SHOWENV", "ARGS", "LEAK_TOKEN", "FAILWRITE"]);
 
 const argv = process.argv.slice(2);
 let prompt = "";
@@ -89,7 +89,18 @@ function run() {
     if (first === "FAIL") exitCode = 1;
   }
   if (word === "TOKEN_HASH") answer = createHash("sha256").update(token).digest("hex");
-  if (word === "SHOWENV") answer = JSON.stringify({ home: process.env.COPILOT_HOME, update: process.env.COPILOT_AUTO_UPDATE, names: Object.keys(process.env).sort((a, b) => a.localeCompare(b)) });
+  if (word === "SHOWENV") answer = JSON.stringify({ home: process.env.COPILOT_HOME, update: process.env.COPILOT_AUTO_UPDATE, pathHead: (process.env.PATH ?? "").split(delimiter)[0], slots: process.env.FACTORY_TEST_SLOTS_DIR, names: Object.keys(process.env).sort((a, b) => a.localeCompare(b)) });
+  // as the real CLI might: what it saw goes into its own session file
+  if (word === "LEAK_TOKEN") {
+    writeFileSync(join(folder, "events.jsonl"), `${JSON.stringify({ env: token })}\n`);
+    if (first === "FAIL") exitCode = 1;
+  }
+  // an allowed tool that fails
+  if (word === "FAILWRITE") {
+    const toolCallId = randomUUID();
+    event("tool.execution_start", { toolCallId, toolName: "write", arguments: {} });
+    event("tool.execution_complete", { toolCallId, success: false });
+  }
   if (word === "ARGS") answer = JSON.stringify(argv.filter((a, i) => a !== "-p" && argv[i - 1] !== "-p"));
   event("assistant.message", { content: answer, phase: "final_answer" });
   result(id, exitCode);

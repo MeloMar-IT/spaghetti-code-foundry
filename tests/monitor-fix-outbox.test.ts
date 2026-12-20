@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -106,6 +106,53 @@ describe("the unsent fix-failed events", () => {
     expect(readOutbox(file)).toEqual([]);
     expect(logged()).toHaveLength(1);
     expect(repairs()).toEqual([]);
+  });
+
+  it("waits while the older log is a folder, and writes once it can be read", () => {
+    mkdirSync(logFiles[0]!);
+    queueFixFailures(counted(), file);
+    expect(deliver()).toEqual([]);
+    expect(deliver()).toEqual([]);
+    expect(lines(logFiles[1]!)).toEqual([]);
+    expect(readOutbox(file)).toMatchObject([{ repaired: true }]);
+    expect(readOutbox(file)[0]!.logged).toBeUndefined();
+    expect(errors.some((m) => m.includes("monitor log could not be read"))).toBe(true);
+    rmSync(logFiles[0]!, { recursive: true });
+    expect(deliver()).toEqual(["the fix failed: bug story #12 (restart-loop), 1 time"]);
+    expect(logged()).toHaveLength(1);
+    expect(readOutbox(file)).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("never appends to a log that can be written but not read", () => {
+    writeFileSync(logFiles[1]!, "");
+    chmodSync(logFiles[1]!, 0o200);
+    queueFixFailures(counted(), file);
+    deliver();
+    deliver();
+    deliver();
+    chmodSync(logFiles[1]!, 0o600);
+    expect(logged()).toEqual([]);
+    expect(readOutbox(file)).toHaveLength(1);
+    deliver();
+    expect(logged()).toHaveLength(1);
+    expect(readOutbox(file)).toEqual([]);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("does not repeat a logged event after a restart with a read failure", () => {
+    queueFixFailures(counted(), file);
+    const before = readFileSync(file, "utf8");
+    deliver();
+    writeFileSync(file, before);
+    resetRepairMemory(); // a restart
+    chmodSync(logFiles[1]!, 0o200);
+    expect(deliver()).toEqual([]);
+    chmodSync(logFiles[1]!, 0o600);
+    expect(logged()).toHaveLength(1);
+    expect(readOutbox(file)).toHaveLength(1);
+    expect(deliver()).toEqual([]);
+    expect(readOutbox(file)).toEqual([]);
+    expect(logged()).toHaveLength(1);
+    expect(repairs()).toHaveLength(1);
   });
 
   it("keeps the event while the repair log cannot be written, and does not repeat the log line after its file rotated twice", () => {

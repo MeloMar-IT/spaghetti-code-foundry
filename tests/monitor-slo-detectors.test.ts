@@ -263,11 +263,43 @@ describe("abnormal-output", () => {
     const f = find("abnormal-output", { measures: [samples([4000, 4000, 4000]), other([4000, 25000, 25000])] });
     expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/other|issue-gitflow|build"]);
   });
+  const A = { agent: "claude:anthropic:model-a" };
+  const B = { agent: "claude:anthropic:model-b" };
+  const high = { ...A, effort: "xhigh" };
+  const tokens = (...values: number[][]) => ({ measures: values.length ? [measured({ visits: values.flat().map((t) => visit({ tokensOut: t })) })] : [] });
+  const joined = (...parts: MeasuredRun[]) => ({ measures: parts });
+
+  it("compares a visit only with visits on the same model (#1680)", () => {
+    expect(find("abnormal-output", joined(samples(base, A), samples([25000, 25000], B)))).toEqual([]);
+    const same = find("abnormal-output", joined(samples(base, A), samples([25000, 25000], A)));
+    expect(same.map((f) => f.evidence.counts)).toEqual([{ visits: 2, largest_tokens: 25000, median_tokens: 4000 }]);
+    // both setups have enough visits: one shared median would report the large model
+    expect(find("abnormal-output", joined(samples([...base, 4000], A), samples([25000, 25000, 25000, 25000, 25000], B)))).toEqual([]);
+  });
+  it("compares a visit only with visits on the same effort (#1680)", () => {
+    expect(find("abnormal-output", joined(samples(base, A), samples([25000, 25000], high)))).toEqual([]);
+    const f = find("abnormal-output", joined(samples(base, A), samples([25000, 25000, 25000, 25000, 25000], high), samples([130000, 130000], high)));
+    expect(f.map((x) => x.evidence.counts)).toEqual([{ visits: 2, largest_tokens: 130000, median_tokens: 25000 }]);
+  });
+  it("groups visits without a model or effort among themselves", () => {
+    expect(find("abnormal-output", tokens(base, [25000, 25000]))).toHaveLength(1);
+    expect(find("abnormal-output", joined(samples(base), samples([25000, 25000], A)))).toEqual([]);
+  });
+  it("adds up abnormal visits of several setups in one repository, with the median of the largest", () => {
+    const parts = [samples([...base, 25000], A), samples([10000, 10000, 10000, 10000, 10000, 60000], B)];
+    for (const measures of [parts, [...parts].reverse()]) {
+      const f = find("abnormal-output", { measures });
+      expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|build"]);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 60000, median_tokens: 10000 });
+    }
+  });
   it("says in its threshold and description that it needs 2 visits in one repository", () => {
     const info = detectorInfo(config).find((d) => d.name === "abnormal-output");
     expect(info?.slo?.threshold).toContain("in at least 2 visits in one repository");
+    expect(info?.slo?.threshold).toContain("same model and effort");
     const d = SLO_DETECTORS.find((x) => x.name === "abnormal-output")?.description ?? "";
     expect(d).toContain("At least 2 visits");
+    expect(d).toContain("same model and effort");
     expect(d.length).toBeLessThanOrEqual(240);
     expect(d.split(/\. /)).toHaveLength(2);
   });
@@ -535,6 +567,13 @@ describe("files", () => {
       const r = makeRun({ history: [rec(over)] as never }, []);
       return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures[0]!.visits[0]!;
     };
+
+    it("keeps a visit's model and effort, and drops values that are empty, too long or not text (#1680)", async () => {
+      const kept = await measure({ agent: "a".repeat(200), effort: "e".repeat(40) });
+      expect(kept).toMatchObject({ agent: "a".repeat(200), effort: "e".repeat(40) });
+      for (const agent of ["", "a".repeat(201), 42]) expect(await measure({ agent }), `agent ${agent}`).not.toHaveProperty("agent");
+      for (const effort of ["", "e".repeat(41), 42]) expect(await measure({ effort }), `effort ${effort}`).not.toHaveProperty("effort");
+    });
 
     it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {
       const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, pausedMs: 10 * MIN });
@@ -897,12 +936,14 @@ describe("files", () => {
       writeFileSync(join(runDir, "evidence.jsonl"), `${line(0, "run.started", 25, id)}\n`);
     }
 
+    const emptySetup = {};
+
     /** A finished run of acme/app with one claude visit of `step` per entry of `tokens` (output tokens). */
-    function writeTokenRun(runsDir: string, id: string, step: string, tokens: number[]): void {
+    function writeTokenRun(runsDir: string, id: string, step: string, tokens: number[], setup: { agent?: string; effort?: string } = emptySetup): void {
       const runDir = join(runsDir, id);
       mkdirSync(runDir, { recursive: true });
       const fin = Date.now() - 10 * MIN;
-      const history: StepRecord[] = tokens.map((output, i) => ({ id: step, type: "claude", visit: i + 1, ok: true, output: "", startedAt: new Date(fin - 20 * MIN).toISOString(), durationMs: MIN, logFile: "x", tokens: { input: 1000, output } }));
+      const history: StepRecord[] = tokens.map((output, i) => ({ id: step, type: "claude", visit: i + 1, ok: true, output: "", startedAt: new Date(fin - 20 * MIN).toISOString(), durationMs: MIN, logFile: "x", tokens: { input: 1000, output }, ...setup }));
       const run: RunSummary = {
         runId: id, flow: "issue-gitflow", flowDef: parseFlow(`name: issue-gitflow\nsteps:\n  - id: ${step}\n    type: claude\n    prompt: t\n`), task: "t", repo: "https://example.invalid/acme/app.git", status: "succeeded",
         startedAt: new Date(fin - 30 * MIN).toISOString(), finishedAt: new Date(fin).toISOString(), vars: { github_repo: "acme/app" }, totalCostUsd: 0,
@@ -976,6 +1017,31 @@ describe("files", () => {
       expect(found).toHaveLength(1);
       expect(found[0]?.fingerprint).toBe("abnormal-output|acme/app|issue-gitflow|address_review_1");
       expect(found[0]?.evidence.counts).toEqual({ visits: 2, largest_tokens: 50827, median_tokens: 10107 });
+    });
+
+    it("does not report large visits on another model than the base visits (#1680)", async () => {
+      const dir = join(tmp, "abnormal-setup");
+      const runsDir = join(dir, "runs");
+      mkdirSync(runsDir, { recursive: true });
+      const file = join(dir, "monitor-findings.json");
+      const cfg = ConfigSchema.parse({ protected_branches: [] });
+      const scheduler = new Scheduler({ runsDir, config: () => cfg });
+      const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "5m" }), { scheduler, watchers: () => [], thresholds: () => cfg.monitor, log: () => {}, file });
+      const stored = () => loadFindings(file).findings.filter((f) => f.detector === "abnormal-output");
+      const small = { agent: "claude:anthropic:model-a", effort: "high" };
+      const big = { agent: "claude:anthropic:model-b", effort: "high" };
+
+      writeTokenRun(runsDir, "20261001-115200-abcd", "address_review_1", [10107, 10107, 10107, 10107, 10107], small);
+      writeTokenRun(runsDir, "20261001-115300-abcd", "address_review_1", [50827, 50827], big);
+      await m.tick();
+      expect(m.status.lastError).toBeUndefined();
+      expect(stored()).toEqual([]);
+
+      writeTokenRun(runsDir, "20261001-115400-abcd", "address_review_1", [50827, 50827], small);
+      await m.tick();
+      expect(m.status.lastError).toBeUndefined();
+      expect(stored().map((f) => f.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|address_review_1"]);
+      expect(stored()[0]?.evidence.counts).toEqual({ visits: 2, largest_tokens: 50827, median_tokens: 10107 });
     });
 
     it("gives the same findings with telemetry off and with a collector that cannot be reached", async () => {

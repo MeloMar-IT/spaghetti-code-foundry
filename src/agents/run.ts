@@ -118,13 +118,29 @@ export function sessionRecords(stepId: string, scope: Pick<Scope, "ctx" | "prefi
 /** The folder of a run that holds Copilot's settings and sessions. */
 export const COPILOT_HOME_DIR = "copilot-home";
 
-/** Why a Copilot step cannot start in this run; undefined when it may. Copilot is not held safely in these yet. */
+/** The shell rules of a step: its own `allowed_tools`, else the flow's defaults. */
+export function stepShellRules(step: Pick<ClaudeStep, "allowed_tools">, defaults: { allowed_tools?: string[] }): string[] {
+  return (step.allowed_tools ?? defaults.allowed_tools ?? []).filter((rule) => {
+    const text = rule.trim();
+    return text === "Bash" || text.startsWith("Bash(");
+  });
+}
+
+/**
+ * Why a Copilot step cannot start; undefined when it may. Copilot is not held safely in these runs yet, and it runs no
+ * shell commands, so a step that asks for them does not start. The text never quotes a rule: a word in it could look
+ * like a usage limit.
+ */
 export function copilotRefusal(step: ClaudeStep, scope: Pick<Scope, "flow">, engine: Pick<Engine, "summary" | "container" | "config">): string | undefined {
   const refused = (where: string) => `GitHub Copilot steps cannot run ${where} yet`;
   if (shortEnvRun(engine.summary.owner, engine.summary.workspace)) return refused("in a user's or a team's run");
   if (engine.container) return refused("in a run container");
   if (stepRepoOps(step)) return refused("with repo_ops");
   if (agentSandboxed(step, scope, engine)) return refused("with the agent's own sandbox (sandbox)");
+  const noShell = "GitHub Copilot runs no shell commands, so they cannot be held to the step's rules — run the step on Claude or Codex";
+  if (step.allow_commands?.length) return `${refused("with allow_commands")}: ${noShell}, or remove allow_commands`;
+  const shell = stepShellRules(step, scope.flow.defaults);
+  if (shell.length) return `${refused(`with Bash rules in allowed_tools (${shell.length})`)}: ${noShell}, or remove the Bash rules`;
   return undefined;
 }
 
@@ -450,6 +466,7 @@ async function runCopilotWith(t: Target, step: ClaudeStep, scope: Scope, engine:
     onProgress: (m) => engine.log(`    · ${m}`),
   });
   for (const d of r.denied ?? []) engine.log(`    ⚠ blocked: ${d}`);
+  for (const f of r.failed ?? []) engine.log(`    ⚠ failed or refused: ${f}`);
   if (r.premiumRequests !== undefined) engine.log(`    · GitHub Copilot premium requests: ${r.premiumRequests}`);
   // only time-out recovery may replace a lost session (see agentTries); every other resume ends here
   const gone = resumeId !== undefined && copilotSessionGone(resumeId, r.error);
@@ -730,6 +747,8 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     ...(r.tools ? { tools: r.tools } : {}),
     ...(r.contextTokens !== undefined ? { contextTokens: r.contextTokens } : {}),
     ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),
+    // of this try only: earlier tries are not added up (see seen and tries)
+    ...(r.agentTime ? { agentTime: r.agentTime } : {}),
     ...claudeSkills,
     ...catalogueRecord(o),
   };
@@ -752,6 +771,16 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
       if (engine.summary.containerStep?.stepId !== step.id) releaseReservedPlace(engine.summary.runId);
     }
   }
+}
+
+/**
+ * A try that follows an earlier try (a retry, a fallback, the next try after a time-out) has a timing that covers only itself:
+ * the visit's time includes the earlier tries, so their time would be hidden from the slow-step check (#1681).
+ */
+export function withoutAgentTime(r: StepResult): StepResult {
+  const copy = { ...r };
+  delete copy.agentTime;
+  return copy;
 }
 
 async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFile: string, keeps: boolean, timeoutMs?: number, meter?: ProcessMeter): Promise<StepResult> {
@@ -806,6 +835,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   let toolTimes: StepResult["tools"];
   let contextTokens: number | undefined;
   let slotWaitMs = 0;
+  // Tries started so far: the timing of the final try alone is kept only when it is the first (#1681).
+  let attempts = 0;
   // Time lost to the network: tries that failed because the service could not be reached, and the waits before the next try.
   let lostMs = 0;
   // The cost of earlier tries. Each is already in the run's total: it goes in only when another try follows.
@@ -1068,7 +1099,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       engine.heldPlace = undefined;
     }
     const { final, lostSession, noResult, busy, ...ran } = attempt;
-    let r: StepResult = ran;
+    attempts++;
+    let r: StepResult = attempts > 1 ? withoutAgentTime(ran) : ran;
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
     if (!r.ok && !final && isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) && !isAuthError(r.error, r.output)) lostMs += Date.now() - tryStarted;

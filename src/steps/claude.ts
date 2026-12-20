@@ -189,6 +189,8 @@ export interface ClaudeRunResult {
   contextTokens?: number;
   /** Time the session waited for a test slot (ms). Absent when it did not wait. */
   slotWaitMs?: number;
+  /** Where the time of a successful session went. Absent when the figures are not complete. */
+  agentTime?: AgentTime;
   /** `--resume` was asked and Claude no longer has that session ("No conversation found"). Set only on a failed try. */
   sessionLost?: boolean;
 }
@@ -198,6 +200,27 @@ export interface ToolTimes {
   calls: number;
   totalMs: number;
   maxMs: number;
+}
+
+/** How a session spent its time: what the slow-step check needs to tell more work from slower work (#1681). */
+export interface AgentTime {
+  /** Model responses of the main session (not tool calls, not sub-agents). */
+  turns: number;
+  /** Session time without an open tool call (whole ms). */
+  modelMs: number;
+  /** Time with at least one open tool call, without test-slot waits (whole ms). */
+  toolMs: number;
+  /** Tool calls of the main session. */
+  calls: number;
+}
+
+/** What the stream says about the time of a session that ran from its start to its result line. */
+export interface StreamTiming {
+  turns: number;
+  calls: number;
+  /** Time with at least one open tool call: overlapping calls count once. */
+  busyMs: number;
+  sessionMs: number;
 }
 
 interface Usage {
@@ -218,7 +241,9 @@ interface StreamEvent {
   num_turns?: number;
   usage?: Usage;
   permission_denials?: Array<{ tool_name?: string; tool_input?: Record<string, unknown> }>;
-  message?: { usage?: Usage; content?: Array<{ type?: string; id?: string; tool_use_id?: string; name?: string; input?: Record<string, unknown> }> };
+  /** Set on the lines of a sub-agent. */
+  parent_tool_use_id?: string | null;
+  message?: { id?: string; usage?: Usage; content?: Array<{ type?: string; id?: string; tool_use_id?: string; name?: string; input?: Record<string, unknown> }> };
 }
 
 const count = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 0);
@@ -227,11 +252,19 @@ const count = (n: unknown): number => (typeof n === "number" && Number.isFinite(
  * Times tool calls and finds the largest model turn from the lines of the stream. Pure apart from the clock and
  * `onTool`. Durations are whole milliseconds. Never throws on odd lines.
  */
-export function streamMeter(o: { now?: () => number; onTool?: (name: string, durationMs?: number) => void }): { line(ev: unknown): void; end(): { tools: ToolTimes; contextTokens?: number } } {
+export function streamMeter(o: { now?: () => number; onTool?: (name: string, durationMs?: number) => void }): { line(ev: unknown): void; end(): { tools: ToolTimes; contextTokens?: number; timing?: StreamTiming } } {
   const now = o.now ?? (() => performance.now());
   const pending: { id?: string; name: string; at: number }[] = [];
   const tools: ToolTimes = { calls: 0, totalMs: 0, maxMs: 0 };
   let context: number | undefined;
+  // For the timing: the start and result lines, the responses and calls of the main session, and the time with an open call.
+  let startedAt: number | undefined;
+  let endedAt: number | undefined;
+  const turns = new Set<string>();
+  let mainCalls = 0;
+  let unnamed = false;
+  let busySince = 0;
+  let busyMs = 0;
   const notify = (name: string, ms?: number) => {
     try {
       o.onTool?.(name, ms);
@@ -244,7 +277,15 @@ export function streamMeter(o: { now?: () => number; onTool?: (name: string, dur
       const ev = raw as StreamEvent | null;
       if (!ev || typeof ev !== "object") return;
       const content = Array.isArray(ev.message?.content) ? ev.message!.content! : [];
-      if (ev.type === "assistant") {
+      if (ev.type === "system" && ev.subtype === "init") startedAt ??= now();
+      else if (ev.type === "result") endedAt = now();
+      else if (ev.type === "assistant") {
+        const main = !ev.parent_tool_use_id;
+        if (main) {
+          const id = ev.message?.id;
+          if (typeof id === "string" && id) turns.add(id);
+          else unnamed = true;
+        }
         const u = ev.message?.usage;
         if (u && typeof u === "object") {
           const turn = count(u.input_tokens) + count(u.cache_read_input_tokens) + count(u.cache_creation_input_tokens);
@@ -253,7 +294,10 @@ export function streamMeter(o: { now?: () => number; onTool?: (name: string, dur
         for (const c of content) {
           if (c?.type === "tool_use" && c.name) {
             tools.calls++;
-            pending.push({ ...(typeof c.id === "string" && c.id ? { id: c.id } : {}), name: c.name, at: now() });
+            if (main) mainCalls++;
+            const at = now();
+            if (!pending.length) busySince = at;
+            pending.push({ ...(typeof c.id === "string" && c.id ? { id: c.id } : {}), name: c.name, at });
           }
         }
       } else if (ev.type === "user") {
@@ -262,7 +306,9 @@ export function streamMeter(o: { now?: () => number; onTool?: (name: string, dur
           const i = pending.findIndex((p) => p.id === c.tool_use_id);
           if (i < 0) continue;
           const [p] = pending.splice(i, 1);
-          const ms = Math.max(0, Math.round(now() - p!.at));
+          const at = now();
+          if (!pending.length) busyMs += Math.max(0, at - busySince);
+          const ms = Math.max(0, Math.round(at - p!.at));
           tools.totalMs += ms;
           tools.maxMs = Math.max(tools.maxMs, ms);
           notify(p!.name, ms);
@@ -270,10 +316,20 @@ export function streamMeter(o: { now?: () => number; onTool?: (name: string, dur
       }
     },
     end() {
+      // checked before the open calls are dropped: a call without a result makes the figures incomplete
+      const timing =
+        startedAt !== undefined && endedAt !== undefined && turns.size && !unnamed && !pending.length
+          ? { turns: turns.size, calls: mainCalls, busyMs: Math.round(busyMs), sessionMs: Math.max(0, Math.round(endedAt - startedAt)) }
+          : undefined;
       for (const p of pending.splice(0)) notify(p.name);
-      return { tools: { ...tools }, ...(context !== undefined ? { contextTokens: context } : {}) };
+      return { tools: { ...tools }, ...(context !== undefined ? { contextTokens: context } : {}), ...(timing ? { timing } : {}) };
     },
   };
+}
+
+/** The record of a session's time: a test-slot wait happens inside a tool call and is not tool time. */
+export function agentTimeOf({ turns, calls, busyMs, sessionMs }: StreamTiming, slotWaitMs: number): AgentTime {
+  return { turns, calls, modelMs: Math.max(0, sessionMs - busyMs), toolMs: Math.max(0, busyMs - Math.round(slotWaitMs)) };
 }
 
 export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
@@ -405,7 +461,8 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   }
   const res = spawned.res;
   stderrCheck.end();
-  const measured = { ...meter.end(), ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}) };
+  const { timing, ...metered } = meter.end();
+  const measured = { ...metered, ...(res.slotWait ? { slotWaitMs: res.slotWait.waitedMs } : {}) };
 
   if (res.aborted) return { ok: false, output: final?.result ?? "", error: "cancelled", ...measured };
   if (res.timedOut) return { ok: false, output: final?.result ?? "", error: timedOutError(res.slotWait), ...(sessionId ? { sessionId } : {}), ...measured };
@@ -425,6 +482,8 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
   const refusals = refusalsOf(kept);
   return {
     ...measured,
+    // a session picked up after a restart got its earlier lines at once: their times would make it look fast
+    ...(ok && timing && !res.pickedUp ? { agentTime: agentTimeOf(timing, res.slotWait?.waitedMs ?? 0) } : {}),
     denied: denied.length ? denied : undefined,
     ...(refusals.length ? { refusals } : {}),
     ok,

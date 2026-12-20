@@ -283,7 +283,9 @@ Leave `model` out to use the flow default / the user's routing rules.
 
 - Copilot needs the Copilot CLI installed and a stored token (`scf auth set-copilot-token`, see the user guide). Without a token the step waits as signed out, or with `skip_if_signed_out: true` it fails and follows `on_failure`.
 - A Copilot step is refused before it starts in a user's or team's run, in a run container, with `repo_ops`, and with `sandbox: true`.
-- Copilot runs no shell commands and no MCP tools. Its file tools are limited by operation, and it has no sandbox of its own.
+- A Copilot step with a `Bash` rule in `allowed_tools` (its own or the flow's `defaults`), or with `allow_commands`, is refused before it starts, and the run says why. Such a step must run on `claude` or `codex`, or drop those rules. Copilot never gets `--allow-all`.
+- Copilot runs no shell commands and no MCP tools. Its file tools are limited by operation (a reviewer step cannot write), and it has no sandbox of its own.
+- `COPILOT_*` settings in a flow are ignored; the run log names them. The Copilot token is removed from any file in the step's `copilot-home` that holds it.
 - `effort` is not passed; the run log says so. No cost or token counts are recorded; premium requests are logged.
 - `resume:` continues the session of an earlier Copilot step in the same run. When that session cannot be continued (it is gone, the earlier step kept no session id, or this step has `skills: off` or `catalog`), the step fails with the reason and starts no new session. A step that goes on after its own time limit starts a new session only when the old one is gone.
 - Resuming a step that ran on another agent, or on the `else` model of a routing rule, gives the earlier answer as context, as for other agents.

@@ -13,7 +13,8 @@ type ReadState = "none" | { fails: number; at: number; retryAt?: number };
 
 /**
  * What this process knows of the story runs read for their fix commit (#1625). A run read without a commit is not read again.
- * A run that cannot be read is tried `tries` times, then once after each cooldown. Kept in memory only.
+ * A run that cannot be read is tried `tries` times, then once after each cooldown, and then goes after the story's runs that
+ * still have tries (see toRead). Kept in memory only.
  */
 export class FixRunReads {
   private readonly states = new Map<string, ReadState>();
@@ -43,6 +44,18 @@ export class FixRunReads {
   lastTry(dirName: string): number {
     const state = this.states.get(dirName);
     return typeof state === "object" ? state.at : 0;
+  }
+
+  /**
+   * The runs of one story to read now, in the order to read them (#1667). `dirNames` is newest first. Runs that may still hold
+   * the commit (never read, or in their first tries) come first, newest first; then the runs whose tries ran out and whose
+   * cooldown is over, the one tried longest ago first. So a newest run that stays unreadable does not keep an older readable
+   * run from being read, also when the checks are a cooldown apart.
+   */
+  toRead(dirNames: readonly string[], nowMs: number): string[] {
+    const due = dirNames.filter((d) => this.readable(d, nowMs));
+    const spent = due.filter((d) => !this.undecided(d)).sort((a, b) => this.lastTry(a) - this.lastTry(b));
+    return [...due.filter((d) => this.undecided(d)), ...spent];
   }
 
   /** Reads the run's fix commit. A thrown error or `undefined` from `get` is a failed read. */
