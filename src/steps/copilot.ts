@@ -5,7 +5,7 @@
  */
 import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
-import { COPILOT_TOKEN_VAR, readCopilotToken } from "../auth/copilot-token.js";
+import { COPILOT_TOKEN_VAR, readCopilotToken, type CopilotTokenRead } from "../auth/copilot-token.js";
 import { removeTokenFiles, TOKEN_SCAN_MAX_FILES, TOKEN_SCAN_MAX_MS } from "./copilot-home.js";
 import { AGENT_STDERR_KEEP } from "./output-tail.js";
 import { inheritedEnv, runProcess, type ProcessMeter, type RunPriority } from "./process.js";
@@ -29,6 +29,25 @@ export const COPILOT_NOT_SIGNED_IN = "GitHub Copilot is not signed in: there is 
 export const COPILOT_REFUSED_TOKEN = "GitHub Copilot is not signed in: it refused the stored token — run `scf auth set-copilot-token` with a new one";
 export const COPILOT_NOT_FOUND = "GitHub Copilot CLI not found — install it with: npm install -g @github/copilot (or set FACTORY_COPILOT_BIN)";
 const UNREADABLE_LINE = "GitHub Copilot sent an event line that could not be read";
+export const COPILOT_INVALID_TOKEN = "GitHub Copilot is not signed in: the stored Copilot token is not valid — run `scf auth set-copilot-token` with a new one";
+
+/** Not a sign-in problem: the stored token may well be fine, so the text never asks for a new one. */
+const copilotTokenUnreadable = (code: string) =>
+  `GitHub Copilot did not start: the secret store could not be read (${code}), so it is not known whether a Copilot token is stored — check that the login keychain is unlocked or the encrypted secret file can be read, then run the step again`;
+
+/** What to tell the user about a read of the stored token; undefined when there is a token to use. */
+export function copilotTokenProblem(read: CopilotTokenRead): string | undefined {
+  switch (read.state) {
+    case "stored":
+      return undefined;
+    case "missing":
+      return COPILOT_NOT_SIGNED_IN;
+    case "invalid":
+      return COPILOT_INVALID_TOKEN;
+    case "unreadable":
+      return copilotTokenUnreadable(read.code);
+  }
+}
 
 /** FACTORY_COPILOT_BIN, else `copilot` on PATH. */
 export function resolveCopilotBin(): string {
@@ -238,8 +257,9 @@ export async function runCopilot(o: CopilotRunOptions): Promise<CopilotRunResult
   };
   const bad = badInput(o);
   if (bad) return refused(bad);
-  const token = await readCopilotToken(progress);
-  if (token === undefined) return refused(COPILOT_NOT_SIGNED_IN);
+  const read = await readCopilotToken(progress);
+  if (read.state !== "stored") return refused(copilotTokenProblem(read)!);
+  const token = read.value;
   if (o.signal?.aborted) return refused("cancelled");
   const home = resolve(o.copilotHome);
   try {

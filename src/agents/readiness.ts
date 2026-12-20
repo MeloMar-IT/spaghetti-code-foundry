@@ -18,7 +18,7 @@ export interface ReadinessFacts {
   setup: { items: readonly Pick<SetupItem, "id" | "state">[] };
   providers: readonly (Pick<ProviderStatus, "name" | "ok" | "detail"> & Partial<Pick<ProviderStatus, "models" | "agents">>)[];
   /** GitHub Copilot: its program and the stored token. Absent: not checked. */
-  copilot?: Pick<AgentStatus, "installed" | "loggedIn">;
+  copilot?: Pick<AgentStatus, "installed" | "loggedIn"> & Partial<Pick<AgentStatus, "detail">>;
 }
 
 /**
@@ -55,7 +55,8 @@ export function specReadiness(spec: string, config: Config, facts: ReadinessFact
   if (agent === "copilot") {
     if (!facts.copilot) return unsure();
     if (!facts.copilot.installed) return { agent, ready: false, state: "not-installed", detail: `${name} is not installed` };
-    if (facts.copilot.loggedIn !== true) return { agent, ready: false, state: "signed-out", detail: `${name} is not signed in: run \`scf auth set-copilot-token\`` };
+    // the status says why: no token, an invalid one, or a secret store that cannot be read
+    if (facts.copilot.loggedIn !== true) return { agent, ready: false, state: "signed-out", detail: facts.copilot.detail ?? `${name} is not signed in: run \`scf auth set-copilot-token\`` };
     return { agent, ready: true, state: "ready", detail: "ready" };
   }
   const installed = stateOf(agent);

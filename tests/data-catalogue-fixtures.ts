@@ -12,6 +12,7 @@ const wrongKind: Record<string, string[]> = {
   "auto-retry": ["monitor-repairs.jsonl"],
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
+  "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   "keychain-doctor": ["credentials.json"],

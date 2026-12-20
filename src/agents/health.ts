@@ -6,7 +6,7 @@ import type { Config } from "../config.js";
 import { pendingClaudePathProbe, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex } from "../steps/codex.js";
 import { readCopilotToken } from "../auth/copilot-token.js";
-import { COPILOT_NOT_FOUND, COPILOT_NOT_SIGNED_IN, resolveCopilotBin, runCopilot } from "../steps/copilot.js";
+import { COPILOT_NOT_FOUND, copilotTokenProblem, resolveCopilotBin, runCopilot } from "../steps/copilot.js";
 import { inheritedEnv } from "../steps/process.js";
 import { claudeProviderEnv, LOCAL_KINDS, providers, specOf, toTarget, type Agent } from "./targets.js";
 
@@ -73,9 +73,9 @@ export async function agentStatuses(): Promise<AgentStatus[]> {
 /** GitHub Copilot: is the program there, and is a token stored? Not in `agentStatuses`: that list feeds an admin page. */
 export async function copilotStatus(): Promise<AgentStatus> {
   // inheritedEnv: a Copilot token of the server's environment never reaches the program
-  const [version, token] = await Promise.all([run(resolveCopilotBin(), ["--version"], 10_000, inheritedEnv()), readCopilotToken()]);
-  const loggedIn = token !== undefined;
-  const signIn = loggedIn ? "signed in with the stored Copilot token" : COPILOT_NOT_SIGNED_IN;
+  const [version, read] = await Promise.all([run(resolveCopilotBin(), ["--version"], 10_000, inheritedEnv()), readCopilotToken()]);
+  const loggedIn = read.state === "stored";
+  const signIn = copilotTokenProblem(read) ?? "signed in with the stored Copilot token";
   return {
     agent: "copilot",
     installed: version.ok,

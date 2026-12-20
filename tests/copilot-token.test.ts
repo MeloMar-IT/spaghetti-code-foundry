@@ -69,10 +69,10 @@ describe("the stored Copilot token", () => {
     setCopilotToken(A);
     expect(stored()).toBeDefined();
     expect(hasCopilotToken()).toBe(true);
-    expect(await readCopilotToken()).toBe(A);
+    expect(await readCopilotToken()).toEqual({ state: "stored", value: A });
     expect(clearCopilotToken()).toBe(true);
     expect(clearCopilotToken()).toBe(false);
-    expect(await readCopilotToken()).toBeUndefined();
+    expect(await readCopilotToken()).toEqual({ state: "missing" });
     expect(auditLines().map((l) => [l.action, l.target, l.result])).toEqual([
       ["copilot-token-set", COPILOT_TOKEN_ACCOUNT, "ok"],
       ["copilot-token-clear", COPILOT_TOKEN_ACCOUNT, "ok"],
@@ -108,14 +108,21 @@ describe("the stored Copilot token", () => {
 
   it("is not taken from the environment, and a store that cannot be read is one line", async () => {
     process.env.COPILOT_GITHUB_TOKEN = B;
-    expect(await readCopilotToken()).toBeUndefined();
+    expect(await readCopilotToken()).toEqual({ state: "missing" });
     setCopilotToken(A);
     kc.fail("find");
     const log: string[] = [];
-    expect(await readCopilotToken((l) => log.push(l))).toBeUndefined();
+    expect(await readCopilotToken((l) => log.push(l))).toEqual({ state: "unreadable", code: "failed" });
     expect(log).toHaveLength(1);
     expect(log[0]).toContain("could not be read");
     expect(log[0]).not.toContain(A);
+  });
+
+  it("tells a stored value that is not valid from no value", async () => {
+    setCopilotToken(A);
+    const items = kc.items();
+    writeFileSync(kc.file, JSON.stringify(Object.fromEntries(Object.keys(items).map((k) => [k, "short"]))));
+    expect(await readCopilotToken()).toEqual({ state: "invalid" });
   });
 });
 
@@ -202,12 +209,12 @@ describe("on the encrypted file", () => {
   it("sets, reads, replaces and clears it, never as plain text; a failed write keeps the old one", async () => {
     setCopilotToken(A);
     expect(hasCopilotToken()).toBe(true);
-    expect(await readCopilotToken()).toBe(A);
+    expect(await readCopilotToken()).toEqual({ state: "stored", value: A });
     const out: string[] = [];
     await aiTokenCommand({ positionals: ["status"], values: {} }, { isTTY: false, out: (l) => void out.push(l), readStdinLine: async () => "", askHidden: async () => "" });
     expect(out).toContain("copilot token: stored");
     setCopilotToken(B);
-    expect(await readCopilotToken()).toBe(B);
+    expect(await readCopilotToken()).toEqual({ state: "stored", value: B });
     expect(everyFile()).not.toContain(A);
     expect(everyFile()).not.toContain(B);
 
@@ -215,7 +222,7 @@ describe("on the encrypted file", () => {
     expect(thrown(() => setCopilotToken(A))).not.toBe("");
     expect(auditLines().at(-1)).toMatchObject({ action: "copilot-token-set", result: "failed" });
     process.env.SCF_CREDENTIAL_KEY_FILE = keyFile;
-    expect(await readCopilotToken()).toBe(B);
+    expect(await readCopilotToken()).toEqual({ state: "stored", value: B });
 
     expect(clearCopilotToken()).toBe(true);
     expect(hasCopilotToken()).toBe(false);
