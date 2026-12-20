@@ -207,9 +207,14 @@ function canStart(cmd: string, pathVar: string | undefined, cwd: string): boolea
 const HOST_SESSION_VAR = /^(CLAUDECODE$|CLAUDE_CODE_|CLAUDE_AGENT_SDK_|CLAUDE_PID$|CLAUDE_EFFORT$|CLAUDE_PREVIEW_|ANTHROPIC_BASE_URL$)/;
 const KEEP_VAR = /^(CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_CODE_USE_[A-Z]+)$/; // set on purpose by the owner
 
+/**
+ * Never passed on: the variables that name the credential key file (#1234), and a Copilot token in the server's own
+ * environment — the stored token is the only source (#1661).
+ */
+const NEVER_INHERITED: readonly string[] = [...KEY_VARS, "COPILOT_GITHUB_TOKEN"];
+
 export function inheritedEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  // the variables that name the credential key file never reach a step (#1234)
-  const env = Object.fromEntries(Object.entries(base).filter(([k]) => !KEY_VARS.includes(k)));
+  const env = Object.fromEntries(Object.entries(base).filter(([k]) => !NEVER_INHERITED.includes(k)));
   if (!base.CLAUDECODE && !base.CLAUDE_CODE_HOST_SESSION_ID && !base.CLAUDE_CODE_ENTRYPOINT) return env;
   return Object.fromEntries(Object.entries(env).filter(([k]) => !HOST_SESSION_VAR.test(k) || KEEP_VAR.test(k)));
 }

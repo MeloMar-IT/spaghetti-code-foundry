@@ -356,8 +356,10 @@ export function providerKeyVars(config: Pick<Config, "providers">): string[] {
 export function claudeProviderEnv(t: Target, neverSend: readonly string[] = []): NodeJS.ProcessEnv {
   const p = t.provider;
   if (p.kind === "anthropic") return {};
-  // a variable in `neverSend` (a GitHub token) is never passed on to the provider as its key
-  const token = p.kind === "anthropic-compatible" ? (p.api_key_env && !neverSend.includes(p.api_key_env) ? process.env[p.api_key_env] : undefined) : p.kind;
+  // a variable in `neverSend` (a GitHub token) is never passed on to the provider as its key; a Copilot token never is,
+  // also for a caller without a list (#1661)
+  const refused = (name: string) => name === "COPILOT_GITHUB_TOKEN" || neverSend.includes(name);
+  const token = p.kind === "anthropic-compatible" ? (p.api_key_env && !refused(p.api_key_env) ? process.env[p.api_key_env] : undefined) : p.kind;
   if (p.kind === "anthropic-compatible" && !p.base_url) throw new Error(`provider ${t.providerName} needs base_url`);
   const env: NodeJS.ProcessEnv = {
     ANTHROPIC_BASE_URL: p.base_url,

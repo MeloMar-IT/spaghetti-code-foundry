@@ -133,6 +133,7 @@ Usage:
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
+  scf auth set-copilot-token | clear-copilot-token   Keep the GitHub Copilot token in the secret store (the set command takes no option)
   scf monitor off|on|status|steps|changes [days]  Stop or allow the monitor's bug stories; print the state; step measures; setting outcomes
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
@@ -295,8 +296,9 @@ async function main(argv: string[]): Promise<number> {
     const { testStepCommand } = await import("./flow/step-harness-cli.js");
     return testStepCommand(argv.slice(1), { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
   }
-  // `auth set-token` takes nothing: refused before anything is parsed, read or asked, also for an unknown option or --help.
-  if (argv[0] === "auth" && argv[1] === "set-token" && argv.length > 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
+  // the `auth` set commands take nothing: refused before anything is parsed, read or asked, also for an unknown option or --help.
+  const takesNothing = (sub: string | undefined) => sub === "set-token" || sub === "set-copilot-token";
+  if (argv[0] === "auth" && takesNothing(argv[1]) && argv.length > 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
   const { values, positionals } = parseArgs({
     args: argv,
     allowPositionals: true,
@@ -381,7 +383,7 @@ async function main(argv: string[]): Promise<number> {
   const repo = resolve(values.repo ?? process.cwd());
 
   // the same for options before the command
-  if (cmd === "auth" && arg === "set-token" && argv.length !== 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
+  if (cmd === "auth" && takesNothing(arg) && argv.length !== 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
 
   if (values.help || !cmd) {
     process.stdout.write(usage());

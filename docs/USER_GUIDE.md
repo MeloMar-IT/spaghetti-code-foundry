@@ -10066,6 +10066,15 @@ scf auth clear-token    # removes the item
 
 `set-token` takes no operand or option; anything else is refused before it reads the token. The item is a generic password, service `spaghetti-code-foundry`, account `claude-oauth-token`. The token must be 8 to 4096 characters with no spaces or control characters. The server reads it at start and at each Claude step on `anthropic`, which gets it as `CLAUDE_CODE_OAUTH_TOKEN`. If `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` is set, that one wins and nothing changes. Codex and other providers never get this token. Each set and clear writes one audit line without the value. Steps of your runs can read the token through the agent's shell tool, so keep it for accounts you trust.
 
+**GitHub Copilot token in the Keychain.** A second token, for GitHub Copilot CLI, is stored the same way:
+
+```bash
+scf auth set-copilot-token     # asks for the token on a terminal, or reads its first line from stdin
+scf auth clear-copilot-token   # removes the item
+```
+
+Use a fine-grained GitHub token that has only the Copilot Requests permission. `set-copilot-token` takes no operand or option. The item is a generic password, service `spaghetti-code-foundry`, account `copilot-github-token`. The token must be 8 to 4096 characters with no spaces or control characters, and it is not trimmed. `scf auth status` shows `copilot token: stored` when one is set, and never the value. Each set and clear writes one audit line without the value. Only the Copilot process gets the token, as `COPILOT_GITHUB_TOKEN`. A `COPILOT_GITHUB_TOKEN` in the server's own environment is ignored: no step, Codex check or provider key gets it. Flows cannot choose Copilot yet; that is the second part of #1391.
+
 **When the AI sign-in is missing.** Claude steps need a token, or Claude Code's own login on this Mac (`claude /login`). When neither works, the Foundry does not fail the runs. AI jobs wait in the queue, shell-only flows still run, and **Your turn** shows one item for admins, **AI sign-in**: "The Foundry has no AI sign-in", with the two steps `claude setup-token`, then `scf auth set-token`. Every run that stopped on the sign-in is listed under that one item. A user's own waiting run says "waiting for the sign-in" and shows no steps; an admin must set the token. The sign-in is treated as missing only when no token and no key variable is set, and Claude Code's start check says it is signed out, or a step stopped on a sign-in error (`Failed to refresh OAuth token`, `can't save to the Keychain`, `OAuth token has expired`). An install that works with Claude Code's own login is not held. A sign-in error from a user's run stops only that run and does not hold the queue for everyone.
 
 Once a token is set, in this process or another (for example `scf auth set-token` in a terminal), the held jobs start by themselves within about 30 seconds, and runs that stopped on the sign-in resume: runs of an issues watcher at its next check, runs started by hand within about a minute. You do not restart the server.
@@ -11148,6 +11157,7 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf credential rotate-key` | Re-encrypt all stored credentials under a new key |
 | `scf credential check` | Check the secret store (the macOS Keychain, or the secret file on other systems) |
 | `scf auth set-token` / `status` / `clear-token` | Store the Claude token in the secret store (the macOS Keychain, or the secret file) (stdin or a terminal; no operand or option), show where the sign-in comes from and when it was set, or remove it (chapter 7, "Claude token in the Keychain") |
+| `scf auth set-copilot-token` / `clear-copilot-token` | Store the GitHub Copilot token in the secret store (stdin or a terminal; no operand or option), or remove it (chapter 7, "GitHub Copilot token in the Keychain") |
 | `scf evidence verify <run-id> [--json] [--runs-dir dir]` | Check the evidence of a run: manifest, chain of events and named files ([Evidence of a run](#evidence-of-a-run)). Exit code 0 verified, 1 not verified, 2 nothing to verify |
 | `scf delivery validate --contract f --signature f --public-key k [--repo dir] [--checks f] [--comment f] [--events f] [--json]` | Check a delivery contract against the checked-out commit, for a CI job. Exit code 0 no stop, 1 a stop, 2 a usage or read error ([Check a delivery contract in CI](#check-a-delivery-contract-in-ci)) |
 | `scf monitor off` / `on` / `status` | Stop the monitor from making bug stories, let it make them again (this also closes the circuit breaker), or print the state and the mutes. Works when the server is not running |
