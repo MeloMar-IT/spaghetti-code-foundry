@@ -690,8 +690,9 @@ export class Monitor {
 
   /**
    * Gets back the fix commits that earlier stories lost (see lostFixCommits, #1616) from the runs that built them. One run per
-   * story and check, also when findings share the story, and at most EARLIER_COMMIT_READS runs per check. A run that waits out
-   * its cooldown is passed over for the next older one.
+   * story and check, also when findings share the story, and at most EARLIER_COMMIT_READS runs per check: the stories never
+   * tried or tried longest ago first, so none starves (#1642). A run that waits out its cooldown is passed over for the next
+   * older one.
    */
   private earlierCommits(findings: Finding[], storyRuns: RunBrief[], target: string, nowMs: number): Promise<Finding[]> {
     return recoverEarlierCommits(
@@ -699,7 +700,12 @@ export class Monitor {
       target,
       (e) => fixRunsOf(e, storyRuns).filter((b) => this.reads.readable(b.dirName, nowMs)).map((b) => b.dirName),
       (dirName) => this.loadFixCommit(dirName, nowMs),
-      { limit: EARLIER_COMMIT_READS, yieldEvery: YIELD_EVERY, pause: () => new Promise<void>((r) => setImmediate(r)) },
+      {
+        limit: EARLIER_COMMIT_READS,
+        yieldEvery: YIELD_EVERY,
+        pause: () => new Promise<void>((r) => setImmediate(r)),
+        lastTry: (d) => this.reads.lastTry(d),
+      },
     );
   }
 

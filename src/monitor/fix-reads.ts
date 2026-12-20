@@ -9,7 +9,7 @@ export const READ_COOLDOWN_MS = 6 * 3_600_000;
 type RunLoad = { history: Pick<StepRecord, "id" | "ok" | "output">[] } | undefined;
 
 /** A run read without a commit line, or one that could not be read: how often in a row, and from when it is read again. */
-type ReadState = "none" | { fails: number; retryAt?: number };
+type ReadState = "none" | { fails: number; at: number; retryAt?: number };
 
 /**
  * What this process knows of the story runs read for their fix commit (#1625). A run read without a commit is not read again.
@@ -39,6 +39,12 @@ export class FixRunReads {
     return state !== "none" && (state?.fails ?? 0) < this.tries;
   }
 
+  /** When the last failed read of the run was (#1642). 0: never read, or the last read worked (with or without a commit). */
+  lastTry(dirName: string): number {
+    const state = this.states.get(dirName);
+    return typeof state === "object" ? state.at : 0;
+  }
+
   /** Reads the run's fix commit. A thrown error or `undefined` from `get` is a failed read. */
   load(dirName: string, get: (dirName: string) => RunLoad, nowMs: number): string | undefined {
     let reason = "no such run";
@@ -61,10 +67,10 @@ export class FixRunReads {
     const before = this.states.get(dirName);
     const fails = (typeof before === "object" ? before.fails : 0) + 1;
     if (fails < this.tries) {
-      this.states.set(dirName, { fails });
+      this.states.set(dirName, { fails, at: nowMs });
       return;
     }
-    this.states.set(dirName, { fails, retryAt: nowMs + this.cooldownMs });
+    this.states.set(dirName, { fails, at: nowMs, retryAt: nowMs + this.cooldownMs });
     if (this.logged.has(dirName)) return;
     this.logged.add(dirName);
     const hours = Math.trunc(this.cooldownMs / 3_600_000);
