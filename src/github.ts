@@ -526,6 +526,26 @@ export async function restIssue(repo: string, issue: number, timeoutMs?: number)
   }
 }
 
+/** What GitHub's comparison of base...head says: is every commit of head in base? */
+export function compareState(json: unknown): "merged" | "not_merged" | "unknown" {
+  const status = json && typeof json === "object" ? (json as { status?: unknown }).status : undefined;
+  if (status === "identical" || status === "behind") return "merged";
+  return status === "ahead" || status === "diverged" ? "not_merged" : "unknown";
+}
+
+/** A branch name in an API path: its "/" stay, everything else that a URL reads ("#", "%", …) is encoded. */
+const refPath = (branch: string): string => branch.split("/").map(encodeURIComponent).join("/");
+
+/** Is the branch `head` contained in `base`? "gone" when GitHub says one of them does not exist. */
+export async function branchMerged(repo: string, base: string, head: string, timeoutMs?: number): Promise<"merged" | "not_merged" | "gone" | "unknown"> {
+  try {
+    return compareState(JSON.parse((await gh(["api", `repos/${repo}/compare/${refPath(base)}...${refPath(head)}?per_page=1`], undefined, timeoutMs)).trim()));
+  } catch (e) {
+    if (/not found|HTTP 404/i.test(errorText(e))) return "gone";
+    throw e;
+  }
+}
+
 /**
  * The state of a pull request: "closed" only when GitHub says it is closed and not merged; "gone" when GitHub says it does not exist;
  * "unknown" when the answer is not clear (so a caller can treat it as not closed).

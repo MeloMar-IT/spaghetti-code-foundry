@@ -1,0 +1,224 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { loadFlow } from "../src/flow/load.js";
+import { branchMerged, compareState } from "../src/github.js";
+import { HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type HandMergeSource } from "../src/queue/hand-merged.js";
+import { fakeGithub } from "./helpers/fake-github.js";
+
+type Facts = Parameters<typeof handMergeRevision>[0];
+const push = (output: string, ok = true) => ({ id: "push_feature", ok, output });
+const facts = (over: Record<string, unknown> = {}) => ({ status: "failed", outputs: {}, history: [], vars: {}, finishedAt: "2026-01-01T00:00:00Z", ...over }) as never as Facts;
+const o = { repo: "acme/app", develop: "develop", main: "main" };
+const url = "https://github.com/acme/app/pull/12";
+const pr: HandMergeSource = { kind: "pr", pr: 12 };
+const branch = (head: string, base = "develop"): HandMergeSource => ({ kind: "branch", head, base });
+
+describe("what to read for a run (#1679)", () => {
+  it("reads the recorded pull request of the same repository, then the pushed branch", () => {
+    expect(handMergeSources(facts({ outputs: { pull_request: url } }), o)).toEqual([pr]);
+    expect(handMergeSources(facts({ outputs: { pull_request: "https://github.com/Acme/App/pull/12" } }), o)).toEqual([pr]);
+    expect(handMergeSources(facts({ outputs: { pull_request: url }, history: [push("pushed feature/4-x")] }), o)).toEqual([pr, branch("feature/4-x")]);
+  });
+
+  it("ignores a pull request of another repository and a bad URL", () => {
+    for (const bad of ["https://github.com/other/app/pull/12", `${url}/files`, "https://example.invalid/acme/app/pull/12", "https://github.com/acme/app/pull/0"]) {
+      expect(handMergeSources(facts({ outputs: { pull_request: bad } }), o)).toEqual([]);
+    }
+  });
+
+  it("takes the base the run was started with, else the current one; a hotfix goes into main", () => {
+    const h = [push("pushed hotfix/4-x\nHOTFIX: yes")];
+    expect(handMergeSources(facts({ history: h }), o)).toEqual([branch("hotfix/4-x", "main")]);
+    expect(handMergeSources(facts({ history: h, vars: { main_branch: "stable" } }), o)).toEqual([branch("hotfix/4-x", "stable")]);
+    expect(handMergeSources(facts({ history: [push("pushed feature/4-x")], vars: { develop_branch: "dev" } }), o)).toEqual([branch("feature/4-x", "dev")]);
+  });
+
+  it("reads no branch without a usable name or base, or after a failed push", () => {
+    expect(handMergeSources(facts({ history: [push("pushed a..b")] }), o)).toEqual([]);
+    expect(handMergeSources(facts({ history: [push("pushed develop")] }), o)).toEqual([]);
+    expect(handMergeSources(facts({ history: [push("pushed feature/4-x")] }), { repo: o.repo, main: "main" })).toEqual([]);
+    expect(handMergeSources(facts({ history: [push("pushed feature/4-x", false)] }), o)).toEqual([]);
+  });
+
+  it("reads nothing for a run that works, succeeded, is parked or merged the code itself", () => {
+    const outputs = { pull_request: url };
+    for (const status of ["succeeded", "running"]) expect(handMergeSources(facts({ status, outputs }), o)).toEqual([]);
+    for (const status of ["stopped", "waiting", "cancelled"]) expect(handMergeSources(facts({ status, outputs }), o)).toEqual([pr]);
+    expect(handMergeSources(facts({ outputs, parkedAt: "2026-01-01T00:00:00Z" }), o)).toEqual([]);
+    expect(handMergeSources(facts({ outputs, history: [{ id: "push_develop", ok: true, output: "done" }] }), o)).toEqual([]);
+  });
+
+  it("drops the earlier pull request and push once the run takes up work again", () => {
+    const flowDef = { steps: ["plan", "implement", "commit", "push_feature", "merge_develop", "resolve_conflicts"].map((id) => ({ id })) };
+    const step = (id: string, ok = true) => ({ id, ok, output: "" });
+    const delivered = [step("implement"), step("commit"), push("pushed feature/4-x")];
+    const read = (...later: ReturnType<typeof step>[]) => handMergeSources(facts({ flowDef, outputs: { pull_request: url }, history: [...delivered, ...later] }), o);
+    const both = [pr, branch("feature/4-x")];
+    expect(read(step("merge_develop"), step("resolve_conflicts", false))).toEqual(both); // delivery of the same work
+    expect(read(step("plan", false))).toEqual([]); // resumed with a new plan
+    expect(read(step("implement", false))).toEqual([]);
+    expect(read(step("commit"), step("push_feature", false))).toEqual([]); // new work that could not be pushed
+    expect(read(step("commit_develop_fix", false))).toEqual([]);
+  });
+
+  it("drops the earlier push once a repair starts, until the repair is pushed (the shipped gitflow)", () => {
+    const flowDef = loadFlow("issue-gitflow", process.cwd()).flow;
+    const step = (id: string, ok = true, output = "") => ({ id, ok, output, type: flowDef.steps.find((s) => s.id === id)!.type });
+    const delivered = [step("commit"), step("push_feature", true, "pushed feature/4-x"), step("merge_develop"), step("test_develop", false)];
+    const read = (later: ReturnType<typeof step>[], next?: string) =>
+      handMergeSources(facts({ flowDef, history: [...delivered, ...later], state: { next } }), o);
+    const same = [branch("feature/4-x")];
+    expect(read([step("resolve_conflicts", false)])).toEqual(same);
+    expect(read([step("fix_develop", false)])).toEqual([]); // the repair failed before its commit
+    expect(read([], "fix_develop")).toEqual([]); // about to start, no record
+    expect(read([step("fix_develop"), step("commit_develop_fix", false)])).toEqual([]);
+    const pushed = [step("fix_develop"), step("commit_develop_fix", true, "pushed feature/4-x"), step("merge_develop"), step("test_develop", false)];
+    expect(read(pushed)).toEqual(same);
+    expect(read([...pushed, step("fix_develop", false)])).toEqual([]);
+  });
+
+  it("does not take a pull request recorded before a new push", () => {
+    const history = [push("pushed feature/4-x"), { id: "open_pr", ok: true, output: url }, push("pushed feature/4-x")];
+    expect(handMergeSources(facts({ outputs: { pull_request: url }, history }), o)).toEqual([branch("feature/4-x")]);
+    expect(handMergeSources(facts({ outputs: { pull_request: url }, history: history.slice(0, 2) }), o)).toEqual([pr, branch("feature/4-x")]);
+  });
+
+  it("gives a resumed or re-pushed run another revision", () => {
+    const was = handMergeRevision(facts());
+    expect(handMergeRevision(facts())).toBe(was);
+    for (const over of [{ status: "running" }, { history: [push("pushed feature/4-x")] }, { finishedAt: "2026-01-02T00:00:00Z" }, { outputs: { pull_request: url } }]) {
+      expect(handMergeRevision(facts(over))).not.toBe(was);
+    }
+  });
+});
+
+describe("the capped reads", () => {
+  const candidates = (n: number, sources: HandMergeSource[] = [pr]) => Array.from({ length: n }, (_, i) => ({ runId: `r${i + 1}`, sources }));
+  const round = async (reads: HandMergeReads, list: ReturnType<typeof candidates>, merged: string[] = []) => {
+    const read: string[] = [];
+    const found = await reads.next(list, async (_s, c) => { read.push(c.runId); return merged.includes(c.runId) ? "merged" : "not_merged"; });
+    return { read, found: found.map((f) => f.candidate.runId) };
+  };
+
+  it("makes at most 10 reads and reaches the others in the next checks", async () => {
+    const reads = new HandMergeReads();
+    const list = candidates(12);
+    expect((await round(reads, list)).read).toEqual(list.slice(0, 10).map((c) => c.runId));
+    expect((await round(reads, list)).read).toEqual(["r11", "r12", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"]);
+  });
+
+  it("a deadline ends the round without marking the runs it did not reach", async () => {
+    const reads = new HandMergeReads();
+    const list = candidates(3);
+    let calls = 0;
+    // The fake clock: the deadline passes after the first read.
+    const first = await reads.next(list, async () => { calls++; return "not_merged"; }, undefined, () => calls >= 1);
+    expect(first).toEqual([]);
+    expect(calls).toBe(1);
+    const seen: string[] = [];
+    await reads.next(list, async (_s, c) => { seen.push(c.runId); return "not_merged"; });
+    expect(seen.slice(0, 2)).toEqual(["r2", "r3"]); // never read, so first; r1 was tried and waits
+    expect(seen).toHaveLength(3);
+  });
+
+  it("counts the pull request and the branch of one run, and stops at a merged one", async () => {
+    const reads = new HandMergeReads();
+    const list = candidates(6, [pr, branch("feature/4-x")]);
+    expect((await round(reads, list)).read).toHaveLength(10);
+    const second = await round(reads, list, ["r6"]);
+    expect(second.read.slice(0, 3)).toEqual(["r6", "r1", "r1"]);
+    expect(second.found).toEqual(["r6"]);
+  });
+});
+
+describe("the record of hand merges", () => {
+  let dir: string;
+  beforeAll(() => { dir = mkdtempSync(join(tmpdir(), "hand-merged-")); });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  const found = { runId: "r1", rev: "a", source: pr };
+
+  it("is there after a restart, for that revision only", () => {
+    const file = join(dir, "record.json");
+    new HandMergeRecord(file, () => {}).set("acme/app", found);
+    const after = new HandMergeRecord(file, () => {});
+    expect(after.get("acme/app", "r1", "a")).toEqual(pr);
+    expect(after.get("acme/app", "r1", "b")).toBeUndefined();
+    expect(after.get("acme/other", "r1", "a")).toBeUndefined();
+  });
+
+  it("drops the oldest entry above 5000", () => {
+    const file = join(dir, "full.json");
+    const runs = Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`acme/app#old${i}`, { rev: "a", source: pr }]));
+    writeFileSync(file, JSON.stringify({ version: 1, runs }));
+    new HandMergeRecord(file, () => {}).set("acme/app", found);
+    const kept = Object.keys((JSON.parse(readFileSync(file, "utf8")) as { runs: object }).runs);
+    expect([kept.length, kept[0], kept.at(-1)]).toEqual([5000, "acme/app#old1", "acme/app#r1"]);
+  });
+
+  it("keeps a finding in memory when the write fails, and writes it later", () => {
+    const file = join(dir, "later", "record.json"); // the folder is not there yet: the write fails
+    const logged: string[] = [];
+    const record = new HandMergeRecord(file, (m) => logged.push(m));
+    record.set("acme/app", found);
+    expect(logged.join()).toContain("not saved");
+    expect(record.get("acme/app", "r1", "a")).toEqual(pr);
+    mkdirSync(join(dir, "later"));
+    record.set("acme/app", { ...found, runId: "r2" });
+    expect(new HandMergeRecord(file, () => {}).get("acme/app", "r1", "a")).toEqual(pr);
+  });
+
+  it("writes a kept finding at the next flush, without a new finding", () => {
+    const file = join(dir, "flush", "record.json");
+    const record = new HandMergeRecord(file, () => {});
+    record.set("acme/app", found); // the folder is not there yet: kept in memory only
+    mkdirSync(join(dir, "flush"));
+    record.flush();
+    expect(new HandMergeRecord(file, () => {}).get("acme/app", "r1", "a")).toEqual(pr);
+  });
+
+  it("ignores malformed entries and entries of another version", () => {
+    const file = join(dir, "malformed.json");
+    writeFileSync(file, JSON.stringify({ version: 1, runs: {
+      "acme/app#r1": { rev: "a", source: { kind: "pr" } },
+      "acme/app#r2": { rev: "a", source: { kind: "branch", head: "a..b", base: "develop" } },
+      "acme/app#r3": { rev: "a", source: { kind: "pr", pr: 12 } },
+    } }));
+    const record = new HandMergeRecord(file, () => {});
+    expect([record.get("acme/app", "r1", "a"), record.get("acme/app", "r2", "a"), record.get("acme/app", "r3", "a")]).toEqual([undefined, undefined, pr]);
+    writeFileSync(file, JSON.stringify({ version: 2, runs: { "acme/app#r3": { rev: "a", source: pr } } }));
+    expect(new HandMergeRecord(file, () => {}).get("acme/app", "r3", "a")).toBeUndefined();
+  });
+
+  it("does not write over a file it cannot read", () => {
+    const file = join(dir, "a-folder");
+    mkdirSync(file);
+    const logged: string[] = [];
+    const record = new HandMergeRecord(file, (m) => logged.push(m));
+    record.set("acme/app", found);
+    expect(logged.join()).toContain("not saved");
+    expect(record.get("acme/app", "r1", "a")).toEqual(pr);
+  });
+});
+
+describe("the comparison of a branch with its base", () => {
+  let gh: ReturnType<typeof fakeGithub>;
+  beforeAll(() => { gh = fakeGithub(); });
+  afterAll(() => {
+    delete process.env.FAKE_GH_COMPARE;
+    gh.restore();
+  });
+
+  it("counts only a head with nothing of its own as merged", () => {
+    for (const status of ["identical", "behind"]) expect(compareState({ status })).toBe("merged");
+    for (const status of ["ahead", "diverged"]) expect(compareState({ status })).toBe("not_merged");
+    for (const json of [{}, null, "behind", { status: 1 }]) expect(compareState(json)).toBe("unknown");
+  });
+
+  it("asks GitHub with encoded branch names that keep their slashes", async () => {
+    process.env.FAKE_GH_COMPARE = JSON.stringify({ status: "behind" });
+    await expect(branchMerged("acme/app", "develop", "feature/4-#%x", 20_000)).resolves.toBe("merged");
+    expect(gh.ghLog()).toContain("gh api repos/acme/app/compare/develop...feature/4-%23%25x?per_page=1\n");
+  });
+});
