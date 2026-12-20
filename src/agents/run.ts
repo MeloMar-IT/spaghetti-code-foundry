@@ -50,7 +50,7 @@ import { BUILTIN_PROVIDERS, claudeProviderEnv, fallbackTargets, formatSpec, isAu
 import { CODEX_DEFAULT_MODEL_LINE, codexModelNotFoundError, containerCodexTarget, isCodexModelNotFound } from "./codex-model.js";
 import { CODEX_NO_LOGIN } from "./codex-login.js";
 import { evidenceTarget, prepareApiStep, quarantinedContext, runApiStep, type ApiPrepared } from "./api-step.js";
-import { MODEL_WAIT_CANCELLED, releaseReservedPlace, waitForModel } from "./model-places.js";
+import { keepReservedPlace, MODEL_WAIT_CANCELLED, releaseReservedPlace, waitForModel } from "./model-places.js";
 import { codingStep, elseRouteOf, failedWhy, handoffText, HANDOFF_END, keepElseTry, resumedTarget, settleElseTry, switchLine, unusableWhy, type ElseRoute, type SwitchWhy } from "./else-switch.js";
 import { workState } from "../engine/diff.js";
 import { containerPathsGit } from "../containers/run-git.js";
@@ -643,7 +643,8 @@ export async function runAgentStep(step: ClaudeStep, scope: Scope, engine: Engin
   } finally {
     if (keeps) {
       settleElseTry(engine, step.id);
-      releaseReservedPlace(engine.summary.runId); // a kept step that ended before it claimed its place (#1584)
+      // a kept step that ended before it claimed its place (#1584); one that was not picked up still runs and keeps it (#1657)
+      if (engine.summary.containerStep?.stepId !== step.id) releaseReservedPlace(engine.summary.runId);
     }
   }
 }
@@ -954,7 +955,9 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
         ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
         : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
     } finally {
-      wait.place?.release();
+      // the record still names the step: it goes on in the run container, so its place is not free (#1657)
+      if (wait.place && keeps && engine.summary.containerStep?.stepId === step.id) keepReservedPlace(engine.summary.runId, target.providerName, wait.place);
+      else wait.place?.release();
       engine.heldPlace = undefined;
     }
     const { final, lostSession, noResult, busy, ...ran } = attempt;

@@ -27,7 +27,8 @@ import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
 import { sweepSignInDirs } from "../engine/repo-access.js";
-import { RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
+import { releaseEndedReservations, releaseStaleReservations } from "../agents/model-places.js";
+import { recoverRunFiles, runAwaitsResume, RUNNING_SWEEP_MS, sweepStaleRunning, type StaleSweep } from "../engine/running.js";
 import { settleDeadRuns } from "./dead-runs.js";
 import { cleanLine } from "../errors.js";
 import { BREAK_GLASS_WATCH_MS, breakGlassWatch } from "../engine/policy-break-glass.js";
@@ -402,6 +403,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let startSweep: StaleSweep = { markers: [], locks: [] };
   /** What a start writes before the queue exists. */
   const writeBeforeQueue = () => {
+    const put = recoverRunFiles(); // before any run is read (#1657)
+    if (put.length) log(`${put.length} run record(s) put back from the copy a cut-off save left during a sandboxed step`);
     renewBusy(config.governor.busy_runs);
     // a deploy key that a crash left in a run folder is removed now, not only when the run is resumed
     const swept = { removed: 0, failed: 0 };
@@ -1023,8 +1026,27 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     }
     busyTimer = setInterval(() => renewBusy(ctx.config().governor.busy_runs), BUSY_RENEW_MS);
     busyTimer.unref();
+    let settlingPlaces = false; // one check at a time: a container service that is slow must not pile them up
     staleTimer = setInterval(() => {
       reportFreed(sweepStaleRunning(opts.runsDir, (id) => scheduler.isActive(id)));
+      // a local-model place kept for a step in a run container is free once its run no longer waits (#1657)
+      releaseStaleReservations((id) => scheduler.isActive(id) || runAwaitsResume(opts.runsDir, id));
+      // and one whose step ended in its container, or whose container is gone, without any resume (#1657 review)
+      if (!settlingPlaces) {
+        settlingPlaces = true;
+        releaseEndedReservations({
+          client: () => socketClient(containerTarget(process.env.FACTORY_HOME ?? factoryHome(), process.env)),
+          load: (id) => loadRun(opts.runsDir, id),
+          isActive: (id) => scheduler.isActive(id),
+        }).then(
+          (ids) => {
+            if (ids.length) log(`${ids.length} local-model place(s) given back: their step in the run container ended`);
+          },
+          () => undefined,
+        ).finally(() => {
+          settlingPlaces = false;
+        });
+      }
       if (scheduler.runIndexReady()) settle();
     }, RUNNING_SWEEP_MS);
     staleTimer.unref();

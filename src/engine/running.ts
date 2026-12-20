@@ -6,6 +6,7 @@ import { healingOf, noteFailure } from "../monitor/healing.js";
 import { bootTime, runDriverHolder, withRunStateLock } from "./run-driver.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { validKeptStep } from "../containers/kept-steps.js";
+import { hasHeldCopy, heldCopyRunDirs, restoreHeldCopy } from "./held-run.js";
 import { allRunsDirs, appendLiveLog, pidAlive, RUN_ID_RE, rewriteRunMark, runDirOf, runFile, saveRun, workspaceFolderIn, workspaceFoldersIn, type RunSummary } from "./state.js";
 
 /**
@@ -203,6 +204,34 @@ export function runAwaitsResume(runsDir: string, runId: string): boolean {
   } catch {
     return true;
   }
+}
+
+/**
+ * Puts back the copy a cut-off save left of a run.json that was written during a sandboxed step (#1657, held-run.ts). Nothing
+ * while a live process drives the run, or while its state lock is busy (the next resume or start tries again). Never throws.
+ */
+export function recoverRunFile(runDir: string, data: string = process.env.FACTORY_HOME ?? factoryHome()): boolean {
+  try {
+    if (!hasHeldCopy(runDir, data) || runDriverHolder(runDir)) return false;
+    return withRunStateLock(runDir, () => runDriverHolder(runDir) === undefined && restoreHeldCopy(runDir, data), 0);
+  } catch {
+    return false;
+  }
+}
+
+/** The same for one run by its id, before the run is read. Never throws. */
+export function recoverRunById(runsDir: string, runId: string): void {
+  try {
+    const dir = runDirOf(runsDir, runId);
+    if (dir) recoverRunFile(dir);
+  } catch {
+    // the read that follows reports what is wrong
+  }
+}
+
+/** The same for every copy that is left (server start); gives the run folders that were put back. Never throws. */
+export function recoverRunFiles(data: string = process.env.FACTORY_HOME ?? factoryHome()): string[] {
+  return heldCopyRunDirs(data).filter((dir) => recoverRunFile(dir, data));
 }
 
 export interface FreedLock {

@@ -2,8 +2,13 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { holdRunFiles, isHeldRunDir, noteServerWrite, sweepHeldRun } from "../src/engine/held-run.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { ConfigSchema } from "../src/config.js";
+import { heldCopyFile, holdRunFiles, isHeldRunDir, noteServerWrite, restoreHeldCopy, saveHeldCopy, sweepHeldRun } from "../src/engine/held-run.js";
+import { takeRunDriver } from "../src/engine/run-driver.js";
+import { recoverRunFile, recoverRunFiles } from "../src/engine/running.js";
+import { Scheduler } from "../src/queue/scheduler.js";
 import { openStepSandbox, teamPorts, type SandboxPaths } from "../src/engine/os-sandbox.js";
 import { saveRun, type RunSummary } from "../src/engine/state.js";
 import { NET_DIR, seccompFilter, startNetBridge } from "../src/platform/linux-net.js";
@@ -146,6 +151,7 @@ describe("the server's files of a held run", () => {
     saveRun(summary);
     expect(ino()).toBe(before);
     expect(JSON.parse(readFileSync(join(run, "run.json"), "utf8"))).toMatchObject({ runId: "r1" });
+    expect(existsSync(heldCopyFile(run, data))).toBe(false);
     release();
     expect(isHeldRunDir(run)).toBe(false);
   });
@@ -178,6 +184,133 @@ describe("the server's files of a held run", () => {
     expect(sweepHeldRun(run, data)).toEqual(["skill-lock.json"]);
     expect(existsSync(join(run, "evidence.incomplete"))).toBe(true);
     expect(sweepHeldRun(run, data)).toEqual([]);
+  });
+});
+
+describe("the recovery copy of a held run.json (#1657)", () => {
+  const OLD = JSON.stringify({ runId: "r1", repo: "/nowhere", workspace: "default", vars: {}, n: 1 });
+  const NEW = JSON.stringify({ runId: "r1", repo: "/nowhere", workspace: "default", vars: {}, n: 2 });
+  const dirs = () => {
+    const data = join(tmp, "data");
+    const run = join(data, "runs", "r1");
+    mkdirSync(run, { recursive: true });
+    writeFileSync(join(run, "run.json"), OLD);
+    return { data, run, locks: join(data, "locks"), file: join(run, "run.json") };
+  };
+  /** The copy a killed server left: written by hand, as the header line and the text. */
+  const leaveCopy = (data: string, run: string, o: { runDir?: string; text?: string; base?: string } = {}) => {
+    mkdirSync(join(data, "sandbox-guard"), { recursive: true });
+    const header = { v: 1, runDir: o.runDir ?? resolve(run), base: o.base ?? createHash("sha256").update(OLD).digest("hex") };
+    writeFileSync(heldCopyFile(run, data), `${JSON.stringify(header)}\n${o.text ?? NEW}`);
+  };
+  const read = (file: string) => readFileSync(file, "utf8");
+
+  it("is put back when the step ends, after a save that stopped halfway", () => {
+    const { data, run, locks, file } = dirs();
+    const release = holdRunFiles(run, locks, data);
+    saveHeldCopy(run, NEW);
+    writeFileSync(file, NEW.slice(0, 20));
+    expect(restoreHeldCopy(run, data)).toBe(false); // held: the file is mounted into the step
+    release();
+    expect(read(file)).toBe(NEW);
+    expect(existsSync(heldCopyFile(run, data))).toBe(false);
+  });
+
+  it.each([
+    ["damaged", NEW.slice(0, 20)],
+    ["emptied", ""],
+    ["not yet written", OLD],
+  ])("is put back after the server was killed, when run.json is %s", (_what, now) => {
+    const { data, run, file } = dirs();
+    writeFileSync(file, now);
+    leaveCopy(data, run);
+    expect(recoverRunFiles(data)).toEqual([resolve(run)]);
+    expect(read(file)).toBe(NEW);
+    expect(existsSync(heldCopyFile(run, data))).toBe(false);
+  });
+
+  it("never replaces a newer run.json, such as one an older version saved later", () => {
+    const { data, run, file } = dirs();
+    const newer = JSON.stringify({ runId: "r1", n: 3 });
+    writeFileSync(file, newer);
+    leaveCopy(data, run);
+    expect(recoverRunFiles(data)).toEqual([]);
+    expect(read(file)).toBe(newer);
+    expect(existsSync(heldCopyFile(run, data))).toBe(false);
+  });
+
+  it.each([
+    ["for another folder", { runDir: "/elsewhere/r1" }],
+    ["whose text is not whole", { text: NEW.slice(0, 20) }],
+  ])("is removed and not used when it is %s", (_what, copy) => {
+    const { data, run, file } = dirs();
+    writeFileSync(file, "{");
+    leaveCopy(data, run, copy);
+    expect(restoreHeldCopy(run, data)).toBe(false);
+    expect(read(file)).toBe("{");
+    expect(existsSync(heldCopyFile(run, data))).toBe(false);
+  });
+
+  it("does not make a run.json that is gone", () => {
+    const { data, run, file } = dirs();
+    rmSync(file);
+    leaveCopy(data, run);
+    expect(restoreHeldCopy(run, data)).toBe(false);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(heldCopyFile(run, data))).toBe(false);
+  });
+
+  it("waits while a live process drives the run", () => {
+    const { data, run, file } = dirs();
+    writeFileSync(file, "{");
+    leaveCopy(data, run);
+    const driver = takeRunDriver(run);
+    expect(recoverRunFile(run, data)).toBe(false);
+    expect(existsSync(heldCopyFile(run, data))).toBe(true);
+    driver.release();
+    expect(recoverRunFile(run, data)).toBe(true);
+    expect(read(file)).toBe(NEW);
+  });
+
+  it("is written before run.json is touched: when it cannot be, the save fails and the old file stays", () => {
+    const { data, run, locks, file } = dirs();
+    const ino = statSync(file).ino;
+    const release = holdRunFiles(run, locks, data);
+    mkdirSync(join(heldCopyFile(run, data), "in-the-way"), { recursive: true });
+    expect(() => saveRun({ runDir: run, runId: "r1", n: 2 } as unknown as RunSummary)).toThrow();
+    expect(read(file)).toBe(OLD);
+    expect(statSync(file).ino).toBe(ino);
+    release();
+  });
+
+  // one real process: only it shows that `scf resume` puts the copy back before it first reads the run
+  it("is put back by `scf resume` before the run is read", () => {
+    const { data, run, file } = dirs();
+    const text = JSON.stringify({ ...(JSON.parse(NEW) as object), runDir: run });
+    writeFileSync(file, text.slice(0, 20));
+    leaveCopy(data, run, { text });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(FACTORY_|SCF_)/.test(k)));
+    const r = spawnSync(process.execPath, [resolve("dist/cli.js"), "resume", "r1", "--runs-dir", join(data, "runs")], {
+      encoding: "utf8", timeout: 15_000, cwd: tmp, env: { ...env, HOME: tmp, FACTORY_HOME: data },
+    });
+    expect(r.stderr).toContain("created by an older version");
+    expect(read(file)).toBe(text);
+  });
+
+  it("is put back when a resume is queued, before the scheduler reads the run", () => {
+    const { data, run, file } = dirs();
+    writeFileSync(file, NEW.slice(0, 20));
+    leaveCopy(data, run);
+    vi.stubEnv("FACTORY_HOME", data);
+    const scheduler = new Scheduler({ runsDir: join(data, "runs"), config: () => ConfigSchema.parse({}) });
+    try {
+      scheduler.drain(); // nothing starts
+      scheduler.submit({ kind: "resume", runId: "r1" });
+      expect(read(file)).toBe(NEW);
+    } finally {
+      scheduler.close();
+      vi.unstubAllEnvs();
+    }
   });
 });
 

@@ -285,7 +285,9 @@ The Mac setup has had the most use. These are the limits of the other two.
 - A sandboxed step is held a little less strictly than on a Mac. It can create a file that only the server should
   make, when that file does not exist yet (for example the skill lock or the evidence). The Foundry removes it when
   the step ends, or before the run goes on after a crash. Until then the run page can show it. For this reason the
-  `parallel` steps of a team's run go one after another.
+  `parallel` steps of a team's run go one after another. While such a step writes `run.json`, the Foundry keeps a
+  full copy of the new text in `sandbox-guard`; if the server stops during the write, the copy is put back before the
+  run is read again (at the end of the step, at server start, or on resume).
 - The real `claude` and `codex` have not run inside the Linux sandbox. The tests use stand-ins. Do one change as a
   user before you give accounts to others.
 - The AppArmor step for Ubuntu 24.04 has not been tried on a system that enforces the restriction.

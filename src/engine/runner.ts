@@ -73,7 +73,7 @@ import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } 
 import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, type HealedBy } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
 import { releaseReservedPlace, reserveKeptPlace } from "../agents/model-places.js";
-import { lockRoot, markRunning, restartInterrupted, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
+import { lockRoot, markRunning, recoverRunById, restartInterrupted, runAwaitsResume, RESTART_INTERRUPT, RESTART_INTERRUPTED, RESTART_PAUSE, type RestartPauseIntent, saveResumedRun, sweepRunning, unmarkRunning } from "./running.js";
 import { DRIVER_LOST, takeRunDriver, type RunDriver } from "./run-driver.js";
 import { isStoryRun,markRetryStart, pauseEntry, pendingRetry, retryEntry, splitAnswered, timeLimitAction, timeLimitHandover, timeLimitReason, timeLimitsUsed } from "./auto-retry.js";
 import { recordRepair, retryRepair } from "../monitor/repair-log.js";
@@ -448,6 +448,7 @@ async function promotionRefused(summary: RunSummary, opts: RunOptions, config: C
 export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
+  recoverRunById(opts.runsDir, opts.runId);
   const found = loadRun(opts.runsDir, opts.runId);
   if (!found) throw new Error(`run ${opts.runId} not found`);
   if (isInRunsArchive(opts.runsDir, opts.runId)) throw new Error(RUN_IN_ARCHIVE);
@@ -463,7 +464,9 @@ export async function resumeRun(opts: ResumeOptions): Promise<RunSummary> {
     if (validKeptStep(kept) && kept.place) reserveKeptPlace(summary.runId, kept.place);
     return await resumeHeld({ ...opts, driver }, config, summary);
   } finally {
-    releaseReservedPlace(opts.runId); // no-op once the step has claimed it
+    // no-op once the step has claimed it. A run that still waits for its resume with a step in its container keeps the place,
+    // whatever ended this resume: the next resume, or the server once the run stops waiting, gives it back (#1657)
+    if (!runAwaitsResume(opts.runsDir, opts.runId)) releaseReservedPlace(opts.runId);
     driver.release();
   }
 }

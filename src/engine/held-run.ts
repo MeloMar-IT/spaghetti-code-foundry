@@ -5,10 +5,13 @@
 // run.json in place. And bwrap cannot mount over a file that does not exist yet (macOS denies it by name): what of these
 // appears during a step, and the server did not make, is removed as soon as the step ends.
 //
+// Writing in place can stop halfway (a full disk, a killed server). So the whole new text is first saved as a recovery copy
+// in `<data>/sandbox-guard`, which no step can write, and put back before the run is read again (#1657).
+//
 // This file has no heavy imports: state.ts uses it.
-import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 
 /** Names in a run folder that only the server makes and that may be missing when a step starts. */
 export const SERVER_ONLY_LATE = ["skill-lock.json", "evidence.json", "evidence.diff", "evidence.incomplete", "context.json", "context.attempt", "context", "delivery", "reference"] as const;
@@ -20,12 +23,158 @@ interface Held {
   steps: number;
   absent: Set<string>;
   made: Set<string>;
+  data: string;
 }
 
 const held = new Map<string, Held>();
 
 const there = (p: string): boolean => lstatSync(p, { throwIfNoEntry: false }) !== undefined;
-const journalFile = (runDir: string, data: string): string => join(data, "sandbox-guard", `${createHash("sha256").update(resolve(runDir)).digest("hex").slice(0, 32)}.json`);
+const keyOf = (runDir: string): string => createHash("sha256").update(resolve(runDir)).digest("hex").slice(0, 32);
+const journalFile = (runDir: string, data: string): string => join(data, "sandbox-guard", `${keyOf(runDir)}.json`);
+
+const COPY_SUFFIX = ".run.json";
+/** The recovery copy of a run.json: a header line `{v, runDir, base}`, then the text exactly as it is written. */
+export const heldCopyFile = (runDir: string, data: string): string => join(data, "sandbox-guard", `${keyOf(runDir)}${COPY_SUFFIX}`);
+
+const sha = (text: Buffer): string => createHash("sha256").update(text).digest("hex");
+
+/** Makes a rename or a removal in a folder durable. A file system that cannot sync a folder is left as it is. */
+function syncDir(dir: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(dir, "r");
+    fsyncSync(fd);
+  } catch (e) {
+    if (!["EISDIR", "EPERM", "EINVAL", "ENOTSUP", "EBADF"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Writes a new file beside `file`, syncs it and renames it over `file`, durably. The old file stays whole on any failure. */
+function publish(file: string, parts: (string | Buffer)[], mode: number): void {
+  const tmp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    const fd = openSync(tmp, "wx", mode);
+    try {
+      for (const p of parts) writeFileSync(fd, p);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    chmodSync(tmp, mode);
+    renameSync(tmp, file);
+    syncDir(dirname(file));
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+/** Removes a recovery copy. One that cannot be removed does no harm: it is put back only over a run.json it still fits. */
+function removeCopy(file: string): void {
+  try {
+    rmSync(file, { force: true });
+    syncDir(dirname(file));
+  } catch {
+    // tried again when it is read next
+  }
+}
+
+/** Saves the whole new run.json of a held run before the file is overwritten. Throws when it cannot: run.json is then left alone. */
+export function saveHeldCopy(runDir: string, text: string): void {
+  const dir = resolve(runDir);
+  const h = held.get(dir);
+  if (!h) throw new Error("the run is not held");
+  const header = JSON.stringify({ v: 1, runDir: dir, base: sha(readFileSync(join(dir, "run.json"))) });
+  syncDir(h.data); // the sandbox-guard folder itself, when it is new
+  publish(heldCopyFile(dir, h.data), [`${header}\n`, text], 0o600);
+}
+
+/** The copy has done its work: run.json holds the text. Never throws. */
+export function dropHeldCopy(runDir: string): void {
+  const h = held.get(resolve(runDir));
+  if (h) removeCopy(heldCopyFile(runDir, h.data));
+}
+
+export function hasHeldCopy(runDir: string, data: string): boolean {
+  try {
+    return there(heldCopyFile(runDir, data));
+  } catch {
+    return false;
+  }
+}
+
+/** A copy that is a plain file with a valid header and a whole JSON object as text. Throws when it cannot be read. */
+function readCopy(file: string): { runDir: string; base: string; text: Buffer } | undefined {
+  if (!lstatSync(file).isFile()) return undefined;
+  const all = readFileSync(file);
+  const end = all.indexOf("\n");
+  if (end < 0) return undefined;
+  const header: unknown = parseJson(all.subarray(0, end));
+  const text = all.subarray(end + 1);
+  if (!isObject(header) || header.v !== 1 || typeof header.runDir !== "string" || typeof header.base !== "string") return undefined;
+  return isObject(parseJson(text)) ? { runDir: header.runDir, base: header.base, text } : undefined;
+}
+
+function parseJson(text: Buffer): unknown {
+  try {
+    return JSON.parse(text.toString("utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Puts a leftover recovery copy back as run.json; true when it did. Only over a run.json that is damaged, or still the one the
+ * cut-off save started from: any other whole run.json is newer (another save, also by an older version) and stays. Not while
+ * this process holds the run. A failed write keeps the copy. Never throws.
+ */
+export function restoreHeldCopy(runDir: string, data: string): boolean {
+  const dir = resolve(runDir);
+  if (held.has(dir)) return false;
+  try {
+    const file = heldCopyFile(dir, data);
+    if (!there(file)) return false;
+    const copy = readCopy(file);
+    const target = join(dir, "run.json");
+    const st = lstatSync(target, { throwIfNoEntry: false });
+    if (copy?.runDir !== dir || !st?.isFile()) {
+      removeCopy(file);
+      return false;
+    }
+    const now = readFileSync(target);
+    if (isObject(parseJson(now)) && sha(now) !== copy.base) {
+      removeCopy(file);
+      return false;
+    }
+    publish(target, [copy.text], st.mode & 0o777);
+    removeCopy(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The run folders that have a recovery copy. Never throws. */
+export function heldCopyRunDirs(data: string): string[] {
+  const guard = join(data, "sandbox-guard");
+  let names: string[];
+  try {
+    names = readdirSync(guard).filter((n) => n.endsWith(COPY_SUFFIX));
+  } catch {
+    return [];
+  }
+  return names.flatMap((n) => {
+    try {
+      const dir = readCopy(join(guard, n))?.runDir;
+      return dir !== undefined && `${keyOf(dir)}${COPY_SUFFIX}` === n ? [dir] : [];
+    } catch {
+      return [];
+    }
+  });
+}
 
 /** Is a sandboxed step of the run in `runDir` working now? */
 export const isHeldRunDir = (runDir: string): boolean => held.has(resolve(runDir));
@@ -83,7 +232,7 @@ export function holdRunFiles(runDir: string, lockDir: string, data: string): () 
   let h = held.get(dir);
   if (!h) {
     sweepHeldRun(dir, data);
-    h = { steps: 0, absent: new Set(SERVER_ONLY_LATE.filter((n) => !there(join(dir, n)))), made: new Set() };
+    h = { steps: 0, absent: new Set(SERVER_ONLY_LATE.filter((n) => !there(join(dir, n)))), made: new Set(), data };
     mkdirSync(join(data, "sandbox-guard"), { recursive: true, mode: 0o700 });
     writeFileSync(journalFile(dir, data), JSON.stringify({ runDir: dir, absent: [...h.absent] }), { mode: 0o600 });
     held.set(dir, h);
@@ -109,6 +258,7 @@ export function holdRunFiles(runDir: string, lockDir: string, data: string): () 
     }
     if (--h.steps === 0) {
       held.delete(dir);
+      restoreHeldCopy(dir, data); // a save that stopped halfway during the step: no mount is left, so it is put back now
       rmSync(journalFile(dir, data), { force: true });
     }
     return removed;
