@@ -269,6 +269,24 @@ describe("lost fix commits of earlier stories (#1616)", () => {
       expect(counts).toEqual([10, 10]);
     });
 
+    it("reads the older run of a story whose newest run stays unreadable, with checks a cooldown apart (#1667)", async () => {
+      const reads = new FixRunReads(() => undefined);
+      let findings = [finding([earlier(701)])];
+      const loaded: string[] = [];
+      const get = (d: string) => {
+        loaded.push(d);
+        if (d === "run-701-new") throw new Error("run.json cannot be read");
+        return { history: [{ id: "hotfix_done", ok: true, output: `MAIN: ${other}` }] };
+      };
+      for (const call of [0, 1, 2, 3]) {
+        const now = (call + 1) * READ_COOLDOWN_MS;
+        const candidates = (e: EarlierStory) => reads.toRead(runsOf(e), now);
+        findings = await recoverEarlierCommits(findings, TARGET, candidates, (d) => reads.load(d, get, now), { ...opts(10), lastTry: (d) => reads.lastTry(d) });
+      }
+      expect(loaded).toEqual(["run-701-new", "run-701-new", "run-701-new", "run-701-old"]);
+      expect(findings[0]?.earlier?.[0]).toMatchObject({ issue: 701, fixCommit: other });
+    });
+
     it("yields while it looks up the runs of many lost stories", async () => {
       let pauses = 0;
       let lookups = 0;
