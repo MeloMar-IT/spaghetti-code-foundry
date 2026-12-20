@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { addRepo, allowRemotePush, backfillSonarSwitch, getRepo, listAllRepos, removeRepo, removeReposLocked, reposPath, setRepoBudget, setRepoSettings } from "../src/auth/repos.js";
 import { checkRepoSettings } from "../src/auth/repo-settings.js";
-import { sonarHoldPath, sonarOffPath } from "../src/auth/sonar-switch.js";
+import { sonarHoldPath, sonarHoldPendingPath, sonarOffPath } from "../src/auth/sonar-switch.js";
 import { StoreError, withAuthLock } from "../src/auth/store.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 
@@ -282,10 +282,12 @@ describe("the release hold switch (#1536)", () => {
     const id = add();
     const before = raw();
     blockWrite(reposPath());
-    expect(() => setRepoSettings(id, { sonar_draft: "on" })).toThrow(StoreError);
+    // another setting too, so repos.json has to be written
+    expect(() => setRepoSettings(id, { sonar_draft: "on", mainBranch: "main" })).toThrow(StoreError);
     expect(raw()).toBe(before);
     expect(getRepo(id)?.settings).toBeUndefined();
     expect(holdIds()).toEqual([]);
+    expect(existsSync(sonarHoldPendingPath())).toBe(false);
   });
 
   it("keeps the first error and the old holds when the rollback fails too, and a retry completes it", () => {
@@ -298,10 +300,13 @@ describe("the release hold switch (#1536)", () => {
     hook.beforeWrite = (path) => {
       if (path === reposPath()) blockWrite(sonarHoldPath());
     };
-    expect(() => setRepoSettings(id, { sonar_draft: "on" })).toThrow(/repos\.json/);
+    expect(() => setRepoSettings(id, { sonar_draft: "on", mainBranch: "main" })).toThrow(/repos\.json/);
     expect(logged).toHaveBeenCalledWith("sonar: sonar-hold.json not rolled back");
     expect(getRepo(held)?.settings).toEqual({ sonar_draft: "on" });
     expect(holdIds()).toContain(held);
+    // the record of the change stays, so the failed call has not turned its hold on
+    expect(existsSync(sonarHoldPendingPath())).toBe(true);
+    expect(getRepo(id)?.settings).toBeUndefined();
     hook.beforeWrite = undefined;
     unblockWrite(reposPath());
     unblockWrite(sonarHoldPath());

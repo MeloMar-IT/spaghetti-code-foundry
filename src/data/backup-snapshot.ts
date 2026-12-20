@@ -7,6 +7,7 @@
 import { constants, copyFileSync, lstatSync, mkdirSync, rmSync, utimesSync, writeFileSync as writeFileSyncNode } from "node:fs";
 import { copyFile, lstat, mkdir, readFile, realpath, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { settleSonarHoldForCopy } from "../auth/repos.js";
 import { withAuthLock } from "../auth/store.js";
 import { pidAlive } from "../home-migrate.js";
 import { BundleError, takenItem } from "./bundle.js";
@@ -55,6 +56,7 @@ async function stampOf(full: string): Promise<{ stamp: string; atime: Date; mtim
 
 export async function snapshotData(o: SnapshotOptions): Promise<ManifestSnapshot> {
   const home = await realpath(o.home);
+  settleSonarHoldForCopy(home);
   const taken = takenItem(o.selection, o.selection.state);
   const cut = cutTimeOf(o.selection.history.runs, o.now);
   /** path -> stamp of the file when it was copied */
