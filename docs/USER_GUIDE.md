@@ -4701,7 +4701,8 @@ One switch stops the monitor from making bug stories. It needs no GitHub.
   `came-back`, `try-again` (with `by`, the account id), `mute-made` and `mute-ended`, with the reason for a skipped story (`off`, `cooldown`, `unreadable`, `breaker`,
   `muted`, `two_tries`, `day_limit`, `check_limit`, `request_limit`, `github`, `one_off` (the investigation found a one-off), `for_person` (only a person can fix it), `not_buildable` (title, criteria or test command missing), `unsafe_text`, `text_check`). A story skipped because of a
   mute also has the mute's id and its reason text. A skipped story is written once per finding and reason, not at every
-  check (and again each time the circuit breaker opens). The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
+  check (and again each time the circuit breaker opens). If the log file exists but cannot be read, a `fix-failed` event waits
+  and is written at a later check, once the file can be read, so it is not repeated while the file stays unreadable. The file moves to `monitor-log.1.jsonl` at 512 KiB, so it keeps
   between 512 KiB and 1 MiB of history. Lines from the server also show in the card's recent
   activity; a switch made on the command line does not.
 - **Lock.** Changes take `monitor.lock` in the data folder for a moment. If `scf monitor on` says
