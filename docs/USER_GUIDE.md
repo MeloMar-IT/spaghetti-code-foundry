@@ -1166,7 +1166,7 @@ You can ask Claude Code or Codex to make a change while you watch. The same chan
 
 - **Needs you:** at most one card for each item that needs you. The card shows the change's own title (the issue title), one sentence on what happened and what it means, and one main button. **See what happened** opens the technical cause. Items that are closed on GitHub, put aside with **Not now**, or finished as a split are not shown as needing you.
 - **Four counters:** **Waiting**, **Building**, **Needs your check** and **Finished today**. Each one opens **Changes** filtered to that list.
-  A failed run of a background check, or of a task you ran again, leaves **Needs your check** when a newer run of the same check or task exists.
+  A failed run of a background check, or of a task you ran again, leaves **Needs your check** when a newer run of the same check or task exists, however old the failed run is.
 - **Building now:** the five-phase strip (**Understand**, **Plan**, **Build**, **Check**, **Deliver**) and one sentence on what is happening now.
 - **Finished recently:** plain titles, with **Show all** for the rest.
 - **Your turn (Admin view):** below Today, the admin page lists the same items as [Your turn](#your-turn), with their buttons. A change is shown once: when Your turn has it, the Today cards leave it out.
