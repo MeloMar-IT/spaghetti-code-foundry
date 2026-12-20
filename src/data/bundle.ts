@@ -19,6 +19,7 @@ import { pipeline } from "node:stream/promises";
 import { settleSonarHoldForCopy } from "../auth/repos.js";
 import { matchItem, type CatalogueItem, type HistoryType } from "./catalogue.js";
 import { encryptStream } from "./crypt.js";
+import { markHoldSource } from "./import-sonar-hold.js";
 import { cutDocument, CutError, cutKindOf, cutLines, cutTimeOf, dayNameInRange, DOCUMENT_BYTES, runFolderOf, type CutCount } from "./cut.js";
 import { readInstall } from "./install.js";
 import { dataInventory, timeInRecord, type InventoryFile } from "./inventory.js";
@@ -113,6 +114,7 @@ interface Source {
   sha256: string;
   /** The size of the file in the data folder. */
   fullSize: number;
+  replaced?: Buffer;
   cut?: Cut;
   mode: number;
   mtimeMs: number;
@@ -220,6 +222,7 @@ async function* fileBytes(realHome: string, src: Source): AsyncGenerator<Buffer>
   if (!handle) throw changed(src.path);
   try {
     if (!(await sameFile(handle, src))) throw changed(src.path);
+    if (src.replaced) return void (yield src.replaced);
     const hash = createHash("sha256");
     for await (const chunk of outputOf(handle, { ...src }, { kept: 0, dropped: 0 })) {
       hash.update(chunk);
@@ -394,6 +397,7 @@ async function write(o: BundleOptions, out: string, tmp: string, own: () => void
     sources.push(src);
     groupOfFile.set(f.path, { id: item.id, schema: item.schema.version, group: group as TakenGroup });
   }
+  await markHoldSource(realHome, sources);
   await o.hook?.("hashed", tmp);
 
   const hashOf = new Map(sources.map((s) => [s.path, s.sha256]));

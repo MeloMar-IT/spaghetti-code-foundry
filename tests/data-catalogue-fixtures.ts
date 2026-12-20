@@ -86,7 +86,7 @@ const both: Record<string, string[]> = {
   "audit-purge": ["x.dat", "real.jsonl"],
   audit: ["target", "x.jsonl", "audit.jsonl"],
   autonomy: ["auth.lock", "real.json", "other.json"],
-  "monitor-guard": ["monitor-guard.json.broken", "monitor-guard.json", "plain"],
+  "monitor-guard": ["monitor-guard.json.broken", "monitor-guard.json", "plain", "monitor-log.1.jsonl"],
   "policy-break-glass": ["policy-break-glass.json", "outside.txt", "audit.jsonl"],
   "promotion-governance": ["real.yaml", "promotions", "tool-profiles"],
   "runs-archive": ["outside", "runs-archive"],

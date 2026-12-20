@@ -144,6 +144,8 @@ export interface RepairBlindOptions {
   again: () => DetectorInput;
   input: DetectorInput;
   blind: BlindOptions;
+  /** Called with the inputs of the second run, only when its findings are the ones returned. */
+  used?: (input: DetectorInput) => void;
   log: (line: string) => void;
   now: Date;
 }
@@ -181,11 +183,14 @@ export function repairBlind(first: { found: FindingInput[]; blind: StoppedMeasur
   try {
     for (const b of first.blind) o.log(`blind: ${b.measure} stands still for ${b.minutes} minutes (limit ${b.limitMinutes})`);
     for (const line of detectorStateLines(o.detectors, first.found, o.input)) o.log(line);
-    const second = detectAll(o.detectors, o.again(), o.blind);
+    const fresh = o.again();
+    const second = detectAll(o.detectors, fresh, o.blind);
     const still = new Set(second.blind.map((b) => b.measure));
     for (const b of first.blind) recordRepair(rerunDetectorsRepair({ measure: b.measure, at }, still.has(b.measure) ? "failed" : "done"), { now: o.now });
     const failed = repairFailed.run({ ...o.input, repairs: readRepairSubjects() });
-    return dedupe([...failed, ...second.found, ...blindFindings(second.blind)]);
+    const out = dedupe([...failed, ...second.found, ...blindFindings(second.blind)]);
+    o.used?.(fresh);
+    return out;
   } catch (e) {
     for (const b of first.blind) recordRepair(rerunDetectorsRepair({ measure: b.measure, at }, "failed"), { now: o.now });
     let failed: FindingInput[] = [];

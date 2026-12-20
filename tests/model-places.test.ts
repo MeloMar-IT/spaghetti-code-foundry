@@ -184,6 +184,96 @@ describe("ModelPlaces", () => {
     expect(claimReservedPlace("run-gone", "ollama")).toBeUndefined();
   });
 
+  describe("a late answer about an ended step (#1669)", () => {
+    const step = (requestId: string) => ({ requestId, stepId: "build", stdoutBytes: 0, stderrBytes: 0 });
+    const OLD = "0123456789abcdef0123456789abcdef";
+    const NEW = "fedcba9876543210fedcba9876543210";
+
+    /** Starts a sweep whose container answer ("the container is gone") waits until the test calls `answer`. */
+    const sweep = (runId: string) => {
+      const places = new ModelPlaces();
+      const run: { containerStep?: unknown; active: boolean } = { containerStep: step(OLD), active: false };
+      let answer: () => void = () => {
+        throw new Error("the service was not asked");
+      };
+      const service: ContainerClient = {
+        request: () =>
+          new Promise<ContainerResponse>((resolve) => {
+            answer = () => resolve({ ok: true, state: "absent" } as ContainerResponse);
+          }),
+      };
+      reserveKeptPlace(runId, "ollama", places);
+      const done = releaseEndedReservations({ client: () => service, load: () => run, isActive: () => run.active });
+      return { places, run, done, answer: () => answer() };
+    };
+    const claim = (runId: string): ModelPlace => {
+      const place = claimReservedPlace(runId, "ollama");
+      if (!place) throw new Error("no reservation");
+      return place;
+    };
+    afterEach(() => releaseReservedPlace("run-late"));
+
+    it.each([
+      ["the new step", NEW],
+      ["the same step id", OLD],
+    ])("does not free the reservation that replaced the one it asked about, with %s in the record", async (_, requestId) => {
+      const s = sweep("run-late");
+      const mine = claim("run-late");
+      keepReservedPlace("run-late", "ollama", s.places.takeNow("ollama"));
+      mine.release();
+      s.run.containerStep = step(requestId);
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+      expect(claimReservedPlace("run-late", "ollama")).toBeDefined();
+    });
+
+    it("does not free a claimed place that the step handed back", async () => {
+      const s = sweep("run-late");
+      keepReservedPlace("run-late", "ollama", claim("run-late"));
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+    });
+
+    it.each([
+      ["another step", (run: { containerStep?: unknown }) => void (run.containerStep = step(NEW))],
+      ["another step, written into the same record", (run: { containerStep?: unknown }) => void Object.assign(run.containerStep as object, { requestId: NEW })],
+      ["no kept step", (run: { containerStep?: unknown }) => void delete run.containerStep],
+    ])("keeps the place when the run now names %s", async (_, change) => {
+      const s = sweep("run-late");
+      change(s.run);
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+    });
+
+    it("keeps the place of a run that became active", async () => {
+      const s = sweep("run-late");
+      s.run.active = true;
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+    });
+
+    it("does not free a place that was claimed meanwhile", async () => {
+      const s = sweep("run-late");
+      const mine = claim("run-late");
+      s.answer();
+      expect(await s.done).toEqual([]);
+      expect(s.places.inUse("ollama")).toBe(1);
+      mine.release();
+      expect(s.places.inUse("ollama")).toBe(0);
+    });
+
+    it("still frees the place when nothing changed", async () => {
+      const s = sweep("run-late");
+      s.answer();
+      expect(await s.done).toEqual(["run-late"]);
+      expect(s.places.inUse("ollama")).toBe(0);
+    });
+  });
+
   it("is only for local providers", () => {
     const own = cfg({ providers: { mine: { kind: "anthropic-compatible", base_url: "https://example.invalid/v1" } } });
     expect(waitsForPlace(local)).toBe(true);
