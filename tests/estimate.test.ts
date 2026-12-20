@@ -661,3 +661,70 @@ describe("agent visits with timing figures (#1681)", () => {
     expect(judge(many(10, 2), visit)).toMatchObject({ slow: true, perRunMs: 14 * MIN });
   });
 });
+
+describe("a rare agent step is compared with the flow's other agent visits (#1692)", () => {
+  const twoSteps = { name: "f", steps: [{ id: "a", type: "claude", prompt: "p" }, { id: "b", type: "claude", prompt: "p" }] };
+  const speed = { turns: 10, modelMs: 90_000, toolMs: 30_000, calls: 10 };
+  const more = { turns: 70, modelMs: 630_000, toolMs: 210_000, calls: 70 };
+  const slowModel = { ...speed, modelMs: 810_000 };
+  const noCalls = { turns: 10, modelMs: 90_000, toolMs: 0, calls: 0 };
+  const step = (id: string, min: number, extra?: object) => rec(id, min, { type: "claude", agentTime: speed, ...extra });
+  const mk = (history: object[], over?: Record<string, unknown>) => run({ flowDef: twoSteps, history, ...over });
+  /** One run with `n` visits of step `id`. */
+  const runs = (n: number, id: string, min: number, extra?: object, over?: Record<string, unknown>) =>
+    Array.from({ length: n }, () => mk([step(id, min, extra)], over));
+  const judge = (usual: RunSummary[], visit: object) => {
+    const v = stepVisits(mk([visit]), buildHistory(usual), 3, 10)[0];
+    if (!v) throw new Error("the visit was not judged");
+    return v;
+  };
+
+  it("uses the pooled speeds when the step has too few of its own", () => {
+    const usual = [...runs(10, "a", 2), ...runs(7, "b", 2, { agentTime: undefined }), ...runs(3, "b", 2)];
+    expect(judge(usual, step("b", 14, { agentTime: more })).slow).toBe(false);
+    expect(judge(usual, step("b", 14, { agentTime: slowModel })).slow).toBe(true);
+    expect(judge(usual, step("b", 14, { agentTime: { ...speed, toolMs: 270_000 } })).slow).toBe(true);
+  });
+
+  it("keeps the whole-time share of the step's own usual visits", () => {
+    const usual = [...runs(10, "a", 2), ...runs(6, "b", 2, { agentTime: undefined }), ...runs(4, "b", 15, { agentTime: undefined })];
+    expect(judge(usual, step("b", 2)).usualSlowShare).toBeCloseTo(0.4);
+  });
+
+  it("does not use the pool when the step has enough speeds of its own", () => {
+    const usual = [...runs(10, "b", 2), ...runs(30, "a", 2, { agentTime: { ...speed, modelMs: 900_000 } })];
+    expect(judge(usual, step("b", 14, { agentTime: slowModel })).slow).toBe(true);
+  });
+
+  it("uses the whole visit when neither the step nor the pool has enough speeds", () => {
+    const usual = [...runs(5, "a", 2), ...runs(7, "b", 2, { agentTime: undefined }), ...runs(3, "b", 2)];
+    expect(judge(usual, step("b", 14, { agentTime: more })).slow).toBe(true);
+  });
+
+  it("uses the pool when its own turn speeds are enough but its call speeds are not", () => {
+    const usual = [...runs(10, "b", 2, { agentTime: noCalls }), ...runs(10, "a", 2)];
+    expect(judge(usual, step("b", 11.5, { agentTime: { turns: 10, modelMs: 90_000, toolMs: 600_000, calls: 10 } })).slow).toBe(true);
+    expect(judge(usual, step("b", 14, { agentTime: more })).slow).toBe(false);
+  });
+
+  it("keeps the step's own turn speeds when its own tool-call speeds are too few", () => {
+    // The step's visits made no tool calls, so the calls come from the pool; its turns are compared with its own 9 s a turn.
+    const usual = [...runs(10, "b", 2, { agentTime: noCalls }), ...runs(30, "a", 2, { agentTime: { turns: 10, modelMs: 900_000, toolMs: 30_000, calls: 10 } })];
+    expect(judge(usual, step("b", 14, { agentTime: { turns: 10, modelMs: 810_000, toolMs: 30_000, calls: 10 } })).slow).toBe(true);
+    // 14 minutes at the usual turn speed: its figures add up to the whole visit (`more`), so only its turns decide
+    expect(judge(usual, step("b", 14, { agentTime: more })).slow).toBe(false);
+  });
+
+  it("does not count the visits of another repository", () => {
+    const other = { github_repo: "acme/other" };
+    const usual = [...runs(10, "a", 2, {}, { vars: other }), ...runs(10, "b", 2, { agentTime: undefined })];
+    expect(judge(usual, step("b", 14, { agentTime: more })).slow).toBe(true);
+  });
+
+  it("still reports a rare step whose turns are slower than the pooled median, even when the pool is slow", () => {
+    const slowPool = { ...speed, modelMs: 450_000 };
+    const usual = [...runs(10, "a", 2, { agentTime: slowPool }), ...runs(10, "b", 2, { agentTime: undefined })];
+    expect(judge(usual, step("b", 14, { agentTime: { ...speed, modelMs: 3_000_000 } })).slow).toBe(true);
+    expect(judge(usual, step("b", 14, { agentTime: { ...more, modelMs: 2_000_000, turns: 70 } })).slow).toBe(false);
+  });
+});
