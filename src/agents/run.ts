@@ -34,7 +34,7 @@ import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
 import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, claudeSettingsConflict, stepAccountSignIn } from "./ai-account-env.js";
-import { shellNote } from "./shell-note.js";
+import { refusedBefore, shellNote } from "./shell-note.js";
 import { type StepCommands,gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
@@ -715,7 +715,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
-    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools })].filter(Boolean).join("\n\n") || undefined,
+    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools, refusedBefore: refusedBefore(engine.summary.history, allowRules) })].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
@@ -1224,11 +1224,11 @@ export function readOnlyNote(step: ClaudeStep, defaults: Flow["defaults"], rules
 }
 
 /** The shell note of a Claude session: the read-only note, else the commands its rules allow (not when Claude's sandbox lets Bash through, or Bash is not one of its tools). */
-export function sessionShellNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined, o: { sandboxed: boolean; tools?: readonly string[] }): string | undefined {
+export function sessionShellNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined, o: { sandboxed: boolean; tools?: readonly string[]; refusedBefore?: readonly string[] }): string | undefined {
   const readOnly = readOnlyNote(step, defaults, rules);
   if (readOnly) return readOnly;
   const noShellList = o.sandboxed || (o.tools !== undefined && !o.tools.includes("Bash"));
-  return noShellList ? undefined : shellNote(rules);
+  return noShellList ? undefined : shellNote(rules, o.refusedBefore);
 }
 
 /** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */
