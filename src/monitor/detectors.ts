@@ -39,6 +39,8 @@ export interface FixRun {
   unknown?: boolean;
   /** The failed step and its error, when the run has them. */
   step?: string; error?: string;
+  /** For a waiting run: the step that waits for a person, and since when (ISO), when the run has them. */
+  waitStep?: string; waitSince?: string;
 }
 
 /** A lock the lock tool honours. `orphanSince` is set while its owner is not running. No run id. */

@@ -78,6 +78,9 @@ export const FAULTS: Fault[] = [
   { id: "a branch stays red after its fix story failed", detector: "red-fix-failed", fingerprint: "red-fix-failed|acme/app|develop", limitMinutes: 5,
     at: (t) => (t < 0 ? { ciReds: [], baseReds: [], fixRuns: [] }
       : { ciReds: [], baseReds: [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), fix: 77 }], fixRuns: [{ repo: "acme/app", issue: 77, status: "failed" as const, finishedAt: T0.toISOString() }] }) },
+  { id: "a branch stays red while its fix story waits for a person", detector: "red-fix-waiting", fingerprint: "red-fix-waiting|acme/app|develop", limitMinutes: 5,
+    at: (t) => (t < 0 ? { ciReds: [], baseReds: [], fixRuns: [] }
+      : { ciReds: [], baseReds: [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), fix: 77 }], fixRuns: [{ repo: "acme/app", issue: 77, status: "waiting" as const, waitStep: "approve_plan", waitSince: T0.toISOString() }] }) },
   // ── the Foundry's own measures ──
   // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. `restart-overdue` reports it.
   { id: "2026-11-22 stall", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
