@@ -104,7 +104,7 @@ var_info:
     kind: text
   release_pr_sign_in:
     label: Release pull request sign-in
-    help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token that the owner of the run stored with the credentials API (see the user guide): only the release pull request step signs in with it. The GitHub App is never used instead."
+    help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token the owner of the run stored with the credentials API; only this step uses it (user guide: \"Opening the release pull request with your own sign-in\")."
     kind: text
   sonar_fix:
     label: Fix SonarQube findings
@@ -1274,8 +1274,21 @@ steps:
     run: |-
       case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "LOCAL"; exit 0;; esac
       dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d)
+      release_pr_find() {
+        lerr="{{run.dir}}/pr-list.err"; set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}
+        while :; do
+          if list=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" 2>"$lerr") \
+            && pr=$(printf '%s' "$list" | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let a;try{a=JSON.parse(d)}catch{a=null}if(!Array.isArray(a)){console.error("the list of pull requests could not be read");process.exit(1)}const p=a.find((x)=>x&&x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev" 2>>"$lerr"); then return 0; fi
+          pr=""; tail -n 3 "$lerr" >&2
+          if grep -Eiq "HTTP (40[134]|422)|rate limit" "$lerr" || ! grep -Eiq "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF" "$lerr"; then
+            echo "the open release pull request could not be looked up (not a short GitHub failure, so not tried again). Its state is not known and an earlier create may have worked: look at the pull requests, then resume the run from release_pr."; exit 1
+          fi
+          if [ "$#" -eq 0 ]; then echo "GitHub is failing: the open release pull request could not be looked up, even after waiting and trying again. Its state is not known and an earlier create may have worked. Resume the run from release_pr when GitHub works again."; exit 1; fi
+          echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift
+        done
+      }
       nums=$(git log --format="%s" "origin/$main..origin/$dev" | sed -nE "s/^(Merge|Resolve) #([0-9]+).*/\2/p" | sort -un)
-      { echo "Everything merged into \`$dev\` since the last release. Merge this to bring it to \`$main\`."; echo
+      ( set -e; echo "Everything merged into \`$dev\` since the last release. Merge this to bring it to \`$main\`."; echo
         if [ -e "{{run.dir}}/sonar.on" ]; then
           if [ -s "{{run.dir}}/sonar.md" ]; then cat "{{run.dir}}/sonar.md"; else printf '%s\n' "### SonarQube on \`$dev\`" "" "**Not scanned** — the scan did not produce a report."; fi
           echo
@@ -1284,7 +1297,11 @@ steps:
         echo "### Issues"
         for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \([A-Za-z ]*\), tests passing\..*/\1/p" | head -1)
           echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")${by:+ (reviewed by $by)}"; done
-        echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"
+        echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?
+      [ "$body_rc" -eq 0 ] \
+        && [ "$(tail -n 1 "{{run.dir}}/pr.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ] \
+        && mv -f "{{run.dir}}/pr.md.tmp" "{{run.dir}}/pr.md" \
+        || { rm -f "{{run.dir}}/pr.md.tmp" 2>/dev/null; echo "the text of the release pull request could not be written completely (is the disk full?), so nothing was changed on GitHub. Free some space, then resume the run from release_pr."; exit 1; }
       title="Release $day: $(for n in $nums; do printf '#%s ' "$n"; done | sed 's/ $//; s/ /, /g')"
       if printf '%s\n' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi
       held=no; if printf '%s\n' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi
@@ -1299,8 +1316,7 @@ steps:
           || { echo "the author of the release pull request #$pr could not be read, so it is not changed. Resume the run from release_pr."; exit 1; }
         who=${found%% *}; author=${found#* }
       }
-      pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
-        | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev")
+      release_pr_find
       if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ] && [ -n "$pr" ]; then
         release_pr_author
         case "$who" in
@@ -1315,7 +1331,8 @@ steps:
           *) echo "the release pull request #$pr was opened by $author, not by $me (the account of the release sign-in). It is not changed and no second one is made: close it, or empty release_pr_sign_in, then run the release again."; exit 1 ;;
         esac
       fi
-      if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null
+      if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null \
+        || { echo "the release pull request #$pr could not be updated, so its title and text may be old. Nothing else was changed: resume the run from release_pr."; exit 1; }
       else
         set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"
         while :; do
@@ -1329,8 +1346,7 @@ steps:
           fi
           if [ "$#" -eq 0 ]; then echo "GitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again."; exit 1; fi
           echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift
-      pr=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \
-        | node -e 'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const p=JSON.parse(d||"[]").find((x)=>x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})' "$dev")
+          release_pr_find
           if [ -n "$pr" ]; then
             if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ]; then
               release_pr_author
@@ -1350,7 +1366,8 @@ steps:
           if [ -s "{{run.dir}}/sonar-hold.md" ]; then cat "{{run.dir}}/sonar-hold.md"; echo; fi
         fi
         if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \
-        | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null
+        | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null \
+        || { echo "the checks comment on the release pull request #$pr could not be posted, so the step stops before it hands the pull request on. Resume the run from release_pr."; exit 1; }
       echo "PR: $pr"; echo "TITLE: $title"
       if [ -n "$created" ] && [ -n "$draft" ]; then echo "DRAFT: yes"; fi
   - id: handoff
