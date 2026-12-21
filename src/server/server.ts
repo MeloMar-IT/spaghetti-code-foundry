@@ -21,7 +21,7 @@ import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
 import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
-import { resolveCopilotTokenPending } from "../auth/copilot-token.js";
+import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
@@ -659,6 +659,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopProjectSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
+  let stopCopilotRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
   };
@@ -714,7 +715,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
-    resolveCopilotTokenPending(ctx.diagLog);
+    stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
@@ -1171,6 +1172,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopProjectSweep();
       stopSignInSweep();
       stopDependencySweep();
+      stopCopilotRecovery();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();
