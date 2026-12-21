@@ -3,6 +3,7 @@ import { FLOW_SKILL_MODES, SkillIdSchema, STEP_SKILL_MODES, STEP_SKILL_ROLES } f
 import { RESOLVE_RANGE } from "../skills/resolve-rules.js";
 import { placeholders, varEnvName } from "../engine/template.js";
 import { REPO_OPERATIONS, type RepoOperation } from "../engine/repo-request.js";
+import { ConnectorIdListSchema } from "../workspaces/list.js";
 
 /** Reserved transition targets. Anything else must be a step id. */
 /** next: following step · end: succeed · fail: fail · stop: halt as "stopped" (needs a human). */
@@ -213,6 +214,8 @@ export const ClaudeStepSchema = z
       .min(1)
       .refine((a) => new Set(a).size === a.length, "must not list an operation twice")
       .optional(),
+    /** Approved MCP connectors (#1739) this step may use. Granted only when the workspace or the watcher of the run also allows them. */
+    connectors: ConnectorIdListSchema.optional(),
   })
   .strict();
 

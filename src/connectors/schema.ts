@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { isTarget } from "../tool-profile/schema.js";
-import { HostEntry } from "../workspaces/list.js";
+import { CONNECTOR_ID_RE, HostEntry } from "../workspaces/list.js";
+
+export { CONNECTOR_ID_RE };
 
 /** Approved MCP connectors (#1738): the shape of the `connectors` list in config.yaml. Pure: no file system, no clock. */
 export const CONNECTOR_ACCESS = ["read", "write"] as const;
@@ -11,7 +13,6 @@ export const MAX_CONNECTOR_TOOLS = 200;
 export const MAX_CONNECTOR_HOSTS = 50;
 export const MAX_CONNECTOR_ARGS = 50;
 
-export const CONNECTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
 const LOOPBACK = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/;
 const noControl = (v: string): boolean => !CONTROL.test(v);
