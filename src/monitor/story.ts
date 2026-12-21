@@ -235,6 +235,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the failed step and its log.", "Run the failing tests on the newest commit of the branch."],
     where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the code or tests that fail on the branch"],
   },
+  "red-fix-waiting": {
+    title: "The fix story of a red branch waits for a person",
+    happened: "A develop or main branch of a watched repository is red, and the newest run of the story that should fix it waits for a person. The evidence names the story, the step and how long it has waited.",
+    effect: "The branch stays red until someone answers, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "A fix story that waits for a person is noticed at once and answered, so the branch is green within the hour.",
+    reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the step it waits on in Your turn.", "Answer it, or fix the failing tests by hand."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the flow step that waits for approval"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
