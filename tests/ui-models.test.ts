@@ -99,6 +99,107 @@ describe("Models list", () => {
   });
 });
 
+describe("GitHub Copilot on the Models page (#1695)", () => {
+  const copilotRow = (over: object = {}) => ({ agent: "copilot", installed: true, loggedIn: false, tokenState: "missing", version: "1.0.0", detail: "no stored Copilot token", ...over });
+  const withCopilot = (c: object) => { routes["GET /api/providers"] = () => ({ body: { agents: [...agents, c], providers: providerList() } }); };
+  const agentRows = () => main().all("tr").filter((r) => r.all("td")[0]?.textContent.startsWith("GitHub Copilot"));
+
+  it("shows no Copilot row and no hint without Copilot", async () => {
+    await page.renderModels(main());
+    expect(agentRows()).toHaveLength(0);
+    expect(main().textContent).not.toContain("To use GitHub Copilot");
+  });
+
+  it("says token not stored, and points to the token card", async () => {
+    withCopilot(copilotRow());
+    await page.renderModels(main());
+    expect(row("GitHub Copilot").textContent).toContain("token not stored");
+    expect(main().textContent).toContain("store a token in the GitHub Copilot token card below");
+  });
+
+  it("does not ask for a new token when the stored one is invalid or cannot be read", async () => {
+    withCopilot(copilotRow({ tokenState: "invalid" }));
+    await page.renderModels(main());
+    expect(row("GitHub Copilot").textContent).toContain("token not valid");
+    expect(row("GitHub Copilot").textContent).not.toContain("token not stored");
+    expect(main().textContent).toContain("is not valid: store a new one");
+    main().replaceChildren();
+    withCopilot(copilotRow({ tokenState: "unreadable" }));
+    await page.renderModels(main());
+    expect(row("GitHub Copilot").textContent).toContain("token not readable");
+    expect(main().textContent).toContain("could not be read");
+    expect(main().textContent).not.toContain("To use GitHub Copilot");
+  });
+
+  it("says ready with a stored token, without the hint", async () => {
+    withCopilot(copilotRow({ loggedIn: true, tokenState: "stored" }));
+    await page.renderModels(main());
+    expect(row("GitHub Copilot").textContent).toContain("ready");
+    expect(main().textContent).not.toContain("To use GitHub Copilot");
+    expect(main().textContent).not.toContain("is not valid: store a new one");
+  });
+
+  it("refreshes the agent row after a token is saved and after it is removed", async () => {
+    let stored = false;
+    routes["GET /api/providers"] = () => ({ body: { agents: [...agents, copilotRow({ loggedIn: stored, tokenState: stored ? "stored" : "missing" })], providers: providerList() } });
+    routes["GET /api/admin/copilot"] = () => ({ body: { tokenSet: stored } });
+    routes["PUT /api/admin/copilot/token"] = () => {
+      stored = true;
+      return { body: { tokenSet: true } };
+    };
+    routes["DELETE /api/admin/copilot/token"] = () => {
+      stored = false;
+      return { body: { tokenSet: false } };
+    };
+    await page.renderModels(main());
+    await vi.waitFor(() => expect(main().textContent).toContain("Token: not stored"));
+    expect(row("GitHub Copilot").textContent).toContain("token not stored");
+
+    const token = main().all("input").find((i) => i.getAttribute("name") === "copilotToken")!;
+    token.value = "not-a-real-token";
+    button("Save").click();
+    await vi.waitFor(() => expect(row("GitHub Copilot").textContent).toContain("ready"));
+    expect(main().textContent).toContain("Token: stored");
+    expect(row("GitHub Copilot").textContent).not.toContain("token not stored");
+
+    button("Remove").click();
+    await answerDialog(true);
+    await vi.waitFor(() => expect(row("GitHub Copilot").textContent).toContain("token not stored"));
+    expect(main().textContent).toContain("Token: not stored");
+  });
+
+  it("offers Copilot steps in the routing rule and saves agent copilot", async () => {
+    await page.renderModels(main());
+    const select = main().all("select").find((s) => s.all("option").some((o) => o.value === "copilot"))!;
+    expect(select.all("option").find((o) => o.value === "copilot")!.textContent).toBe("Copilot steps");
+    select.value = "copilot";
+    select.fire("change", { target: select });
+    button("Save routing").click();
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0].router.rules[0].agent).toBe("copilot");
+  });
+
+  it("lists copilot among the model suggestions", async () => {
+    await page.renderModels(main());
+    const options = g.document.getElementById("models").all("option").map((o: FakeElement) => o.value);
+    expect(options).toContain("copilot");
+  });
+
+  it("maps a Copilot spec to the github provider", () => {
+    const names = ["ollama", "github"];
+    expect(page.providerOfSpec("copilot", names)).toBe("github");
+    expect(page.providerOfSpec("copilot:github:gpt-5", names)).toBe("github");
+    expect(page.providerOfSpec("copilot:gpt-5", names)).toBe("github");
+  });
+
+  it("words the same-agent warning for Copilot like the server", async () => {
+    const roles = await import("../ui/agent-roles.js" as string);
+    expect(roles.sameAgentText("copilot")).toBe("Coder and reviewer are both GitHub Copilot: the review is less independent.");
+    expect(roles.sameAgentText("claude")).toBe("Coder and reviewer are both Claude: the review is less independent.");
+    expect(roles.sameAgentText("codex")).toBe("Coder and reviewer are both Codex: the review is less independent.");
+  });
+});
+
 describe("Provider detail", () => {
   it("shows its cards, pre-filled fields, and saves the whole config changed only in the provider (keeps price)", async () => {
     await detail("ollama");

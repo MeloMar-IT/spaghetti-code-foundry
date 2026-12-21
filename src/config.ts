@@ -294,7 +294,7 @@ export const RouterRuleSchema = z
     /** Only from this visit on (2 = retries / fix loops). */
     min_visit: z.number().int().positive().optional(),
     /** Only steps whose own target (without the router) runs on this agent. */
-    agent: z.enum(["claude", "codex"]).optional(),
+    agent: z.enum(["claude", "codex", "copilot"]).optional(),
     /** Only when the run's plan risk score (risk_gate) is at or below this; a run with no score never matches. */
     max_risk: z.number().int().min(0).max(100).optional(),
     /** Model spec, e.g. sonnet, codex, codex:gpt-5, ollama:qwen3-coder. */

@@ -4005,7 +4005,7 @@ Agent steps run on one of three command-line agents:
   `npm install -g @github/copilot`, then run `scf auth set-copilot-token` (chapter 7). A step chooses it
   with `agent: copilot` or a `copilot` model spec.
 
-The **Coding agents** panel shows whether each is installed and logged in. For Copilot, "logged in" means
+The **Coding agents** panel shows whether each is installed and logged in. The **GitHub Copilot** row appears only when the Copilot program is installed; without it the panel and the Models page show no Copilot row, pill or warning. For Copilot, "logged in" means
 that a token is stored. Under the panel, the **GitHub Copilot token** card says "Token: stored" or "Token: not stored".
 An admin can store or replace the token there: type it in **New token** and choose **Save**; the field is cleared and the
 token is never shown again. **Remove** asks first, and Copilot steps then wait as signed out until a new token is stored.
@@ -4073,6 +4073,9 @@ The **Reviewer** list also offers **Claude API (no command-line tool)** and **Op
 Such a choice is ready only when its key is set on the server (see "Model specs" below); next to it the page
 says "API review, no repository search — the diff and requested files are sent to Anthropic" (or OpenAI).
 The **Main coder** list does not offer them, and an `api:` coder is refused.
+Once Copilot is installed, both lists also offer **GitHub Copilot**. It is ready only when a token is stored
+(see "Agents" above); otherwise the entry says "token not stored", "token not valid" or "token not readable"
+and cannot be saved. Choosing Copilot for both roles saves, with the same warning as for two Claude or Codex roles.
 In a repository's run settings, a repository admin sees the same two lists, starting with the Foundry
 setting; **Use the Foundry setting** removes the repository's own roles. Only admins can change the
 roles; everyone else gets a refusal.
@@ -4149,7 +4152,7 @@ often fail to call tools. Use **Try a model** to check one works before you rely
 
 **Rules** decide which model runs which step. The first matching rule wins — even over models
 written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a
-visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps* or *Codex steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
+visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps*, *Codex steps* or *Copilot steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
 
 A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
 
