@@ -40,7 +40,12 @@ if [ -n "$FAKE_GH_HOLD" ]; then case "$*" in *"$FAKE_GH_HOLD_ON"*) while [ -e "$
 if [ -n "$FAKE_GH_HOLD2" ]; then case "$*" in *"$FAKE_GH_HOLD2_ON"*) while [ -e "$FAKE_GH_HOLD2" ]; do sleep 0.05; done ;; esac; fi
 # $FAKE_GH_FAIL="issue list": that call prints $FAKE_GH_FAIL_TEXT (default "boom") to stderr and fails.
 # $FAKE_GH_FAIL_TIMES=<n>: with $FAKE_GH_FAIL or $FAKE_GH_FAIL_ON only the first n matching calls fail (counted in $FAKE_GH_LOG.fails); later ones go on.
+# $FAKE_GH_FAIL_FROM=<n>: with $FAKE_GH_FAIL or $FAKE_GH_FAIL_ON the first n-1 matching calls go on, calls from the nth fail (counted in $FAKE_GH_LOG.failfrom).
 fail_now() {
+  if [ -n "$FAKE_GH_FAIL_FROM" ]; then
+    ff=$(($(cat "$FAKE_GH_LOG.failfrom" 2>/dev/null || echo 0) + 1)); echo "$ff" > "$FAKE_GH_LOG.failfrom"
+    [ "$ff" -lt "$FAKE_GH_FAIL_FROM" ] && return 0
+  fi
   if [ -n "$FAKE_GH_FAIL_TIMES" ]; then
     fc=$(cat "$FAKE_GH_LOG.fails" 2>/dev/null || echo 0)
     [ "$fc" -ge "$FAKE_GH_FAIL_TIMES" ] && return 0

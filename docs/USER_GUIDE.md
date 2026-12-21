@@ -3140,7 +3140,14 @@ validator checks the delivery contract and nothing else.
 
 ### Opening the release pull request when GitHub fails for a moment
 
-The step `release_pr` of `release-daily` opens the pull request develop → main. When GitHub answers with a short failure (an HTTP 5xx, "Something went wrong while executing your query", a time-out), the step waits and tries again: after 2 minutes, then after 3 more, so three tries in about 5 minutes. Before each new try it looks for the pull request, because the failed call may have made it; it never makes a second one. If the third try fails too, the step fails with a message that says GitHub is failing, and the run shows up under **Needs you** as a failed run. Resume it from `release_pr` when GitHub works again. A refusal (HTTP 401, 403, 404, 422, or a rate limit) is not tried again. The step never ends with an empty `PR:` line.
+The step `release_pr` of `release-daily` opens the pull request develop → main. Each GitHub call in it is checked, and a failed call is never taken for "no pull request".
+
+- **Looking for the pull request.** Before it creates one, and before each new try of the create, the step looks for an open pull request develop → main, because the failed call may have made it. When the look-up fails with a short GitHub failure (an HTTP 5xx, "Something went wrong while executing your query", a time-out), it waits and tries again: after 2 minutes, then after 3 more. A refusal (HTTP 401, 403, 404, 422, or a rate limit), a list GitHub answers that the step cannot read, or a failure after the last wait stops the step. Its message says the state of the pull request is not known and that an earlier create may have worked. Check the pull requests, then resume from `release_pr`.
+- **Creating the pull request.** When the create fails with a short GitHub failure, the step waits and tries again: after 2 minutes, then after 3 more, so three tries in about 5 minutes. It never makes a second pull request. If the third try fails too, the step fails with a message that says GitHub is failing, and the run shows up under **Needs you** as a failed run. Resume it from `release_pr` when GitHub works again. A refusal is not tried again.
+- **Writing the text.** The text of the pull request is first written to a temporary file, and it replaces the old text only when every part was written. If the disk is full or a write fails, the step stops before it calls GitHub; the old text stays and the message says so.
+- **Updating and commenting.** If the title and text of an open pull request cannot be updated, or the checks comment cannot be posted, the step stops with a message and does not hand the pull request on. Resume it from `release_pr`.
+
+The step never ends with an empty `PR:` line.
 
 ### Opening the release pull request with your own sign-in
 

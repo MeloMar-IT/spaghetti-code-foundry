@@ -80,7 +80,7 @@ const VAR_INFO = {
   sonar_fix_size: { label: "Findings per fix batch", help: "How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.", kind: "number", min: 1, max: 50 },
   sonar_learn_size: { label: "Learned SonarQube rules to keep", help: "The most lines the Foundry's section of learned SonarQube rules in CLAUDE.md (or AGENTS.md) holds. The rules fixed most often stay. 1 to 100.", kind: "number", min: 1, max: 100 },
   release_pr_waits: { label: "Release pull request retry waits (seconds)", help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180.", kind: "text" },
-  release_pr_sign_in: { label: "Release pull request sign-in", help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token that the owner of the run stored with the credentials API (see the user guide): only the release pull request step signs in with it. The GitHub App is never used instead.", kind: "text" },
+  release_pr_sign_in: { label: "Release pull request sign-in", help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token the owner of the run stored with the credentials API; only this step uses it (user guide: \"Opening the release pull request with your own sign-in\").", kind: "text" },
   hotfix_prefix: { label: "Hotfix branch prefix", help: "Hotfix branches start with this text, followed by the issue.", kind: "text" },
   branch_prefix: { label: "Branch prefix", help: "The day's branch starts with this text, followed by the date.", kind: "text" },
   timezone: { label: "Time zone", help: "The time zone that decides which day a run belongs to, for example Europe/Berlin.", kind: "text" },
@@ -3899,6 +3899,27 @@ const OPEN_RELEASE_PR = [
 const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
 const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
 
+// The checked lookup of the open pull request develop → main (#1690). A failed lookup never counts as "none": it sets $pr to the
+// number (or empty when GitHub answered with an empty list). A short GitHub failure is tried again after each wait of
+// $FACTORY_VAR_RELEASE_PR_WAITS; a refusal, another failure, an answer that is not a JSON array, or a failure after the last wait
+// leaves the step with exit 1. Call it directly, never inside $(...), or the exit would end only the subshell.
+// (story pr-list itself already retries reads in src/github.ts: these are the shell attempts on top of that.)
+const RELEASE_PR_FIND = [
+  'release_pr_find() {',
+  '  lerr="{{run.dir}}/pr-list.err"; set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}',
+  '  while :; do',
+  '    if list=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" 2>"$lerr") \\',
+  '      && pr=$(printf \'%s\' "$list" | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let a;try{a=JSON.parse(d)}catch{a=null}if(!Array.isArray(a)){console.error("the list of pull requests could not be read");process.exit(1)}const p=a.find((x)=>x&&x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev" 2>>"$lerr"); then return 0; fi',
+  '    pr=""; tail -n 3 "$lerr" >&2',
+  `    if grep -Eiq "${GH_REFUSED}" "$lerr" || ! grep -Eiq "${GH_SHORT_FAILURE}" "$lerr"; then`,
+  '      echo "the open release pull request could not be looked up (not a short GitHub failure, so not tried again). Its state is not known and an earlier create may have worked: look at the pull requests, then resume the run from release_pr."; exit 1',
+  '    fi',
+  '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the open release pull request could not be looked up, even after waiting and trying again. Its state is not known and an earlier create may have worked. Resume the run from release_pr when GitHub works again."; exit 1; fi',
+  '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
+  '  done',
+  '}',
+].join("\n");
+
 const RELEASE_PR_CREATE = [
   '  set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"',
   '  while :; do',
@@ -3913,7 +3934,7 @@ const RELEASE_PR_CREATE = [
   '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again."; exit 1; fi',
   '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
   // the failed call may have made the pull request: never make a second one
-  OPEN_RELEASE_PR,
+  '    release_pr_find',
   '    if [ -n "$pr" ]; then',
   // with the release sign-in (#1688) a pull request that turns up here counts only when its account made it
   '      if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ]; then',
@@ -4845,21 +4866,29 @@ write("release-daily", {
         // A local project has no pull request: its release asks the owner instead (final_ask …).
         'case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "LOCAL"; exit 0;; esac',
         'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d)',
+        RELEASE_PR_FIND,
         'nums=$(git log --format="%s" "origin/$main..origin/$dev" | sed -nE "s/^(Merge|Resolve) #([0-9]+).*/\\2/p" | sort -un)',
-        '{ echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo',
+        // #1690: the text goes to a temporary file; (set -e) makes any failed write or insert fail the whole group
+        '( set -e; echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo',
         SONAR_INSERT,
         '  echo "### Issues"',
         '  for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \\([A-Za-z ]*\\), tests passing\\..*/\\1/p" | head -1)',
         '    echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")${by:+ (reviewed by $by)}"; done',
-        '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"',
+        '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?',
+        // not in the same && list as the group: set -e is ignored inside a list
+        '[ "$body_rc" -eq 0 ] \\',
+        '  && [ "$(tail -n 1 "{{run.dir}}/pr.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ] \\',
+        '  && mv -f "{{run.dir}}/pr.md.tmp" "{{run.dir}}/pr.md" \\',
+        '  || { rm -f "{{run.dir}}/pr.md.tmp" 2>/dev/null; echo "the text of the release pull request could not be written completely (is the disk full?), so nothing was changed on GitHub. Free some space, then resume the run from release_pr."; exit 1; }',
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
         RELEASE_PR_AUTHOR,
-        OPEN_RELEASE_PR,
+        'release_pr_find',
         RELEASE_PR_TAKE_OVER,
-        'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
+        'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null \\',
+        '  || { echo "the release pull request #$pr could not be updated, so its title and text may be old. Nothing else was changed: resume the run from release_pr."; exit 1; }',
         'else',
         RELEASE_PR_CREATE,
         'fi',
@@ -4870,7 +4899,8 @@ write("release-daily", {
         '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
         SONAR_INSERT,
         '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
-        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null \\',
+        '  || { echo "the checks comment on the release pull request #$pr could not be posted, so the step stops before it hands the pull request on. Resume the run from release_pr."; exit 1; }',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
         // a pull request created as a draft needs no switch to a draft later
