@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AuditEntrySchema, auditPath, auditSweeper, purgeAudit, scanAudit, writeAudit } from "../src/auth/audit.js";
-import { StoreError, replaceFileLocked, withAuthLock } from "../src/auth/store.js";
+import { StoreError, authLockHeld, replaceFileLocked, withAuthLock } from "../src/auth/store.js";
 
 // The audit log clean-up (#98): replaceFileLocked, purgeAudit, auditSweeper.
 let home: string;
@@ -330,5 +330,72 @@ describe("auditSweeper", () => {
     }
     expect(() => auditSweeper(() => 0, undefined)()).not.toThrow();
     expect(() => auditSweeper(() => 0, () => { throw new Error("x"); })()).not.toThrow();
+  });
+});
+
+describe("purgeAudit keepLocked", () => {
+  const seedTwo = () => {
+    const keepLine = entry(at(10), "keep-me");
+    const newLine = entry(at(0), "new");
+    seed(`${keepLine}\n${entry(at(10), "x")}\n${newLine}\n`);
+    return `${keepLine}\n${newLine}\n`;
+  };
+  const keeper = () => (r: { target: string }) => r.target === "keep-me";
+
+  it("keeps the lines it marks and counts only removed lines", () => {
+    const expected = seedTwo();
+    expect(purgeAudit(1, { now: NOW, keepLocked: keeper })).toBe(1);
+    expect(read().toString()).toBe(expected);
+  });
+
+  it("calls keepLocked once, with the lock held", () => {
+    seedTwo();
+    const held: boolean[] = [];
+    purgeAudit(1, {
+      now: NOW,
+      keepLocked: () => {
+        held.push(authLockHeld());
+        return keeper();
+      },
+    });
+    expect(held).toEqual([true]);
+  });
+
+  it("does not touch the file when every old line is kept", () => {
+    seed(`${entry(at(10), "a")}\n${entry(at(9), "b")}\n`);
+    const before = statSync(auditPath());
+    expect(purgeAudit(1, { now: NOW, keepLocked: () => () => true })).toBe(0);
+    const after = statSync(auditPath());
+    expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  });
+
+  it("throws and leaves the file alone when keepLocked throws", () => {
+    seedTwo();
+    const before = read();
+    expect(() =>
+      purgeAudit(1, {
+        now: NOW,
+        keepLocked: () => {
+          throw new Error("x");
+        },
+      }),
+    ).toThrow("x");
+    expect(read().equals(before)).toBe(true);
+  });
+
+  it("works with a chunk size of 1", () => {
+    const expected = seedTwo();
+    expect(purgeAudit(1, { now: NOW, chunk: 1, keepLocked: keeper })).toBe(1);
+    expect(read().toString()).toBe(expected);
+  });
+
+  it("is used by the sweeper", () => {
+    const expected = seedTwo();
+    const log: string[] = [];
+    // the sweeper uses the real clock: choose the days so the cut-off falls just before NOW
+    const days = Math.max(1, Math.ceil((Date.now() - NOW) / DAY));
+    auditSweeper(() => days, (m) => log.push(m), keeper)();
+    expect(read().toString()).toBe(expected);
+    expect(log).toEqual([`audit: removed 1 line(s) older than ${days} days`]);
   });
 });

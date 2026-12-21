@@ -122,6 +122,7 @@ import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
+import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { userRoutes } from "./api-users.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
@@ -712,7 +713,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     kickDependencySweep = () => void dependencySweep.kick();
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
-    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, copilotPurgeKeeperLocked));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
     stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
