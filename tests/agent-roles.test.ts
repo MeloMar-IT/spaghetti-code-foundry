@@ -14,7 +14,7 @@ import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { ClaudeStep, Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { applyRolesChange, parseRolesBody, roleChoices, rolesView } from "../src/server/api-agent-roles.js";
+import { applyRolesChange, parseRolesBody, roleChoices, rolesView, sameAgentWarning } from "../src/server/api-agent-roles.js";
 import { HttpError } from "../src/server/http.js";
 
 const FAKE_CLAUDE = resolve("tests/fixtures/fake-claude.mjs");
@@ -451,5 +451,60 @@ describe("API reviewer choices", () => {
     expect(thrown(() => applyRolesChange({ text, change, facts })).status).toBe(400);
     vi.stubEnv(KEY, "not-a-real-key");
     expect(applyRolesChange({ text, change, facts }).config.roles.reviewer).toBe(change.reviewer);
+  });
+});
+
+describe("GitHub Copilot in the coder and reviewer lists (#1695)", () => {
+  type CopilotFact = NonNullable<ReadinessFacts["copilot"]>;
+  const facts = (copilot?: CopilotFact): ReadinessFacts => ({
+    setup: { items: (["claude", "claude-sign-in", "codex", "codex-sign-in"] as const).map((id) => ({ id, state: "ok" as const })) },
+    providers: [],
+    ...(copilot ? { copilot } : {}),
+  });
+  const ready = facts({ installed: true, loggedIn: true });
+  const text = "";
+  const choice = (f: ReadinessFacts) => roleChoices(cfg(), f).find((c) => c.spec === "copilot");
+  const refused = (fn: () => unknown): HttpError => {
+    try {
+      fn();
+    } catch (e) {
+      if (e instanceof HttpError) return e;
+      throw e;
+    }
+    throw new Error("nothing was thrown");
+  };
+
+  it("lists the choice, ready when installed and signed in", () => {
+    expect(choice(ready)).toMatchObject({ label: "GitHub Copilot", agent: "copilot", ready: true, state: "ready" });
+  });
+
+  it("is not ready when it is not installed, signed out, or not checked", () => {
+    expect(choice(facts({ installed: false }))).toMatchObject({ ready: false, state: "not-installed" });
+    expect(choice(facts({ installed: true, loggedIn: false, detail: "no token" }))).toMatchObject({ ready: false, state: "signed-out", detail: "no token" });
+    expect(choice(facts())).toMatchObject({ ready: false, state: "not-checked" });
+  });
+
+  it("refuses to save it as coder or reviewer unless it is ready", () => {
+    const e = refused(() => applyRolesChange({ text, change: { coder: "copilot" }, facts: facts({ installed: false }) }));
+    expect(e).toMatchObject({ status: 400, extra: { issues: [{ path: "coder" }] } });
+    const r = refused(() => applyRolesChange({ text, change: { reviewer: "copilot" }, facts: facts({ installed: true, loggedIn: false }) }));
+    expect(r).toMatchObject({ status: 400, extra: { issues: [{ path: "reviewer" }] } });
+  });
+
+  it("saves both roles on Copilot, with the same-agent warning", () => {
+    const applied = applyRolesChange({ text, change: { coder: "copilot", reviewer: "copilot" }, facts: ready });
+    expect(applied.config.roles).toMatchObject({ coder: "copilot", reviewer: "copilot" });
+    expect(rolesView(applied.config, ready).warning).toBe(sameAgentWarning("copilot"));
+  });
+
+  it("labels a spec set by hand", () => {
+    const view = rolesView(cfg({ roles: { reviewer: "copilot:gpt-5" } }), ready);
+    expect(view.choices.find((c) => c.spec === "copilot:gpt-5")?.label).toBe("GitHub Copilot: gpt-5 (set by hand)");
+  });
+
+  it("changes nothing when nothing is set", () => {
+    const view = rolesView(cfg(), ready);
+    expect(view.warning).toBeUndefined();
+    expect(view.defaults.reviewer.label).toBe("Default: Codex");
   });
 });

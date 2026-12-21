@@ -572,6 +572,7 @@ export class GitHubStore implements StoryStore {
       },
       remove: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/${number(id, "a release number")}`]),
       removeAsset: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${number(id, "an asset number")}`]),
+      updateNotes: async (id, body) => run(["api", "-X", "PATCH", `repos/${repo}/releases/${number(id, "a release number")}`, "-f", `body=${body}`]),
       upload: async (uploadUrl, name, file) => {
         if (typeof uploadUrl !== "string" || !/^https:\/\/[^\s?#]+$/.test(uploadUrl)) throw new Error("not an upload address");
         if (typeof file !== "string" || !file) throw new Error("not a file");

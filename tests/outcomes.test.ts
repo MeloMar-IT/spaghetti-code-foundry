@@ -39,9 +39,10 @@ beforeEach(() => {
 });
 
 describe("catalogue", () => {
-  it("has the ten ids in order, once", () => {
+  it("has the twelve ids in order, once", () => {
     expect(OUTCOME_DEFINITIONS.map((d) => d.id)).toEqual([...OUTCOME_IDS]);
-    expect(new Set(OUTCOME_IDS).size).toBe(10);
+    expect(new Set(OUTCOME_IDS).size).toBe(12);
+    expect(OUTCOME_IDS.slice(-2)).toEqual(["rounds_after_first", "finished_without_person"]);
   });
 
   it("describes every measure completely", () => {
@@ -233,14 +234,73 @@ describe("computeOutcomes", () => {
     expect(get(o, "approval_latency")).toMatchObject({ value: 120_000, counted: 2, detail: { longestMs: 180_000, decisions: 2 } });
   });
 
+  describe("send-back rounds and finishing without a person", () => {
+    const hist = (...ids: string[]): Partial<RunSummary> => ({ history: ids.map((id) => ({ id, type: "shell", visit: 1, ok: true, output: "" })) as never });
+    const build = (id: string, ids: string[], more: EvidenceEvent[] = [], extra: Partial<Spec> = {}): Spec =>
+      good(id, { issue: id, extra: hist(...ids), events: [ev(id, "run.queued", 0), ev(id, "step.started", 1, { step: { id: "implement", visit: 1, type: "claude" } }), ...more, push(id), ev(id, extra.status === "failed" ? "run.failed" : "run.completed", 50)], ...extra });
+    const approve = (id: string) => ev(id, "step.approved", 5, { step: { id: "ok", visit: 1, type: "approval" }, by: {} });
+
+    it("takes the mean per story run, with the rounds per cause", () => {
+      const o = compute([
+        build("a", ["implement", "fix_tests", "address_review_1", "fix_tests_1"]),
+        build("b", ["implement", "fix_guard"]),
+        build("c", ["implement", "run_tests"]),
+      ]);
+      expect(get(o, "rounds_after_first")).toMatchObject({ value: 1.33, counted: 3, excluded: 0, detail: { tests: 2, review: 1, other: 1, replan: 0, baseline: 0, runsWithRounds: 2 } });
+    });
+
+    it("gives 0 when no run was sent back, and counts a red baseline", () => {
+      expect(get(compute([build("a", ["implement"])]), "rounds_after_first")).toMatchObject({ value: 0, counted: 1 });
+      expect(get(compute([build("a", ["baseline_failed"])]), "rounds_after_first")).toMatchObject({ value: 1, detail: { baseline: 1 } });
+    });
+
+    it("leaves out refinement runs, runs without an issue, plan-only runs, and runs without readable evidence", () => {
+      const refined: Spec = { ...build("r", ["implement", "fix_tests"]), extra: { source: "refinement x", ...hist("implement", "fix_tests") } };
+      const noIssue = build("n", ["implement"], [], { issue: undefined });
+      const planOnly = build("p", ["plan"]);
+      const noEv = build("e", ["implement"], [], { ev: null });
+      const unread = build("u", ["implement"], [], { ev: { read: false } });
+      const o = compute([build("a", ["implement"]), refined, noIssue, planOnly, noEv, unread]);
+      expect(get(o, "rounds_after_first")).toMatchObject({ value: 0, counted: 1, excluded: 5 });
+      expect(get(compute([noEv]), "rounds_after_first")).toMatchObject({ value: null, counted: 0, excluded: 1 });
+      expect(get(compute([noEv]), "finished_without_person")).toMatchObject({ value: null, counted: 0 });
+    });
+
+    it("leaves out a run whose evidence is damaged instead of counting it as without a person", () => {
+      const o = compute([build("a", ["implement"], [approve("a")], { ev: { incomplete: true } })]);
+      expect(get(o, "finished_without_person")).toMatchObject({ value: null, counted: 0, excluded: 1 });
+      expect(get(o, "rounds_after_first")).toMatchObject({ value: null, counted: 0 });
+    });
+
+    it("shares the delivered story runs with no approval, answer or hand resume", () => {
+      const by = { kind: "cli" };
+      const o = compute([
+        build("a", ["implement"]),
+        build("b", ["implement"], [approve("b")]),
+        build("c", ["implement"], [ev("c", "step.completed", 4, { step: { id: "send_back", visit: 1, type: "claude" }, durationMs: 1, artifacts: [] }), ev("c", "run.stopped", 5)]),
+        build("d", ["implement"], [ev("d", "run.resumed", 5, { from: "x", by, healer: "owner" })], { extra: { ...hist("implement"), resumes: 1 } }),
+        build("e", ["implement"], [], { status: "failed" }),
+      ]);
+      expect(get(o, "finished_without_person")).toMatchObject({ value: 0.2, counted: 5, detail: { delivered: 4, waitedForApproval: 1, waitedForAnswer: 1, resumedByHand: 1 } });
+    });
+
+    it("leaves out a run whose resume has no known maker, and one whose stream lost a resume", () => {
+      const old = build("o", ["implement"], [ev("o", "run.resumed", 5, { from: "x", by: { kind: "user", id: "u" } })], { extra: { ...hist("implement"), resumes: 1 } });
+      const lost = build("l", ["implement"], [], { extra: { ...hist("implement"), resumes: 1 } });
+      const o = compute([build("a", ["implement"]), old, lost]);
+      expect(get(o, "finished_without_person")).toMatchObject({ value: 1, counted: 1, excluded: 2 });
+      expect(get(o, "rounds_after_first")).toMatchObject({ counted: 2, excluded: 1 });
+    });
+  });
+
   it("returns every measure as null for a bad window, and does not throw on bad input", () => {
     const bad = [{ from: new Date("x"), to: WIN.to, previousFrom: WIN.previousFrom }, { from: WIN.to, to: WIN.from, previousFrom: WIN.previousFrom }, { from: WIN.from, to: WIN.from, previousFrom: WIN.previousFrom }];
     for (const w of bad) {
       const o = computeOutcomes([mk(good("a")).run], new Map(), w);
-      expect(o.measures).toHaveLength(10);
+      expect(o.measures).toHaveLength(12);
       expect(o.measures.every((m) => m.value === null && m.counted === 0)).toBe(true);
     }
-    expect(computeOutcomes("x" as never, new Map(), WIN).measures).toHaveLength(10);
+    expect(computeOutcomes("x" as never, new Map(), WIN).measures).toHaveLength(12);
     expect(() => computeOutcomes([null, 3, mk(good("a")).run] as never, new Map(), WIN)).not.toThrow();
     expect(() => computeOutcomes([], null as never, WIN)).not.toThrow();
     expect(computeOutcomes([], new Map(), null as never).measures.every((m) => m.value === null)).toBe(true);

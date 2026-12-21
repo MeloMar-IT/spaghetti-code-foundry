@@ -36,6 +36,10 @@ export function settingsBody(values = {}) {
     ...(values.sonar === false ? { sonar: "off" } : {}),
     // only "on" is stored; a missing value means off
     ...(values.sonarDraft === true ? { sonar_draft: "on" } : {}),
+    // the signing key, the requirement and the signers are sent only when set; a missing one clears it (#1818)
+    ...(String(values.signingKey ?? "").trim() ? { signing_key: String(values.signingKey).trim() } : {}),
+    ...(values.requireSigned === true ? { require_signed: true } : {}),
+    ...(lines(values.signers).length ? { signers: lines(values.signers) } : {}),
   };
 }
 
@@ -76,8 +80,25 @@ function sendFrom({ button, err, send, done, close, state, mark }) {
 
 const formShape = (s = {}) => ({
   ...s, docs: (s.docs ?? []).join("\n"), protectedBranches: (s.protectedBranches ?? []).join("\n"), decideTechnical: s.questions?.decide_technical !== false, pushRemote: s.pushRemote === true, servicesNone: s.services === "none", botPrs: s.bot_prs ?? "ask", sonar: s.sonar !== "off", sonarDraft: s.sonar_draft === "on",
+  signingKey: s.signing_key ?? "", requireSigned: s.require_signed === true, signers: (s.signers ?? []).join("\n"),
 });
-const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone", "sonar", "sonarDraft"]);
+const CHECKS = new Set(["decideTechnical", "pushRemote", "servicesNone", "sonar", "sonarDraft", "requireSigned"]);
+
+/**
+ * Fills the signing key select with the SSH keys the owner of the repository stored. The current choice is kept; a stored id
+ * that is not one of the owner's keys stays in the list under its own name, so a save does not drop it unseen.
+ */
+function loadSigningKeys(repo, select, report) {
+  const fill = (list) => {
+    const keep = select.value;
+    const keys = (Array.isArray(list) ? list : []).filter((c) => c.owner === repo.owner && c.type === "ssh-key");
+    const options = [h("option", { value: "" }, "None"), ...keys.map((c) => h("option", { value: c.id }, c.name))];
+    if (keep && !keys.some((c) => c.id === keep)) options.push(h("option", { value: keep }, "A key that is not one of the owner's SSH keys"));
+    select.replaceChildren(...options);
+    select.value = keep;
+  };
+  api.allCredentials().then(fill).catch((e) => report(`The stored SSH keys could not be loaded: ${plainError(e)}`));
+}
 
 /**
  * Edits the settings of one repository. Resolves with the server's row once the dialog is closed after a save (else undefined).
@@ -104,7 +125,13 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       sonar: h("input", { type: "checkbox", name: "sonar" }),
       sonarDraft: h("input", { type: "checkbox", name: "sonarDraft" }),
       botPrs: h("select", { name: "botPrs" }, h("option", { value: "ask" }, "Ask me once (default)"), h("option", { value: "close" }, "Close them"), h("option", { value: "keep" }, "Keep them")),
+      signingKey: h("select", { name: "signingKey" }, h("option", { value: "" }, "None"), s.signing_key ? h("option", { value: s.signing_key }, "The stored key") : null),
+      requireSigned: h("input", { type: "checkbox", name: "requireSigned" }),
+      signers: h("textarea", { name: "signers", rows: 4, class: "mono", spellcheck: "false", placeholder: "ssh-ed25519 AAAA…" }),
     };
+    all.signingKey.value = s.signing_key ?? "";
+    all.requireSigned.checked = s.require_signed === true;
+    all.signers.value = (s.signers ?? []).join("\n");
     all.botPrs.value = s.bot_prs ?? "ask";
     all.servicesNone.checked = s.services === "none";
     all.sonar.checked = s.sonar !== "off";
@@ -129,6 +156,9 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       sonar: ["Scan with SonarQube", "On: the Foundry makes a private project for this repository on the SonarQube server of Settings. Off: no project and no scan. A project already made is not deleted."],
       sonarDraft: ["Keep the release a draft on new serious findings","On: the daily release pull request stays a draft when develop has a Blocker or High SonarQube finding that was not open at the scan of the last commit that reached main. You can still mark it ready. Off by default."],
       botPrs: ["Bot pull requests", "Open pull requests of dependency-update bots (Dependabot, Renovate and the like) on GitHub. Close them also deletes their branches."],
+      signingKey: ["Signing key", "An SSH key the owner stored under Credentials. Runs do not sign yet."],
+      requireSigned: ["Require signed commits"],
+      signers: ["Allowed signers (one public key per line)", "A comment after the key is dropped."],
     };
     const err = h("p", { class: "status bad flush", role: "alert" });
     const pairs = [
@@ -144,6 +174,9 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       [/^pushRemote/, "pushRemote"],
       [/^services/, "servicesNone"],
       [/^bot_prs/, "botPrs"],
+      [/^signing_key/, "signingKey"],
+      [/^require_signed/, "requireSigned"],
+      [/(?:^signers)|(?:SSH public key)/, "signers"],
       [/^sonar_draft/, "sonarDraft"],
       [/^sonar/, "sonar"],
     ];
@@ -211,6 +244,7 @@ export function settingsDialog(repo, { only, title = "Repository settings", curr
       only ? null : h("small", {}, 'Stored with the repository. Runs use the release-build recipe and "Decide technical questions itself"; the other settings not yet.'),
       err, h("div", { class: "row" }, h("span", { class: "spacer" }), save));
     wrap.replaceChildren(form);
+    if (els.signingKey) loadSigningKeys(repo, els.signingKey, (m) => showError(err, m));
     return wrap;
   }, { busy: () => confirming });
   shown.then(() => { state.closed = true; });

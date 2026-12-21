@@ -71,6 +71,7 @@ describe("refused commands of a failed read-only step, from the CLI to the findi
     const found = await findings(runs);
     expect(found).toHaveLength(1);
     expect(found[0]?.evidence).toMatchObject(REPORTED);
+    expect(found[0]?.evidence.lines).toEqual(["tool Bash", "command npm test: 3 refusals"]);
   });
 
   it("does not run a refused command", async () => {

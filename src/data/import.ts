@@ -21,7 +21,7 @@ import { rewriteJsonPaths } from "./home-move.js";
 import { writeImportPause } from "./import-pause.js";
 import { ensureInstall, isInstallId } from "./install.js";
 import { mapPath, plainPath, type PathContext } from "./import-paths.js";
-import { HOLD_FILES, settleCopiedHold } from "./import-sonar-hold.js";
+import { HOLD_FILES, SIGNING_FILES, settleCopiedHold, settleCopiedSigning } from "./import-sonar-hold.js";
 import { clearSwitchJournal, importSwitchPending, readSwitchJournal, settleImportSwitch, writeSwitchJournal, switchJournalPath } from "./import-switch.js";
 import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
 import { checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, printable, type Manifest } from "./manifest.js";
@@ -275,6 +275,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
     const droppedRepos = new Set<string>();
     const deferred: Pending[] = [];
     const holdFiles = new Map<string, Pending>();
+    const signingFiles = new Map<string, Pending>();
     let files = 0;
     let bytes = 0;
     let records = new Map<string, Manifest["files"][number]>();
@@ -382,7 +383,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       } catch (e) {
         if (!(e instanceof MigrateError)) throw e;
         // a broken record of the release hold is kept aside below (#1663)
-        if (path !== "sonar-hold.pending.json" || e instanceof NewerDataError) throw new ImportError(`${shown(path)}: ${e.message}`);
+        if ((path !== "sonar-hold.pending.json" && path !== "repo-signing.pending.json") || e instanceof NewerDataError) throw new ImportError(`${shown(path)}: ${e.message}`);
       }
 
       const folder = runJsonFolder(path);
@@ -400,6 +401,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       // these depend on what the other files turn out to hold
       if (path === "queue.json" || path === "repo-watchers.json") deferred.push(out);
       else if (HOLD_FILES.has(path)) holdFiles.set(path, out);
+      else if (SIGNING_FILES.has(path)) signingFiles.set(path, out);
       else {
         const data = ctx.source.dataFolder;
         if (!folder && path.endsWith(".json") && !path.includes("/") && !isVerbatimFile(path) && data && data !== home) {
@@ -422,6 +424,12 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       emit(f);
     }
     // the manifest's digest is that of `repos.json` before its paths were rewritten
+    // the signing record may cover the hold file too: it settles first and hands the hold file on
+    const signed = settleCopiedSigning(signingFiles, holdFiles.get("sonar-hold.json"), records.get("repos.json")?.sha256, { id: randomUUID(), now });
+    if (signed.hold === "none") holdFiles.delete("sonar-hold.json");
+    else if (signed.hold) holdFiles.set("sonar-hold.json", signed.hold);
+    if (signed.check) report.check.push(signed.check);
+    signed.files.forEach((f) => emit(f));
     const held = settleCopiedHold(holdFiles, records.get("repos.json")?.sha256, { id: randomUUID(), now });
     if (held.check) report.check.push(held.check);
     held.files.forEach((f) => emit(f));

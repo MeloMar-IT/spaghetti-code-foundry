@@ -267,7 +267,7 @@ export function describeStoreContract(name: string, makeStore: () => StoreSubjec
         ["ciRuns", () => store.ciRuns("main")], ["ciJobs", () => store.ciJobs(1)], ["ciJobLog", () => store.ciJobLog(1)], ["ciRun", () => store.ciRun(1)],
         ["ciRunLog", () => store.ciRunLog(1)], ["ciLatestFailed", () => store.ciLatestFailed("main")], ["ciWorkflowRuns", () => store.ciWorkflowRuns("ci.yml", { page: 1, perPage: 10 })],
         ["releases.list", () => rel.list()], ["releases.get", () => rel.get(1)], ["releases.latest", () => rel.latest()],
-        ["releases.create", () => rel.create({ tag: "v1", body: "", prerelease: false })], ["releases.remove", () => rel.remove(1)], ["releases.removeAsset", () => rel.removeAsset(1)],
+        ["releases.create", () => rel.create({ tag: "v1", body: "", prerelease: false })], ["releases.remove", () => rel.remove(1)], ["releases.removeAsset", () => rel.removeAsset(1)], ["releases.updateNotes", () => rel.updateNotes(1, "")],
         ["releases.upload", () => rel.upload("https://example.invalid/upload", "n", "/nowhere")], ["releases.tagObject", () => rel.tagObject("abc1234")],
         ["releases.tagRefs", () => rel.tagRefs("v")], ["releases.tagRef", () => rel.tagRef("v1")],
         ["releases.createTagObject", () => rel.createTagObject({ tag: "v1", message: "m", commit: "abc1234" })], ["releases.createTagRef", () => rel.createTagRef("v1", "abc1234")],

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { MAX_RELEASE_TAG_PATTERN, releaseTagProblem } from "../release/tag-name.js";
 import { githubNameOf, RepoError } from "./repo-url.js";
+import { SIGNER_TYPES, validSignerKey } from "./signing-settings.js";
 
 /**
  * Per-repository settings an admin sets. They are stored and shown, and runs do not use them yet. The exceptions are
@@ -8,7 +9,7 @@ import { githubNameOf, RepoError } from "./repo-url.js";
  * `releaseRecipe`: `tools/release-build` reads it through `findReleaseRecipe` in `src/release/recipe.ts` when the commit has
  * no `.factory/release-build.yaml`. `kind: "skill-library"` marks a repository the skill-write flow may publish to: `skillLibraryFor`
  * decides it for a run (src/engine/runner.ts), and it allows the second push to a protected branch (see guards.ts). `services: "none"` closes the
- * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts). `sonar: "off"` (only "off" is stored; on is the default) keeps the repository out of SonarQube: no project is made for it (#1223, src/sonar-project.ts). It is kept in `sonar-off.json`, not in `repos.json`, so an older version can still read that file (#1350, src/auth/sonar-switch.ts); the schema still reads it from the files #1223 wrote, and the next write moves it. `sonar_draft: "on"` (only "on" is stored; off is the default) holds the daily release pull request as a draft on new serious SonarQube findings (#1536); it is kept in `sonar-hold.json`, not in `repos.json`. Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
+ * repository to every service account (#869): `checkServiceRepos` in src/server/service-requests.ts refuses their requests about it. `bot_prs` is read by the GitHub watch at check time (src/bot-prs.ts). `sonar: "off"` (only "off" is stored; on is the default) keeps the repository out of SonarQube: no project is made for it (#1223, src/sonar-project.ts). It is kept in `sonar-off.json`, not in `repos.json`, so an older version can still read that file (#1350, src/auth/sonar-switch.ts); the schema still reads it from the files #1223 wrote, and the next write moves it. `sonar_draft: "on"` (only "on" is stored; off is the default) holds the daily release pull request as a draft on new serious SonarQube findings (#1536); it is kept in `sonar-hold.json`, not in `repos.json`. `signing_key`, `require_signed` and `signers` (#1818) are the signing key (the id of an SSH key credential of the owner), whether signed commits are required, and the allowed signers' public keys; runs do not use them yet. They are kept in `repo-signing.json`, not in `repos.json` (src/auth/signing-settings.ts). Nothing under `auth/` may import `release/recipe.ts` (it imports `auth/repos.ts`: a cycle).
  */
 export const MAX_BRANCH = 200;
 export const MAX_RECIPE_TEXT = 16_384;
@@ -59,15 +60,19 @@ export const RepoSettingsSchema = z
     bot_prs: z.enum(["close", "keep"]),
     sonar: z.literal("off"),
     sonar_draft: z.literal("on"),
+    signing_key: z.uuid(),
+    require_signed: z.literal(true),
+    signers: list(validSignerKey),
   })
   .partial()
   .strict()
-  .refine((s) => Object.keys(s).length > 0);
+  .refine((s) => Object.keys(s).length > 0)
+  .refine((s) => s.require_signed !== true || s.signing_key !== undefined);
 
 export type RepoSettings = z.infer<typeof RepoSettingsSchema>;
 
 const bad = (message: string) => new RepoError("bad-settings", message);
-const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services", "bot_prs", "sonar", "sonar_draft"];
+const KEYS = ["testCommand", "docs", "protectedBranches", "mainBranch", "developBranch", "releaseRecipe", "release_tag", "questions", "kind", "pushRemote", "services", "bot_prs", "sonar", "sonar_draft", "signing_key", "require_signed", "signers"];
 const PATTERN_HELP = '"*" matches any text, "?" one character';
 const shown = (t: string) => JSON.stringify(t.replace(CONTROL_G, "?").slice(0, 80));
 const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
@@ -174,6 +179,21 @@ export function checkRepoSettings(input: unknown): RepoSettings {
       out.kind = "skill-library";
     }
   }
+  const keyId = o.signing_key;
+  if (keyId !== undefined && keyId !== null) {
+    if (typeof keyId !== "string") throw bad("signing_key must be the id of a stored SSH key");
+    const t = keyId.trim();
+    if (t && !z.uuid().safeParse(t).success) throw bad("signing_key must be the id of a stored SSH key");
+    if (t) out.signing_key = t;
+  }
+  const required = o.require_signed;
+  if (required !== undefined && required !== null) {
+    if (typeof required !== "boolean") throw bad("require_signed must be true or false");
+    if (required) out.require_signed = true;
+  }
+  const signers = checkList("signers", o.signers, validSignerKey, `an SSH public key (one of: ${SIGNER_TYPES.join(", ")})`, (x) => x.trim().split(/\s+/).slice(0, 2).join(" "));
+  if (signers) out.signers = signers;
+  if (out.require_signed && !out.signing_key) throw bad("require_signed needs a signing_key: choose the SSH key that signs");
   return out;
 }
 

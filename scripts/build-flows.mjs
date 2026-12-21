@@ -118,7 +118,7 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 
 // Steps of the code flows that may run image tools and the repository's own build and test scripts (allow_commands),
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
-const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
+const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS =new Set(["issue-gitflow", "issue-code-daily"]);
@@ -1605,12 +1605,20 @@ const STORY_DEVELOP = {};
         "Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the problems you find, all at",
         "once, each once. Do not keep a problem back for a later round.",
         "If the list is not empty, this is a later round: do not look for new problems. For each earlier [high] [changed] finding,",
-        "check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags. Add a new",
+        "check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags and its id",
+        "from the list, e.g. `[high] [changed] (F1) src/a.ts:12 problem, fix`. Add a new",
         "finding only when a fix of an earlier round caused it, and then write [caused by fix] after its tags. Leave out all other",
         "new findings, however real they look: the earlier rounds had their chance.",
         "",
         "Earlier findings (empty in round 1):",
         "{{steps.risky_round.output}}",
+        "",
+        "The coder's answer to the last round (empty in round 1). A line `DISAGREE F<n>: <reason>` says the coder did not fix F<n>, and why:",
+        "- If the reason is right, leave F<n> out: it no longer blocks.",
+        "- If the reason is wrong, repeat F<n> with [reason wrong] after its tags, and say in one line why the reason does not hold.",
+        "- If you cannot tell, repeat F<n> with [question] after its tags, and the question. It stays [high] and blocks like any",
+        "  [high] [changed] finding.",
+        "{{steps.address_reliability.output}}",
       ]),
       "",
       RELIABILITY_CHECKS,
@@ -1625,7 +1633,7 @@ const STORY_DEVELOP = {};
         "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
         "VERDICT: APPROVE   or   VERDICT: CHANGES",
       ] : [
-        "Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed, or a new one caused by a fix).",
+        "Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed and not rightly disputed, one marked [reason wrong] or [question], or a new one caused by a fix).",
         "A [medium] or [low] finding, and a [high] finding marked [untouched], never block: they go to a follow-up story, so list them",
         "(in round 1) but write VERDICT: APPROVE when no [high] [changed] finding is open.",
         "End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)",
@@ -1688,13 +1696,19 @@ const STORY_DEVELOP = {};
         max_visits: 2,
         prompt: [
           "A reliability review of your change found the problems below. Fix every [high] point of the changed behaviour (not the",
-          "ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,",
-          "explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the",
+          "ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. Each finding has an id",
+          "(F1, F2, …) in the list below. For a [high] point you do not fix because you disagree with it, write one line",
+          "`DISAGREE F<n>: <your reason>` (the id from the list, the reason on the same line). The next review round reads these lines;",
+          "a point you neither fix nor answer this way is reported again. Where a failure is covered only by fakes or not at all, add a test of the",
           "real chain. Keep tests passing; don't write docs yet.",
           RISKY_RULE,
           "",
           TEST_RULES,
           "",
+          "The findings with their ids:",
+          "{{steps.risky_round.output}}",
+          "",
+          "The review:",
           "{{steps.reliability_review.output}}",
         ].join("\n"),
         on_success: "run_tests_3",
@@ -1703,6 +1717,20 @@ const STORY_DEVELOP = {};
       { ...fixTests3, prompt: `${fixTests3.prompt}\n\n${RISKY_RULE}` },
       riskyApprove,
     ];
+  };
+  // The security review (#1718), from blocks/security-review.yaml: after the code reviews, before risky_check, so the chain
+  // tests and the reliability approval also cover a security fix. A fix resumes the coding session and is followed by the tests.
+  const securitySteps = () => {
+    const byId = Object.fromEntries(steps("security-review").map((x) => [x.id, structuredClone(x)]));
+    const fix = byId.address_security;
+    fix.resume = "implement";
+    fix.on_success = "run_tests_security";
+    delete fix.permission_mode;
+    delete fix.allowed_tools;
+    fix.prompt = swap(fix.prompt, "{{steps.security_review.output}}", FIXTURE_RULE + "\n" + RUN_HINT + "\n\n" + TEST_RULES + "\n\n{{steps.security_review.output}}");
+    const [runSec, fixSec] = tests("run_tests_security", "fix_tests_security", "security_review");
+    byId.security_settle.on_success = "risky_check";
+    return [byId.security_gate, byId.security_review, byId.security_round, fix, { ...runSec, jump_only: true, max_visits: 5 }, fixSec, byId.security_settle];
   };
   // Codex only reads, so a shell step measures the changed test files before each review. It never stops a story.
   const testBudget = (n) => ({
@@ -1861,10 +1889,11 @@ const STORY_DEVELOP = {};
       on_success: "guard",
     },
     ...tests("run_tests", "fix_tests"),
-    ...review(1, "risky_check"),
+    ...review(1, "security_gate"),
     ...tests("run_tests_1", "fix_tests_1"),
-    ...review(2, "risky_check"),
+    ...review(2, "security_gate"),
     ...tests("run_tests_2", "fix_tests_2"),
+    ...securitySteps(),
     ...riskySteps(),
     {
       id: "docs",
@@ -1937,7 +1966,12 @@ const STORY_DEVELOP = {};
         ...RISKY_GATE("final_guard", "tree"),
         'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
         REVIEWERS,
-        'git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"',
+        // The findings the security review left open (#1718) are a third paragraph; text of the review never goes into the command.
+        'set -- -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"',
+        // no file is no finding; a file that cannot be read is an error: the commit never goes out without its findings
+        'open=""; if [ -e "{{run.dir}}/security-open.txt" ]; then open=$(cat "{{run.dir}}/security-open.txt") || { echo "security review: the open findings cannot be read — nothing is committed"; exit 1; }; fi',
+        '[ -n "$open" ] && set -- "$@" -m "$open"',
+        'git commit -q "$@"',
         "git log --oneline -1",
       ].join("\n"),
       routes: [{ if: "^RISKY_RECHECK:", goto: "risky_check" }],
@@ -1966,6 +2000,7 @@ const STORY_DEVELOP = {};
         '  echo; echo "### Review ($rv)"',
         '  echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"',
         '  [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"',
+        '  [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }',
         '  echo; echo "### Tests"; echo \'```\'; cat "{{run.dir}}/last-tests.txt"; echo \'```\'',
         '  [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }',
         '  [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }',
@@ -2275,6 +2310,7 @@ const STORY_DEVELOP = {};
       "                                       │     (/reject + feedback → plans again)",
       "                                       └─ otherwise → code straight away",
       "  → Sonnet codes → guard → tests ⟲ fix → 2 × (review → fix → tests)",
+      "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
       "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
       "  → docs → guard",
       "  → commit \"Resolve #N\" → push → open/update the factory PR → report on the issue",
@@ -2396,6 +2432,7 @@ const STORY_DEVELOP = {};
       "  → Claude codes → guard → tests ⟲ fix (max 3)",
       "  → review 1 → Claude fixes → tests ⟲ fix (max 3)",
       "  → review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)",
+      "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
       "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
       "  (Claude codes and Codex reviews unless roles.coder / roles.reviewer say otherwise)",
       "  → docs → guard (+ docs updated) → commit \"Resolve #N\" → push → report on the issue",
@@ -3626,6 +3663,7 @@ const STORY_DEVELOP = {};
       '  echo; echo "### Review ($rv)"',
       '  echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"',
       '  [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"',
+      '  [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }',
       '  echo; echo "### Tests"; echo \'```\'; cat "{{run.dir}}/last-tests.txt"; echo \'```\'',
       '  [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }',
       '  [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }',
@@ -3662,7 +3700,7 @@ const STORY_DEVELOP = {};
       'if [ "${sev:-high}" = high ] || [ "${risk:-100}" -gt "${FACTORY_VAR_REVIEW_TWICE_ABOVE_RISK:-50}" ]; then echo "round 2: severity ${sev:-unknown}, risk ${risk:-unknown}"; echo "REVIEW_AGAIN"',
       'else echo "no round 2 needed: severity $sev, risk $risk"; echo "DONE"; fi',
     ].join("\n"),
-    routes: [{ if: "^DONE\\s*$", goto: "risky_check" }],
+    routes: [{ if: "^DONE\\s*$", goto: "security_gate" }],
   };
   // A hotfix is never split by itself and its risk gate says it goes straight to main (a feature is unchanged).
   // split_family_gate=split (issue-gitflow only): the owner lets splits of earlier splits go ahead without asking.
@@ -3736,7 +3774,7 @@ const STORY_DEVELOP = {};
   gitflowSteps.splice(gitflowSteps.findIndex((x) => x.id === "test_budget_2"), 0, reviewGate);
   // A local project has no pull request: the review reads the commits already on the feature branch as well as the pending changes.
   for (const x of gitflowSteps) {
-    if (x.id !== "review_1" && x.id !== "review_2" && x.id !== "reliability_review") continue;
+    if (x.id !== "review_1" && x.id !== "review_2" && x.id !== "security_review" && x.id !== "reliability_review") continue;
     x.prompt = swap(x.prompt, "(run `git status` and `git diff HEAD`).", "(run `git status` and `git diff HEAD`).\n" +
       "If the repository name below starts with `local:` (here: {{vars.github_repo}}), it is a local project, and the feature branch may also hold earlier\n" +
       "commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too.");
@@ -3749,7 +3787,7 @@ const STORY_DEVELOP = {};
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
-    if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_3", "fixed_tests"].includes(x.id)) {
+    if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_security", "run_tests_3", "fixed_tests"].includes(x.id)) {
       const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate()].join("\n"));
       const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
       // Quarantine only eases the story's own test steps: the tests that gate a push (test_develop …) count every test.
@@ -3762,7 +3800,7 @@ const STORY_DEVELOP = {};
       const run = swap(x.run, "\n" + before, "\n" + STATIC_PROBE + "\n" + before);
       gitflowSteps[i] = { ...x, run: x.id === "baseline_tests" ? quarantineBaseline(run) : run };
     }
-    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
+    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_security", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
   write("issue-gitflow", {
@@ -3779,6 +3817,7 @@ const STORY_DEVELOP = {};
       "  → a split parent built as one change: close its open parts, their dependants wait for it",
       "  → lock the plan's code areas (runs on other areas code at the same time)",
       "  → Sonnet codes → tests ⟲ fix → 2 × review",
+      "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
       "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
       "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",

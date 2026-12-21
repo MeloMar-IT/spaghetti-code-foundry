@@ -281,7 +281,60 @@ export function commandProgram(command: string): string | undefined {
   return word ? basename(word) || undefined : undefined;
 }
 
-/** Does one permission rule (`Bash`, `Bash(*)`, `Bash(exact)`, `Bash(prefix *)`, `Bash(prefix:*)`, `Bash(a*b)`) allow `command`? Only Bash rules count. */
+const SAFE_PROGRAM = /^[A-Za-z0-9._+-]{1,40}$/;
+const SAFE_SUBCOMMAND = /^[a-z][a-z0-9:._-]{0,30}$/;
+const SUBCOMMAND_PROGRAMS: ReadonlySet<string> = new Set(["git", "gh", "npm", "npx", "pnpm", "yarn"]);
+const REFUSED_NAME_MAX = 100;
+
+/** Flags that take no value and may come before a subcommand (`npx --yes tsc`, `git --no-pager diff`). Unknown flags end the search. */
+const BOOLEAN_FLAGS: ReadonlySet<string> = new Set(["--no-pager", "--paginate", "--bare", "--no-optional-locks", "--version", "--help", "-h", "--yes", "-y", "--silent", "-s", "--quiet", "-q", "--no-color", "--verbose", "--no-audit", "--no-fund"]);
+/** Flags whose value is the next word (`git -C dir status`, `git --git-dir x status`). */
+const VALUE_FLAGS: ReadonlySet<string> = new Set(["-C", "-c", "-p", "--git-dir", "--work-tree", "--namespace", "-R", "--repo", "--package", "--call", "--registry", "--prefix", "--workspace", "-w"]);
+
+/**
+ * The subcommand after the program: the first word that is not a flag. A word is named only when every word before it is
+ * exactly its raw token (no quotes, no escapes), so a quoted argument is never named. Pure, linear in the input.
+ */
+function subcommandOf(program: string, rest: string): string {
+  if (!SUBCOMMAND_PROGRAMS.has(program)) return "";
+  const raws = rest.split(/\s+/);
+  const words = shellWords(rest) ?? [];
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w !== raws[i]) return "";
+    if (w.startsWith("-")) {
+      if (w.includes("=") || BOOLEAN_FLAGS.has(w)) continue;
+      if (!VALUE_FLAGS.has(w)) return "";
+      i++;
+      if (i < words.length && words[i] !== raws[i]) return "";
+      continue;
+    }
+    return SAFE_SUBCOMMAND.test(w) ? ` ${w}` : "";
+  }
+  return "";
+}
+
+/** The name of one simple command: `VAR=… ` when it sets variables, the program (`?` when it cannot be named safely), the subcommand of some tools. */
+function refusedPartName(part: string): string {
+  const prefix = LEADING_ASSIGNMENTS.test(part) ? "VAR=… " : "";
+  const rest = part.replace(LEADING_ASSIGNMENTS, "").replace(/^[\s({]+/, "");
+  const token = rest.split(/\s+/, 1)[0] ?? "";
+  const resolved = shellWords(rest)?.[0];
+  // only a raw token without quotes or escapes names the program
+  const raw = resolved !== undefined && resolved === token ? resolved.slice(resolved.lastIndexOf("/") + 1) : "";
+  const program = raw && SAFE_PROGRAM.test(raw) ? raw : "?";
+  return `${prefix}${program}${subcommandOf(program, rest)}`;
+}
+
+/** A short, safe name of a refused command: program and subcommand only, never paths or arguments. */
+export function refusedCommandName(command: string): string | undefined {
+  if (typeof command !== "string") return undefined;
+  const parts = commandParts(command.slice(0, MAX_REFUSAL_CHARS)).slice(0, 3);
+  if (!parts.length) return undefined;
+  return parts.map((p) => refusedPartName(p)).join(" + ").slice(0, REFUSED_NAME_MAX);
+}
+
+/** Does one permission rule (`Bash`,`Bash(*)`, `Bash(exact)`, `Bash(prefix *)`, `Bash(prefix:*)`, `Bash(a*b)`) allow `command`? Only Bash rules count. */
 export function ruleAllows(rule: string, command: string): boolean {
   if (rule === "Bash") return true;
   const m = /^Bash\(([\s\S]*)\)$/.exec(rule);

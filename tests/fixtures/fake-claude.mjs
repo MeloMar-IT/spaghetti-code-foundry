@@ -23,6 +23,7 @@
 // "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
+// The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -472,7 +473,13 @@ else if (prompt.includes("Write the whole plan again")) { // plan_rewrite: FAKE_
   if (process.env.FAKE_FORCED_SPLIT_CAPTURE) appendFileSync(process.env.FAKE_FORCED_SPLIT_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);
   canned = process.env.FAKE_FORCED_SPLIT ?? "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\nDo one.\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
 } else if (prompt.includes("PLAN_STATUS: NEEDS_INFO")) canned = process.env.FAKE_PLAN ?? "1. change feature.txt\nPLAN_STATUS: READY";
-else if (prompt.includes("VERDICT: APPROVE")) canned = "Looks good.\nVERDICT: APPROVE";
+else if (prompt.includes("A reliability review of your change found the problems below")) {
+  // the fix round of the reliability review (address_reliability): one line per call in reliability-fix.txt;
+  // FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets one JSON line {"prompt": …} per call
+  if (process.env.FAKE_RELIABILITY_FIX_CAPTURE) appendFileSync(process.env.FAKE_RELIABILITY_FIX_CAPTURE, `${JSON.stringify({ prompt })}\n`);
+  appendFileSync("reliability-fix.txt", "fixed\n");
+  canned = "- fixed the [high] finding of the reliability review";
+} else if (prompt.includes("VERDICT: APPROVE")) canned = "Looks good.\nVERDICT: APPROVE";
 else if (prompt.includes("CI failed on this branch")) {
   writeFileSync("ci-fix.txt", "fixed\n");
   canned = "fixed the failing assertion";

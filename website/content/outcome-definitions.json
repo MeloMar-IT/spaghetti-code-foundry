@@ -70,5 +70,21 @@
     "countOf": "runs",
     "definition": "The cost of all runs of the window, failed ones included, divided by the number of runs that succeeded.",
     "exclusions": "Refinement runs. No value when no run succeeded."
+  },
+  {
+    "id": "rounds_after_first",
+    "label": "Rounds after the first",
+    "unit": "count",
+    "countOf": "runs",
+    "definition": "The mean number of send-back rounds per story run: fix and address steps after the first build, a replan, a red baseline and a resume after the build. A resume that ends an approval wait is not a round. The details give the rounds per cause.",
+    "exclusions": "Runs without readable evidence (older runs, or a file that is missing, too large or a link). Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs, such as plan-only flows and runs without an issue. Refinement runs."
+  },
+  {
+    "id": "finished_without_person",
+    "label": "Finished without a person",
+    "unit": "share",
+    "countOf": "runs",
+    "definition": "The share of story runs delivered with no approval, no answer to a question and no resume by hand. A run delivers when it succeeded and a push policy decision did not deny it.",
+    "exclusions": "Runs without readable evidence (older runs, or a file that is missing, too large or a link). Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs, such as plan-only flows and runs without an issue. Refinement runs."
   }
 ]

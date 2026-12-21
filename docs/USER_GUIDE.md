@@ -646,6 +646,13 @@ move or delete a file, and that `git push` and Keychain (`security`) commands ar
 when Claude's own sandbox lets Bash through, and when Bash is not one of the step's tools. Over 120 rules, the note says
 how many are not listed.
 
+The note also names the shell commands that were refused earlier in the same run, in any earlier step (for example
+`implement` before `fix_develop`), so the step does not try them again or a variant of them. The list is newest first,
+without repeats, at most 10 commands, and each command is cut to 80 characters (with ` …` added when cut). Backticks and
+control characters are removed. `git push` and Keychain commands are left out (the note already says they are refused),
+and so are commands the step's own rules allow. The list comes from the run's own records and is only text in the
+system prompt: it is never put into a shell command, and the flow's `allowed_tools` and permissions do not change.
+
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
   are installed on the computer are allowed. Each call goes through a checked gate (`tools/image-gate.mjs`). The gate
   allows a fixed list of options and paths that stay inside the run's workspace (links are followed). It refuses
@@ -761,6 +768,7 @@ The flow `release-build` builds the release files of any repository on the Found
 | `timeout_minutes` | `60` | The time limit of each build, 1 to 480 minutes. |
 | `builds` | (required) | The list of builds, at least one. |
 | `assemble` | (none) | A command that runs after all builds. |
+| `sbom` | `auto` | The SBOM of the release: `auto`, `required` or `off`. See "SBOM and build provenance of a release". |
 
 `tag`, `prerelease` and `keep` are used by the upload, described below.
 
@@ -790,7 +798,9 @@ Each build has:
 - A build whose `artifacts` match no file fails.
 - The matching files go to `release/in/<name>/` in the run folder. Each build has its log in `release/logs/<name>.log`.
 - `assemble` runs after all builds. It reads `release/in` and writes its files to `release/out`. Without `assemble`, the collected files are copied to `release/out` as they are.
-- A `SHA256SUMS` file is added to `release/out` when there is none.
+- An SBOM, `sbom.cdx.json`, is added to `release/out` after the check for empty output, as set by the recipe's `sbom` key (see "SBOM and build provenance of a release").
+- A `SHA256SUMS` file is added to `release/out` when there is none. It lists the SBOM too, when the Foundry made one.
+- After the build, the server writes the build provenance into `release/out` (see "SBOM and build provenance of a release").
 - Stopping the run stops the running build and its whole process tree.
 
 **Environment of a build.** The `run` and `assemble` commands get a short environment, not the Foundry's: `PATH`, `HOME`, `LANG`, a fixed list of toolchain variables, and the five release variables below. The list of toolchain variables is `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `JAVA_HOME`, `GOPATH`, `GOROOT`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME`, `PYENV_ROOT`, `DEVELOPER_DIR`, `SDKROOT`, the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the lower-case forms; a proxy with a password in it is left out), and on Windows `SystemRoot`, `ComSpec`, `PATHEXT`, `WINDIR`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`.
@@ -932,6 +942,48 @@ Each draft is checked again just before it is deleted. A draft that changed sinc
 scf run release-build --repo owner/repo             # the default branch (main)
 scf run release-build --repo owner/repo --ref v2.4.0
 ```
+
+### SBOM and build provenance of a release
+
+A release built by `release-build` (see "Build release files on this machine") can carry three extra files. They are made on the Foundry machine, in the build's own folder, and uploaded with the other files:
+
+- `sbom.cdx.json`: the software bill of materials of the source tree, in CycloneDX JSON. It is made by `syft` (`syft dir:. -o cyclonedx-json=…`) in a fresh checkout of the built commit, with syft's update check off. The Foundry checks that the file is CycloneDX JSON before it is used.
+- `provenance.intoto.json`: the build provenance, an in-toto statement with the SLSA v1 provenance predicate. Its subjects are every file of the release, with the SHA-256 of the bytes that are uploaded (so `SHA256SUMS` counts as the rewritten text, with the release names). It names the repository, ref, tag, version and commit that were built, the run and the flow, and the start and finish times. It holds no paths and no text from the issue or the task.
+- `provenance.intoto.json.sig`: the SSH signature of `provenance.intoto.json`, made with the delivery signing key (`delivery.signing_key_path` in the settings) in the namespace `scf-release-provenance`. Only written when a key is set.
+
+**The SBOM and `syft`.** The recipe key `sbom` decides what happens:
+
+- `auto` (default): when `syft` is found, the SBOM is made. When it is not, the log says `sbom: skipped, syft is not installed on this machine …` and the release has no SBOM; the build goes on. A tool that fails, or a file that is not CycloneDX JSON, is skipped in the same way and logged.
+- `required`: the build step fails when `syft` is missing or the SBOM is not made.
+- `off`: no SBOM is made.
+
+`syft` is looked up on the `PATH` the build gets, which holds only absolute folders (see "Environment of a build"). To use another program, set `FACTORY_SBOM_BIN` to its absolute path. If the recipe's own files already include `sbom.cdx.json`, the build fails: the Foundry adds that file itself.
+
+**The provenance.** The server does the work, not the build commands:
+
+- After `resolve`, the commit is recorded in the run folder (`provenance/source.json`). Build commands cannot write that folder.
+- After `build`, the statement is written into `release/out`, after every file of the build has been read. Its signature is written too when a key is set. Both files are written to a temporary name, then renamed, and read back before the step goes on.
+- With no key set (`delivery.signing_key_path` not set), the statement is written unsigned. The log says `not signed: no delivery signing key is set`, and the release notes say the statement is not signed. Installs without a key keep working.
+- A key that is set but cannot be used fails the build step, and nothing is uploaded.
+- Any other provenance failure also fails the build step before upload, and the files it wrote are removed. Examples: the commit of the plan changed after it was resolved, `release/out` holds a link or a special file, a file has a name that is reserved, or reading the files takes more than 10 minutes.
+- A container run cannot be read by the server. Its build gets one line, `provenance: skipped, this run builds in a run container …`, and the release has no provenance. The build does not fail.
+- `release-daily` makes no SBOM and no provenance.
+
+When a draft is reused, its old SBOM and provenance files are replaced by this build's: a file this build does not make (for example the signature of an earlier signed build) is removed, and the release notes get one line that says whether the statement is signed. A new draft gets that line in its notes when it is made.
+
+**Check a release without the Foundry.** Download the files of the draft release into one folder, then run these in that folder. `ssh-keygen` and `jq` are needed; on Linux use `sha256sum -c` for `shasum -a 256 -c`.
+
+```sh
+scf delivery public-key > allowed_signers   # the trusted key as an allowed_signers line
+ssh-keygen -Y verify -f allowed_signers -I scf-delivery -n scf-release-provenance \
+  -s provenance.intoto.json.sig < provenance.intoto.json
+jq -r '.subject[] | "\(.digest.sha256)  \(.name)"' provenance.intoto.json | shasum -a 256 -c   # every file has the digest of its subject
+jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit' provenance.intoto.json
+git rev-parse "v1.2.3^{commit}"      # in a clone of the repository: must print the same commit
+jq '.bomFormat, .specVersion, (.components | length)' sbom.cdx.json
+```
+
+The first command checks the signature: `ssh-keygen` prints a line that starts with `Good "scf-release-provenance" signature` and exits 0 for a statement that was not changed; a changed statement fails. The `shasum` line checks every release file against the statement. Replace `v1.2.3` with the tag of the release. An unsigned statement has no `.sig` file to check.
 
 ### Review a whole repository
 
@@ -3256,6 +3308,8 @@ contract's `count` events must form the chain its evidence hash names. Events af
 may be added, and the result is still verified; a broken event after that count is a failure. A file that is
 not plain UTF-8 or ends in a line that is not complete is a failure.
 
+The build provenance of a release is signed with the same key and is checked the same way, with `ssh-keygen -Y verify`: see [SBOM and build provenance of a release](#sbom-and-build-provenance-of-a-release).
+
 A contract over a local-test run (its events have `localTest` on `run.created`) fails with the fault `local-test`,
 whether it is signed or not. No contract is written for such a run, so this only applies to a folder made before.
 
@@ -4000,7 +4054,7 @@ Agent steps run on one of three command-line agents:
   `npm install -g @github/copilot`, then run `scf auth set-copilot-token` (chapter 7). A step chooses it
   with `agent: copilot` or a `copilot` model spec.
 
-The **Coding agents** panel shows whether each is installed and logged in. For Copilot, "logged in" means
+The **Coding agents** panel shows whether each is installed and logged in. The **GitHub Copilot** row appears only when the Copilot program is installed; without it the panel and the Models page show no Copilot row, pill or warning. For Copilot, "logged in" means
 that a token is stored. Under the panel, the **GitHub Copilot token** card says "Token: stored" or "Token: not stored".
 An admin can store or replace the token there: type it in **New token** and choose **Save**; the field is cleared and the
 token is never shown again. **Remove** asks first, and Copilot steps then wait as signed out until a new token is stored.
@@ -4068,6 +4122,9 @@ The **Reviewer** list also offers **Claude API (no command-line tool)** and **Op
 Such a choice is ready only when its key is set on the server (see "Model specs" below); next to it the page
 says "API review, no repository search — the diff and requested files are sent to Anthropic" (or OpenAI).
 The **Main coder** list does not offer them, and an `api:` coder is refused.
+Once Copilot is installed, both lists also offer **GitHub Copilot**. It is ready only when a token is stored
+(see "Agents" above); otherwise the entry says "token not stored", "token not valid" or "token not readable"
+and cannot be saved. Choosing Copilot for both roles saves, with the same warning as for two Claude or Codex roles.
 In a repository's run settings, a repository admin sees the same two lists, starting with the Foundry
 setting; **Use the Foundry setting** removes the repository's own roles. Only admins can change the
 roles; everyone else gets a refusal.
@@ -4144,7 +4201,7 @@ often fail to call tools. Use **Try a model** to check one works before you rely
 
 **Rules** decide which model runs which step. The first matching rule wins — even over models
 written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a
-visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps* or *Codex steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
+visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps*, *Codex steps* or *Copilot steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
 
 A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
 
@@ -4453,6 +4510,13 @@ Notes:
   still counts. Refusals of other tools always count. A step that is refused a command it needs but
   still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
   command (for example with `allow_commands`), not all of Bash.
+- The evidence of a repeated tool denial for `Bash` names the refused commands. The first line is
+  `tool Bash`; then up to 4 lines `command <name>: N refusals`, most refused first (ties by name). A
+  name is the program, and for `git`, `gh`, `npm`, `npx`, `pnpm` and `yarn` also the subcommand, so
+  `git rm --cached a` is `git rm` and `CI=1 npm test` is `VAR=… npm test`. A chain of up to 3 commands
+  is joined with ` + ` (`cd + npx tsc`). Paths and arguments never appear; a program that cannot be
+  named safely is `?`. The summary ends with `Most refused: …`. Use the names to allow exactly that
+  command, or to change the prompt. Only refusals that count (see above) are named.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. A visit that ran several full test suites is compared
   per full test run, so a batched merge with five suites is not slow only because it ran five. An agent
@@ -4535,6 +4599,13 @@ summary names the story, the failed step and the first line of its error. No fin
 run of that story is active, when the newest run was interrupted, or when its finish time is missing
 or not valid. The finding is kept in the same cases as `branch-red`. Once the story has a newer run
 that is active or succeeded, the finding ends.
+
+The `red-fix-waiting` finding also does not wait for the half hour. It is made at the first check that
+finds a red `develop` or `main` whose fix story (or CI bug story) has a newest run that waits for a
+person. Its summary names the story, the step it waits on and how many minutes it has waited. The
+wait message itself is not used. No finding is made while a run of that story is busy, when the newest
+run was interrupted, or when its state cannot be read. The finding is kept in the same cases as
+`red-fix-failed`. Once the story is answered and its newest run is no longer waiting, the finding ends.
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -7651,6 +7722,18 @@ log". If the key was removed with `DELETE /api/credentials/<id>`, generate a new
 
 If `repos.json` cannot be read, the calls answer "the repository list is not working; see the server log".
 
+**Signing settings of a repository (#1818).** An admin sets three things for a repository in the repository's
+settings dialog: **Signing key**, a select (with **None**) of the owner's SSH key credentials (`ssh-key`; only
+those are listed), **Require signed commits** (a checkbox; it needs a signing key), and **Allowed signers (one
+public key per line)**, a text area with at most 50 keys. A key line is accepted only when its type is one of
+`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`,
+`sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`, its base64 part is complete, and a comment after the key is dropped.
+The server refuses a signing key that is not an `ssh-key` credential of the repository's owner (400). The
+settings are kept in `repo-signing.json` in the data folder, beside `repos.json`, and removing the repository
+removes them. A save that stops half way is put right at the next start or read: signing stays on if either side
+had it on. A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for a person to look at.
+These settings have no effect yet: runs do not check signatures until a later release.
+
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
 flow that is not saved") and never in a folder of their choice (403 "only an admin can choose
@@ -8177,6 +8260,14 @@ the code reviews and before `docs`. Where it goes next:
   `[changed]` (the behaviour the change adds or changes) or `[untouched]` (code the change did not touch).
 - Later rounds get the findings of the earlier rounds in their prompt. They only check that each one is fixed and that
   the fixes broke nothing. A new finding is allowed only when a fix caused it, and it is marked `[caused by fix]`.
+- Every finding has an id, `F1`, `F2`, and so on, shown in the ledger. A later round keeps the id of a finding it repeats,
+  when the line names it as `(F<n>)` or uses the same words. An id that the round does not know is ignored.
+- The coder answers a `[high]` finding it does not fix with one line, `DISAGREE F<n>: <reason>`. The next review reads
+  it, and the ledger shows the reason under "THE CODER DISAGREES WITH". If the reason is right, the review leaves the
+  finding out and it no longer blocks. If the review thinks the reason is wrong, it repeats the finding with
+  `[reason wrong]`; if it cannot tell, it repeats it with `[question]`. Both stay `[high]` and block. A finding the coder
+  neither fixes nor answers this way is reported again, as before. Nothing asks the owner yet: a disagreement that
+  keeps repeating still fails the run at `risky_round`.
 - Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
   finding, and a `[high]` one in untouched code, never blocks.
 - When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
@@ -9959,6 +10050,30 @@ A repository adds its own rules in the files its agents already read, not in a s
 
 A skill in the repository's own `skills/` folder is not used for this: repository skills are `unapproved`, never pinned and never selected by a `SKILL_REQUEST` (see [Skill lifecycle](#skill-lifecycle) and [Skill selection](#skill-selection)). To use a rule set as a skill, an administrator installs it as a skill of the data folder (see [Write a skill](#write-a-skill)) and pins it.
 
+### Security review of a story
+
+A change that touches a security-relevant area gets its own review, with the `security` skill's checks (`skills/security/REVIEW.md`). It runs in the story flows (`issue-gitflow` and `issue-code-daily`) after the tests are fixed and before the risky-path check.
+
+- **When it runs.** The step `security_gate` decides. It runs the review when the plan's `## Security` section names a risk, or when a changed file is under a path the repository lists in `security_paths` in `.claude-factory/config.yaml`:
+
+  ```yaml
+  security_paths:
+    - src/auth/
+    - src/server/permissions.ts
+  ```
+
+  Each entry is a repository path prefix, at most 100 entries of at most 200 characters, and a path that is unsafe (for example `..` or an absolute path) is refused. If the paths or the plan cannot be checked, the review runs.
+- **When it skips.** The run log says why, on the line `SECURITY: skip — …` (for example "the plan names no security risk and the change touches no security path"). Nothing else changes.
+- **The loop.** A reviewer reports each problem with its severity: `[high]`, `[medium]` or `[low]`. The coder fixes every `[high]` and `[medium]` finding; a `[low]` one may stay. The review runs again, at most three times in all. The review is approved only with `VERDICT: APPROVE` and no `[high]` or `[medium]` finding.
+- **Open findings never stop the run.** A finding still open after the loop is written in two places:
+  - the issue report, in a `### Security review` section, with each finding and why the review is not approved or which low findings were left open;
+  - the commit message, as lines `Security finding (open, #N): [severity] …`. At most 20 lines are written; the rest say "see the story report".
+
+  If the result cannot be written, the step stops the run, so the work is kept but nothing is committed with an out-of-date result.
+- **Where the result is kept.** `security-review.json` (the rounds), `security-review.md` and `security-open.txt` in the run folder.
+
+The review is one more reviewer, not a scanner: it reads the change and the checks in the skill, and it does not run a tool.
+
 ### Skill lock of a run
 
 When a run has a plan that is ready to code, the first agent step resolves the plan's skill request and saves the result as `skill-lock.json` in the run folder. It names each skill by `id@version` and digest, with its source kind (`admin` or `builtin`), reason and evidence, and holds the plan hash and the repository commit. It holds no credentials, no paths and no issue text. `run.json` keeps a short copy (`skillLock`).
@@ -10807,7 +10922,7 @@ A server that waits to restart shows in the
 
 ### Outcomes
 
-The **Outcomes** card sits on the Dashboard after **Cost per day**. It shows the ten outcome
+The **Outcomes** card sits on the Dashboard after **Cost per day**. It shows the twelve outcome
 measures of the runs you can see, for one window: 7, 30 or 90 days (default 30). Each speed or
 cost measure leads a group with the measures to read it with, so a faster number is never shown
 without its quality, rework, policy and user numbers. Measures that are left over are under
@@ -10829,13 +10944,18 @@ does not wait for it.
 
 A user sees only the measures they may see: no **Cost per successful run** and no **Returning users**.
 
+**Top causes.** Under the table, the card lists the causes of **Rounds after the first** with the most
+rounds in the window, at most five, most first: for example "Review findings: 12 rounds". A cause
+with no round is not listed. If no story run was counted, the list says the causes are not known. If
+counted runs had no round, it says "No rounds after the first in this window."
+
 If the card cannot load, it says "Could not load the outcomes." with **Retry**, and the rest of the
 Dashboard is shown. With no data, a measure with no value shows `—` with its **Counted** and
 **Left out** numbers, so you can see how many runs were not counted. If the answer has no measures
 at all, the card says "No outcome measures yet." and shows no table; the filters stay, so you can
 pick another repository, flow or window.
 
-**The ten measures.** Each entry gives the owner, what it is read with, what it counts, the
+**The twelve measures.** Each entry gives the owner, what it is read with, what it counts, the
 definition, and what is not counted.
 
 - **Issue to pull request** (speed, time; owner: repository owner; counts work items). Read with
@@ -10904,6 +11024,25 @@ definition, and what is not counted.
   - *Definition:* The number of accounts that started a run that ended in the window and one that
     ended in the window before it. Only counts are given, never an account.
   - *Not counted:* Runs without an owner. Refinement runs.
+- **Rounds after the first** (rework, count; owner: repository owner; counts runs). Read with
+  First-pass test success and Finished without a person. Decision: whether stories are sent back too
+  often, and for which cause: weak review steps, weak tests or plans that need redoing (setting: review
+  and test steps of the flow).
+  - *Definition:* The mean number of send-back rounds per story run: fix and address steps after the
+    first build, a replan, a red baseline and a resume after the build. A resume that ends an approval
+    wait is not a round. The details give the rounds per cause (review findings, failing tests, replan,
+    baseline red, other), and the number of runs with a round.
+  - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
+    Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
+    such as plan-only flows and runs without an issue. Refinement runs.
+- **Finished without a person** (quality, share; owner: repository owner; counts runs). Read with
+  Rounds after the first and Merge rate. Decision: whether stories reach a delivery without a person
+  approving, answering or resuming them (setting: approval steps of the flow).
+  - *Definition:* The share of story runs delivered with no approval, no answer to a question and no
+    resume by hand. A run delivers when it succeeded and a push policy decision did not deny it.
+  - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
+    Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
+    such as plan-only flows and runs without an issue. Refinement runs.
 
 The card reads `GET /api/outcomes`; its query and who may send which filter are in the API table
 under **Roles and permissions** in section 7.
@@ -11545,6 +11684,7 @@ For the variables below, both names work; if both are set, `SCF_…` wins.
 | `FACTORY_DEVELOP_SETTLE_SEC` | — | Seconds `develop` must stay on one commit before a run that waited for it tries again (default `120`) |
 | `FACTORY_DEVELOP_QUIET_MAX_SEC` | — | The longest wait for a quiet moment in seconds (default `1800`, at most `2100`) |
 | `FACTORY_DEVELOP_QUIET_POLL_SEC` | — | Seconds between two checks while waiting for a quiet moment (default `15`) |
+| `FACTORY_SBOM_BIN` | — | The `syft` program that makes a release's SBOM: an absolute path to an executable file. When it is set, `syft` is not looked up on `PATH` (a wrong value means no tool). Unset, `syft` is found on the build's `PATH` |
 
 Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
 
@@ -12291,6 +12431,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `branch-red` | asks you first | `develop` or `main` of a watched repository has been red for 30 minutes, in GitHub CI or the Foundry's baseline tests; names the failing workflow or commit. A workflow that `ci-main-red` reports is left out (major) |
 | `red-fix-blocked` | asks you first | `develop` or `main` of a watched repository is red and the latest attempt to make or start its fix story was blocked (for example a hotfix label, the autonomy level, or a fix story closed while the tests still fail); reported at once, with the reason (major) |
 | `red-fix-failed` | asks you first | `develop` or `main` of a watched repository is red and the newest run of its fix story (or CI bug story) failed; reported at once, with the story number, the failed step and its error (major) |
+| `red-fix-waiting` | asks you first | `develop` or `main` of a watched repository is red and the newest run of its fix story (or CI bug story) waits for a person; reported at once, with the story number, the step and the minutes waited (major) |
 | `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:
