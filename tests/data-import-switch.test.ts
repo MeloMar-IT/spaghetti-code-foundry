@@ -120,8 +120,9 @@ describe("the recovery of an interrupted switch", () => {
     put(staging, "new");
     put(kept, "old");
     writeSwitchJournal(home, journal());
-    rmSync(staging, { recursive: true });
+    // made while the staging folder still exists: a freed inode number could be handed to the new folder
     put(home, "someone else");
+    rmSync(staging, { recursive: true });
     const r = settleImportSwitch(home);
     expect(r.outcome).toBe("stuck");
     expect(r.message).toContain(home);
