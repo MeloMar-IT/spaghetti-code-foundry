@@ -124,6 +124,13 @@ export function byUserCard(list) {
     list.length ? table(["Name", "Runs", "Cost", "Runs today", "Active now", "Cost today"], list.map(row), { caption: "By user", class: "compact" }) : h("p", { class: "muted" }, "No runs yet."));
 }
 
+/** GitHub Copilot reports no cost (#1697): a warning line when its steps ran, so nobody reads the totals as complete. Null when there are none. */
+export function unreportedNote(u) {
+  const n = u?.steps ?? 0;
+  if (!(n > 0)) return null;
+  return h("p", { class: "unreported-note" }, statusPill("warning", "not reported"), " ", `GitHub Copilot: ${n} step${n === 1 ? "" : "s"}, cost not reported (not in these totals)`);
+}
+
 /** "By AI account" (#1379): runs and cost per shared AI account, plus today's. Null when every line is the owner's setup. */
 export function byAccountCard(list) {
   const lines = list ?? [];
@@ -208,6 +215,7 @@ export async function renderDashboard(main) {
       note(pwatchers, "the watchers"),
       yours.map(group),
       yours.length && rest.length ? h("div", { class: "hold-rest" }, rest.map(group)) : rest.map(group)) : null,
+    s ? unreportedNote(s.unreported) : null,
     s ? h("div", { class: "card" }, h("h3", {}, "Cost per day"), costChart(s.byDay), costTable(s.byDay)) : statsNote,
     outcomes.el,
     h("div", { class: "dash-grid" },

@@ -6,6 +6,23 @@ const T0 = { runs: 0, costUsd: 0 };
 const run = (runId: string, status: string, startedAt: string, vars: Record<string, string> = {}, extra: { owner?: string; totalCostUsd?: number; source?: string } = {}) =>
   ({ runId, status, startedAt, flow: "f", vars, history: [], totalCostUsd: 0, ...extra }) as unknown as RunSummary;
 
+describe("unreported (GitHub Copilot)", () => {
+  const NOW = new Date("2026-10-12T12:00:00Z");
+  const withSteps = (id: string, startedAt: string, agents: (string | undefined)[]) =>
+    ({ ...run(id, "succeeded", startedAt), history: agents.map((agent, i) => ({ id: `s${i}`, ok: true, visit: 1, agent })) }) as unknown as RunSummary;
+
+  it("counts Copilot steps and the runs that have them", () => {
+    const s = computeStats([withSteps("a", "2026-10-12T08:00:00Z", ["copilot:github", "copilot:github:gpt-5", "claude:anthropic:opus", undefined]), withSteps("b", "2026-10-11T08:00:00Z", ["copilot:github"])], 30, NOW);
+    expect(s.unreported).toEqual({ runs: 2, steps: 3 });
+  });
+  it("does not count runs out of range, and gives zero without Copilot", () => {
+    expect(computeStats([withSteps("old", "2026-08-01T08:00:00Z", ["copilot:github"])], 30, NOW).unreported).toEqual({ runs: 0, steps: 0 });
+    const s = computeStats([withSteps("a", "2026-10-12T08:00:00Z", ["claude:anthropic:opus", "codex:openai"])], 30, NOW);
+    expect(s.unreported).toEqual({ runs: 0, steps: 0 });
+    expect(s.totals).toEqual({ runs: 1, costUsd: 0, succeeded: 1, failed: 0, stopped: 0, waiting: 0 });
+  });
+});
+
 describe("needs a human", () => {
   it("doesn't count stopped or waiting runs that a newer run on the same issue replaced", () => {
     const runs = [

@@ -39,10 +39,9 @@ import {
   type Scope,
   type StepResult,
 } from "./execute.js";
-import { freeWhenBoxed } from "../agents/boxed.js";
+import { budgetFallback, budgetFallbackLine } from "./budget-fallback.js";
 import { CODEX_LOGIN_NOT_RETURNED, returnCodexLogin } from "../agents/codex-login.js";
 import { codexLoginReturnLine } from "../agents/codex-home.js";
-import { fallbackTargets } from "../agents/targets.js";
 import { explainFailure } from "../failure-explain.js";
 import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
@@ -1259,10 +1258,10 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
     if (costsMoney && (overRun || overDay || overUser) && !engine.budgetFallback) {
       // in a user's boxed run only a local model is free: Codex there is paid by key
-      const free = config.router.fallback_on.includes("budget") ? fallbackTargets(config, (t) => t.free && (runSandbox(summary, config) !== "on" || freeWhenBoxed(t)))[0] : undefined;
+      const free = budgetFallback(config, runSandbox(summary, config) === "on");
       if (free) {
         engine.budgetFallback = free;
-        engine.log(`⚠ ${overRun ? "run" : overDay ? "daily" : "the owner's daily"} budget reached — agent steps continue on ${free.label}`);
+        engine.log(budgetFallbackLine(overRun ? "run" : overDay ? "daily" : "owner", free));
       } else if (overRun) {
         return { outcome: "failed", reason: `run budget of $${runCap} reached`, ...here() };
       } else if (!overDay) {

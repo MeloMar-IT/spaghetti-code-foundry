@@ -20,7 +20,7 @@ import { collectHits, flakyReport, stories, suspects, withLoadSensitive, type St
 import { readLoadSensitive } from "../self-tests.js";
 import { changesToday, clearGovernor, DEFAULTS, fitsText, freeCores, HOLD_MS, loadState, MANY_CHANGES, runGovernor, runsFit, sample, unmeasuredLine, type Sample } from "./governor.js";
 import { belowLine, capHistory, heldCap, logSince } from "./governor-history.js";
-import { EMPTY_LIMITS, FAMILIES, MAX_RESET_AHEAD_MS, forecast, limitsReport, parseReset, thresholdRuns, usageThreshold, type Family, type LimitsState } from "./limits.js";
+import { COPILOT_LIMITS_REFUSED, EMPTY_LIMITS, FAMILIES, MAX_RESET_AHEAD_MS, copilotSteps, forecast, limitsReport, parseReset, thresholdRuns, usageThreshold, type Family, type LimitsState } from "./limits.js";
 import { measureUsage, measurement, readCpuTable, runRepos, usageLine, type Usage } from "./usage.js";
 import { dataDir, installJob, jobDir, jobState, uninstallJob, type Job } from "./schedule.js";
 import { runWatchdog } from "./watchdog.js";
@@ -212,7 +212,7 @@ export function runLimits(o: { runs: RunSummary[]; dir: string; capsFile: string
   // the cap holds for two hours: two missed checks and the Foundry is free again
   setCap("limits", state.auto && runs !== undefined ? { runs, until: new Date(o.now.getTime() + 2 * 3_600_000).toISOString(), why } : undefined, o.capsFile);
   // a threshold that allows as many runs as `configured` lowers nothing, so the report does not mention it
-  const text = limitsReport(fs, state.auto, t && t.runs < o.configured ? t : undefined);
+  const text = limitsReport(fs, state.auto, t && t.runs < o.configured ? t : undefined, copilotSteps(o.runs, o.now.getTime() - 86_400_000, o.now.getTime()));
   save(o.dir, "report.md", text);
   save(o.dir, "latest.json", JSON.stringify({ at: o.now.toISOString(), forecasts: fs }, null, 2));
   return text;
@@ -336,6 +336,7 @@ export function runDigest(o: { runs: RunSummary[]; /** Runs of every folder; onl
 
 export function limitsSet(rest: string[], out: Out, now = new Date()) {
   const [family, percent, reset] = rest;
+  if (family === "copilot") throw new Error(COPILOT_LIMITS_REFUSED);
   const p = Number(percent);
   const at = parseReset(reset ?? "");
   if (!FAMILIES.includes(family as Family) || !(p > 0 && p <= 100) || Number.isNaN(at) || at <= now.getTime()) throw new Error(OPS_USAGE);
