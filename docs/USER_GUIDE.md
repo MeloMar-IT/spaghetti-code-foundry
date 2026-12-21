@@ -931,6 +931,29 @@ scf run release-build --repo owner/repo             # the default branch (main)
 scf run release-build --repo owner/repo --ref v2.4.0
 ```
 
+### Review a pull request
+
+`pr-review` reviews one open pull request and posts one GitHub review with line comments. A person can write the pull request; the Foundry reviews it the same way it reviews its own changes. It is started by hand:
+
+```bash
+scf run pr-review --var github_repo=owner/name --var pr=42
+```
+
+What it does, in order (each step shows on the run page):
+
+1. **Read the pull request.** It reads the title, body and head commit of the open pull request. A closed pull request stops the run. The title, body and diff are untrusted text: they are never run and never put into a shell command.
+2. **Clone.** It fetches the base and head of the pull request into a clone with no way to push. Nothing of the pull request is built, tested or installed, so no install script or test of the pull request runs.
+3. **Review.** A read-only agent (it can read and search files, nothing else) answers with findings about the changed code.
+4. **Verify.** A second, fresh agent confirms or drops each finding. Only confirmed findings are posted.
+5. **Post.** It posts one review for the head commit:
+   - A finding on a line the pull request adds becomes a line comment.
+   - A finding on any other line goes into the review body.
+   - With no confirmed finding, the review is one short text that says so.
+
+The review event is `COMMENT`: it never approves and never requests changes. One review is posted per head commit. A second run for the same head commit does not post again, and a push of a new commit to the pull request is reviewed on the next run.
+
+The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there.
+
 ### Review a whole repository
 
 `repo-review` reviews a whole repository and files what it confirms as stories the Foundry can build. You write no issues yourself.

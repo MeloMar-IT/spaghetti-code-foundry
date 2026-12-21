@@ -153,6 +153,14 @@ export function fakeGithub() {
     setBugIssues: (list: FakeIssue[]) => writeFileSync(issuesFile, JSON.stringify(list)),
     /** The pull requests the fake gh knows (`api repos/…/pulls/<n>`); a number that is not here is a 404. */
     setPulls: (list: { number: number; state: "open" | "closed"; merged?: boolean }[]) => writeFileSync(`${ghLog}.pulls.json`, JSON.stringify(list)),
+    /** The pull request `pr view` answers for the pr-review flow (`gh pr view --json number,state,title,body,baseRefName,headRefOid`); without it the view fails. */
+    setPrView: (v: { number: number; state: string; title: string; body: string; baseRefName: string; headRefOid: string }) => writeFileSync(`${ghLog}.pr-view.json`, JSON.stringify(v)),
+    /** The reviews of the pull request: planted by a test, and kept by the fake review POST. */
+    prReviews: (): { body: string; commitId: string; login: string }[] => (existsSync(`${ghLog}.pr-reviews.json`) ? (JSON.parse(readFileSync(`${ghLog}.pr-reviews.json`, "utf8")) as { body: string; commitId: string; login: string }[]) : []),
+    setPrReviews: (list: { body: string; commitId: string; login: string }[]) => writeFileSync(`${ghLog}.pr-reviews.json`, JSON.stringify(list)),
+    /** The review payloads the fake gh was asked to post (as sent on stdin). */
+    postedReviews: (): { commit_id: string; body: string; event: string; comments: { path: string; line: number; side: string; body: string }[] }[] =>
+      [...readFileSync(ghLog, "utf8").matchAll(/^--- pr review:\n([\s\S]*?)\n--- end pr review$/gm)].map((m) => JSON.parse(m[1]!)),
     /** The releases the fake gh holds (see the header of fake-gh.sh), and a way to plant some before a run. */
     releases: (): FakeRelease[] => (existsSync(releasesFile) ? (JSON.parse(readFileSync(releasesFile, "utf8")) as FakeRelease[]) : []),
     setReleases: (list: FakeRelease[]) => writeFileSync(releasesFile, JSON.stringify(list)),

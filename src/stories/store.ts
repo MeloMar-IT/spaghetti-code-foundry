@@ -12,6 +12,12 @@ export interface ChangeRef { number: number; url: string; headRefName: string; s
 export interface MergedChange { number?: unknown; title?: unknown; url?: unknown; mergedAt?: unknown; baseRefName?: unknown; body?: unknown }
 /** A line comment of a review. */
 export interface ReviewComment { body: string; created_at: string; user?: { login: string }; path?: string; line?: number | null; original_line?: number | null }
+/** A pull request as the pr-review flow reads it. `headRefOid` is the commit the review is for. */
+export interface ChangeForReview { number: number; state: string; title: string; body: string; baseRefName: string; headRefOid: string }
+/** A review of a pull request: its text, the commit it was made for and its author. */
+export interface ChangeReview { body: string; commitId: string; login: string }
+/** One review to post: a line comment is on a line of the new file (`RIGHT`). */
+export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
 /** A pull request by number, or its https address. */
 export type ChangeId = number | string;
 
@@ -154,6 +160,12 @@ export interface StoryStore {
   reviewComments(pr: number, timeoutMs?: number): Promise<ReviewComment[]>;
   openChanges(limit: number, timeoutMs?: number): Promise<OpenChange[]>;
   changeActivity(pr: number, timeoutMs?: number): Promise<ChangeActivity>;
+  // review of a pull request (the pr-review flow)
+  changeForReview(pr: number, timeoutMs?: number): Promise<ChangeForReview>;
+  /** Every review of the pull request (all pages). */
+  changeReviews(pr: number, timeoutMs?: number): Promise<ChangeReview[]>;
+  /** Posts one review (event COMMENT). Never retried: a lost answer may still have posted it. */
+  postReview(pr: number, review: ReviewToPost, timeoutMs?: number): Promise<{ id: number; url: string }>;
   // synchronous part
   sync(run: GhCall): SyncStories;
   /** Reads one page of the stories and of the pull requests with the caller's runner; one failing does not stop the other. */
