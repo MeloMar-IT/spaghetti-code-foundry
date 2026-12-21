@@ -148,6 +148,8 @@ describe("buildStory", () => {
       expect(title).toBe("An agent is refused the same tool again and again");
       expect(body).toContain("allowed_tools");
       expect(body).toContain("src/monitor/slo-detectors.ts");
+      expect(body).toContain("src/agents/shell-note.ts");
+      expect(body).toContain("which tool and which commands were refused");
       expect(body).toContain(`denials: ${counts.denials}`);
       for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
       expect(body.match(/- \[ \]/g)).toHaveLength(2);
