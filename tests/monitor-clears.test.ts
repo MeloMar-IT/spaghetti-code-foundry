@@ -118,6 +118,39 @@ describe("dead-chain closes when the repository was judged", () => {
     expect(check(parked, broken({ state: "closed" })).after.gone).toBe(true);
   });
 
+  describe("a held parked chain, run unreadable, older than 24 hours", () => {
+    const parked = () => ({ ...old(chain), evidence: { deadEnd: { issue: 7, reason: "parked" as const, chains: [[1, 7]] } } });
+    const broken = (lists: IssueListInput[]) => ({ watchers, unreadableRunSince: () => true, issueLists: lists });
+    const on = ["claude-factory"];
+
+    it.each([[{ unknown: [7] }], [{}]])("is gone once the blocking issue has a completion label (%j)", (over) => {
+      const lists = [list({ labels: [...on, "done"] }, { done: ["done"], ...over })];
+      expect(runDetectors(ALL_DETECTORS, input(broken(lists))).filter((f) => f.detector === "dead-chain")).toEqual([]);
+      const r = check(parked(), broken(lists));
+      expect(r.cleared).toEqual([chain]);
+      expect(r.unjudged).toEqual([]);
+      expect(r.after.gone).toBe(true);
+    });
+
+    it("is gone once the waiting story no longer depends on the issue", () => {
+      const lists = [list({ labels: on }, { unknown: [7], issues: [issue(1, { labels: on, dependsOn: [] }), issue(7, { labels: on })] })];
+      expect(check(parked(), broken(lists)).after.gone).toBe(true);
+    });
+
+    it("is held while the story waits through another issue, and gone once that one lets go", () => {
+      const through = (three: number[]) => [list({ labels: on }, { unknown: [7], issues: [issue(1, { labels: on, dependsOn: [3] }), issue(3, { labels: on, dependsOn: three }), issue(7, { labels: on })] })];
+      const held = check(parked(), broken(through([7])));
+      expect(held.after.gone).toBe(false);
+      expect(held.unjudged).toEqual([chain]);
+      expect(check(parked(), broken(through([]))).after.gone).toBe(true);
+    });
+
+    it("is held when the label is not a completion label", () => {
+      const lists = [list({ labels: [...on, "done"] }, { done: [] })];
+      expect(check(parked(), broken(lists)).after.gone).toBe(false);
+    });
+  });
+
   it("expires after 24 hours when no enabled watcher has the repository any more", () => {
     expect(check(old(chain), { watchers: [], issueLists: [] }).after.gone).toBe(true);
     expect(check(stored(chain), { watchers: [], issueLists: [] }).after.gone).toBe(false);

@@ -1,6 +1,7 @@
 // The import of a bundle (#1042): version check, upgrades, new paths, dry run, all or nothing. Temporary folders only.
+// test-budget: most cases export a whole sample data folder as an encrypted bundle and import it; that work is about 21 s alone, and the cases themselves are the point.
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -16,6 +17,7 @@ import { encryptStream } from "../src/data/crypt.js";
 import { importCommand } from "../src/data/import-cli.js";
 import { confirmImport, importPause, IMPORT_PAUSE_FILE, isImportPaused } from "../src/data/import-pause.js";
 import { mapPath, parseMap, type PathContext } from "../src/data/import-paths.js";
+import { switchJournalPath, writeSwitchJournal } from "../src/data/import-switch.js";
 import { checkPaths, compareVersions, importBundle, type ImportOptions } from "../src/data/import.js";
 import { buildManifest, DATA_PREFIX, MANIFEST_NAME } from "../src/data/manifest.js";
 import { FOLDER_MIGRATORS, SCHEMA_MIGRATORS, upgradeFile } from "../src/data/migrators.js";
@@ -54,7 +56,7 @@ function put(path: string, text: string, base = oldData) {
 }
 const read = (path: string) => readFileSync(join(target, path), "utf8");
 const json = (path: string) => JSON.parse(read(path));
-const leftovers = () => readdirSync(newUser).filter((n) => n.includes("importing") || n.endsWith(".lock"));
+const leftovers = () => readdirSync(newUser).filter((n) => n.includes("importing") || n.includes("import-switch") || n.endsWith(".lock"));
 
 const record = (id: string, url: string) => ({ id, owner: USER, url, method: "local", added: "2026-01-01T00:00:00.000Z" });
 
@@ -181,6 +183,25 @@ describe("an unfinished change of the release hold", () => {
     const home2 = join(newUser, "second", ".spaghetti-code-foundry");
     await importBundle({ bundle: again, home: home2, userHome: newUser, version: "0.1.0", now: NOW });
     expect(readFileSync(join(home2, name), "utf8")).toBe(text);
+  });
+
+  it("copies the kept-aside records byte for byte, also through a third data folder (#1674)", async () => {
+    const archived = `sonar-hold.unresolved.${R1}.json`;
+    const text = (data: string) => JSON.stringify({ version: 0, seen: [join(data, "x")] });
+    const files = { [archived]: text(oldData), "sonar-hold.unresolved.json": text(oldData) };
+    await craft(files);
+    await run();
+    expect([read(archived), read("sonar-hold.unresolved.json")]).toEqual([files[archived], files["sonar-hold.unresolved.json"]]);
+
+    // the second bundle holds paths of its own data folder (`target`): a rewrite to home2 would change them
+    const again = join(root, "again.tar");
+    put("sonar-hold.unresolved.json", text(target), target);
+    put(archived, text(target), target);
+    await writeBundle({ home: target, out: again, selection: DEFAULT_SELECTION, stateIncluded: true, now: NOW, userHome: newUser, host: "newmac", foundry: { version: "0.1.0", commit: null } });
+    const home2 = join(newUser, "second", ".spaghetti-code-foundry");
+    await importBundle({ bundle: again, home: home2, userHome: newUser, version: "0.1.0", now: NOW });
+    expect(readFileSync(join(home2, archived), "utf8")).toBe(text(target));
+    expect(readFileSync(join(home2, "sonar-hold.unresolved.json"), "utf8")).toBe(text(target));
   });
 });
 
@@ -329,6 +350,32 @@ describe("all or nothing", () => {
     const plan = await run({ replace: true });
     expect(readFileSync(join(plan.target.keptAs!, "config.yaml"), "utf8")).toBe("concurrency: 9\n");
     expect(read("config.yaml")).toContain("concurrency: 3");
+  });
+
+  /** What a stop right after the old data was renamed away leaves: no data folder, the old data aside, the new folder, the journal. */
+  function interrupted() {
+    put("config.yaml", "concurrency: 9\n", target);
+    const kept = `${target}.before-import-20260101T000000Z`;
+    const staging = `${target}.importing-99999999`;
+    renameSync(target, kept);
+    mkdirSync(staging);
+    writeSwitchJournal(target, { version: 1, staging, stagingDev: 1, stagingIno: 1, was: "data", keptAs: kept, pid: 99999999, at: "2026-01-01T00:00:00.000Z" });
+    return { kept, staging };
+  }
+
+  it("puts an interrupted switch right first, and then refuses a folder with data without --replace (#1674)", async () => {
+    await exported();
+    interrupted();
+    await expect(run()).rejects.toThrow(/not empty/);
+    expect(read("config.yaml")).toBe("concurrency: 9\n");
+    expect(leftovers()).toEqual([]);
+  });
+
+  it("a dry run refuses while a switch was interrupted, and changes nothing (#1674)", async () => {
+    await exported();
+    const { kept, staging } = interrupted();
+    await expect(run({ dryRun: true })).rejects.toThrow(/stopped halfway/);
+    expect([existsSync(target), existsSync(kept), existsSync(staging), existsSync(switchJournalPath(target))]).toEqual([false, true, true, true]);
   });
 
   it("refuses while a server runs on the data folder", async () => {

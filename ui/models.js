@@ -1,9 +1,13 @@
 import { rolesCard } from "./agent-roles.js";
 import { api, configVersion } from "./api.js";
+import { copilotTokenPanel } from "./copilot-token-panel.js";
 import { confirmDialog, fieldFor, glyph, h, markInvalid, mount, table as domTable, toast, unconfirmedWarning } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { pageHeader } from "./kit/product.js";
 import { emptyState, errorState, explainError, loadingState, permissionState } from "./states.js";
+
+/** The budget fallback checkbox (#1697): GitHub Copilot reports no usage, so budgets cannot count its steps. */
+export const BUDGET_FALLBACK_LABEL = "Continue on the first free one (local / ChatGPT / GitHub Copilot) when a budget runs out, instead of pausing. GitHub Copilot's usage is not reported, so its steps are not counted";
 
 const f = (label, el, hint) => h("label", { class: "field" }, h("span", {}, label), el, hint ? h("small", {}, hint) : null);
 const input = (value, attrs = {}) => h("input", { value: value ?? "", ...attrs });
@@ -127,7 +131,8 @@ function agentsCard(agents) {
       h("td", { class: "muted" }, a.detail))), { label: "Coding agents", class: "compact" }),
     agents.find((a) => a.agent === "codex" && (!a.installed || a.loggedIn === false))
       ? h("p", { class: "muted flush" }, "To use ChatGPT: run ", h("code", {}, "npm i -g @openai/codex"), " then ", h("code", {}, "codex login"), " in a terminal, and reload this page.")
-      : null);
+      : null,
+    copilotTokenPanel());
 }
 
 function providersCard(cfg, providers, reload, problem, form) {
@@ -291,7 +296,7 @@ function routingCard(cfg, specs, localSpec, form) {
     f("Fallback models", fallback, "Comma-separated, tried in order."),
     h("div", { class: "row" },
       h("label", { class: "row tight" }, onRate, h("span", {}, "Use them when a model hits a rate or usage limit")),
-      h("label", { class: "row tight" }, onBudget, h("span", {}, "Continue on the first free one (local / ChatGPT) when a budget runs out, instead of pausing"))),
+      h("label", { class: "row tight" }, onBudget, h("span", {}, BUDGET_FALLBACK_LABEL))),
     h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "primary", onClick: save }, "Save routing")));
 }
 

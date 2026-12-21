@@ -15,6 +15,9 @@ const wrongKind: Record<string, string[]> = {
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
+  // A file where the campaigns folder belongs, to make the store fail.
+  "campaigns-store": ["campaigns"],
+  "campaigns-api": ["campaigns"],
   "keychain-doctor": ["credentials.json"],
   "mail-intents": ["audit.jsonl"],
   // The real files moved aside while a folder takes their place.

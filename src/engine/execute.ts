@@ -28,6 +28,7 @@ import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./iso
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { stepMirror } from "./repo-mirror.js";
 import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
+import { RELEASE_SIGN_IN_VAR, releaseSignInAccess, releaseSignInRefused, wantsReleaseSignIn } from "./release-sign-in.js";
 import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
 import { autonomyRecord, policyRecord } from "../governance/refusals.js";
@@ -553,6 +554,22 @@ export function newLogFile(engine: Engine, id: string): string {
 }
 
 /**
+ * The helper may take its budget (2900 s) plus the clean-up (300 s) of tools/github-ci.mjs, plus 300 s for one call that overruns.
+ * It stays under the one hour that the GitHub App token lives, so the deletion and the report still hold a valid token.
+ * A test ties it to BUDGET_SEC and CLEANUP_SEC of the tool.
+ */
+export const GITHUB_HELPER_TIMEOUT_SEC = 3500;
+
+/**
+ * The trusted step that asks GitHub for the tests of `step`. A step whose text names GITHUB_TESTS_RESULT hands the answer to
+ * its test command (#1689), so the helper then also answers for a command that would otherwise use GitHub itself.
+ */
+export function githubHelperStep(step: Step): Step {
+  const handoff = step.type === "shell" && step.run.includes("GITHUB_TESTS_RESULT") ? " --handoff" : "";
+  return { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: GITHUB_HELPER_TIMEOUT_SEC, run: `node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"${handoff}` } as Step;
+}
+
+/**
  * A test step with `github_tests: true` (#1548): before it runs, a small trusted step gets the committed code tested by the
  * repository's GitHub Actions and writes github-tests.json into the run folder. The helper is the only code that holds the
  * repository's sign-in (in the GitHub container of a run container); the test step itself, which runs the repository's own
@@ -563,7 +580,7 @@ export async function githubTestsBefore(step: Step, scope: Scope, engine: Engine
   if (off || !scope.ctx.vars.github_repo) return;
   // "unless_quick": a story's own test steps run only the quick tests when quick_test_cmd is set; the full suite on GitHub would cost more.
   if (step.type === "shell" && step.github_tests === "unless_quick" && !/^(|off|no|none)$/i.test((scope.ctx.vars.quick_test_cmd ?? "").trim())) return;
-  const helper = { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: 3000, run: 'node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"' } as Step;
+  const helper = githubHelperStep(step);
   // Only a step that can sign in: a refusal would end the run, and here it only means that GitHub is not asked.
   const access = stepRepoAccess(helper, scope.depth, scope.flow.name, engine.summary, scope.ctx.vars);
   if (access?.kind !== "token" && access?.kind !== "app") {
@@ -621,7 +638,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       // First, before this step takes a place for heavy steps: the helper is a step of its own that needs one too.
       if (!placed && step.github_tests) await githubTestsBefore(step, scope, engine, logFile, meter);
       // The App's token lives one hour from when it is made: a step that gets one waits for its place for heavy steps first.
-      if (!placed && engine.container && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
+      if (!placed && engine.container && !wantsReleaseSignIn(step, scope.depth, scope.flow.name, ctx.vars) && stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars)?.kind === "app") {
         // While it waits, the run is not held by a restart (safe-restart reads isPlaceWaiting); once the place is granted the step is held again.
         const runId = engine.summary.runId;
         const cancelled = (): StepResult => ({ ok: false, output: "", error: "cancelled" });
@@ -662,7 +679,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       clearEnvStop(envStop);
       env.FACTORY_ENV_STOP_FILE = envStop;
       // The stored token of the repository, looked up now, only for a step with repo_access (or the old grant by name).
-      const access = stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars);
+      // The release sign-in (#1688) takes its place for release_pr of the built-in release-daily: the owner's token, or a refusal.
+      const release = releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);
+      const access = release ?? stepRepoAccess(step, scope.depth, scope.flow.name, engine.summary, ctx.vars);
       // A step that cannot sign in ends the run there: `on_failure` is not followed.
       const refuse = (reason: string): StepResult => {
         engine.accessFailed = true;
@@ -864,7 +883,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       if (noGh) return refuse(DEPLOY_KEY_NO_GH);
       if (denied) {
         const expired = appExpires !== undefined && Date.now() >= appExpires;
-        const reason = keyAccess ? KEY_REFUSED_RUN : access?.kind === "app" ? (expired ? APP_TOKEN_EXPIRED : APP_REFUSED_RUN) : refinement ? TOKEN_REFUSED_REASON : TOKEN_REFUSED_RUN;
+        const reason = release ? releaseSignInRefused(ctx.vars[RELEASE_SIGN_IN_VAR] ?? "") : keyAccess ? KEY_REFUSED_RUN : access?.kind === "app" ? (expired ? APP_TOKEN_EXPIRED : APP_REFUSED_RUN) : refinement ? TOKEN_REFUSED_REASON : TOKEN_REFUSED_RUN;
         engine.accessFailed = true;
         return { ok: false, output: r.output, error: reason, exitCode: r.exitCode, ...(r.truncated ? { oversize: true } : {}), ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...(r.pausedMs ? { pausedMs: r.pausedMs } : {}) };
       }

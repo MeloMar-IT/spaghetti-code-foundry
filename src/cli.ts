@@ -58,7 +58,9 @@ import { configureTelemetry, exitAfterTelemetry } from "./telemetry/telemetry.js
 import { isImportPaused } from "./data/import-pause.js";
 import { ensureInstall, retiredCommand } from "./data/install.js";
 import { StatusComments } from "./queue/status-comment.js";
-import { dataHomePending, dropEmptyHomeVars, prepareDataHome, watchDataHome } from "./home.js";
+import { dataHomePending, defaultHome, dropEmptyHomeVars, prepareDataHome, setFactoryHome, watchDataHome } from "./home.js";
+import { explicitHome } from "./home-migrate.js";
+import { importHomes, importSwitchPending, settleInterruptedImports } from "./data/import-switch.js";
 import { keepAbsolutePath } from "./safe-path.js";
 import { runImageNeeded } from "./containers/run-image.js";
 
@@ -406,9 +408,11 @@ async function main(argv: string[]): Promise<number> {
   if (!(cmd === "watch" && values.preview) && !(cmd === "analyst" && arg === "compare") &&cmd !== "components" && cmd !== "promote" && cmd !== "delivery" &&(cmd !== "doctor" || arg === "keychain") && !(cmd === "data" && (arg === "inventory" || arg === "export" || arg === "import")) && !(cmd === "skills" && (arg === "review" || arg === "sources" || arg === "profiles" || arg === "selections" || arg === "scan" || arg === "assess" || arg === "compare" || arg === "overlap" || arg === "evaluate" || arg === "promote" || arg === "score" || arg === "effect" || arg === "gate" || arg === "release" || arg === "releases" || arg === "connectors"))) {
     if (warmUp) {
       // moving or repairing the data folder writes, and the paths are loaded already: only a normal start does it
-      const pending = dataHomePending();
+      const pending = dataHomePending() ?? importSwitchPending(importHomes());
       if (pending) throw new Error(`warm-up is not possible: ${pending}. Start the server normally.`);
     } else {
+      // an import that stopped while it switched folders is put right before a data folder is chosen (#1674)
+      settleInterruptedImports();
       const moved = prepareDataHome({ checkConfig: (p) => void loadConfig(p) });
       if (moved.reason === "moved-missing" || moved.reason === "incomplete") throw new Error(moved.message);
     }
@@ -428,6 +432,11 @@ async function main(argv: string[]): Promise<number> {
         const bundle = positionals[2];
         if (!bundle || positionals.length !== 3) throw new Error("usage: scf data import <bundle> [--dry-run] [--map old=new] [--replace]");
         const { importCommand } = await import("./data/import-cli.js");
+        // a dry run changes nothing: it refuses while an import stopped halfway; a real import puts that right first (#1674)
+        if (values["dry-run"]) {
+          const pending = importSwitchPending(importHomes());
+          if (pending) throw new Error(pending);
+        } else if (settleInterruptedImports() && !explicitHome(process.env)) setFactoryHome(defaultHome());
         const { terminalIo } = await import("./auth/cli.js");
         return withSignal((signal) => importCommand({
           bundle, home: factoryHome(), dryRun: values["dry-run"], replace: values.replace, json: values.json,

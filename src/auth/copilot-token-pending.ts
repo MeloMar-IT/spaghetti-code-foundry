@@ -1,7 +1,7 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { MONITOR_ACTOR, type EventAction } from "./audit.js";
+import { MONITOR_ACTOR, type AuditRecord, type EventAction } from "./audit.js";
 import { authLockHeld, dataHome, readJsonFile, StoreError, writeJsonFile } from "./store.js";
 
 /**
@@ -30,6 +30,30 @@ export type PendingCopilotChange = z.infer<typeof PendingSchema>;
  * characters of their ids, and a line of one must never settle the record of the other.
  */
 export const pendingRef = (id: string): string => `ref=${id}`;
+
+/** True when the audit line ends with the reference of the record `id`. */
+export const carriesPendingRef = (r: AuditRecord, id: string): boolean => r.detail?.split(" ").at(-1) === pendingRef(id);
+
+const isCopilotTokenAction = (a: string): boolean => a === "copilot-token-set" || a === "copilot-token-clear";
+
+/**
+ * The check the audit clean-up uses (#1699): a line that stays however old it is. With a record, the Copilot token lines
+ * of that record; with a record that cannot be read, every Copilot token line (the reference is not known); without a
+ * record, nothing. Only inside withAuthLock, the same lock as the rewrite.
+ */
+export function copilotPurgeKeeperLocked(): (r: AuditRecord) => boolean {
+  if (!authLockHeld()) throw new Error("copilotPurgeKeeperLocked must run inside withAuthLock");
+  let p: PendingCopilotChange | undefined;
+  try {
+    p = readPendingCopilotLocked();
+  } catch (e) {
+    if (e instanceof StoreError) return (r) => isCopilotTokenAction(r.action);
+    throw e;
+  }
+  if (!p) return () => false;
+  const id = p.id;
+  return (r) => isCopilotTokenAction(r.action) && carriesPendingRef(r, id);
+}
 
 /** The leftover record, if any. A file that cannot be read or is not valid is a StoreError. Only inside withAuthLock. */
 export function readPendingCopilotLocked(): PendingCopilotChange | undefined {

@@ -135,6 +135,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET info": no("info", 200),
   "GET config": no("config", 200),
   "GET plugins": no("plugins", 200),
+  "GET connectors": no("connectors", 200),
   "GET plugins/ui": { path: "plugins/ui", user: 200, admin: 200 },
   "PUT config": no("config", 400, { concurrency: 0 }),
   "GET settings": no("settings", 200),
@@ -294,6 +295,11 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
+  "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
+  "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
+  "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
+  "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
@@ -390,6 +396,9 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/mail": no("admin/mail", 200),
   "PUT admin/mail/password": no("admin/mail/password", 400, { password: "" }),
   "DELETE admin/mail/password": no("admin/mail/password", 200),
+  "GET admin/copilot": no("admin/copilot", 200),
+  "PUT admin/copilot/token": no("admin/copilot/token", 400, { token: "" }),
+  "DELETE admin/copilot/token": no("admin/copilot/token", 200),
   "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
@@ -469,6 +478,8 @@ describe("the table", () => {
     expect(findRule("PUT", ["repos", "a", "auth"])?.path).toBe("repos/:id/auth");
     expect(findRule("POST", ["repos", "a", "test"])?.path).toBe("repos/:id/test");
     expect(findRule("GET", ["repos", "a", "ready"])?.path).toBe("repos/:id/ready");
+    expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
+    expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");

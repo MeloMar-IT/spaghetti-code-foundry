@@ -83,6 +83,8 @@ export const START_TIMEOUT_MS = 180000;
 export const PROGRESS_TIMEOUT_MS = 15000;
 /** How long a call about the SonarQube token may take: a wait for the lock and three Keychain calls of 10 s each. */
 export const SONAR_TIMEOUT_MS = 45000;
+/** How long a call about the Copilot token may take: a wait for the lock and the secret store calls. */
+export const COPILOT_TOKEN_TIMEOUT_MS = 45000;
 /**
  * How long the test e-mail call may take: up to 14 SMTP waits of 30 s (src/mail/smtp.ts SMTP_MAX_WAITS), and room for the
  * lock and the Keychain. After it the panel says "Not confirmed" and the button works again.
@@ -329,6 +331,9 @@ export const api = {
   sonar: () => req("GET", "/api/admin/sonar", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   clearSonarToken: () => req("DELETE", "/api/admin/sonar/token", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
+  copilotToken: () => req("GET", "/api/admin/copilot", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
+  setCopilotToken: (token) => req("PUT", "/api/admin/copilot/token", { token }, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
+  clearCopilotToken: () => req("DELETE", "/api/admin/copilot/token", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
   checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),

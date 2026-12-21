@@ -29,15 +29,43 @@ function ratesOf(r: Pick<StepRecord, "type" | "agentTime" | "netLostMs" | "durat
 }
 
 /**
- * True when a visit's time per model turn or per tool call is more than `factor` times the usual median. The tool-time median
- * counts only the usual visits that made a call (a tool-free visit has no tool time); without `minSamples` of them, the tool
- * time is not compared at all.
+ * True when a visit's time per model turn or per tool call is more than `factor` times the usual median. The turn median is
+ * taken over `turnUsual`; the tool-time median over the visits of `callUsual` that made a call (a tool-free visit has no tool
+ * time). Without `minSamples` of them, the tool time is not compared at all.
  */
-function slowerThan(usual: VisitRate[], factor: number, minSamples: number): (v: { turn: number; call: number }) => boolean {
-  const turn = quantile(usual.map((v) => v.turn).sort((x, y) => x - y), 0.5);
-  const calls = usual.filter((v) => v.call > 0).map((v) => v.call).sort((x, y) => x - y);
+function slowerThan(turnUsual: VisitRate[], callUsual: VisitRate[], factor: number, minSamples: number): (v: { turn: number; call: number }) => boolean {
+  const turn = quantile(turnUsual.map((v) => v.turn).sort((x, y) => x - y), 0.5);
+  const calls = callUsual.filter((v) => v.call > 0).map((v) => v.call).sort((x, y) => x - y);
   const call = calls.length >= minSamples ? quantile(calls, 0.5) : undefined;
   return (v) => v.turn > factor * turn || (call !== undefined && v.call > 0 && v.call > factor * call);
+}
+
+/** Enough usual visits to compare model turns with. */
+function enoughTurns(usual: VisitRate[], minSamples: number): boolean {
+  return usual.length >= minSamples;
+}
+
+/** Enough usual visits that made tool calls to compare tool time with. */
+function enoughCalls(usual: VisitRate[], minSamples: number): boolean {
+  return usual.filter((s) => s.call > 0).length >= minSamples;
+}
+
+/** The step's own usual speeds when `enough` accepts them, else the flow's pooled speeds, else none (#1692). */
+function baseFor(own: VisitRate[] | undefined, pool: VisitRate[], enough: (usual: VisitRate[]) => boolean): VisitRate[] | undefined {
+  if (own && enough(own)) return own;
+  return enough(pool) ? pool : undefined;
+}
+
+const POOLED = new WeakMap<FlowHistory, VisitRate[]>();
+
+/** The speeds of every agent visit of a history entry (same repository, flow and step list), cached per entry. */
+function flowSpeeds(h: FlowHistory): VisitRate[] {
+  let all = POOLED.get(h);
+  if (!all) {
+    all = Object.values(h.rates).flat();
+    POOLED.set(h, all);
+  }
+  return all;
 }
 
 /** Steps that only split an issue into smaller ones; the run still ends as succeeded. */
@@ -297,7 +325,7 @@ export interface SlowVisit { id: string; visit: number; endedAt: number; duratio
 export interface StepVisit extends SlowVisit {
   /**
    * More than `factor` times the median of the usual times, and more than 2 minutes. A per-file visit: the time per file for the first, the whole visit for the 2 minutes.
-   * An agent visit with timing figures, against enough usual visits with them: its time per model turn or per tool call must be that much longer too.
+   * An agent visit with timing figures, against enough usual visits with them (its own step's, or else all agent visits of the flow, #1692): its time per model turn or per tool call must be that much longer too.
    * Not when it made tool calls and too few usual visits did (see ratesOf for the visits without usable figures).
    */
   slow: boolean;
@@ -336,13 +364,17 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
     let usualSlowShare = usual.filter((s) => slowBy(s, usualMs, factor)).length / usual.length;
     // A long agent visit that only had more to do is not slow (#1681): its turns or tool calls must be slower too.
     const rates = ratesOf(r);
-    const usualRates = h.rates[`${r.id}#${visit}`];
-    // Tool calls with too few usual ones to compare with: their speed is unknown, so the whole visit decides.
-    const callsKnown = !rates?.call || (usualRates?.filter((s) => s.call > 0).length ?? 0) >= minSamples;
-    if (rates && callsKnown && usualRates && usualRates.length >= minSamples) {
-      const slower = slowerThan(usualRates, factor, minSamples);
+    // Turns and tool calls each use the step's own usual speeds when there are enough of them, else the speeds of every
+    // agent visit of the flow (#1692). Without enough to compare with, the speed is unknown, so the whole visit decides.
+    const own = h.rates[`${r.id}#${visit}`];
+    const pool = flowSpeeds(h);
+    const turnBase = rates && baseFor(own, pool, (u) => enoughTurns(u, minSamples));
+    const callBase = rates?.call ? baseFor(own, pool, (u) => enoughCalls(u, minSamples)) : turnBase;
+    if (rates && turnBase && callBase) {
+      const slower = slowerThan(turnBase, callBase, factor, minSamples);
       slow &&= slower(rates);
-      usualSlowShare = usualRates.filter((s) => slowBy({ each: s.total, total: s.total }, usualMs, factor) && slower(s)).length / usualRates.length;
+      // Pooled speeds belong to other steps: the share stays the whole-time share unless both baselines are the step's own.
+      if (own && turnBase === own && callBase === own) usualSlowShare = own.filter((s) => slowBy({ each: s.total, total: s.total }, usualMs, factor) && slower(s)).length / own.length;
     }
     out.push({ id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs), slow, usualSlowShare, perRunMs: perRun });
   }

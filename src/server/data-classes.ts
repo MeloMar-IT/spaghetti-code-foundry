@@ -21,7 +21,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   summary: [
     "GET stats", "GET queue", "GET runs", "GET run-owners", "GET run-filters", "GET outcomes", "GET test-times", "POST runs", "GET runs/:id",
     "POST runs/:id/cancel", "POST runs/:id/archive", "POST runs/:id/unarchive", "POST runs/:id/resume", "GET runs/:id/evidence", "GET runs/:id/context", "GET runs/:id/test-times",
-    "GET next", "GET live", "POST forgot-password", "GET board", "GET search", "GET since", "GET feed","GET repos", "GET repos/:id/ready", "GET repos/:id/epics", "GET repos/:id/epics/:issue", "GET repos/:id/safe-points", "GET repos/:id/ci", "GET repos/:id/run-image",
+    "GET next", "GET live", "POST forgot-password", "GET board", "GET search", "GET since", "GET feed","GET repos", "GET repos/:id/ready", "GET repos/:id/epics", "GET repos/:id/epics/:issue", "GET campaigns", "POST campaigns", "GET campaigns/:id", "PATCH campaigns/:id", "DELETE campaigns/:id", "GET repos/:id/safe-points", "GET repos/:id/ci", "GET repos/:id/run-image",
   ],
   admin: [
     "GET info", "GET watchers", "POST watchers/:id/tick", "POST watchers/:id/pause", "POST watchers/:id/resume", "GET governor", "GET busy", "POST busy", "DELETE busy",
@@ -50,7 +50,7 @@ export const INBOX_FAMILIES: readonly string[] = ["changes", "refinement", "help
  * closed to service accounts (`services: none`). `POST skills/lifecycle` is not here: it returns a scan across all runs.
  */
 export const REPO_FREE: ReadonlySet<string> = new Set([
-  "GET governor", "GET busy", "POST busy", "DELETE busy", "GET providers", "POST providers/test", "POST onboarding/sign-in", "POST onboarding/test-call",
+  "GET governor", "GET connectors", "GET busy", "POST busy", "DELETE busy", "GET providers", "POST providers/test", "POST onboarding/sign-in", "POST onboarding/test-call",
   "GET starters", "POST starters/:id/project", "GET setup-check", "GET flows/:name", "PUT flows/:name", "DELETE flows/:name",
   "GET blocks", "PUT blocks/:id", "DELETE blocks/:id", "POST validate", "GET promotions", "POST promotions", "GET skills/lifecycle", "GET admin/components", "GET help/usage",
   "POST audit/service-line",

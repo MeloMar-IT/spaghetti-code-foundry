@@ -4,13 +4,16 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadFlow } from "../src/flow/load.js";
 import { branchMerged, compareState } from "../src/github.js";
-import { HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type HandMergeSource } from "../src/queue/hand-merged.js";
+import { branchSourceState, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type BranchSource, type HandMergeSource } from "../src/queue/hand-merged.js";
+import type { BranchMergeState } from "../src/stories/store.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 type Facts = Parameters<typeof handMergeRevision>[0];
 const push = (output: string, ok = true) => ({ id: "push_feature", ok, output });
 const facts = (over: Record<string, unknown> = {}) => ({ status: "failed", outputs: {}, history: [], vars: {}, finishedAt: "2026-01-01T00:00:00Z", ...over }) as never as Facts;
 const o = { repo: "acme/app", develop: "develop", main: "main" };
+const SHA40 = "a".repeat(40);
+const SHA64 = "c".repeat(64);
 const url = "https://github.com/acme/app/pull/12";
 const pr: HandMergeSource = { kind: "pr", pr: 12 };
 const branch = (head: string, base = "develop"): HandMergeSource => ({ kind: "branch", head, base });
@@ -20,6 +23,19 @@ describe("what to read for a run (#1679)", () => {
     expect(handMergeSources(facts({ outputs: { pull_request: url } }), o)).toEqual([pr]);
     expect(handMergeSources(facts({ outputs: { pull_request: "https://github.com/Acme/App/pull/12" } }), o)).toEqual([pr]);
     expect(handMergeSources(facts({ outputs: { pull_request: url }, history: [push("pushed feature/4-x")] }), o)).toEqual([pr, branch("feature/4-x")]);
+  });
+
+  it("takes the pushed commit of the same record as the branch (#1684)", () => {
+    const withSha = (sha: string): HandMergeSource => ({ ...branch("feature/4-x"), sha });
+    expect(handMergeSources(facts({ history: [push(`pushed feature/4-x\npushed commit ${SHA40}`)] }), o)).toEqual([withSha(SHA40)]);
+    expect(handMergeSources(facts({ history: [push(`pushed feature/4-x\npushed commit ${SHA64}`)] }), o)).toEqual([withSha(SHA64)]);
+    for (const bad of ["XYZ", "a".repeat(39), "A".repeat(40)]) {
+      expect(handMergeSources(facts({ history: [push(`pushed feature/4-x\npushed commit ${bad}`)] }), o)).toEqual([branch("feature/4-x")]);
+    }
+    const fix = { id: "commit_develop_fix", ok: true, output: `pushed feature/4-x\npushed commit ${"b".repeat(40)}` };
+    const flowDef = { steps: [{ id: "push_feature" }, { id: "merge_develop" }, { id: "test_develop" }, { id: "commit_develop_fix" }] };
+    const history = [push(`pushed feature/4-x\npushed commit ${SHA40}`), fix];
+    expect(handMergeSources(facts({ history, flowDef }), o)).toEqual([withSha("b".repeat(40))]);
   });
 
   it("ignores a pull request of another repository and a bad URL", () => {
@@ -191,6 +207,19 @@ describe("the record of hand merges", () => {
     expect(new HandMergeRecord(file, () => {}).get("acme/app", "r3", "a")).toBeUndefined();
   });
 
+  it("keeps the pushed commit across a restart, and ignores a bad one (#1684)", () => {
+    const file = join(dir, "sha.json");
+    const withSha: HandMergeSource = { kind: "branch", head: "feature/4-x", base: "develop", sha: SHA40 };
+    new HandMergeRecord(file, () => {}).set("acme/app", { runId: "r1", rev: "a", source: withSha });
+    expect(new HandMergeRecord(file, () => {}).get("acme/app", "r1", "a")).toEqual(withSha);
+    writeFileSync(file, JSON.stringify({ version: 1, runs: {
+      "acme/app#r1": { rev: "a", source: { ...withSha, sha: "nothex" } },
+      "acme/app#r2": { rev: "a", source: branch("feature/4-x") },
+    } }));
+    const record = new HandMergeRecord(file, () => {});
+    expect([record.get("acme/app", "r1", "a"), record.get("acme/app", "r2", "a")]).toEqual([undefined, branch("feature/4-x")]);
+  });
+
   it("does not write over a file it cannot read", () => {
     const file = join(dir, "a-folder");
     mkdirSync(file);
@@ -199,6 +228,59 @@ describe("the record of hand merges", () => {
     record.set("acme/app", found);
     expect(logged.join()).toContain("not saved");
     expect(record.get("acme/app", "r1", "a")).toEqual(pr);
+  });
+});
+
+describe("a branch read before its pushed commit (#1698)", () => {
+  const withSha: BranchSource = { kind: "branch", head: "feature/1-x", base: "develop", sha: SHA40 };
+  const noSha: BranchSource = { kind: "branch", head: "feature/1-x", base: "develop" };
+  /** A fake compare that records [base, head, ms] and answers from a map by head. */
+  const fake = (answers: Record<string, BranchMergeState>) => {
+    const calls: [string, string, number][] = [];
+    return { calls, compare: async (base: string, head: string, ms: number) => { calls.push([base, head, ms]); return answers[head] ?? "unknown"; } };
+  };
+  const clock = (...values: number[]) => { let i = 0; return () => values[Math.min(i++, values.length - 1)]!; };
+
+  it("a merged branch is final", async () => {
+    const f = fake({ "feature/1-x": "merged", [SHA40]: "not_merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000)).toBe("merged");
+    expect(f.calls).toEqual([["develop", "feature/1-x", 5000]]);
+  });
+
+  it("a branch that is not merged is final: the commit is not read", async () => {
+    const f = fake({ "feature/1-x": "not_merged", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000)).toBe("not_merged");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("an unknown answer is final", async () => {
+    const f = fake({ "feature/1-x": "unknown", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000)).toBe("unknown");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("a gone branch with a commit reads the commit with the time that is left", async () => {
+    const f = fake({ "feature/1-x": "gone", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, clock(5000, 1200))).toBe("merged");
+    expect(f.calls).toEqual([["develop", "feature/1-x", 5000], ["develop", SHA40, 1200]]);
+  });
+
+  it("a gone branch without a commit stays gone", async () => {
+    const f = fake({ "feature/1-x": "gone" });
+    expect(await branchSourceState(noSha, f.compare, () => 5000)).toBe("gone");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("a gone branch with no time left for the commit is unknown", async () => {
+    const f = fake({ "feature/1-x": "gone", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, clock(5000, 0))).toBe("unknown");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("the first read gets a timeout of at least 1", async () => {
+    const f = fake({ "feature/1-x": "merged" });
+    await branchSourceState(withSha, f.compare, () => -50);
+    expect(f.calls[0]![2]).toBe(1);
   });
 });
 
@@ -220,5 +302,11 @@ describe("the comparison of a branch with its base", () => {
     process.env.FAKE_GH_COMPARE = JSON.stringify({ status: "behind" });
     await expect(branchMerged("acme/app", "develop", "feature/4-#%x", 20_000)).resolves.toBe("merged");
     expect(gh.ghLog()).toContain("gh api repos/acme/app/compare/develop...feature/4-%23%25x?per_page=1\n");
+  });
+
+  it("compares a commit SHA as the head (#1684)", async () => {
+    process.env.FAKE_GH_COMPARE = JSON.stringify({ status: "behind" });
+    await expect(branchMerged("acme/app", "develop", SHA40, 20_000)).resolves.toBe("merged");
+    expect(gh.ghLog()).toContain(`gh api repos/acme/app/compare/develop...${SHA40}?per_page=1\n`);
   });
 });

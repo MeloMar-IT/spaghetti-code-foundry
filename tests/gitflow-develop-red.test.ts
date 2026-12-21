@@ -7,6 +7,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
+// test-budget: two full issue-gitflow pipeline runs per case (the fake claude, codex and gh, real git); over the 20 s budget by design.
 // Gitflow, a red merge: the run gives up develop, fixes on its feature branch and merges again, so another run can
 // merge, test and push develop while it fixes. (The shell steps alone are tested in red-develop-step.test.ts.)
 const REPO = "acme/app";
@@ -93,6 +94,7 @@ describe("gitflow: a red merge gives up develop", () => {
     expect(out("commit_develop_fix")).toContain("pushed feature/6-");
     const fix = gh.remoteGit("log", "--format=%H", "--grep=Fix #6 after merging into develop", "develop").trim();
     expect(fix).not.toBe(""); // the fix commit is part of develop
+    expect(out("commit_develop_fix")).toContain(`pushed commit ${fix}`); // what the watcher compares (#1684)
     expect(locks()).toBe("");
   }, 180_000); // two pipeline runs: about 35 s alone, over the 60 s default on a busy machine
 

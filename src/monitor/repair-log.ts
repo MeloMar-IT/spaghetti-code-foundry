@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cleanLine } from "../errors.js";
 import { factoryHome } from "../flow/load.js";
-import { appendCapped } from "./guard.js";
+import { appendCapped, type LogLookup } from "./guard.js";
 import { countRepair, repairStateFile } from "./repair-state.js";
 import { isRepairClass, isRepairName, REPAIRS, type RepairClass, type RepairName } from "./repairs.js";
 
@@ -47,34 +47,39 @@ const MAX_REMEMBERED = 500;
 export const repairFile = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "monitor-repairs.jsonl");
 export const olderRepairFile = (file = repairFile()): string => join(dirname(file), "monitor-repairs.1.jsonl");
 
-/** A cache of what this process wrote, so a repeat check skips the file read. The files stay the record: see alreadyWritten. */
+/** A cache of what this process wrote, so a repeat check skips the file read. The files stay the record: see lookupRepair. */
 const written = new Set<string>();
 export const resetRepairMemory = (): void => written.clear();
 
 /**
- * Is an entry with this key and result already in either file? Read on every call, so a restart, a full cache or a check
+ * Is an entry with this key and result already in either file? A file that cannot be read gives "unknown", not "no",
+ * unless the other file has the entry. Read on every call, so a restart, a full cache or a check
  * that repeats (while a budget holds the story) does not give a second line. Once the older file rotates the entry away,
  * the same occurrence can be written again; the cap bounds how far back this goes.
  */
-function alreadyWritten(file: string, key: string, result: RepairResult): boolean {
+function lookupRepair(file: string, key: string, result: RepairResult): LogLookup {
+  let unreadable = false;
   for (const f of [olderRepairFile(file), file]) {
     let text: string;
     try {
       text = readFileSync(f, "utf8");
-    } catch {
-      continue; // a missing or unreadable file has no entries
+    } catch (e) {
+      // A missing file (or a path under a file) has no entries; any other failure means we cannot tell.
+      const code = typeof e === "object" && e !== null && "code" in e && typeof e.code === "string" ? e.code : undefined;
+      if (code !== "ENOENT" && code !== "ENOTDIR") unreadable = true;
+      continue;
     }
     for (const line of text.split("\n")) {
       if (!line.includes(`"key":"${key}"`)) continue;
       try {
         const e = JSON.parse(line) as RepairEntry;
-        if (e.key === key && e.result === result) return true;
+        if (e.key === key && e.result === result) return "yes";
       } catch {
         // a broken line is not an entry
       }
     }
   }
-  return false;
+  return unreadable ? "unknown" : "no";
 }
 
 /** The hash of a repair subject, as the repair log and the repair state store it. */
@@ -84,21 +89,32 @@ const hash = (s: string): string => createHash("sha256").update(s).digest("hex")
 /** True when this occurrence is in the log now, written earlier or just now. Never throws. */
 export function repairRecorded(r: RepairInput, o: RepairOptions = {}): boolean {
   try {
-    return alreadyWritten(o.file ?? repairFile(), hash(r.key), r.result);
+    return lookupRepair(o.file ?? repairFile(), hash(r.key), r.result) === "yes";
   } catch {
     return false;
   }
 }
 
-/** Writes one line. False when nothing was written (unknown name, repeated report, or the file cannot be written). Never throws. */
+/** Writes one line. False when nothing was written (unknown name, repeated report, a log that cannot be read, or a file that cannot be written). Never throws. */
 export function recordRepair(r: RepairInput, o: RepairOptions = {}): boolean {
   try {
     if (!isRepairName(r.repair) || (r.result !== "done" && r.result !== "failed")) return false;
     const file = o.file ?? repairFile();
     const key = hash(r.key);
     const seen = `${file}|${key}|${r.result}`;
-    if (written.has(seen) || alreadyWritten(file, key, r.result)) {
+    if (written.has(seen)) return false;
+    const found = lookupRepair(file, key, r.result);
+    if (found === "yes") {
       written.add(seen);
+      return false;
+    }
+    if (found === "unknown") {
+      // Nothing is written or counted: a line may already be there, and it is written at a later call once the log can be read.
+      try {
+        o.onError?.("the repair log could not be read: no line is written, so none is repeated");
+      } catch {
+        // the repair goes on
+      }
       return false;
     }
     const entry: RepairEntry = {

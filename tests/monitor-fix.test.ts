@@ -483,6 +483,49 @@ describe("did the fix work? (Monitor and Reporter)", () => {
     expect(rep().fixCommit).toBe(SHA);
   });
 
+  it("reads the older run of one story through the real scheduler while the newest stays unreadable, checks six hours apart (#1673)", async () => {
+    selfRepo = TARGET;
+    const runsDir = join(gh.tmp, "runs");
+    const written = new Date("2026-01-01T00:00:00Z");
+    const runJson = (id: string) => join(runsDir, id, "run.json");
+    const write = (id: string, text: string) => {
+      writeFileSync(runJson(id), text);
+      utimesSync(runJson(id), written, written);
+    };
+    // finishes "in the future" and was written long ago, like storyRun: only the fix-commit lookup reads it
+    const good = (id: string, commit: string, finished: number) => JSON.stringify({
+      runId: id, flow: "issue-gitflow", status: "succeeded", startedAt: iso(10_000 + finished - 1), finishedAt: iso(10_000 + finished), runDir: join(runsDir, id),
+      vars: { github_repo: TARGET, issue: "101" }, history: [{ id: "hotfix_done", type: "shell", visit: 1, ok: true, output: `MAIN: ${commit}` }],
+    });
+    const texts = { old: good("old", SHA, 1), new: good("new", OTHER_SHA, 2) };
+    for (const [id, text] of Object.entries(texts)) {
+      mkdirSync(join(runsDir, id), { recursive: true });
+      write(id, text);
+    }
+    const real = new Scheduler({ runsDir, config: () => ConfigSchema.parse({}) });
+    expect(real.briefs().map((b) => b.dirName).sort((a, b) => a.localeCompare(b))).toEqual(["new", "old"]);
+    write("new", "#".repeat(texts.new.length));
+    const load = vi.spyOn(FixRunReads.prototype, "load");
+    try {
+      monitor = newMonitor(at(0), real);
+      await closedStory();
+      for (const h of [7, 13, 19, 25, 31]) await check(h);
+      expect(load.mock.calls.map((c) => c[0])).toEqual(["new", "new", "new", "old"]);
+      expect(rep().fixCommit).toBe(SHA);
+      expect(rep().clockAt).toBeUndefined();
+      // persisted: a save and reload keeps it, and a restarted monitor reads no run for it again
+      saveFindings(loadFindings(file).findings, file);
+      expect(rep().fixCommit).toBe(SHA);
+      load.mockClear();
+      monitor = newMonitor(at(37), real);
+      await check(37);
+      expect(load.mock.calls).toEqual([]);
+      expect(rep().fixCommit).toBe(SHA);
+    } finally {
+      load.mockRestore();
+    }
+  });
+
   describe("fix commits of earlier stories that an older version dropped (#1616)", () => {
     const url = (n: number) => `https://github.com/${TARGET}/issues/${n}`;
     /** What an older version leaves: the current story is complete, the earlier ones have no commit. */

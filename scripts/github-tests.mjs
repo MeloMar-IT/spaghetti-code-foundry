@@ -8,6 +8,9 @@
 // In a flow that runs it without a test slot (test_slots 0), only the tests on this computer take a slot, so a run that
 // tests on GitHub waits for nobody. A flow that already holds a slot never asks for a second one.
 // Exit code: 0 the tests passed, 1 they failed.
+// A step that holds no sign-in (the release check) gets GitHub's answer from a trusted step and hands it over with
+// GITHUB_TESTS_RESULT, the path of github-tests.json (tools/github-ci.mjs). Then nothing is pushed: passed runs only the
+// tests GitHub cannot run, failed prints the report, and no answer (or another commit, or no readable file) runs `npm test`.
 // Env: FACTORY_TEST_REPORT_DIR (the times of all test files go to test-report.json there; GitHub's failures go to
 //      .test-reports/junit-github.xml in the work folder), GITHUB_TESTS=off (run here),
 //      GITHUB_TESTS_WAIT_SEC (longest wait for GitHub; 1800), GITHUB_TESTS_POLL_MS (30000).
@@ -222,14 +225,36 @@ export function inSlot(command, args, env) {
   };
 }
 
+/** The answer that was handed over for the commit that is checked out; undefined when none was handed over. */
+function givenAnswer(o) {
+  const file = o.env.GITHUB_TESTS_RESULT;
+  if (!file || o.env.GITHUB_TESTS === "off") return undefined;
+  try {
+    const r = JSON.parse(readFileSync(file, "utf8"));
+    if ((r.status === "passed" || r.status === "failed") && r.sha === call(o.run, "git", ["rev-parse", "HEAD"], o.env)) return r;
+  } catch {
+    /* no readable file or no commit: no answer */
+  }
+  return { status: "none" };
+}
+
 export async function main(o) {
   const local = (command, args, env = o.env) => {
-    const c = inSlot(command, args, env);
+    // The tests run here never see the answer: a test of this script would take it for its own.
+    const { GITHUB_TESTS_RESULT: _given, ...own } = env;
+    const c = inSlot(command, args, own);
     return o.run(c.command, c.args, { stdio: "inherit", env: c.env }).status === 0 ? 0 : 1;
   };
-  let failed;
+  const given = givenAnswer(o);
+  if (given?.status === "failed") {
+    say("failed on GitHub");
+    console.log(String(given.report ?? "").split("\n").slice(0, 150).join("\n"));
+    return 1;
+  }
+  let failed = [];
   try {
-    failed = await onGitHub(o);
+    if (given?.status === "none") throw new NoAnswer("no answer from GitHub");
+    if (!given) failed = await onGitHub(o);
   } catch (e) {
     if (!(e instanceof NoAnswer)) throw e;
     say(`${e.message}. Running all the tests on this computer.`);

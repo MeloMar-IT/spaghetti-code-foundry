@@ -80,6 +80,7 @@ const VAR_INFO = {
   sonar_fix_size: { label: "Findings per fix batch", help: "How many SonarQube findings the fix step gets at once, highest severity first. 1 to 50.", kind: "number", min: 1, max: 50 },
   sonar_learn_size: { label: "Learned SonarQube rules to keep", help: "The most lines the Foundry's section of learned SonarQube rules in CLAUDE.md (or AGENTS.md) holds. The rules fixed most often stay. 1 to 100.", kind: "number", min: 1, max: 100 },
   release_pr_waits: { label: "Release pull request retry waits (seconds)", help: "When GitHub fails for a moment while the release pull request is made, the step waits this long, then tries again; one wait per extra try, separated by spaces. Default: 120 180.", kind: "text" },
+  release_pr_sign_in: { label: "Release pull request sign-in", help: "Empty: the release pull request is opened with the repository's sign-in. Otherwise the name of a GitHub token the owner of the run stored with the credentials API; only this step uses it (user guide: \"Opening the release pull request with your own sign-in\").", kind: "text" },
   hotfix_prefix: { label: "Hotfix branch prefix", help: "Hotfix branches start with this text, followed by the issue.", kind: "text" },
   branch_prefix: { label: "Branch prefix", help: "The day's branch starts with this text, followed by the date.", kind: "text" },
   timezone: { label: "Time zone", help: "The time zone that decides which day a run belongs to, for example Europe/Berlin.", kind: "text" },
@@ -596,6 +597,11 @@ const CHECK_SKILLS = [
   'out=$(printf \'%s\\n\' "$out" | sed \'/^SKILL_REQUEST:/d\')',
 ].join("\n");
 
+// The one "**Security:** …" line of the plan comment, from the plan text and the canonical skill line (#1715).
+// Only for the comment: never on stdout (plan-carry and the risk parsing read that). It never fails the step.
+const SECURITY_SUMMARY =
+  'sec=$(printf \'%s\\n%s\\n\' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""';
+
 // Opus plans (xhigh), Codex checks the plan against the code, Opus revises in a fresh session;
 // unclear / non-code / too-big issues are sent back with questions. `post` is the step after a
 // READY plan. With `risk`, the plan (and Codex) also score how risky the change is (0-100).
@@ -701,6 +707,13 @@ const ASKED_LINES = [
   "     ASSUMED: <a choice you made yourself that the issue does not settle, for example a file location, a default value, who may see something>",
   "     Never mark a guess as ASKED. Write no ASSUMED line only when you assumed nothing.",
 ];
+// The plan names the story's security risks (#1715); tools/plan-security.mjs reads the section for the plan comment.
+const SECURITY_LINES = [
+  "  ## Security — the security risks of this story and how the plan handles each one. One list item per category",
+  "     that applies, starting with its name: `- untrusted input: …`, `- sign-in and permissions: …`,",
+  "     `- personal or secret data: …`, `- new dependencies: …`. When none applies, write the one line `none` instead.",
+  "     When the section lists a risk, request the `security` skill in the SKILL_REQUEST line if the catalogue offers it.",
+];
 // With `reviseAbove`, Opus revises the plan only when the plan's or Codex's risk score is above it
 // (default 75: the plans a person approves anyway; Codex scores risk higher than the planner does);
 // otherwise Codex's notes go straight to the coder (with the plan) — about 5 minutes saved.
@@ -802,6 +815,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "  ## Tests — the concrete test cases to add (unit/integration), including edge cases and failure paths.",
         "  ## Documentation — what goes in the changelog / user guide.",
         "  ## Risks & open points — what could go wrong, migrations, performance, security, compatibility.",
+        ...SECURITY_LINES,
         "  No new dependencies unless the issue asks for them. Be concrete; skip filler.",
         ...CITATION_LINES,
         ...CHECK_LINES,
@@ -839,6 +853,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "- Is the SKILL_REQUEST line valid JSON in the asked form, and is each requested skill justified by its evidence?",
         "- Is every choice the issue does not settle marked ASSUMED, and no guess marked ASKED?",
         "- Are the CHECK lines (or the NO_CHECKS reason) things a person can really try, taken from the acceptance criteria?",
+        "- Does the ## Security section name each security risk of the story (untrusted input, sign-in and permissions, personal or secret data, new dependencies) with how it is handled, or rightly say none? With a risk, does the plan request the security skill?",
         "Report only real problems, each with what is wrong and what the plan should say instead.",
         "If review checks given to you ask for a checklist with one answer per item, write it too, before your",
         "closing lines; its answers are not problems.",
@@ -882,6 +897,8 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
           "({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead."] : []),
         ...CITATION_LINES,
         "Keep the ## Asked and assumed section with its ASKED: and ASSUMED: lines, updated to the final plan.",
+        "Keep the ## Security section of the draft (its list items, or the line none), updated to the final plan:",
+        ...SECURITY_LINES,
         ...CHECK_LINES,
         "Keep the \"## Try it\" section of the draft (its CHECK lines, or the NO_CHECKS line), updated to the final plan.",
         ...AGENT_RULES,
@@ -1015,6 +1032,7 @@ write("issue-plan", {
       run: [
         PICK_PLAN,
         CHECK_SKILLS,
+        SECURITY_SUMMARY,
         'rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"',
         'reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by $rn)"',
         '[ -n "$notes" ] && reviewed=" (draft — the revision did not finish; $rn\'s review notes are below)"',
@@ -1023,6 +1041,7 @@ write("issue-plan", {
         // The last lines of the output (link, PLAN_COMMENT_SHA256, SKILL_REQUEST) are read by src/engine/plan-carry.ts.
         'body=$( { echo "$FACTORY_FIRST_START_CODING"; echo',
         '  echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo',
+        '  [ -n "$sec" ] && { echo "$sec"; echo; }',
         '  printf \'%s\\n\' "$out" | sed \'/^PLAN_STATUS:/d\'',
         '  echo; printf \'%s\\n\' "$skills"',
         '  if [ -n "$notes" ]; then echo; echo "## $rn review notes (not yet worked in)"; echo',
@@ -2014,6 +2033,7 @@ const STORY_DEVELOP = {};
       CHECK_SKILLS,
       'score() { printf \'%s\\n\' "$1" | sed -n \'s/^RISK_SCORE: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1; }',
       'p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")',
+      SECURITY_SUMMARY,
       'reason=$(printf \'%s\\n\' "$out" | sed -n \'s/^RISK_REASON: *//p\' | tail -1)',
       'if [ -z "$p" ]; then risk=100; reason="the plan has no risk score"; else risk=$p; fi',
       'rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"',
@@ -2034,6 +2054,7 @@ const STORY_DEVELOP = {};
       'if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi',
       '{ echo "$first"; echo',
       '  echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo',
+      '  [ -n "$sec" ] && { echo "$sec"; echo; }',
       '  [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }',
       '  printf \'%s\\n\' "$plan"',
       '  echo; printf \'%s\\n\' "$skills"',
@@ -2960,6 +2981,7 @@ const STORY_DEVELOP = {};
       '    esac',
       '  fi',
       '  echo "pushed $b"',
+      '  echo "pushed commit $(git rev-parse HEAD)"',
       'fi',
       '[ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0',
     ].join("\n"),
@@ -3346,7 +3368,8 @@ const STORY_DEVELOP = {};
       'else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi',
       LOCAL_YES,
       'if [ "$loc" = yes ]; then echo "kept $f in the run\'s folder"; exit 0; fi',
-      'git push -q origin "$f" && echo "pushed $f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }',
+      'git push -q origin "$f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }',
+      'echo "pushed $f"; echo "pushed commit $(git rev-parse HEAD)"',
     ].join("\n"),
     on_success: "merge_develop",
   };
@@ -3896,6 +3919,27 @@ const OPEN_RELEASE_PR = [
 const GH_REFUSED = "HTTP (40[134]|422)|rate limit";
 const GH_SHORT_FAILURE = "HTTP 5[0-9][0-9]|HTTP 499|Something went wrong while executing your query|Bad Gateway|Service Unavailable|Gateway Timeout|timeout|ECONNRESET|connection reset by peer|ETIMEDOUT|EAI_AGAIN|stream error|unexpected EOF";
 
+// The checked lookup of the open pull request develop → main (#1690). A failed lookup never counts as "none": it sets $pr to the
+// number (or empty when GitHub answered with an empty list). A short GitHub failure is tried again after each wait of
+// $FACTORY_VAR_RELEASE_PR_WAITS; a refusal, another failure, an answer that is not a JSON array, or a failure after the last wait
+// leaves the step with exit 1. Call it directly, never inside $(...), or the exit would end only the subshell.
+// (story pr-list itself already retries reads in src/github.ts: these are the shell attempts on top of that.)
+const RELEASE_PR_FIND = [
+  'release_pr_find() {',
+  '  lerr="{{run.dir}}/pr-list.err"; set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}',
+  '  while :; do',
+  '    if list=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" 2>"$lerr") \\',
+  '      && pr=$(printf \'%s\' "$list" | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{let a;try{a=JSON.parse(d)}catch{a=null}if(!Array.isArray(a)){console.error("the list of pull requests could not be read");process.exit(1)}const p=a.find((x)=>x&&x.headRefName===process.argv[1]&&x.state==="OPEN");process.stdout.write(p?String(p.number):"")})\' "$dev" 2>>"$lerr"); then return 0; fi',
+  '    pr=""; tail -n 3 "$lerr" >&2',
+  `    if grep -Eiq "${GH_REFUSED}" "$lerr" || ! grep -Eiq "${GH_SHORT_FAILURE}" "$lerr"; then`,
+  '      echo "the open release pull request could not be looked up (not a short GitHub failure, so not tried again). Its state is not known and an earlier create may have worked: look at the pull requests, then resume the run from release_pr."; exit 1',
+  '    fi',
+  '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the open release pull request could not be looked up, even after waiting and trying again. Its state is not known and an earlier create may have worked. Resume the run from release_pr when GitHub works again."; exit 1; fi',
+  '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
+  '  done',
+  '}',
+].join("\n");
+
 const RELEASE_PR_CREATE = [
   '  set -- ${FACTORY_VAR_RELEASE_PR_WAITS:-120 180}; err="{{run.dir}}/pr-open.err"',
   '  while :; do',
@@ -3910,9 +3954,50 @@ const RELEASE_PR_CREATE = [
   '    if [ "$#" -eq 0 ]; then echo "GitHub is failing: the release pull request could not be created, even after waiting and trying again. This is a GitHub outage, not a fault of the release. Resume the run from release_pr when GitHub works again."; exit 1; fi',
   '    echo "GitHub failed for a moment — trying again in $1 s"; sleep "$1"; shift',
   // the failed call may have made the pull request: never make a second one
-  OPEN_RELEASE_PR,
-  '    if [ -n "$pr" ]; then created=yes; echo "the pull request #$pr was created in spite of the failure"; break; fi',
+  '    release_pr_find',
+  '    if [ -n "$pr" ]; then',
+  // with the release sign-in (#1688) a pull request that turns up here counts only when its account made it
+  '      if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ]; then',
+  '        release_pr_author',
+  '        [ "$who" = mine ] || { echo "the release pull request #$pr by $author appeared while this one was being made, so it is not changed. Resume the run from release_pr."; exit 1; }',
+  '      fi',
+  '      created=yes; echo "the pull request #$pr was created in spite of the failure"; break',
+  '    fi',
   '  done',
+].join("\n");
+
+// The release sign-in (#1688, var release_pr_sign_in): who opened the pull request #$pr? Sets $me (the login of the token), $author
+// and $who: mine, bot or other. A login is printed only when it looks like one. Leaves the step with exit 1 when it cannot tell.
+const RELEASE_PR_AUTHOR = [
+  'me=""',
+  'release_pr_author() {',
+  '  if [ -z "$me" ]; then',
+  '    me=$(node "$FACTORY_TOOLS/story" login) && [ -n "$me" ] || { echo "the account of the release sign-in could not be read, so the release pull request #$pr is not changed. Resume the run from release_pr."; exit 1; }',
+  '  fi',
+  '  found=$(node "$FACTORY_TOOLS/story" pr-list --head "$dev" --base "$main" \\',
+  '    | node -e \'let d="";process.stdin.on("data",(c)=>(d+=c)).on("end",()=>{const [n,me]=process.argv.slice(1);const p=JSON.parse(d||"[]").find((x)=>String(x.number)===n);if(!p)process.exit(1);const a=p.author||{},l=String(a.login||"");const who=l.toLowerCase()===me.toLowerCase()?"mine":a.is_bot===true||l.startsWith("app/")||l.endsWith("[bot]")?"bot":"other";const ok=/^(?:app\\/)?[A-Za-z0-9][A-Za-z0-9-]{0,99}(?:\\[bot\\])?$/.test(l);process.stdout.write(who+" "+(ok?l:"(unknown)"))})\' "$pr" "$me") \\',
+  '    || { echo "the author of the release pull request #$pr could not be read, so it is not changed. Resume the run from release_pr."; exit 1; }',
+  '  who=${found%% *}; author=${found#* }',
+  '}',
+].join("\n");
+
+// An open release pull request found before the create, with the release sign-in set. A bot's (the App's) is closed first, so that a
+// failing close never piles up comments; $pr is then empty and a new one is made. Another person's is never touched.
+const RELEASE_PR_TAKE_OVER = [
+  'if [ -n "$FACTORY_VAR_RELEASE_PR_SIGN_IN" ] && [ -n "$pr" ]; then',
+  '  release_pr_author',
+  '  case "$who" in',
+  '    mine) ;;',
+  '    bot)',
+  '      node "$FACTORY_TOOLS/story" pr-close "$pr" >/dev/null || { echo "the release pull request #$pr by $author could not be closed, so no new one is made. Close it, or give the token of the release sign-in the right to, then resume the run from release_pr."; exit 1; }',
+  '      echo "closed the release pull request #$pr by $author; a new one is opened by $me"',
+  '      { echo "$FACTORY_FIRST_INFO"; echo',
+  '        echo "Closed by the Spaghetti Code Foundry: the release pull request is now opened by $me (setting release_pr_sign_in)."; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release-sign-in -->"; } \\',
+  '        | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null 2>&1 || echo "the comment on PR #$pr could not be posted"',
+  '      pr="" ;;',
+  '    *) echo "the release pull request #$pr was opened by $author, not by $me (the account of the release sign-in). It is not changed and no second one is made: close it, or empty release_pr_sign_in, then run the release again."; exit 1 ;;',
+  '  esac',
+  'fi',
 ].join("\n");
 
 // The pull request of a skill branch (#1484, #1498), in sonar_skill_pr and sonar_skill_pending. `skill_pr <branch> <body-file>` returns
@@ -4500,6 +4585,8 @@ write("release-daily", {
     "                                   no pull request is opened (an open one becomes a draft), the output and the PR say which check is red, one fix story per red commit → end",
     "                                   full tests (skipped when this exact code already passed them: reuse_test_results) + build on develop (limit verify_timeout_min, 180 min; the slot wait does not count)",
     "                                   (the tests never run without a test slot: none after 90 min → postponed to the next daily run → end)",
+    "                                   (github_tests: a trusted step sends the commit to GitHub first; a pass or a failure there counts and the",
+    "                                   full tests do not run here; scripts/github-tests.mjs as the test command still runs the macOS-only tests)",
     "                                   → slow tests (T4, slow_test_cmd) when set and all passed, within the same time limit; a failure blocks the release",
     "                                   → update rehearsal (rehearsal_cmd) when set and the checks passed; a failure stops the release (no pull request; an open one becomes a draft)",
     "                                   → SonarQube scan of develop (when on; never holds the release; the PR says when it was not scanned)",
@@ -4520,7 +4607,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes" },
   steps: [
     clone,
     SONAR_SKILL_PENDING,
@@ -4561,7 +4648,12 @@ write("release-daily", {
       id: "verify",
       type: "shell",      description: "Full tests and build on develop",
       timeout_sec: 90000, // the engine backstop: two slot waits of 6 h (tests, slow tests) + 12 h largest limit + 1 h; the real limit is verify_timeout_min
+      // The engine's trusted helper sends the commit to GitHub before this step; this step only reads the answer.
+      // Its text names GITHUB_TESTS_RESULT, so the helper also answers for a test command that names github-tests.
+      github_tests: true,
       run: [
+        // Set only below, from the answer file of this commit.
+        'unset GITHUB_TESTS_RESULT',
         // The full tests never run without a test slot (strict): the other test runs count them, and the load governor's
         // limit on test runs holds for them too. They wait up to 90 minutes; with no slot then, the check is postponed to the
         // next daily run. A wait that is set stays. The wait does not count against the time limit. test_slots 0 would skip
@@ -4602,9 +4694,30 @@ write("release-daily", {
         'fi',
         'marker="{{run.dir}}/tests.marker"; touch "$marker"; ok=yes',
         'timed=""; bnote=""; used=0; t0=$(date +%s)',
+        // gh_used: GitHub's answer counts for this commit (no record is written then). gh_local: the test command runs here.
+        'gh_used=""; gh_local=yes; gh_code=2; gh_out=""; gh_here=""',
         'if [ -n "$hit" ]; then echo "\\$ $cmd"; echo "not run again: this exact code already passed these tests ($hit)"',
         MARK_REUSED,
         'else',
+        // Tests on GitHub: only on a clean tree and with github_tests on, so a file left from earlier in the run does not count.
+        // Every line of the report is printed with a prefix, so none of them can route or be read by a later step. A long report
+        // shows the failed jobs (its start) and the end of the log.
+        '  if [ -n "$sha0" ]; then case "$FACTORY_VAR_GITHUB_TESTS" in [Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) ;; *)',
+        '    gh_raw=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}"); gh_code=$?',
+        '    case "$gh_code" in 0|1) gh_used=yes ;; *) gh_code=2 ;; esac',
+        '    if [ -n "$gh_raw" ]; then',
+        '      gh_out=$(printf \'%s\\n\' "$gh_raw" | sed \'s/^/  | /\')',
+        '      if [ "$(printf \'%s\\n\' "$gh_out" | wc -l)" -gt 40 ]; then gh_short=$(printf \'%s\\n\' "$gh_out" | head -n 8; echo "  | …"; printf \'%s\\n\' "$gh_out" | tail -n 30); else gh_short=$gh_out; fi',
+        '      printf \'%s\\n\' "$gh_short"',
+        '    fi',
+        // A command that uses GitHub itself gets the answer and does not push; after a pass it runs what GitHub cannot run.
+        '    case "$cmd" in',
+        '      *github-tests*) if [ "$gh_code" -eq 1 ]; then gh_local=""',
+        '        elif [ -f "{{run.dir}}/github-tests.json" ]; then export GITHUB_TESTS_RESULT="{{run.dir}}/github-tests.json"; [ "$gh_code" -ne 0 ] || echo "only the tests GitHub cannot run are run here"; fi ;;',
+        '      *) [ "$gh_code" -eq 2 ] || gh_local="" ;;',
+        '    esac ;;',
+        '  esac; fi',
+        '  if [ -n "$gh_local" ]; then',
         CHECK_TESTS,
         // Postponed: test-slot exited 75 and never started the tests (no started file). Nothing is recorded, no CHECKS: line
         // is printed and the route goes to the end. The wait is read from test-slot's own lines, not from the started file,
@@ -4618,8 +4731,13 @@ write("release-daily", {
         '    exit 0',
         '  fi',
         '  if [ -s "$started" ]; then n=$(sed -n \'s/^test-slot: got a slot after \\([0-9][0-9]*\\) s$/\\1/p\' "{{run.dir}}/tests.log" | head -n 1); echo "waited $(fmt "${n:-0}") for a test slot"; fi',
+        '  gh_here=$ok; unset GITHUB_TESTS_RESULT',
+        '  else envnote=""; printf \'%s\\n\' "$gh_out" > "{{run.dir}}/tests.log"; [ "$gh_code" -ne 1 ] || ok=no',
+        '  fi',
         'fi',
-        'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$tree" ] && [ -n "$cmd" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then record=yes; fi',
+        'clean=no; if [ -n "$tree" ] && st=$(git status --porcelain) && [ -z "$st" ] && after_tree=$(git rev-parse "HEAD^{tree}") && [ "$after_tree" = "$tree" ]; then clean=yes; fi',
+        // A record means "the full tests ran on this computer" (self-update relies on it): never after an answer of GitHub.
+        'record=no; if [ "$ok" = yes ] && { [ -z "$hit" ] || [ "$promote" = yes ]; } && [ -n "$cmd" ] && [ -z "$gh_used" ] && [ "$clean" = yes ]; then record=yes; fi',
         CHECK_BUILD,
         'if [ "$record" = yes ] && [ -z "$timed" ]; then',
         '  key=$(printf \'%s\\n%s\\n\' "$tree" "$cmd" | shasum -a 256 | cut -c1-64)',
@@ -4631,7 +4749,11 @@ write("release-daily", {
         '  fi',
         'fi',
         // Read before the slow tests run, so their reports are not counted as reports of the full tests.
-        '[ -n "$hit" ] || "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"',
+        'if [ -n "$hit" ]; then :',
+        'elif [ "$gh_code" -eq 1 ]; then { echo "FAILED on GitHub"; printf \'%s\\n\' "$gh_short"; } > "{{run.dir}}/tests.summary"',
+        'elif [ -n "$gh_used" ] && [ -z "$gh_local" ]; then echo "passed on GitHub — not run here" > "{{run.dir}}/tests.summary"',
+        'elif [ -n "$gh_used" ]; then { echo "passed on GitHub; run here: the tests GitHub cannot run"; if [ "$gh_here" = yes ]; then echo "PASSED"; else echo "FAILED"; fi; "$FACTORY_TOOLS/test-summary" "$marker"; } > "{{run.dir}}/tests.summary"',
+        'else "$FACTORY_TOOLS/test-summary" "$marker" > "{{run.dir}}/tests.summary"; fi',
         CHECK_SLOW,
         '{ echo "### Checks on $FACTORY_VAR_DEVELOP_BRANCH"; echo \'```\'; echo "\\$ $cmd"; if [ -n "$hit" ]; then echo "not run again: this exact code already passed these tests ($hit)"; else cat "{{run.dir}}/tests.summary"; fi',
         CHECK_BUILD_LINE,
@@ -4639,8 +4761,8 @@ write("release-daily", {
         "  echo '```'; " + CHECK_TIMED_LINE + '; } > "{{run.dir}}/checks.md"',
         'cat "{{run.dir}}/checks.md"',
         // TESTED: the commit that passed. Only when the tree was clean before the tests (and after them, or a reuse hit),
-        // HEAD did not move and nothing timed out.
-        'if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ]; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi',
+        // HEAD did not move and nothing timed out. The tests ran here (a record), passed before (a hit) or passed on GitHub.
+        'if [ "$ok" = yes ] && [ -z "$timed" ] && [ -n "$sha0" ] && { [ -n "$hit" ] || [ "$record" = yes ] || { [ -n "$gh_used" ] && [ "$clean" = yes ]; }; } && now=$(git rev-parse HEAD 2>/dev/null) && [ "$now" = "$sha0" ]; then echo "TESTED: $sha0"; fi',
         'echo "CHECKS: $ok"',
       ].join("\n"),
       routes: [{ if: "^POSTPONED:", goto: "end" }],
@@ -4764,19 +4886,29 @@ write("release-daily", {
         // A local project has no pull request: its release asks the owner instead (final_ask …).
         'case "$FACTORY_VAR_GITHUB_REPO" in local:*) echo "LOCAL"; exit 0;; esac',
         'dev="$FACTORY_VAR_DEVELOP_BRANCH"; main="$FACTORY_VAR_MAIN_BRANCH"; day=$(date +%Y-%m-%d)',
+        RELEASE_PR_FIND,
         'nums=$(git log --format="%s" "origin/$main..origin/$dev" | sed -nE "s/^(Merge|Resolve) #([0-9]+).*/\\2/p" | sort -un)',
-        '{ echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo',
+        // #1690: the text goes to a temporary file; (set -e) makes any failed write or insert fail the whole group
+        '( set -e; echo "Everything merged into \\`$dev\\` since the last release. Merge this to bring it to \\`$main\\`."; echo',
         SONAR_INSERT,
         '  echo "### Issues"',
         '  for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \\([A-Za-z ]*\\), tests passing\\..*/\\1/p" | head -1)',
         '    echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")${by:+ (reviewed by $by)}"; done',
-        '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->"; } > "{{run.dir}}/pr.md"',
+        '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?',
+        // not in the same && list as the group: set -e is ignored inside a list
+        '[ "$body_rc" -eq 0 ] \\',
+        '  && [ "$(tail -n 1 "{{run.dir}}/pr.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ] \\',
+        '  && mv -f "{{run.dir}}/pr.md.tmp" "{{run.dir}}/pr.md" \\',
+        '  || { rm -f "{{run.dir}}/pr.md.tmp" 2>/dev/null; echo "the text of the release pull request could not be written completely (is the disk full?), so nothing was changed on GitHub. Free some space, then resume the run from release_pr."; exit 1; }',
         'title="Release $day: $(for n in $nums; do printf \'#%s \' "$n"; done | sed \'s/ $//; s/ /, /g\')"',
         'if printf \'%s\\n\' "$FACTORY_OUT_VERIFY" | grep -q "^CHECKS: no"; then ok=no; first="$FACTORY_FIRST_DRAFT"; else ok=yes; first="$FACTORY_FIRST_MERGE_RELEASE"; fi',
         'held=no; if printf \'%s\\n\' "$FACTORY_OUT_SONAR_DRAFT" | grep -q "^SONAR HOLD: held"; then held=yes; first="$FACTORY_FIRST_DRAFT"; fi',
         'created=""; draft=""; if [ "$ok" = no ] || [ "$held" = yes ]; then draft=--draft; fi',
-        OPEN_RELEASE_PR,
-        'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null',
+        RELEASE_PR_AUTHOR,
+        'release_pr_find',
+        RELEASE_PR_TAKE_OVER,
+        'if [ -n "$pr" ]; then node "$FACTORY_TOOLS/story" pr-edit "$pr" --title "$title" <"{{run.dir}}/pr.md" >/dev/null \\',
+        '  || { echo "the release pull request #$pr could not be updated, so its title and text may be old. Nothing else was changed: resume the run from release_pr."; exit 1; }',
         'else',
         RELEASE_PR_CREATE,
         'fi',
@@ -4787,7 +4919,8 @@ write("release-daily", {
         '  echo "🤖 **Spaghetti Code Foundry daily release check** — $(date \'+%Y-%m-%d %H:%M\')"; echo; cat "{{run.dir}}/checks.md"; echo',
         SONAR_INSERT,
         '  if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; echo; fi; echo "<!-- claude-factory run=$FACTORY_RUN_ID daily -->"; } \\',
-        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null',
+        '  | node "$FACTORY_TOOLS/story" pr-comment "$pr" >/dev/null \\',
+        '  || { echo "the checks comment on the release pull request #$pr could not be posted, so the step stops before it hands the pull request on. Resume the run from release_pr."; exit 1; }',
         // ready or draft is decided by the handoff step, after the delivery contract is checked
         'echo "PR: $pr"; echo "TITLE: $title"',
         // a pull request created as a draft needs no switch to a draft later

@@ -3,7 +3,7 @@ import { validBranchName } from "../auth/repo-settings.js";
 import { getRepo } from "../auth/repos.js";
 import type { WatcherConfig } from "../config.js";
 import { GITHUB_LIMIT_RE, isTemporaryGitHubError } from "../errors.js";
-import { findOwnComment, gh } from "../github.js";
+import { findOwnComment, sessionRunner } from "../github.js";
 import { firstTagNotes, makeTagRelease, storyNotes } from "../release/tag-release.js";
 import { validCommit } from "../release/build-claims.js";
 import { storeFor } from "../stories/store.js";
@@ -114,11 +114,12 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     if (ms <= 0) throw new OutOfTime();
     return Math.min(ms, timeoutMs);
   };
-  const call = async (args: string[], input?: unknown): Promise<string> => {
-    const out = await gh(args, undefined, left(), input === undefined ? undefined : JSON.stringify(input));
+  const runGh = sessionRunner(left);
+  const tags = storeFor(repo).releases(async (args, input) => {
+    const out = await runGh(args, input);
     alive();
     return out;
-  };
+  });
   /** A read whose failure is reported as `what`. */
   const read = async <T>(what: string, fn: () => Promise<T>): Promise<T> => {
     try {
@@ -136,7 +137,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     if (type !== "tag" || !validCommit(sha)) return undefined;
     const known = readTagObject(repo, sha);
     if (known) return known;
-    const object = (JSON.parse(await call(["api", `repos/${repo}/git/tags/${sha}`])) as { object?: { sha?: unknown; type?: unknown } }).object;
+    const object = (JSON.parse(await tags.tagObject(sha)) as { object?: { sha?: unknown; type?: unknown } }).object;
     if (object?.type !== "commit" || !validCommit(object.sha)) return undefined;
     writeTagObject(repo, sha, object.sha);
     return object.sha;
@@ -164,9 +165,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
   };
 
   const listRefs = async (): Promise<Ref[]> => {
-    const prefix = releaseTagPrefix(pattern).split("/").map(encodeURIComponent).join("/");
-    const text = await read(`cannot list the tags of ${repo}`, () =>
-      call(["api", "--paginate", `repos/${repo}/git/matching-refs/tags/${prefix}`, "--jq", '.[] | "\\(.ref) \\(.object.type) \\(.object.sha)"']));
+    const text = await read(`cannot list the tags of ${repo}`, () => tags.tagRefs(releaseTagPrefix(pattern)));
     return text.split("\n").flatMap((line) => {
       const [ref, type, sha] = line.trim().split(" ");
       return ref?.startsWith("refs/tags/") && type && sha ? [{ name: ref.slice("refs/tags/".length), type, sha }] : [];
@@ -225,7 +224,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
       const rec = readTagRelease(repo, sha);
       if (!rec || rec.state !== "wait") return;
       const body = rec.first ? firstTagNotes(branch) : rec.pr ? storyNotes(rec.body ?? "", rec.pr) : "Tagged by the Spaghetti Code Foundry.";
-      const res = await makeTagRelease({ gh: (args) => gh(args, undefined, left()), repo, tag: rec.name, body, at: new Date(rec.at) });
+      const res = await makeTagRelease({ gh: sessionRunner(left), repo, tag: rec.name, body, at: new Date(rec.at) });
       alive();
       if (res.kind === "failed") left(); // a call that failed because the time ran out or the check was given up is not a failure of GitHub
       if (res.kind === "failed" && res.retry) return; // a passing error: the next check tries again
@@ -256,7 +255,7 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
     if (pending) {
       const there = await read(`cannot look for the tag ${pending.name} in ${repo}`, async () => {
         try {
-          const ref = (JSON.parse(await call(["api", `repos/${repo}/git/ref/tags/${pending.name}`])) as { object?: { sha?: string; type?: string } }).object;
+          const ref = (JSON.parse(await tags.tagRef(pending.name)) as { object?: { sha?: string; type?: string } }).object;
           return await commitOf(ref?.type ?? "", ref?.sha ?? "");
         } catch (e) {
           if (isNotFound(e)) return undefined;
@@ -304,9 +303,9 @@ export async function checkReleaseTags(o: ReleaseTagCheck): Promise<void> {
           const message = first
             ? `Release ${name}\n\nThe first release tag of this repository: the newest commit of ${branch} when the Foundry started tagging.`
             : `Release ${name}\n\n${item.pr ? `Merge of pull request #${item.pr}, tagged` : "Tagged"} by the Spaghetti Code Foundry.`;
-          const made = JSON.parse(await call(["api", `repos/${repo}/git/tags`, "-X", "POST", "--input", "-"], { tag: name, message, object: item.sha, type: "commit" })) as { sha?: unknown };
+          const made = JSON.parse(await tags.createTagObject({ tag: name, message, commit: item.sha })) as { sha?: unknown };
           if (!validCommit(made.sha)) throw new Error("GitHub gave no tag id");
-          await call(["api", `repos/${repo}/git/refs`, "-X", "POST", "--input", "-"], { ref: `refs/tags/${name}`, sha: made.sha });
+          await tags.createTagRef(name, made.sha);
           writeTagObject(repo, made.sha, item.sha);
           settle(item.sha, `tagged ${name}`);
           taken.add(name);

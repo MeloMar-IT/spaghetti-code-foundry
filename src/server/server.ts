@@ -14,14 +14,14 @@ import { readFindings } from "../monitor/findings.js";
 import { isImportPaused } from "../data/import-pause.js";
 import { ensureInstall, isOtherInstallPaused, isRetired, retiredState, retiredText } from "../data/install.js";
 import { otherInstallDetector } from "../queue/other-install.js";
-import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
+import { allRunsDirs, listRunsDirsAsync, loadRun, type RunSummary } from "../engine/state.js";
 import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
 import { TOKEN_MIN } from "../credentials/store.js";
 import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
-import { resolveCopilotTokenPending } from "../auth/copilot-token.js";
+import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
@@ -44,7 +44,9 @@ import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSessio
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
 import { adminRoutes } from "./api-admin.js";
+import { connectorRoutes } from "./api-connectors.js";
 import { mailRoutes } from "./api-mail.js";
+import { copilotTokenRoutes } from "./api-copilot-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
@@ -93,6 +95,7 @@ import { hasAdmin, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
+import { campaignRoutes } from "./api-campaigns.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
@@ -122,6 +125,7 @@ import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
+import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { userRoutes } from "./api-users.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
@@ -278,7 +282,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, campaignRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -435,7 +439,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     await probeSignIn(); // a warm-up start asks in begin()
   }
   opts.onStartStage?.("index");
-  const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
+  const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1", listDirs: listRunsDirsAsync });
   loaded.runIndex = runIndex;
   if (!warming) runIndex.start();
   else {
@@ -659,6 +663,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopProjectSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
+  let stopCopilotRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
   };
@@ -711,10 +716,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     kickDependencySweep = () => void dependencySweep.kick();
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
-    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, copilotPurgeKeeperLocked));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
-    resolveCopilotTokenPending(ctx.diagLog);
+    stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
@@ -1171,6 +1176,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopProjectSweep();
       stopSignInSweep();
       stopDependencySweep();
+      stopCopilotRecovery();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();

@@ -10,6 +10,7 @@ import { classifyFailure } from "../src/failure.js";
 import { parseFlow } from "../src/flow/load.js";
 import { repairsSince, resetRepairMemory } from "../src/monitor/repair-log.js";
 
+// test-budget: each case runs real git pushes and the real pre-push hook and scan against a bare remote; about 28 s alone, over the 20 s budget.
 // The real push_feature script with the real pre-push hook and scan, against a local bare remote. No server, no agent.
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const step = flow.steps.find((s) => s.id === "push_feature")!;
@@ -78,6 +79,7 @@ describe("push_feature and a blocked push", () => {
     const r = push();
     expect(r.code, r.out).toBe(0);
     expect(r.out).toContain("pushed feature/1-x");
+    expect(r.out).toContain(`pushed commit ${remoteHead()}`); // #1684
     expect(r.out).not.toContain(HOOK);
     expect(remoteHead()).toBe(git("rev-parse", "HEAD"));
     expect(git("show", `${remoteHead()}:tests/a.test.ts`)).toBe('"https://example.invalid/slack-webhook"');

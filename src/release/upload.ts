@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { releaseMarker, tagPattern, type Recipe } from "./recipe.js";
 import { compareCodeUnits } from "../code-unit-order.js";
+import { storeFor } from "../stories/store.js";
 
 /** Runs `gh` with these arguments and returns its output. Rejects when gh fails. */
 export type GhRunner = (args: string[]) => Promise<string>;
@@ -116,9 +117,6 @@ export function formatSize(bytes: number): string {
   return `${v.toFixed(1)} ${units[i]}`;
 }
 
-const LIST_JQ =
-  ".[] | {id, tag_name, draft, prerelease, created_at, html_url, upload_url, body, assets: [.assets[] | {id, name, size}]} | tojson";
-
 function toRelease(raw: unknown): GhRelease {
   const r = raw as Record<string, unknown>;
   if (!r || typeof r.id !== "number" || typeof r.tag_name !== "string") throw new UploadError("GitHub answered with a release this tool does not understand");
@@ -146,7 +144,7 @@ function parseJson(text: string, what: string): unknown {
 
 /** Every release of the repository (all pages), one JSON line each from `gh api --paginate --jq`. */
 export async function listReleases(gh: GhRunner, repo: string): Promise<GhRelease[]> {
-  const text = await gh(["api", "--paginate", `repos/${repo}/releases?per_page=100`, "--jq", LIST_JQ]);
+  const text = await storeFor(repo).releases(gh).list();
   return text
     .split("\n")
     .filter((l) => l.trim())
@@ -155,7 +153,7 @@ export async function listReleases(gh: GhRunner, repo: string): Promise<GhReleas
 
 /** One release by its ID. */
 export async function getRelease(gh: GhRunner, repo: string, id: number): Promise<GhRelease> {
-  return toRelease(parseJson(await gh(["api", `repos/${repo}/releases/${id}`]), `release ${id}`));
+  return toRelease(parseJson(await storeFor(repo).releases(gh).get(id), `release ${id}`));
 }
 
 export interface PrunePick { remove: GhRelease[]; kept: GhRelease[] }
@@ -194,6 +192,7 @@ export interface UploadResult {
 /** Upload the release files to the draft of the plan's tag (made if needed), then prune old drafts of this recipe. */
 export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   const { gh, repo, plan } = i;
+  const calls = storeFor(repo).releases(gh);
   const warnings: string[] = [];
   const warn = (w: string) => {
     warnings.push(w);
@@ -210,11 +209,7 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   let created = false;
   if (!same.length) {
     const notes = `Built from ${plan.sha.slice(0, 7)} by the Spaghetti Code Foundry.\n\n${releaseMarker(plan.recipe)}\n`;
-    const answer = await gh([
-      "api", "-X", "POST", `repos/${repo}/releases`,
-      "-f", `tag_name=${plan.tag}`, "-f", `target_commitish=${plan.sha}`, "-f", `name=${plan.tag}`, "-f", `body=${notes}`,
-      "-F", "draft=true", "-F", `prerelease=${plan.prerelease ? "true" : "false"}`,
-    ]);
+    const answer = await calls.create({ tag: plan.tag, commit: plan.sha, body: notes, prerelease: plan.prerelease });
     rel = toRelease(parseJson(answer, "the new release"));
     created = true;
   } else {
@@ -238,9 +233,9 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
       rel = { ...rel, assets: now.assets };
     }
     const old = rel.assets.find((a) => a.name.toLowerCase() === f.name.toLowerCase());
-    if (old) await gh(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${old.id}`]);
+    if (old) await calls.removeAsset(old.id);
     const answer = parseJson(
-      await gh(["api", "-X", "POST", `${uploadBase}?name=${encodeURIComponent(f.name)}`, "-H", "Content-Type: application/octet-stream", "--input", f.path]),
+      await calls.upload(uploadBase, f.name, f.path),
       `the upload of ${f.name}`,
     ) as { name?: unknown };
     if (answer.name !== f.name) throw new UploadError(`GitHub stored "${f.name}" as "${String(answer.name)}"; the upload is not complete`);
@@ -260,7 +255,7 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
         warn(`not deleting ${r.tag} (id ${r.id}): it changed since the list`);
         continue;
       }
-      await gh(["api", "-X", "DELETE", `repos/${repo}/releases/${r.id}`]);
+      await calls.remove(r.id);
       deleted.push(`${r.tag} (${r.id})`);
     } catch (e) {
       skipped.push({ tag: r.tag, id: r.id, why: (e as Error).message });

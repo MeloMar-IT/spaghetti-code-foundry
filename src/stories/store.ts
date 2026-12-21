@@ -20,6 +20,26 @@ export type GhCall = (args: string[], input?: string) => string;
 
 /** Runs one gh call for a caller that owns its process: its exact environment, sign-in and limits. The text goes on stdin. */
 export type GhRunner<R> = (args: string[], stdin: string) => Promise<R>;
+/** Runs one call of the platform CLI with the caller's own process settings (sign-in, time limit, stop). `input` goes on stdin; undefined for a read. Rejects when the call fails; the store passes the error on unchanged. */
+export type PlatformRunner = (args: string[], input?: string) => Promise<string>;
+/** Tags and releases of the repository, each call on the caller's runner. Reads return the platform's text unchanged. A release is always made as a draft. */
+export interface ReleaseCalls {
+  /** One JSON object per line. */
+  list(): Promise<string>;
+  get(id: number): Promise<string>;
+  /** The newest published release (not a draft, not a pre-release), as GitHub picks it. */
+  latest(): Promise<string>;
+  create(o: { tag: string; body: string; prerelease: boolean; commit?: string; latest?: "false" | "legacy" }): Promise<string>;
+  remove(id: number): Promise<string>;
+  removeAsset(id: number): Promise<string>;
+  upload(uploadUrl: string, name: string, file: string): Promise<string>;
+  tagObject(sha: string): Promise<string>;
+  /** "<ref> <type> <sha>" lines. */
+  tagRefs(prefix: string): Promise<string>;
+  tagRef(name: string): Promise<string>;
+  createTagObject(o: { tag: string; message: string; commit: string }): Promise<string>;
+  createTagRef(name: string, tagSha: string): Promise<string>;
+}
 /** A story as the synchronous part sees it. `state` is upper case. */
 export interface SyncStory { number: number; title: string; state: string; body: string }
 /** The synchronous view of the stories, bound to the runner of the caller (for tools that run gh themselves). */
@@ -127,6 +147,8 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
+  /** The login the store acts as (`gh api user`). */
+  stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
   stepCheckout(pr: ChangeId): Promise<number>;
   stepMerge(branch: string): Promise<number>;
@@ -136,7 +158,7 @@ export interface StoryStore {
   // change requests (pull requests)
   findChange(branch: string, timeoutMs?: number): Promise<ChangeRef | undefined>;
   changeState(pr: number, timeoutMs?: number): Promise<ChangeState>;
-  /** Is the branch `head` contained in `base`? */
+  /** Is `head` (a branch name or a commit SHA) contained in `base`? */
   branchMerged(base: string, head: string, timeoutMs?: number): Promise<BranchMergeState>;
   openChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<string>;
   openChangeWith<R>(o: { head: string; base: string; title: string; body: string; draft?: boolean }, run: GhRunner<R>): Promise<R>;
@@ -156,6 +178,24 @@ export interface StoryStore {
   sync(run: GhCall): SyncStories;
   /** Reads one page of the stories and of the pull requests with the caller's runner; one failing does not stop the other. */
   probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
+  // code platform: commits, CI, releases (the platform's text, unchanged; the caller parses it)
+  branchHead(branch: string, timeoutMs?: number): Promise<string>;
+  fileAt(path: string, commit: string, timeoutMs?: number): Promise<string>;
+  compareCommits(from: string, to: string, timeoutMs?: number): Promise<string>;
+  ciRuns(branch: string, timeoutMs?: number): Promise<string>;
+  ciJobs(runId: number, timeoutMs?: number): Promise<string>;
+  ciJobLog(jobId: number, timeoutMs?: number): Promise<string>;
+  /** The fields of one workflow run. */
+  ciRun(runId: number, timeoutMs?: number): Promise<string>;
+  /** The log of a whole workflow run (all its jobs). */
+  ciRunLog(runId: number, timeoutMs?: number): Promise<string>;
+  /** The newest completed run of a branch that failed (the caller still checks which one counts). */
+  ciLatestFailed(branch: string, timeoutMs?: number): Promise<string>;
+  ciWorkflowRuns(workflow: string, o: { page: number; perPage: number }, timeoutMs?: number): Promise<string>;
+  /** "admin", "maintain", "write", "read", … Rejects when the platform cannot tell. */
+  permission(login: string, timeoutMs?: number): Promise<string>;
+  /** Tags and releases on the caller's runner. */
+  releases(run: PlatformRunner): ReleaseCalls;
 }
 
 const stores = new Map<string, StoryStore>();
