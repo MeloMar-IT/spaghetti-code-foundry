@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { autonomyLowered, bugStoryFixFailed, bugStoryMade, conflictTreeRepair, dependencyCountedDone, developLoopRepair, digestRepairLines, hotfixMergeRepair, labelCorrected, olderRepairFile, recordRepair, repairFile, repairRecorded, repairsSince, resetRepairMemory, retryRepair, safeRestartRepair, serviceNotStarted, serviceStarted, unreadDependencyCountedDone, type RepairEntry, type RepairInput } from "../src/monitor/repair-log.js";
+import { repairStateFile } from "../src/monitor/repair-state.js";
 import { isRepairName, REPAIR_NAMES, REPAIRS, type RepairName } from "../src/monitor/repairs.js";
 
 // Unit tests of the repair log: a temporary folder, no server, no child process.
@@ -104,6 +105,45 @@ describe("recordRepair", () => {
     expect(repairRecorded(one, { file })).toBe(true);
     expect(recordRepair(one, { file })).toBe(false); // already there: recorded, nothing new
     expect(repairRecorded(one, { file })).toBe(true);
+  });
+
+  it("writes and counts nothing while the older file cannot be read, and does both once it can", () => {
+    const withSubject: RepairInput = { ...one, subject: "acme/app#12" };
+    mkdirSync(olderRepairFile(file));
+    const onError = vi.fn();
+    expect(recordRepair(withSubject, { file, onError })).toBe(false);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(repairStateFile(dir))).toBe(false);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("could not be read"));
+    expect(repairRecorded(withSubject, { file })).toBe(false);
+    rmSync(olderRepairFile(file), { recursive: true });
+    expect(recordRepair(withSubject, { file })).toBe(true);
+    expect(lines()).toHaveLength(1);
+    expect(existsSync(repairStateFile(dir))).toBe(true);
+    expect(recordRepair(withSubject, { file })).toBe(false);
+    expect(lines()).toHaveLength(1);
+  });
+
+  it.skipIf(process.getuid?.() === 0)("never repeats a line in a log that can be written but not read", () => {
+    expect(recordRepair(one, { file })).toBe(true);
+    resetRepairMemory(); // a restart
+    chmodSync(file, 0o200);
+    const onError = vi.fn();
+    expect(recordRepair(one, { file, onError })).toBe(false);
+    expect(repairRecorded(one, { file })).toBe(false);
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("could not be read"));
+    chmodSync(file, 0o600);
+    expect(lines()).toHaveLength(1);
+    expect(repairRecorded(one, { file })).toBe(true);
+  });
+
+  it("finds the line in a readable file even when the other one cannot be read", () => {
+    expect(recordRepair(one, { file })).toBe(true);
+    mkdirSync(olderRepairFile(file));
+    resetRepairMemory();
+    expect(repairRecorded(one, { file })).toBe(true);
+    expect(recordRepair(one, { file })).toBe(false);
+    expect(lines()).toHaveLength(1);
   });
 });
 

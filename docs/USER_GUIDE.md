@@ -12231,6 +12231,11 @@ log (the log rotates, and lost history must not look like a success). A repair o
 succeeds ends the count. A line that could not be counted there is counted at the next check. Repair log
 lines written before this change have no subject and are not counted.
 
+If the repair log exists but cannot be read (for example, it is not readable by the server), no line is
+written for that repair and nothing is counted, so a repair is never written twice. The error is reported.
+A repair that is kept in the monitor's outbox waits and is written once the log can be read. A missing log
+file still counts as empty.
+
 ### What a bug story looks like
 
 One GitHub issue with the labels `bug` and the build label of the repository's issue watcher.
