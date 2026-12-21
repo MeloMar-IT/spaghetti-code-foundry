@@ -358,8 +358,8 @@ const TEMPLATES: Record<string, Template> = {
     happened: "An agent of the Foundry was refused a tool in a repository, and the monitor saw it as a problem.",
     effect: "The steps may miss a tool they need and work around it, or fail; or their prompt asks for a tool they should not use.",
     expected: "A step has the tools it needs in `allowed_tools`, and its prompt does not ask for tools it may not use.",
-    reproduce: ["Open the Problems page and read which tool was refused, and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
-    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
+    reproduce: ["Open the Problems page and read which tool and which commands were refused (for `Bash` the evidence lists them, most refused first), and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
+    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/agents/shell-note.ts` (the note that tells a session which shell commands it may run)", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
   },
   "abnormal-output": {
     title: "A step writes far more output than usual, visit after visit",

@@ -4458,6 +4458,13 @@ Notes:
   still counts. Refusals of other tools always count. A step that is refused a command it needs but
   still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
   command (for example with `allow_commands`), not all of Bash.
+- The evidence of a repeated tool denial for `Bash` names the refused commands. The first line is
+  `tool Bash`; then up to 4 lines `command <name>: N refusals`, most refused first (ties by name). A
+  name is the program, and for `git`, `gh`, `npm`, `npx`, `pnpm` and `yarn` also the subcommand, so
+  `git rm --cached a` is `git rm` and `CI=1 npm test` is `VAR=… npm test`. A chain of up to 3 commands
+  is joined with ` + ` (`cd + npx tsc`). Paths and arguments never appear; a program that cannot be
+  named safely is `?`. The summary ends with `Most refused: …`. Use the names to allow exactly that
+  command, or to change the prompt. Only refusals that count (see above) are named.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. A visit that ran several full test suites is compared
   per full test run, so a batched merge with five suites is not slow only because it ran five. An agent
