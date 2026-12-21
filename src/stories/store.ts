@@ -138,7 +138,7 @@ export interface StoryStore {
   // change requests (pull requests)
   findChange(branch: string, timeoutMs?: number): Promise<ChangeRef | undefined>;
   changeState(pr: number, timeoutMs?: number): Promise<ChangeState>;
-  /** Is the branch `head` contained in `base`? */
+  /** Is `head` (a branch name or a commit SHA) contained in `base`? */
   branchMerged(base: string, head: string, timeoutMs?: number): Promise<BranchMergeState>;
   openChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<string>;
   openChangeWith<R>(o: { head: string; base: string; title: string; body: string; draft?: boolean }, run: GhRunner<R>): Promise<R>;

@@ -3106,6 +3106,7 @@ steps:
           esac
         fi
         echo "pushed $b"
+        echo "pushed commit $(git rev-parse HEAD)"
       fi
       [ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0
     routes:
@@ -3706,7 +3707,8 @@ steps:
       else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       if [ "$loc" = yes ]; then echo "kept $f in the run's folder"; exit 0; fi
-      git push -q origin "$f" && echo "pushed $f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }
+      git push -q origin "$f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }
+      echo "pushed $f"; echo "pushed commit $(git rev-parse HEAD)"
     on_success: merge_develop
   - id: risky_gate_develop
     on_failure: fail

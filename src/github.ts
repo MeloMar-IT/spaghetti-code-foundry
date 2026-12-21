@@ -536,7 +536,7 @@ export function compareState(json: unknown): "merged" | "not_merged" | "unknown"
 /** A branch name in an API path: its "/" stay, everything else that a URL reads ("#", "%", …) is encoded. */
 const refPath = (branch: string): string => branch.split("/").map(encodeURIComponent).join("/");
 
-/** Is the branch `head` contained in `base`? "gone" when GitHub says one of them does not exist. */
+/** Is `head` (a branch name or a commit SHA) contained in `base`? "gone" when GitHub says one of them does not exist. */
 export async function branchMerged(repo: string, base: string, head: string, timeoutMs?: number): Promise<"merged" | "not_merged" | "gone" | "unknown"> {
   try {
     return compareState(JSON.parse((await gh(["api", `repos/${repo}/compare/${refPath(base)}...${refPath(head)}?per_page=1`], undefined, timeoutMs)).trim()));

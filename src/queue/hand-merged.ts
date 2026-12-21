@@ -16,12 +16,15 @@ import { codeMerged } from "./overrule.js";
 export const HAND_MERGE_READS_PER_CHECK = 10;
 const MAX_ENTRIES = 5000;
 
-export type HandMergeSource = { kind: "pr"; pr: number } | { kind: "branch"; head: string; base: string };
+/** A branch source may carry `sha`, the commit the push sent: it is compared when the branch is deleted after the merge (#1684). */
+export type HandMergeSource = { kind: "pr"; pr: number } | { kind: "branch"; head: string; base: string; sha?: string };
 export type HandMergeState = "merged" | "not_merged" | "unknown";
 export interface HandMergeFound { runId: string; rev: string; source: HandMergeSource }
 
 /** Run statuses whose work can still wait for a person. */
 const OPEN_STATUSES: readonly string[] = ["failed", "stopped", "waiting", "cancelled"];
+const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const PUSHED_SHA = /^pushed commit ([0-9a-f]{40}|[0-9a-f]{64})$/;
 const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.-]{1,100})\/pull\/([1-9][0-9]{0,9})$/;
 
 type RunFacts = Pick<RunSummary, "status" | "outputs" | "history" | "parkedAt" | "vars" | "flowDef" | "state">;
@@ -72,7 +75,8 @@ export function handMergeSources(run: RunFacts, o: { repo: string; develop?: str
   const hotfix = linesOf(lastOk(history, ["push_feature"])).includes("HOTFIX: yes");
   const base = hotfix ? (run.vars?.main_branch ?? o.main) : (run.vars?.develop_branch ?? o.develop);
   const [h, b] = [head ?? "", (base ?? "").trim()];
-  if (validBranchName(h) && validBranchName(b) && h !== b) out.push({ kind: "branch", head: h, base: b });
+  const sha = head ? linesOf(pushedAt).map((l) => PUSHED_SHA.exec(l)?.[1]).filter(Boolean).at(-1) : undefined;
+  if (validBranchName(h) && validBranchName(b) && h !== b) out.push({ kind: "branch", head: h, base: b, ...(sha ? { sha } : {}) });
   return out;
 }
 
@@ -132,9 +136,9 @@ const RECORD_VERSION = 1;
 /** A source as the record holds it: a pull request number, or two valid branch names. Anything else is not evidence. */
 function isSource(s: unknown): s is HandMergeSource {
   if (!s || typeof s !== "object") return false;
-  const x = s as { kind?: unknown; pr?: unknown; head?: unknown; base?: unknown };
+  const x = s as { kind?: unknown; pr?: unknown; head?: unknown; base?: unknown; sha?: unknown };
   if (x.kind === "pr") return Number.isSafeInteger(x.pr) && (x.pr as number) >= 1;
-  if (x.kind === "branch") return validBranchName(x.head) && validBranchName(x.base);
+  if (x.kind === "branch") return validBranchName(x.head) && validBranchName(x.base) && (x.sha === undefined || (typeof x.sha === "string" && SHA.test(x.sha)));
   return false;
 }
 

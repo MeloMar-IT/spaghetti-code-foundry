@@ -275,6 +275,19 @@ case "$1 $2" in
     if [ -z "$FAKE_GH_MAIN_SHA" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '{"ref":"refs/heads/x","object":{"sha":"%s","type":"commit"}}\n' "$FAKE_GH_MAIN_SHA"; exit 0 ;;
   "api repos/"*"/compare/"*)
+    # $FAKE_GH_COMPARE_GIT=<bare repository>: the status comes from its history (identical, behind, ahead or diverged), and a
+    # head or base that the repository does not have (a deleted branch) is 404. Branch names are not percent-decoded here.
+    if [ -n "$FAKE_GH_COMPARE_GIT" ]; then
+      spec="${2##*/compare/}"; spec="${spec%%\?*}"; cbase="${spec%%...*}"; chead="${spec#*...}"
+      hs=$(git --git-dir="$FAKE_GH_COMPARE_GIT" rev-parse -q --verify "refs/heads/$chead^{commit}" 2>/dev/null || git --git-dir="$FAKE_GH_COMPARE_GIT" rev-parse -q --verify "$chead^{commit}" 2>/dev/null)
+      bs=$(git --git-dir="$FAKE_GH_COMPARE_GIT" rev-parse -q --verify "refs/heads/$cbase^{commit}" 2>/dev/null)
+      [ -n "$hs" ] && [ -n "$bs" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      if [ "$hs" = "$bs" ]; then st=identical
+      elif git --git-dir="$FAKE_GH_COMPARE_GIT" merge-base --is-ancestor "$hs" "$bs"; then st=behind
+      elif git --git-dir="$FAKE_GH_COMPARE_GIT" merge-base --is-ancestor "$bs" "$hs"; then st=ahead
+      else st=diverged; fi
+      printf '{"status":"%s"}\n' "$st"; exit 0
+    fi
     # Commits between two ids: $FAKE_GH_COMPARE (JSON) or an empty result.
     if [ -n "$FAKE_GH_COMPARE" ]; then printf '%s\n' "$FAKE_GH_COMPARE"; else echo '{"commits":[],"total_commits":0}'; fi; exit 0 ;;
   "api repos/"*"/contents/.factory/release-build.yaml?ref="*)

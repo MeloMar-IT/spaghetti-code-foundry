@@ -750,7 +750,7 @@ export class Watcher {
       const limit = Math.max(1, Math.min(HAND_MERGE_READ_MS, until - Date.now()));
       let state: string;
       try {
-        state = s.kind === "pr" ? await this.store.changeState(s.pr, limit) : await this.store.branchMerged(s.base, s.head, limit);
+        state = s.kind === "pr" ? await this.store.changeState(s.pr, limit) : await this.store.branchMerged(s.base, s.sha ?? s.head, limit); // the pushed commit when known: a deleted branch is still found (#1684)
       } catch (e) {
         alive();
         this.d.log(`[${this.cfg.id}] ! #${c.issue} hand merge check: ${errorLine((e as Error).message)}`);
