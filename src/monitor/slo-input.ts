@@ -29,7 +29,7 @@ const HOUR = 3_600_000;
 /** One finished visit of a step. `at` is when it ended (ms). */
 /** `durationMs` is the working time of the visit per full test run (`perRunWorkMs`; a failed visit, such as a hung rerun cut short by its limit, keeps its whole working time: without the wait for a test slot and overload pauses); `at` is the real end. */
 /** `agent` (model target) and `effort` are the values of the visit's try; absent on older runs and when no effort was set. */
-export interface StepVisit { flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number; agent?: string; effort?: string }
+export interface StepVisit { flow: string; step: string; type: StepRecord["type"]; repo?: string; at: number; durationMs?: number; tokensOut?: number; /** Model turns of the visit's final try (`agentTime.turns`); only with `tokensOut`; absent on older, failed, retried and non-Claude records. */ turns?: number; agent?: string; effort?: string }
 /** The refusals of one tool in one visit of a step (the larger of the run record and the evidence, never their sum). */
 export interface ToolDenial {
   tool: string;
@@ -242,9 +242,13 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     const started = stamp(rec.startedAt);
     const end = Number.isFinite(started) ? started + (dur ?? 0) : Number.NaN;
     const tokensOut = typeof rec.tokens?.output === "number" && Number.isFinite(rec.tokens.output) && rec.tokens.output >= 0 ? Math.round(rec.tokens.output) : undefined;
+    // run.json is not trusted: the turn count must be a safe integer of 1 or more.
+    const agentTime: unknown = rec.agentTime;
+    const rawTurns: unknown = isObject(agentTime) && "turns" in agentTime ? agentTime.turns : undefined;
+    const turns = typeof rawTurns === "number" && Number.isSafeInteger(rawTurns) && rawTurns >= 1 ? rawTurns : undefined;
     const agent = label(rec.agent, 200);
     const effort = label(rec.effort, 40);
-    if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(work !== undefined ? { durationMs: work } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(agent ? { agent } : {}), ...(effort ? { effort } : {}) });
+    if (Number.isFinite(end)) out.visits.push({ flow: out.flow, step: rec.id, type: rec.type as StepRecord["type"], ...(repo ? { repo } : {}), at: end, ...(work !== undefined ? { durationMs: work } : {}), ...(tokensOut !== undefined ? { tokensOut } : {}), ...(tokensOut !== undefined && turns !== undefined ? { turns } : {}), ...(agent ? { agent } : {}), ...(effort ? { effort } : {}) });
     // the same visit can be run again (a resume): the n-th record is the n-th start in the evidence
     // A record's id of a nested step already starts with its parent ("build/test"); evidence names it id "test", parent "build".
     const parent = typeof rec.parent === "string" && rec.parent ? rec.parent : undefined;
