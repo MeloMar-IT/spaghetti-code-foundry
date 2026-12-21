@@ -8201,6 +8201,14 @@ the code reviews and before `docs`. Where it goes next:
   `[changed]` (the behaviour the change adds or changes) or `[untouched]` (code the change did not touch).
 - Later rounds get the findings of the earlier rounds in their prompt. They only check that each one is fixed and that
   the fixes broke nothing. A new finding is allowed only when a fix caused it, and it is marked `[caused by fix]`.
+- Every finding has an id, `F1`, `F2`, and so on, shown in the ledger. A later round keeps the id of a finding it repeats,
+  when the line names it as `(F<n>)` or uses the same words. An id that the round does not know is ignored.
+- The coder answers a `[high]` finding it does not fix with one line, `DISAGREE F<n>: <reason>`. The next review reads
+  it, and the ledger shows the reason under "THE CODER DISAGREES WITH". If the reason is right, the review leaves the
+  finding out and it no longer blocks. If the review thinks the reason is wrong, it repeats the finding with
+  `[reason wrong]`; if it cannot tell, it repeats it with `[question]`. Both stay `[high]` and block. A finding the coder
+  neither fixes nor answers this way is reported again, as before. Nothing asks the owner yet: a disagreement that
+  keeps repeating still fails the run at `risky_round`.
 - Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
   finding, and a `[high]` one in untouched code, never blocks.
 - When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
