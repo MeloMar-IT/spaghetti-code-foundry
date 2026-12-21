@@ -658,12 +658,14 @@ function readOfSlot(slot: IndexSlot | undefined): IndexRead {
  * Like readIndexSlot, with fs/promises. Never throws. A write by this process that lands while the file is read wins
  * (the slot changed), and a missing file removes the slot only when nothing wrote it meanwhile.
  */
-export async function readIndexSlotAsync(runsDir: string, id: string): Promise<IndexRead> {
+export async function readIndexSlotAsync(runsDir: string, id: string, cancelled: () => boolean = () => false): Promise<IndexRead> {
   const file = runFile(join(runsDir, id));
   const before = store.get(file);
   try {
     const st = await stat(file);
     if (before && before.mtimeMs === st.mtimeMs && before.size === st.size) return readOfSlot(before);
+    // `cancelled` (an expired index pass, #1700): after the await nothing is added, replaced or removed in the store
+    if (cancelled()) return readOfSlot(store.get(file));
     const text = await readFile(file, "utf8");
     let entry: RunIndexEntry | undefined;
     try {
@@ -672,11 +674,11 @@ export async function readIndexSlotAsync(runsDir: string, id: string): Promise<I
       entry = undefined;
     }
     const now = store.get(file);
-    if (now !== before) return readOfSlot(now); // written (or removed) by this process while we read
+    if (now !== before || cancelled()) return readOfSlot(now); // written (or removed) by this process while we read
     return readOfSlot(setSlot(file, { runsDir, id, mtimeMs: st.mtimeMs, size: st.size, ...(entry ? { entry } : {}) }));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" && store.get(file) === before) dropIndexSlot(file);
+    if (code === "ENOENT" && store.get(file) === before && !cancelled()) dropIndexSlot(file);
     const slot = store.get(file);
     // ENOTDIR: a stray file in the runs folder, not a run
     if (slot !== before || code === "ENOENT" || code === "ENOTDIR") return readOfSlot(slot);
