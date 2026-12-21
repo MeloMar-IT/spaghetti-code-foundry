@@ -6,7 +6,7 @@ import { addRepo, setRepoSettings, setRepoWorkspace } from "../src/auth/repos.js
 import { authLockHeld, StoreError } from "../src/auth/store.js";
 import { CampaignInputError, selectByNames, type Campaign } from "../src/campaigns/model.js";
 import { campaignsDir, createCampaign, readCampaign } from "../src/campaigns/store.js";
-import { canSeeCampaign, createFor, deleteFor, editFor, getFor, guardedCampaigns, listFor, NO_CAMPAIGN } from "../src/server/api-campaigns.js";
+import { canSeeCampaign, createFor, deleteFor, editFor, getFor, guardedCampaigns, listFor, NO_CAMPAIGN, startFor } from "../src/server/api-campaigns.js";
 import { HttpError } from "../src/server/http.js";
 import { findRule } from "../src/server/permissions.js";
 import { checkServiceRepos, ownedRepoNames } from "../src/server/service-requests.js";
@@ -167,6 +167,61 @@ describe("editFor and deleteFor", () => {
     expect(deleteFor(ann, id)).toEqual({ deleted: id });
     expect((fails(() => deleteFor(ann, id)) as HttpError).status).toBe(404);
     expect(listFor(ann).campaigns).toEqual([]);
+  });
+});
+
+describe("startFor", () => {
+  // No watcher: every repository is not_watched, so no call to GitHub is made.
+  const deps = { watchers: [], asOwner: <T>(_o: string, _n: string, fn: () => Promise<T>) => fn(), stillOwned: () => true, timeoutMs: 1000 };
+  const failsAsync = async (p: Promise<unknown>): Promise<HttpError> => {
+    try {
+      await p;
+    } catch (e) {
+      if (e instanceof HttpError || e instanceof CampaignInputError) return e as HttpError;
+      throw e;
+    }
+    throw new Error("did not fail");
+  };
+  let id: string;
+  beforeEach(() => {
+    id = createFor(ann, body({ repos: ["acme/app", "acme/site"] })).id;
+  });
+  it("starts a draft as the owner: dry_run, dryRun 2 by default, every repository saved with its filing", async () => {
+    const c = await startFor(ann, id, {}, deps);
+    expect(c).toMatchObject({ state: "dry_run", dryRun: 2 });
+    expect(c.repos.map((r) => [r.filing, r.state])).toEqual([["not_watched", "not_watched"], ["not_watched", "not_watched"]]);
+    expect(c.repos[0]?.reason).toMatch(/no enabled issues watcher/);
+    expect(readCampaign(id)?.started).toMatch(/^\d{4}-/);
+  });
+  it("files only the first dryRun repositories", async () => {
+    const c = await startFor(ann, id, { dryRun: 1 }, deps);
+    expect(c.repos[0]?.filing).toBe("not_watched");
+    expect(c.repos[1]?.filing).toBeUndefined();
+  });
+  it("answers 404 for another account, and lets an admin start any campaign", async () => {
+    expect((await failsAsync(startFor(bob, id, {}, deps))).status).toBe(404);
+    expect((await startFor(admin, id, {}, deps)).state).toBe("dry_run");
+  });
+  it("answers 409 on a second start, and for edit and delete after it", async () => {
+    await startFor(ann, id, {}, deps);
+    const again = await failsAsync(startFor(ann, id, {}, deps));
+    expect([again.status, again.message]).toEqual([409, "this campaign was started already"]);
+    expect((fails(() => editFor(ann, id, { title: "x" })) as HttpError).status).toBe(409);
+    expect((fails(() => deleteFor(ann, id)) as HttpError).status).toBe(409);
+  });
+  it("answers 400 for a bad body, and leaves the draft alone", async () => {
+    for (const b of [{ dryRun: 0 }, { dryRun: 6 }, { dryRun: 1.5 }, { dryRun: "2" }, { other: 1 }]) {
+      await expect(startFor(ann, id, b, deps)).rejects.toBeInstanceOf(CampaignInputError);
+    }
+    expect(readCampaign(id)?.state).toBe("draft");
+  });
+  it("answers 400 when the text holds a Foundry marker", async () => {
+    const marked = createFor(ann, body({ text: "x <!-- claude-factory run=1 -->" })).id;
+    expect((await failsAsync(startFor(ann, marked, {}, deps))).status).toBe(400);
+    expect(readCampaign(marked)?.state).toBe("draft");
+  });
+  it("answers 404 for an unknown campaign", async () => {
+    expect((await failsAsync(startFor(ann, MISSING, {}, deps))).status).toBe(404);
   });
 });
 
