@@ -8320,7 +8320,7 @@ Not yet in the Foundry: an improve signal for a gate that blocks an automatic up
    risk: low
    ```
 
-   More fields: `detectors`, `connectors`, `tool_profile`, `provider`, `composable` (see [Complementary providers](#complementary-providers)). A `provider` block says that the skill needs a vendor: `provider: {name: acme, products: [{name: kafka, version: "3.7"}], tools: [kafka-admin]}`. `name` is a slug; at most 16 products and 16 tools. A skill without it is portable. The block is text only: it grants no connector, shell or network access. The catalogue and `scf skills` show it (see [Skill catalogue](#skill-catalogue)). The eleven built-in packages in `skills/` (`typescript`, `java`, `spring-boot`, `nodejs`, `rest-openapi`, `kafka`, `ibm-mq`, `cassandra`, `oracle`, `integration-testing`, `small-changes`) are examples; `spring-boot` shows a dependency (on `java`).
+   More fields: `detectors`, `connectors`, `tool_profile`, `provider`, `composable` (see [Complementary providers](#complementary-providers)). A `provider` block says that the skill needs a vendor: `provider: {name: acme, products: [{name: kafka, version: "3.7"}], tools: [kafka-admin]}`. `name` is a slug; at most 16 products and 16 tools. A skill without it is portable. The block is text only: it grants no connector, shell or network access. The catalogue and `scf skills` show it (see [Skill catalogue](#skill-catalogue)). The built-in packages in `skills/` (`typescript`, `java`, `spring-boot`, `nodejs`, `rest-openapi`, `kafka`, `ibm-mq`, `cassandra`, `oracle`, `integration-testing`, `small-changes`, `reliability-checklist`, `security`) are examples; `spring-boot` shows a dependency (on `java`).
 4. Optional: `REVIEW.md`, a few short checks for a reviewer, at most 8 KiB. The package needs the `reviewer` role or no roles.
 5. Versions are `MAJOR.MINOR.PATCH`. Any change to a pinned package needs a new version, or `pin --replace`.
 6. Pin it: run `scf skills`, check the package, copy the digest, then run `scf skills pin <id@version> <digest>`.
@@ -9871,6 +9871,23 @@ The built-in `reliability-checklist` skill gives a coder and a reviewer nine che
 - **It is an ordinary skill.** The checklist is added to the run's skill lock and to the plan review draft. It is only added when it fits the limits, and it never pushes out a skill the plan asked for. The administrator's `skills.selection.exclude`, `skills.catalogue.exclude` and the budgets still apply, and so does the `include` rule. If it cannot be added, the run goes on without it and the log says `skill lock: reliability-checklist not added to this risky story: <reason>`.
 - **Reviewers answer per item.** A reviewer step with the checklist writes one answer for each of the nine items: `covered by …` (the code or the test that handles it) or `not relevant because …`. The answers go in the reply, not in a file, since a reviewer step cannot write files. They are not problems: the reviewer still reports only real problems.
 - **Evaluation.** `evals/skill-gate/reliability/suite.yaml` has selection cases (which stories get the skill) and three reviews of past defects in `fixtures/ops-agent`: a health probe with a short timeout, an outbox record erased before it was reported, and a state file written in place. Each review runs as a reviewer scenario. A review passes when it has a `[high]` or `[medium]` finding that names the file, the line and the defect, answers all nine items, and changes no source file. Run it with `scf skills effect <source-id> reliability-checklist evals/skill-gate/reliability/suite.yaml`.
+
+### Security skill
+
+The built-in `security` skill (`skills/security/`) gives a planner and a coder rules that prevent the most common vulnerabilities before the code is written: input validation at the boundary, authentication and authorisation (checked on the server, denied by default), secrets, injection (shell, SQL and path, including separator-aware containment, symlinks and the check-then-use race) and unsafe deserialisation. It has a short section for TypeScript and Node.js and one for Java. A reviewer gets the security review checks in `skills/security/REVIEW.md`; a real problem is `[high]` when untrusted input reaches a shell, query, path or deserialiser, or when an authentication or permission check is missing.
+
+- **Requested, not automatic.** The planner asks for it with `SKILL_REQUEST` (`"id": "security"`), like any other skill. The catalogue shows it for TypeScript, Node.js and Java work: the signal is half the best language score of the repository (at most 30), so it ranks below a skill of the language itself. A plan that does not request it loads the same skills as before.
+- **Limits.** It is a low-risk skill with the same budgets as the others; the administrator's `skills.selection.exclude` and `skills.catalogue.exclude` still apply.
+- **Not a scanner.** The skill is text the agent follows. It does not run a scan and does not change the merge gates.
+
+#### Add the repository's own security rules
+
+A repository adds its own rules in the files its agents already read, not in a skill:
+
+1. Write the rules in the repository's `AGENTS.md` or `CLAUDE.md`, for example the approved sign-in method, the secret store and the paths that must never be built from input. The context bundle of an issue run holds both files, and a Claude or Codex session in the workspace reads them with the task.
+2. Keep the rules short and specific; they are not checked by the Foundry.
+
+A skill in the repository's own `skills/` folder is not used for this: repository skills are `unapproved`, never pinned and never selected by a `SKILL_REQUEST` (see [Skill lifecycle](#skill-lifecycle) and [Skill selection](#skill-selection)). To use a rule set as a skill, an administrator installs it as a skill of the data folder (see [Write a skill](#write-a-skill)) and pins it.
 
 ### Skill lock of a run
 
