@@ -7670,6 +7670,18 @@ log". If the key was removed with `DELETE /api/credentials/<id>`, generate a new
 
 If `repos.json` cannot be read, the calls answer "the repository list is not working; see the server log".
 
+**Signing settings of a repository (#1818).** An admin sets three things for a repository in the repository's
+settings dialog: **Signing key**, a select (with **None**) of the owner's SSH key credentials (`ssh-key`; only
+those are listed), **Require signed commits** (a checkbox; it needs a signing key), and **Allowed signers (one
+public key per line)**, a text area with at most 50 keys. A key line is accepted only when its type is one of
+`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`,
+`sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`, its base64 part is complete, and a comment after the key is dropped.
+The server refuses a signing key that is not an `ssh-key` credential of the repository's owner (400). The
+settings are kept in `repo-signing.json` in the data folder, beside `repos.json`, and removing the repository
+removes them. A save that stops half way is put right at the next start or read: signing stays on if either side
+had it on. A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for a person to look at.
+These settings have no effect yet: runs do not check signatures until a later release.
+
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
 flow that is not saved") and never in a folder of their choice (403 "only an admin can choose
