@@ -50,7 +50,7 @@ export const INBOX_FAMILIES: readonly string[] = ["changes", "refinement", "help
  * closed to service accounts (`services: none`). `POST skills/lifecycle` is not here: it returns a scan across all runs.
  */
 export const REPO_FREE: ReadonlySet<string> = new Set([
-  "GET governor", "GET busy", "POST busy", "DELETE busy", "GET providers", "POST providers/test", "POST onboarding/sign-in", "POST onboarding/test-call",
+  "GET governor", "GET connectors", "GET busy", "POST busy", "DELETE busy", "GET providers", "POST providers/test", "POST onboarding/sign-in", "POST onboarding/test-call",
   "GET starters", "POST starters/:id/project", "GET setup-check", "GET flows/:name", "PUT flows/:name", "DELETE flows/:name",
   "GET blocks", "PUT blocks/:id", "DELETE blocks/:id", "POST validate", "GET promotions", "POST promotions", "GET skills/lifecycle", "GET admin/components", "GET help/usage",
   "POST audit/service-line",

@@ -135,6 +135,13 @@ describe("against a running server", () => {
     expect((await w.scf(["plugins", "--help"])).out).toContain("scf plugins list");
   });
 
+  it("scf connectors lists by default, as a table or as JSON, and has help", async () => {
+    expect((await w.scf(["connectors"])).out).toBe("no connectors approved");
+    expect((await w.scf(["connectors", "list"])).out).toBe("no connectors approved");
+    expect((await w.scf(["connectors", "--json"])).json<{ connectors: unknown[] }>().connectors).toEqual([]);
+    expect((await w.scf(["connectors", "--help"])).out).toContain("scf connectors list");
+  });
+
   it("scf services lists by default, as a table or as JSON, and has help", async () => {
     expect((await w.scf(["services"])).out).toBe("no services configured");
     expect((await w.scf(["services", "list"])).out).toBe("no services configured");
