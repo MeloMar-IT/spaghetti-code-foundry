@@ -7709,10 +7709,11 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | Call | Admin | User | Data | What it does |
 |---|---|---|---|---|
 | `GET /api/info` | yes | no | admin | server settings and today's cost |
-| `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins` and `services` are not returned |
+| `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned |
+| `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
 | `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version and what each registered), and plugin problems; never their options |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
-| `PUT /api/config` | yes | no | secret | change the settings (not `plugins` or `services`: a body with either key is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
+| `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
 | `GET /api/settings` | yes | no | secret | the description of the settings (label, help, kind, range, default, when a change takes effect) and the start-up settings with their values; no secret |
 | `POST /api/settings/reset` | yes | no | secret | remove one described setting from `config.yaml` so it takes its default (a parent left empty goes too; comments above it stay). With an `X-Config-Version` header a stale version is refused with 409; the answer carries the new version and `removed`, and a `warning` when the folder flush failed; optional `?reason=`, kept with the backup of the change |
 | `GET /api/settings/backups` | yes | no | secret | the backups of settings changes, newest first (`limit`): who, when, why, the changed settings (never a secret) and whether each can be undone |
@@ -8198,6 +8199,40 @@ fails the run, with the work kept on the feature branch (the commit is not made,
 `push_develop` refuses a risky change with no approval, or with a repair waiting, and says to resume at
 `merge_develop`; `push_back` leaves develop behind when a repair is waiting. A project in which `risky_paths`
 or the config cannot be read fails the check (`cannot-check`) and publishes nothing.
+
+### Approved connectors
+
+Connectors are MCP servers that give an agent access to a company system. An admin approves them in one list, so a run can only ever use a connector from that list (#1738, part 1 of #1636). The list is set in `config.yaml` only; the Foundry shows it read-only.
+
+```yaml
+connectors:
+  - id: jira                       # a slug: lower case letters, digits, . _ -
+    title: Jira
+    transport:
+      type: http                   # or: type: stdio, command: npx, args: [-y, "@example/jira-mcp"]
+      url: https://jira.example.com/mcp
+    hosts: [jira.example.com]      # the hosts it reaches
+    tools:
+      - name: jira/search_issues   # always "<id>/<tool>", the form of MCP_TOOL in profiles
+        access: read               # read or write
+      - name: jira/create_issue
+        access: write
+    credential: jira-token         # optional: the name of a stored credential, never the secret
+```
+
+Rules, checked when the file loads:
+
+- `id` is unique and a slug. Every tool name starts with the connector's `id` and a `/`.
+- Each tool has a `name` and `access: read` or `access: write`. Any other value is refused.
+- A connector has at least one tool. Unknown keys are refused.
+- An `http` address is `https`, or plain `http` for this computer only. It has no user, password, `?` or `#`.
+- A file with a bad entry does not load, and the message names the connector, for example `(connector "jira")`.
+
+A config without `connectors` loads as before: the list is empty.
+
+To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
+
+Nothing is connected yet. No run uses a connector, so approving one does not change any run.
 
 ### Automatic skills
 
@@ -14093,6 +14128,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `context.max_classification` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
 | `context.consumers` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
 | `context.task_max_age_seconds` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `connectors.*.id` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.title` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.transport` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.hosts` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.tools` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.credential` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |

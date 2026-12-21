@@ -135,6 +135,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET info": no("info", 200),
   "GET config": no("config", 200),
   "GET plugins": no("plugins", 200),
+  "GET connectors": no("connectors", 200),
   "GET plugins/ui": { path: "plugins/ui", user: 200, admin: 200 },
   "PUT config": no("config", 400, { concurrency: 0 }),
   "GET settings": no("settings", 200),

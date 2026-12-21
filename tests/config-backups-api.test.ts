@@ -77,6 +77,22 @@ describe("settings backups over the API", () => {
     expect([again.status, again.error()]).toEqual([409, "this change was undone already"]);
   });
 
+  it("keeps the stored connectors on undo, and writes none when there are none (#1738)", async () => {
+    writeFileSync(CONFIG_PATH(), "concurrency: 1\n");
+    expect((await save({ concurrency: 2 })).status).toBe(200);
+    expect(yaml()).not.toContain("connectors");
+    expect((await undo((await list())[0]!.id)).status).toBe(200);
+    expect(yaml()).not.toContain("connectors");
+
+    const block = "connectors:\n  - id: jira\n    title: Jira\n    transport: { type: stdio, command: jira-mcp }\n    hosts: []\n    tools: [{ name: jira/a, access: read }]\n";
+    writeFileSync(CONFIG_PATH(), `concurrency: 1\n${block}`);
+    expect((await save({ concurrency: 2 })).status).toBe(200);
+    expect(yaml()).toContain("id: jira");
+    expect((await undo((await list())[0]!.id)).status).toBe(200);
+    expect(yaml()).toContain("id: jira");
+    expect((await config())).not.toHaveProperty("connectors");
+  });
+
   it("refuses a stale undo and an unknown id", async () => {
     await save({ concurrency: 3 });
     const first = (await list())[0]!;
