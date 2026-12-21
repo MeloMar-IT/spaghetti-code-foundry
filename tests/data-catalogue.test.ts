@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { CATALOGUE, CONTAINERS, couldMatchBelow, matchItem, patternsOf, UPGRADE_OF, type EntryType } from "../src/data/catalogue.js";
 import { unknownDataPaths } from "../src/data/inventory.js";
-import { VERBATIM_DIRS, VERBATIM_FILES } from "../src/home-migrate.js";
+import { homeMove } from "../src/data/home-move.js";
+import { isVerbatimFile, jsonFiles, VERBATIM_DIRS, VERBATIM_FILES } from "../src/home-migrate.js";
 import { saveFindings } from "../src/monitor/findings.js";
 import { checkDataFolders, madeByTest, notADataFolder, takeViolations } from "./setup-data-catalogue.js";
 
@@ -85,6 +86,27 @@ describe("the table", () => {
   it("knows everything the move of the data folder copies byte for byte", () => {
     for (const name of VERBATIM_FILES) expect(matchItem(name, "file")?.path, name).toBe(name);
     for (const name of VERBATIM_DIRS) expect(matchItem(name, "dir")?.path, name).toBe(name);
+  });
+
+  it("copies the kept-aside release hold records byte for byte too (#1674)", () => {
+    const names = ["sonar-hold.unresolved.json", "sonar-hold.unresolved.0f3a.json"];
+    for (const name of [...VERBATIM_FILES, ...names]) expect(isVerbatimFile(name), name).toBe(true);
+    for (const name of ["sonar-hold.json", "sonar-hold.pending.json", "runs/x/sonar-hold.unresolved.json", "sonar-hold.unresolved.txt"]) expect(isVerbatimFile(name), name).toBe(false);
+    expect(names.map((n) => matchItem(n, "file")?.path)).toEqual(["sonar-hold.unresolved.json", "sonar-hold.unresolved.*.json"]);
+
+    const root = temp();
+    try {
+      const from = join(root, "a");
+      const to = join(root, "b");
+      const text = JSON.stringify({ seen: [join(from, "x")] });
+      for (const n of [...names, "other.json"]) put(root, n, text);
+      expect(jsonFiles(root).map((p) => p.slice(root.length + 1))).toEqual(["other.json"]);
+      homeMove.run(root, { from, to });
+      expect(names.map((n) => readFileSync(join(root, n), "utf8"))).toEqual([text, text]);
+      expect(readFileSync(join(root, "other.json"), "utf8")).toBe(JSON.stringify({ seen: [join(to, "x")] }));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
