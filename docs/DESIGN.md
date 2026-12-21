@@ -197,6 +197,35 @@ another platform needs one store and nothing else in the server calls `gh` for r
   self-update, the skill catalogue and two permission checks in `src/turn-actions.ts` still call `gh`
   directly. Self-update and move-to-github belong to github.com and may stay.
 
+### Store contract and fake platform (#1728)
+
+Every `StoryStore` adapter is held to one behaviour by a shared contract suite, and tests run it
+without real services.
+
+- **The fake.** `FakeStore` (`tests/fixtures/fake-store.ts`, built on `FakePlatform` in
+  `tests/fixtures/fake-platform.ts`) is an in-memory store with issues, comments, labels, change
+  requests, checks, releases, tags and CI runs. `openChangeWith` records a change only after its runner
+  succeeds, so a runner that rejects leaves nothing behind. Its `sync()` lists and views change requests
+  with its own field list and rejects an unknown JSON field, as `gh` does.
+- **The suite.** `describeStoreContract(name, makeStore, { texts? })` (`tests/store-contract.ts`) runs the
+  story cases of `tests/story-store-contract.ts`, then the cases for states and labels, the status
+  comment and its two markers, `findChange`, `changeState` and `branchMerged` (also with a commit id as
+  the head), the not-found errors and the not-supported errors. `texts: false` skips the cases that need
+  the text steps. Each test gets a fresh subject from `makeStore`.
+- **A subject.** `makeStore` returns a `StoreSubject`: the `store`, the `login` its comments are written
+  under, and what the adapter can do. Give `branches` (a `BranchSeed` that makes branches and fast-forwards
+  them) when the store has change requests. Otherwise give `noChanges`, the exact error text every
+  change-request call must reject with. Give `noPlatform` when the store has no CI, commits, tags or
+  releases. A subject with neither `branches` nor `noChanges` fails with "give branches or noChanges".
+- **The adapters.** `tests/fake-store.test.ts` runs the suite on `FakeStore` and adds its own cases for
+  checks, CI, releases, tags, change requests and `sync`. `tests/github-store-contract.test.ts` runs it on
+  `GitHubStore` with the fake `gh`; the fake answers the contract only with `FAKE_GH_CONTRACT=1`, so the
+  other `gh` tests keep their answers. Branches come from a bare git repository. `tests/local-store.test.ts`
+  runs it on `LocalStore`. Its error texts are written out in full, so a changed text in `src/` fails.
+- **A new adapter.** Add a test file that calls `describeStoreContract` with a `makeStore` for the new
+  adapter, and fake its platform calls the way `tests/fixtures/fake-gh.sh` does. Each run should take a
+  few seconds; a longer file is split or moved to unit tests.
+
 ### The public package (#780)
 
 The package `@melomar-it/scf-core` has one public entry, `src/index.ts`, and `package.json`
