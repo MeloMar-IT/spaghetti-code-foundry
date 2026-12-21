@@ -3,6 +3,7 @@ import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "./evidence/schema.js"
 import { measureRun } from "./monitor/measures.js";
 import { evidenceFiles, MAX_EVIDENCE_BYTES, readEvidenceEvents, SETTLE_MS } from "./monitor/slo-input.js";
 import { compareCodeUnits } from "./code-unit-order.js";
+import { personWaits, sendBackRounds, type PersonWaits, type RoundCounts } from "./send-back-rounds.js";
 
 // What the outcome measures need to know about one run: a few small facts from its evidence, nothing else.
 // `outcomeFactsOf` is pure. `OutcomeFactsCache` reads evidence.jsonl (read-only, bounded, never through a link).
@@ -32,6 +33,10 @@ export interface OutcomeFacts {
   policies: string[];
   approvals: { decided: number; totalMs: number; maxMs: number };
   resumes: number;
+  /** Send-back rounds after the first build, by cause. Set only for a story run whose evidence was read whole. */
+  rounds?: RoundCounts;
+  /** Waits for a person. Set together with `rounds`. */
+  person?: PersonWaits;
 }
 
 const stamp = (t: unknown): number => (typeof t === "string" ? Date.parse(t) : Number.NaN);
@@ -45,6 +50,22 @@ function isBaseline(suite: string): boolean {
 
 function zeroFacts(runId: string, evidence: OutcomeFacts["evidence"]): OutcomeFacts {
   return { runId, evidence, pushed: false, delivered: false, policyBlocks: 0, observeDenies: 0, policyBadAt: [], linesSkipped: 0, models: [], policies: [], approvals: { decided: 0, totalMs: 0, maxMs: 0 }, resumes: 0 };
+}
+
+const END_EVENT_OF_STATUS: Readonly<Record<string, string>> = { succeeded: "run.completed", failed: "run.failed", cancelled: "run.cancelled" };
+const RUN_END_EVENTS: readonly string[] = ["run.completed", "run.failed", "run.cancelled", "run.stopped"];
+
+/** Whether the last run-end event of the stream is the one the final status of the run needs: a stream cut at a line end is not. */
+function endsAsRunDid(run: RunSummary, evs: readonly EvidenceEvent[]): boolean {
+  const want = END_EVENT_OF_STATUS[String(run?.status)];
+  const ends = evs.filter((e) => RUN_END_EVENTS.includes(e.type));
+  // The end of the final execution comes after the last resume: a stream cut right after a resume still has an earlier end.
+  const lastResume = evs.map((e) => e.type).lastIndexOf("run.resumed");
+  const lastEnd = evs.map((e) => RUN_END_EVENTS.includes(e.type)).lastIndexOf(true);
+  if (lastEnd < lastResume) return false;
+  // The run counts its resumes (`resumes`) as it writes a `run.resumed` event for each: a stream cut after an earlier end has fewer.
+  const recorded = typeof run.resumes === "number" && Number.isFinite(run.resumes) && run.resumes > 0 ? Math.round(run.resumes) : 0;
+  return want !== undefined && ends.at(-1)?.type === want && evs.filter((e) => e.type === "run.resumed").length === recorded;
 }
 
 /** The facts of one run from its run.json and its events. Pure; never throws (on an error it gives the zero facts). */
@@ -88,6 +109,15 @@ export function outcomeFactsOf(run: RunSummary, events: readonly EvidenceEvent[]
     const m = measureRun(run, evs);
     if (m.approvals) out.approvals = { decided: m.approvals.decided, totalMs: m.approvals.totalMs, maxMs: m.approvals.maxMs };
     out.resumes = m.resumes ?? 0;
+    // Damaged evidence (lines skipped, cut short) may have lost an approval or a resume: the run is left out, not counted as "no wait".
+    // A file cut at a line end has no skipped line and no marker, so the stream must also end the way the final run state says.
+    if (evs.length > 0 && out.linesSkipped === 0 && !evidence.incomplete && endsAsRunDid(run, evs)) {
+      const rounds = sendBackRounds(run, evs);
+      if (rounds) {
+        out.rounds = rounds;
+        out.person = personWaits(run, evs);
+      }
+    }
     return out;
   } catch {
     return { ...zeroFacts(out.runId, { ...evidence }), linesSkipped: out.linesSkipped };

@@ -2251,7 +2251,7 @@ the evidence and nothing depends on it.
     creation tokens from the `usage` of each assistant message). Claude steps only; Codex has none.
   - **Retries.** Tool times and context size are kept over all tries of an agent step, so a retry never hides an
     earlier, slower call or larger context.
-- **Outcomes (#617, part 1 of 4 of #157).** `src/outcomes.ts` holds `OUTCOME_DEFINITIONS`, the ten outcome measures, and
+- **Outcomes (#617, part 1 of 4 of #157).** `src/outcomes.ts` holds `OUTCOME_DEFINITIONS`, the twelve outcome measures, and
   `computeOutcomes(runs, facts, window)`, which is pure and never throws (on an error or a bad window every measure is
   `null`). `src/outcome-facts.ts` turns one run's events into small facts (`outcomeFactsOf`, pure). `OutcomeFactsCache`
   reads `evidence.jsonl` for them. Each definition has a decision sentence and the detector or setting it informs.

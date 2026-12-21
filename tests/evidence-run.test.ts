@@ -146,7 +146,8 @@ steps:
     expect(types(r).slice(n)).toEqual(["run.queued", "run.resumed", "step.started:ok", "step.approved:ok", "step.completed:ok", "step.started:b", "step.completed:b", "run.completed"]);
     const all = steps(r);
     expect(all.find((e) => e.type === "run.queued")).toMatchObject({ time: "2026-01-31T12:00:00.000Z" });
-    expect(all.find((e) => e.type === "run.resumed")).toMatchObject({ from: "ok", by: { kind: "user", id: USER } });
+    expect(all.find((e) => e.type === "run.resumed")).toMatchObject({ from: "ok", by: { kind: "user", id: USER }, healer: "owner" });
+    expect(r.resumes).toBe(all.filter((e) => e.type === "run.resumed").length); // the outcome measures check the stream against this count
     expect(all.find((e) => e.type === "step.approved")).toMatchObject({ step: { id: "ok", visit: 1, type: "approval" }, by: { kind: "user", id: USER } });
     expect(text(r)).not.toContain("sk-secret");
     expect(text(r)).not.toContain("someone");
@@ -181,7 +182,7 @@ steps:
     expect(r.status).toBe("succeeded");
     expect(text(r).startsWith(whole)).toBe(true);
     expect(types(r).slice(kept)).toEqual(["run.resumed", "step.started:check", "step.completed:check", "run.completed"]);
-    expect(steps(r)[kept]).toMatchObject({ from: "check", by: { kind: "system" } });
+    expect(steps(r)[kept]).toMatchObject({ from: "check", by: { kind: "system" }, healer: "rule" });
     expect(steps(r)[kept + 1]).toMatchObject({ step: { id: "check", visit: 1 } });
     inOrder(r);
     expect(readFileSync(join(r.runDir, "live.log"), "utf8").match(/evidence:/g)).toHaveLength(1);

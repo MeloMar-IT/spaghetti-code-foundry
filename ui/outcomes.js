@@ -47,6 +47,30 @@ export function adminOnlyText(n) {
   return n === 1 ? "1 measure to read with this is for admins only." : `${n} measures to read with this are for admins only.`;
 }
 
+/** A copy of ROUND_CAUSE_LABELS in src/send-back-rounds.ts (a test checks that they match); the order is the order of ties. */
+export const ROUND_CAUSE_LABELS = { review: "Review findings", tests: "Failing tests", replan: "Replan", baseline: "Baseline red", other: "Other" };
+
+/** The causes with more than 0 rounds, most first (ties in cause order), at most `max`: [{ cause, label, rounds }]. */
+export function topCauses(detail, max = 5) {
+  const src = detail && typeof detail === "object" ? detail : {};
+  return Object.entries(ROUND_CAUSE_LABELS)
+    .map(([cause, label], order) => ({ cause, label, rounds: src[cause], order }))
+    .filter((c) => typeof c.rounds === "number" && Number.isFinite(c.rounds) && c.rounds > 0)
+    .sort((a, b) => b.rounds - a.rounds || a.order - b.order)
+    .slice(0, Math.max(0, max))
+    .map(({ cause, label, rounds }) => ({ cause, label, rounds }));
+}
+
+/** The "Top causes" list of the rounds measure: unavailable when no run was counted, none when counted runs had no rounds. */
+export function topCausesBlock(measure, heading = "h4") {
+  const causes = topCauses(measure?.detail);
+  const counted = typeof measure?.counted === "number" && measure.counted > 0;
+  const body = causes.length
+    ? h("ol", {}, ...causes.map((c) => h("li", {}, `${c.label}: ${c.rounds} ${c.rounds === 1 ? "round" : "rounds"}`)))
+    : h("p", { class: "muted" }, counted ? "No rounds after the first in this window." : "No story runs with readable evidence in this window, so the causes are not known.");
+  return [h(heading, {}, "Top causes"), body];
+}
+
 /** One group as a table. `measuresById`: Map of id to { value, counted, excluded }. */
 export function outcomeTable(group, measuresById) {
   const rows = group.items.map((def) => {
@@ -124,10 +148,12 @@ export function outcomesSection({ load, note, repo, admin = true, embedded = fal
     const defs = admin ? all : all.filter((d) => d && !d.adminOnly && d.unit !== "usd");
     if (!defs.length) return mount(result, h("p", { class: "muted" }, "No outcome measures yet."));
     const byId = new Map((Array.isArray(data.measures) ? data.measures : []).filter((m) => m && m.id).map((m) => [m.id, m]));
-    mount(result, outcomeGroups(defs).flatMap((g) => [
+    const groups = outcomeGroups(defs).flatMap((g) => [
       h(heading, {}, g.title), outcomeTable(g, byId),
       g.hidden > 0 ? h("p", { class: "muted text-sm" }, adminOnlyText(g.hidden)) : null,
-    ]));
+    ]);
+    const causes = defs.some((d) => d.id === "rounds_after_first") ? topCausesBlock(byId.get("rounds_after_first"), heading) : [];
+    mount(result, [...groups, ...causes]);
   }
 
   function reload() {
