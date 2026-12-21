@@ -270,7 +270,10 @@ export const RULES: Rule[] = [
   r("GET", "admin/mail", "no", "the mail server (SMTP) settings, whether e-mail is on and whether a password is stored; never the password"),
   r("PUT", "admin/mail/password", "no", "store or replace the SMTP password in the Keychain or the secret file (`{ password }`); never shown again; audited"),
   r("DELETE", "admin/mail/password", "no", "remove the SMTP password; audited"),
-  r("POST", "admin/mail/test", "no", "send a test e-mail to your own address: `{ sent: true, to }` or `{ sent: false, error, unconfirmed? }`; 400 without a mail server or sender address, 409 while another test runs; audited"),
+  r("GET", "admin/copilot", "no", "whether a GitHub Copilot token is stored (`{ tokenSet }`); never the token"),
+  r("PUT", "admin/copilot/token", "no", "store or replace the GitHub Copilot token in the Keychain or the secret file (`{ token }`, 8 to 4096 characters, no spaces or control characters); never shown again; audited"),
+  r("DELETE", "admin/copilot/token", "no", "remove the GitHub Copilot token: `{ removed }`; audited"),
+  r("POST", "admin/mail/test", "no","send a test e-mail to your own address: `{ sent: true, to }` or `{ sent: false, error, unconfirmed? }`; 400 without a mail server or sender address, 409 while another test runs; audited"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
   r("POST", "admin/data/export-hold", "no", "start an export hold (`{ waitMinutes }`, 0 to 1440) or renew it (`{ id }`): no new run starts, and runs still active after the wait are stopped and resumed later; ends by itself after 10 minutes without renewal; 409 while a restart or a held start waits or another export holds; audited"),
@@ -354,7 +357,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/controller-suggestions",
+  "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/controller-suggestions",
 ];
 
 /** True when no scope may hold a rule with this path. */

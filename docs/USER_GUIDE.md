@@ -3977,7 +3977,10 @@ Agent steps run on one of three command-line agents:
   with `agent: copilot` or a `copilot` model spec.
 
 The **Coding agents** panel shows whether each is installed and logged in. For Copilot, "logged in" means
-that a token is stored.
+that a token is stored. Under the panel, the **GitHub Copilot token** card says "Token: stored" or "Token: not stored".
+An admin can store or replace the token there: type it in **New token** and choose **Save**; the field is cleared and the
+token is never shown again. **Remove** asks first, and Copilot steps then wait as signed out until a new token is stored.
+Without Copilot, the card only says "Token: not stored", with no error.
 
 **What the Copilot messages mean.**
 
@@ -7895,6 +7898,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/mail` | yes | no | secret | the mail server (SMTP) settings, whether e-mail is on and whether a password is stored; never the password |
 | `PUT /api/admin/mail/password` | yes | no | secret | store or replace the SMTP password in the Keychain or the secret file (`{ password }`); never shown again; audited |
 | `DELETE /api/admin/mail/password` | yes | no | secret | remove the SMTP password; audited |
+| `GET /api/admin/copilot` | yes | no | secret | whether a GitHub Copilot token is stored (`{ tokenSet }`); never the token |
+| `PUT /api/admin/copilot/token` | yes | no | secret | store or replace the GitHub Copilot token in the Keychain or the secret file (`{ token }`, 8 to 4096 characters, no spaces or control characters); never shown again; audited |
+| `DELETE /api/admin/copilot/token` | yes | no | secret | remove the GitHub Copilot token: `{ removed }`; audited |
 | `POST /api/admin/mail/test` | yes | no | secret | send a test e-mail to your own address: `{ sent: true, to }` or `{ sent: false, error, unconfirmed? }`; 400 without a mail server or sender address, 409 while another test runs; audited |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
@@ -10152,6 +10158,8 @@ scf auth clear-copilot-token   # removes the item
 ```
 
 Use a fine-grained GitHub token that has only the Copilot Requests permission. `set-copilot-token` takes no operand or option. The item is a generic password, service `spaghetti-code-foundry`, account `copilot-github-token`. The token must be 8 to 4096 characters with no spaces or control characters, and it is not trimmed. `scf auth status` shows `copilot token: stored` when one is set, and never the value. Each set and clear writes one audit line without the value. If the process stops during a change, the next server start (or the next set or clear) writes one `failed` line saying the outcome is not known, so check `scf auth status` for the real state. Only the Copilot process gets the token, as `COPILOT_GITHUB_TOKEN`. A `COPILOT_GITHUB_TOKEN` in the server's own environment is ignored: no step, Codex check or provider key gets it. A flow step chooses Copilot with `agent: copilot` (chapter 5, "Agents").
+
+**Setting the Copilot token in the web UI.** An admin can also store, replace or remove the token on the **Models** page, in the **GitHub Copilot token** card under **Coding agents**, with the same rules as the command. The answers are `GET /api/admin/copilot` (`{ tokenSet }`), `PUT /api/admin/copilot/token` (`{ token }`) and `DELETE /api/admin/copilot/token` (`{ removed }`). A token that is not valid gets 400 with the reason. If the secret store cannot be written, the answer is 500 with fixed words, and the card says whether the token was stored or removed or whether that is not known; in that last case, check the status and try again. Each change writes the audit line `copilot-token-set` or `copilot-token-clear`, without the value. The routes are for admins only.
 
 **When the AI sign-in is missing.** Claude steps need a token, or Claude Code's own login on this Mac (`claude /login`). When neither works, the Foundry does not fail the runs. AI jobs wait in the queue, shell-only flows still run, and **Your turn** shows one item for admins, **AI sign-in**: "The Foundry has no AI sign-in", with the two steps `claude setup-token`, then `scf auth set-token`. Every run that stopped on the sign-in is listed under that one item. A user's own waiting run says "waiting for the sign-in" and shows no steps; an admin must set the token. The sign-in is treated as missing only when no token and no key variable is set, and Claude Code's start check says it is signed out, or a step stopped on a sign-in error (`Failed to refresh OAuth token`, `can't save to the Keychain`, `OAuth token has expired`). An install that works with Claude Code's own login is not held. A sign-in error from a user's run stops only that run and does not hold the queue for everyone.
 
