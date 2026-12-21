@@ -1110,6 +1110,8 @@ steps:
       A security review of your change found the problems below. Fix every [high] and [medium] point;
       a [low] point may stay. For a point you disagree with, say why in one line.
       Never weaken a check, a validation or a test to make a finding go away. Keep the tests passing.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
 
       Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
