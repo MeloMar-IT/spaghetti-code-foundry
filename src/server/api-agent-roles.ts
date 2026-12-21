@@ -125,6 +125,10 @@ const nameOfSpec = (spec: string): string => {
     const model = parts.slice(2).join(":");
     return `${name}${model ? `: ${model}` : ""} (no command-line tool)`;
   }
+  if (parts[0] === "copilot") {
+    const model = parts.slice(1).join(":");
+    return model ? `GitHub Copilot: ${model}` : "GitHub Copilot";
+  }
   const codex = parts[0] === "codex";
   const rest = (codex ? parts.slice(1) : parts).join(":");
   if (spec === "sonnet") return "Claude Sonnet";
@@ -136,7 +140,7 @@ const nameOfSpec = (spec: string): string => {
 
 /** The specs the lists offer, each with its readiness. `keep` are current values that must stay listed (marked as set by hand). */
 export function roleChoices(config: Config, facts: ReadinessFacts, keep: readonly string[] = []): RoleChoice[] {
-  const specs = ["sonnet", "opus", "codex", ...apiChoiceSpecs(config)];
+  const specs = ["sonnet", "opus", "codex", "copilot", ...apiChoiceSpecs(config)];
   for (const p of facts.providers) {
     if (!p.ok || !p.models?.length) continue;
     for (const m of p.models.slice(0, MAX_LOCAL_MODELS)) {
