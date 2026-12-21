@@ -2475,12 +2475,20 @@ steps:
       Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the problems you find, all at
       once, each once. Do not keep a problem back for a later round.
       If the list is not empty, this is a later round: do not look for new problems. For each earlier [high] [changed] finding,
-      check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags. Add a new
+      check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags and its id
+      from the list, e.g. `[high] [changed] (F1) src/a.ts:12 problem, fix`. Add a new
       finding only when a fix of an earlier round caused it, and then write [caused by fix] after its tags. Leave out all other
       new findings, however real they look: the earlier rounds had their chance.
 
       Earlier findings (empty in round 1):
       {{steps.risky_round.output}}
+
+      The coder's answer to the last round (empty in round 1). A line `DISAGREE F<n>: <reason>` says the coder did not fix F<n>, and why:
+      - If the reason is right, leave F<n> out: it no longer blocks.
+      - If the reason is wrong, repeat F<n> with [reason wrong] after its tags, and say in one line why the reason does not hold.
+      - If you cannot tell, repeat F<n> with [question] after its tags, and the question. It stays [high] and blocks like any
+        [high] [changed] finding.
+      {{steps.address_reliability.output}}
 
       # Reliability review checks
 
@@ -2507,7 +2515,7 @@ steps:
 
       {{steps.pull_ticket.output}}
 
-      Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed, or a new one caused by a fix).
+      Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed and not rightly disputed, one marked [reason wrong] or [question], or a new one caused by a fix).
       A [medium] or [low] finding, and a [high] finding marked [untouched], never block: they go to a follow-up story, so list them
       (in round 1) but write VERDICT: APPROVE when no [high] [changed] finding is open.
       End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
@@ -2566,8 +2574,10 @@ steps:
     max_visits: 2
     prompt: |-
       A reliability review of your change found the problems below. Fix every [high] point of the changed behaviour (not the
-      ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,
-      explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the
+      ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. Each finding has an id
+      (F1, F2, …) in the list below. For a [high] point you do not fix because you disagree with it, write one line
+      `DISAGREE F<n>: <your reason>` (the id from the list, the reason on the same line). The next review round reads these lines;
+      a point you neither fix nor answer this way is reported again. Where a failure is covered only by fakes or not at all, add a test of the
       real chain. Keep tests passing; don't write docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
@@ -2591,6 +2601,10 @@ steps:
         the file that starts with `test-budget:` and gives the reason.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
+      The findings with their ids:
+      {{steps.risky_round.output}}
+
+      The review:
       {{steps.reliability_review.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
