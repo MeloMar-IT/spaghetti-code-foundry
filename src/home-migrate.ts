@@ -181,6 +181,12 @@ export function sameSnapshot(a: Map<string, string>, b: Map<string, string>): bo
 /** Top-level files the move copies byte for byte (they may hold text that looks like a path). */
 export const VERBATIM_FILES = ["users.json", "sessions.json", "credentials.json", "repos.json", "refinements.json", "app-repos.json", "help.json", "policy-break-glass.json", "autonomy.json"];
 
+/** True for a top-level file that is copied byte for byte: the account files and the kept-aside release hold records (`sonar-hold.unresolved.json`, `sonar-hold.unresolved.<id>.json`). */
+export function isVerbatimFile(name: string): boolean {
+  if (VERBATIM_FILES.includes(name) || name === "sonar-hold.unresolved.json") return true;
+  return name.startsWith("sonar-hold.unresolved.") && name.endsWith(".json") && !name.includes("/");
+}
+
 /** Top-level folders the move copies byte for byte. Must equal QUARANTINE_DIR in src/skills/import-stage.ts (a test ties them). */
 export const VERBATIM_DIRS = ["skill-quarantine"];
 
@@ -192,7 +198,7 @@ export function jsonFiles(root: string): string[] {
       const r = [...rel, e.name];
       if (e.isDirectory()) {
         if (!isWorkspace(r) && !(rel.length === 0 && VERBATIM_DIRS.includes(e.name))) walk(join(dir, e.name), r);
-      } else if (e.isFile() && e.name.endsWith(".json") && !(rel.length === 0 && VERBATIM_FILES.includes(e.name))) out.push(join(dir, e.name));
+      } else if (e.isFile() && e.name.endsWith(".json") && !(rel.length === 0 && isVerbatimFile(e.name))) out.push(join(dir, e.name));
     }
   };
   walk(root, []);

@@ -13,7 +13,7 @@ import { importPause } from "../../src/data/import-pause.js";
 import { readInstall } from "../../src/data/install.js";
 import { readRedoList } from "../../src/data/redo-list.js";
 import { DEFAULT_SELECTION, HISTORY_TYPES, type Keep, type Selection } from "../../src/data/selection.js";
-import { VERBATIM_FILES } from "../../src/home-migrate.js";
+import { isVerbatimFile } from "../../src/home-migrate.js";
 import { checkFixtureImport, fixtureNames } from "../data-bundle-fixtures.js";
 import { AGES, APP, dataSamples, INSTALL_ID, LOST, MAPPED, NOW, runName, RUN_ROOTS, writeSamples, type Sample } from "../data-samples.js";
 
@@ -205,7 +205,7 @@ describe("round trip", () => {
           whole[key] = (whole[key] as Rec[]).filter((r) => kept.some((k) => k.n === r.n));
           expect(JSON.parse(got), x.path).toEqual(whole);
         }
-      } else if (!x.path.includes("/") && x.path.endsWith(".json") && !VERBATIM_FILES.includes(x.path)) {
+      } else if (!x.path.includes("/") && x.path.endsWith(".json") && !isVerbatimFile(x.path)) {
         expect(got, x.path).toBe(moved(x.text));
       } else {
         expect(got, x.path).toBe(x.text);
