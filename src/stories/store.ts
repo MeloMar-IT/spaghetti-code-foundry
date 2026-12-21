@@ -32,6 +32,8 @@ export interface ReleaseCalls {
   create(o: { tag: string; body: string; prerelease: boolean; commit?: string; latest?: "false" | "legacy" }): Promise<string>;
   remove(id: number): Promise<string>;
   removeAsset(id: number): Promise<string>;
+  /** Replaces the notes (the body) of a draft release. */
+  updateNotes(id: number, body: string): Promise<string>;
   upload(uploadUrl: string, name: string, file: string): Promise<string>;
   tagObject(sha: string): Promise<string>;
   /** "<ref> <type> <sha>" lines. */

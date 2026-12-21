@@ -766,6 +766,7 @@ The flow `release-build` builds the release files of any repository on the Found
 | `timeout_minutes` | `60` | The time limit of each build, 1 to 480 minutes. |
 | `builds` | (required) | The list of builds, at least one. |
 | `assemble` | (none) | A command that runs after all builds. |
+| `sbom` | `auto` | The SBOM of the release: `auto`, `required` or `off`. See "SBOM and build provenance of a release". |
 
 `tag`, `prerelease` and `keep` are used by the upload, described below.
 
@@ -795,7 +796,9 @@ Each build has:
 - A build whose `artifacts` match no file fails.
 - The matching files go to `release/in/<name>/` in the run folder. Each build has its log in `release/logs/<name>.log`.
 - `assemble` runs after all builds. It reads `release/in` and writes its files to `release/out`. Without `assemble`, the collected files are copied to `release/out` as they are.
-- A `SHA256SUMS` file is added to `release/out` when there is none.
+- An SBOM, `sbom.cdx.json`, is added to `release/out` after the check for empty output, as set by the recipe's `sbom` key (see "SBOM and build provenance of a release").
+- A `SHA256SUMS` file is added to `release/out` when there is none. It lists the SBOM too, when the Foundry made one.
+- After the build, the server writes the build provenance into `release/out` (see "SBOM and build provenance of a release").
 - Stopping the run stops the running build and its whole process tree.
 
 **Environment of a build.** The `run` and `assemble` commands get a short environment, not the Foundry's: `PATH`, `HOME`, `LANG`, a fixed list of toolchain variables, and the five release variables below. The list of toolchain variables is `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `JAVA_HOME`, `GOPATH`, `GOROOT`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME`, `PYENV_ROOT`, `DEVELOPER_DIR`, `SDKROOT`, the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the lower-case forms; a proxy with a password in it is left out), and on Windows `SystemRoot`, `ComSpec`, `PATHEXT`, `WINDIR`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`.
@@ -937,6 +940,48 @@ Each draft is checked again just before it is deleted. A draft that changed sinc
 scf run release-build --repo owner/repo             # the default branch (main)
 scf run release-build --repo owner/repo --ref v2.4.0
 ```
+
+### SBOM and build provenance of a release
+
+A release built by `release-build` (see "Build release files on this machine") can carry three extra files. They are made on the Foundry machine, in the build's own folder, and uploaded with the other files:
+
+- `sbom.cdx.json`: the software bill of materials of the source tree, in CycloneDX JSON. It is made by `syft` (`syft dir:. -o cyclonedx-json=…`) in a fresh checkout of the built commit, with syft's update check off. The Foundry checks that the file is CycloneDX JSON before it is used.
+- `provenance.intoto.json`: the build provenance, an in-toto statement with the SLSA v1 provenance predicate. Its subjects are every file of the release, with the SHA-256 of the bytes that are uploaded (so `SHA256SUMS` counts as the rewritten text, with the release names). It names the repository, ref, tag, version and commit that were built, the run and the flow, and the start and finish times. It holds no paths and no text from the issue or the task.
+- `provenance.intoto.json.sig`: the SSH signature of `provenance.intoto.json`, made with the delivery signing key (`delivery.signing_key_path` in the settings) in the namespace `scf-release-provenance`. Only written when a key is set.
+
+**The SBOM and `syft`.** The recipe key `sbom` decides what happens:
+
+- `auto` (default): when `syft` is found, the SBOM is made. When it is not, the log says `sbom: skipped, syft is not installed on this machine …` and the release has no SBOM; the build goes on. A tool that fails, or a file that is not CycloneDX JSON, is skipped in the same way and logged.
+- `required`: the build step fails when `syft` is missing or the SBOM is not made.
+- `off`: no SBOM is made.
+
+`syft` is looked up on the `PATH` the build gets, which holds only absolute folders (see "Environment of a build"). To use another program, set `FACTORY_SBOM_BIN` to its absolute path. If the recipe's own files already include `sbom.cdx.json`, the build fails: the Foundry adds that file itself.
+
+**The provenance.** The server does the work, not the build commands:
+
+- After `resolve`, the commit is recorded in the run folder (`provenance/source.json`). Build commands cannot write that folder.
+- After `build`, the statement is written into `release/out`, after every file of the build has been read. Its signature is written too when a key is set. Both files are written to a temporary name, then renamed, and read back before the step goes on.
+- With no key set (`delivery.signing_key_path` not set), the statement is written unsigned. The log says `not signed: no delivery signing key is set`, and the release notes say the statement is not signed. Installs without a key keep working.
+- A key that is set but cannot be used fails the build step, and nothing is uploaded.
+- Any other provenance failure also fails the build step before upload, and the files it wrote are removed. Examples: the commit of the plan changed after it was resolved, `release/out` holds a link or a special file, a file has a name that is reserved, or reading the files takes more than 10 minutes.
+- A container run cannot be read by the server. Its build gets one line, `provenance: skipped, this run builds in a run container …`, and the release has no provenance. The build does not fail.
+- `release-daily` makes no SBOM and no provenance.
+
+When a draft is reused, its old SBOM and provenance files are replaced by this build's: a file this build does not make (for example the signature of an earlier signed build) is removed, and the release notes get one line that says whether the statement is signed. A new draft gets that line in its notes when it is made.
+
+**Check a release without the Foundry.** Download the files of the draft release into one folder, then run these in that folder. `ssh-keygen` and `jq` are needed; on Linux use `sha256sum -c` for `shasum -a 256 -c`.
+
+```sh
+scf delivery public-key > allowed_signers   # the trusted key as an allowed_signers line
+ssh-keygen -Y verify -f allowed_signers -I scf-delivery -n scf-release-provenance \
+  -s provenance.intoto.json.sig < provenance.intoto.json
+jq -r '.subject[] | "\(.digest.sha256)  \(.name)"' provenance.intoto.json | shasum -a 256 -c   # every file has the digest of its subject
+jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit' provenance.intoto.json
+git rev-parse "v1.2.3^{commit}"      # in a clone of the repository: must print the same commit
+jq '.bomFormat, .specVersion, (.components | length)' sbom.cdx.json
+```
+
+The first command checks the signature: `ssh-keygen` prints a line that starts with `Good "scf-release-provenance" signature` and exits 0 for a statement that was not changed; a changed statement fails. The `shasum` line checks every release file against the statement. Replace `v1.2.3` with the tag of the release. An unsigned statement has no `.sig` file to check.
 
 ### Review a whole repository
 
@@ -3260,6 +3305,8 @@ contract. The evidence (`evidence.jsonl`) must be whole, must not be marked `evi
 contract's `count` events must form the chain its evidence hash names. Events after the last contract's `count`
 may be added, and the result is still verified; a broken event after that count is a failure. A file that is
 not plain UTF-8 or ends in a line that is not complete is a failure.
+
+The build provenance of a release is signed with the same key and is checked the same way, with `ssh-keygen -Y verify`: see [SBOM and build provenance of a release](#sbom-and-build-provenance-of-a-release).
 
 A contract over a local-test run (its events have `localTest` on `run.created`) fails with the fault `local-test`,
 whether it is signed or not. No contract is written for such a run, so this only applies to a folder made before.
@@ -11628,6 +11675,7 @@ For the variables below, both names work; if both are set, `SCF_…` wins.
 | `FACTORY_DEVELOP_SETTLE_SEC` | — | Seconds `develop` must stay on one commit before a run that waited for it tries again (default `120`) |
 | `FACTORY_DEVELOP_QUIET_MAX_SEC` | — | The longest wait for a quiet moment in seconds (default `1800`, at most `2100`) |
 | `FACTORY_DEVELOP_QUIET_POLL_SEC` | — | Seconds between two checks while waiting for a quiet moment (default `15`) |
+| `FACTORY_SBOM_BIN` | — | The `syft` program that makes a release's SBOM: an absolute path to an executable file. When it is set, `syft` is not looked up on `PATH` (a wrong value means no tool). Unset, `syft` is found on the build's `PATH` |
 
 Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
 

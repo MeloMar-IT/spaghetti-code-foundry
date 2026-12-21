@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { addValidator } from "./validator.js";
+import { addSbom, SBOM_FILE } from "./sbom.js";
 import { buildEnv, deniedNames, findCommand, groupAlive, killTree, matchBuild, type Host } from "./host.js";
 import type { Build, CommitInfo, Recipe } from "./recipe.js";
 import { anyPidAlive, descendants, processTable, signalRows, type ProcRow } from "../steps/proc-tree.js";
@@ -303,12 +304,12 @@ export async function runRelease(o: ReleaseRun): Promise<boolean> {
   env.FACTORY_TEST_SLOT_STRICT = "1";
   const timeoutMs = plan.recipe.timeout_minutes * 60_000;
 
-  const inTree = async (name: string, cmd: string): Promise<{ ok: boolean; why: string; logFile: string }> => {
+  const inTree = async (name: string, cmd: string, extraEnv: Record<string, string> = {}): Promise<{ ok: boolean; why: string; logFile: string }> => {
     const dir = join(dirs.work, name);
     const logFile = join(dirs.logs, `${name}.log`);
     execFileSync("git", ["worktree", "add", "--detach", "-q", dir, plan.sha], { cwd: o.repoDir, stdio: "pipe" });
     try {
-      const r = await runCommand({ cmd, cwd: dir, env, testSlot: o.testSlot, slotsDir: o.slotsDir, timeoutMs, logFile, signal: o.signal, waitDir: o.waitDir });
+      const r = await runCommand({ cmd, cwd: dir, env: { ...env, ...extraEnv }, testSlot: o.testSlot, slotsDir: o.slotsDir, timeoutMs, logFile, signal: o.signal, waitDir: o.waitDir });
       if (r.aborted) return { ok: false, why: "cancelled", logFile };
       if (r.timedOut) return { ok: false, why: `timed out after ${plan.recipe.timeout_minutes} minutes`, logFile };
       if (r.code !== 0) return { ok: false, why: `exit code ${r.code}`, logFile };
@@ -374,6 +375,14 @@ export async function runRelease(o: ReleaseRun): Promise<boolean> {
   }
   const names = walk(dirs.out);
   if (!names.length) return fail("assemble", "no files in the output folder");
+  if (o.signal?.aborted) return fail("sbom", "cancelled");
+  try {
+    const s = await addSbom({ mode: plan.recipe.sbom ?? "auto", outDir: dirs.out, tmpFile: join(dirs.work, "_sbom.json"), env: o.env, run: (c, e) => inTree("_sbom", c, e), log });
+    if (s.kind === "failed") return fail("sbom", s.why, s.logFile);
+    if (s.kind === "written") names.push(SBOM_FILE);
+  } catch (e) {
+    return fail("sbom", (e as Error).message);
+  }
   try {
     const v = addValidator(dirs.out, o.validator);
     names.push(v.name, v.name + ".sha256");

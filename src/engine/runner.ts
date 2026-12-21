@@ -45,6 +45,7 @@ import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { explainFailure } from "../failure-explain.js";
 import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
+import { releaseProvenanceAfterStep } from "./release-provenance.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
@@ -1382,6 +1383,17 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const paths = await stepAfterPaths(engine);
     // looked at after the last wait before the record: the step may have run for hours
     if (engine.lost?.()) return lostResult();
+    // the build provenance of a release (#1723): the server records the commit after `resolve` and signs after `build`
+    if (top && res.ok) {
+      const prov = await releaseProvenanceAfterStep({
+        flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
+        vars: scope.ctx.vars, container: Boolean(engine.container), delivery: engine.deliverySettings?.() ?? config.delivery,
+        dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
+      });
+      if (prov.line) engine.log(prov.line);
+      if (prov.failure) res = { ...res, ok: false, error: prov.failure, output: `${res.output}\n${prov.failure}` };
+      if (engine.lost?.()) return lostResult();
+    }
     const retryKey = scope.prefix + step.id;
     const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     const failureRetries = shellFailureRetries();
