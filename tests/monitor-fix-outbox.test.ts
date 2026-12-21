@@ -155,6 +155,38 @@ describe("the unsent fix-failed events", () => {
     expect(repairs()).toHaveLength(1);
   });
 
+  it.skipIf(process.getuid?.() === 0)("does not repeat the repair line after a restart with a read failure of the repair log", () => {
+    queueFixFailures(counted(), file);
+    const before = readFileSync(file, "utf8");
+    deliver();
+    writeFileSync(file, before);
+    resetRepairMemory(); // a restart
+    chmodSync(repairFile, 0o200);
+    expect(deliver()).toEqual([]);
+    chmodSync(repairFile, 0o600);
+    expect(readOutbox(file)).toMatchObject([{ logged: true }]);
+    expect(readOutbox(file)[0]!.repaired).toBeUndefined();
+    expect(errors.some((m) => m.includes("repair log could not be read"))).toBe(true);
+    expect(lines(repairFile)).toHaveLength(1);
+    expect(deliver()).toEqual([]);
+    expect(readOutbox(file)).toEqual([]);
+    expect(lines(repairFile)).toHaveLength(1);
+    expect(logged()).toHaveLength(1);
+  });
+
+  it("waits while the older repair file is a folder, and writes once it can be read", () => {
+    mkdirSync(olderRepairFile(repairFile));
+    queueFixFailures(counted(), file);
+    deliver();
+    expect(readOutbox(file)).toMatchObject([{ logged: true }]);
+    expect(readOutbox(file)[0]!.repaired).toBeUndefined();
+    expect(lines(repairFile)).toEqual([]);
+    rmSync(olderRepairFile(repairFile), { recursive: true });
+    deliver();
+    expect(readOutbox(file)).toEqual([]);
+    expect(lines(repairFile)).toHaveLength(1);
+  });
+
   it("keeps the event while the repair log cannot be written, and does not repeat the log line after its file rotated twice", () => {
     queueFixFailures(counted(), file);
     deliver({ repairFile: unwritable("repairs.jsonl") });
