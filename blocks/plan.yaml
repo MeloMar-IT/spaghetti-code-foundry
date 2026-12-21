@@ -17,7 +17,11 @@ steps:
       Extra instructions: {{task}}
 
       If the ticket is clear enough, write a concise, concrete plan (files to touch,
-      approach, tests to add), then end with exactly this line:
+      approach, tests to add) with a "## Security" section: the security risks of the work and
+      how the plan handles each one, one list item per category that applies, starting with its
+      name (untrusted input, sign-in and permissions, personal or secret data, new dependencies),
+      or the one line "none". When the section lists a risk and a skill list offers a `security`
+      skill, request it. Then end with exactly this line:
       PLAN_STATUS: READY
 
       If critical information is missing, do not guess. List the specific questions
