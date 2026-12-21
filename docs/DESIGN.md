@@ -175,6 +175,28 @@ in `src/github.ts`; the store reuses them.
   the synchronous part use `withStoryLockSync()` (`story-lock.ts`), which blocks while it waits for the
   lock, so `sync` is for a tool process only. Both paths share one write body (`applyChange()`).
 
+### Code platform layer (#1726)
+
+The story store also covers the code platform's releases, tags, CI runs and permissions, so
+another platform needs one store and nothing else in the server calls `gh` for repository data.
+
+- **Methods.** `StoryStore` has the commit reads (`branchHead`, `fileAt`, `compareCommits`), the CI
+  reads (`ciRuns`, `ciJobs`, `ciJobLog`, `ciRun`, `ciRunLog`, `ciLatestFailed`, `ciWorkflowRuns`), the
+  caller's permission (`permission`) and `releases(run)`, which returns the tag and release calls on the
+  caller's `PlatformRunner`. Reads return the platform's text unchanged; the caller parses it. A release
+  is always created as a draft.
+- **Sessions stay with the caller.** The release calls that need the caller's own `gh` sign-in take its
+  runner; `sessionRunner` in `src/github.ts` turns a time limit that throws into a rejection. Errors from
+  the runner pass through unchanged.
+- **Inputs are checked first.** Branch names, SHAs, file paths, workflow names, upload URLs and tag names
+  are checked before the platform CLI runs. The tag check is loose, so names such as `rel+1/x` still work.
+- **Local projects.** `LocalStore` rejects every new call with "Releases, tags and CI runs are not
+  supported for a local project", except `permission()`, which returns `admin` because the owner of the
+  machine owns the project.
+- **Not moved yet.** Repository connection, move to github.com, the repository broker, the local watcher,
+  self-update, the skill catalogue and two permission checks in `src/turn-actions.ts` still call `gh`
+  directly. Self-update and move-to-github belong to github.com and may stay.
+
 ### The public package (#780)
 
 The package `@melomar-it/scf-core` has one public entry, `src/index.ts`, and `package.json`

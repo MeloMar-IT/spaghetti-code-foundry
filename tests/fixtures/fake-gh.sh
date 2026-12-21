@@ -334,6 +334,12 @@ case "$1 $2" in
   "api repos/"*"/actions/jobs/"[0-9]*"/logs")
     if [ -z "${FAKE_GH_JOB_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '%s\n' "$FAKE_GH_JOB_LOG"; exit 0 ;;
+  # "actions/runs/<id>/logs" (the log of a whole run) answers $FAKE_GH_RUN_LOG, else 404; "actions/runs/<id>" answers {"id": <id>, "conclusion": "failure"}.
+  "api repos/"*"/actions/runs/"[0-9]*"/logs")
+    if [ -z "${FAKE_GH_RUN_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    printf '%s\n' "$FAKE_GH_RUN_LOG"; exit 0 ;;
+  "api repos/"*"/actions/runs/"[0-9]*)
+    id=${2##*/actions/runs/}; printf '{"id":%s,"conclusion":"failure"}\n' "$id"; exit 0 ;;
 esac
 # Releases. State: $FAKE_GH_LOG.releases.json, a list of { id, tag_name, draft, prerelease, created_at, body, html_url, upload_url, name, target_commitish,
 # assets: [{ id, name, size, text? }] } (a test may write it first). Calls: "api --paginate repos/R/releases?per_page=100 --jq …" (one compact JSON line per
