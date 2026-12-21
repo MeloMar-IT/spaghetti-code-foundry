@@ -10,6 +10,9 @@
 # "repo create <owner/name|name> --private|--public" logs "--- repo create <owner/name> <flag>" and keeps the name in $FAKE_GH_LOG.repos (a bare name gets
 # $FAKE_GH_LOGIN, default foundry-owner); a name that is kept already, or $FAKE_GH_REPO_EXISTS=1, fails with "Name already exists".
 # "repo view <owner/name> --json name" succeeds for a kept name or with $FAKE_GH_REPO_EXISTS=1, else "Could not resolve to a Repository"; $FAKE_GH_VIEW_ERROR=1 fails it with HTTP 401.
+# $FAKE_GH_ISSUES_PER_REPO=1: the paged "api repos/R/issues?…&page=N" answer keeps only issues whose html_url starts with https://github.com/R/issues/,
+# so issues the POST made in other repositories are not shown. $FAKE_GH_PAGES_FULL=1: every such page answers exactly per_page items (filler issues
+# pad it). Without them nothing changes.
 # $FAKE_GH_LIST_LIMIT=<n>: "issue list" (not --search, not --state closed) returns at most the first n issues.
 # "host" when GH_CONFIG_DIR is unset (else the number of entries in that folder), and the arguments.
 # $FAKE_GH_CONTRACT=1 (the store contract, tests/store-contract.ts; with FAKE_GH_STORIES): a story that does not exist is not found ("issue
@@ -234,9 +237,12 @@ try{const by=process.env.FAKE_GH_ISSUES_BY_REPO?JSON.parse(process.env.FAKE_GH_I
 if(!Array.isArray(base))base=[];
 base=base.map(x=>({number:x.number,title:x.title,body:x.body,labels:x.labels||[],state:String(x.state||"open").toLowerCase(),state_reason:x.state_reason??(x.stateReason?String(x.stateReason).toLowerCase():null),closed_at:null,created_at:x.createdAt||"2026-01-01T00:00:00Z",html_url:"https://github.com/"+repo+"/issues/"+x.number}));
 const have=new Set(base.map(x=>x.number));l=[...base,...l.filter(x=>!have.has(x&&x.number))]}
+if(process.env.FAKE_GH_ISSUES_PER_REPO){const pre="https://github.com/"+a.slice(6).split("/").slice(0,2).join("/")+"/issues/";l=l.filter(x=>x&&typeof x.html_url==="string"&&x.html_url.startsWith(pre))}
 if(q.get("labels")){const w=q.get("labels").split(",");l=l.filter(x=>w.every(n=>(x&&Array.isArray(x.labels)?x.labels:[]).some(y=>(typeof y==="string"?y:y&&y.name)===n)))}
 if(q.get("state")==="open")l=l.filter(x=>x.state==="open");
-const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.number)||0)-((y&&y.number)||0)));const pp=Number(q.get("per_page")||30),p=Number(q.get("page"));console.log(JSON.stringify(l.slice((p-1)*pp,p*pp)))' "$FAKE_GH_LOG.issues.json" "$2"
+const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.number)||0)-((y&&y.number)||0)));const pp=Number(q.get("per_page")||30),p=Number(q.get("page"));let out=l.slice((p-1)*pp,p*pp);
+if(process.env.FAKE_GH_PAGES_FULL){let k=0;while(out.length<pp){k++;const n=900000+(p-1)*pp+k;out.push({number:n,title:"filler",body:"",labels:[],state:"open",state_reason:null,closed_at:null,created_at:"2026-01-01T00:00:00Z",html_url:"https://github.com/filler/filler/issues/"+n})}}
+console.log(JSON.stringify(out))' "$FAKE_GH_LOG.issues.json" "$2"
       exit 0 ;;
     esac
     if [ -n "$FAKE_GH_BUG_ISSUES" ]; then printf '%s\n' "$FAKE_GH_BUG_ISSUES"
