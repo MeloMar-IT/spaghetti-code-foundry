@@ -1,5 +1,6 @@
 import { rolesCard } from "./agent-roles.js";
 import { api, configVersion } from "./api.js";
+import { copilotTokenPanel } from "./copilot-token-panel.js";
 import { confirmDialog, fieldFor, glyph, h, markInvalid, mount, table as domTable, toast, unconfirmedWarning } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { pageHeader } from "./kit/product.js";
@@ -130,7 +131,8 @@ function agentsCard(agents) {
       h("td", { class: "muted" }, a.detail))), { label: "Coding agents", class: "compact" }),
     agents.find((a) => a.agent === "codex" && (!a.installed || a.loggedIn === false))
       ? h("p", { class: "muted flush" }, "To use ChatGPT: run ", h("code", {}, "npm i -g @openai/codex"), " then ", h("code", {}, "codex login"), " in a terminal, and reload this page.")
-      : null);
+      : null,
+    copilotTokenPanel());
 }
 
 function providersCard(cfg, providers, reload, problem, form) {
