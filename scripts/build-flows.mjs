@@ -2961,6 +2961,7 @@ const STORY_DEVELOP = {};
       '    esac',
       '  fi',
       '  echo "pushed $b"',
+      '  echo "pushed commit $(git rev-parse HEAD)"',
       'fi',
       '[ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0',
     ].join("\n"),
@@ -3347,7 +3348,8 @@ const STORY_DEVELOP = {};
       'else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging into develop" && git log --oneline -1 || exit 1; fi',
       LOCAL_YES,
       'if [ "$loc" = yes ]; then echo "kept $f in the run\'s folder"; exit 0; fi',
-      'git push -q origin "$f" && echo "pushed $f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }',
+      'git push -q origin "$f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }',
+      'echo "pushed $f"; echo "pushed commit $(git rev-parse HEAD)"',
     ].join("\n"),
     on_success: "merge_develop",
   };

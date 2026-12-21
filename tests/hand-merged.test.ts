@@ -11,6 +11,8 @@ type Facts = Parameters<typeof handMergeRevision>[0];
 const push = (output: string, ok = true) => ({ id: "push_feature", ok, output });
 const facts = (over: Record<string, unknown> = {}) => ({ status: "failed", outputs: {}, history: [], vars: {}, finishedAt: "2026-01-01T00:00:00Z", ...over }) as never as Facts;
 const o = { repo: "acme/app", develop: "develop", main: "main" };
+const SHA40 = "a".repeat(40);
+const SHA64 = "c".repeat(64);
 const url = "https://github.com/acme/app/pull/12";
 const pr: HandMergeSource = { kind: "pr", pr: 12 };
 const branch = (head: string, base = "develop"): HandMergeSource => ({ kind: "branch", head, base });
@@ -20,6 +22,19 @@ describe("what to read for a run (#1679)", () => {
     expect(handMergeSources(facts({ outputs: { pull_request: url } }), o)).toEqual([pr]);
     expect(handMergeSources(facts({ outputs: { pull_request: "https://github.com/Acme/App/pull/12" } }), o)).toEqual([pr]);
     expect(handMergeSources(facts({ outputs: { pull_request: url }, history: [push("pushed feature/4-x")] }), o)).toEqual([pr, branch("feature/4-x")]);
+  });
+
+  it("takes the pushed commit of the same record as the branch (#1684)", () => {
+    const withSha = (sha: string): HandMergeSource => ({ ...branch("feature/4-x"), sha });
+    expect(handMergeSources(facts({ history: [push(`pushed feature/4-x\npushed commit ${SHA40}`)] }), o)).toEqual([withSha(SHA40)]);
+    expect(handMergeSources(facts({ history: [push(`pushed feature/4-x\npushed commit ${SHA64}`)] }), o)).toEqual([withSha(SHA64)]);
+    for (const bad of ["XYZ", "a".repeat(39), "A".repeat(40)]) {
+      expect(handMergeSources(facts({ history: [push(`pushed feature/4-x\npushed commit ${bad}`)] }), o)).toEqual([branch("feature/4-x")]);
+    }
+    const fix = { id: "commit_develop_fix", ok: true, output: `pushed feature/4-x\npushed commit ${"b".repeat(40)}` };
+    const flowDef = { steps: [{ id: "push_feature" }, { id: "merge_develop" }, { id: "test_develop" }, { id: "commit_develop_fix" }] };
+    const history = [push(`pushed feature/4-x\npushed commit ${SHA40}`), fix];
+    expect(handMergeSources(facts({ history, flowDef }), o)).toEqual([withSha("b".repeat(40))]);
   });
 
   it("ignores a pull request of another repository and a bad URL", () => {
@@ -191,6 +206,19 @@ describe("the record of hand merges", () => {
     expect(new HandMergeRecord(file, () => {}).get("acme/app", "r3", "a")).toBeUndefined();
   });
 
+  it("keeps the pushed commit across a restart, and ignores a bad one (#1684)", () => {
+    const file = join(dir, "sha.json");
+    const withSha: HandMergeSource = { kind: "branch", head: "feature/4-x", base: "develop", sha: SHA40 };
+    new HandMergeRecord(file, () => {}).set("acme/app", { runId: "r1", rev: "a", source: withSha });
+    expect(new HandMergeRecord(file, () => {}).get("acme/app", "r1", "a")).toEqual(withSha);
+    writeFileSync(file, JSON.stringify({ version: 1, runs: {
+      "acme/app#r1": { rev: "a", source: { ...withSha, sha: "nothex" } },
+      "acme/app#r2": { rev: "a", source: branch("feature/4-x") },
+    } }));
+    const record = new HandMergeRecord(file, () => {});
+    expect([record.get("acme/app", "r1", "a"), record.get("acme/app", "r2", "a")]).toEqual([undefined, branch("feature/4-x")]);
+  });
+
   it("does not write over a file it cannot read", () => {
     const file = join(dir, "a-folder");
     mkdirSync(file);
@@ -220,5 +248,11 @@ describe("the comparison of a branch with its base", () => {
     process.env.FAKE_GH_COMPARE = JSON.stringify({ status: "behind" });
     await expect(branchMerged("acme/app", "develop", "feature/4-#%x", 20_000)).resolves.toBe("merged");
     expect(gh.ghLog()).toContain("gh api repos/acme/app/compare/develop...feature/4-%23%25x?per_page=1\n");
+  });
+
+  it("compares a commit SHA as the head (#1684)", async () => {
+    process.env.FAKE_GH_COMPARE = JSON.stringify({ status: "behind" });
+    await expect(branchMerged("acme/app", "develop", SHA40, 20_000)).resolves.toBe("merged");
+    expect(gh.ghLog()).toContain(`gh api repos/acme/app/compare/develop...${SHA40}?per_page=1\n`);
   });
 });
