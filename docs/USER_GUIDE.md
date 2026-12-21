@@ -9957,6 +9957,30 @@ A repository adds its own rules in the files its agents already read, not in a s
 
 A skill in the repository's own `skills/` folder is not used for this: repository skills are `unapproved`, never pinned and never selected by a `SKILL_REQUEST` (see [Skill lifecycle](#skill-lifecycle) and [Skill selection](#skill-selection)). To use a rule set as a skill, an administrator installs it as a skill of the data folder (see [Write a skill](#write-a-skill)) and pins it.
 
+### Security review of a story
+
+A change that touches a security-relevant area gets its own review, with the `security` skill's checks (`skills/security/REVIEW.md`). It runs in the story flows (`issue-gitflow` and `issue-code-daily`) after the tests are fixed and before the risky-path check.
+
+- **When it runs.** The step `security_gate` decides. It runs the review when the plan's `## Security` section names a risk, or when a changed file is under a path the repository lists in `security_paths` in `.claude-factory/config.yaml`:
+
+  ```yaml
+  security_paths:
+    - src/auth/
+    - src/server/permissions.ts
+  ```
+
+  Each entry is a repository path prefix, at most 100 entries of at most 200 characters, and a path that is unsafe (for example `..` or an absolute path) is refused. If the paths or the plan cannot be checked, the review runs.
+- **When it skips.** The run log says why, on the line `SECURITY: skip — …` (for example "the plan names no security risk and the change touches no security path"). Nothing else changes.
+- **The loop.** A reviewer reports each problem with its severity: `[high]`, `[medium]` or `[low]`. The coder fixes every `[high]` and `[medium]` finding; a `[low]` one may stay. The review runs again, at most three times in all. The review is approved only with `VERDICT: APPROVE` and no `[high]` or `[medium]` finding.
+- **Open findings never stop the run.** A finding still open after the loop is written in two places:
+  - the issue report, in a `### Security review` section, with each finding and why the review is not approved or which low findings were left open;
+  - the commit message, as lines `Security finding (open, #N): [severity] …`. At most 20 lines are written; the rest say "see the story report".
+
+  If the result cannot be written, the step stops the run, so the work is kept but nothing is committed with an out-of-date result.
+- **Where the result is kept.** `security-review.json` (the rounds), `security-review.md` and `security-open.txt` in the run folder.
+
+The review is one more reviewer, not a scanner: it reads the change and the checks in the skill, and it does not run a tool.
+
 ### Skill lock of a run
 
 When a run has a plan that is ready to code, the first agent step resolves the plan's skill request and saves the result as `skill-lock.json` in the run folder. It names each skill by `id@version` and digest, with its source kind (`admin` or `builtin`), reason and evidence, and holds the plan hash and the repository commit. It holds no credentials, no paths and no issue text. `run.json` keeps a short copy (`skillLock`).
