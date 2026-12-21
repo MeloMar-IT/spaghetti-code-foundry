@@ -163,6 +163,7 @@ const SERVER: CatalogueItem[] = [
   item("state", "split-links.json", "links between split stories"),
   item("state", "issue-limits.json", "limits per issue", PERSONAL),
   item("essential", "refinements.json", "refinements", { ...PERSONAL, ...VERSIONED }),
+  tree("essential", "campaigns", "campaigns: one change written once, with the repositories it applies to (one file each)", PERSONAL),
   item("state", "help.json", "Ask Foundry conversations", { ...PERSONAL, ...VERSIONED }),
   item("state", "help-holds.json", "what a model call of a question of Ask Foundry may cost, until its usage is stored (ids and amounts only)", { ...PERSONAL, ...VERSIONED }),
   item("state", "help-alone.json","which runs and changes Ask Foundry acted on without a press", VERSIONED),
