@@ -80,7 +80,7 @@ A single step can override it with `model:`, `agent:` or `provider:`.
 
 ### 6. Add fallback models
 
-**Fallback models** are tried in order when a model hits a rate or usage limit. With **Continue on the first free one (local / ChatGPT) when a budget runs out, instead of pausing** ticked, runs switch to the first free fallback instead of pausing when the daily or run budget is used up.
+**Fallback models** are tried in order when a model hits a rate or usage limit. With **Continue on the first free one (local / ChatGPT / GitHub Copilot) when a budget runs out, instead of pausing. GitHub Copilot's usage is not reported, so its steps are not counted** ticked, runs switch to the first free fallback instead of pausing when the daily or run budget is used up.
 
 ## Check that it worked
 

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
+import { RunIndex } from "../src/engine/run-index.js";
 import { runFlow } from "../src/engine/runner.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
@@ -194,6 +195,23 @@ describe("reading the history", () => {
     expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [{ cause: "code" }] });
     spoil(runsDir, "a");
     expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [], unlinked: {} });
+  });
+
+  it("keeps the workspace runs of a server-style index when the workspaces folder cannot be listed (#1675)", async () => {
+    const wsRuns = join(tmp, "workspaces", "team", "runs");
+    mkdirSync(wsRuns, { recursive: true });
+    put(wsRuns, recent("w"));
+    const server = new RunIndex(runsDir);
+    await server.build();
+    expect(server.briefs().map((b) => b.runId)).toEqual(["w"]);
+    expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [{ cause: "code" }] });
+    gate.denied = join(tmp, "workspaces");
+    try {
+      expect(await healingForNewRun(runsDir, story, start())).toMatchObject({ cases: [], unlinked: {} });
+      expect(server.briefs().map((b) => b.runId)).toEqual(["w"]);
+    } finally {
+      gate.denied = "";
+    }
   });
 
   it("does not inherit from a folder it listed before and cannot list now (#1666)", async () => {

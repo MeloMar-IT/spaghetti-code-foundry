@@ -265,6 +265,10 @@ steps:
         ## Tests — the concrete test cases to add (unit/integration), including edge cases and failure paths.
         ## Documentation — what goes in the changelog / user guide.
         ## Risks & open points — what could go wrong, migrations, performance, security, compatibility.
+        ## Security — the security risks of this story and how the plan handles each one. One list item per category
+           that applies, starting with its name: `- untrusted input: …`, `- sign-in and permissions: …`,
+           `- personal or secret data: …`, `- new dependencies: …`. When none applies, write the one line `none` instead.
+           When the section lists a risk, request the `security` skill in the SKILL_REQUEST line if the catalogue offers it.
         No new dependencies unless the issue asks for them. Be concrete; skip filler.
       A READY plan has these three sections, each with its own heading: ## Requirements, ## Constraints and ## Acceptance criteria.
       When a CONTEXT list is given above (between === CONTEXT and === END CONTEXT ===), end each item under
@@ -332,6 +336,7 @@ steps:
       - Is the SKILL_REQUEST line valid JSON in the asked form, and is each requested skill justified by its evidence?
       - Is every choice the issue does not settle marked ASSUMED, and no guess marked ASKED?
       - Are the CHECK lines (or the NO_CHECKS reason) things a person can really try, taken from the acceptance criteria?
+      - Does the ## Security section name each security risk of the story (untrusted input, sign-in and permissions, personal or secret data, new dependencies) with how it is handled, or rightly say none? With a risk, does the plan request the security skill?
       Report only real problems, each with what is wrong and what the plan should say instead.
       If review checks given to you ask for a checklist with one answer per item, write it too, before your
       closing lines; its answers are not problems.
@@ -392,6 +397,11 @@ steps:
         ## Missing context — the left-out entries of the CONTEXT list the plan needed, each with its reason, or "none".
         Without a CONTEXT list, leave the [source: …] citations out.
       Keep the ## Asked and assumed section with its ASKED: and ASSUMED: lines, updated to the final plan.
+      Keep the ## Security section of the draft (its list items, or the line none), updated to the final plan:
+        ## Security — the security risks of this story and how the plan handles each one. One list item per category
+           that applies, starting with its name: `- untrusted input: …`, `- sign-in and permissions: …`,
+           `- personal or secret data: …`, `- new dependencies: …`. When none applies, write the one line `none` instead.
+           When the section lists a risk, request the `security` skill in the SKILL_REQUEST line if the catalogue offers it.
       For READY, also add a "## Try it" section right after ## Acceptance criteria: 2 to 4 things that the person who
         approves the change can try, taken from the acceptance criteria, in plain words, each as one list item:
         - CHECK: Try: <what to do> — Expect: <what they should see>
@@ -735,6 +745,7 @@ steps:
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
       score() { printf '%s\n' "$1" | sed -n 's/^RISK_SCORE: *\([0-9][0-9]*\).*/\1/p' | tail -1; }
       p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")
+      sec=$(printf '%s\n%s\n' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""
       reason=$(printf '%s\n' "$out" | sed -n 's/^RISK_REASON: *//p' | tail -1)
       if [ -z "$p" ]; then risk=100; reason="the plan has no risk score"; else risk=$p; fi
       rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"
@@ -755,6 +766,7 @@ steps:
       if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi
       { echo "$first"; echo
         echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo
+        [ -n "$sec" ] && { echo "$sec"; echo; }
         [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }
         printf '%s\n' "$plan"
         echo; printf '%s\n' "$skills"

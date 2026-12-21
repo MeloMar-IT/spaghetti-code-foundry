@@ -5,6 +5,7 @@ import { noteSignInError } from "../auth/ai-sign-in.js";
 import { planRiskScore } from "./plan-risk.js";
 import type { StepRecord } from "../engine/state.js";
 import { pause, transientWaits } from "../engine/transient-retry.js";
+import { copilotCostNoter } from "../engine/budget-fallback.js";
 import { readOnlyStep, reviewerStepProblem, stepRepoOps, type ClaudeStep, type Flow } from "../flow/schema.js";
 import { MAX_REFUSALS, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
 import { resolveCodexBin, runCodex, type CodexSandbox } from "../steps/codex.js";
@@ -837,6 +838,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
   let slotWaitMs = 0;
   // Tries started so far: the timing of the final try alone is kept only when it is the first (#1681).
   let attempts = 0;
+  // the GitHub Copilot cost note: once for the step, however many tries it takes (#1697)
+  const copilotNote = copilotCostNoter(engine.config.cost_limits);
   // Time lost to the network: tries that failed because the service could not be reached, and the waits before the next try.
   let lostMs = 0;
   // The cost of earlier tries. Each is already in the run's total: it goes in only when another try follows.
@@ -1085,6 +1088,11 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     const tryStarted = Date.now();
     // a new model after a time-out is told so too (runWith adds the note itself on the step's next visit)
     const sent = afterTimeout && !stepTimedOut(records, step.id) ? { ...classified, prompt: `${TIMED_OUT_NOTE}\n\n${classified.prompt}` } : classified;
+    // GitHub Copilot reports no cost or tokens: budgets cannot count its steps, said once per step (#1697)
+    if (!api && target.agent === "copilot") {
+      const note = copilotNote();
+      if (note) engine.log(`    · ${note}`);
+    }
     let attempt: Ran;
     // what a restart must keep for this step: the provider whose place this try holds (#1584)
     engine.heldPlace = wait.place ? target.providerName : undefined;

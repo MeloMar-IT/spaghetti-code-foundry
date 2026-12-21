@@ -12,6 +12,9 @@
 # "repo view <owner/name> --json name" succeeds for a kept name or with $FAKE_GH_REPO_EXISTS=1, else "Could not resolve to a Repository"; $FAKE_GH_VIEW_ERROR=1 fails it with HTTP 401.
 # $FAKE_GH_LIST_LIMIT=<n>: "issue list" (not --search, not --state closed) returns at most the first n issues.
 # "host" when GH_CONFIG_DIR is unset (else the number of entries in that folder), and the arguments.
+# $FAKE_GH_CONTRACT=1 (the store contract, tests/store-contract.ts; with FAKE_GH_STORIES): a story that does not exist is not found ("issue
+# view|comment|edit|close", and the graphql state is null with NOT_FOUND), "api …/pulls/<n>" falls back to the pull requests of "pr create" in
+# $FAKE_GH_LOG.prs.json (OPEN, CLOSED or MERGED), and "pr merge <n>" marks that one MERGED. Without it nothing here changes.
 if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   if [ -z "${GH_CONFIG_DIR+x}" ]; then cfg=host; else cfg=$(ls -A "$GH_CONFIG_DIR" 2>/dev/null | wc -l | tr -d ' '); fi
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
@@ -40,7 +43,12 @@ if [ -n "$FAKE_GH_HOLD" ]; then case "$*" in *"$FAKE_GH_HOLD_ON"*) while [ -e "$
 if [ -n "$FAKE_GH_HOLD2" ]; then case "$*" in *"$FAKE_GH_HOLD2_ON"*) while [ -e "$FAKE_GH_HOLD2" ]; do sleep 0.05; done ;; esac; fi
 # $FAKE_GH_FAIL="issue list": that call prints $FAKE_GH_FAIL_TEXT (default "boom") to stderr and fails.
 # $FAKE_GH_FAIL_TIMES=<n>: with $FAKE_GH_FAIL or $FAKE_GH_FAIL_ON only the first n matching calls fail (counted in $FAKE_GH_LOG.fails); later ones go on.
+# $FAKE_GH_FAIL_FROM=<n>: with $FAKE_GH_FAIL or $FAKE_GH_FAIL_ON the first n-1 matching calls go on, calls from the nth fail (counted in $FAKE_GH_LOG.failfrom).
 fail_now() {
+  if [ -n "$FAKE_GH_FAIL_FROM" ]; then
+    ff=$(($(cat "$FAKE_GH_LOG.failfrom" 2>/dev/null || echo 0) + 1)); echo "$ff" > "$FAKE_GH_LOG.failfrom"
+    [ "$ff" -lt "$FAKE_GH_FAIL_FROM" ] && return 0
+  fi
   if [ -n "$FAKE_GH_FAIL_TIMES" ]; then
     fc=$(cat "$FAKE_GH_LOG.fails" 2>/dev/null || echo 0)
     [ "$fc" -ge "$FAKE_GH_FAIL_TIMES" ] && return 0
@@ -256,7 +264,10 @@ const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.n
   "api repos/"*"/pulls/"*[!0-9]*) ;; # a sub-path of a pull request (comments, …) is not answered here
   "api repos/"*"/pulls/"[0-9]*)
     api_fail read
-    node -e 'const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const p=l.find(x=>x.number===Number(process.argv[2]));if(!p){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify({number:p.number,state:p.state,merged:p.merged===true,merged_at:p.merged===true?"2026-01-01T00:00:00Z":null}))' "$FAKE_GH_LOG.pulls.json" "${all##*/pulls/}"
+    # $FAKE_GH_CONTRACT: a number that pulls.json does not have is looked up among the pull requests of "pr create" (prs.json).
+    node -e 'const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const n=Number(process.argv[2]);let p=l.find(x=>x.number===n);
+if(!p&&process.env.FAKE_GH_CONTRACT&&fs.existsSync(process.argv[3])){const q=JSON.parse(fs.readFileSync(process.argv[3],"utf8")).find(x=>x.number===n);if(q){const merged=q.state==="MERGED";p={number:q.number,state:q.state==="OPEN"?"open":"closed",merged}}}
+if(!p){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify({number:p.number,state:p.state,merged:p.merged===true,merged_at:p.merged===true?"2026-01-01T00:00:00Z":null}))' "$FAKE_GH_LOG.pulls.json" "${all##*/pulls/}" "$FAKE_GH_LOG.prs.json"
     exit $? ;;
   # pull_ticket saves the comments: answers $FAKE_GH_ISSUE_COMMENTS_JSONL as it is (set, also when empty), else 404.
   "api --paginate repos/"*"/issues/"[0-9]*"/comments"*)
@@ -275,6 +286,19 @@ case "$1 $2" in
     if [ -z "$FAKE_GH_MAIN_SHA" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '{"ref":"refs/heads/x","object":{"sha":"%s","type":"commit"}}\n' "$FAKE_GH_MAIN_SHA"; exit 0 ;;
   "api repos/"*"/compare/"*)
+    # $FAKE_GH_COMPARE_GIT=<bare repository>: the status comes from its history (identical, behind, ahead or diverged), and a
+    # head or base that the repository does not have (a deleted branch) is 404. Branch names are not percent-decoded here.
+    if [ -n "$FAKE_GH_COMPARE_GIT" ]; then
+      spec="${2##*/compare/}"; spec="${spec%%\?*}"; cbase="${spec%%...*}"; chead="${spec#*...}"
+      hs=$(git --git-dir="$FAKE_GH_COMPARE_GIT" rev-parse -q --verify "refs/heads/$chead^{commit}" 2>/dev/null || git --git-dir="$FAKE_GH_COMPARE_GIT" rev-parse -q --verify "$chead^{commit}" 2>/dev/null)
+      bs=$(git --git-dir="$FAKE_GH_COMPARE_GIT" rev-parse -q --verify "refs/heads/$cbase^{commit}" 2>/dev/null)
+      [ -n "$hs" ] && [ -n "$bs" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+      if [ "$hs" = "$bs" ]; then st=identical
+      elif git --git-dir="$FAKE_GH_COMPARE_GIT" merge-base --is-ancestor "$hs" "$bs"; then st=behind
+      elif git --git-dir="$FAKE_GH_COMPARE_GIT" merge-base --is-ancestor "$bs" "$hs"; then st=ahead
+      else st=diverged; fi
+      printf '{"status":"%s"}\n' "$st"; exit 0
+    fi
     # Commits between two ids: $FAKE_GH_COMPARE (JSON) or an empty result.
     if [ -n "$FAKE_GH_COMPARE" ]; then printf '%s\n' "$FAKE_GH_COMPARE"; else echo '{"commits":[],"total_commits":0}'; fi; exit 0 ;;
   "api repos/"*"/contents/.factory/release-build.yaml?ref="*)
@@ -316,6 +340,12 @@ case "$1 $2" in
   "api repos/"*"/actions/jobs/"[0-9]*"/logs")
     if [ -z "${FAKE_GH_JOB_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '%s\n' "$FAKE_GH_JOB_LOG"; exit 0 ;;
+  # "actions/runs/<id>/logs" (the log of a whole run) answers $FAKE_GH_RUN_LOG, else 404; "actions/runs/<id>" answers {"id": <id>, "conclusion": "failure"}.
+  "api repos/"*"/actions/runs/"[0-9]*"/logs")
+    if [ -z "${FAKE_GH_RUN_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    printf '%s\n' "$FAKE_GH_RUN_LOG"; exit 0 ;;
+  "api repos/"*"/actions/runs/"[0-9]*)
+    id=${2##*/actions/runs/}; printf '{"id":%s,"conclusion":"failure"}\n' "$id"; exit 0 ;;
 esac
 # Releases. State: $FAKE_GH_LOG.releases.json, a list of { id, tag_name, draft, prerelease, created_at, body, html_url, upload_url, name, target_commitish,
 # assets: [{ id, name, size, text? }] } (a test may write it first). Calls: "api --paginate repos/R/releases?per_page=100 --jq …" (one compact JSON line per
@@ -387,6 +417,11 @@ if(mode==="body")console.log(i.body);
 if(mode==="close"){i.state="closed";i.state_reason=a[1]||"completed";i.closed_at=new Date().toISOString();fs.writeFileSync(f,JSON.stringify(l))}'
 story() { node -e "$STORY_JS" "$FAKE_GH_LOG.issues.json" "$@"; }
 if [ -n "$FAKE_GH_STORIES" ]; then
+  if [ -n "$FAKE_GH_CONTRACT" ]; then
+    case "$1 $2" in "issue view"|"issue comment"|"issue edit"|"issue close")
+      if ! story has "$3" 2>/dev/null; then echo "GraphQL: Could not resolve to an Issue with the number of $3. (repository.issue)" >&2; exit 1; fi ;;
+    esac
+  fi
   case "$1 $2" in
     "issue list") case "$*" in *"--state closed"*|*"--search"*) ;;
       *) lab=""; prev=""; for a in "$@"; do [ "$prev" = "--label" ] && lab="$a"; prev="$a"; done
@@ -435,7 +470,9 @@ case "$all" in "api graphql"*)
       if (missing.includes(String(n))) { repository["i" + n] = null; errors.push({ type: "NOT_FOUND", path: ["repository", "i" + n], message: "Could not resolve to an Issue with the number of " + n + "." }); continue; }
       const found = list.find((x) => x.number === n);
       let state = found && found.state;
-      if (!found && e.FAKE_GH_STORIES) { try { const made = JSON.parse(require("fs").readFileSync(e.FAKE_GH_LOG + ".issues.json", "utf8")).find((x) => x.number === n); if (made) state = made.state; } catch {} }
+      let made;
+      if (!found && e.FAKE_GH_STORIES) { try { made = JSON.parse(require("fs").readFileSync(e.FAKE_GH_LOG + ".issues.json", "utf8")).find((x) => x.number === n); if (made) state = made.state; } catch {} }
+      if (!found && !made && e.FAKE_GH_CONTRACT) { repository["i" + n] = null; errors.push({ type: "NOT_FOUND", path: ["repository", "i" + n], message: "Could not resolve to an Issue with the number of " + n + "." }); continue; }
       repository["i" + n] = { state: String(state || "OPEN").toUpperCase() };
     }
     const body = { data: { repository } };
@@ -590,7 +627,11 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
     echo "test  pass  1m" ;;
   "run list")    case "$*" in *workflowName*) printf '%s' "${FAKE_GH_RUNS:-[]}" ;; *) echo 123 ;; esac ;;
   "run view")    echo "FAIL src/app.test.js: expected 2, got 3" ;;
-  "pr merge")    echo "merged" ;;
+  "pr merge")    # $FAKE_GH_CONTRACT: "pr merge <n>" marks that pull request of $FAKE_GH_LOG.prs.json as MERGED
+                 if [ -n "$FAKE_GH_CONTRACT" ] && [ -f "$FAKE_GH_LOG.prs.json" ]; then
+                   node -e 'const fs=require("fs"),[f,n]=process.argv.slice(1);const l=JSON.parse(fs.readFileSync(f,"utf8"));for(const p of l)if(String(p.number)===n)p.state="MERGED";fs.writeFileSync(f,JSON.stringify(l))' "$FAKE_GH_LOG.prs.json" "$3"
+                 fi
+                 echo "merged" ;;
   "pr close")    echo "$3" >> "$FAKE_GH_LOG.prclosed"
                  # a PR of $FAKE_GH_LOG.prs.json is closed there too
                  if [ -f "$FAKE_GH_LOG.prs.json" ]; then

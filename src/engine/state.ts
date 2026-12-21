@@ -658,12 +658,14 @@ function readOfSlot(slot: IndexSlot | undefined): IndexRead {
  * Like readIndexSlot, with fs/promises. Never throws. A write by this process that lands while the file is read wins
  * (the slot changed), and a missing file removes the slot only when nothing wrote it meanwhile.
  */
-export async function readIndexSlotAsync(runsDir: string, id: string): Promise<IndexRead> {
+export async function readIndexSlotAsync(runsDir: string, id: string, cancelled: () => boolean = () => false): Promise<IndexRead> {
   const file = runFile(join(runsDir, id));
   const before = store.get(file);
   try {
     const st = await stat(file);
     if (before && before.mtimeMs === st.mtimeMs && before.size === st.size) return readOfSlot(before);
+    // `cancelled` (an expired index pass, #1700): after the await nothing is added, replaced or removed in the store
+    if (cancelled()) return readOfSlot(store.get(file));
     const text = await readFile(file, "utf8");
     let entry: RunIndexEntry | undefined;
     try {
@@ -672,11 +674,11 @@ export async function readIndexSlotAsync(runsDir: string, id: string): Promise<I
       entry = undefined;
     }
     const now = store.get(file);
-    if (now !== before) return readOfSlot(now); // written (or removed) by this process while we read
+    if (now !== before || cancelled()) return readOfSlot(now); // written (or removed) by this process while we read
     return readOfSlot(setSlot(file, { runsDir, id, mtimeMs: st.mtimeMs, size: st.size, ...(entry ? { entry } : {}) }));
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" && store.get(file) === before) dropIndexSlot(file);
+    if (code === "ENOENT" && store.get(file) === before && !cancelled()) dropIndexSlot(file);
     const slot = store.get(file);
     // ENOTDIR: a stray file in the runs folder, not a run
     if (slot !== before || code === "ENOENT" || code === "ENOTDIR") return readOfSlot(slot);
@@ -1319,34 +1321,84 @@ function realInside(data: string, p: string): boolean {
   }
 }
 
-/** The given runs folder, then the `runs` folder of every workspace folder (only real folders). Never throws. */
-export function allRunsDirs(runsDir: string): string[] {
-  return [runsDir, ...workspaceDirsIn(runsDir).map((w) => join(w.dir, "runs")).filter(isRealDir)];
+/** The runs folders found, and whether every place was looked at (#1675): false when a look failed for a reason other than "not there". */
+export interface RunsDirsListing {
+  dirs: string[];
+  complete: boolean;
+}
+
+/** ENOENT and ENOTDIR mean "not there": that is an answer, not a failure. */
+function notThere(e: unknown): boolean {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 /**
- * allRunsDirs with fs/promises, by the same rules (#1666): a caller with a deadline must not be held by slow storage
- * before its timer runs. Never rejects.
+ * The given runs folder, then the `runs` folder of every workspace folder (only real folders), and whether the
+ * listing is complete (#1675). Never throws.
  */
-export async function allRunsDirsAsync(runsDir: string): Promise<string[]> {
-  const out = [runsDir];
+export function listRunsDirs(runsDir: string): RunsDirsListing {
+  const dirs = [runsDir];
+  let complete = true;
+  try {
+    const data = dirname(runsDir);
+    const container = join(data, WORKSPACES_DIR);
+    const real = realpathSync(container);
+    const root = realpathSync(data);
+    if (real !== root && !real.startsWith(root + sep)) return { dirs, complete };
+    const ids = readdirSync(container, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && validWorkspaceId(d.name) && d.name !== DEFAULT_WORKSPACE)
+      .map((d) => d.name)
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const id of ids) {
+      const dir = join(container, id, "runs");
+      try {
+        if (lstatSync(dir).isDirectory()) dirs.push(dir);
+      } catch (e) {
+        if (!notThere(e)) complete = false;
+      }
+    }
+  } catch (e) {
+    if (!notThere(e)) complete = false;
+  }
+  return { dirs, complete };
+}
+
+/** The given runs folder, then the `runs` folder of every workspace folder (only real folders). Never throws. */
+export function allRunsDirs(runsDir: string): string[] {
+  return listRunsDirs(runsDir).dirs;
+}
+
+/** listRunsDirs with fs/promises, by the same rules (#1666): a caller with a deadline must not be held by slow storage. Never rejects. */
+export async function listRunsDirsAsync(runsDir: string): Promise<RunsDirsListing> {
+  const dirs = [runsDir];
+  let complete = true;
   try {
     const data = dirname(runsDir);
     const container = join(data, WORKSPACES_DIR);
     const [real, root] = await Promise.all([realpath(container), realpath(data)]);
-    if (real !== root && !real.startsWith(root + sep)) return out;
+    if (real !== root && !real.startsWith(root + sep)) return { dirs, complete };
     const ids = (await readdir(container, { withFileTypes: true }))
       .filter((d) => d.isDirectory() && validWorkspaceId(d.name) && d.name !== DEFAULT_WORKSPACE)
       .map((d) => d.name)
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     for (const id of ids) {
       const dir = join(container, id, "runs");
-      if (await isRealDirAsync(dir)) out.push(dir);
+      try {
+        if ((await lstat(dir)).isDirectory()) dirs.push(dir);
+      } catch (e) {
+        if (!notThere(e)) complete = false;
+      }
     }
-  } catch {
-    // no workspaces folder, or one that cannot be listed
+  } catch (e) {
+    if (!notThere(e)) complete = false;
   }
-  return out;
+  return { dirs, complete };
+}
+
+/** listRunsDirsAsync without the completeness flag. Never rejects. */
+export async function allRunsDirsAsync(runsDir: string): Promise<string[]> {
+  return (await listRunsDirsAsync(runsDir)).dirs;
 }
 
 async function isRealDirAsync(p: string): Promise<boolean> {

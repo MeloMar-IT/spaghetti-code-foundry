@@ -10,10 +10,10 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { parseConfigTextStrict } from "../config.js";
+import { parseConfigTextStrict, syncFolder } from "../config.js";
 import { secretBackend } from "../credentials/keychain.js";
 import { allRunsDirs } from "../engine/state.js";
-import { acquireLock, lockPath, releaseLock, removeTree, runningRuns, VERBATIM_FILES } from "../home-migrate.js";
+import { acquireLock, lockPath, releaseLock, isVerbatimFile, removeTree, runningRuns } from "../home-migrate.js";
 import { CATALOGUE, matchItem, type CatalogueItem } from "./catalogue.js";
 import { CryptError, decryptStream, MAGIC } from "./crypt.js";
 import { serverOfHome } from "./export-hold-client.js";
@@ -22,6 +22,7 @@ import { writeImportPause } from "./import-pause.js";
 import { ensureInstall, isInstallId } from "./install.js";
 import { mapPath, plainPath, type PathContext } from "./import-paths.js";
 import { HOLD_FILES, settleCopiedHold } from "./import-sonar-hold.js";
+import { clearSwitchJournal, importSwitchPending, readSwitchJournal, settleImportSwitch, writeSwitchJournal, switchJournalPath } from "./import-switch.js";
 import { PathReport, rewriteConfigText, rewriteQueue, rewriteRepos, rewriteRepoWatchers, rewriteRun, runJsonFolder, type PathChange, type Unmapped } from "./import-rewrite.js";
 import { checkBundle, DATA_PREFIX, MANIFEST_NAME, parseManifest, printable, type Manifest } from "./manifest.js";
 import { MigrateError, NewerDataError, upgradeFile } from "./migrators.js";
@@ -243,6 +244,14 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
   if (encrypted && o.passphrase === undefined) throw new ImportError("the bundle is encrypted: its passphrase is needed");
   const passphrase = encrypted ? o.passphrase : undefined;
 
+  // an import that stopped while it switched folders is put right first (#1674); a dry run only refuses
+  if (o.dryRun) {
+    const pending = importSwitchPending([home]);
+    if (pending) throw new ImportError(pending);
+  } else {
+    const s = settleImportSwitch(home);
+    if (s.outcome === "stuck" || s.outcome === "busy") throw new ImportError(s.message ?? "an earlier import stopped halfway");
+  }
   const state = targetState(home);
   if (!o.dryRun) {
     if (state === "data" && !o.replace) throw new ImportError("the data folder is not empty: use --replace to keep it under another name and put the import in its place");
@@ -393,7 +402,7 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
       else if (HOLD_FILES.has(path)) holdFiles.set(path, out);
       else {
         const data = ctx.source.dataFolder;
-        if (!folder && path.endsWith(".json") && !path.includes("/") && !VERBATIM_FILES.includes(path) && data && data !== home) {
+        if (!folder && path.endsWith(".json") && !path.includes("/") && !isVerbatimFile(path) && data && data !== home) {
           const text = out.bytes.toString("utf8");
           const next = rewriteJsonPaths(text, data, home);
           if (next !== text) out.bytes = Buffer.from(next);
@@ -445,7 +454,8 @@ export async function importBundle(o: ImportOptions): Promise<ImportPlan> {
     switchTo(staging, home, state, keptAs);
     return plan;
   } catch (e) {
-    if (made) removeTree(staging);
+    // a journal that is left means the rollback failed: the staging folder is kept for the recovery
+    if (made && readSwitchJournal(home) === undefined) removeTree(staging);
     if (e instanceof ImportError) throw e;
     if (e instanceof CryptError || e instanceof TarError) throw new ImportError(e.message);
     // an error text of a parser can quote the file: only its code is passed on
@@ -463,24 +473,59 @@ function checkConfig(bytes: Buffer): void {
   }
 }
 
+/** The file calls of switchTo, replaced in tests to stop it between two steps. */
+export interface SwitchHooks {
+  rename?: (from: string, to: string) => void;
+  sync?: (dir: string) => void;
+}
+
 /** Puts the new folder in the place of the data folder. On a failure the data folder is as it was. */
-function switchTo(staging: string, home: string, was: ImportPlan["target"]["state"], keptAs: string | undefined): void {
+export function switchTo(staging: string, home: string, was: ImportPlan["target"]["state"], keptAs: string | undefined, o?: SwitchHooks): void {
+  const rename = o?.rename ?? renameSync;
+  const sync = o?.sync ?? syncFolder;
+  const parent = dirname(home);
   const lock = lockPath(home);
   if (!acquireLock(lock, 5000)) throw new ImportError("another scf process is at work: try again");
   try {
     if (targetState(home) !== was) throw new ImportError("the data folder changed during the import: nothing was switched");
     checkIdle(home);
-    if (was === "empty") {
-      rmSync(join(home, ".DS_Store"), { force: true });
-      rmdirSync(home);
-    }
-    if (keptAs) renameSync(home, keptAs);
+    // the journal is on disk before the data folder is touched; if it cannot be written nothing has changed (#1674)
+    const st = lstatSync(staging);
     try {
-      renameSync(staging, home);
+      writeSwitchJournal(home, { version: 1, staging, stagingDev: st.dev, stagingIno: st.ino, was, ...(keptAs ? { keptAs } : {}), pid: process.pid, at: new Date().toISOString() }, { sync });
     } catch (e) {
-      if (keptAs) renameSync(keptAs, home);
-      else if (was === "empty") mkdirSync(home, { mode: 0o700 });
+      rmSync(switchJournalPath(home), { force: true });
       throw e;
+    }
+    try {
+      if (was === "empty") {
+        rmSync(join(home, ".DS_Store"), { force: true });
+        rmdirSync(home);
+      }
+      if (keptAs) {
+        rename(home, keptAs);
+        sync(parent);
+      }
+      rename(staging, home);
+    } catch (e) {
+      // the rollback is for a home that is missing; when it fails the journal stays and the recovery does it
+      try {
+        if (!existsSync(home)) {
+          if (keptAs && existsSync(keptAs)) rename(keptAs, home);
+          else if (was === "empty") mkdirSync(home, { mode: 0o700 });
+        }
+        sync(parent);
+        clearSwitchJournal(home, { sync });
+      } catch {
+        // the journal stays; the original error is the one reported
+      }
+      throw e;
+    }
+    try {
+      sync(parent);
+      clearSwitchJournal(home, { sync });
+    } catch {
+      // the swap is done; a journal that is left is settled as finished at the next start
     }
   } finally {
     releaseLock(lock);

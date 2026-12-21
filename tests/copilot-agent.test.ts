@@ -269,6 +269,17 @@ describe("the engine and Copilot", () => {
     }
   });
 
+  it("says once in the run log that a Copilot step is not counted in budgets, and records no cost", async () => {
+    setCopilotToken(TOKEN);
+    const NOTE = "GitHub Copilot reports no cost: this step is not counted in budgets";
+    const on: string[] = [];
+    const s = await run(`  - {id: a, type: claude, agent: copilot, prompt: "SAY hi"}\n`, { log: (line) => on.push(line) });
+    expect(s.status, s.reason).toBe("succeeded");
+    expect(on.filter((l) => l.includes(NOTE))).toHaveLength(1);
+    expect(last(s, "a").costUsd).toBeFalsy();
+    expect(last(s, "a").tokens).toBeUndefined();
+  });
+
   it("ends the run and the Copilot process on a stop", async () => {
     setCopilotToken(TOKEN);
     const stop = new AbortController();
