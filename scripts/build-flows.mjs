@@ -597,6 +597,11 @@ const CHECK_SKILLS = [
   'out=$(printf \'%s\\n\' "$out" | sed \'/^SKILL_REQUEST:/d\')',
 ].join("\n");
 
+// The one "**Security:** …" line of the plan comment, from the plan text and the canonical skill line (#1715).
+// Only for the comment: never on stdout (plan-carry and the risk parsing read that). It never fails the step.
+const SECURITY_SUMMARY =
+  'sec=$(printf \'%s\\n%s\\n\' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""';
+
 // Opus plans (xhigh), Codex checks the plan against the code, Opus revises in a fresh session;
 // unclear / non-code / too-big issues are sent back with questions. `post` is the step after a
 // READY plan. With `risk`, the plan (and Codex) also score how risky the change is (0-100).
@@ -702,6 +707,13 @@ const ASKED_LINES = [
   "     ASSUMED: <a choice you made yourself that the issue does not settle, for example a file location, a default value, who may see something>",
   "     Never mark a guess as ASKED. Write no ASSUMED line only when you assumed nothing.",
 ];
+// The plan names the story's security risks (#1715); tools/plan-security.mjs reads the section for the plan comment.
+const SECURITY_LINES = [
+  "  ## Security — the security risks of this story and how the plan handles each one. One list item per category",
+  "     that applies, starting with its name: `- untrusted input: …`, `- sign-in and permissions: …`,",
+  "     `- personal or secret data: …`, `- new dependencies: …`. When none applies, write the one line `none` instead.",
+  "     When the section lists a risk, request the `security` skill in the SKILL_REQUEST line if the catalogue offers it.",
+];
 // With `reviseAbove`, Opus revises the plan only when the plan's or Codex's risk score is above it
 // (default 75: the plans a person approves anyway; Codex scores risk higher than the planner does);
 // otherwise Codex's notes go straight to the coder (with the plan) — about 5 minutes saved.
@@ -803,6 +815,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "  ## Tests — the concrete test cases to add (unit/integration), including edge cases and failure paths.",
         "  ## Documentation — what goes in the changelog / user guide.",
         "  ## Risks & open points — what could go wrong, migrations, performance, security, compatibility.",
+        ...SECURITY_LINES,
         "  No new dependencies unless the issue asks for them. Be concrete; skip filler.",
         ...CITATION_LINES,
         ...CHECK_LINES,
@@ -840,6 +853,7 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
         "- Is the SKILL_REQUEST line valid JSON in the asked form, and is each requested skill justified by its evidence?",
         "- Is every choice the issue does not settle marked ASSUMED, and no guess marked ASKED?",
         "- Are the CHECK lines (or the NO_CHECKS reason) things a person can really try, taken from the acceptance criteria?",
+        "- Does the ## Security section name each security risk of the story (untrusted input, sign-in and permissions, personal or secret data, new dependencies) with how it is handled, or rightly say none? With a risk, does the plan request the security skill?",
         "Report only real problems, each with what is wrong and what the plan should say instead.",
         "If review checks given to you ask for a checklist with one answer per item, write it too, before your",
         "closing lines; its answers are not problems.",
@@ -883,6 +897,8 @@ const planPhase = (post, { risk = false, split = false, sized = false, reviseAbo
           "({{vars.max_files}} files / about {{vars.max_code_lines}} lines of production code) and has no `MECHANICAL: yes` line, answer TOO_BIG with a split instead."] : []),
         ...CITATION_LINES,
         "Keep the ## Asked and assumed section with its ASKED: and ASSUMED: lines, updated to the final plan.",
+        "Keep the ## Security section of the draft (its list items, or the line none), updated to the final plan:",
+        ...SECURITY_LINES,
         ...CHECK_LINES,
         "Keep the \"## Try it\" section of the draft (its CHECK lines, or the NO_CHECKS line), updated to the final plan.",
         ...AGENT_RULES,
@@ -1016,6 +1032,7 @@ write("issue-plan", {
       run: [
         PICK_PLAN,
         CHECK_SKILLS,
+        SECURITY_SUMMARY,
         'rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"',
         'reviewed=""; [ -n "$FACTORY_OUT_PLAN_REVIEW" ] && reviewed=" (checked against the code by $rn)"',
         '[ -n "$notes" ] && reviewed=" (draft — the revision did not finish; $rn\'s review notes are below)"',
@@ -1024,6 +1041,7 @@ write("issue-plan", {
         // The last lines of the output (link, PLAN_COMMENT_SHA256, SKILL_REQUEST) are read by src/engine/plan-carry.ts.
         'body=$( { echo "$FACTORY_FIRST_START_CODING"; echo',
         '  echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo',
+        '  [ -n "$sec" ] && { echo "$sec"; echo; }',
         '  printf \'%s\\n\' "$out" | sed \'/^PLAN_STATUS:/d\'',
         '  echo; printf \'%s\\n\' "$skills"',
         '  if [ -n "$notes" ]; then echo; echo "## $rn review notes (not yet worked in)"; echo',
@@ -2015,6 +2033,7 @@ const STORY_DEVELOP = {};
       CHECK_SKILLS,
       'score() { printf \'%s\\n\' "$1" | sed -n \'s/^RISK_SCORE: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1; }',
       'p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")',
+      SECURITY_SUMMARY,
       'reason=$(printf \'%s\\n\' "$out" | sed -n \'s/^RISK_REASON: *//p\' | tail -1)',
       'if [ -z "$p" ]; then risk=100; reason="the plan has no risk score"; else risk=$p; fi',
       'rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"',
@@ -2035,6 +2054,7 @@ const STORY_DEVELOP = {};
       'if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi',
       '{ echo "$first"; echo',
       '  echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo',
+      '  [ -n "$sec" ] && { echo "$sec"; echo; }',
       '  [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }',
       '  printf \'%s\\n\' "$plan"',
       '  echo; printf \'%s\\n\' "$skills"',

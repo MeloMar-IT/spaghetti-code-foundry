@@ -5,7 +5,7 @@ import { hideValueSource } from "../credentials/redact.js";
 import "../credentials/secret-file.js"; // registers the encrypted file backend of keychain.ts
 import { checkAiToken } from "./ai-token.js";
 import { appendAuditLocked, prepareAuditBatchLocked, prepareAuditLocked, scanAuditLocked } from "./audit.js";
-import { clearPendingCopilotLocked, type CopilotTokenAction, pendingRef, readPendingCopilotLocked, savePendingCopilotLocked } from "./copilot-token-pending.js";
+import { carriesPendingRef, clearPendingCopilotLocked, type CopilotTokenAction, pendingRef, readPendingCopilotLocked, savePendingCopilotLocked } from "./copilot-token-pending.js";
 import { StoreError, withAuthLock } from "./store.js";
 
 /**
@@ -91,7 +91,7 @@ export function resolvePendingCopilotLocked(): boolean {
   let written = false;
   scanAuditLocked(
     (r) => {
-      if (r.action === p.action && r.by === p.by && r.detail?.split(" ").at(-1) === ref) written = true;
+      if (r.action === p.action && r.by === p.by && carriesPendingRef(r, p.id)) written = true;
     },
     undefined,
     '"copilot-token-',

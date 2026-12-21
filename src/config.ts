@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { editYamlText, removeYamlKey, setYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
+import { type Connector, ConnectorListSchema, connectorLabel } from "./connectors/schema.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { factoryHome } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
@@ -1232,6 +1233,8 @@ export const ConfigSchema = z
       .max(10, "at most 10 services")
       .refine((l) => new Set(l.map((x) => x.name)).size === l.length, "names the same service twice")
       .default([]),
+    /** Approved MCP connectors (#1738). Set in config.yaml only; nothing is connected yet. */
+    connectors: ConnectorListSchema.default([]),
     /**
      * The values of the settings sections plugins add (#787), by the plugin's web address name. Checked loosely here, because
      * config.yaml is read before the plugins load; PUT /api/config checks them against each loaded plugin's own fields.
@@ -1290,11 +1293,14 @@ export function configVersion(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+export type ConnectorConfig = Connector;
+
 /** The settings in this text. */
 export function parseConfigText(text: string, path = CONFIG_PATH()): Config {
-  const res = ConfigSchema.safeParse(parse(text) ?? {});
+  const doc: unknown = parse(text) ?? {};
+  const res = ConfigSchema.safeParse(doc);
   if (!res.success) {
-    const issues = res.error.issues.map((i) => `  - ${i.path.join(".")}: ${i.message}`).join("\n");
+    const issues = res.error.issues.map((i) => `  - ${i.path.join(".")}${connectorLabel(doc, i.path)}: ${i.message}`).join("\n");
     throw new ConfigIssuesError(`${path}: invalid config\n${issues}`);
   }
   return res.data;

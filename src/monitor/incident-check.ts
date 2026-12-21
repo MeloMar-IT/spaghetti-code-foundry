@@ -4,7 +4,7 @@ import { ciReds, ciUnsure, ciWatchFile, countedRuns, readCi, type CiRed, type Ci
 import { redactText } from "../credentials/redact.js";
 import type { RunBrief, RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
-import { gh } from "../github.js";
+import { storeFor } from "../stories/store.js";
 import { inOrder } from "../queue/release-trigger.js";
 import { liveReds, redBranchOf, redFile, redUnsure, type LiveRed } from "../red-base.js";
 import type { UpdateState } from "../self-update-state.js";
@@ -31,8 +31,7 @@ export function ghReleaseReader(): ReleaseReader {
     runs: async (repo, workflow, page) => {
       if (!validGithubName(repo)) throw new Error("not a GitHub repository name");
       if (!(RELEASE_WORKFLOWS as readonly string[]).includes(workflow)) throw new Error("not a release workflow");
-      const path = `repos/${repo}/actions/workflows/${workflow}/runs?status=completed&per_page=${RELEASE_PER_PAGE}&page=${Number(page)}`;
-      return JSON.parse(await gh(["api", path], undefined, 20_000)) as unknown;
+      return JSON.parse(await storeFor(repo).ciWorkflowRuns(workflow, { page: Number(page), perPage: RELEASE_PER_PAGE }, 20_000)) as unknown;
     },
   };
 }

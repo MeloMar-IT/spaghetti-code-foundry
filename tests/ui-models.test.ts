@@ -49,6 +49,7 @@ beforeEach(async () => {
     "PUT /api/config": (b) => { saved.push(b); config = b; return { body: {} }; },
     "GET /api/providers": () => ({ body: { agents, providers: providerList() } }),
     "GET /api/agent-roles": () => ({ body: { foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null }, defaults: { coder: { spec: "", label: "Default: the flow's own model", ready: true, state: "ready", detail: "ready" }, reviewer: { spec: "", label: "Default: Codex", ready: true, state: "ready", detail: "ready" } }, choices: [] } }),
+    "GET /api/admin/copilot": () => ({ body: { tokenSet: false } }),
     "POST /api/providers/test": (b) => { tested.push(b.spec); return { body: { ok: true, target: b.spec, seconds: 2 } }; },
   };
   sentVersions = [];
@@ -88,6 +89,13 @@ describe("Models list", () => {
     expect(main().textContent).toContain("not installed");
     expect(testRow()).toBeDefined();
     expect(button("Add provider")).toBeDefined();
+  });
+
+  it("the Coding agents card holds the Copilot token panel", async () => {
+    await page.renderModels(main());
+    await vi.waitFor(() => expect(main().textContent).toContain("Token: not stored"));
+    expect(main().textContent).toContain("GitHub Copilot token");
+    expect(titles()).toContain("Coding agents");
   });
 });
 
