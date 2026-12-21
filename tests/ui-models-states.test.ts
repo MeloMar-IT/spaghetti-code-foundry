@@ -30,6 +30,7 @@ beforeEach(async () => {
     "PUT /api/config": (b) => { saved.push(b); config = b; return { body: {} }; },
     "GET /api/providers": () => ({ body: status({ providers: [...Object.keys(config.providers).map((name) => provider({ name })), provider({ name: "other", models: [] })] }) }),
     "GET /api/agent-roles": () => ({ body: { foundry: { coder: null, reviewer: null }, effective: { coder: null, reviewer: null }, defaults: { coder: { spec: "", label: "Default: the flow's own model", ready: true, state: "ready", detail: "ready" }, reviewer: { spec: "", label: "Default: Codex", ready: true, state: "ready", detail: "ready" } }, choices: [] } }),
+    "GET /api/admin/copilot": () => ({ body: { tokenSet: false } }),
     "POST /api/providers/test": () => ({ body: { ok: true, target: "claude:ollama:qwen3-coder", seconds: 2 } }),
   };
   g.fetch = async (url: string, init?: { method?: string; body?: string }) => {

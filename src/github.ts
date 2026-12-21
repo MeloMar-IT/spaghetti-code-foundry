@@ -242,6 +242,11 @@ export async function repoPermission(repo: string, login: string, timeoutMs?: nu
   return (await gh(["api", `repos/${repo}/collaborators/${login}/permission`, "--jq", ".permission"], undefined, timeoutMs)).trim();
 }
 
+/** A runner (`StoryStore.releases`) on the gh session of the running code; each call gets the time limit `timeoutMs()` gives when it starts. A throwing `timeoutMs` rejects. */
+export function sessionRunner(timeoutMs?: () => number): (args: string[], input?: string) => Promise<string> {
+  return async (args, input) => gh(args, undefined, timeoutMs?.(), input);
+}
+
 /** Does this permission allow pushing? */
 export const mayWrite = (perm: string) => ["admin", "maintain", "write"].includes(perm);
 

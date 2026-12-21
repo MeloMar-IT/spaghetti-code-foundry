@@ -1,0 +1,37 @@
+import type { Connector, ConnectorAccess } from "../connectors/schema.js";
+import { HttpError, send } from "./http.js";
+import type { Route } from "./server.js";
+
+export interface ConnectorView {
+  id: string;
+  title: string;
+  /** stdio: the command and how many arguments (never their values); http: the origin, never the path. */
+  transport: { type: "stdio"; command: string; arg_count: number } | { type: "http"; origin: string };
+  hosts: string[];
+  tools: { name: string; access: ConnectorAccess }[];
+  /** The name of a stored credential, never its value. */
+  credential?: string;
+}
+
+/** The approved connectors as the API and the CLI show them: no argument values, no URL path. */
+export function connectorsView(list: readonly Connector[]): { connectors: ConnectorView[] } {
+  return {
+    connectors: list.map((c) => ({
+      id: c.id,
+      title: c.title,
+      transport: c.transport.type === "stdio"
+        ? { type: "stdio" as const, command: c.transport.command, arg_count: c.transport.args.length }
+        : { type: "http" as const, origin: new URL(c.transport.url).origin },
+      hosts: [...c.hosts],
+      tools: c.tools.map((t) => ({ name: t.name, access: t.access })),
+      ...(c.credential !== undefined ? { credential: c.credential } : {}),
+    })),
+  };
+}
+
+/** `GET /api/connectors`: the approved MCP connectors from config.yaml (#1738), read-only. */
+export const connectorRoutes: Route = async (ctx, _req, res, seg, method) => {
+  if (seg[0] !== "connectors" || seg.length !== 1) return false;
+  if (method !== "GET") throw new HttpError(405, "method not allowed");
+  return send(res, 200, connectorsView(ctx.config().connectors)), true;
+};
