@@ -554,12 +554,19 @@ export function newLogFile(engine: Engine, id: string): string {
 }
 
 /**
+ * The helper may take its budget (2900 s) plus the clean-up (300 s) of tools/github-ci.mjs, plus 300 s for one call that overruns.
+ * It stays under the one hour that the GitHub App token lives, so the deletion and the report still hold a valid token.
+ * A test ties it to BUDGET_SEC and CLEANUP_SEC of the tool.
+ */
+export const GITHUB_HELPER_TIMEOUT_SEC = 3500;
+
+/**
  * The trusted step that asks GitHub for the tests of `step`. A step whose text names GITHUB_TESTS_RESULT hands the answer to
  * its test command (#1689), so the helper then also answers for a command that would otherwise use GitHub itself.
  */
 export function githubHelperStep(step: Step): Step {
   const handoff = step.type === "shell" && step.run.includes("GITHUB_TESTS_RESULT") ? " --handoff" : "";
-  return { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: 3000, run: `node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"${handoff}` } as Step;
+  return { id: `${step.id}__github`, type: "shell", repo_access: true, timeout_sec: GITHUB_HELPER_TIMEOUT_SEC, run: `node "$FACTORY_TOOLS/github-ci.mjs" run "{{run.dir}}"${handoff}` } as Step;
 }
 
 /**
