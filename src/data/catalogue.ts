@@ -78,6 +78,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "mail-intents.json", "SMTP password changes and test e-mails whose audit line is not written yet (no password, no address)", { ...PERSONAL, ...VERSIONED }),
   item("state", "sessions.json", "browser and command line sessions", { ...SECRET, ...VERSIONED }),
   item("state", "reset-links.json", "pending password reset links (hashed token, e-mail, password fingerprint)", { ...SECRET, ...VERSIONED }),
+  item("essential", "second-factors.json", "second factors of local accounts: one-time code keys, hashed recovery codes, pending set-ups and whether one is required", { ...SECRET, ...VERSIONED }),
   item("state", "reset-mails.json", "password reset mails not sent yet (account id, hashed link id)", { ...SECRET, ...VERSIONED }),
   item("state", "dependency-notices.json", "since when each dependency of runs is down, so it is told only once", VERSIONED),
   item("essential", "credentials.json","stored credentials", { ...SECRET, ...VERSIONED }),

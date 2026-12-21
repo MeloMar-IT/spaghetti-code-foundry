@@ -96,6 +96,10 @@ export const EVENT_ACTIONS = [
   "mail-password-clear",
   "mail-test",
   "password-reset-mail",
+  "second-factor-codes",
+  "second-factor-off",
+  "second-factor-on",
+  "second-factor-reset",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

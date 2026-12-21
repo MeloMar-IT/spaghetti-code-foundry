@@ -15,6 +15,7 @@ export type { DataClass };
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
  * /api/forgot-password (#1374) needs no session and is in the table.
+ * /api/session/second-factor (#1704), the code step of a sign-in, needs no session and is not in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -40,7 +41,7 @@ export type RuleScope = "admin" | "run" | "repo" | "repo-name" | "session" | "li
 
 /** The scope of every `yes` rule that is not a `repo`, `session` or `none` rule by its path (see scopeOfYes). */
 const LIST_PATHS = new Set(["feed", "changes", "queue", "runs", "run-filters", "outcomes", "test-times", "search", "repos", "refinement", "refinement/backlog", "help/context", "help/conversations/:id/actions", "help/conversations/:id/actions/confirm", "help/conversations/:id/handoffs"]);
-const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
+const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "account/second-factor", "account/second-factor/confirm", "account/second-factor/off", "account/second-factor/recovery-codes", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
 
 function scopeOfYes(path: string): RuleScope | undefined {
   if (path === "repos/methods") return "none";
@@ -175,6 +176,11 @@ export const RULES: Rule[] = [
   r("PUT", "account/metrics-sharing", "yes", "set your own sharing answer (`answer`: `yes` or `no`) and write an audit line; the same answer again changes nothing; refused with 409 while an admin does not allow sharing, and with 403 for a call with `as=`; there is no way to set the answer of another account"),
   r("GET", "account/mail-notifications", "yes", "your own e-mail switches (#1375): `available` (e-mail is set up and your account has a real address), `needs` (mail when a run of yours needs you) and `done` (mail when a run of yours finishes); only your own account, also for an admin; a call with `as=` is refused with 403"),
   r("PUT", "account/mail-notifications", "yes", "set your own e-mail switches (`needs` and/or `done`, true or false); refused with 409 while e-mail is not set up or your account has no real address, and with 403 for a call with `as=`; there is no way to set the switches of another account"),
+  r("GET", "account/second-factor", "yes", "your own second factor (#1704): `available` (false for an account that signs in through the identity provider), `on`, `recoveryLeft` and `required`; never the key; only your own account, also for an admin; a call with `as=` is refused with 403"),
+  r("POST", "account/second-factor", "yes", "start turning on the one-time code of an authenticator app: the answer has the new key (`secret`) and its `uri`, shown once; a new start gives a new key; refused with 409 when it is on already, and with 403 for a call with `as=`"),
+  r("POST", "account/second-factor/confirm", "yes", "finish the set-up with a code (`code`) from the app: the answer has ten recovery codes, shown once; audited; a wrong code or an old set-up is a 400"),
+  r("POST", "account/second-factor/off", "yes", "turn the second factor off with a right code (`code`); audited; a wrong code counts like a wrong password and is a 403; refused with 409 while an admin requires a second factor"),
+  r("POST", "account/second-factor/recovery-codes", "yes", "replace all recovery codes: the answer has ten new codes, shown once; audited; refused with 409 when the second factor is off"),
   r("GET", "account/metrics-sharing/preview", "yes", "what the shared metrics would send and what was sent last: `next` (the day and the report of the next push) and `last` (time, day and the receiver's answer, or null before any send); a user gets a report of their own runs only and no body of the last report, an admin the install's report and the last report; the install id is always zeros; a call with `as=` is refused with 403"),
   r("GET", "credentials", "yes", "your stored credentials"),
   r("POST", "credentials", "yes", "store a credential"),
@@ -183,6 +189,8 @@ export const RULES: Rule[] = [
   r("GET", "users/limits", "no", "the default limits for all accounts and the overrides per account (all three are enforced)"),
   r("PUT", "users/limits", "no", "set or clear the default limits: runs at the same time, runs per day, daily budget in USD (null clears one)"),
   r("POST", "users", "no", "add an account without a password; the answer has its one-time set-password token; optional `view` (`simple`, `advanced`, `admin`, open to the role): a Simple account opens the Get started guide after its first password"),
+  r("PUT", "users/second-factor-required", "no", "require a second factor (`required`: true or false) for every local account that signs in with a password (#1704); audited as a settings change"),
+  r("DELETE", "users/:id/second-factor", "no", "take the second factor of a person away (a lost phone); audited; the sessions stay; 409 when there is none"),
   r("PUT", "users/:id", "no", "change the name, e-mail or role of an account"),
   r("PUT", "users/:id/limits", "no", "set or clear the limits of one account; a cleared one follows the default again"),
   r("POST", "users/:id/block", "no", "block an account, end its sessions and cancel its queued jobs"),
