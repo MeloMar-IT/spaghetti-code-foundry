@@ -3860,4 +3860,5 @@ The governor's history and its card (#756). `src/ops/governor-history.ts` reads 
   import values from `draft.ts` and `draft-split.ts`, but `draft-split.ts` imports only types from `draft.ts`.
 - **Multi-user completion:** separate watchers per repository, runs with the repository's own
   credentials, fair-use limits.
-- **Later:** e-mail, per-user agent accounts, more than one machine.
+- **Later:** e-mail, per-user agent accounts.
+- **More than one machine:** a draft design, not built: [design/workers/PLAN.md](design/workers/PLAN.md) (#1639).
