@@ -611,13 +611,21 @@ function chainTarget(fingerprint: string): { repo: string; issue: number } | und
   return repo ? { repo: repo.toLowerCase(), issue: Number.parseInt(m[2] ?? "", 10) } : undefined;
 }
 
-/** True when whether the blocking issue is still parked cannot be told: its run, or a run changed lately, is unreadable. */
+/** Would the detector report this issue if its run were parked? An unreadable run can only hide a chain that still exists. */
+function stillWaitedFor(list: IssueListInput, issue: number): boolean {
+  return deadChains({ ...list, parked: [...list.parked, issue] }).some((e) => e.issue === issue && e.reason === "parked");
+}
+
+/**
+ * True when whether the blocking issue is still parked cannot be told: its run, or a run changed lately, is unreadable.
+ * Not when the list already proves the chain is over (a completion label, a closed issue, no story waits for it).
+ */
 function parkedUnsure(list: IssueListInput, issue: number, input: DetectorInput, stored: Finding | undefined): boolean {
+  if (!stillWaitedFor(list, issue)) return false;
   if (list.unknown?.includes(issue)) return true;
+  // An unreadable run is missing from the run list, so it looks like no run at all.
   if (stored?.evidence.deadEnd?.reason !== "parked") return false;
-  // An unreadable run is missing from the run list, so it looks like no run at all. Only an open labelled issue can be parked.
-  const open = list.issues.some((r) => r.number === issue && r.state === "open" && r.labels.some((l) => list.labels.includes(l)));
-  return open && input.unreadableRunSince?.(Date.parse(stored.lastSeen)) === true;
+  return input.unreadableRunSince?.(Date.parse(stored.lastSeen)) === true;
 }
 
 /** Open stories wait for an issue that will never be built: the chain behind it stands still. */
