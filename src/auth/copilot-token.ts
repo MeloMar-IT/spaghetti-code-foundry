@@ -110,18 +110,30 @@ export function resolvePendingCopilotLocked(): boolean {
 }
 
 /** The same, for the server start. Best effort: never throws, and names the outcome in `log` (fixed words only). */
-export function resolveCopilotTokenPending(log?: Log): void {
-  let msg: string | undefined;
+export function resolveCopilotTokenPending(log?: Log): CopilotPendingOutcome {
+  const { outcome, message } = tryResolveCopilotTokenPending(500);
   try {
-    if (withAuthLock(() => resolvePendingCopilotLocked(), 500)) msg = "audit: the outcome of an unfinished Copilot token change was written";
-  } catch (e) {
-    const why = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
-    msg = `audit: an unfinished Copilot token change could not be resolved (${why})`;
-  }
-  try {
-    if (msg) log?.(msg);
+    if (message) log?.(message);
   } catch {
     // the log itself must not stop the server
+  }
+  return outcome;
+}
+
+/** `done`: no record, or its line was already there. `written`: the line was written. `locked`/`failed`: the record stays. */
+export type CopilotPendingOutcome = "done" | "written" | "locked" | "failed";
+
+/** One attempt to settle the record. Never throws; the message uses fixed words only. */
+export function tryResolveCopilotTokenPending(waitMs = 500): { outcome: CopilotPendingOutcome; message?: string } {
+  try {
+    if (withAuthLock(() => resolvePendingCopilotLocked(), waitMs)) {
+      return { outcome: "written", message: "audit: the outcome of an unfinished Copilot token change was written" };
+    }
+    return { outcome: "done" };
+  } catch (e) {
+    const why = e instanceof StoreError ? `${basename(e.file)} ${e.kind}` : "unexpected error";
+    const outcome = e instanceof StoreError && e.kind === "locked" ? "locked" : "failed";
+    return { outcome, message: `audit: an unfinished Copilot token change could not be resolved (${why})` };
   }
 }
 
