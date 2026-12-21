@@ -294,6 +294,11 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
+  "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
+  "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
+  "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
+  "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
@@ -469,6 +474,8 @@ describe("the table", () => {
     expect(findRule("PUT", ["repos", "a", "auth"])?.path).toBe("repos/:id/auth");
     expect(findRule("POST", ["repos", "a", "test"])?.path).toBe("repos/:id/test");
     expect(findRule("GET", ["repos", "a", "ready"])?.path).toBe("repos/:id/ready");
+    expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
+    expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
