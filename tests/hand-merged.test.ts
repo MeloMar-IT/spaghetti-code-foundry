@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { loadFlow } from "../src/flow/load.js";
 import { branchMerged, compareState } from "../src/github.js";
-import { HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type HandMergeSource } from "../src/queue/hand-merged.js";
+import { branchSourceState, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, type BranchSource, type HandMergeSource } from "../src/queue/hand-merged.js";
+import type { BranchMergeState } from "../src/stories/store.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
 type Facts = Parameters<typeof handMergeRevision>[0];
@@ -227,6 +228,59 @@ describe("the record of hand merges", () => {
     record.set("acme/app", found);
     expect(logged.join()).toContain("not saved");
     expect(record.get("acme/app", "r1", "a")).toEqual(pr);
+  });
+});
+
+describe("a branch read before its pushed commit (#1698)", () => {
+  const withSha: BranchSource = { kind: "branch", head: "feature/1-x", base: "develop", sha: SHA40 };
+  const noSha: BranchSource = { kind: "branch", head: "feature/1-x", base: "develop" };
+  /** A fake compare that records [base, head, ms] and answers from a map by head. */
+  const fake = (answers: Record<string, BranchMergeState>) => {
+    const calls: [string, string, number][] = [];
+    return { calls, compare: async (base: string, head: string, ms: number) => { calls.push([base, head, ms]); return answers[head] ?? "unknown"; } };
+  };
+  const clock = (...values: number[]) => { let i = 0; return () => values[Math.min(i++, values.length - 1)]!; };
+
+  it("a merged branch is final", async () => {
+    const f = fake({ "feature/1-x": "merged", [SHA40]: "not_merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000)).toBe("merged");
+    expect(f.calls).toEqual([["develop", "feature/1-x", 5000]]);
+  });
+
+  it("a branch that is not merged is final: the commit is not read", async () => {
+    const f = fake({ "feature/1-x": "not_merged", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000)).toBe("not_merged");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("an unknown answer is final", async () => {
+    const f = fake({ "feature/1-x": "unknown", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, () => 5000)).toBe("unknown");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("a gone branch with a commit reads the commit with the time that is left", async () => {
+    const f = fake({ "feature/1-x": "gone", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, clock(5000, 1200))).toBe("merged");
+    expect(f.calls).toEqual([["develop", "feature/1-x", 5000], ["develop", SHA40, 1200]]);
+  });
+
+  it("a gone branch without a commit stays gone", async () => {
+    const f = fake({ "feature/1-x": "gone" });
+    expect(await branchSourceState(noSha, f.compare, () => 5000)).toBe("gone");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("a gone branch with no time left for the commit is unknown", async () => {
+    const f = fake({ "feature/1-x": "gone", [SHA40]: "merged" });
+    expect(await branchSourceState(withSha, f.compare, clock(5000, 0))).toBe("unknown");
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("the first read gets a timeout of at least 1", async () => {
+    const f = fake({ "feature/1-x": "merged" });
+    await branchSourceState(withSha, f.compare, () => -50);
+    expect(f.calls[0]![2]).toBe(1);
   });
 });
 

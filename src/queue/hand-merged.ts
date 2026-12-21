@@ -10,14 +10,33 @@ import { validBranchName } from "../auth/repo-settings.js";
 import type { RunSummary } from "../engine/state.js";
 import { stepIs } from "../next-step.js";
 import { writeAtomic } from "../restart-gate.js";
+import type { BranchMergeState } from "../stories/store.js";
 import { codeMerged } from "./overrule.js";
 
 /** At most this many pull request and branch reads per check. */
 export const HAND_MERGE_READS_PER_CHECK = 10;
 const MAX_ENTRIES = 5000;
 
-/** A branch source may carry `sha`, the commit the push sent: it is compared when the branch is deleted after the merge (#1684). */
+/** A branch source may carry `sha`, the commit the push sent: it is compared only when the branch is gone (#1684, #1698). */
 export type HandMergeSource = { kind: "pr"; pr: number } | { kind: "branch"; head: string; base: string; sha?: string };
+export type BranchSource = Extract<HandMergeSource, { kind: "branch" }>;
+
+/**
+ * Is a branch source merged? The branch name is compared first: a person may rebase or amend the branch and
+ * force-push it before the merge, so the pushed commit is never in the base (#1698). Only when the branch is gone
+ * (deleted after the merge, #1684) and the push saved a commit, that commit is compared, within the time left.
+ */
+export async function branchSourceState(
+  s: BranchSource,
+  compare: (base: string, head: string, timeoutMs: number) => Promise<BranchMergeState>,
+  msLeft: () => number,
+): Promise<BranchMergeState> {
+  const byName = await compare(s.base, s.head, Math.max(1, msLeft()));
+  if (byName !== "gone" || !s.sha) return byName;
+  const left = msLeft();
+  if (left <= 0) return "unknown";
+  return await compare(s.base, s.sha, left);
+}
 export type HandMergeState = "merged" | "not_merged" | "unknown";
 export interface HandMergeFound { runId: string; rev: string; source: HandMergeSource }
 

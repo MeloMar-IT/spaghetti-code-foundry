@@ -2,7 +2,7 @@
 // person merges it into develop there and deletes the branch, and the first watcher check finds it. The fake gh answers
 // the compare from that remote's history, so nothing about the merge is planted. One unmerged branch is the control.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -84,7 +84,15 @@ const plant = (n: number, output: string) => {
 beforeAll(() => { gh = fakeGithub(); });
 afterAll(() => gh.restore());
 
+/** Clears what one case leaves in the shared fake: the gh log and its side files, runs and the hand-merge record. */
+const resetFake = () => {
+  for (const f of readdirSync(gh.tmp)) if (f.startsWith("gh.log")) rmSync(join(gh.tmp, f), { force: true });
+  writeFileSync(join(gh.tmp, "gh.log"), "");
+  for (const f of ["runs", "hand-merged.json"]) rmSync(join(gh.tmp, f), { recursive: true, force: true });
+};
+
 beforeEach(() => {
+  resetFake();
   tmp = mkdtempSync(join(tmpdir(), "hand-merge-chain-"));
   savedHome = process.env.FACTORY_HOME;
   process.env.FACTORY_HOME = join(tmp, "home");
@@ -141,9 +149,52 @@ describe("a branch merged by hand and deleted before the first check (#1684)", (
     await w.tick();
     expect(w.status.lastError).toBeUndefined();
 
-    // The compare was made with the pushed commit, not with the deleted branch.
-    expect(gh.ghLog()).toContain(`compare/develop...${mergedSha}`);
-    expect(gh.ghLog()).not.toContain("compare/develop...feature/1-x?");
+    // The branch is compared first (404: it is deleted), then the pushed commit (#1698).
+    const log = gh.ghLog();
+    expect(log).toContain("compare/develop...feature/1-x?");
+    expect(log).toContain(`compare/develop...${mergedSha}`);
+    expect(log.indexOf("compare/develop...feature/1-x?")).toBeLessThan(log.indexOf(`compare/develop...${mergedSha}`));
+    expect(itemsOf(w, scheduler, 5)).toEqual([]);
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0]).toContain(`--add-label ${DONE}`);
+    expect(itemsOf(w, scheduler, 6)).toHaveLength(1);
+  });
+});
+
+describe("a branch rewritten and force-pushed by a person, then merged (#1698)", () => {
+  it("is found through its name; an unmerged rewrite stays", async () => {
+    const rewrite = () => {
+      git("commit", "--amend", "-qm", "amended");
+      git("push", "-q", "--force", "origin", "HEAD");
+    };
+    git("checkout", "-q", "-b", "feature/1-x");
+    commit("b.txt", "b\n");
+    const out5 = runPush();
+    const old5 = git("rev-parse", "HEAD");
+    rewrite();
+    expect(git("rev-parse", "HEAD")).not.toBe(old5);
+
+    // The control: rewritten and force-pushed, never merged.
+    git("checkout", "-q", "-b", "feature/6-x", "origin/develop");
+    commit("c.txt", "c\n");
+    const out6 = runPush();
+    rewrite();
+
+    // The merge on GitHub; the branch is kept.
+    git("checkout", "-q", "-B", "develop", "origin/develop");
+    git("merge", "--no-ff", "-q", "-m", "Merge #5", "feature/1-x");
+    git("push", "-q", "origin", "develop");
+
+    plant(5, out5);
+    plant(6, out6);
+    process.env.FAKE_GH_ISSUES = JSON.stringify([5, 6].map((number) => ({ number, title: `issue ${number}`, state: "OPEN", labels: [{ name: T }, { name: FAILED }] })));
+
+    const scheduler = newScheduler();
+    const w = watcher(scheduler);
+    await w.tick();
+    expect(w.status.lastError).toBeUndefined();
+    expect(gh.ghLog()).toContain("compare/develop...feature/1-x?");
+    expect(gh.ghLog()).not.toContain(`compare/develop...${old5}`);
     expect(itemsOf(w, scheduler, 5)).toEqual([]);
     expect(edits()).toHaveLength(1);
     expect(edits()[0]).toContain(`--add-label ${DONE}`);

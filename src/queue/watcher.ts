@@ -19,7 +19,7 @@ import { commentReads, extraWaitingIssues, EXTRA_READS_PER_CHECK, EXTRA_READ_MEM
 import { localWatcherProblem } from "../repos/watchers.js";
 import { localWatcherConfig, watcherRepoAccess, type WatcherRepoAccess } from "./watcher-local.js";
 import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusComment, withGhEnv, type Comment, type Issue, type RestIssue } from "../github.js";
-import { storeFor, type StoryStore } from "../stories/store.js";
+import { storeFor, type BranchMergeState, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { dependencyTriesFor } from "./dependency-tries.js";
 import { dependencyRetryDue, failedIndex, failureSummary, isBaselineStop } from "../failure.js";
@@ -51,7 +51,7 @@ import { bugStoryLive, runIsLive, stampHolds, waitStarts } from "./wait-reason.j
 import { StatusComments } from "./status-comment.js";
 import { appBase, appLink } from "../public-url.js";
 import { notCodeStop, parkedComment, wantsPark } from "./park.js";
-import { handMergedFile, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, sourceText, type HandMergeFound, type HandMergeSource, type HandMergeState } from "./hand-merged.js";
+import { branchSourceState, handMergedFile, HandMergeReads, HandMergeRecord, handMergeRevision, handMergeSources, sourceText, type HandMergeFound, type HandMergeSource, type HandMergeState } from "./hand-merged.js";
 import { ackedNotPlanned, acceptedComment, codeMerged, findOverrules, FOLLOWUP_SEARCH_LIMIT, followUpComment, followUpSince, hasPlanStep, noteComment, overruleAction, parseOverrule, PLANNED_LINE, plannedKeys, type Overrule } from "./overrule.js";
 import { filesToCheck, idleAnswers, openOwnerAsk, OWNER_FILE_MARK } from "./owner-action.js";
 import { validBranchName } from "../auth/repo-settings.js";
@@ -747,10 +747,14 @@ export class Watcher {
     const until = Date.now() + HAND_MERGE_MS;
     const read = async (s: HandMergeSource, c: { issue: number }): Promise<HandMergeState> => {
       // The round stops at the deadline before it starts a read (see HandMergeReads.next), so time is left here.
-      const limit = Math.max(1, Math.min(HAND_MERGE_READ_MS, until - Date.now()));
+      const msLeft = (): number => Math.min(HAND_MERGE_READ_MS, until - Date.now());
+      const compare = async (base: string, head: string, ms: number): Promise<BranchMergeState> => {
+        try { return await this.store.branchMerged(base, head, ms); } finally { alive(); }
+      };
       let state: string;
       try {
-        state = s.kind === "pr" ? await this.store.changeState(s.pr, limit) : await this.store.branchMerged(s.base, s.sha ?? s.head, limit); // the pushed commit when known: a deleted branch is still found (#1684)
+        // A branch by its name first (it may be rewritten, #1698); the pushed commit only when the branch is gone (#1684).
+        state = s.kind === "pr" ? await this.store.changeState(s.pr, Math.max(1, msLeft())) : await branchSourceState(s, compare, msLeft);
       } catch (e) {
         alive();
         this.d.log(`[${this.cfg.id}] ! #${c.issue} hand merge check: ${errorLine((e as Error).message)}`);
