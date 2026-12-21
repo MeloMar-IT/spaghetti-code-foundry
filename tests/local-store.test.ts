@@ -6,7 +6,7 @@ import { STATUS_MARKER } from "../src/github.js";
 import { openDependencies } from "../src/queue/deps.js";
 import { LocalStore, NO_CHANGES, UNREADABLE_TITLE } from "../src/stories/local-store.js";
 import { type FileStory, formatStoryFile, parseStoryFile } from "../src/stories/story-file.js";
-import { storyStoreContract } from "./story-store-contract.js";
+import { describeStoreContract } from "./store-contract.js";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -33,7 +33,9 @@ const read = (d: string, name: string): string => readFileSync(join(folder(d), n
 const nameOf = (d: string, n: number): string => readdirSync(folder(d)).find((f) => f.startsWith(`${n}-`))!;
 const leftovers = (d: string): string[] => readdirSync(folder(d)).filter((f) => !/^\d+-.*\.md$/.test(f) && f !== "next-number");
 
-storyStoreContract("LocalStore", () => ({ store: new LocalStore(proj(), "local/x", { commit: false }), login: "Foundry" }));
+describeStoreContract("LocalStore", () => ({ store: new LocalStore(proj(), "local/x", { commit: false }), login: "Foundry",
+  // The texts are written out, not imported: a changed text in the store must fail the contract, not move with it.
+  noChanges: "Pull requests are not available for a local project", noPlatform: "Releases, tags and CI runs are not supported for a local project" }));
 
 describe("LocalStore numbering", () => {
   it("counts up from 1 and never gives a number back", async () => {

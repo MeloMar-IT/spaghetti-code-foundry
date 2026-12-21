@@ -10,6 +10,7 @@ const GH_LABEL_KEYS = ["color", "description", "id", "name"];
  * What every story store must do the same way. `subject` is called before each test and returns a store that starts without stories,
  * and the login the store writes on its comments. Each case makes its own stories and uses only the numbers it gets back.
  * `texts: false` skips the cases that compare the step texts (the GitHub side needs a jq binary).
+ * Adapters call `describeStoreContract` (tests/store-contract.ts), which runs these cases and adds the others.
  */
 export function storyStoreContract(name: string, subject: () => { store: StoryStore; login: string }, o: { texts?: boolean } = {}): void {
   describe(`${name} keeps the story store contract`, () => {
