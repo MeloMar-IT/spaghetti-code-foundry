@@ -2,7 +2,7 @@ import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { RunIndex } from "../engine/run-index.js";
-import { allRunsDirsAsync, runFile, runsArchiveDir, runsArchiveInAsync, WORKSPACES_DIR, type RunSummary } from "../engine/state.js";
+import { allRunsDirsAsync, listRunsDirsAsync, runFile, runsArchiveDir, runsArchiveInAsync, WORKSPACES_DIR, type RunSummary } from "../engine/state.js";
 import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
 import { readHeal } from "../help/self-heal.js";
 import { askedRuns, finishedByOlderVersion, healingFigures, healingOf, healingRunOf, healingRunOfBrief, healingRunOfRecord, healingWellFormed, hasOpenCase, inheritedHealing, settled, storyKeyOf, type HealedBy, type HealingFigures, type HealingRun, type RunHealing } from "./healing.js";
@@ -219,7 +219,7 @@ const indexes = new Map<string, { index: RunIndex; pass?: Promise<void>; built: 
 
 function indexOf(runsDir: string): { index: RunIndex; pass?: Promise<void>; built: boolean } {
   let entry = indexes.get(runsDir);
-  if (!entry) indexes.set(runsDir, (entry = { index: new RunIndex(runsDir, { listDirs: allRunsDirsAsync }), built: false }));
+  if (!entry) indexes.set(runsDir, (entry = { index: new RunIndex(runsDir, { listDirs: listRunsDirsAsync }), built: false }));
   return entry;
 }
 
