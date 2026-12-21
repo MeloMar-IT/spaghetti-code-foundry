@@ -644,6 +644,13 @@ move or delete a file, and that `git push` and Keychain (`security`) commands ar
 when Claude's own sandbox lets Bash through, and when Bash is not one of the step's tools. Over 120 rules, the note says
 how many are not listed.
 
+The note also names the shell commands that were refused earlier in the same run, in any earlier step (for example
+`implement` before `fix_develop`), so the step does not try them again or a variant of them. The list is newest first,
+without repeats, at most 10 commands, and each command is cut to 80 characters (with ` …` added when cut). Backticks and
+control characters are removed. `git push` and Keychain commands are left out (the note already says they are refused),
+and so are commands the step's own rules allow. The list comes from the run's own records and is only text in the
+system prompt: it is never put into a shell command, and the flow's `allowed_tools` and permissions do not change.
+
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
   are installed on the computer are allowed. Each call goes through a checked gate (`tools/image-gate.mjs`). The gate
   allows a fixed list of options and paths that stay inside the run's workspace (links are followed). It refuses
