@@ -67,7 +67,7 @@ export function topCausesBlock(measure, heading = "h4") {
   const counted = typeof measure?.counted === "number" && measure.counted > 0;
   const body = causes.length
     ? h("ol", {}, ...causes.map((c) => h("li", {}, `${c.label}: ${c.rounds} ${c.rounds === 1 ? "round" : "rounds"}`)))
-    : h("p", { class: "muted" }, counted ? "No rounds after the first in this window." : "No story runs with readable evidence in this window, so the causes are not known.");
+    : h("p", { class: "muted" }, counted ? "No rounds after the first in this window." : "No change runs with readable evidence in this window, so the causes are not known.");
   return [h(heading, {}, "Top causes"), body];
 }
 
