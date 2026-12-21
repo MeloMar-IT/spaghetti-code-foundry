@@ -585,6 +585,7 @@ export class LocalStore implements StoryStore {
       create: async () => noPlatform(),
       remove: async () => noPlatform(),
       removeAsset: async () => noPlatform(),
+      updateNotes: async () => noPlatform(),
       upload: async () => noPlatform(),
       tagObject: async () => noPlatform(),
       tagRefs: async () => noPlatform(),
