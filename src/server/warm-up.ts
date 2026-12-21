@@ -33,11 +33,16 @@ export interface IndexWait {
   readonly ready: boolean;
   whenReady(): Promise<void>;
   refresh(): Promise<void>;
+  /** Stops the index: a pass still running publishes nothing after this. */
+  stop(): void;
 }
+
+const NOT_COMPLETE = "the run index is not complete; the start is stopped, try again";
 
 /**
  * Waits until the run index is complete. A pass that ended incomplete (a folder could not be listed) is run again every
- * `retryMs`; past `deadlineMs` this throws, so a warm-up never announces a half-built index.
+ * `retryMs`. Every wait, also one on a stalled pass, is limited by `deadlineMs`: past it the index is stopped (an expired
+ * pass publishes nothing) and this throws, so a warm-up never announces a half-built index.
  */
 export async function untilReady(
   index: IndexWait,
@@ -46,11 +51,29 @@ export async function untilReady(
   const now = o.now ?? Date.now;
   const wait = o.wait ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const until = now() + (o.deadlineMs ?? 60_000);
-  await index.whenReady();
+  const expire = (): Error => {
+    index.stop();
+    return new Error(NOT_COMPLETE);
+  };
+  const bounded = async (work: () => Promise<void>): Promise<void> => {
+    const left = until - now();
+    if (left <= 0) throw expire();
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<"expired">((r) => {
+      timer = setTimeout(() => r("expired"), left);
+    });
+    try {
+      // the race keeps a handler on the abandoned work, so a late rejection is not unhandled
+      if ((await Promise.race([work().then(() => "done" as const), expired])) === "expired") throw expire();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  await bounded(() => index.whenReady());
   while (!index.ready) {
-    if (now() >= until) throw new Error("the run index is not complete; the start is stopped, try again");
-    await wait(o.retryMs ?? 500);
-    await index.refresh();
+    if (now() >= until) throw expire();
+    await bounded(() => wait(Math.min(o.retryMs ?? 500, Math.max(0, until - now()))));
+    await bounded(() => index.refresh());
   }
 }
 

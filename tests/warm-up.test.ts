@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { parseFlow } from "../src/flow/load.js";
 import { MARKER_NAME, NOTE_NAME, dataHomePending, homePaths } from "../src/home.js";
@@ -10,17 +10,67 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { WARM_UP_NO_CHANNEL, untilReady, warmUpFromEnv, type WarmUpMessage, type WarmUpProcess } from "../src/server/warm-up.js";
 
 describe("untilReady", () => {
+  // the deadline timers are fake: the test advances the clock to the deadline (no real waiting, no timing race)
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("runs the index again until it is complete", async () => {
     let passes = 0;
-    const index = { ready: false, whenReady: async () => {}, refresh: async () => void (passes++, (index.ready = passes >= 2)) };
+    let stops = 0;
+    const index = { ready: false, whenReady: async () => {}, refresh: async () => void (passes++, (index.ready = passes >= 2)), stop: () => void stops++ };
     await untilReady(index, { wait: async () => {} });
     expect(index.ready).toBe(true);
     expect(passes).toBe(2);
+    expect(stops).toBe(0);
   });
 
   it("fails past the deadline instead of reporting an incomplete index", async () => {
-    const index = { ready: false, whenReady: async () => {}, refresh: async () => {} };
+    let stops = 0;
+    const index = { ready: false, whenReady: async () => {}, refresh: async () => {}, stop: () => void stops++ };
     await expect(untilReady(index, { deadlineMs: 0, now: () => 1000, wait: async () => {} })).rejects.toThrow("not complete");
+    expect(stops).toBe(1);
+  });
+
+  it("fails at the deadline when the first pass never ends (#1700)", async () => {
+    let stops = 0;
+    let started = false;
+    const index = {
+      ready: false,
+      whenReady: () => {
+        started = true;
+        return new Promise<void>(() => {});
+      },
+      refresh: async () => {},
+      stop: () => void stops++,
+    };
+    const outcome = expect(untilReady(index, { deadlineMs: 20 })).rejects.toThrow("not complete");
+    await vi.advanceTimersByTimeAsync(20);
+    await outcome;
+    expect(started).toBe(true);
+    expect(stops).toBe(1);
+  });
+
+  it("fails at the deadline when a refresh never ends (#1700)", async () => {
+    let stops = 0;
+    let refreshed = false;
+    const index = {
+      ready: false,
+      whenReady: async () => {},
+      refresh: () => {
+        refreshed = true;
+        return new Promise<void>(() => {});
+      },
+      stop: () => void stops++,
+    };
+    const outcome = expect(untilReady(index, { deadlineMs: 20, wait: async () => {} })).rejects.toThrow("not complete");
+    await vi.advanceTimersByTimeAsync(20);
+    await outcome;
+    expect(refreshed).toBe(true);
+    expect(stops).toBe(1);
   });
 });
 

@@ -122,6 +122,9 @@ export class RunIndex {
     if (this.running || this.stopped) return;
     this.running = true;
     try {
+      // The slots as they were before the listing starts: a run saved while the folders are listed is not in the copy,
+      // so the clean-up below never drops it (#1700). indexSlots() is a live iterator, so the copy is an array.
+      const snapshot = [...indexSlots()];
       const answer = await this.listDirs(this.runsDir);
       const found = Array.isArray(answer) ? answer : answer.dirs;
       const discovered = Array.isArray(answer) ? true : answer.complete;
@@ -156,17 +159,17 @@ export class RunIndex {
           }
         }
       }
-      // What was there before the pass: a slot written (or created) while we read is a different object and is kept.
-      // A folder that left the list (a workspace removed) counts too: its slots are dropped below.
+      // What was there before the pass (the copy above): a slot written (or created) while we read is a different object
+      // or not in it, and is kept. A folder that left the list (a workspace removed) counts too: its slots are dropped below.
       const known = new Set([...this.dirs, ...dirs]);
       const before = new Map<string, IndexSlot>();
-      for (const s of indexSlots()) if (known.has(s.runsDir)) before.set(runFile(join(s.runsDir, s.id)), s);
+      for (const s of snapshot) if (known.has(s.runsDir)) before.set(runFile(join(s.runsDir, s.id)), s);
       const unread: string[] = [];
       for (let i = 0; i < wanted.length; i += this.batch) {
         if (i > 0) await this.yieldTurn();
         if (this.stopped) return;
         const batch = wanted.slice(i, i + this.batch);
-        const got = await Promise.all(batch.map((w) => readIndexSlotAsync(w.dir, w.id)));
+        const got = await Promise.all(batch.map((w) => readIndexSlotAsync(w.dir, w.id, () => this.stopped)));
         // a file that is gone is not a short list
         for (const [j, w] of batch.entries()) if (got[j]?.status === "failed") unread.push(w.id);
       }

@@ -14,7 +14,7 @@ import { readFindings } from "../monitor/findings.js";
 import { isImportPaused } from "../data/import-pause.js";
 import { ensureInstall, isOtherInstallPaused, isRetired, retiredState, retiredText } from "../data/install.js";
 import { otherInstallDetector } from "../queue/other-install.js";
-import { allRunsDirs, loadRun, type RunSummary } from "../engine/state.js";
+import { allRunsDirs, listRunsDirsAsync, loadRun, type RunSummary } from "../engine/state.js";
 import { needsDockerApiStory } from "../test-env-story.js";
 import { hideKeyVars, redactText } from "../credentials/redact.js";
 import { providerKeyVars } from "../agents/targets.js";
@@ -435,7 +435,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     await probeSignIn(); // a warm-up start asks in begin()
   }
   opts.onStartStage?.("index");
-  const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1" });
+  const runIndex = new RunIndex(opts.runsDir, { live: process.env.FACTORY_RUN_INDEX_SYNC !== "1", listDirs: listRunsDirsAsync });
   loaded.runIndex = runIndex;
   if (!warming) runIndex.start();
   else {
