@@ -14,6 +14,13 @@ export interface Stats {
   byAccount: { account: string; runs: number; costUsd: number; today: Today }[];
   failingSteps: { step: string; failures: number; runs: number }[];
   loops: { step: string; extraVisits: number }[];
+  /** Agent steps whose program reports no cost (GitHub Copilot): not in any cost figure. */
+  unreported: { runs: number; steps: number };
+}
+
+/** A step run by GitHub Copilot, which reports no cost and no token counts. */
+export function copilotStep(h: Pick<StepRecord, "agent">): boolean {
+  return h.agent?.startsWith("copilot") === true;
 }
 
 /** What a run works on: a GitHub issue / PR / CI run / chore, or (without those) just itself. */
@@ -141,6 +148,7 @@ export function computeStats(runs: RunSummary[], days = 30, now = new Date()): S
   const loops = new Map<string, number>();
   const totals = { runs: 0, costUsd: 0, succeeded: 0, failed: 0, stopped: 0, waiting: 0 };
   const replaced = supersededRuns(runs);
+  const unreported = { runs: 0, steps: 0 };
 
   for (const r of inRange) {
     const isToday = new Date(r.startedAt).toDateString() === day;
@@ -191,7 +199,9 @@ export function computeStats(runs: RunSummary[], days = 30, now = new Date()): S
       }
       byAccount.set(account, a);
     }
+    let copilotHere = 0;
     for (const h of r.history) {
+      if (copilotStep(h)) copilotHere++;
       const key = `${r.flow} · ${h.id}`;
       if (!h.ok) {
         const s = stepFail.get(key) ?? { failures: 0, runs: new Set<string>() };
@@ -200,6 +210,10 @@ export function computeStats(runs: RunSummary[], days = 30, now = new Date()): S
         stepFail.set(key, s);
       }
       if (h.visit > 1) loops.set(key, (loops.get(key) ?? 0) + 1);
+    }
+    if (copilotHere > 0) {
+      unreported.runs++;
+      unreported.steps += copilotHere;
     }
   }
 
@@ -227,5 +241,6 @@ export function computeStats(runs: RunSummary[], days = 30, now = new Date()): S
     byAccount: accounts,
     failingSteps: [...stepFail].map(([step, v]) => ({ step, failures: v.failures, runs: v.runs.size })).sort((a, b) => b.failures - a.failures).slice(0, 10),
     loops: [...loops].map(([step, extraVisits]) => ({ step, extraVisits })).sort((a, b) => b.extraVisits - a.extraVisits).slice(0, 10),
+    unreported,
   };
 }

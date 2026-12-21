@@ -4007,6 +4007,11 @@ The token stays in the step's own `copilot-home` folder. Before and after each c
 the token; a file that holds it is deleted and the log warns with its name. If the folder cannot be checked
 (for example a full disk or too many files), the step fails.
 
+**Cost and budgets.** GitHub Copilot reports no cost and no token counts. With **Enforce cost limits** on, the log of
+a Copilot step says "GitHub Copilot reports no cost: this step is not counted in budgets", once for the step. Its
+steps are not in the spending totals, the daily or run budgets, or the usage forecasts. They are shown as "not
+reported" on the Dashboard and in `scf limits`, never as free.
+
 **Training.** On individual GitHub plans, GitHub may use the inputs and outputs of Copilot to train its
 models unless you opt out in your account settings. Check that setting before you store the token.
 
@@ -4129,9 +4134,10 @@ Without a matching rule, a step uses its own model, then the flow's default, the
 [Coder and reviewer](#coder-and-reviewer)), then the **Default model**.
 
 **Fallback models** are tried in order when a model hits a rate or usage limit. With **Continue on
-the first free one (local / ChatGPT) when a budget runs out, instead of pausing** ticked, runs switch
-to the first free fallback (local or ChatGPT) instead of pausing when the daily or run budget is used
-up.
+the first free one (local / ChatGPT / GitHub Copilot) when a budget runs out, instead of pausing** ticked, runs switch
+to the first free fallback (local, ChatGPT or GitHub Copilot) instead of pausing when the daily or run budget is used
+up. GitHub Copilot reports no usage, so a step that runs on it is not counted in the budgets; the run log says so
+when the switch picks Copilot.
 
 ---
 
@@ -6580,6 +6586,10 @@ With `governor.usage_percent: 80`, `scf limits auto on` and a reading, the thres
 once about 80% of a week is used, runs at once go down to 1 (or to `governor.floor` when that is set and
 higher) until the reset, and the report says that this is the reason. Not set, only the forecast slows
 down; a threshold that is set but not yet reached changes nothing.
+
+**GitHub Copilot.** Copilot reports no token counts, so it has no limit to forecast: `scf limits set copilot …` is
+refused, with the reason. When Copilot steps ran in the last 24 hours, the report has a "GitHub Copilot" section
+that gives their number and says they are not in the forecasts.
 
 **What holds work up.** It follows two kinds of waiting: a story that stepped aside for files
 another run holds, and a story that waits for one it depends on (from the service log of the last
@@ -10682,6 +10692,8 @@ move is yours — the same as **Needs you** in the **Changes** list), the **Wait
 labelled issue that isn't being worked on: who has the next move, what to do, why, and a link;
 lines for you come first), cost per day, the **By user** card (admins: name, runs and cost for the last 30 days, highest cost first, plus today's runs, runs active now and today's cost; runs without an owner are one line "no owner", a deleted account is "deleted user"; the costs add up to the 30-day spend), the **By AI account** card (admins only, after **By user**: each shared AI account with its runs and cost for the last 30 days, plus today's runs and cost; the owner's own login is the line **Owner's setup**, and an account that was removed is the line "removed account"; the costs add up to the 30-day spend; the card is hidden when every run used the owner's setup), results per flow and per repository (with today's runs and cost),
 the steps where runs fail most, and eval results. If one part cannot be loaded, for example the evals, that part says "Could not load evals." with **Retry**, and the rest of the page is shown.
+
+**GitHub Copilot.** When Copilot steps ran in the period the dashboard shows, a warning line sits above **Cost per day**: "GitHub Copilot: N steps, cost not reported (not in these totals)". It is not shown when none ran. The spend figures leave those steps out.
 
 **By user and limits.** Where an account has limits (fair use), the card shows them next to the numbers, for example `2 / 5` for runs today against the limit. An account that has reached a limit (runs at the same time, runs per day, or cost per day) gets an **at limit** mark. Accounts that have limits or a run active now are listed even without runs in the last 30 days. A deleted account ("deleted user") has no limits and no mark. "Today" is the server's local day. Only admins get these numbers.
 

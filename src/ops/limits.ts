@@ -1,4 +1,5 @@
 import type { RunSummary } from "../engine/state.js";
+import { copilotStep } from "../stats.js";
 
 export type Family = "claude" | "codex";
 export const FAMILIES: Family[] = ["claude", "codex"];
@@ -86,7 +87,23 @@ export function thresholdRuns(f: Forecast, t: UsageThreshold | undefined): numbe
   return t && f.percentNow !== undefined && f.percentNow >= t.percent ? t.runs : undefined;
 }
 
-export function limitsReport(fs: Forecast[], auto: boolean, threshold?: UsageThreshold): string {
+/** Why `scf limits set copilot` is refused. */
+export const COPILOT_LIMITS_REFUSED = "GitHub Copilot reports no token counts, so there is nothing to forecast its limit from: scf limits set takes claude or codex";
+
+/** GitHub Copilot steps that started in [from, to). */
+export function copilotSteps(runs: RunSummary[], from: number, to: number): number {
+  let n = 0;
+  for (const r of runs)
+    for (const h of r.history ?? []) {
+      if (!copilotStep(h)) continue;
+      const at = Date.parse(h.startedAt);
+      if (at >= from && at < to) n++;
+    }
+  return n;
+}
+
+/** `copilot`: the GitHub Copilot steps of the last 24 hours; above 0 the report says they are not in the forecasts. */
+export function limitsReport(fs: Forecast[], auto: boolean, threshold?: UsageThreshold, copilot = 0): string {
   const out = ["# Usage limits", ""];
   for (const f of fs) {
     out.push(`## ${f.family === "claude" ? "Claude" : "Codex"}`, "");
@@ -99,6 +116,7 @@ export function limitsReport(fs: Forecast[], auto: boolean, threshold?: UsageThr
     else if (f.percentNow !== undefined) out.push("- At this pace the limit lasts until the reset.");
     out.push("");
   }
+  if (copilot > 0) out.push("## GitHub Copilot", "", `- GitHub Copilot reports no token counts: its ${copilot} step${copilot === 1 ? "" : "s"} of the last 24 hours ${copilot === 1 ? "is" : "are"} not in these forecasts.`, "");
   out.push(auto ? (threshold ? `Slowing down is on: when a limit would be reached before its reset, or about ${threshold.percent}% of a week is used, the number of runs at once is lowered.` : "Slowing down is on: when a limit would be reached before its reset, the number of runs at once is lowered.") : "Slowing down is off (`scf limits auto on`): this is a forecast only.", "");
   return out.join("\n");
 }
