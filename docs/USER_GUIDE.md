@@ -10863,7 +10863,7 @@ A server that waits to restart shows in the
 
 ### Outcomes
 
-The **Outcomes** card sits on the Dashboard after **Cost per day**. It shows the ten outcome
+The **Outcomes** card sits on the Dashboard after **Cost per day**. It shows the twelve outcome
 measures of the runs you can see, for one window: 7, 30 or 90 days (default 30). Each speed or
 cost measure leads a group with the measures to read it with, so a faster number is never shown
 without its quality, rework, policy and user numbers. Measures that are left over are under
@@ -10885,13 +10885,18 @@ does not wait for it.
 
 A user sees only the measures they may see: no **Cost per successful run** and no **Returning users**.
 
+**Top causes.** Under the table, the card lists the causes of **Rounds after the first** with the most
+rounds in the window, at most five, most first: for example "Review findings: 12 rounds". A cause
+with no round is not listed. If no story run was counted, the list says the causes are not known. If
+counted runs had no round, it says "No rounds after the first in this window."
+
 If the card cannot load, it says "Could not load the outcomes." with **Retry**, and the rest of the
 Dashboard is shown. With no data, a measure with no value shows `—` with its **Counted** and
 **Left out** numbers, so you can see how many runs were not counted. If the answer has no measures
 at all, the card says "No outcome measures yet." and shows no table; the filters stay, so you can
 pick another repository, flow or window.
 
-**The ten measures.** Each entry gives the owner, what it is read with, what it counts, the
+**The twelve measures.** Each entry gives the owner, what it is read with, what it counts, the
 definition, and what is not counted.
 
 - **Issue to pull request** (speed, time; owner: repository owner; counts work items). Read with
@@ -10960,6 +10965,25 @@ definition, and what is not counted.
   - *Definition:* The number of accounts that started a run that ended in the window and one that
     ended in the window before it. Only counts are given, never an account.
   - *Not counted:* Runs without an owner. Refinement runs.
+- **Rounds after the first** (rework, count; owner: repository owner; counts runs). Read with
+  First-pass test success and Finished without a person. Decision: whether stories are sent back too
+  often, and for which cause: weak review steps, weak tests or plans that need redoing (setting: review
+  and test steps of the flow).
+  - *Definition:* The mean number of send-back rounds per story run: fix and address steps after the
+    first build, a replan, a red baseline and a resume after the build. A resume that ends an approval
+    wait is not a round. The details give the rounds per cause (review findings, failing tests, replan,
+    baseline red, other), and the number of runs with a round.
+  - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
+    Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
+    such as plan-only flows and runs without an issue. Refinement runs.
+- **Finished without a person** (quality, share; owner: repository owner; counts runs). Read with
+  Rounds after the first and Merge rate. Decision: whether stories reach a delivery without a person
+  approving, answering or resuming them (setting: approval steps of the flow).
+  - *Definition:* The share of story runs delivered with no approval, no answer to a question and no
+    resume by hand. A run delivers when it succeeded and a push policy decision did not deny it.
+  - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
+    Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
+    such as plan-only flows and runs without an issue. Refinement runs.
 
 The card reads `GET /api/outcomes`; its query and who may send which filter are in the API table
 under **Roles and permissions** in section 7.
