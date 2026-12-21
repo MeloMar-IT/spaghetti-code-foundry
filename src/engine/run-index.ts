@@ -1,6 +1,9 @@
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
-import { allRunsDirs, dropIndexSlot, indexSlotOf, indexSlots, indexVersion, listAllRunIds, monitorSpentToday, readIndexSlot, readIndexSlotAsync, runFile, type IndexSlot, type RunBrief, type RunIndexEntry } from "./state.js";
+import { basename, dirname, join } from "node:path";
+import { listRunsDirs, dropIndexSlot, indexSlotOf, indexSlots, indexVersion, listAllRunIds, monitorSpentToday, readIndexSlot, readIndexSlotAsync, runFile, type IndexSlot, type RunBrief, type RunIndexEntry, type RunsDirsListing, allRunsDirs } from "./state.js";
+
+type DirsAnswer = string[] | RunsDirsListing;
+type ListDirs = (runsDir: string) => DirsAnswer | Promise<DirsAnswer>;
 
 export const RUN_INDEX_REFRESH_MS = 5000;
 export const RUN_INDEX_BATCH = 50;
@@ -12,9 +15,15 @@ export interface RunIndexOptions {
   batch?: number;
   /** Gives the event loop a turn (default: setImmediate). */
   yieldTurn?: () => Promise<void>;
-  /** The runs folders of a pass (default: allRunsDirs, which lists them synchronously). */
-  listDirs?: (runsDir: string) => string[] | Promise<string[]>;
+  /**
+   * The runs folders of a pass (default: listRunsDirs, which lists them synchronously). A plain list counts as complete;
+   * a listing with `complete: false` keeps the folders of the last pass that it left out (#1675).
+   */
+  listDirs?: ListDirs;
 }
+
+/** The order key of a runs folder: "" for the main folder (it comes first), else the workspace id (#1675). */
+const idRank = (dir: string, runsDir: string): string => (dir === runsDir ? "" : basename(dirname(dir)));
 
 const defaultYield = (): Promise<void> => new Promise<void>((r) => setImmediate(r));
 
@@ -36,7 +45,7 @@ export class RunIndex {
   private unread: readonly string[] = [];
   /** The runs folders the last complete pass could not list. */
   private unlisted: readonly string[] = [];
-  private readonly listDirs: (runsDir: string) => string[] | Promise<string[]>;
+  private readonly listDirs: ListDirs;
   private building?: Promise<void>;
   private running = false;
   private stopped = false;
@@ -48,7 +57,7 @@ export class RunIndex {
     this.batch = o.batch ?? RUN_INDEX_BATCH;
     this.refreshMs = o.refreshMs ?? RUN_INDEX_REFRESH_MS;
     this.yieldTurn = o.yieldTurn ?? defaultYield;
-    this.listDirs = o.listDirs ?? allRunsDirs;
+    this.listDirs = o.listDirs ?? listRunsDirs;
     this.dirs = [runsDir];
   }
 
@@ -113,23 +122,32 @@ export class RunIndex {
     if (this.running || this.stopped) return;
     this.running = true;
     try {
-      const dirs = await this.listDirs(this.runsDir);
-      const unlisted: string[] = [];
+      const answer = await this.listDirs(this.runsDir);
+      const found = Array.isArray(answer) ? answer : answer.dirs;
+      const discovered = Array.isArray(answer) ? true : answer.complete;
+      // An incomplete discovery is not a short list: the folders of the last pass it left out are kept, not read (#1675).
+      const kept = discovered ? [] : this.dirs.filter((d) => !found.includes(d));
+      // On a duplicate id the earlier folder wins: the main folder, then the workspaces by id, as allRunsDirs orders them.
+      // Kept folders are merged back into that order, so a kept workspace keeps its place against a found one (#1675).
+      const dirs = discovered ? found : [...found, ...kept].sort((a, b) => (idRank(a, this.runsDir) < idRank(b, this.runsDir) ? -1 : idRank(a, this.runsDir) > idRank(b, this.runsDir) ? 1 : 0));
+      const unlisted: string[] = [...kept];
       const wanted: { dir: string; id: string }[] = [];
       const seenIds = new Set<string>();
       const seenFiles = new Set<string>();
-      let complete = true;
-      for (const dir of dirs) {
+      let readFailed = false;
+      const readOk = new Set<string>();
+      for (const dir of found) {
         let names: string[];
         try {
           names = await readdir(dir);
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
-            complete = false;
+            readFailed = true;
             unlisted.push(dir);
-          }
+          } else readOk.add(dir);
           continue;
         }
+        readOk.add(dir);
         for (const id of names) {
           seenFiles.add(runFile(join(dir, id)));
           if (!seenIds.has(id)) {
@@ -153,13 +171,16 @@ export class RunIndex {
         for (const [j, w] of batch.entries()) if (got[j]?.status === "failed") unread.push(w.id);
       }
       if (this.stopped) return;
+      const complete = discovered && !readFailed;
       this.allRead = unread.length === 0 && complete;
       this.unread = unread;
       this.unlisted = unlisted;
-      // A folder that could not be listed is not treated as empty: its runs stay as they were.
-      if (complete) {
+      // A folder that could not be listed is not treated as empty: its runs stay as they were. After an incomplete
+      // discovery only the folders that were listed and read are cleaned: the kept ones are not touched (#1675).
+      if (!readFailed) {
         for (const [file, slot] of before) {
           if (seenFiles.has(file)) continue;
+          if (!discovered && !readOk.has(slot.runsDir)) continue;
           if (indexSlotOf(slot.runsDir, slot.id) === slot) dropIndexSlot(file);
         }
       }
