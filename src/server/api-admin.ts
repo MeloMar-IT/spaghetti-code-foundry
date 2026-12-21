@@ -8,7 +8,7 @@ import { CONFIG_BACKUP_FAILED, ConfigMovedError, isConfigBackupError, writeSetti
 import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
-import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
+import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
@@ -163,7 +163,10 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
   if (typeof body === "object" && body !== null && Object.hasOwn(body, "services")) {
     throw new HttpError(400, "services are set in config.yaml only: edit the file, then restart the server");
   }
-  const merged = withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services);
+  if (typeof body === "object" && body !== null && Object.hasOwn(body, "connectors")) {
+    throw new HttpError(400, "connectors are set in config.yaml only: edit the file");
+  }
+  const merged = withStoredConnectors(withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services), before.connectors);
   try {
     // Do not let a change shut out the browser that sends it (or the proxy it comes through).
     // The monitor goes through the one watcher validator first: plain messages, and only what changed is checked.
