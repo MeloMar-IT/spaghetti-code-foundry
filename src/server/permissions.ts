@@ -6,6 +6,8 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkScope } from "./workspace-scope.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { checkGrants, permissionOf } from "./role-check.js";
 
 export type { DataClass };
 
@@ -28,6 +30,8 @@ export interface Rule {
   note: string;
   /** How the rule is kept to the caller's workspaces (#817). */
   scope: RuleScope;
+  /** The named permission the call needs (#1702); a role grants it. Set by `r()` from role-check.ts; a test fails for a rule without one. */
+  permission?: Permission;
 }
 
 /**
@@ -56,7 +60,8 @@ function scopeOfYes(path: string): RuleScope | undefined {
 const r = (method: string, path: string, user: UserAccess, note: string, scope?: RuleScope): Rule => {
   const s = scope ?? (user === "no" ? "admin" : user === "own" ? "run" : scopeOfYes(path));
   if (s === undefined) throw new Error(`rule ${method} ${path} needs a scope`);
-  return { method, path, user, note, scope: s };
+  const permission = permissionOf(method, path);
+  return { method, path, user, note, scope: s, ...(permission ? { permission } : {}) };
 };
 
 export const RULES: Rule[] = [
@@ -193,6 +198,11 @@ export const RULES: Rule[] = [
   r("PUT", "users/:id/app-repos", "no", "set the repositories an account may connect through the GitHub App (`owner/name` or `owner/*`); an empty list allows none"),
   r("PUT", "users/:id/ai-account", "no", "choose the shared AI account of one account for its Claude steps (`claude`) and its Codex steps (`codex`); `null` or an empty text means the owner's setup, a field left out stays; audited"),
   r("DELETE", "users/:id", "no", "delete an account with its sessions, repositories, refinement sessions, Ask Foundry conversations and stored credentials"),
+  r("GET", "roles", "no", "the permissions, the built-in roles (`admin`, `user`) and the custom roles with their permissions, and the grants of each account that has any"),
+  r("POST", "roles", "no", "make a custom role (`name`: lowercase letters, digits and dashes, at most 40; `permissions`: a list of permission names, may be empty); `admin` and `user` are built in (409); an existing name answers 409; answers 201; writes the audit line `role-create`"),
+  r("PUT", "roles/:name", "no", "replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change`"),
+  r("DELETE", "roles/:name", "no", "delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete`"),
+  r("PUT", "users/:id/grants", "no", "set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{\"role\":\"reader\",\"workspace\":\"default\"}` or `{\"role\":\"reader\",\"repo\":\"<repository id>\"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change`"),
   r("GET", "service-accounts", "no", "list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token"),
   r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
   r("PUT", "service-accounts/:id", "no", "change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it)"),
@@ -352,7 +362,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  * and the own-account routes (`account`: the sharing answer of a person, #887; a service account has none).
  */
 export const NEVER_GRANTED: readonly string[] = [
-  "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
+  "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
   "autonomy", "self-update", "plugins", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/controller-suggestions",
 ];
@@ -411,7 +421,8 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
 /**
  * Throws 403 when the user may not make the call, and 404 for a run that is not theirs. An admin always passes. Ownership is read from the run (or its
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
- * workspaces answers 404, the same as an unknown one.
+ * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
+ * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
  */
 export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
@@ -424,6 +435,7 @@ export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]
   // The same answer as for a run that does not exist: a guessed id tells nothing.
   if (rule.user === "own" && ctx.scheduler.ownerOf(seg[1] ?? "") !== user.id) throw new HttpError(404, "run not found");
   checkScope(ctx, user, rule.scope, seg);
+  checkGrants(ctx, user, rule, seg);
 }
 
 /**
@@ -489,6 +501,17 @@ export function checkReleaseRef(flow: Flow, given: Record<string, string>, runVa
     throw new HttpError(403, `you can build only the default branch of ${repo} ("${defaultBranch}"), not "${ref}"; only an admin can build another ref`);
   }
   return { ...runVars, ref };
+}
+
+/** The table of named permissions for the guide, in Markdown: what each allows, the built-in roles that hold it, and the calls that need it. */
+export function permissionNamesTable(): string {
+  const keys = (p: Permission) => RULES.filter((rule) => rule.permission === p).map((rule) => `\`${ruleKey(rule)}\``);
+  const has = (role: "admin" | "user", p: Permission) => (BUILT_IN_ROLES[role].includes(p) ? "yes" : "no");
+  return [
+    "| Permission | What it allows | Admin | User | Number of calls |",
+    "|---|---|---|---|---|",
+    ...PERMISSIONS.map((p) => `| \`${p}\` | ${PERMISSION_NOTES[p]} | ${has("admin", p)} | ${has("user", p)} | ${keys(p).length} |`),
+  ].join("\n");
 }
 
 /** The table for the guide, in Markdown. */

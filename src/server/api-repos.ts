@@ -118,6 +118,17 @@ function removeAndTell(ctx: ApiContext, by: string, remove: () => ReturnType<typ
   }
 }
 
+/**
+ * A repository that a role is granted for cannot be removed (#1702): its grants name the record, so without it they would stop
+ * applying and the restriction would end. The grant is taken away first. It runs inside the lock of the removal, which setGrants
+ * also holds, so a grant cannot be saved between the check and the removal. A read that fails is left to the guard (a sanitized 500).
+ */
+export function refuseWhileGranted(rec: Pick<RepoRecord, "id">): void {
+  if (listUsers().some((u) => u.grants?.some((g) => "repo" in g && g.repo === rec.id))) {
+    throw new HttpError(409, "a role is granted for this repository; take the grant away first");
+  }
+}
+
 /** A value of the body: missing or null is "not given"; anything else goes to the store, which checks it. */
 const given = (body: Record<string, unknown>, key: string): unknown => (body[key] === null ? undefined : body[key]);
 
@@ -786,11 +797,11 @@ export const repoRoutes: Route = async (ctx, req, res, seg, method, caller) => {
   }
   if (seg.length === 3 && seg[2] === "preview" && UUID_RE.test(seg[1]!)) return previewRoutes(ctx, req, res, seg[1]!, method, user);
   if (seg.length === 2 && method === "DELETE") {
-    removeAndTell(ctx, user.id, () => removeRepo(user.id, seg[1]!));
+    removeAndTell(ctx, user.id, () => removeRepo(user.id, seg[1]!, refuseWhileGranted));
     return send(res, 200, { ok: true }), true;
   }
   if (seg.length === 3 && method === "DELETE") {
-    removeAndTell(ctx, user.id, () => removeGithubRepo(user.id, `${seg[1]}/${seg[2]}`));
+    removeAndTell(ctx, user.id, () => removeGithubRepo(user.id, `${seg[1]}/${seg[2]}`, refuseWhileGranted));
     return send(res, 200, { ok: true }), true;
   }
   return false;

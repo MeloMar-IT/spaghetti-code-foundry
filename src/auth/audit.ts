@@ -96,6 +96,10 @@ export const EVENT_ACTIONS = [
   "mail-password-clear",
   "mail-test",
   "password-reset-mail",
+  "role-create",
+  "role-change",
+  "role-delete",
+  "grant-change",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

@@ -146,6 +146,26 @@ export const PEOPLE: Cmd[] = [
     },
     help: `choose the shared AI account of an account for its Claude and Codex steps${BY_EMAIL}`, show: aiAccountsOf },
 
+  // ---- roles and grants (admin, #1702) ----
+  { area: "roles", action: "list", method: "GET", path: "roles", help: "the permissions, the built-in and custom roles, and the grants of each account",
+    show: (d) => [
+      table(list(obj(d).roles).map((r) => ({ ...obj(r), permissions: list(obj(r).permissions).join(", ") || "none" })), [...cols("name"), { key: "builtIn", head: "built in" }, { key: "permissions", max: 90 }], "no roles"),
+      "",
+      table(list(obj(d).grants).map((g) => ({ ...obj(g), grants: JSON.stringify(obj(g).grants) })), [...cols("userId", "email"), { key: "grants", max: 90 }], "no account has grants"),
+    ].join("\n") },
+  { area: "roles", action: "add", method: "POST", path: "roles", args: ["name"],
+    flags: { permissions: { type: "string", as: "list", required: true, help: 'the permissions, with commas, e.g. "see-work,approve"; "" gives none' } },
+    help: "make a custom role", show: (d) => fields(obj(d).role, ["name", "permissions"]) },
+  { area: "roles", action: "set", method: "PUT", path: "roles/:name", args: ["name"],
+    flags: { permissions: { type: "string", as: "list", required: true, help: 'all permissions of the role, with commas; "" gives none' } },
+    help: "replace the permissions of a custom role", confirm: "This replaces the permissions of the role for every account that holds it.", show: (d) => fields(obj(d).role, ["name", "permissions"]) },
+  { area: "roles", action: "remove", method: "DELETE", path: "roles/:name", args: ["name"], help: "delete a custom role that no account holds",
+    confirm: "This deletes the role.", show: () => "removed" },
+  { area: "users", action: "grants", method: "PUT", path: "users/:id/grants", args: ["id"],
+    flags: { grants: { type: "string", as: "json", required: true, help: 'all grants of the account as JSON, e.g. \'[{"role":"reader","workspace":"default"}]\' or {"role":"reader","repo":"<repository id>"}; [] takes them all away' } },
+    help: `set the roles of an account for a workspace or a repository (replaces the list)${BY_EMAIL}`,
+    confirm: "This replaces all grants of the account; a grant can only take rights away.", show: (d) => `${String(obj(d).userId ?? "")}: ${JSON.stringify(obj(d).grants ?? [])}` },
+
   // ---- service accounts (admin): accounts for programs, with a bearer token and a scope of routes ----
   { area: "service-accounts", action: "list", method: "GET", path: "service-accounts", help: "the service accounts with their scope, token state and last use",
     show: (d) => table(list(obj(d).accounts).map((a) => ({ ...obj(a), lastUse: obj(a).lastUse ?? "never", scope: list(obj(a).scope).join(", ") || "none" })), [...cols("id", "name", "status", "token"), { key: "lastUse", head: "last use" }, { key: "scope", max: 70 }], "no service accounts") },
