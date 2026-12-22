@@ -14,7 +14,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.6";
+export const PLUGIN_API_VERSION = "0.7";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export const MAX_PLUGINS = 20;
 export const MAX_USAGE_HANDLERS = 10;
@@ -49,6 +49,7 @@ export interface PluginApi {
    * Supplies the identity provider (#833): `provider.resolve(request, signal)` says who is signing in (sign-in, role and workspace
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
+   * This is the access-system contract; test a provider with `identityProviderContract()`.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**
