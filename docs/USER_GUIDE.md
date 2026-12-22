@@ -4273,6 +4273,7 @@ then the repository) has a **Watchers** section too.
 | **Monitor** | never — it checks the Foundry itself and records problems (see [The monitor](#the-monitor-the-foundry-checks-itself)) | none |
 | *Review comments* | someone comments on a Foundry PR (branch `factory/*`) | none shipped — name your own flow |
 | *CI failures* | the latest CI run of a workflow on the default branch failed | none shipped — name your own flow |
+| **Pull request review** | an open pull request that a person opened has a head commit that has no review run yet | `pr-review` (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)) |
 
 ![The form of + Add watcher: repository, flow, label and the option groups](images/watcher-form.png)
 
@@ -4296,6 +4297,21 @@ For a **schedule**, the text becomes the run's task. Intervals: `30s`, `5m`, `1h
 - **Comments:** a status comment (default on), a comment when a run fails (default on), a questions check (a flow run once over all new issues before any starts; default none), and answer questions automatically (default off). It means the Foundry answers its own questions with its recommendations, at most twice per issue; after that a person answers.
 
 A field that is cleared is removed from the watcher, so the default applies. A value the server refuses is shown at its field with the server's message. The same options work for a watcher of a repository and for one still in `config.yaml`.
+
+### Reviews of pull requests people open
+
+A **Pull request review** watcher (source `pr-review`) reviews every pull request that a person opens, without anyone starting it. Each review is the `pr-review` flow (see [Review a pull request](#review-a-pull-request)): one GitHub review with line comments, never an approval.
+
+- **One review per head commit.** At each check the watcher looks at the open pull requests (the oldest first, at most 1,000) and starts one run for each one whose head commit has no run yet. A new commit pushed to the pull request is reviewed on a later check.
+- **What is skipped.** Drafts; branches of the Foundry (`factory/`); the Foundry's own release pull requests; pull requests opened by a bot; a pull request with a label listed in **Skip issues or pull requests with these labels** (`exclude_labels`).
+- **Fork pull requests** are reviewed in the same read-only way. The activity line says "(from a fork)". Nothing of the pull request is built, tested or installed (see the flow).
+- **A failed run** is tried once more on the next check. After a second failure the head commit is left to a person.
+- **Off switch.** A disabled watcher (`enabled: false`) starts nothing. A label in `exclude_labels` skips one pull request.
+- **Spending limit.** The repository's daily budget and the owner's daily budget apply, as for any run. **Reviews per day (at most)** (`max_reviews_per_day`, a whole number from 1 to 1,000; empty means no limit) caps the reviews this watcher starts on one calendar day, counting queued reviews too. When a limit is reached, the watcher starts no new review and its activity says why, once: for example "no new reviews: the limit of 20 reviews a day (max_reviews_per_day) is reached".
+- **Per check.** No more than **Max new runs per check** reviews start at one check.
+- **Local projects** cannot have this source: a local project has no pull requests.
+
+The option `max_reviews_per_day` is refused on any other source. Existing watchers do not change.
 
 ### Reference repositories
 
@@ -14285,7 +14301,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Fields | Takes effect |
 | --- | --- | --- | --- |
-| `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
+| `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `max_reviews_per_day`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
 | `providers` | **Providers:** Where a model runs: its kind, address, key variable and default model. | `kind`, `base_url`, `api_key_env`, `default_model` | when a run starts or resumes |
 | `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `max_risk`, `model`, `else` | when a run starts or resumes |
 

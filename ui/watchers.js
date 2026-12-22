@@ -74,7 +74,7 @@ async function saveConfig(mutate, okMsg, version) {
 /** The watcher's own state with its "?". */
 export const watcherStateMark = (w) => (w.state ? statusMark(w.state, `state-${w.state.name}`, false, watcherSemanticOf(w.state.name)) : null);
 
-const DEFAULT_FLOWS = { issues: "issue-gitflow", schedule: "release-daily" };
+const DEFAULT_FLOWS = { issues: "issue-gitflow", schedule: "release-daily", "pr-review": "pr-review" };
 /** A monitor has no repository, flow, labels or owner: only these fields are saved (a changed source drops the rest). */
 export const monitorEntry = ({ id, every, enabled }) => ({ id, source: "monitor", every, enabled });
 
@@ -84,6 +84,7 @@ export const describeWatcher = (w) => {
     monitor: w.builtin ? "built in: checks the Foundry itself for problems" : "checks the Foundry itself for problems",
     issues: `GitHub issues labelled “${w.label}” → ${flow}`,
     "pr-feedback": `PR review comments → ${flow}`,
+    "pr-review": `pull requests by people → ${flow}${w.max_reviews_per_day ? ` · at most ${w.max_reviews_per_day} a day` : ""}`,
     "ci-failures": `CI failures on ${w.branch ?? "the default branch"} → ${flow}`,
     schedule: `${w.at ? `daily at ${w.at}${w.timezone ? ` ${w.timezone}` : ""}` : `every ${w.every}`}: ${(w.task ?? "").slice(0, 60)}${(w.task ?? "").length > 60 ? "…" : ""} → ${flow}`,
   }[w.source];
