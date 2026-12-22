@@ -1782,6 +1782,16 @@ A read uses the repository's own sign-in and stops after 10 seconds per GitHub c
 
 Admins also get a labelled box, **Environments (YAML or JSON)**, with **Save**. A save replaces the list and empties the cache, so the next read is fresh. When no environment is marked `production: true`, the section says "no production environment set".
 
+### Environments on a run
+
+The **Evidence** section of a run's page says whether the run's change is in each environment of its repository. The run's commit is the newest commit the run pushed to `develop` (or, for a hotfix, to `main`). Each environment then shows one of three lines:
+
+- **Deployed to …** — the commit that is live in the environment (see "Environments on the repository page") contains the run's commit.
+- **Not deployed yet** — the live commit does not contain the run's commit yet.
+- **Unknown for <environment>: <reason>** — the check could not be made, with the reason in plain words. Examples: the run pushed no commit; there is no local copy of the repository yet (the next run makes it); the local copy does not have one of the two commits yet; or the check took longer than 10 seconds. When nothing is deployed in the environment, the line is "Not deployed yet".
+
+The check uses the local copy of the repository that the run owner's sign-in makes, and it is only made when the live commit differs from the run's. The server remembers the true and false answers (up to 1,000), so a repeated check makes no new git call; an unknown answer is asked again. A run whose owner has no record of its repository shows no environments.
+
 ### Safe points
 
 A safe point is a recent version of a project that a successful run or a release left green. The Advanced repository page has a **Safe points** section that lists the last 10 of them, newest first. Each line shows the time, the change titles that the version includes, who started it ("you", "the Foundry" or "someone else"; an admin also sees the name), and the short commit id with its branch.
@@ -2129,6 +2139,7 @@ cost or tokens. A user sees the steps and the tool names only.
   A user sees the **Policy decisions** of the run (see "Policy packs in observe mode") without the rule
   and the pack's hash, which are for administrators. The export never holds the content of a transcript or a log;
 - **Context sources** (see [Context of a run](#context-of-a-run));
+- **Environments** (see [Environments on a run](#environments-on-a-run)), when the run pushed a commit to `develop` or `main`;
 - a short list of what the run already has: the questions, the answers, the result of each shell
   or approval step, the link of the next step and what was already tried. With nothing yet it
   says "No evidence recorded yet."
@@ -8004,6 +8015,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/evidence` | yes | own runs | summary | the evidence of a run: its manifest, whether it still verifies, and the hashes of the files it names (never their content; a user: without models, policy rules, pack hashes and account ids; `policyDecisions` holds the grouped policy decisions of the run); `state` is `not_available` for a run without a manifest |
 | `GET /api/runs/:id/context` | yes | own runs | summary | the context sources of a run and the ones left out, each with a status and a next action (never source text; a user: no address, id or owners for any entry, and only kind, classification, selection and freshness for confidential and restricted sources); `state` is `absent` for a run without a bundle |
 | `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total and, when the files were sized, `sizes`: files, tests and time per size (small, medium, large); badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
+| `GET /api/runs/:id/environments` | yes | own runs | summary | whether the run's change is in each environment of its repository: the run's commit (the newest `COMMIT:` of push_develop or `MAIN:` of hotfix_done) and per environment `deployed` true, false or null with a fixed reason; the deployed commit is read as for `GET /api/repos/:id/environments` with the run owner's record, and the check is made in the local copy of that record's credential; an empty list when the run's owner has no record of the repository |
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |

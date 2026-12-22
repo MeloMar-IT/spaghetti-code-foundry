@@ -62,6 +62,17 @@ describe("the command table", () => {
     expect(Object.keys(API_ONLY).filter((k) => covered.has(k) || !RULES.some((r) => `${r.method} ${r.path}` === k))).toEqual([]);
   });
 
+  it("`scf runs environments` words each environment, and the run without a commit", () => {
+    const show = ALL.find((c) => c.area === "runs" && c.action === "environments")?.show;
+    const sha = "a".repeat(40);
+    const text = show!({ commit: sha, environments: [{ name: "staging", deployed: true, reason: "r1" }, { name: "prod", deployed: false, reason: "r2" }, { name: "qa", deployed: null, reason: "r3" }] }, {});
+    expect(text).toContain(`commit ${sha}`);
+    expect(text).toMatch(/staging\s+yes/);
+    expect(text).toMatch(/prod\s+not yet/);
+    expect(text).toMatch(/qa\s+unknown/);
+    expect(show!({ commit: null, environments: [] }, {})).toContain("this run pushed no commit");
+  });
+
   it("leaves the words of the file commands alone", () => {
     // these file commands take sub-commands of their own; an API command with the same name would hide them
     const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"] };
