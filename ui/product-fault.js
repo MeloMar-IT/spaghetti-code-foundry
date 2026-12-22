@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, mount, table } from "./dom.js";
+import { h, mount, table, tableBox } from "./dom.js";
 import { emptyState, errorState, explainError, loadingState, permissionState } from "./states.js";
 
 // The pages of the faults a product reported (#1804): the list of one repository (#/product-faults?repo=owner/name) and one fault
@@ -92,12 +92,12 @@ export async function renderProductFault(box, { id, onName, a = api } = {}) {
   const f = got.fault;
   const inv = f.investigation;
   onName?.(f.title);
-  const facts = h("table", { class: "table", "aria-label": "The fault" }, h("tbody", {},
+  const facts = tableBox(h("table", { class: "table", "aria-label": "The fault" }, h("tbody", {},
     field("Repository", f.repo),
     field("Verdict", verdictText(f)),
     field("Change", storyNode(f)),
     field("Seen", `${f.count} ${f.count === 1 ? "time" : "times"}, first ${when(f.firstSeen)}, last ${when(f.lastSeen)}`),
-    f.frame ? field("First frame", f.frame) : null));
+    f.frame ? field("First frame", f.frame) : null)));
   const found = inv ? h("div", {},
     h("h2", {}, "What was found"),
     inv.cause ? h("p", {}, inv.cause) : null,
