@@ -480,6 +480,7 @@ async function runCopilotWith(t: Target, step: ClaudeStep, scope: Scope, engine:
     sessionId: r.sessionId,
     agent: t.label,
     ...(r.noResult ? { noResult: true } : {}),
+    ...(r.crashed ? { crashed: true as const } : {}),
     ...(r.denied ? { denied: r.denied } : {}),
     ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),
     ...skillsRecord(o.skills, attach),
@@ -678,17 +679,17 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     if (t.agent === "codex" && !boxed && o.mapping.codexSandbox === "read-only") {
       const identity = stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1);
       const stopped = (r.refusals ?? []).map((a) => autonomyStop(engine, identity, a === "push" ? "push" : "pull-request")).find(Boolean);
-      if (stopped) r = { ...r, ok: false, error: stopped.error, noResult: undefined };
+      if (stopped) r = { ...r, ok: false, error: stopped.error, noResult: undefined, crashed: undefined };
     }
     // OpenAI's "model not found" becomes a plain message that names the settings to change (local providers keep their own text)
     if (!r.ok && t.provider.kind === "openai" && isCodexModelNotFound(r.error)) {
       const role = step.agent_role ?? (step.skill_role === "reviewer" ? "reviewer" : undefined);
-      r = { ...r, error: codexModelNotFoundError({ model: t.model, defaulted, role, raw: r.error }) };
+      r = { ...r, error: codexModelNotFoundError({ model: t.model, defaulted, role, raw: r.error }), crashed: undefined }; // a setting to change, not a crash
     }
     // Local models cost nothing; others are priced by model (config, the provider's price, the built-in table). An unknown model has no cost.
     const cached = r.cachedInputTokens ?? 0;
     const costUsd = local ? 0 : costOf({ input: r.inputTokens, cached, output: r.outputTokens }, priceFor(t.model, engine.config, t.provider));
-    return { ok: r.ok, ...(r.noResult ? { noResult: true } : {}), output: r.output, error: r.error, sessionId: r.sessionId, codexHome: home, ...(costUsd !== undefined ? { costUsd } : {}), agent: t.label, ...(effort ? { effort } : {}), tokens: { input: r.inputTokens, output: r.outputTokens, cached }, ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...skills, ...catalogueRecord(o) };
+    return { ok: r.ok, ...(r.noResult ? { noResult: true } : {}), ...(r.crashed ? { crashed: true as const } : {}), output: r.output, error: r.error, sessionId: r.sessionId, codexHome: home, ...(costUsd !== undefined ? { costUsd } : {}), agent: t.label, ...(effort ? { effort } : {}), tokens: { input: r.inputTokens, output: r.outputTokens, cached }, ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...skills, ...catalogueRecord(o) };
   }
 
   // No --max-budget-usd at all when cost limits are off (fixed-price subscriptions); costs are still recorded.
