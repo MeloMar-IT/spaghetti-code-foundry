@@ -215,6 +215,28 @@ if [ -n "$FAKE_GH_JQ" ]; then
       node -e "$JQ_JS" comments "$FAKE_GH_LOG" "$n" "" "$jq_prog" "$jq_comments"; rc=$?; [ "$rc" -ne 3 ] && exit "$rc" ;; esac ;;
   esac
 fi
+# Repository visibility: exactly "api repos/<owner>/<name>" answers by $FAKE_GH_REPO_VISIBILITY: "private" gives {"private":true,...}, "public" gives
+# {"private":false,...}; unset or "fail" prints "gh: Not Found (HTTP 404)" and exits 1.
+case "$all" in
+  "api repos/"*)
+    vis_rest=${all#api repos/}
+    case "$vis_rest" in
+      */*/* | *" "*) ;;
+      */*)
+        case "$FAKE_GH_REPO_VISIBILITY" in
+          private) echo '{"private":true,"visibility":"private"}'; exit 0 ;;
+          public) echo '{"private":false,"visibility":"public"}'; exit 0 ;;
+          *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+        esac ;;
+    esac ;;
+esac
+# Issue search (product fault stories, #1804): "api --method GET search/issues?q=…" answers the issues of $FAKE_GH_LOG.issues.json whose body
+# holds the 24-hex word of q, in the repository named by "repo:<o/n>" in q (not pull requests). Without a stored issue: no items.
+case "$all" in
+  "api --method GET search/issues?"*)
+    node -e 'const u=new URL("http://x/"+process.argv[1]);const q=u.searchParams.get("q")||"";const r=/repo:(\S+)/.exec(q);const h=/\b[0-9a-f]{24}\b/.exec(q);const f=process.env.FAKE_GH_LOG+".issues.json";const l=require("fs").existsSync(f)?JSON.parse(require("fs").readFileSync(f,"utf8")):[];console.log(JSON.stringify({total_count:0,items:l.filter((i)=>r&&h&&!i.pull_request&&i.html_url.startsWith("https://github.com/"+r[1]+"/")&&(i.body||"").includes(h[0]))}))' "${all#api --method GET }"
+    exit 0 ;;
+esac
 # REST calls for bug stories. State: $FAKE_GH_LOG.issues.json (issues made by the POST). $FAKE_GH_FAIL_API=list|read|create|update|ci makes that call fail.
 # "api repos/…/issues/<n> -X PATCH --input -" sets the title and body of that issue and logs "--- updated issue <n> (api):" with the JSON from stdin.
 # $FAKE_GH_FAIL_CREATE_AT=<n>: the nth create call (the count is kept in $FAKE_GH_LOG.creates) fails with $FAKE_GH_FAIL_TEXT (default "boom").
