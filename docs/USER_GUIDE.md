@@ -2165,6 +2165,8 @@ An **approval** step pauses the run until a person decides. Approve or reject on
 `/approve` or `/reject` on the issue (only people with write access count). A waiting run shows
 a **What happens next** block with **You** as who and the approval message as the reason.
 
+**A second person approves (four-eyes rule, #1703).** With **Settings → Approvals → A second person approves** on, nobody may approve a change they started (a run or a story), and a service account may not approve at all. Approve is then greyed out for your own waiting change, with the reason shown under the header; Reject still works. The server refuses the approval too (403 with the same reason), so a direct API call or `scf approve` gets the same answer. In Your turn, the proposal of your own plan has no Approve button, only Reject. Another person can approve the change as usual. With the setting off (the default), approvals work as before.
+
 ![A change waiting for a decision, with Approve and Reject in its header](images/run-waiting.png)
 
 #### What the writers may ask you to check
@@ -10737,6 +10739,62 @@ A plugin can also add to the web interface. In `register(api)` it calls `api.ui(
   It never shows a folder, a file path or a plugin option.
 - **Without plugins** the interface is unchanged: no plugin link, no plugin card, no plugin address.
 
+#### Jira Cloud work source
+
+The Jira plugin lets the Foundry use a Jira Cloud site as a source of work items. It is in the repository
+at `plugins/jira/`, and it is not published to a package registry yet, so you load it by its path.
+
+**What it does in this release.** It checks its settings, signs in with your email and an API token, and
+supplies a work source named `jira`. **No watcher reads a Jira site yet**, so a Jira ticket does not start
+a run in this release. Watchers that read a plugin source come in a later part of the epic.
+
+1. **Create an API token** in your Atlassian account (its security settings). Note the email address of
+   that account; the token belongs to it.
+2. **Store the token** as an admin, as a `token` credential, with the credentials API. Choose a name, such
+   as `jira-api-token`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "jira-api-token", "secret": "<your token>"}
+   ```
+
+   The Credentials page then lists it with its fingerprint, never the value. The token is not written to
+   `config.yaml`, logs or responses. If no token is stored under the name, the plugin warns at start and its
+   calls fail until one is.
+3. **Put the plugin folder outside the runs folders and the repositories the Foundry works on.** A plugin
+   inside one of those folders is refused. The plugin has no dependencies, so copying `plugins/jira/` to
+   another folder is enough.
+4. **List it in `config.yaml`** with the absolute path of `jira-plugin.js`:
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/jira/jira-plugin.js
+       options:
+         site: https://your-site.atlassian.net       # https, with no path
+         email: you@example.com                      # the account the token belongs to
+         token_secret: jira-api-token                # the name from step 2, not the token
+         project: PROJ                               # a project key; or jql instead (set exactly one)
+         status_in_progress: In Progress
+         status_done: Done
+   ```
+
+   - `project` is a Jira project key such as `PROJ`. `jql` is one line of Jira search text of at most
+     2000 characters, with no `ORDER BY`, such as `project = PROJ AND labels = factory`.
+   - `status_in_progress` and `status_done` are status names of your workflow; they must differ.
+   - An option that would hold a token, a password or a key is refused: the token is only ever named by
+     `token_secret`.
+   - A wrong option stops the start. The message names the option, never its value.
+5. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the Jira
+   plugin is listed with its version and with the work source `jira`.
+
+**What it sends to Jira.** Requests go to the Jira REST v2 API of your site only, and no redirect is
+followed. Each call has a 30-second limit. A read that fails on the network is tried once more; a write is
+never tried again. If the answer to a write is lost, the outcome is unknown: check the item in Jira before
+you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is a failure.
+
+**Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
+`work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
+
 ### Managed services
 
 A managed service is a companion program (for example an integration) that the Foundry starts, watches
@@ -14120,6 +14178,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
 | `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
 | `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
+
+### Settings: approvals
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `approvals.four_eyes` | **A second person approves:** On, nobody may approve a change they started (a run or a story) and service accounts may not approve at all; off, approvals work as before. | `false` | `true` or `false` | at once | Settings |
 
 ### Settings: ui
 
