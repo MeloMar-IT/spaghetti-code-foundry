@@ -1110,6 +1110,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       grant: connected.grant,
       approved: config.connectors,
       allowedRules: step.allowed_tools ?? scope.flow.defaults.allowed_tools ?? [],
+      ...(engine.container && engine.connectorHosts ? { hosts: engine.connectorHosts } : {}),
     });
     if (unheld) {
       engine.log(`    ! ${unheld}`);

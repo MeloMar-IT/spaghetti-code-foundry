@@ -825,6 +825,14 @@ API). Its network is therefore not Docker's default.
   target the flow can use (`modelHosts`, worked out from the environment the agent step gets, so an AI account's
   cleared endpoint overrides count), and the workspace's own `hosts`. The list is capped at 64 entries; when it is cut,
   the model hosts are kept and the workspace's hosts are dropped first.
+- **Connector hosts (#1743).** After the list above, `withConnectorHosts` in `src/containers/connector-hosts.ts` adds the
+  `hosts` of the connectors the run's steps are granted (`flowConnectors`, from `resolveStepConnectors`, so a connector
+  counts only with a granted tool). It runs in three passes, so the order of connectors does not matter: each connector's
+  entries are checked (a wildcard, a private or loopback literal, or an invalid entry is a gap for that connector), the
+  accepted entries are added, and an http connector's address must be covered by an entry. A gap is reported with its
+  reason and the connector is not listed; the rest of its hosts still count. The list is written to
+  `container/proxy-hosts.json` (`src/containers/proxy-hosts.ts`) before the proxy is made, and a later start against a running
+  proxy with another list is refused (`sameHostList`). The file is not mounted into the run container.
 - **Start order** (`start` in `src/containers/service.ts`): ensure the egress network; ensure the run network and
   check it with `checkNetworkInspect` (`internal`, `bridge`, this install, this run, `inhibit_ipv4`); create the proxy,
   connect it to the egress network and start it; wait up to `PROXY_READY_MS` (10 s, polled every `PROXY_POLL_MS`)

@@ -92,3 +92,51 @@ describe("runEgressHosts", () => {
     expect(lines.at(-1)).toContain("no model host");
   });
 });
+
+describe("runEgressHosts with connectors (#1743)", () => {
+  const conn = (id: string, hosts: string[]) => ({ id, title: id, transport: { type: "http", url: `https://${id}.example.invalid/mcp` }, hosts, tools: [{ name: `${id}/search`, access: "read" }] });
+  const withConnectors = cfg({ connectors: [conn("jira", ["jira.example.invalid"]), conn("wiki", ["*.wiki.example.invalid"])] });
+  const JIRA_FLOW = flow("  - {id: a, type: claude, prompt: x, connectors: [jira]}");
+
+  it("gives exactly today's hosts and lines for a flow without connector steps", () => {
+    expect(run({ config: withConnectors, watcherConnectors: ["jira", "wiki"] })).toEqual({ ...run(), connectors: { listed: [], gaps: [] } });
+  });
+
+  it("adds the hosts of a granted connector, after today's list", () => {
+    const base = run();
+    const r = run({ config: withConnectors, flow: JIRA_FLOW, watcherConnectors: ["jira"] });
+    expect(r.hosts).toEqual([...base.hosts, "jira.example.invalid"]);
+    expect(r.lines).toContain("network: connector hosts: jira.example.invalid");
+    expect(r.lines.at(-1)).toContain(`${base.hosts.length + 1} hosts`);
+    expect(r.connectors.listed).toEqual(["jira"]);
+  });
+
+  it("adds nothing when the run does not allow the connector", () => {
+    const base = run();
+    for (const watcherConnectors of [undefined, ["Bad id"], []]) {
+      const r = run({ config: withConnectors, flow: JIRA_FLOW, ...(watcherConnectors ? { watcherConnectors } : {}) });
+      expect(r.hosts).toEqual(base.hosts);
+      expect(r.lines.some((l) => l.includes("connector"))).toBe(false);
+    }
+  });
+
+  it("refuses a wildcard host, with a line, and does not list the connector", () => {
+    const r = run({ config: withConnectors, flow: flow("  - {id: a, type: claude, prompt: x, connectors: [wiki]}"), watcherConnectors: ["wiki"] });
+    expect(r.hosts).toEqual(run().hosts);
+    expect(r.lines.join("\n")).toMatch(/network: connector wiki cannot be reached from the run container: .*wildcard/);
+    expect(r.connectors.listed).toEqual([]);
+    expect(r.connectors.gaps.map((g) => g.id)).toEqual(["wiki"]);
+  });
+
+  it("lists the hosts of a connector granted to one step for the whole container, also for a step that has no connector (the container is started once per run)", () => {
+    const twoSteps = flow("  - {id: a, type: claude, prompt: x, connectors: [jira]}\n  - {id: b, type: claude, prompt: y}");
+    const r = run({ config: withConnectors, flow: twoSteps, watcherConnectors: ["jira"] });
+    expect(r.hosts).toContain("jira.example.invalid");
+    expect(r.connectors.listed).toEqual(["jira"]);
+  });
+
+  it("grants nothing under a declared profile that cannot be read", () => {
+    const r = run({ config: withConnectors, flow: JIRA_FLOW, watcherConnectors: ["jira"], toolProfile: null });
+    expect(r.hosts).toEqual(run().hosts);
+  });
+});
