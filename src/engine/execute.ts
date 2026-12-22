@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "no
 import { inGithubContainer, safeGitEnv } from "../containers/github-box.js";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
+import type { ConnectorListing } from "../containers/connector-hosts.js";
 import { failureOf, type HealingProblem } from "../monitor/healing.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
@@ -168,6 +169,8 @@ export interface Engine {
   deliverySettings?: () => Config["delivery"];
   /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
   container?: StepContainer;
+  /** Set at the start of a run container (#1743): which granted connectors' hosts are on the proxy's list, and why the others are not. */
+  connectorHosts?: ConnectorListing;
   /** #1573: makes a new run container with these folders as volumes, and puts it in `container`. */
   replaceContainer?: (folders: DependencyFolder[]) => Promise<void>;
   /** #1573: how many `parallel` steps run now: the container is never replaced then. */

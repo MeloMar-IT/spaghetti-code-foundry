@@ -103,6 +103,7 @@ export const API_ONLY: Record<string, string> = {
   "PATCH campaigns/:id": "campaigns, one change across many repositories (#1761, part 1 of #1640); `scf api PATCH campaigns/<id>` makes the call, there is no command for it yet",
   "DELETE campaigns/:id": "campaigns, one change across many repositories (#1761, part 1 of #1640); `scf api DELETE campaigns/<id>` makes the call, there is no command for it yet",
   "POST campaigns/:id/start": "campaigns, a dry run on the first repositories (#1762, part 2 of #1640); `scf api POST campaigns/<id>/start` makes the call, there is no command for it yet",
+  "POST campaigns/:id/approve": "campaigns, approve the dry run with a spending cap (#1763, part 3 of #1640); `scf api POST campaigns/<id>/approve` makes the call, there is no command for it yet",
   "GET repos/:id/epics/:issue":"the data of the epic page; no command line use yet (a later part of #408 adds the view)",
   "GET repos/:id/ci": "the GitHub CI of a project as the Foundry last read it (#1099); the repository page shows it, the command line has no command for it yet",
   "GET repos/:id/run-image": "the Run image section of the repository page (#1464); `scf api GET repos/<id>/run-image` makes the call",

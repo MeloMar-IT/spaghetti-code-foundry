@@ -1466,3 +1466,21 @@ describe("the steps that ask the owner a question", () => {
     expect(asksQuestions({ status: "stopped", reason: undefined })).toBe(false);
   });
 });
+
+describe("the campaign record (#1763)", () => {
+  it("asks the owner to approve, or to raise the cap, with no amount, and points at the campaign", () => {
+    const id = "33333333-3333-4333-8333-333333333333";
+    const wait = nextStep("campaign", { title: "Bump Node" }, { campaign: { id } });
+    const cap = nextStep("campaign", { title: "Bump Node" }, { campaign: { id, cap: true } });
+    for (const n of [wait, cap]) {
+      expect(n).toMatchObject({ kind: "campaign", who: "You", status: "waiting for you — a campaign" });
+      expect(n.where).toEqual({ label: "Campaign (API)", url: `/api/campaigns/${id}` });
+      expect(n.text).toContain(`/api/campaigns/${id}/approve`);
+      expect(needsUser(n)).toBe(true);
+      expect(`${n.text}${n.why}${n.action}`).not.toContain("$");
+    }
+    expect(wait.why).toContain("dry run");
+    expect(cap.why).toContain("spending cap");
+    expect(cap.action).toContain("higher cap");
+  });
+});

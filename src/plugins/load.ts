@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
+import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
@@ -13,7 +14,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.4";
+export const PLUGIN_API_VERSION = "0.6";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export const MAX_PLUGINS = 20;
 export const MAX_USAGE_HANDLERS = 10;
@@ -50,6 +51,13 @@ export interface PluginApi {
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
+  /**
+   * Supplies a work source (#1767): a named source of work items with seven functions (listOpen, read, postComment, editComment,
+   * addStatus, removeStatus, isClosed). Once per plugin, and only while register(api) runs; an invalid source stops the start. A
+   * second plugin with the same name is reported in the problem list. No watcher uses a plugin source yet. Detect it with
+   * `typeof api.workSource === "function"`.
+   */
+  readonly workSource: (source: WorkSource) => void;
 }
 export interface Registration {
   point: string;
@@ -190,6 +198,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeWorkspaces(owner);
     disposeChecks(owner);
     disposeIdentity(owner);
+    disposeWorkSources(owner);
     throw e;
   }
 }
@@ -238,6 +247,8 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesWorkspaces = false;
     let checkCount = 0;
     let suppliesIdentity = false;
+    let suppliesWorkSource = false;
+    let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
       options: Object.freeze(structuredClone(entry.options)),
@@ -253,7 +264,8 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       onUsage: (handler: UsageHandler): void => {
         if (!open) throw new Error("onUsage(handler) can only be called while register(api) runs");
         if (typeof handler !== "function") throw new TypeError("onUsage(handler): the handler must be a function");
-        if (usage.length >= MAX_USAGE_HANDLERS) throw new Error(`onUsage(handler): at most ${MAX_USAGE_HANDLERS} handlers per plugin`);
+        if (usageCount >= MAX_USAGE_HANDLERS) throw new Error(`onUsage(handler): at most ${MAX_USAGE_HANDLERS} handlers per plugin`);
+        usageCount++;
         subscribeUsage({
           owner,
           plugin: label,
@@ -331,6 +343,30 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         suppliesIdentity = true;
         usage.push({ point: "identity", name: "identityProvider" });
       },
+      workSource: (source: WorkSource): void => {
+        if (!open) throw new Error("workSource(source) can only be called while register(api) runs");
+        if (suppliesWorkSource) throw new Error("workSource(source) can only be called once");
+        // one copy: each part is read once, and the copy is what is checked, named and supplied
+        const read = readWorkSource(source);
+        if ("problem" in read) throw new TypeError(`workSource(source): ${read.problem}`);
+        suppliesWorkSource = true;
+        const copy = read.source;
+        const name = copy.name;
+        const r = supplyWorkSource({
+          owner,
+          plugin: label,
+          source: copy,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `workSource(source): plugin "${r.taken}" supplies the work source "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "work-source", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -360,6 +396,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeWorkspaces(owner);
       disposeChecks(owner);
       disposeIdentity(owner);
+      disposeWorkSources(owner);
     },
   };
 }
