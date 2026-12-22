@@ -1,13 +1,20 @@
-import { RepoError } from "../auth/repo-url.js";
+import { githubKey, RepoError } from "../auth/repo-url.js";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { listRepos } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
 import type { User } from "../auth/users.js";
 import { stepProgress } from "../board.js";
 import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
+import { campaignNext, storyKey, type CampaignSweepDeps, type SweepProgress } from "../campaigns/sweep.js";
+import { existsSync } from "node:fs";
+import type { WatcherConfig } from "../config.js";
+import { loadRun, progressFromRuns, spentByStory } from "../engine/state.js";
+import { envRestart, restartCause } from "../queue/env-restart.js";
+import { dependencyRetryDue } from "../failure.js";
 import {
   CampaignInputError,
   dryRunTargets,
+  parseApproveBody,
   parseCampaignBody,
   parseStartBody,
   selectByNames,
@@ -20,7 +27,7 @@ import {
   type Pick_,
 } from "../campaigns/model.js";
 import { progressOf, pullRequestOf, type RepoProgress } from "../campaigns/progress.js";
-import { beginDryRun, createCampaign, deleteCampaign, listCampaigns, MAX_CAMPAIGNS_PER_OWNER, readCampaign, recordFiling, updateCampaign } from "../campaigns/store.js";
+import { approveCampaign, beginDryRun, createCampaign, deleteCampaign, listCampaigns, MAX_CAMPAIGNS_PER_OWNER, readCampaign, recordFiling, updateCampaign } from "../campaigns/store.js";
 import type { NextStep } from "../next-step.js";
 import { isBot } from "../github.js";
 import { knownWorkspace } from "../workspaces/index.js";
@@ -44,11 +51,18 @@ export type ProgressOf = (c: Campaign) => Map<string, RepoProgress>;
  * that as its `state`. A filed repository the progress does not know yet is queued.
  */
 export function viewWith(c: Campaign, progress?: Map<string, RepoProgress>): CampaignView {
-  const { version: _v, ...rest } = c;
+  // the lease of the sweep is never shown
+  const { version: _v, sweep: _s, ...rest } = c;
+  const next = campaignNext(c);
   return {
     ...rest,
+    ...(next ? { next } : {}),
     repos: c.repos.map((r) => {
-      if (r.filing === "filed") return { ...r, ...(progress?.get(r.repoId) ?? { state: "queued" }) };
+      if (r.filing === "filed") {
+        // A saved end is final: the board's "queued" default for a story it no longer shows does not hide it.
+        const live = progress?.get(r.repoId) ?? { state: "queued" };
+        return { ...r, ...live, ...(r.outcome !== undefined ? { state: r.outcome } : {}) };
+      }
       if (r.filing !== undefined) return { ...r, state: r.filing };
       return r;
     }),
@@ -146,6 +160,76 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
   return viewWith(readCampaign(id) ?? c);
 }
 
+/**
+ * Approves a campaign (#1763): `running` with `parallel` and `capUsd`, who approved and when. Calling it again changes the limits (a
+ * higher cap lets a campaign that reached its cap go on). The sweep acts on it at its next tick.
+ */
+export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
+  visible(user, id);
+  const input = parseApproveBody(body);
+  const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  if (!done.ok) throw done.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "only a campaign that waits for approval, runs or reached its cap can be approved");
+  return viewWith(done.campaign);
+}
+
+/**
+ * Does the watcher still restart the failed run `runId` by itself (the network failed, it failed before the work, or it hit a usage limit,
+ * with tries left, and its workspace is there)? Then the story is not over. A run that cannot be read counts as still restarting: the slot
+ * is kept rather than freed on a guess.
+ */
+function restartPending(runsDir: string, story: string, runId: string, watchers: readonly WatcherConfig[], now: number): boolean {
+  const repo = githubKey(story.slice(0, story.lastIndexOf("#")));
+  const tracking = watchers.filter((w) => w.enabled && w.source === "issues" && githubKey(w.github_repo) === repo);
+  if (!tracking.length) return false;
+  try {
+    const run = loadRun(runsDir, runId);
+    if (!run) return false;
+    // The container service did not answer (#1600): the watcher resumes the run once when it answers again, whatever the
+    // environment-restart flag says. Open until that one retry has been made (dependencyRetriedAt).
+    if (dependencyRetryDue(run)) return true;
+    if (!tracking.some((w) => w.restart_on_environment_failure)) return false;
+    const plan = envRestart(run, now);
+    if (plan.kind !== "wait" && plan.kind !== "due") return false;
+    return restartCause(run) === "setup" || (!!run.workdir && existsSync(run.workdir));
+  } catch {
+    return true;
+  }
+}
+
+/** progressFromRuns, but a failed run that the watcher will restart by itself stays open until its restarts are used up (#1763). */
+export function campaignStoryProgress(runsDir: string, watchers: readonly WatcherConfig[], now: number): Map<string, { state: "done" | "failed" | "open" }> {
+  const out = new Map<string, { state: "done" | "failed" | "open" }>();
+  for (const [story, p] of progressFromRuns(runsDir)) {
+    out.set(story, { state: p.state === "failed" && restartPending(runsDir, story, p.runId, watchers, now) ? "open" : p.state });
+  }
+  return out;
+}
+
+/**
+ * What the sweep reads: the stories' state and cost from the persisted run records (not the board, which drops a Done run after a
+ * week), and the filing tools of a start. The records are read again on every call.
+ */
+export function campaignSweepDeps(ctx: ApiContext, off: () => boolean, log: (m: string) => void): CampaignSweepDeps {
+  return {
+    list: () => listCampaigns(),
+    progress: (c) => {
+      const byStory = campaignStoryProgress(ctx.opts.runsDir, ctx.config().watchers, Date.now());
+      const out: SweepProgress = new Map();
+      for (const r of c.repos) {
+        const key = storyKey(r);
+        const p = key === undefined ? undefined : byStory.get(key);
+        if (p) out.set(r.repoId, p);
+      }
+      return out;
+    },
+    storySpend: () => spentByStory(ctx.opts.runsDir),
+    filing: () => startDeps(ctx),
+    log,
+    off,
+    ready: () => ctx.scheduler.whenIndexReady(),
+  };
+}
+
 /** What filing needs from the server: the watchers, the owner's sign-in for each repository and the ownership checks. */
 export function startDeps(ctx: ApiContext): Omit<FilingDeps, "record"> {
   return {
@@ -214,10 +298,11 @@ export async function guardedCampaignsAsync<T>(log: Log, fn: () => Promise<T>): 
 }
 
 export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) => {
-  if (seg[0] !== "campaigns" || seg.length > 3 || (seg.length === 3 && (seg[2] !== "start" || method !== "POST"))) return false;
+  if (seg[0] !== "campaigns" || seg.length > 3 || (seg.length === 3 && ((seg[2] !== "start" && seg[2] !== "approve") || method !== "POST"))) return false;
   const log = ctx.diagLog;
   if (seg.length === 3) {
     const body = await readJson(req);
+    if (seg[2] === "approve") return send(res, 200, guardedCampaigns(log, () => approveFor(user, seg[1]!, body, log))), true;
     return send(res, 200, await guardedCampaignsAsync(log, () => startFor(user, seg[1]!, body, startDeps(ctx), log))), true;
   }
   if (seg.length === 1) {
