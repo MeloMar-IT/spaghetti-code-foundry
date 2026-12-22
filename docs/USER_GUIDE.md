@@ -1757,6 +1757,18 @@ Only an owner of the repository and an admin can use the preview routes. `GET` a
 
 **Where you see it.** Simple's **Try it** button uses this preview (see [Simple: My projects and the project page](#simple-my-projects-and-the-project-page)). On the repository page, Advanced and Admin show a **Preview** section: the state, the version (with the run's id when it is a check), the address when the preview is ready, the start time, the reason, and the output as plain text, with **Read again**. The address is shown as a link only when it is `http://127.0.0.1:<port>/`.
 
+### Environments on the repository page
+
+The repository page has an **Environments** section right after **Preview**. For each environment that an admin named (see the permission table for `PUT /api/admin/repos/:id/environments`), it shows what GitHub's deployments say is live there: the short commit (7 characters), how long ago it was deployed, and its address when it is an `https` address (other text is shown as plain text). An environment with a successful deployment is read from GitHub's newest deployment whose latest status is `success`; a newer deployment that is still in progress is skipped. Each environment shows one of four lines:
+
+- **Commit … · deployed …** — the newest successful deployment was found.
+- **Nothing deployed yet** — GitHub has no deployment for the environment.
+- **Unknown: …** — the reason is given in plain words. Examples: the history ran out of its page limit (the newest 100 deployments) or its time limit (30 seconds) before a successful one was found; GitHub did not answer in time; the answer was not valid (for example, a commit id that is not 40 hex characters); or the repository is local, or uses the server's own sign-in, so GitHub is not asked.
+
+A read uses the repository's own sign-in and stops after 10 seconds per GitHub call and 30 seconds per repository. A good read is kept for 5 minutes and a failed one for 60 seconds, for at most 200 repositories, so reopening the page makes no new call to GitHub. **Read again** asks GitHub again at once. The list is read in the same way for the owner and for an admin; another user gets "not found".
+
+Admins also get a labelled box, **Environments (YAML or JSON)**, with **Save**. A save replaces the list and empties the cache, so the next read is fresh. When no environment is marked `production: true`, the section says "no production environment set".
+
 ### Safe points
 
 A safe point is a recent version of a project that a successful run or a release left green. The Advanced repository page has a **Safe points** section that lists the last 10 of them, newest first. Each line shows the time, the change titles that the version includes, who started it ("you", "the Foundry" or "someone else"; an admin also sees the name), and the short commit id with its branch.
@@ -2220,7 +2232,8 @@ content, or ask for approval. It never gives access that a rule denied.
   same note, in the same try. A reviewer step that ran out of time starts a new session, with the
   note. A step that stopped for any other reason works as before.
 - **A story that ran out of time is tried again by itself.** In a story run of a watcher, a Claude or shell step that ends on its time limit does not fail the run. The run stops, with no `Factory_ERROR`, no failure comment and no model call; the watcher resumes it, and the issue gets one comment per retry, such as ``ran out of time in `implement`; trying again (1 of 2)``. The label stays working while the retry waits for a free slot (and while a helper's cap holds it back). A retry that is cancelled while it waits ends the run and is not counted. The limit is `auto_retry.timeouts` (default 2), counted per story over all its runs. After the last retry the run fails and goes to Needs you as before. A time-out is not retried when the step has its own `on_failure` path, when it is inside a sub-flow or a parallel step, when a person stopped the run, a budget stopped it, the baseline failed, or the run is from the UI or the command line. A retry claims its code areas again before it codes; if another run holds them, it waits and keeps its workspace and session.
-- **A failed shell step is tried again by itself.** When a shell step fails, the Foundry waits 1 minute and runs the step again; if it fails again, it waits 3 minutes and tries once more. A failure that says a service was briefly unavailable or busy (for example `503 Service Unavailable`) always gets these 2 retries. Any other failure gets the number of retries set by `FACTORY_SHELL_FAILURE_RETRIES` (0 to 5; default 2; `0` turns the retry off for other failures). The log shows each try as a line that starts with `↻`, with the failure text and the number of the retry. After the last try, a step that still fails logs "no retry left" and the run stops as before. A test step whose own test run did not start, because `tools/test-slot` could not record it, is tried again with the same count, also when it has an `on_failure` path; its log line says `the tests did not start`. Auth errors, time-outs, other steps with their own `on_failure` path (including `on_failure: fail`, which opts a step out), and failed checks on a command that ran fine are not retried. Steps that run as an agent, a sub-flow or in parallel are not retried this way. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
+- **A failed shell step is tried again by itself.** When a shell step fails, the Foundry waits 1 minute and runs the step again; if it fails again, it waits 3 minutes and tries once more. A failure that says a service was briefly unavailable or busy (for example `503 Service Unavailable`) always gets these 2 retries. Any other failure gets the number of retries set by `FACTORY_SHELL_FAILURE_RETRIES` (0 to 5; default 2; `0` turns the retry off for other failures). The log shows each try as a line that starts with `↻`, with the failure text and the number of the retry. After the last try, a step that still fails logs "no retry left" and the run stops as before. A test step whose own test run did not start, because `tools/test-slot` could not record it, is tried again with the same count, also when it has an `on_failure` path; its log line says `the tests did not start`. Auth errors, time-outs, other steps with their own `on_failure` path (including `on_failure: fail`, which opts a step out), and failed checks on a command that ran fine are not retried. Steps that run in a sub-flow or in parallel are not retried this way. A cancel while the Foundry waits ends the run as cancelled. The count is saved with the run, so a restart during the wait does not give the step more retries.
+- **A crashed agent step is tried again by itself.** A top-level agent step of a run that ends with no result, or whose Codex or Copilot session exits with an error, or whose Claude result is `error_during_execution`, is run again after 1 minute, and after 3 minutes if it crashes again. The limit is `FACTORY_AGENT_FAILURE_RETRIES` (0 to 5; default 2; `0` turns it off). Each try is logged with a line that starts with `↻`. A time-out, a cancel, a sign-in or limit error, a step with its own `on_failure` or `on_no_result` path, and a step that makes repository changes (pushes, pull requests or comments, because a repeat could repeat them) is not retried. Nor is a step inside a sub-flow or in parallel, or a step whose access or environment check failed. After the last try the step fails as before.
 - **A story that keeps timing out goes to the planner to be split.** When `implement` has used its automatic retries and times out again, the run does not fail. The story goes to the planner with the reason "too big for one coding turn: timed out N times" (in `issue-gitflow` and `issue-code-daily`). The planner reads the unfinished work in the run's folder (`git status`, `git diff --stat`) and changes nothing. The unfinished work stays in the run's folder and is not pushed. A proposed split goes through the usual split gate. A split the planner advises against, or a question it asks, goes to Needs you. If the planner gives neither a split nor a question, or fails, the run fails and does not build. A time-out in another step, and runs of older or custom flows, fail as before.
 - **Codex and your personal setup.** Every Codex step of a run that the server or a watcher starts gets a clean Codex folder of its own, whatever `isolate_agents` says. A local CLI run follows `isolate_agents`. The mode depends on how the step signs in; the log says which one in a line that starts with "Codex:".
 
@@ -8047,6 +8060,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/repos/:id/run-image` | yes | yes | admin | name the own run image of your repository (an admin: any repository): { image: "name@sha256:…" } or null for the Foundry's image; only a digest is accepted; runs use it only with containers.runs on and after an administrator adds it to containers.allowed_images; writes an audit line |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
+| `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
 | `DELETE /api/repos/:id/preview` | yes | yes | admin | stop the preview of your repository and remove its folder |
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
@@ -8422,7 +8436,23 @@ A config without `connectors` loads as before: the list is empty.
 
 To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
 
-Nothing is connected yet. No run uses a connector, so approving one does not change any run.
+Nothing is connected yet. No MCP server is started, so a granted connector gives a step no access yet; approving one does not change any run.
+
+#### Who may use a connector (#1739)
+
+Approving a connector is not enough. A connector reaches a step only when three things agree. The default is none.
+
+- **The step names it.** A `claude` step lists the ids in `connectors: [jira]` (see [Flow format](FLOW_AUTHORING.md)).
+- **The workspace or the watcher allows it.** `workspaces` in `config.yaml` take `connectors: [jira]`, and a watcher takes the same key. Either one is enough: a connector listed by the workspace or by the watcher that started the run is allowed.
+- **It is approved.** The id must be in the list above.
+
+What happens when it does not fit:
+
+- **An unknown id** in a flow is a load error. The run does not start, and a sub-flow step fails when its flow loads. `scf validate` does not check connector ids yet, so a flow can pass `validate` and still fail to start.
+- **An approved id that is not allowed** stops the step before any agent starts, with `[connector-unavailable]` in the reason and the log. The whole step is refused, not only the one connector.
+- **A write tool** is granted only when the run's declared tool profile allows `mcp` calls to it. Without a declared profile, only read tools are granted and the log says how many were left out.
+
+The granted connectors appear in the step record as `connectors`, and in `skills.grant` when skills are on. The step log has one `connectors: granted …` line. A step that names nothing gets none, and its record shows `connectors: []`.
 
 ### Automatic skills
 
@@ -10292,7 +10322,7 @@ It decides whether a run may go on with a skill. It does not limit what a sessio
 - **Loaded only where it fits.** A skill that needs a shell is loaded only into a step that has one. In a step without it (for example a read-only step) the skill is not loaded and the step is not refused. The log says `· skill tools: <key> not loaded in this step [tool-not-in-step]`.
 - **Policy changed after the lock.** The session is refused with `skill tools: <key> [tool-not-approved]: …`. Allow it under `skills.tools`, or set `skills.tools.missing: degrade`, then resume the run. With `degrade` the skill is left out and the log says `! skill tools: <key> left out [tool-not-approved]`. A skill that depends on it is left out too.
 - **Isolation.** A session stays without your personal Claude setup when a skill was left out. A step with `resume:` starts a new session instead of continuing one that may hold the skill.
-- **What the run records.** The step record has `skills.grant`: the permission mode, the approved tool rules, the sandbox, the capabilities (shell, network, files) with where each came from, `connectors: []`, what was met and what was left out. The log has one line with the same counts.
+- **What the run records.** The step record has `skills.grant`: the permission mode, the approved tool rules, the sandbox, the capabilities (shell, network, files) with where each came from, the connectors granted (`connectors`, see [Approved connectors](#approved-connectors); `[]` when none), what was met and what was left out. The log has one line with the same counts.
 - **It is an estimate.** It is built from the step's settings and decides only which skills are loaded. It does not limit the session. The repository's own `.claude/settings.json` can approve more tools than the record lists.
 - **`allowed-tools` in SKILL.md is never granted.** Tools come only from the step's `allowed_tools` and the permission mode.
 - Codex sessions and reviewer steps are not checked this way.
@@ -10505,6 +10535,7 @@ workspaces:
   - it never uses the machine's GitHub login, and it needs a commit identity;
   - `inplace` and `worktree` flows are refused, because they work in the server's own folder.
   - Known gap: a team's agent does not yet get a key from its workspace, so set its agent key in the usual way for now.
+- **`connectors`.** The approved connector ids (up to 50) the steps of a run in this workspace may use, when they name them. Default: none. See [Approved connectors](#approved-connectors) (#1739).
 - **`hosts`.** Each entry is a host name (`api.example.com`), a host name with a port (`api.example.com:8443`) or `*.example.com` for subdomains. Up to 100 entries. IP addresses are refused. Port 443 is used when no port is given.
 - **Limits.** Each limit holds for the workspace only:
   - `max_concurrent`: no new job of the workspace starts while it has that many running. The account limits still apply on top.
@@ -14392,6 +14423,8 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
+| `watchers.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
 | `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |

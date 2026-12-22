@@ -9,6 +9,7 @@ import { parseEvidenceEventLine } from "../src/evidence/parse.js";
 import type { EvidenceEvent } from "../src/evidence/schema.js";
 import { parseFlow } from "../src/flow/load.js";
 import { resetCodexFlagsCache } from "../src/steps/codex.js";
+import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
 import { assembleToolProfile, type OperationGrant } from "../src/tool-profile/resolve.js";
 import { OPERATIONS, type ToolKind } from "../src/tool-profile/schema.js";
 
@@ -141,5 +142,82 @@ describe("a declared profile on resume", () => {
     expect(r.status).toBe("failed");
     expect(log(s)).toContain("! tools: the declared tool profile cannot be used (not-an-object, 0 fields)");
     expect(log(s)).not.toContain("· agent codex");
+  });
+});
+
+describe("the connectors of an agent step (#1739)", () => {
+  const JIRA = { id: "jira", title: "Jira", transport: { type: "http", url: "https://example.invalid/jira" }, hosts: ["example.invalid"], tools: [{ name: "jira/search", access: "read" }, { name: "jira/create_issue", access: "write" }] };
+  const withJira = () => cfg({ connectors: [JIRA] });
+  const NAMED = step("a", "connectors: [jira], skills: off,");
+
+  it("stops a step whose connector nobody allows, with the code in the reason and the log", async () => {
+    const s = await start(NAMED, { config: withJira() });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("jira [connector-unavailable]");
+    expect(log(s)).toContain("! connectors: 1 connector(s) cannot be used — jira [connector-unavailable]");
+    expect(log(s)).not.toContain("· agent ");
+  });
+
+  it("grants the watcher's connector, records it with skills off, and saves the list in run.json", async () => {
+    const s = await start(NAMED, { config: withJira(), connectors: ["jira"] });
+    expect(s.status, s.reason).toBe("succeeded");
+    expect(log(s)).toContain("connectors: granted jira — 1 MCP tool(s), 1 left out");
+    const rec = s.history.find((h) => h.id === "a")!;
+    expect(rec.connectors).toEqual({ connectors: ["jira"], mcp: ["jira/search"], withheld: ["jira/create_issue"] });
+    expect(JSON.parse(readFileSync(join(s.runDir, "run.json"), "utf8")).watcherConnectors).toEqual(["jira"]);
+  });
+
+  it("records the grant on a Codex step too (a fallback keeps it on every try)", async () => {
+    const s = await start(step("a", "agent: codex, skills: off, connectors: [jira],"), { config: withJira(), connectors: ["jira"] });
+    expect(s.status, s.reason).toBe("succeeded");
+    expect(s.history.find((h) => h.id === "a")!.connectors).toEqual({ connectors: ["jira"], mcp: ["jira/search"], withheld: ["jira/create_issue"] });
+  });
+
+  describe("the workspace's allowance comes from the run's own configuration", () => {
+    // a team's run commits as the bot
+    const bot = { name: "Test Bot", email: "bot@example.invalid" };
+    const team = (connectors: string[]) => ({ id: "team", name: "Team", connectors });
+    const teamRun = (config: ReturnType<typeof cfg>) =>
+      runFlow(parseFlow(`name: t\nworkspace: empty\nsteps:\n${NAMED}`), { task: "t", repo, runsDir: join(tmp, "runs"), claudeBin, codexBin, config, workspace: "team" });
+    const supply = (connectors: string[]) =>
+      supplyWorkspaces({ owner: "t", plugin: "t", store: { list: () => [team(connectors)] }, report: () => undefined });
+    // a team's run needs a key for the server's agent; the fake claude never uses it
+    const keptKey = process.env.ANTHROPIC_API_KEY;
+    beforeEach(() => {
+      process.env.ANTHROPIC_API_KEY = "fake-key-for-tests";
+    });
+    afterEach(() => {
+      disposeWorkspaces("t");
+      if (keptKey === undefined) delete process.env.ANTHROPIC_API_KEY;
+      else process.env.ANTHROPIC_API_KEY = keptKey;
+    });
+
+    it("grants a connector the plugin's workspace list allows, though the run's config does not list it", async () => {
+      expect(supply(["jira"])).toBe("ok");
+      const s = await teamRun(cfg({ connectors: [JIRA], bot }));
+      expect(s.status, s.reason).toBe("succeeded");
+      expect(s.history.find((h) => h.id === "a")!.connectors?.connectors).toEqual(["jira"]);
+    });
+
+    it("refuses when the plugin's list does not allow it, though the run's config does", async () => {
+      expect(supply([])).toBe("ok");
+      const s = await teamRun(cfg({ connectors: [JIRA], workspaces: [team(["jira"])], bot }));
+      expect(s.status).toBe("failed");
+      expect(s.reason).toContain("jira [connector-unavailable]");
+    });
+  });
+
+  it("does not start a run whose step names a connector that is not approved", async () => {
+    await expect(start(step("a", "connectors: [nope],"), { config: withJira() })).rejects.toThrow(/steps\.0\.connectors\.0: unknown connector "nope"/);
+  });
+
+  it("checks the saved watcher list again on resume: a malformed one grants nothing", async () => {
+    const s = await start(approval + NAMED, { config: withJira(), connectors: ["jira"] });
+    expect(s.status).toBe("waiting");
+    const file = join(s.runDir, "run.json");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), watcherConnectors: "jira" }));
+    const r = await resume(s, { config: withJira(), decision: { approved: true, by: "marcel" } });
+    expect(r.status).toBe("failed");
+    expect(r.reason).toContain("jira [connector-unavailable]");
   });
 });

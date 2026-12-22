@@ -88,6 +88,8 @@ export interface StepRecord {
   /** The test environment of the step could not be used (Docker, skipped container tests, a hung test run): the run ended there and `on_failure` was not followed. Absent on older runs. */
   envFailed?: boolean;
   /** Foundry skills given to this agent session: `id@version` in load order, and the size of the block. `state` and `digest` say whether the session got the block (`loaded`, `reloaded`) or already held it (`reused`); `attached*` is what this step added to the prompt (0 when reused). `role` is set for a reviewer block. Absent without a current skill lock. `grant`: what a Claude coder session was given when the skill tools were checked; an estimate, absent on older runs, Codex and reviewer steps. */
+  /** The connectors the step was granted (#1739): ids, `mcp` targets and tools left out. Set for a Claude step that names connectors, with skills on or off. */
+  connectors?: { connectors: string[]; mcp: string[]; withheld: string[] };
   skills?: { grant?: SessionToolGrant; loaded: string[]; omitted?: string[]; bytes: number; estimatedTokens: number; role?: "reviewer"; state?: "loaded" | "reloaded" | "reused"; digest?: string; attachedBytes?: number; attachedEstimatedTokens?: number };
   /** A skill catalogue was put before this step's prompt: counts only, never the text. `hidden`: skills left out only because they are not pinned. */
   skillCatalogue?: { entries: number; omitted: number; estimatedTokens: number; hidden?: number; /** Skills with the same text, offered once: `id@version` only. */ mirrors?: { kept: string; collapsed: string[] }[]; mirrorsOmitted?: number; choices?: AppliedChoice[]; choicesOmitted?: number; choicesSource?: { pins: { commit: string; blob: string } }; canonical?: CanonicalSelectionRecord[]; /** Owner catalogue descriptions the agent saw, with their release. */ descriptions?: { skill: string; text: string; from: "skill-selections"; release: string }[]; descriptionsOmitted?: number; /** Technologies seen in the repository profile (observations only). */ technologies?: { name: string; confidence: string; version?: string }[] };
@@ -290,6 +292,8 @@ export interface RunSummary {
   aiAccounts?: { claude?: string; codex?: string; unreadable?: true };
   /** The reference repositories of the watcher that started the run (#878), checked at start. Trusted like `owner`. Absent: none. */
   referenceRepos?: RunReferences;
+  /** The connector ids (#1739) the starting watcher allowed, checked at start and again at each use (the stored value is not trusted on resume). Absent: none. */
+  watcherConnectors?: string[];
   /** What each preparation of the reference copies found, oldest first (the newest 50). Absent: no reference was prepared. */
   references?: ReferenceRecord[];
   /** The declared tool profile saved at start: the parsed profile, or `null` when the supplied one could not be read (`null` always refuses). Trusted like `owner`. Absent: steps get the profile their settings give. */
@@ -332,7 +336,7 @@ export interface RunSummary {
   planPoints?: PlanPoint[];
   /** The run stopped at this step because content it reads needs a person's approval (sha256 of each content). Only a resume by a person from that step approves it. Absent on older runs and when nothing is held. */
   heldContent?: { step: string; sha256: string[] };
-  /** A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
+  /** (Name kept for old runs; it holds the retries of a failed shell step or crashed top-level agent step.) A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
   shellRetry?: { step: string; tries: number };
   /** A shell step that failed because Docker's file sharing stopped (#1572) and waits for Docker: its key and the deadline (ISO time). Kept across a restart; the step is not run again before Docker answers. Absent otherwise. */
   dockerHold?: { step: string; until: string };

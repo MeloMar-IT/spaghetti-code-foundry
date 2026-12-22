@@ -45,7 +45,7 @@ const MAX_LOG_LINES = 5000;
 const CAP_RECHECK_MS = 30_000;
 
 export type Job =
-  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
+  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** The connector ids the watcher allows (#1739); checked again by runFlow. */ connectors?: string[];/** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
   | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner"; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
 
 /** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
@@ -2240,6 +2240,7 @@ export class Scheduler {
             ...(j.files ? { files: j.files } : {}),
             ...(j.envRestarts ? { envRestarts: j.envRestarts } : {}),
             ...(j.references ? { references: j.references } : {}),
+            ...(j.connectors ? { connectors: j.connectors } : {}),
             workspace: queuedWorkspace(q),
             source: q.source,
             owner: q.owner,
