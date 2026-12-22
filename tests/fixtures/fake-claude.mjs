@@ -291,6 +291,30 @@ if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(fail ? 1 : 0);
 }
+// The investigation of a product fault ("Investigate one fault of a product"): FAKE_FAULT_INVESTIGATE replaces the JSON answer (default: a bug at the first
+// commit of commits.txt), FAKE_FAULT_INVESTIGATE_COST the cost, FAKE_FAULT_INVESTIGATE_FAIL=error|noresult makes it fail. FAKE_FAULT_INVESTIGATE_CAPTURE
+// (a file path) gets one JSON line per call: the arguments, the working folder, its files and the whole environment.
+if (prompt.startsWith("Investigate one fault of a product")) {
+  const capture = process.env.FAKE_FAULT_INVESTIGATE_CAPTURE;
+  const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+  if (capture) appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, env: process.env })}\n`);
+  const fail = process.env.FAKE_FAULT_INVESTIGATE_FAIL;
+  if (fail !== "noresult") {
+    const first = (files["commits.txt"] ?? "").split("\n")[0]?.split(" ")[0] ?? "";
+    const bug = { verdict: "bug", commit: first, cause: "The parser drops the last line.", evidence: [{ kind: "observed", text: "The fault names the parser." }], files: ["src/app.js"] };
+    emit({
+      type: "result",
+      subtype: "success",
+      is_error: Boolean(fail),
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_FAULT_INVESTIGATE ?? JSON.stringify(bug),
+      session_id: "s",
+      total_cost_usd: Number(process.env.FAKE_FAULT_INVESTIGATE_COST ?? 0.02),
+      num_turns: 1,
+    });
+  }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
 // The setup agent's watcher proposal ("Setup agent: propose a watcher"): FAKE_SETUP_PROPOSAL replaces the answer (default: the JSON after the line "Draft: ");
 // FAKE_SETUP_PROPOSAL_FAIL=error gives an error result. FAKE_SETUP_PROPOSAL_CAPTURE (a file path) gets one JSON line per call: args, cwd, files, tokens, prompt.
 if (prompt.startsWith("Setup agent: propose a watcher")) {

@@ -17,6 +17,21 @@ export interface FaultAlert {
   text: string;
 }
 
+/** What the read-only investigation found (#1803). `template` is no answer yet: `why` says what stopped it. */
+export interface FaultInvestigation {
+  at: string;
+  /** The commit of the default branch that was checked out. */
+  base?: string;
+  verdict: "bug" | "one-off" | "person" | "template";
+  why?: "limit" | "failed" | "unclear" | "no_checkout";
+  /** The full SHA of the commit the agent suspects (one of the listed ones). */
+  commit?: string;
+  cause?: string;
+  evidence?: { kind: "observed" | "inferred" | "unknown"; text: string }[];
+  files?: string[];
+  todo?: string;
+}
+
 export interface ProductFault {
   id: string;
   repo: string;
@@ -27,6 +42,7 @@ export interface ProductFault {
   firstSeen: string;
   lastSeen: string;
   state: "open";
+  investigation?: FaultInvestigation;
 }
 
 export interface ProductFaultFile {
@@ -34,7 +50,39 @@ export interface ProductFaultFile {
   faults: ProductFault[];
 }
 
-export type FaultSummary = Omit<ProductFault, "text">;
+export type FaultSummary = Omit<ProductFault, "text" | "investigation">;
+
+/** A fault whose investigation gave no answer is tried again after this long. */
+export const FAULT_RETRY_MS = 3_600_000;
+/** A fault judged a one-off is not asked again for this long (and then only after a new alert). */
+export const FAULT_ONE_OFF_HOLD_MS = 24 * 3_600_000;
+
+/** Is this fault owed an investigation now? `bug` and `person` are final; a one-off waits and then needs a newer alert. */
+export function faultDue(f: ProductFault, now: number): boolean {
+  const inv = f.investigation;
+  if (!inv) return true;
+  const age = now - Date.parse(inv.at);
+  if (inv.verdict === "bug" || inv.verdict === "person") return false;
+  if (inv.verdict === "one-off") return age >= FAULT_ONE_OFF_HOLD_MS && Date.parse(f.lastSeen) > Date.parse(inv.at);
+  return age >= FAULT_RETRY_MS;
+}
+
+/**
+ * The due faults of the given repositories (lower case): never tried first, then the least recently tried (its last answer, or its last
+ * attempt in `tried`, which a failed attempt leaves no answer for), then the oldest `firstSeen`, ties by id. So a fault that keeps
+ * failing waits its turn behind the others. The caller applies the limit.
+ */
+export function faultsToInvestigate(faults: readonly ProductFault[], repos: ReadonlySet<string>, now: number, tried: ReadonlyMap<string, number> = new Map()): ProductFault[] {
+  const last = (f: ProductFault): number => Math.max(f.investigation ? Date.parse(f.investigation.at) : -Infinity, tried.get(f.id) ?? -Infinity);
+  return faults
+    .filter((f) => repos.has(f.repo.toLowerCase()) && faultDue(f, now))
+    .sort((a, b) => {
+      const la = last(a);
+      const lb = last(b);
+      if (la !== lb) return la < lb ? -1 : 1;
+      return a.firstSeen < b.firstSeen ? -1 : a.firstSeen > b.firstSeen ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+}
 
 /** The body is not a usable alert. The message is a fixed sentence: it never repeats the input. */
 export class AlertInputError extends Error {}
@@ -108,6 +156,7 @@ export function mergeAlert(
   const fault: ProductFault = {
     id, repo: alert.repo, title, ...(frame !== "" ? { frame } : {}), text,
     count: (have?.count ?? 0) + 1, firstSeen: have?.firstSeen ?? at, lastSeen: at, state: "open",
+    ...(have?.investigation ? { investigation: have.investigation } : {}),
   };
   const out = have ? faults.map((f) => (f.id === id ? fault : { ...f })) : [...faults.map((f) => ({ ...f })), fault];
   return { faults: out, fault, created: have === undefined };

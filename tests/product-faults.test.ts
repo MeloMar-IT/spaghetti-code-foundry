@@ -8,10 +8,10 @@ import { StoreError } from "../src/auth/store.js";
 import { ConfigSchema } from "../src/config.js";
 import { addCredential } from "../src/credentials/store.js";
 import {
-  AlertInputError, FaultsFullError, MAX_FAULT_TEXT, faultFingerprint, faultSummary, firstFrame, mergeAlert, parseAlert, signatureOk,
-  type FaultAlert, type ProductFault,
+  AlertInputError, FaultsFullError, MAX_FAULT_TEXT, faultDue, faultFingerprint, faultSummary, faultsToInvestigate, firstFrame, mergeAlert, parseAlert, signatureOk,
+  type FaultAlert, type FaultInvestigation, type ProductFault,
 } from "../src/product-faults/model.js";
-import { RedactionUnavailableError, listProductFaults, readProductFaults, recordAlert } from "../src/product-faults/store.js";
+import { RedactionUnavailableError, listProductFaults, investigationsFile, readProductFaults, recordAlert, saveFaultInvestigation } from "../src/product-faults/store.js";
 import { SecretCache, WindowLimiter, readRawBody, recordUnder, type LockFn } from "../src/server/api-product-faults.js";
 import { HttpError } from "../src/server/http.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -379,5 +379,183 @@ describe("the product_signals setting", () => {
     expect(parse(entry("Repo:x")).success).toBe(false);
     const many = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`acme/r${i}`, {}]));
     expect(parse({ repositories: many }).success).toBe(false);
+  });
+});
+
+describe("the investigation of a fault (#1803)", () => {
+  const SHA = "a".repeat(40);
+  const INV: FaultInvestigation = {
+    at: "2026-01-01T00:00:00.000Z", base: SHA, verdict: "bug", commit: SHA, cause: "The parser drops the last line.",
+    evidence: [{ kind: "observed", text: "The fault names the parser." }], files: ["src/app.js"],
+  };
+  const fault = (over: Partial<ProductFault> = {}): ProductFault => ({ ...mergeAlert([], alert(), AT, same).fault, ...over });
+  const HOUR = 3_600_000;
+  const REPO_LOWER = "acme/shop";
+  const at = (iso: string) => Date.parse(iso);
+  let dir: string;
+  let n = 0;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "product-faults-inv-"));
+  });
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  /** A file holding the given faults as they are, the way an older or newer version wrote them. */
+  const fresh = (): string => join(dir, `inv-${n++}.json`);
+  const written = (faults: unknown[]): string => {
+    const f = join(dir, `inv-${n++}.json`);
+    writeFileSync(f, JSON.stringify({ version: 1, faults }));
+    return f;
+  };
+
+  it("a repeated alert keeps the investigation and counts up", () => {
+    const r = mergeAlert([fault({ investigation: INV })], alert(), LATER, same);
+    expect(r.fault).toMatchObject({ count: 2, lastSeen: LATER.toISOString(), investigation: INV });
+    expect(faultSummary(r.fault)).not.toHaveProperty("investigation");
+  });
+
+  it("keeps a fault whose investigation is malformed, and drops only the investigation", () => {
+    const bad = [
+      { ...INV, verdict: "maybe" }, { ...INV, commit: "a".repeat(41) }, { ...INV, files: Array.from({ length: 8 }, (_, i) => `f${i}.js`) },
+      { ...INV, at: "not a time" }, { ...INV, why: "other" }, { ...INV, evidence: [{ kind: "guess", text: "x" }] }, { ...INV, cause: "" }, "text",
+    ];
+    for (const investigation of bad) {
+      const r = readProductFaults(written([{ ...fault(), investigation }]));
+      expect(r.file.faults).toHaveLength(1);
+      expect(r.file.faults[0]).not.toHaveProperty("investigation");
+      expect(r.partial).toBeUndefined();
+    }
+    expect(readProductFaults(written([{ ...fault(), investigation: INV }])).file.faults[0]!.investigation).toEqual(INV);
+  });
+
+  it("saves to the right fault only while the stored investigation is the one that was selected", () => {
+    const a = fault();
+    const b = fault({ id: "b".repeat(64), title: "Other" });
+    const f = written([a, b]);
+    expect(saveFaultInvestigation("c".repeat(64), INV, undefined, AT, f)).toBe(false);
+    expect(saveFaultInvestigation(b.id, INV, undefined, AT, f)).toBe(true);
+    expect(readProductFaults(f).file.faults.map((x) => x.investigation?.at)).toEqual([undefined, INV.at]);
+    // Another run saved first: the stored one is not the one that was selected.
+    const newer = { ...INV, at: "2026-01-03T00:00:00.000Z", verdict: "one-off" as const };
+    expect(saveFaultInvestigation(b.id, newer, undefined, AT, f)).toBe(false);
+    expect(saveFaultInvestigation(b.id, newer, INV.at, AT, f)).toBe(true);
+    expect(readProductFaults(f).file.faults[1]!.investigation).toMatchObject({ verdict: "one-off" });
+  });
+
+  /** What the version before #1803 does with a fault record: it keeps only the fields it knows, and writes the whole file. */
+  const oldWriter = (f: string): void => {
+    const j = JSON.parse(readFileSync(f, "utf8")) as { version: 1; faults: Record<string, unknown>[] };
+    const known = ["id", "repo", "title", "frame", "text", "count", "firstSeen", "lastSeen", "state"];
+    const faults = j.faults.map((x) => Object.fromEntries(Object.entries(x).filter(([k]) => known.includes(k))));
+    writeFileSync(f, JSON.stringify({ version: 1, faults }));
+  };
+
+  it("never writes the fault record, and an older writer that rewrites it drops no investigation", () => {
+    const a = fault();
+    const f = written([a]);
+    const before = readFileSync(f, "utf8");
+    expect(saveFaultInvestigation(a.id, INV, undefined, AT, f)).toBe(true);
+    // The record is as it was; the investigation is in the file beside it.
+    expect(readFileSync(f, "utf8")).toBe(before);
+    expect(existsSync(investigationsFile(f))).toBe(true);
+    oldWriter(f);
+    expect(readProductFaults(f).file.faults[0]!.investigation).toEqual(INV);
+    // Upgraded again: the next save still sees the stored one as the selected state.
+    const next = { ...INV, at: "2026-01-04T00:00:00.000Z", verdict: "one-off" as const };
+    expect(saveFaultInvestigation(a.id, next, INV.at, LATER, f)).toBe(true);
+    expect(readProductFaults(f).file.faults[0]!.investigation).toMatchObject({ verdict: "one-off" });
+  });
+
+  it("keeps the investigation through a real alert write, leaves out an entry whose fault is gone, and ignores a damaged file", () => {
+    // Its own data folder and keychain: the credentials the tests above left belong to a keychain that is gone.
+    const savedHome = process.env.FACTORY_HOME;
+    const home = mkdtempSync(join(dir, "home-"));
+    process.env.FACTORY_HOME = home;
+    const kc = fakeKeychain();
+    try {
+      const f = fresh();
+      const first = recordAlert(alert(), AT, f).fault;
+      expect(saveFaultInvestigation(first.id, INV, undefined, AT, f)).toBe(true);
+      expect(recordAlert(alert(), LATER, f).fault).toMatchObject({ count: 2, investigation: INV });
+      expect(readProductFaults(f).file.faults[0]).toMatchObject({ count: 2, investigation: INV });
+      // An entry of a fault that is not in the record is dropped at the next save.
+      const other = recordAlert(alert({ title: "Other" }), LATER, f).fault;
+      writeFileSync(f, JSON.stringify({ version: 1, faults: JSON.parse(readFileSync(f, "utf8")).faults.filter((x: { id: string }) => x.id !== first.id) }));
+      expect(saveFaultInvestigation(other.id, INV, undefined, LATER, f)).toBe(true);
+      expect(Object.keys((JSON.parse(readFileSync(investigationsFile(f), "utf8")) as { investigations: object }).investigations)).toEqual([other.id]);
+      // A file beside the record that is not JSON: no investigation, and no throw.
+      writeFileSync(investigationsFile(f), "{ not json");
+      expect(readProductFaults(f).file.faults[0]!.investigation).toBeUndefined();
+      expect(readProductFaults(f).broken).toBe(false);
+    } finally {
+      kc.remove();
+      if (savedHome === undefined) delete process.env.FACTORY_HOME;
+      else process.env.FACTORY_HOME = savedHome;
+    }
+  });
+
+  const backups = (f: string): string[] => readdirSync(dirname(f)).filter((n) => n.startsWith(`${basename(f, ".json")}.investigations.broken-`));
+
+  it("keeps a damaged investigation file under a new name before the next save, and keeps the good entries of a partly damaged one", () => {
+    const a = fault();
+    const b = fault({ id: "b".repeat(64), title: "Other" });
+    const f = written([a, b]);
+    // Not JSON: no investigation is read; the save moves the original aside and writes a fresh file.
+    writeFileSync(investigationsFile(f), "{ not json");
+    expect(readProductFaults(f).file.faults[0]!.investigation).toBeUndefined();
+    expect(saveFaultInvestigation(a.id, INV, undefined, AT, f)).toBe(true);
+    expect(backups(f)).toHaveLength(1);
+    expect(readFileSync(join(dirname(f), backups(f)[0]!), "utf8")).toBe("{ not json");
+    expect(readProductFaults(f).file.faults[0]!.investigation).toEqual(INV);
+    // One entry bad, one good: the good one stays, the whole file is copied aside first.
+    const damaged = JSON.stringify({ version: 1, investigations: { [a.id]: INV, [b.id]: { ...INV, verdict: "maybe" } } });
+    writeFileSync(investigationsFile(f), damaged);
+    expect(saveFaultInvestigation(b.id, INV, undefined, LATER, f)).toBe(true);
+    expect(backups(f)).toHaveLength(2);
+    expect(backups(f).map((n) => readFileSync(join(dirname(f), n), "utf8"))).toContain(damaged);
+    expect(readProductFaults(f).file.faults.map((x) => x.investigation?.at)).toEqual([INV.at, INV.at]);
+  });
+
+  it("writes nothing when the damaged file cannot be kept or read", () => {
+    const a = fault();
+    const f = written([a]);
+    // A folder where the file should be: not readable as a file, so the save stops instead of writing over it.
+    mkdirSync(investigationsFile(f));
+    expect(() => saveFaultInvestigation(a.id, INV, undefined, AT, f)).toThrow();
+    expect(readdirSync(investigationsFile(f))).toEqual([]);
+    expect(backups(f)).toEqual([]);
+  });
+
+  it("is due by its verdict", () => {
+    const now = at("2026-01-10T00:00:00.000Z");
+    const inv = (verdict: FaultInvestigation["verdict"], when: string): FaultInvestigation => ({ at: when, verdict });
+    expect(faultDue(fault(), now)).toBe(true);
+    // a one-off: held for 24 hours, then asked again only after a newer alert
+    const oneOff = inv("one-off", "2026-01-09T12:00:00.000Z");
+    expect(faultDue(fault({ investigation: oneOff, lastSeen: "2026-01-09T13:00:00.000Z" }), now)).toBe(false);
+    const old = inv("one-off", "2026-01-05T00:00:00.000Z");
+    expect(faultDue(fault({ investigation: old, lastSeen: "2026-01-04T00:00:00.000Z" }), now)).toBe(false);
+    expect(faultDue(fault({ investigation: old, lastSeen: "2026-01-06T00:00:00.000Z" }), now)).toBe(true);
+    // final verdicts
+    expect(faultDue(fault({ investigation: inv("bug", "2026-01-01T00:00:00.000Z") }), now)).toBe(false);
+    expect(faultDue(fault({ investigation: inv("person", "2026-01-01T00:00:00.000Z") }), now)).toBe(false);
+    // no answer: again after an hour
+    expect(faultDue(fault({ investigation: { ...inv("template", new Date(now - HOUR + 1000).toISOString()), why: "unclear" } }), now)).toBe(false);
+    expect(faultDue(fault({ investigation: { ...inv("template", new Date(now - HOUR).toISOString()), why: "unclear" } }), now)).toBe(true);
+  });
+
+  it("selects the due faults of the configured repositories, oldest first", () => {
+    const mk = (id: string, repo: string, firstSeen: string) => fault({ id: id.repeat(64), repo, firstSeen });
+    const list = [mk("c", "acme/shop", "2026-01-03T00:00:00.000Z"), mk("b", "acme/shop", "2026-01-02T00:00:00.000Z"), mk("a", "acme/shop", "2026-01-02T00:00:00.000Z"), mk("d", "acme/else", "2026-01-01T00:00:00.000Z")];
+    expect(faultsToInvestigate(list, new Set(["acme/shop"]), Date.now()).map((f) => f.id[0])).toEqual(["a", "b", "c"]);
+  });
+
+  it("puts a fault that was tried last behind the ones never tried, even when it is older", () => {
+    const mk = (id: string, firstSeen: string) => fault({ id: id.repeat(64), repo: REPO_LOWER, firstSeen });
+    const old = mk("a", "2026-01-01T00:00:00.000Z");
+    const young = mk("b", "2026-01-05T00:00:00.000Z");
+    const tried = new Map([[old.id, Date.parse("2026-01-10T12:00:00.000Z")]]);
+    const order = faultsToInvestigate([old, young], new Set([REPO_LOWER]), Date.now(), tried).map((f) => f.id[0]);
+    expect(order).toEqual(["b", "a"]);
   });
 });
