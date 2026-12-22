@@ -20,6 +20,9 @@ const wrongKind: Record<string, string[]> = {
   "campaigns-api": ["campaigns"],
   "keychain-doctor": ["credentials.json"],
   "mail-intents": ["audit.jsonl"],
+  // a folder in the place of the audit log, and of the temporary file of second-factors.json, to make a write fail (#1704)
+  "second-factors": ["audit.jsonl", "second-factors.json.tmp"],
+  "second-factor-sign-in": ["second-factors.json.tmp"],
   // The real files moved aside while a folder takes their place.
   "mail-audit-trail": ["audit.jsonl", "mail-intents.json", "audit.jsonl.aside", "mail-intents.json.aside"],
   "metrics-sharing-api": ["audit.jsonl"],

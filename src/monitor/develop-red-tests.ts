@@ -68,6 +68,43 @@ export function summaryPending(run: RunSummary, index: number, endedAt: number, 
   return now - Math.max(endedAt, ...starts) < limitSec * 1000 + SAVE_MARGIN_MS;
 }
 
+/** The line red_develop prints when it hands the first red merge to the story's own fix. Matched per physical line (no `m` flag). */
+const FIRST_FIX = /^fix attempt 1 of \d+, on \S/;
+// The way from a red merge back to its next test: the fix, its commit, the merge turn of develop (with its wait and the
+// conflict agent), and the test itself.
+const FIX_STEPS = ["fix_develop", "commit_develop_fix", "merge_develop", "wait_develop", "resolve_conflicts", "test_develop"] as const;
+
+/**
+ * Is this red visit still answered by the story's own first fix? True when the red_develop record right after it has a line
+ * that starts with "fix attempt 1 of N, on ", the run is running or interrupted, and the time since the red visit ended is
+ * within the time limits of the steps that follow (fix, commit, merge turn with its wait, conflicts, test) plus a margin,
+ * counted from the newest of the red visit's end, the current step's start and the last resume. Lines end at CR or LF only: U+2028 and U+2029 stay
+ * inside a line, so test-log text cannot start a marker line.
+ */
+export function firstOwnFix(run: RunSummary, index: number, endedAt: number, now: number): boolean {
+  const next = run.history[index + 1];
+  if (!next || next.id !== "red_develop" || next.parent) return false;
+  if (!(next.output ?? "").split(/\r\n|\r|\n/).some((line) => FIRST_FIX.test(line))) return false;
+  // once the story's fix has been tested again, the red is answered: its next result counts on its own
+  if (run.history.slice(index + 2).some((r) => r.id === "test_develop" && !r.parent)) return false;
+  if (run.status !== "running" && !/^interrupted/.test(run.reason ?? "")) return false;
+  const steps = run.flowDef?.steps;
+  if (!steps) return false;
+  let totalSec = 0;
+  for (const id of FIX_STEPS) {
+    const sec = steps.find((s) => s.id === id)?.timeout_sec ?? run.flowDef.defaults?.timeout_sec;
+    if (sec === undefined) return false;
+    totalSec += sec;
+  }
+  // The window counts from the newest sign of life: the end of the red visit, the start of the step the run is at, or a
+  // resume (downtime of a restart is not the story's time). Each step of the way is bounded, so a stalled run still ends.
+  // An interrupted run (before its resume) has no stepStartedAt: recovery removes it and saves finishedAt as the time of
+  // the run's last write, so that time is its last sign of life.
+  const lastWrite = run.status === "running" ? undefined : run.finishedAt;
+  const starts = [run.stepStartedAt, run.resumeLog?.at(-1)?.at, lastWrite].map((t) => Date.parse(t ?? "")).filter((t) => Number.isFinite(t));
+  return now - Math.max(endedAt, ...starts) < totalSec * 1000 + SAVE_MARGIN_MS;
+}
+
 export interface StoryTests {
   /** A red visit of the story has failing tests that could not be named. */
   unknown: boolean;
