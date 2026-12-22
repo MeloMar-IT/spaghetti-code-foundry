@@ -3,7 +3,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { releaseProvenanceAfterStep, RUN_PROVENANCE_SOURCE, type ProvenanceInput } from "../src/engine/release-provenance.js";
+import { clearPublishingMarker, releaseProvenanceAfterStep, RUN_PROVENANCE_SOURCE, type ProvenanceInput } from "../src/engine/release-provenance.js";
+import type { ReleaseTransport } from "../src/containers/release-copy.js";
 import { publicKeyLine } from "../src/delivery/sshsig.js";
 import { loadFlow } from "../src/flow/load.js";
 import { verifyProvenance } from "../src/release/provenance.js";
@@ -35,7 +36,7 @@ afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 const out = (): string => join(runDir, "release", "out");
 const input = (over: Partial<ProvenanceInput> = {}): ProvenanceInput => ({
   flow: "release-build", flowDef, stepId: "build", ok: true, runDir, runId: "run-1", startedAt: "2026-10-18T20:30:00.000Z",
-  vars: { github_repo: "acme/app", ref: "main" }, container: false, delivery: { signing_key_path: keyPath }, dataDir, builderVersion: () => "1.2.3", ...over,
+  vars: { github_repo: "acme/app", ref: "main" }, delivery: { signing_key_path: keyPath }, dataDir, builderVersion: () => "1.2.3", ...over,
 });
 const resolve = (over: Partial<ProvenanceInput> = {}) => releaseProvenanceAfterStep(input({ stepId: "resolve", ...over }));
 const build = (over: Partial<ProvenanceInput> = {}) => releaseProvenanceAfterStep(input(over));
@@ -68,14 +69,13 @@ describe("resolve", () => {
     expect(readdirSync(target)).toEqual([]);
   });
 
-  it("does nothing for a skip plan, a failed step, another flow, a changed flow, and in a run container", async () => {
+  it("does nothing for a skip plan, a failed step, another flow and a changed flow", async () => {
     writeFileSync(join(runDir, "release", "plan.json"), JSON.stringify({ sha: SHA, skip: "handled" }));
     expect(await resolve()).toEqual({});
     writeFileSync(join(runDir, "release", "plan.json"), JSON.stringify({ sha: SHA }));
     expect(await resolve({ ok: false })).toEqual({});
     expect(await resolve({ flow: "other" })).toEqual({});
     expect(await resolve({ shipped: () => false })).toEqual({});
-    expect(await resolve({ container: true })).toEqual({});
     expect(existsSync(join(runDir, "provenance"))).toBe(false);
   });
 });
@@ -117,13 +117,6 @@ describe("build", () => {
     const r = await build({ delivery: { signing_key_path: elsewhere } });
     expect(r.failure).toMatch(/delivery signing key is set but cannot be used \(delivery\.signing_key_path\)/);
     expect(r.failure).not.toContain(tmp);
-    expect(files()).toEqual(["a.tgz", "cli"]);
-  });
-
-  it("skips with one line in a run container and writes nothing", async () => {
-    const r = await build({ container: true });
-    expect(r.failure).toBeUndefined();
-    expect(r.line).toMatch(/^ {2}provenance: skipped, .*run container/);
     expect(files()).toEqual(["a.tgz", "cli"]);
   });
 
@@ -219,5 +212,189 @@ describe("build", () => {
     expect(files()).toEqual(["a.tgz", "cli"]);
     expect((await build()).failure).toBeUndefined();
     expect(files()).toContain("provenance.intoto.json.sig");
+  });
+});
+
+describe("in a run container", () => {
+  interface Fake extends ReleaseTransport {
+    calls: string[];
+    cleanupSignals: (AbortSignal | undefined)[];
+    plan: string | undefined;
+    out: Map<string, string>;
+    putDigest?: string;
+    putFails: boolean;
+    onCopy?: () => void;
+    copyFails: boolean;
+  }
+  const PLAN = JSON.stringify({ sha: SHA, tag: "v1", version: "1", recipeSource: "file" });
+  let fake: Fake;
+  beforeEach(() => {
+    fake = {
+      calls: [],
+      cleanupSignals: [],
+      plan: PLAN,
+      out: new Map([
+        ["a.tgz", "one"],
+        ["sbom.cdx.json", "{}"],
+      ]),
+      putFails: false,
+      copyFails: false,
+      readPlan: async () => fake.plan,
+      copyOut: async (into) => {
+        fake.calls.push("copyOut");
+        fake.onCopy?.();
+        if (fake.copyFails) throw new Error(`secret path ${into}`);
+        for (const [rel, text] of fake.out) {
+          mkdirSync(join(into, rel, ".."), { recursive: true });
+          writeFileSync(join(into, rel), text);
+        }
+      },
+      put: async (f) => {
+        fake.calls.push("put");
+        if (fake.putFails) throw new Error("disk full");
+        const back: Record<string, string> = {};
+        for (const [name, text] of Object.entries(f)) {
+          fake.out.set(name, text);
+          back[name] = fake.putDigest ?? sha256(text);
+        }
+        return back;
+      },
+      remove: async (_names, signal) => {
+        fake.calls.push("remove");
+        fake.cleanupSignals.push(signal);
+        fake.out.delete("provenance.intoto.json");
+        fake.out.delete("provenance.intoto.json.sig");
+        return true;
+      },
+    };
+  });
+  const cResolve = (over: Partial<ProvenanceInput> = {}) => resolve({ container: fake, ...over });
+  const cBuild = (over: Partial<ProvenanceInput> = {}) => build({ container: fake, ...over });
+  const marker = (): string => join(runDir, "provenance", "publishing");
+
+  it("resolve records the source from the plan the container gave", async () => {
+    fake.plan = JSON.stringify({ sha: "e".repeat(40), tag: "v9" });
+    expect(await cResolve()).toEqual({ line: `  provenance: commit ${"e".repeat(7)} recorded` });
+    expect(JSON.parse(readFileSync(join(runDir, "provenance", RUN_PROVENANCE_SOURCE), "utf8"))).toMatchObject({ sha: "e".repeat(40), tag: "v9" });
+  });
+
+  it("resolve does nothing when the container has no plan or the plan skips", async () => {
+    fake.plan = undefined;
+    expect(await cResolve()).toEqual({});
+    fake.plan = JSON.stringify({ sha: SHA, skip: "handled" });
+    expect(await cResolve()).toEqual({});
+    expect(existsSync(join(runDir, "provenance"))).toBe(false);
+  });
+
+  it("build hashes the copy, writes both files into the container, and keeps only source.json and the marker", async () => {
+    await cResolve();
+    const r = await cBuild();
+    expect(r).toEqual({ line: "  provenance: provenance.intoto.json for 2 files, signed" });
+    expect(r.line).not.toMatch(/skipped/);
+    expect(fake.calls).toEqual(["copyOut", "put"]);
+    const text = fake.out.get("provenance.intoto.json") ?? "";
+    expect(verifyProvenance(text, fake.out.get("provenance.intoto.json.sig") ?? "", publicKeyLine(KEY))).toEqual({ ok: true });
+    const subject = (JSON.parse(text) as { subject: { name: string; digest: { sha256: string } }[] }).subject;
+    expect(subject).toEqual([
+      { name: "a.tgz", digest: { sha256: sha256("one") } },
+      { name: "sbom.cdx.json", digest: { sha256: sha256("{}") } },
+    ]);
+    expect(readdirSync(join(runDir, "provenance")).sort((a, b) => (a < b ? -1 : 1))).toEqual(["publishing", RUN_PROVENANCE_SOURCE]);
+    // the host folder is not touched
+    expect(readdirSync(out())).toEqual([]);
+  });
+
+  it("without a key only the statement is written, and the line says so", async () => {
+    await cResolve();
+    const r = await cBuild({ delivery: {} });
+    expect(r.line).toMatch(/not signed/);
+    expect([...fake.out.keys()]).toContain("provenance.intoto.json");
+    expect([...fake.out.keys()]).not.toContain("provenance.intoto.json.sig");
+  });
+
+  it("a skip plan copies and writes nothing", async () => {
+    await cResolve();
+    fake.plan = JSON.stringify({ sha: SHA, skip: "handled" });
+    expect(await cBuild()).toEqual({});
+    expect(fake.calls).toEqual([]);
+  });
+
+  it("a failed copy fails the build with a plain message, and writes nothing", async () => {
+    await cResolve();
+    fake.copyFails = true;
+    const r = await cBuild();
+    expect(r.failure).toBe("provenance: the release files could not be copied out of the run container; nothing was published");
+    expect(r.failure).not.toContain(tmp);
+    expect(fake.calls).toEqual(["copyOut"]);
+    expect(existsSync(join(runDir, "provenance", "release-out"))).toBe(false);
+  });
+
+  it("a name of the provenance in the copy fails the build when no marker says it is ours", async () => {
+    await cResolve();
+    fake.out.set("provenance.intoto.json", "planted");
+    expect((await cBuild()).failure).toMatch(/nothing was published/);
+    expect(fake.calls).not.toContain("put");
+  });
+
+  it("a plan whose commit changed after resolve fails", async () => {
+    await cResolve();
+    fake.plan = JSON.stringify({ sha: "d".repeat(40) });
+    expect((await cBuild()).failure).toMatch(/changed after it was resolved/);
+    expect(fake.calls).toEqual([]);
+  });
+
+  it.each([
+    ["a wrong digest", (f: Fake) => (f.putDigest = "0".repeat(64))],
+    ["a failed write", (f: Fake) => (f.putFails = true)],
+  ])("%s removes both names with a signal of its own and fails", async (_name, set) => {
+    await cResolve();
+    set(fake);
+    const run = new AbortController();
+    const r = await cBuild({ signal: run.signal });
+    expect(r.failure).toMatch(/nothing was published/);
+    expect(fake.calls).toEqual(["copyOut", "put", "remove"]);
+    expect(fake.cleanupSignals[0]).toBeDefined();
+    expect(fake.cleanupSignals[0]).not.toBe(run.signal);
+    expect(fake.out.has("provenance.intoto.json")).toBe(false);
+    expect(existsSync(marker())).toBe(false);
+  });
+
+  it("ownership lost while the copy was hashed publishes nothing", async () => {
+    await cResolve();
+    let lost = false;
+    fake.onCopy = () => (lost = true);
+    expect((await cBuild({ lost: () => lost })).failure).toMatch(/cancelled or timed out/);
+    expect(fake.calls).toEqual(["copyOut"]);
+    const c = new AbortController();
+    fake.onCopy = () => c.abort();
+    fake.calls.length = 0;
+    expect((await cBuild({ signal: c.signal })).failure).toBeDefined();
+    expect(fake.calls).not.toContain("put");
+  });
+
+  it("a marker of an interrupted publication removes the old names first, and the build then works", async () => {
+    await cResolve();
+    expect((await cBuild()).line).toMatch(/signed/);
+    expect(existsSync(marker())).toBe(true);
+    // a restart before the step was recorded: the next hook run finds the files and the marker
+    expect((await cBuild()).line).toMatch(/for 2 files, signed/);
+    expect(fake.calls.filter((c) => c === "remove")).toHaveLength(1);
+    expect(fake.calls.indexOf("remove")).toBeLessThan(fake.calls.lastIndexOf("copyOut"));
+  });
+
+  it("clearing the marker ends the recovery: the old names are then foreign", async () => {
+    await cResolve();
+    await cBuild();
+    clearPublishingMarker(runDir);
+    expect(existsSync(marker())).toBe(false);
+    expect((await cBuild()).failure).toMatch(/nothing was published/);
+  });
+
+  it("a cleanup that cannot finish keeps the marker for the next run", async () => {
+    await cResolve();
+    fake.putFails = true;
+    fake.remove = async () => false;
+    expect((await cBuild()).failure).toMatch(/nothing was published/);
+    expect(existsSync(marker())).toBe(true);
   });
 });
