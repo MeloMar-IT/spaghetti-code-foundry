@@ -105,8 +105,8 @@ describe("the rows of the answers", () => {
 describe("spentUsd", () => {
   it("is added from the injected spend, and left out when it is undefined", () => {
     const id = make();
-    expect(getFor(ann, id, undefined, () => 12.5).spentUsd).toBe(12.5);
-    expect("spentUsd" in getFor(ann, id, undefined, () => undefined)).toBe(false);
+    expect(getFor(ann, id, undefined, undefined, () => 12.5).spentUsd).toBe(12.5);
+    expect("spentUsd" in getFor(ann, id, undefined, undefined, () => undefined)).toBe(false);
   });
 
   describe("spendFor", () => {
@@ -149,7 +149,7 @@ describe("spentUsd", () => {
       runOf("20260301-080001-b", "acme/site", 2, 2.001);
       runOf("20260301-080002-c", "acme/other", 3, 100); // another campaign's story
       expect(spendFor(runs, c, 1000)).toBe(3.24);
-      expect(getFor(ann, id, undefined, (x) => spendFor(runs, x, 1000)).spentUsd).toBe(3.24);
+      expect(getFor(ann, id, undefined, undefined, (x) => spendFor(runs, x, 1000)).spentUsd).toBe(3.24);
       // a run written within the minute is not seen yet; a minute later it is
       runOf("20260301-080003-d", "acme/app", 1, 10);
       expect(spendFor(runs, c, 30_000)).toBe(3.24);

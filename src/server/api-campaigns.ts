@@ -151,7 +151,7 @@ export function listFor(user: Who): { campaigns: CampaignListItem[] } {
   };
 }
 
-export function getFor(user: Who, id: string, progress?: ProgressOf, spend?: (c: Campaign) => number | undefined, stillOwned?: FilingDeps["stillOwned"]): CampaignAnswer {
+export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"], spend?: (c: Campaign) => number | undefined): CampaignAnswer {
   const c = visible(user, id);
   return answerFor(user, c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, spend?.(c), stillOwned);
 }
@@ -375,7 +375,7 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
   const id = seg[1]!;
   if (method === "GET") {
     await ctx.scheduler.whenIndexReady();
-    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), (c) => spendFor(ctx.opts.runsDir, c), startDeps(ctx).stillOwned))), true;
+    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx).stillOwned, (c) => spendFor(ctx.opts.runsDir, c)))), true;
   }
   if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
   if (method !== "PATCH") return false;
