@@ -52,8 +52,9 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 `api.workspaces(store)` (see [Workspaces](#workspaces)) and `api.check(point, fn)` (see
 [Checks before a run or a step](#checks-before-a-run-or-a-step)). Version `0.4` added
 `api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
-`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added the contract tests
-for work sources (see [Contract tests](#contract-tests)).
+`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added `api.secret(name)`
+(see [Secrets](#secrets)) and the contract tests for work sources (see
+[Contract tests](#contract-tests)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -457,6 +458,33 @@ describe("tracker work source", () => {
 The Foundry's own tests run the same twelve cases against the built-in GitHub work source and against a
 test fake, so a source that passes them meets the same rules as the built-in one. Later contract parts add suites for other
 plugin kinds in the same style.
+
+## Secrets
+
+`api.secret(name)` (plugin API `0.6`) reads one stored token by its name, so a plugin can call a
+service without the token in `config.yaml` or in the environment (child processes get the environment,
+so a token there would reach them). Detect it with `typeof api.secret === "function"`.
+
+```js
+export function register(api) {
+  const token = api.secret("tracker-token");   // a string, or undefined when none is stored
+}
+```
+
+- **Storing.** An admin stores the token through the credentials API, as a `token` credential:
+  `POST /api/credentials` with `{"type": "token", "name": "tracker-token", "secret": "<token>"}`. The
+  Credentials page lists it with its fingerprint, never the secret; it does not add one.
+- **Which one.** The stored token of that name belonging to the oldest active admin that has one.
+  `undefined` when none has it.
+- **Each call reads the store again**, so a token that was removed is not used after that. Read it at
+  the moment of each use rather than keeping the value.
+- **Names.** 1 to 100 characters, no control characters and no spaces at either end. A name that
+  starts with `repo:` (the repository tokens and keys) is refused. A bad name throws a `TypeError`.
+- **When.** During and after `register(api)`, until the plugins are disposed; a call after that throws.
+- **Failure.** If the store cannot be read, the call throws `secret(name): the stored credentials cannot
+  be read`, with no cause, so no value can reach a log.
+- **Keep it out of output.** The value and anything made from it (a header, a URL) must not reach logs,
+  problem messages or responses. The plugin's own errors should use fixed words.
 
 ## Semantic versioning
 
