@@ -54,7 +54,7 @@ export const KNOWN_MODELS = [
 ] as const;
 
 /** Where runs come from: the watcher sources, `manual` (not started by a watcher) and `unknown` (a watcher that is gone). */
-export const SHARE_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "manual", "unknown"] as const;
+export const SHARE_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "manual", "unknown"] as const;
 
 export type FlowKey = (typeof SHIPPED_FLOWS)[number] | typeof CUSTOM;
 export type StepKey = (typeof SHIPPED_STEPS)[number] | typeof CUSTOM;

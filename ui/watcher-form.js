@@ -10,13 +10,14 @@ import { reasonField } from "./setting-backups.js";
 const SOURCES = {
   issues: "GitHub issues with a label → run a flow (default issue-gitflow)",
   schedule: "On a schedule → run a flow (default release-daily)",
+  "pr-review": "Pull requests that people open → review each one (default pr-review)",
 };
 // No shipped flow for these any more; still shown for a watcher that already uses them.
 const OLD_SOURCES = {
   "pr-feedback": "Review comments on Foundry PRs → your flow",
   "ci-failures": "CI red on the default branch → your flow",
 };
-const DEFAULT_FLOWS = { issues: "issue-gitflow", schedule: "release-daily" };
+const DEFAULT_FLOWS = { issues: "issue-gitflow", schedule: "release-daily", "pr-review": "pr-review" };
 const CHORES = [
   ["Dependencies", "Update dependencies that have known security vulnerabilities (npm audit / pip-audit / cargo audit etc.) to the smallest fixed version. Do not do major upgrades."],
   ["Flaky tests", "Run the test suite 3 times. If any test fails only sometimes, find why it is flaky and make it deterministic. Do not delete or skip tests."],
@@ -60,6 +61,16 @@ export function maxValue(x) {
   return /^\d+$/.test(t) ? Number(t) : t;
 }
 
+/**
+ * "Reviews per day": empty means no limit (null clears it on an edit); whole digits are a number; any other text is
+ * sent as it is, so the server refuses it with a message and the field is marked.
+ */
+export function reviewsValue(x, clear) {
+  const t = String(x ?? "").trim();
+  if (!t) return clear;
+  return /^\d+$/.test(t) ? Number(t) : t;
+}
+
 export function repoWatcherBody(v, editing) {
   const clear = editing ? null : undefined;
   const text = (x) => String(x ?? "").trim();
@@ -79,6 +90,7 @@ export function repoWatcherBody(v, editing) {
     timezone: opt(v.source === "schedule", v.timezone),
     release_build: v.source === "schedule" ? !!v.releaseBuild : clear,
     branch: opt(v.source === "ci-failures", v.branch),
+    max_reviews_per_day: v.source === "pr-review" ? reviewsValue(v.reviews, clear) : clear,
   };
   Object.assign(body, optionsBody(v.options, v.source, editing));
   for (const k of Object.keys(body)) if (body[k] === undefined) delete body[k];
@@ -145,6 +157,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     const every = input(w.every, { class: "mono", placeholder: "5m" });
     // A text control, not type=number: a browser gives "" for text like "abc", which would look like "use the default".
     const max = input(String(w.max_per_tick), { class: "mono", inputmode: "numeric" });
+    const reviews = input(w.max_reviews_per_day === undefined ? "" : String(w.max_reviews_per_day), { class: "mono", inputmode: "numeric", placeholder: "no limit" });
     const vars = h("textarea", { rows: 3, class: "mono", placeholder: "test_cmd=npm test\nrequire_approval=yes" });
     const fieldsBox = h("div", { class: "stack" });
     // The variables as typed so far, whatever the flow describes. The fields and the box show parts of it; values with a line
@@ -217,9 +230,9 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     const enabled = check(w.enabled, "Enabled");
     const err = h("p", { class: "status bad flush", role: "alert" });
     const why = reasonField();
-    const fields = { id, flow, label, exclude, every, max, task, branch, at, timezone: tz, vars, source, releaseBuild: releaseBuild.el };
+    const fields = { id, flow, label, exclude, every, max, reviews, task, branch, at, timezone: tz, vars, source, releaseBuild: releaseBuild.el };
     const PAIRS = [[/^vars:/, "vars"], ...ID_PAIRS, [/^flow:/, "flow"], [/^label:/, "label"], [/^exclude_labels:/, "exclude"],
-      [/^every:/, "every"], [/^max_per_tick:/, "max"], [/^task:/, "task"], [/^branch:/, "branch"], [/^at:/, "at"], [/^timezone:/, "timezone"], [/^source:/, "source"], [/^release_build:/, "releaseBuild"]];
+      [/^every:/, "every"], [/^max_per_tick:/, "max"], [/^max_reviews_per_day:/, "reviews"], [/^task:/, "task"], [/^branch:/, "branch"], [/^at:/, "at"], [/^timezone:/, "timezone"], [/^source:/, "source"], [/^release_build:/, "releaseBuild"]];
     const mark = (m) => {
       const controls = shown?.controls ?? {};
       const named = /^vars\.([\w-]+):/.exec(String(m ?? ""))?.[1];
@@ -286,7 +299,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
       const read = shown.read();
       if (read.error) return void mark(read.error);
       const body = repoWatcherBody({
-        id: id.value, source: source.value, flow: flow.value, label: label.value, exclude: exclude.value, every: every.value, max: max.value,
+        id: id.value, source: source.value, flow: flow.value, label: label.value, exclude: exclude.value, every: every.value, max: max.value, reviews: reviews.value,
         enabled: enabled.el.checked, vars: mergeVars({ ...held(), ...parsed.vars }, read.values), task: task.value, branch: branch.value, at: at.value, timezone: tz.value, releaseBuild: isLocal() ? false : releaseBuild.el.checked, options: opts.values(),
       }, !!existing);
       const repoId = existing ? existing.repoId : repo.value;
@@ -305,7 +318,8 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     } }, "Save watcher");
     const labelPart = f("Trigger label", label);
     const localNote = h("p", { class: "muted text-sm flush" }, 'A local project: the watcher starts the changes set to "Yes, build this" (state go). Review comments, CI failures and release files need GitHub.');
-    const labelField = h("div", { class: "grid" }, labelPart, f("Skip GitHub issues with these labels", exclude));
+    const labelField = h("div", { class: "grid" }, labelPart, f("Skip GitHub issues or pull requests with these labels", exclude));
+    const reviewsField = f("Reviews per day (at most)", reviews, "Empty: no limit. The repository's daily budget applies too.");
     const atField = h("div", { class: "grid" }, f("Once a day at", at, "Instead of every interval"), f("Time zone", tz));
     const taskField = h("div", {}, f("Chore", task, "Becomes the run's task. The flow opens a PR only if something changed."),
       h("div", { class: "chips mt-6" }, CHORES.map(([name, text]) => h("button", { class: "chip", type: "button", onClick: () => (task.value = text) }, name))));
@@ -319,13 +333,14 @@ export function repoWatcherDialog({ repos, flows, existing }) {
         quick.el.hidden = !quickFits();
         if (quick.el.hidden) advanced.open = true;
       }
-      labelField.hidden = source.value !== "issues";
+      labelField.hidden = source.value !== "issues" && source.value !== "pr-review";
+      reviewsField.hidden = source.value !== "pr-review";
       taskField.hidden = source.value !== "schedule";
       atField.hidden = source.value !== "schedule";
       const local = isLocal();
       if (local) releaseBuild.el.checked = false;
       releaseField.hidden = source.value !== "schedule" || local;
-      labelPart.hidden = local;
+      labelPart.hidden = local || source.value === "pr-review";
       localNote.hidden = !local;
       branchField.hidden = source.value !== "ci-failures";
       opts.showFor(source.value);
@@ -333,6 +348,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     const advanced = h("details", {}, h("summary", {}, "Advanced settings"), h("div", { class: "stack" },
       h("div", { class: "grid" }, f("Flow", flow), labelField, branchField),
       h("div", { class: "grid" }, f("Check every", every, "e.g. 5m, 1h — for chores: how often it runs, e.g. 1d, 7d"), f("Max new runs per check", max)),
+      reviewsField,
       fieldsBox,
       f("Variables for each run", vars, "For variables the flow does not describe. One name=value per line. github_repo and issue/pr are set automatically."),
       opts.el));

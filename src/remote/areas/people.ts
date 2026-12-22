@@ -94,7 +94,7 @@ const BACKUP_COLS: Column[] = [
 ];
 
 const WATCHER_FLAGS: Record<string, Flag> = {
-  source: { type: "string", help: "issues (default), pr-feedback, ci-failures or schedule" },
+  source: { type: "string", help: "issues (default), pr-feedback, ci-failures, schedule or pr-review" },
   flow: { type: "string", help: "the flow to run (default: the flow for the source)" },
   label: { type: "string", help: "issues: the label that starts a run" },
   every: { type: "string", help: "how often to check, e.g. 5m" },
