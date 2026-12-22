@@ -1426,6 +1426,29 @@ A campaign is one change written once, with the repositories it applies to. Ther
 
 The rules are in the permission table of section 7 (`/api/campaigns`).
 
+### Faults in your product
+
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. This part only records the fault: there is no page yet, so read the list with the API. It is part 1 of the self-repair work (#1799, #1638).
+
+- **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
+
+  ```yaml
+  product_signals:
+    repositories:
+      owner/name:
+        webhook:
+          secret: product-alerts
+  ```
+
+- **Send an alert:** `POST /api/product-signals/<owner>/<repo>` needs no session. The body is JSON with a `title` (up to 500 characters) and optionally `text` and `stack`. The header `X-Signature: sha256=<hex>` is the HMAC-SHA256 of the raw body, made with the token. The answer is 200 with `ok`, the fault `id`, its `count` and `created`.
+- **Refused alerts:** a bad or missing signature, or a repository with no webhook, answers 401 with the same text for all three. A body over 64 KB answers 413, a body that is not JSON 415, a body without a usable `title` 400, and more than 60 alerts a minute for one sender or one repository answers 429 with `retry-after`.
+- **Same fault, one record:** the fault is keyed by the repository, the title and the first stack frame. A second alert with the same key adds to `count` and moves `last seen` on; it does not make a new record. The record starts in state `open`.
+- **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial.
+- **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
+- **Read the list:** `GET /api/product-faults?repo=owner/name` lists the faults of one repository: id, title, first frame, count, first and last seen and state. It never includes the alert text. An admin can read any repository; a user only a repository they own in their workspaces, and any other answers 404. A missing or badly formed `repo` answers 400.
+
+The rules are in the permission table of section 7 (`/api/product-signals` and `/api/product-faults`).
+
 ### Stories as files
 
 A story can be a file, so people and other tools can read and write it without the Foundry. Files go in `.scf/stories/` in the repository, one file per story or epic, named `<number>-<slug>.md`. The number is the story number and the slug is the title in lowercase ASCII, at most 50 characters (`story` when nothing is left, for example for a title in other letters only).
@@ -7935,6 +7958,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
 | `GET /api/live` | yes | yes | summary | liveness check of a container (`scf live` calls it): needs no session, answers only `{"ok":true}`; a service token is refused |
 | `POST /api/forgot-password` | yes | yes | summary | ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused |
+| `POST /api/product-signals/:owner/:name` | yes | yes | summary | a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`) and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused |
 | `GET /api/board` | yes | no | summary | the board of all work |
 | `GET /api/search` | yes | yes | summary | find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues) |
 | `GET /api/since` | yes | no | summary | what changed since a time |
@@ -8007,6 +8031,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PATCH /api/campaigns/:id` | yes | yes | summary | change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it |
 | `DELETE /api/campaigns/:id` | yes | yes | summary | delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it |
 | `POST /api/campaigns/:id/start` | yes | yes | summary | start a draft campaign as a dry run: it becomes `dry_run` and one story is filed in each of its first `dryRun` repositories (1 to 5, default 2), with the owner's GitHub sign-in; a repository with no enabled issues watcher is `not_watched`, a failure marks only that repository `failed`; 409 when it is not a draft; 404 as for reading it |
+| `GET /api/product-faults` | yes | yes | summary | the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo` |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
 | `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry |
@@ -14318,6 +14343,8 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `delivery.repositories.*.required_checks` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
 | `delivery.repositories.*.artifacts` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
 | `delivery.repositories.*.provenance` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
+| `product_signals.repositories.*.webhook.secret` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
+| `product_signals.repositories.*.webhook.owner` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
 | `policy.mandatory` | Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
 | `policy.repositories` | Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
 | `policy.packs` | Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
