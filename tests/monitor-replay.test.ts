@@ -78,6 +78,19 @@ describe("the 2026-11-22 stall", () => {
   });
 });
 
+describe("the 2026-12-21 drain that freed a slot", () => {
+  const f = FAULTS.find((x) => x.id === "2026-12-21 a slot frees during a drain")!;
+
+  it("counts the stand-still from the start of the drain", () => {
+    const at55 = detectAll(REAL, input(f, 55), opts(f));
+    expect(at55.found.map((x) => x.detector)).not.toContain("restart-overdue");
+    expect(at55.blind).toEqual([]);
+    const at60 = detectAll(REAL, input(f, 60), opts(f));
+    expect(at60.found.find((x) => x.detector === "restart-overdue")!.evidence.counts).toMatchObject({ stalled_minutes: 60, waited_minutes: 60, free_slots: 1 });
+    expect(at60.blind).toEqual([]);
+  });
+});
+
 describe("a drain that holds work", () => {
   it("names the flow and step of the run it waits for", () => {
     const f = FAULTS.find((x) => x.id === "a drain holds work")!;

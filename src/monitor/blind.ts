@@ -56,8 +56,8 @@ export function stoppedMeasures(input: DetectorInput, o: BlindOptions): StoppedM
   const base = config.monitor_blind.minutes;
   const out: StoppedMeasure[] = [];
   if (asleep) return out; // timers are overdue after a sleep: nothing is judged
-  // runs started: judged while ready work and a free slot exist, also while a restart or drain is pending
-  const still = startsStandStillSince({ queue, lastStart, wokeAt });
+  // runs started: judged while ready work and a free slot exist, also while a restart or drain is pending, counted from its start
+  const still = startsStandStillSince({ queue, lastStart, wokeAt, restart });
   if (still !== undefined && t - still >= base * MIN) out.push({ measure: "runs-started", since: iso(still), minutes: Math.round((t - still) / MIN), limitMinutes: base });
   // watcher checks: stopped on purpose while the data folder moves
   if (restart?.why !== "data_folder") {

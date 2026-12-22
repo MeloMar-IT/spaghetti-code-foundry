@@ -595,17 +595,36 @@ describe("restart overdue", () => {
   });
 
   describe("starts that stand still while a restart waits", () => {
-    const restart = { why: "new_version" as const, since: ago(30 * MIN) };
+    const restart = { why: "new_version" as const, since: ago(60 * MIN) };
     const job = (over: object = {}) => ({ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const, ...over });
     const queue = (pending: object[] = [job()], active: object[] = []) => ({ pending, active, concurrency: 1 }) as never;
-    const stall = { restart, queue: queue(), lastStart: ago(60 * MIN) };
+    const stall = { restart, queue: queue(), lastStart: ago(90 * MIN) };
 
     it("is found at the monitor-blind limit, not before", () => {
       const f = find("restart-overdue", stall);
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 30, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
+      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 60, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
       expect(f[0]!.summary).toContain("1 job could start in 1 free slot but nothing started for 60 minutes");
+      expect(find("restart-overdue", { ...stall, restart: { ...restart, since: ago(59 * MIN) } })).toEqual([]);
       expect(find("restart-overdue", { ...stall, lastStart: ago(59 * MIN) })).toEqual([]);
+    });
+
+    it("a drain that freed a slot 53 minutes in is not a stand-still", () => {
+      const f = find("restart-overdue", { restart: { ...restart, since: ago(53 * MIN) }, queue: queue([job(), job({ runId: "q2" })]), lastStart: ago(90 * MIN) });
+      expect(f).toEqual([]);
+    });
+
+    it.each(["new_version", "data_folder", "settings", "health"] as const)("never counts a stand-still longer than the wait (%s)", (why) => {
+      for (const wait of [60, 90, 150]) {
+        const f = find("restart-overdue", { restart: { why, since: ago(wait * MIN) }, queue: queue(), lastStart: ago(5 * HOUR) });
+        expect(f).toHaveLength(1);
+        const counts = f[0]!.evidence.counts as { stalled_minutes: number; waited_minutes: number };
+        expect(counts.stalled_minutes).toBeLessThanOrEqual(counts.waited_minutes);
+      }
+    });
+
+    it("a wake-up after the restart start still wins", () => {
+      expect(find("restart-overdue", { ...stall, restart: { ...restart, since: ago(90 * MIN) }, wokeAt: ago(10 * MIN) })).toEqual([]);
     });
 
     it("needs ready work, a free slot, a last start, an awake monitor and the limit", () => {
