@@ -303,7 +303,8 @@ function logMonitorStart(config: Config, log: (msg: string) => void) {
 type StartedServer = {
   url: string;
   port: number;
-  close: () => void;
+  /** Stops the server; resolves when the listener is closed (open connections are dropped). */
+  close: () => Promise<void>;
   ctx: ApiContext;
   notifier?: TurnNotifier;
   /** Only with `warmUp`: moves to `port`, reads fresh state, does the skipped start-up work. Once; resolves to the URL. */
@@ -1170,6 +1171,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     ctx,
     close: () => {
       closed = true;
+      const listenerClosed = new Promise<void>((resolve) => {
+        server.close(() => resolve()); // the callback also runs with an error when it was not listening
+        server.closeAllConnections();
+      });
       // still warming: nothing was started, and nothing may be written
       if (warming) {
         scheduler.close();
@@ -1177,9 +1182,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         repairs?.close();
         runIndex.stop();
         plugins.dispose?.();
-        server.close();
-        server.closeAllConnections();
-        return;
+        return listenerClosed;
       }
       ctx.exportHold?.stop();
       clarity?.stop();
@@ -1229,7 +1232,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // no plugin handler gets another event; queued ones are dropped
       plugins.dispose?.();
       void usageIdle(2000);
-      server.close();
+      return listenerClosed;
     },
   };
   if (warming) result.begin = begin;

@@ -173,7 +173,9 @@ describe("the risky-area steps in the story flows", () => {
   });
 
   it("gitflow: run_tests_3 runs the static gate and fix_tests_3 has the static note", () => {
-    expect((stepOf("issue-gitflow", "run_tests_3") as ShellStep).run).toBe((stepOf("issue-gitflow", "run_tests_2") as ShellStep).run);
+    // the same script, but for the ids the fast scanners name (#1717): run_tests_3 / fix_tests_3 instead of run_tests_2 / fix_tests_2
+    const sameIds = (stepOf("issue-gitflow", "run_tests_3") as ShellStep).run.replace(" run_tests_3 fix_tests_3 ", " run_tests_2 fix_tests_2 ");
+    expect(sameIds).toBe((stepOf("issue-gitflow", "run_tests_2") as ShellStep).run);
     expect((stepOf("issue-gitflow", "fix_tests_3") as ClaudeStep).prompt).toContain("A failed static check (type check, lint) counts as a failing test");
     expect((stepOf("issue-code-daily", "fix_tests_3") as ClaudeStep).prompt).not.toContain("static check");
     expect((stepOf("issue-gitflow", "reliability_review") as ClaudeStep).prompt).toContain("git diff origin/{{vars.develop_branch}}...HEAD");

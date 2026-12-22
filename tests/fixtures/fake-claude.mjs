@@ -27,6 +27,7 @@
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
+// The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -579,7 +580,9 @@ else if (prompt.includes("CI failed on this branch")) {
   if (!process.env.FAKE_FIX_NOOP) appendFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("The tests fail. Fix the code")) {
-  if (!process.env.FAKE_FIX_NOOP) writeFileSync("feature.txt", "fixed\n");
+  // FAKE_FIX_NEEDS (text): the fix is written only when the prompt holds that text (a scanner finding the coder was given).
+  const needs = process.env.FAKE_FIX_NEEDS;
+  if (!process.env.FAKE_FIX_NOOP && (!needs || prompt.includes(needs))) writeFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("A reviewer (Codex) looked at your changes")) {
   writeFileSync("review-fix.txt", "addressed\n");
