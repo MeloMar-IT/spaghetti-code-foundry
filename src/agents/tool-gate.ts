@@ -12,6 +12,7 @@ import {
 import type { Connector } from "../connectors/schema.js";
 import { resolveStepConnectors, type StepConnectorGrant } from "../tool-profile/resolve.js";
 import { checkedConnectorIds } from "../workspaces/list.js";
+import { claudeConnectorNameCollisions, grantedServers } from "../connectors/session.js";
 import { ALL_TARGETS, type ToolProfile } from "../tool-profile/schema.js";
 import { ToolProfileSchemaError } from "../tool-profile/version.js";
 import { codexMustIsolate, codexPushAllowed } from "./codex-home.js";
@@ -185,8 +186,52 @@ export function stepConnectorGrant(o: {
   if (!r.ok) return { refused: r.reason };
   if (!Array.isArray(o.connectors) || o.connectors.length === 0) return { grant: r.grant };
   const g = r.grant;
-  const line = `connectors: granted ${g.connectors.length ? g.connectors.join(", ") : "none"} — ${countText(g.mcp.length)} MCP tool(s), ${countText(g.withheld.length)} left out (write tools need a declared tool profile that allows them); no MCP server is started yet`;
+  const line = `connectors: granted ${g.connectors.length ? g.connectors.join(", ") : "none"} — ${countText(g.mcp.length)} MCP tool(s), ${countText(g.withheld.length)} left out (write tools need a declared tool profile that allows them)`;
   return { grant: g, line };
+}
+
+/** Does any allow rule reach an MCP server or tool (`mcp__…`, `mcp`, `mcp(…)`)? Such a rule can widen a connector grant. */
+export function reachesMcp(rules: readonly string[]): boolean {
+  return rules.some((r) => /^mcp(?:__|$|\()/.test(r));
+}
+
+/**
+ * Why the agent of one try cannot be held to the connectors the step was granted (#1740), or undefined. A step that names
+ * no connectors is never refused here. Fixed words, ids and counts only. Pure.
+ */
+export function connectorTargetRefusal(o: {
+  agent: Target["agent"];
+  via: boolean;
+  container: boolean;
+  permissionMode: string;
+  requested: readonly string[];
+  grant: StepConnectorGrant;
+  approved: readonly Connector[];
+  /** The allow rules the session really gets: the step's, or the flow's when the step has none. */
+  allowedRules: readonly string[];
+}): string | undefined {
+  if (o.requested.length === 0) return undefined;
+  if (o.via) return "connectors: the API runner cannot load connectors [connector-api]";
+  if (o.container) return "connectors: a run container cannot load connectors yet [connector-container]";
+  const none = o.requested.filter((id) => !o.grant.connectors.includes(id));
+  if (none.length) return `connectors: ${none.slice(0, 10).join(", ")}${none.length > 10 ? ` (+${none.length - 10} more)` : ""} has no granted tool [connector-none]`;
+  const stdio = o.grant.connectors.filter((id) => o.approved.find((c) => c.id === id)?.transport.type === "stdio");
+  if (stdio.length) return `connectors: ${stdio.slice(0, 10).join(", ")} uses a stdio transport, which cannot be held yet [connector-stdio]`;
+  if (o.agent === "copilot") return `connectors: ${AGENT_NAMES.copilot} cannot yet be held to the granted connectors [connector-copilot]`;
+  const servers = grantedServers(o.grant, o.approved);
+  if (o.agent === "claude") {
+    if (o.permissionMode === "bypassPermissions" || o.permissionMode === "auto") return `connectors: Claude Code in permission mode ${o.permissionMode} would not keep to the granted tools [connector-permission-mode]`;
+    // any allow rule that reaches an MCP server (a whole server, a wildcard, or a tool the connector does not list) would widen the grant
+    if (reachesMcp(o.allowedRules)) return "connectors: an allow rule names an MCP server or tool outside the grant; remove it, the granted connectors set the MCP rules [connector-own-rule]";
+    if (claudeConnectorNameCollisions(o.grant, servers).length) return "connectors: two connector or tool names become the same Claude Code name [connector-name]";
+    return undefined;
+  }
+  const partial = servers.filter((s) => !s.all);
+  if (partial.length) {
+    const shown = partial.slice(0, 10).map((s) => `${s.id} (${s.tools.length} of ${countText(o.approved.find((c) => c.id === s.id)?.tools.length ?? 0)} tool(s) granted)`);
+    return `connectors: Codex cannot limit a connector to some of its tools — ${shown.join(", ")}${partial.length > 10 ? ` (+${partial.length - 10} more)` : ""} [connector-partial]; grant every tool of the connector, or run the step on Claude Code`;
+  }
+  return undefined;
 }
 
 export interface GateOptions {

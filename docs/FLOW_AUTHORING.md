@@ -227,7 +227,9 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   but not allowed for the run stops the step with `[connector-unavailable]` before any agent starts.
   Only `claude` steps may name connectors. Read tools are granted by default; write tools are granted
   only when the declared tool profile allows `mcp` calls to them. The granted ids are on the step
-  record as `connectors` (and in `skills.grant`). No MCP server is started yet.
+  record as `connectors` (and in `skills.grant`). The session loads only the granted connectors; no
+  other MCP server is loaded. A step whose agent cannot hold the grant (Copilot, a stdio connector, a
+  Codex grant of some tools only) is refused before the agent starts; see the user guide.
 - `repo_ops`: the agent may ask the engine for these repository operations; the agent never runs
   them with a credential itself. Give a unique list of names from `clone`, `fetch`, `branch`,
   `commit`, `push`, `pull-request`, `status`. Not on a reviewer step or a step listed in a `parallel` step.

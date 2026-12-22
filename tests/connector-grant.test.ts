@@ -106,7 +106,7 @@ describe("resolveStepConnectors", () => {
 
 describe("stepConnectorGrant (the gate's decision, in-process)", () => {
   const base = { approved, watcherConnectors: undefined, workspaceAllows: [] as string[] };
-  const LINE = "connectors: granted jira — 1 MCP tool(s), 1 left out (write tools need a declared tool profile that allows them); no MCP server is started yet";
+  const LINE = "connectors: granted jira — 1 MCP tool(s), 1 left out (write tools need a declared tool profile that allows them)";
 
   it("grants nothing and logs nothing for a step that names no connector, even when allowed", () => {
     expect(stepConnectorGrant({ ...base, connectors: undefined, workspaceAllows: ["jira"] })).toEqual({ grant: { connectors: [], mcp: [], withheld: [] } });
