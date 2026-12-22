@@ -14,7 +14,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.5";
+export const PLUGIN_API_VERSION = "0.6";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export const MAX_PLUGINS = 20;
 export const MAX_USAGE_HANDLERS = 10;

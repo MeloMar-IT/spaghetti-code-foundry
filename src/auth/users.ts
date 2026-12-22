@@ -167,6 +167,10 @@ const UserSchema = z
     metricsSharing: z.object({ answer: z.enum(["yes", "no"]), changed: z.iso.datetime() }).strict().optional(),
     /** Only a person who is not an admin: roles for one workspace or repository (#1702). They only narrow what `role` gives. Missing means none. */
     grants: z.array(GrantSchema).max(20).optional(),
+    /** Only a provider account whose access comes from identity provider groups (#1705): the workspaces those groups give. Its `grants` are the ones from the groups. */
+    groupAccess: z.object({ workspaces: z.array(z.string().regex(WORKSPACE_ID_RE)).max(20) }).strict().optional(),
+    /** Only with `groupAccess`: the grants an admin set by hand before the groups took over. Inactive while the groups decide; restored into `grants` when they stop. */
+    handGrants: z.array(GrantSchema).max(20).optional(),
   })
   .strict();
 
@@ -177,7 +181,7 @@ const UserSchema = z
 export function accountProblem(u: z.infer<typeof UserSchema>): string | undefined {
   if (u.kind === "service") {
     if (u.role !== "user") return "service with a role";
-    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined) return "service with person fields";
+    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined) return "service with person fields";
     if (u.scope === undefined) return "service without scope";
     if (u.email !== `${u.id}@${SERVICE_EMAIL_DOMAIN}`) return "service with a wrong e-mail";
     return undefined;
@@ -199,6 +203,8 @@ const FileSchema = z
       if (u.passwordHash !== undefined && u.passwordLink) ctx.addIssue({ code: "custom", message: "hash and link", path: ["users", i, "passwordLink"] });
       if (u.source === "provider" && (u.passwordHash !== undefined || u.passwordLink)) ctx.addIssue({ code: "custom", message: "provider with password", path: ["users", i, "source"] });
       if (u.workspace !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "workspace without provider", path: ["users", i, "workspace"] });
+      if ((u.groupAccess !== undefined || u.handGrants !== undefined) && u.source !== "provider") ctx.addIssue({ code: "custom", message: "group access without provider", path: ["users", i, "groupAccess"] });
+      if (u.handGrants !== undefined && u.groupAccess === undefined) ctx.addIssue({ code: "custom", message: "hand grants without group access", path: ["users", i, "handGrants"] });
       if (u.passwordLink) {
         if (links.has(u.passwordLink.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "passwordLink", "id"] });
         links.add(u.passwordLink.id);

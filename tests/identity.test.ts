@@ -66,6 +66,23 @@ describe("readIdentityAnswer", () => {
   });
 });
 
+describe("readIdentityAnswer groups (#1705)", () => {
+  const ok = { id: ID, name: "Ann", roles: ["user" as const] };
+  it("passes a valid list on, and leaves no key without one", () => {
+    expect(readIdentityAnswer({ ...ok, groups: ["devs", "ops"] })).toEqual({ kind: "user", id: ID, name: "Ann", role: "user", groups: ["devs", "ops"] });
+    expect(readIdentityAnswer({ ...ok, groups: [] })).toEqual({ kind: "user", id: ID, name: "Ann", role: "user", groups: [] });
+    expect("groups" in readIdentityAnswer(ok)).toBe(false);
+  });
+  it("refuses a list that is not valid, and takes the limits", () => {
+    const bad: unknown[] = [
+      "devs", { 0: "a" }, Array.from({ length: 201 }, (_, i) => `g${i}`), ["a".repeat(257)], [""], ["a\u0007b"], [" a"], ["a", "a"], [1], [null],
+    ];
+    bad.forEach((g, i) => expect(readIdentityAnswer({ ...ok, groups: g }), `case ${i}`).toEqual({ kind: "error" }));
+    expect(readIdentityAnswer({ ...ok, groups: Array.from({ length: 200 }, (_, i) => `g${i}`) }).kind).toBe("user");
+    expect(readIdentityAnswer({ ...ok, groups: ["a".repeat(256)] }).kind).toBe("user");
+  });
+});
+
 describe("resolveIdentity", () => {
   const ok = { id: ID, name: "Ann", roles: ["user" as const] };
   it("without a supplier is an error", async () => expect(await resolveIdentity(req)).toEqual({ kind: "error" }));

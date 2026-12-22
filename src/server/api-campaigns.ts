@@ -5,6 +5,7 @@ import { StoreError } from "../auth/store.js";
 import type { User } from "../auth/users.js";
 import { stepProgress } from "../board.js";
 import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
+import { reportNoteOf } from "../campaigns/notes.js";
 import { campaignNext, storyKey, type CampaignSweepDeps, type SweepProgress } from "../campaigns/sweep.js";
 import { existsSync } from "node:fs";
 import type { WatcherConfig } from "../config.js";
@@ -50,14 +51,16 @@ export type ProgressOf = (c: Campaign) => Map<string, RepoProgress>;
  * The campaign as the API shows it. A repository that was filed adds where its story stands; one that was not watched or failed shows
  * that as its `state`. A filed repository the progress does not know yet is queued.
  */
-export function viewWith(c: Campaign, progress?: Map<string, RepoProgress>): CampaignView {
+export function viewWith(c: Campaign, progress?: Map<string, RepoProgress>, mayShowNote?: (r: CampaignRepo) => boolean): CampaignView {
   // the lease of the sweep is never shown
   const { version: _v, sweep: _s, ...rest } = c;
   const next = campaignNext(c);
   return {
     ...rest,
     ...(next ? { next } : {}),
-    repos: c.repos.map((r) => {
+    // a note (#1765) is shown only when the caller can check that the repository is still the owner's
+    repos: c.repos.map(({ note, ...r0 }) => {
+      const r: CampaignRepo = note !== undefined && mayShowNote?.(r0) === true ? { ...r0, note } : r0;
       if (r.filing === "filed") {
         // A saved end is final: the board's "queued" default for a story it no longer shows does not hide it.
         const live = progress?.get(r.repoId) ?? { state: "queued" };
@@ -95,9 +98,9 @@ export function listFor(user: Who): { campaigns: CampaignSummary[] } {
   return { campaigns: listCampaigns().filter((c) => canSeeCampaign(user, c)).map(summaryOf) };
 }
 
-export function getFor(user: Who, id: string, progress?: ProgressOf): CampaignView {
+export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"]): CampaignView {
   const c = visible(user, id);
-  return viewWith(c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined);
+  return viewWith(c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, stillOwned && ((r) => stillOwned(c.owner, r)));
 }
 
 function workspaceFor(user: Who, given: string | undefined): string {
@@ -197,10 +200,10 @@ function restartPending(runsDir: string, story: string, runId: string, watchers:
 }
 
 /** progressFromRuns, but a failed run that the watcher will restart by itself stays open until its restarts are used up (#1763). */
-export function campaignStoryProgress(runsDir: string, watchers: readonly WatcherConfig[], now: number): Map<string, { state: "done" | "failed" | "open" }> {
-  const out = new Map<string, { state: "done" | "failed" | "open" }>();
+export function campaignStoryProgress(runsDir: string, watchers: readonly WatcherConfig[], now: number): Map<string, { state: "done" | "failed" | "open"; runId: string }> {
+  const out = new Map<string, { state: "done" | "failed" | "open"; runId: string }>();
   for (const [story, p] of progressFromRuns(runsDir)) {
-    out.set(story, { state: p.state === "failed" && restartPending(runsDir, story, p.runId, watchers, now) ? "open" : p.state });
+    out.set(story, { state: p.state === "failed" && restartPending(runsDir, story, p.runId, watchers, now) ? "open" : p.state, runId: p.runId });
   }
   return out;
 }
@@ -221,6 +224,11 @@ export function campaignSweepDeps(ctx: ApiContext, off: () => boolean, log: (m: 
         if (p) out.set(r.repoId, p);
       }
       return out;
+    },
+    // loadRun throws when a run file cannot be read: the sweep then saves the outcome with no note
+    noteOf: (runId, r) => {
+      const run = loadRun(ctx.opts.runsDir, runId);
+      return run ? reportNoteOf(run, r) : { none: "unreadable" };
     },
     storySpend: () => spentByStory(ctx.opts.runsDir),
     filing: () => startDeps(ctx),
@@ -314,7 +322,7 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
   const id = seg[1]!;
   if (method === "GET") {
     await ctx.scheduler.whenIndexReady();
-    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c)))), true;
+    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx).stillOwned))), true;
   }
   if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
   if (method !== "PATCH") return false;

@@ -31,6 +31,12 @@ export type Filing = (typeof FILINGS)[number];
 
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
+/** What one repository learned (#1765): code points per note, notes per story, and code points of the whole section. */
+export const NOTE_LIMITS = { note: 1500, notes: 5, total: 6000 } as const;
+/** The text is limited in UTF-16 units: twice the code points covers surrogate pairs. */
+export const CampaignNoteSchema = z.object({ text: z.string().min(1).max(NOTE_LIMITS.note * 2), at: z.iso.datetime() }).strict();
+export type CampaignNote = z.infer<typeof CampaignNoteSchema>;
+
 // The fields after `repoId` are written by a start (#1762); a file saved before it has none of them.
 export const CampaignRepoSchema = z
   .object({
@@ -46,6 +52,8 @@ export const CampaignRepoSchema = z
     attemptAt: z.iso.datetime().optional(),
     /** A `failed` filing that a marker lookup found no story for (or that failed before any call): its verdict is final. Without it a failure may hide a story whose answer was lost. */
     checked: z.literal(true).optional(),
+    // written by the sweep (#1765)
+    note: CampaignNoteSchema.optional(),
   })
   .strict();
 export const CampaignSchema = z
@@ -228,7 +236,8 @@ export function parseApproveBody(body: Record<string, unknown>): { parallel?: nu
 
 export function summaryOf(c: Campaign): CampaignSummary {
   const { version: _v, text: _t, sweep: _s, ...rest } = c;
-  return rest;
+  // the list holds no notes (#1765)
+  return { ...rest, repos: rest.repos.map(({ note: _n, ...r }) => r) };
 }
 
 export function viewOf(c: Campaign): CampaignView {
