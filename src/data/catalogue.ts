@@ -243,6 +243,8 @@ const JOBS: CatalogueItem[] = [
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
   item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
   item("state", "product-faults.json", "faults the products of watched repositories reported, with their redacted alert text", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.investigations.json", "what the read-only investigation found for each product fault (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.investigations.broken-*.json", "copies of an investigation file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.broken-*.json", "copies of a fault file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "monitor-unsent.json", "failed fixes not yet written to the monitor's logs", VERSIONED),
   item("state", "monitor-unsent.json.broken", "a file of unsent failed fixes that could not be read"),

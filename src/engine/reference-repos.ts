@@ -218,9 +218,10 @@ function defaultCredential(owner: string | undefined, repo: string): Credential 
   }
 }
 
-type Source = { source: PreviewSource } | { refused: string };
+export type Source = { source: PreviewSource } | { refused: string };
 
-async function sourceOf(a: RepoAccess, repo: string, config: Pick<Config, "github_app">, deps: ReferenceDeps): Promise<Source> {
+/** The clone source of an access (the App token is asked here), or why there is none. */
+export async function cloneSource(a: RepoAccess, repo: string, config: Pick<Config, "github_app">, deps: ReferenceDeps): Promise<Source> {
   if (a.kind === "refused") return { refused: `${REF_NO_ACCESS} (${a.reason})` };
   if (a.kind === "token") return { source: { kind: "remote", url: a.url, auth: { method: "https-token", username: a.username, secret: a.token } } };
   if (a.kind === "key") return { source: { kind: "remote", url: a.url, auth: { method: "ssh-deploy-key", secret: a.key } } };
@@ -319,7 +320,7 @@ export async function prepareReferences(summary: RunSummary, config: Pick<Config
           }
         }
       }
-      const src = await sourceOf(a, repo, config, deps);
+      const src = await cloneSource(a, repo, config, deps);
       if ("refused" in src) {
         skip(repo, src.refused);
         continue;
