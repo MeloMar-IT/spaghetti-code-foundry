@@ -155,6 +155,8 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
+  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. GitHub only. */
+  openChangesForReview?(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
   /** The login the store acts as (`gh api user`). */
   stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;

@@ -168,6 +168,26 @@ describe("pure functions", () => {
     expect(form.repoWatcherBody({ ...base, source: "ci-failures", branch: "dev" }, true).branch).toBe("dev");
   });
 
+  it("repoWatcherBody sends max_reviews_per_day only for a pr-review watcher", async () => {
+    const { RepoWatcherSchema } = await import("../src/config.js");
+    const review = form.repoWatcherBody({ ...base, source: "pr-review", reviews: "5" }, false);
+    expect(RepoWatcherSchema.safeParse(review).success).toBe(true);
+    expect(review.max_reviews_per_day).toBe(5);
+    expect(review.exclude_labels).toEqual(["a", "b"]);
+    expect("max_reviews_per_day" in form.repoWatcherBody({ ...base, source: "pr-review", reviews: "" }, false)).toBe(false);
+    expect(form.repoWatcherBody({ ...base, source: "pr-review", reviews: "" }, true).max_reviews_per_day).toBeNull();
+    expect(form.repoWatcherBody({ ...base, source: "issues", reviews: "5" }, true).max_reviews_per_day).toBeNull();
+    const typed = form.repoWatcherBody({ ...base, source: "pr-review", reviews: "x" }, false);
+    expect(typed.max_reviews_per_day).toBe("x");
+    expect(RepoWatcherSchema.safeParse(typed).success).toBe(false);
+  });
+
+  it("describeWatcher has a line for pr-review", () => {
+    const line = watchersMod.describeWatcher({ source: "pr-review", flow: "default", max_reviews_per_day: 3 });
+    expect(line).toContain("pr-review");
+    expect(line).toContain("at most 3 a day");
+  });
+
   it("parseVars reads lines, keeps '=' in a value, and names a bad line", () => {
     expect(form.parseVars("a=1\n\n b = x=y ")).toEqual({ vars: { a: "1", b: "x=y" } });
     expect(form.parseVars("")).toEqual({ vars: {} });

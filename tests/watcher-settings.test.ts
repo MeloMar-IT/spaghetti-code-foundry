@@ -29,7 +29,7 @@ describe("validateWatcherSettings", () => {
   it("says a wrong type in plain words for every option, never in the words of the schema", () => {
     const keys = ["id", "enabled", "source", "flow", "label", "every", "max_per_tick", "priority_labels", "vars", "task", "branch", "exclude_labels", "status_labels", "wait_for_dependencies",
       "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "restart_on_environment_failure", "status_comment", "pause_while_pr_open", "one_at_a_time",
-      "at", "timezone", "release_build", "reference_repos", "reference_private_ok"];
+      "at", "timezone", "release_build", "reference_repos", "reference_private_ok", "connectors"];
     for (const key of keys) {
       const ps = problems(repo({ id: "w", [key]: [[]] }));
       expect(ps.length, key).toBeGreaterThan(0);

@@ -4311,6 +4311,7 @@ then the repository) has a **Watchers** section too.
 | **Monitor** | never — it checks the Foundry itself and records problems (see [The monitor](#the-monitor-the-foundry-checks-itself)) | none |
 | *Review comments* | someone comments on a Foundry PR (branch `factory/*`) | none shipped — name your own flow |
 | *CI failures* | the latest CI run of a workflow on the default branch failed | none shipped — name your own flow |
+| **Pull request review** | an open pull request that a person opened has a head commit that has no review run yet | `pr-review` (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)) |
 
 ![The form of + Add watcher: repository, flow, label and the option groups](images/watcher-form.png)
 
@@ -4334,6 +4335,21 @@ For a **schedule**, the text becomes the run's task. Intervals: `30s`, `5m`, `1h
 - **Comments:** a status comment (default on), a comment when a run fails (default on), a questions check (a flow run once over all new issues before any starts; default none), and answer questions automatically (default off). It means the Foundry answers its own questions with its recommendations, at most twice per issue; after that a person answers.
 
 A field that is cleared is removed from the watcher, so the default applies. A value the server refuses is shown at its field with the server's message. The same options work for a watcher of a repository and for one still in `config.yaml`.
+
+### Reviews of pull requests people open
+
+A **Pull request review** watcher (source `pr-review`) reviews every pull request that a person opens, without anyone starting it. Each review is the `pr-review` flow (see [Review a pull request](#review-a-pull-request)): one GitHub review with line comments, never an approval.
+
+- **One review per head commit.** At each check the watcher looks at the open pull requests (the oldest first, at most 1,000) and starts one run for each one whose head commit has no run yet. A new commit pushed to the pull request is reviewed on a later check.
+- **What is skipped.** Drafts; branches of the Foundry (`factory/`); the Foundry's own release pull requests; pull requests opened by a bot; a pull request with a label listed in **Skip issues or pull requests with these labels** (`exclude_labels`).
+- **Fork pull requests** are reviewed in the same read-only way. The activity line says "(from a fork)". Nothing of the pull request is built, tested or installed (see the flow).
+- **A failed run** is tried once more on the next check. After a second failure the head commit is left to a person.
+- **Off switch.** A disabled watcher (`enabled: false`) starts nothing. A label in `exclude_labels` skips one pull request.
+- **Spending limit.** The repository's daily budget and the owner's daily budget apply, as for any run. **Reviews per day (at most)** (`max_reviews_per_day`, a whole number from 1 to 1,000; empty means no limit) caps the reviews this watcher starts on one calendar day, counting queued reviews too. When a limit is reached, the watcher starts no new review and its activity says why, once: for example "no new reviews: the limit of 20 reviews a day (max_reviews_per_day) is reached".
+- **Per check.** No more than **Max new runs per check** reviews start at one check.
+- **Local projects** cannot have this source: a local project has no pull requests.
+
+The option `max_reviews_per_day` is refused on any other source. Existing watchers do not change.
 
 ### Reference repositories
 
@@ -4511,7 +4527,7 @@ log; none calls an AI or GitHub.
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
 | Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
-| Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step on the same model and effort, and above 20000 tokens (the median needs 5 visits of that model and effort). Visits on different models or efforts are not compared with each other. One visit with far more output is not reported, because it is often a large task and not a loop | minor | in the last 24 hours |
+| Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step on the same model and effort, and above 20000 tokens (the median needs 5 visits of that model and effort). Visits on different models or efforts are not compared with each other. One visit with far more output is not reported, because it is often a large task and not a loop. When the model turns of the visits are known, the finding also shows the turns and the output per model turn of the largest visit, to tell a long task from a runaway one; the alert itself does not change | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
 | Repair failed twice | an automatic repair failed twice in a row for the same thing (a managed service, a label, an autonomy level, a retry, a hotfix merge). It asks you first; the finding goes when a later repair of that thing succeeds | major | 2 failures in a row |
 
@@ -8026,6 +8042,11 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/users/:id/app-repos` | yes | no | secret | set the repositories an account may connect through the GitHub App (`owner/name` or `owner/*`); an empty list allows none |
 | `PUT /api/users/:id/ai-account` | yes | no | secret | choose the shared AI account of one account for its Claude steps (`claude`) and its Codex steps (`codex`); `null` or an empty text means the owner's setup, a field left out stays; audited |
 | `DELETE /api/users/:id` | yes | no | secret | delete an account with its sessions, repositories, refinement sessions, Ask Foundry conversations and stored credentials |
+| `GET /api/roles` | yes | no | secret | the permissions, the built-in roles (`admin`, `user`) and the custom roles with their permissions, and the grants of each account that has any |
+| `POST /api/roles` | yes | no | secret | make a custom role (`name`: lowercase letters, digits and dashes, at most 40; `permissions`: a list of permission names, may be empty); `admin` and `user` are built in (409); an existing name answers 409; answers 201; writes the audit line `role-create` |
+| `PUT /api/roles/:name` | yes | no | secret | replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change` |
+| `DELETE /api/roles/:name` | yes | no | secret | delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete` |
+| `PUT /api/users/:id/grants` | yes | no | secret | set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{"role":"reader","workspace":"default"}` or `{"role":"reader","repo":"<repository id>"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change` |
 | `GET /api/service-accounts` | yes | no | secret | list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token |
 | `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
 | `PUT /api/service-accounts/:id` | yes | no | secret | change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it) |
@@ -8185,6 +8206,37 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/context` | yes | yes | inbox | what Ask Foundry would take from a page context, before you send it with a question: the envelope as it would be kept (the page, the selected things, the filters, the marked text; what is too much is cut and named), its size and the limits, the page it is for your role, and the things on it that the server finds for your account; a thing that does not exist and one you may not see are only counted together; nothing is stored and no model is called; 400 for a context that holds anything else, 503 while Ask Foundry is switched off |
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
+
+**Named permissions, custom roles and grants (#1702).** Every call in the table is also checked against a named permission. The eleven permissions are:
+
+- `see-work`: read runs, the queue, the feed, search, repositories and refinement sessions
+- `start-work`: start, cancel, resume and archive runs; make changes and refinement sessions
+- `approve`: answer, approve or reject a run, and act on a card in Your turn
+- `release`: start a release build of a repository
+- `see-costs`: read the cost of work: server totals, statistics and the spending limit of an issue
+- `manage-watchers`: change and run the watchers of repositories
+- `manage-repos`: connect, change and remove repositories and their settings
+- `ask-foundry`: use Ask Foundry
+- `own-account`: change your own password, view, stored secrets and notification settings
+- `manage-accounts`: manage accounts, service accounts, roles, grants and the audit log
+- `manage-install`: change the settings, flows, plugins and everything else of the install
+
+The built-in role `admin` holds all eleven. The built-in role `user` holds `see-work`, `start-work`, `approve`, `release`, `manage-repos`, `ask-foundry` and `own-account`. Both built-in roles cannot be deleted. An install with no custom roles and no grants works exactly as before; `users.json` needs no migration.
+
+**Custom roles.** An admin makes a role from any list of permissions, changes its permissions and deletes it: `scf roles add <name> --permissions see-work,approve`, `scf roles set <name> --permissions …`, `scf roles remove <name>`, or the routes `POST /api/roles`, `PUT /api/roles/:name` and `DELETE /api/roles/:name`. A role that is still granted to an account cannot be deleted; take the grants away first. The web interface has no screen for roles yet.
+
+**Grants.** An admin gives a role to one person for one workspace or one repository: `scf users grants <id> --grants '[{"role":"reader","workspace":"default"}]'`, or `PUT /api/users/:id/grants` with `{"role":"reader","repo":"<repository id>"}` in the list. `[]` takes every grant away. Each role, grant and role change writes an audit line: `role-create`, `role-change`, `role-delete` or `grant-change`. Setting the same roles again writes nothing.
+
+How a grant applies:
+
+- The most specific place wins: a repository grant beats a workspace grant, which beats the built-in role of the account. Several grants at the same level add up. With no grant, the built-in role applies.
+- A grant can only take rights away. It never opens a call that the table answers `no` for a user, and an admin ignores grants. A service account cannot hold grants.
+- A read through a list (runs, feed, search, repositories and so on) is allowed when the permission is held in the built-in role or in any grant. In this part the list itself is not filtered by grant: a workspace whose grant lacks `see-work` still shows its items in a list. Filtering lists by grant is left for a later part.
+- A change through a list rule (for example `POST changes` or `POST your-turn/act`) needs the permission in every grant and in every workspace without one, because the rule cannot say which repository it changes.
+- Starting a run (`POST runs`) needs `start-work` on the repository the run works on, and `release` too for a release build.
+- A failed read of the roles, or a `roles.json` that cannot be used, gives an account with grants a plain 500 (`the role list is not working; see the server log`). It never gives a wider answer. Accounts without grants do not read `roles.json`.
+
+**Going back to an older version.** An older version cannot read `users.json` once an account has a grant. Before you go back, take every grant away (`scf users grants <id> --grants '[]'` for each such account). Custom roles in `roles.json` are then ignored by the older version.
 
 
 ### SonarQube
@@ -8436,7 +8488,29 @@ A config without `connectors` loads as before: the list is empty.
 
 To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
 
-Nothing is connected yet. No run uses a connector, so approving one does not change any run.
+A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
+
+- **Claude Code** gets a generated MCP config file in the run folder (never in the checkout) with only the granted connectors, and runs with `--strict-mcp-config`. Its allow rules name only the granted tools (`mcp__<id>__<tool>`); every other MCP tool is denied.
+- **Codex** gets an `mcp_servers.<id>` entry for each granted connector only, in place of an empty list. A grant that takes only some tools of a connector is refused, because Codex cannot limit a server to some of its tools. Grant every tool of the connector, or run the step on Claude Code.
+- **Copilot** does not yet keep to the granted connectors, so a step that names a connector is refused on Copilot.
+
+A step that names no connector starts exactly as before. A refused step stops before any agent starts, with `[connector-…]` and the reason in the log; it is not retried. Other refusals: a stdio connector, the API runner or a run container, a connector with no granted tool, Claude in `bypassPermissions` or `auto` mode, an allow rule of the agent's own that names an MCP server or tool, and two names that would become the same Claude name. A Codex step that does not run in a clean folder is refused too, because your personal MCP servers would load. Each session logs the connector ids it loads.
+
+#### Who may use a connector (#1739)
+
+Approving a connector is not enough. A connector reaches a step only when three things agree. The default is none.
+
+- **The step names it.** A `claude` step lists the ids in `connectors: [jira]` (see [Flow format](FLOW_AUTHORING.md)).
+- **The workspace or the watcher allows it.** `workspaces` in `config.yaml` take `connectors: [jira]`, and a watcher takes the same key. Either one is enough: a connector listed by the workspace or by the watcher that started the run is allowed.
+- **It is approved.** The id must be in the list above.
+
+What happens when it does not fit:
+
+- **An unknown id** in a flow is a load error. The run does not start, and a sub-flow step fails when its flow loads. `scf validate` does not check connector ids yet, so a flow can pass `validate` and still fail to start.
+- **An approved id that is not allowed** stops the step before any agent starts, with `[connector-unavailable]` in the reason and the log. The whole step is refused, not only the one connector.
+- **A write tool** is granted only when the run's declared tool profile allows `mcp` calls to it. Without a declared profile, only read tools are granted and the log says how many were left out.
+
+The granted connectors appear in the step record as `connectors`, and in `skills.grant` when skills are on. The step log has one `connectors: granted …` line. A step that names nothing gets none, and its record shows `connectors: []`.
 
 ### Automatic skills
 
@@ -10306,7 +10380,7 @@ It decides whether a run may go on with a skill. It does not limit what a sessio
 - **Loaded only where it fits.** A skill that needs a shell is loaded only into a step that has one. In a step without it (for example a read-only step) the skill is not loaded and the step is not refused. The log says `· skill tools: <key> not loaded in this step [tool-not-in-step]`.
 - **Policy changed after the lock.** The session is refused with `skill tools: <key> [tool-not-approved]: …`. Allow it under `skills.tools`, or set `skills.tools.missing: degrade`, then resume the run. With `degrade` the skill is left out and the log says `! skill tools: <key> left out [tool-not-approved]`. A skill that depends on it is left out too.
 - **Isolation.** A session stays without your personal Claude setup when a skill was left out. A step with `resume:` starts a new session instead of continuing one that may hold the skill.
-- **What the run records.** The step record has `skills.grant`: the permission mode, the approved tool rules, the sandbox, the capabilities (shell, network, files) with where each came from, `connectors: []`, what was met and what was left out. The log has one line with the same counts.
+- **What the run records.** The step record has `skills.grant`: the permission mode, the approved tool rules, the sandbox, the capabilities (shell, network, files) with where each came from, the connectors granted (`connectors`, see [Approved connectors](#approved-connectors); `[]` when none), what was met and what was left out. The log has one line with the same counts.
 - **It is an estimate.** It is built from the step's settings and decides only which skills are loaded. It does not limit the session. The repository's own `.claude/settings.json` can approve more tools than the record lists.
 - **`allowed-tools` in SKILL.md is never granted.** Tools come only from the step's `allowed_tools` and the permission mode.
 - Codex sessions and reviewer steps are not checked this way.
@@ -10519,6 +10593,7 @@ workspaces:
   - it never uses the machine's GitHub login, and it needs a commit identity;
   - `inplace` and `worktree` flows are refused, because they work in the server's own folder.
   - Known gap: a team's agent does not yet get a key from its workspace, so set its agent key in the usual way for now.
+- **`connectors`.** The approved connector ids (up to 50) the steps of a run in this workspace may use, when they name them. Default: none. See [Approved connectors](#approved-connectors) (#1739).
 - **`hosts`.** Each entry is a host name (`api.example.com`), a host name with a port (`api.example.com:8443`) or `*.example.com` for subdomains. Up to 100 entries. IP addresses are refused. Port 443 is used when no port is given.
 - **Limits.** Each limit holds for the workspace only:
   - `max_concurrent`: no new job of the workspace starts while it has that many running. The account limits still apply on top.
@@ -14338,7 +14413,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 
 | Setting | What it does | Fields | Takes effect |
 | --- | --- | --- | --- |
-| `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
+| `watchers` | **Watchers:** What each watcher follows and how it starts runs, with the variables of its flow. | `id`, `enabled`, `source`, `flow`, `github_repo`, `label`, `every`, `max_per_tick`, `vars`, `task`, `branch`, `exclude_labels`, `max_reviews_per_day`, `at`, `timezone`, `owner`, `release_build`, `priority_labels`, `status_labels.working`, `status_labels.done`, `status_labels.needs_info`, `status_labels.waiting`, `status_labels.failed`, `status_labels.queued`, `wait_for_dependencies`, `dependency_done_labels`, `precheck_flow`, `auto_defaults`, `remove_on_done`, `comment_on_failure`, `restart_on_environment_failure`, `status_comment`, `pause_while_pr_open`, `one_at_a_time`, `reference_repos`, `reference_private_ok` | at once |
 | `providers` | **Providers:** Where a model runs: its kind, address, key variable and default model. | `kind`, `base_url`, `api_key_env`, `default_model` | when a run starts or resumes |
 | `router.rules` | **Routing rules:** The first rule that matches a step picks its model. | `step`, `flow`, `min_visit`, `agent`, `max_risk`, `model`, `else` | when a run starts or resumes |
 
@@ -14406,6 +14481,8 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
+| `watchers.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
 | `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |

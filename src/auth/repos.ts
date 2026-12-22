@@ -1019,8 +1019,11 @@ export function setRepoAuth(userId: string, id: string, input: AuthChange, opts:
   });
 }
 
+/** Called with the record to remove, inside the lock and before anything is removed; it throws to stop the removal. */
+export type BeforeRemove = (rec: RepoRecord) => void;
+
 /** Removes the record picked by `pick` from the account's own records, wiping its token first. */
-function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | undefined): { oldKeysLeft: number; removed?: PublicRepo; watchers?: string[] } {
+function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | undefined, before?: BeforeRemove): { oldKeysLeft: number; removed?: PublicRepo; watchers?: string[] } {
   return withAuthLock(() => {
     const file = read();
     const rec = pick(file.repos.filter((r) => r.owner === userId));
@@ -1030,6 +1033,7 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
       if (left) return { oldKeysLeft: left };
       throw new RepoError("not-found", "no such repository");
     }
+    before?.(rec);
     // the watchers go first; a failed later write puts them back
     const watchers = removeWatchersOfReposLocked([rec.id]);
     let oldKeysLeft: number;
@@ -1045,18 +1049,22 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
 }
 
 /** Removes one of the account's repositories by its id, and its token. */
-export const removeRepo = (userId: string, id: string) => removeWhere(userId, (mine) => mine.find((r) => r.id === id));
+export const removeRepo = (userId: string, id: string, before?: BeforeRemove) => removeWhere(userId, (mine) => mine.find((r) => r.id === id), before);
 
 /**
  * Removes a GitHub repository by its name (the old form of the call). The record written exactly like the name goes first;
  * otherwise the first one that is the same repository.
  */
-export const removeGithubRepo = (userId: string, name: string) =>
-  removeWhere(userId, (mine) => {
-    const key = githubKey(name);
-    const same = mine.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key);
-    return same.find((r) => pathOfRecord(r).toLowerCase() === name.toLowerCase()) ?? same[0];
-  });
+export const removeGithubRepo = (userId: string, name: string, before?: BeforeRemove) =>
+  removeWhere(
+    userId,
+    (mine) => {
+      const key = githubKey(name);
+      const same = mine.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key);
+      return same.find((r) => pathOfRecord(r).toLowerCase() === name.toLowerCase()) ?? same[0];
+    },
+    before,
+  );
 
 /** The audit detail for removed watchers, cut to the audit limit. */
 export const watchersRemovedDetail = (ids: string[]): string => {

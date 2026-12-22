@@ -57,6 +57,7 @@ import { emitLiveTelemetry, telemetryEnabled } from "../telemetry/telemetry.js";
 import { stepIdentity, type RunRecorder } from "../evidence/record.js";
 import { drainPushLog, pushLogFile, repositoryFact, type PolicyAnswer, type PolicyDenied, type RunPolicy } from "./policy-hooks.js";
 import { agentName } from "../agents/targets.js";
+import { unknownConnectorsText, unknownFlowConnectors } from "../tool-profile/resolve.js";
 import { agentEnvName, failedEnvName, outputEnvName, ranEnvName, varEnvName, withScfAliases, type TemplateContext } from "./template.js";
 import { boundEnv, capEnvValue, labelOutput, renderTrusted, stepTypesOf, trustOf, type OutputClassifier } from "./untrusted.js";
 
@@ -189,7 +190,7 @@ export interface ApprovalDecision {
   note?: string;
 }
 
-export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "connectors" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
   /** The agent's execution failed (a Codex turn or a Copilot session error): a crash, set by the adapter. Not stored. */
   crashed?: true;
   /** Why a `flow` step's sub-flow failed or stopped, for the run's healing record (#1653). Not stored. */
@@ -1006,6 +1007,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
     case "flow": {
       if (scope.depth >= MAX_FLOW_DEPTH) return { ok: false, output: "", error: `sub-flows nested deeper than ${MAX_FLOW_DEPTH}` };
       const { flow } = loadFlow(step.flow, engine.summary.repo);
+      const unknownConnectors = unknownFlowConnectors(flow.steps, engine.config.connectors);
+      if (unknownConnectors.length > 0) return { ok: false, output: "", error: unknownConnectorsText(unknownConnectors) };
       if (flow.steps.some((s) => s.type === "approval")) {
         return { ok: false, output: "", error: `sub-flow "${flow.name}" contains approval steps; put approvals in the parent flow` };
       }

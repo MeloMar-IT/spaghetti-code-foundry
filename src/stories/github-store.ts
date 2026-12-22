@@ -425,6 +425,18 @@ export class GitHubStore implements StoryStore {
       timeoutMs,
     );
   }
+  async openChangesForReview(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }> {
+    if (!whole(pages, 100)) throw new Error("not a page count");
+    const entries: unknown[] = [];
+    for (let page = 1; page <= pages; page++) {
+      // REST, oldest first, 100 to a page: gh pr list cannot go past its own limit
+      const list = await ghJson<unknown>(["api", `repos/${this.repo}/pulls?state=open&sort=created&direction=asc&per_page=100&page=${page}`], undefined, timeoutMs);
+      if (!Array.isArray(list)) throw new Error("gh gave no list of pull requests");
+      entries.push(...(list as unknown[]));
+      if (list.length < 100) return { entries, more: false };
+    }
+    return { entries, more: true };
+  }
   async changeActivity(pr: number, timeoutMs?: number): Promise<ChangeActivity> {
     number(pr, "a pull request number");
     return ghJson<ChangeActivity>(["pr", "view", String(pr), "--repo", this.repo, "--json", "comments,reviews,commits"], undefined, timeoutMs);
