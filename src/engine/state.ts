@@ -332,7 +332,7 @@ export interface RunSummary {
   planPoints?: PlanPoint[];
   /** The run stopped at this step because content it reads needs a person's approval (sha256 of each content). Only a resume by a person from that step approves it. Absent on older runs and when nothing is held. */
   heldContent?: { step: string; sha256: string[] };
-  /** A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
+  /** (Name kept for old runs; it holds the retries of a failed shell step or crashed top-level agent step.) A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
   shellRetry?: { step: string; tries: number };
   /** A shell step that failed because Docker's file sharing stopped (#1572) and waits for Docker: its key and the deadline (ISO time). Kept across a restart; the step is not run again before Docker answers. Absent otherwise. */
   dockerHold?: { step: string; until: string };

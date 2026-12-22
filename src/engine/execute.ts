@@ -189,6 +189,8 @@ export interface ApprovalDecision {
 }
 
 export type StepResult = Pick<StepRecord, "ok" | "output" | "error" | "exitCode" | "sessionId" | "codexHome" | "costUsd" | "agent" | "tokens" | "limited" | "denied" | "unreachable" | "retried" | "switched" | "continuesSwitch" |"tools" | "contextTokens" | "agentTime" | "skills" | "skillCatalogue" | "held" | "slotWaitMs" | "netLostMs" | "pausedMs" | "envFailed" | "aiAccount" | "earlierCostByAccount"> & {
+  /** The agent's execution failed (a Codex turn or a Copilot session error): a crash, set by the adapter. Not stored. */
+  crashed?: true;
   /** Why a `flow` step's sub-flow failed or stopped, for the run's healing record (#1653). Not stored. */
   problem?: HealingProblem;
   /** A shell step printed more than it kept. Not stored in the record: it shows as the `oversize` signal of its label. */
