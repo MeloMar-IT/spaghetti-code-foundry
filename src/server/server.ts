@@ -96,7 +96,8 @@ import { hasAdmin, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
-import { campaignRoutes } from "./api-campaigns.js";
+import { startCampaignSweep } from "../campaigns/sweep.js";
+import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
 import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
@@ -185,6 +186,8 @@ export interface ServerOptions {
   refinementSweepMs?: number;
   /** How often stopped runs that the daily cap of their project stopped are looked at again, in ms (#792; default 300000). */
   projectBudgetSweepMs?: number;
+  /** How often the approved campaigns file their next stories, in ms (#1763; default 60000). */
+  campaignSweepMs?: number;
   /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
   signInSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
@@ -665,6 +668,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let helpSweep: () => void = () => {};
   let auditSweep: () => void = () => {};
   let stopProjectSweep: () => void = () => {};
+  let stopCampaignSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
   let stopCopilotRecovery: () => void = () => {};
@@ -709,6 +713,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
     // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
     stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink, off: retired }, opts.projectBudgetSweepMs);
+    // Approved campaigns file their next stories within their limits (#1763); nothing runs on a retired or import-paused install.
+    stopCampaignSweep = startCampaignSweep(campaignSweepDeps(ctx, () => retired() || importWaits(), sink), opts.campaignSweepMs).stop;
     // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
     stopSignInSweep = startSignInSweep(
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
@@ -1181,6 +1187,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(sweepTimer);
       clearInterval(refinementTimer);
       stopProjectSweep();
+      stopCampaignSweep();
       stopSignInSweep();
       stopDependencySweep();
       stopCopilotRecovery();

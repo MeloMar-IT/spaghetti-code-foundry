@@ -3,6 +3,9 @@ import type { User } from "../auth/users.js";
 import type { WatcherConfig } from "../config.js";
 import { canWrite, commentsAfter, ghActsAsApp, ghLogin, isBot, mayWrite, repoPermission, withGhEnv, type Comment } from "../github.js";
 import { createHash } from "node:crypto";
+import type { Campaign } from "../campaigns/model.js";
+import { readCampaign } from "../campaigns/store.js";
+import { canSeeCampaign } from "./api-campaigns.js";
 import { isLocalRepoName, isStoryRepoName, storeFor } from "../stories/store.js";
 import { StoryCommitError } from "../stories/local-store.js";
 import { countQuestions, type NextStep } from "../next-step.js";
@@ -62,7 +65,7 @@ const guards = new WeakMap<ApiContext, Guards>();
 const guardsOf = (ctx: ApiContext) => guards.get(ctx) ?? guards.set(ctx, { busy: new Set(), hinted: new Map() }).get(ctx)!;
 
 /** One entry of `GET your-turn/mine`: no repository name, no comment text. */
-export interface MineItem { key: string; kind: NextStep["kind"]; runId?: string; acts: TurnAct[] }
+export interface MineItem { key: string; kind: NextStep["kind"]; runId?: string; campaign?: string; acts: TurnAct[] }
 
 /** A key that hides the repository name (the raw key holds it). Not a secret: every use is authorized. */
 export const opaqueKey = (key: string) => "m-" + createHash("sha256").update(key).digest("hex").slice(0, 24);
@@ -97,10 +100,29 @@ export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, a
 
 /** The items this person may act on, with opaque keys. */
 export function turnMine(ctx: ApiContext, user: Pick<User, "id">, admin: boolean, now = new Date()): { items: MineItem[] } {
-  const items = turnFor(ctx, now).all
+  const all = turnFor(ctx, now).all;
+  const items = all
     .filter((i) => i.acts.length > 0 && !wasActed(ctx, i.key, i.stamp, now) && mayActOn(ctx, i, user, admin))
     .map((i): MineItem => ({ key: opaqueKey(i.key), kind: i.next.kind, ...(i.next.runId ? { runId: i.next.runId } : {}), acts: i.acts }));
+  // A campaign that waits for its owner (#1763): no act here, the answer is POST campaigns/:id/approve.
+  const seen = new Set<string>();
+  for (const i of all) {
+    const id = i.next.kind === "campaign" ? i.key.split("|")[1] : undefined;
+    if (id === undefined || seen.has(id)) continue;
+    const c = readCampaignSafely(id);
+    if (!c || !canSeeCampaign({ id: user.id, role: admin ? "admin" : "user" }, c)) continue;
+    seen.add(id);
+    items.push({ key: opaqueKey(i.key), kind: "campaign", campaign: id, acts: [] });
+  }
   return { items };
+}
+
+function readCampaignSafely(id: string): Campaign | undefined {
+  try {
+    return readCampaign(id);
+  } catch {
+    return undefined;
+  }
 }
 
 function target(item: { next: { repo: string; issue?: number } }) {
