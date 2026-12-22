@@ -42,6 +42,32 @@ describe("repo_access", () => {
   });
 });
 
+describe("sign (#1819)", () => {
+  const shell = (extra: string) => minimal(`  - {id: a, type: shell, run: x${extra}}`);
+  it("is optional on a shell step and keeps its value", () => {
+    expect(parseFlow(shell(", sign: true")).steps[0]).toMatchObject({ sign: true });
+    expect(parseFlow(shell(", sign: false")).steps[0]).toMatchObject({ sign: false });
+    expect("sign" in parseFlow(shell("")).steps[0]!).toBe(false);
+    expect(() => parseFlow(shell(", sign: maybe"))).toThrow(/sign/);
+  });
+
+  it("is refused on a claude step with a plain message, and on an approval step", () => {
+    expect(() => parseFlow(minimal("  - {id: a, type: claude, prompt: x, sign: true}"))).toThrow(/steps\.0\.sign: sign is only for a shell step/);
+    expect(() => parseFlow(minimal("  - {id: a, type: approval, message: x, sign: true}"))).toThrow(/sign/);
+  });
+
+  it("cannot be combined with sandbox: true", () => {
+    expect(() => parseFlow(shell(", sign: true, sandbox: true"))).toThrow(/steps\.0\.sign: a step with sign cannot also have sandbox: true/);
+    expect(parseFlow(shell(", sign: false, sandbox: true")).steps).toHaveLength(1);
+  });
+
+  it("cannot be listed in a parallel step", () => {
+    const flow = (flag: string) => minimal(`  - {id: p, type: parallel, steps: [a, b]}\n  - {id: a, type: shell, run: x, sign: ${flag}}\n  - {id: b, type: shell, run: x}`);
+    expect(() => parseFlow(flow("true"))).toThrow(/steps\.0\.steps\.0: "a" has sign, so it cannot be listed in a parallel step/);
+    expect(parseFlow(flow("false")).steps).toHaveLength(3);
+  });
+});
+
 describe("{{context.index}}", () => {
   it("is accepted in the prompt of a claude step", () => {
     expect(parseFlow(minimal("  - {id: a, type: claude, prompt: 'Plan {{context.index}}'}")).steps).toHaveLength(1);

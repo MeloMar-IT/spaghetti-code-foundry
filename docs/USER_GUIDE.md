@@ -7788,7 +7788,14 @@ The server refuses a signing key that is not an `ssh-key` credential of the repo
 settings are kept in `repo-signing.json` in the data folder, beside `repos.json`, and removing the repository
 removes them. A save that stops half way is put right at the next start or read: signing stays on if either side
 had it on. A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for a person to look at.
-These settings have no effect yet: runs do not check signatures until a later release.
+When a repository has a signing key, a shell step of a flow that is marked `sign: true` signs its commits and
+annotated tags with that key (#1819). No other step gets the key. The flow author sets `sign: true` on the
+step (see `docs/FLOW_AUTHORING.md`). The run stops before the step's script runs, with the reason shown, when
+the key credential is missing or cannot be read, when the key has a passphrase, or when the owner has no
+settings record for the repository while another record has signing on. A step marked `sign` cannot run in a
+Docker container or sandbox. A signing run leaves no key file behind, and the key text is hidden from the
+step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`. Requiring
+signed commits (the switch above) is not enforced by runs yet.
 
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
