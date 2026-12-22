@@ -124,6 +124,15 @@ describe("connectorTargetRefusal", () => {
   it("refuses the API runner, a run container, Claude's open modes and a name collision", () => {
     expect(connectorTargetRefusal({ ...o, via: true })).toContain("[connector-api]");
     expect(connectorTargetRefusal({ ...o, container: true })).toContain("[connector-container]");
+    // #1743: a granted connector that is not on the container's list gets the more precise reason first
+    const off = { listed: [] as string[], gaps: [{ id: "jira", why: "a wildcard" }] };
+    const r = connectorTargetRefusal({ ...o, container: true, hosts: off });
+    expect(r).toContain("[connector-host]");
+    expect(r).toContain("jira (a wildcard)");
+    expect(connectorTargetRefusal({ ...o, container: true, hosts: { listed: [], gaps: [] } })).toContain("its hosts are not on the run container's list");
+    expect(connectorTargetRefusal({ ...o, container: true, hosts: { listed: ["jira"], gaps: [] } })).toContain("[connector-container]");
+    expect(connectorTargetRefusal({ ...o, container: false, hosts: off })).toBeUndefined();
+    expect(connectorTargetRefusal({ ...o, container: true, requested: [], hosts: off })).toBeUndefined();
     for (const permissionMode of ["bypassPermissions", "auto"]) expect(connectorTargetRefusal({ ...o, permissionMode })).toContain("[connector-permission-mode]");
     const clash = { connectors: ["jira"], mcp: ["jira/search.read"], withheld: ["jira/search_read"] };
     expect(connectorTargetRefusal({ ...o, grant: clash })).toContain("[connector-name]");

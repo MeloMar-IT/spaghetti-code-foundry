@@ -74,6 +74,14 @@ re-read on every action, so a change in the account system applies at once. A bl
 account cannot use the Foundry, and a provider that does not answer stops your session for that call (the page shows that sign-in is not working for now). Passwords,
 links and profile edits of such accounts are changed in the account system only. Such an account has no **Change password** in its account menu.
 
+**Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
+Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
+groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role
+names one workspace or one repository) and the place. Once rows are set and the provider sends `groups`, the
+groups decide your rights, on every visit and every action: a group you leave takes its rights away at once,
+and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
+back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
+
 **Emergency sign-in.** One local admin can still sign in with a password while a provider is active,
 for when the account system is down. The sign-in page then says "Emergency sign-in (local admin)" and
 has no "Forgot password" text. An administrator marks that account on the machine with
@@ -1410,7 +1418,7 @@ It cannot know when a usage limit stops work or when a person will answer. It al
 
 ### Campaigns (API)
 
-A campaign is one change written once, with the repositories it applies to. There is no page yet, so use the API. Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that come in later parts.
+A campaign is one change written once, with the repositories it applies to. There is no page yet, so use the API. Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that are `awaiting_approval` (the dry run is finished), `running` (approved; a sweep files the rest), `cap_reached` (the spending cap was reached; nothing more is filed until it is raised) and `finished` (every filed story has ended).
 
 - **Make one:** `POST /api/campaigns` with `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories. Give them as `repos`, a list of names (`owner/name` or `local:…`, at most 200), or as `search`, part of a name in any case over your repositories. Give one of the two, not both. `workspace` is optional and must be one of yours; by default it is your first workspace. The answer is 201 with the campaign.
 - **Which repositories you can use:** only repositories you own and that are in your workspaces. Any other name answers 400 `no such repository: <name>`, the same as a name that does not exist, so the answer does not show that the repository is there.
@@ -1421,6 +1429,11 @@ A campaign is one change written once, with the repositories it applies to. Ther
 - **Only one start:** only the owner or an admin may start a campaign. A start of a campaign that is not a draft answers 409, and so does a second start. A repository with no enabled issues watcher is not filed: it shows `state` `not_watched` with a `reason`. A failed create shows `failed` with a short reason, and only that repository is affected.
 - **Safe to repeat:** before it creates a story, filing searches that repository's issues for the marker (the 300 most recent, open or closed) and uses the story it finds instead of making a second one. If that search is cut short and finds nothing, the repository is `failed` and nothing is created. A start that stops halfway leaves the campaign in `dry_run` with some repositories not filed; a second start is refused, so the rest are not filed by the Foundry.
 - **Progress:** `GET /api/campaigns/:id` adds to each filed repository `state` (`queued`, `building`, `waiting`, `pull_request`, `done` or `failed`), `status` and, when there is one, `pullRequest` (the link to the pull request of that repository). These come from the stored records and the run; the Foundry makes no call to GitHub for them.
+- **Approve:** `POST /api/campaigns/:id/approve` with `capUsd` (required: a number above 0, at most 1,000,000) and `parallel` (a whole number from 1 to 20, default 3: how many stories may be open at once). Only from `awaiting_approval` (the dry run is finished), `running` or `cap_reached`; the campaign becomes `running` with `approvedBy` and `approvedAt`. Calling it again on a running campaign or one that reached its cap raises the cap or changes `parallel`. Any other field or value answers 400; a draft, a campaign in its dry run or a finished one answers 409; a campaign that is not yours answers 404, but an admin may approve any.
+- **The sweep:** every 60 seconds the server files the rest of each running campaign's stories, one repository at a time, with the owner's GitHub sign-in. It keeps at most `parallel` stories open; a story is open until its run ends. Before each story it reads the campaign again and checks the spend. The spend is the cost of all runs of the campaign's stories, over all days, archived runs included. When it reaches `capUsd`, the campaign becomes `cap_reached` and nothing more is filed until a higher cap is approved. The cap is checked before each story, not during a run: stories already open keep spending, so the total can go above `capUsd` by what they spend, and runs of split parts (new issues) are not counted. If a run folder cannot be read, that minute files nothing and the log says so. A repository whose watcher is no longer the owner's is marked `failed` and the sweep goes on. Only one server process should use a data folder: two servers on the same folder are not covered, and could file twice.
+- **What the repositories learned:** when a story of the campaign finishes, its repository keeps a short note of up to 1,500 characters: the "What was done" text of the run's `implement` step, from a run whose `report` step finished ok. Secrets, tokens, absolute paths, markers, headings and @mentions are removed from it. Stories filed later get a section "What earlier repositories learned" above the hidden marker, with the newest notes of the campaign's other repositories: at most 5 notes and 6,000 characters in all. Only repositories the campaign owner still owns are used, and a note never goes into a repository outside the campaign. A run without a report leaves no note; the outcome is kept either way. `GET /api/campaigns/:id` shows a repository's `note` only while the owner still owns that repository. Campaigns saved before this change have no notes until their stories finish again.
+- **Your turn:** a campaign in `awaiting_approval` or `cap_reached` is an item in Your turn (the status "waiting for you — a campaign"). An admin sees it, and so does its owner under `GET /api/your-turn/mine`, with `campaign` set and no actions; approve it with the endpoint above.
+- **Next step:** `GET /api/campaigns/:id` shows `next` for a campaign in `awaiting_approval` or `cap_reached`: who acts (`You`), why, and where (the approve URL). It shows no amounts. A running or finished campaign has no `next`.
 - **Older versions:** a build from before this part cannot use a campaign that has been started. Rolling back after a start is not supported.
 - **Limits:** the text must not contain control characters, not even a line break. Unknown fields are refused with 400. Each account can keep 500 campaigns; a new one after that answers 409 until one is deleted.
 
@@ -1769,6 +1782,16 @@ A read uses the repository's own sign-in and stops after 10 seconds per GitHub c
 
 Admins also get a labelled box, **Environments (YAML or JSON)**, with **Save**. A save replaces the list and empties the cache, so the next read is fresh. When no environment is marked `production: true`, the section says "no production environment set".
 
+### Environments on a run
+
+The **Evidence** section of a run's page says whether the run's change is in each environment of its repository. The run's commit is the newest commit the run pushed to `develop` (or, for a hotfix, to `main`). Each environment then shows one of three lines:
+
+- **Deployed to …** — the commit that is live in the environment (see "Environments on the repository page") contains the run's commit.
+- **Not deployed yet** — the live commit does not contain the run's commit yet.
+- **Unknown for <environment>: <reason>** — the check could not be made, with the reason in plain words. Examples: the run pushed no commit; there is no local copy of the repository yet (the next run makes it); the local copy does not have one of the two commits yet; or the check took longer than 10 seconds. When nothing is deployed in the environment, the line is "Not deployed yet".
+
+The check uses the local copy of the repository that the run owner's sign-in makes, and it is only made when the live commit differs from the run's. The server remembers the true and false answers (up to 1,000), so a repeated check makes no new git call; an unknown answer is asked again. A run whose owner has no record of its repository shows no environments.
+
 ### Safe points
 
 A safe point is a recent version of a project that a successful run or a release left green. The Advanced repository page has a **Safe points** section that lists the last 10 of them, newest first. Each line shows the time, the change titles that the version includes, who started it ("you", "the Foundry" or "someone else"; an admin also sees the name), and the short commit id with its branch.
@@ -2116,6 +2139,7 @@ cost or tokens. A user sees the steps and the tool names only.
   A user sees the **Policy decisions** of the run (see "Policy packs in observe mode") without the rule
   and the pack's hash, which are for administrators. The export never holds the content of a transcript or a log;
 - **Context sources** (see [Context of a run](#context-of-a-run));
+- **Environments** (see [Environments on a run](#environments-on-a-run)), when the run pushed a commit to `develop` or `main`;
 - a short list of what the run already has: the questions, the answers, the result of each shell
   or approval step, the link of the next step and what was already tried. With nothing yet it
   says "No evidence recorded yet."
@@ -2499,6 +2523,7 @@ Every status in the app has a **?** that shows the two sentences from this table
 | waiting for you — confirm the import | A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories. |
 | retired — the work moved to another computer | This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again. |
 | waiting for you — another Foundry is at work | A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories. |
+| waiting for you — a campaign | A campaign waits for you: its dry run is finished, or it reached its spending cap. Approve it or raise its cap, and it files the next stories by itself. |
 | waiting for you — approve a change | The monitor found a problem it does not fix alone. Read the change it would make, then press Approve to make the bug story, or mute the finding on the Watchers page. Without `monitor.report_to` the item says what to set instead. |
 | watcher silent | The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page. |
 | closed on GitHub, run still busy | The issue was closed on GitHub, but its run is still working and nothing was changed. Cancel the run on its page if the work is no longer wanted. |
@@ -7992,6 +8017,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/evidence` | yes | own runs | summary | the evidence of a run: its manifest, whether it still verifies, and the hashes of the files it names (never their content; a user: without models, policy rules, pack hashes and account ids; `policyDecisions` holds the grouped policy decisions of the run); `state` is `not_available` for a run without a manifest |
 | `GET /api/runs/:id/context` | yes | own runs | summary | the context sources of a run and the ones left out, each with a status and a next action (never source text; a user: no address, id or owners for any entry, and only kind, classification, selection and freshness for confidential and restricted sources); `state` is `absent` for a run without a bundle |
 | `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total and, when the files were sized, `sizes`: files, tests and time per size (small, medium, large); badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
+| `GET /api/runs/:id/environments` | yes | own runs | summary | whether the run's change is in each environment of its repository: the run's commit (the newest `COMMIT:` of push_develop or `MAIN:` of hotfix_done) and per environment `deployed` true, false or null with a fixed reason; the deployed commit is read as for `GET /api/repos/:id/environments` with the run owner's record, and the check is made in the local copy of that record's credential; an empty list when the run's owner has no record of the repository |
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
 | `GET /api/next` | yes | no | summary | what happens next, for all runs |
 | `GET /api/health` | yes | no | admin | server health, with the package version (`package`) |
@@ -8009,7 +8035,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/your-turn/detail` | yes | yes | inbox | the questions, plan or split of an item; a user: only an item of a project they own whose watcher does not use the server's own GitHub login (any other item: 404, as for an unknown one) |
 | `POST /api/your-turn/act` | yes | yes | inbox | answer, approve, reject or retry an item, as a comment on the issue (on a local project: on the story, with no GitHub call); retry of a closed issue is 409, as for resume; a user: only on an item of a project they own, not with the server's own GitHub login (any other item: 404), and the answer is that of `your-turn/mine` |
 | `POST /api/your-turn/change` | yes | yes | inbox | the one-off repository change that a question of an item names (`key`, `stamp`, `digest`): without `shown`, the commands, the branch and the files they change in a fresh clone; with the `shown` of that answer, exactly that is committed, pushed (only the develop branch or a feature branch, never forced) and the question is answered. Only the owner of the repository's watcher may do it (an admin gets no exception; for a watcher of config.yaml, an admin); the repository's autonomy level must allow a push; writes an audit line; any other item: 404 |
-| `GET /api/your-turn/mine` | yes | yes | inbox | the items you may answer, approve or retry: `{ items: [{ key, kind, runId?, acts }] }` with opaque keys (a user: only items of projects they own, not with the server's own GitHub login; an admin: all); no repository name and no comment text |
+| `GET /api/your-turn/mine` | yes | yes | inbox | the items you may answer, approve or retry: `{ items: [{ key, kind, runId?, campaign?, acts }] }` with opaque keys (a user: only items of projects they own, not with the server's own GitHub login, and the campaigns they own that wait for approval, with `campaign` set and no acts; an admin: all); no repository name and no comment text |
 | `GET /api/clarity` | yes | no | inbox | how long items waited for you, and what Your turn missed |
 | `POST /api/password` | yes | yes | secret | change your own password (the other sessions of the account end) |
 | `GET /api/me/view` | yes | yes | admin | your view (Simple, Advanced or Admin) and the views your role may choose; without a choice an admin gets Admin and a user Advanced; also the contact text of the Help page (`helpContact`, empty when not set) |
@@ -8075,6 +8101,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PATCH /api/campaigns/:id` | yes | yes | summary | change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it |
 | `DELETE /api/campaigns/:id` | yes | yes | summary | delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it |
 | `POST /api/campaigns/:id/start` | yes | yes | summary | start a draft campaign as a dry run: it becomes `dry_run` and one story is filed in each of its first `dryRun` repositories (1 to 5, default 2), with the owner's GitHub sign-in; a repository with no enabled issues watcher is `not_watched`, a failure marks only that repository `failed`; 409 when it is not a draft; 404 as for reading it |
+| `POST /api/campaigns/:id/approve` | yes | yes | summary | approve a campaign whose dry run ended (or raise the cap of one that runs or reached it): `parallel` (a whole number 1 to 20, default 3, or the saved one) stories open at once and `capUsd` (above 0, at most 1,000,000, required); it becomes `running`, with `approvedBy` and `approvedAt`, and a sweep files the rest; any other field or value answers 400; 409 when it is a draft, in its dry run or finished; 404 as for reading it |
 | `GET /api/product-faults` | yes | yes | summary | the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo` |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
@@ -8513,6 +8540,16 @@ What happens when it does not fit:
 - **A write tool** is granted only when the run's declared tool profile allows `mcp` calls to it. Without a declared profile, only read tools are granted and the log says how many were left out.
 
 The granted connectors appear in the step record as `connectors`, and in `skills.grant` when skills are on. The step log has one `connectors: granted …` line. A step that names nothing gets none, and its record shows `connectors: []`.
+
+#### Connector hosts in a run container (#1743)
+
+A run container reaches only the hosts on its proxy's list: GitHub, the package registries, the model hosts, the workspace's own hosts, and now the `hosts` of the connectors its steps are granted. A run without connectors gets exactly the same list as before.
+
+- A connector's hosts are added after the rest of the list. A wildcard host (`*.example.com`), a private or loopback address, `localhost` and an IPv6 address cannot be listed. Such a connector is not listed, and its reason is shown; its other hosts are still added.
+- A step that is granted a connector that cannot be reached is refused before any agent starts, with `[connector-host]` and the reason in the log.
+- The step log has one `network: connector hosts: …` line with the hosts added, and one `network: connector <id> cannot be reached from the run container: <reason>` line for each connector with a gap.
+- A run container still does not load connectors (`[connector-container]`), so the list is in place for later work and does not yet let a step use a connector in a container.
+- A running proxy keeps the list it was started with. A later start of a step that asks for a different list is refused with "stop the run to apply it"; the retained step's result is kept.
 
 ### Automatic skills
 
@@ -14416,6 +14453,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
 | `metrics_sharing.allowed` | **Ask to share metrics:** Whether each account is asked once to share the numbers-only metrics of its runs and can change it in Account settings; off, nobody is asked, nothing is sent, and the answers given are kept. | `true` | `true` or `false` | at once | Settings |
+
+### Settings: identity
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
 
 ### Lists of records
 

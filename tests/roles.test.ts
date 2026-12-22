@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { auditPath } from "../src/auth/audit.js";
 import {
   BUILT_IN_ROLES, PERMISSIONS, RoleError, type GrantTarget, createRole, deleteRole, listRoles, permissionsAnywhere, permissionsAt, permissionsEverywhere, readRolesFile, roleMap, rolesPath,
-  setGrants, updateRole, type Permission,
+  roleExists, setGrants, updateRole, type Permission,
 } from "../src/auth/roles.js";
 import { withAuthLock } from "../src/auth/store.js";
 import { getUser, listUsers, writeUsersFileLocked, type Grant, type User } from "../src/auth/users.js";
@@ -296,6 +296,62 @@ describe("the permissions of an account at a place", () => {
     // team-a has no grant: the built-in role counts there, and the worker role has no release
     expect(permissionsEverywhere(holder({ role: "worker", workspace: "default" }), ["default", "team-a"], roles).has("release")).toBe(false);
     expect(permissionsEverywhere(holder({ role: "worker", workspace: "default" }), ["default", "team-a"], roles).has("start-work")).toBe(true);
+  });
+});
+
+describe("the permissions of an account whose access comes from groups (#1705)", () => {
+  const roles = new Map<string, ReadonlySet<Permission>>([
+    ["user", new Set(BUILT_IN_ROLES.user)],
+    ["reader", new Set<Permission>(["see-work"])],
+  ]);
+  const grouped = (...grants: Grant[]) => ({ role: "user" as const, grants, groupAccess: { workspaces: ["default"] } });
+  const at = (u: ReturnType<typeof grouped>, repo?: string) => [...permissionsAt(u, { workspace: "default", ...(repo ? { repo } : {}) }, roles)];
+
+  it("has no built-in fallback: a repository grant on one repository gives nothing on another", () => {
+    const u = grouped({ role: "user", repo: REPO });
+    expect(at(u, REPO).length).toBeGreaterThan(0);
+    expect(at(u, OTHER_REPO)).toEqual([]);
+    expect(at(u)).toEqual([]);
+  });
+  it("loses a repository's access when its grant is gone, and keeps the other's", () => {
+    const both = grouped({ role: "user", repo: REPO }, { role: "reader", repo: OTHER_REPO });
+    expect(at(both, OTHER_REPO)).toEqual(["see-work"]);
+    const one = grouped({ role: "user", repo: REPO });
+    expect(at(one, OTHER_REPO)).toEqual([]);
+    expect(at(one, REPO).length).toBeGreaterThan(0);
+  });
+  it("refuses a list change for a repository grant on A: repository B in the same workspace is not covered", () => {
+    const onA = grouped({ role: "user", repo: REPO });
+    expect(permissionsEverywhere(onA, ["default"], roles).has("start-work")).toBe(false);
+    expect(permissionsEverywhere(onA, ["default"], roles).has("see-work")).toBe(false);
+    // with a workspace grant the whole workspace is covered
+    const ws = grouped({ role: "user", workspace: "default" });
+    expect(permissionsEverywhere(ws, ["default"], roles).has("start-work")).toBe(true);
+  });
+  it("gives nothing for a read of a list or a change through a list without grants", () => {
+    expect([...permissionsAnywhere(grouped(), roles)]).toEqual([]);
+    expect([...permissionsEverywhere(grouped(), ["default"], roles)]).toEqual([]);
+    expect([...permissionsAnywhere(grouped({ role: "reader", workspace: "default" }), roles)]).toEqual(["see-work"]);
+  });
+  it("leaves an account without groupAccess as it was", () => {
+    expect(permissionsAt({ role: "user" }, { workspace: "default" }, roles).size).toBe(BUILT_IN_ROLES.user.length);
+  });
+  it("knows which roles exist", () => {
+    writeUsers([]);
+    createRole("reader", ["see-work"]);
+    expect(roleExists("reader")).toBe(true);
+    expect(roleExists("user")).toBe(true);
+    expect(roleExists("nobody-knows")).toBe(false);
+  });
+  it("refuses setGrants on an account with groupAccess (code group-account)", () => {
+    writeUsers([person(ANN, "Ann", { source: "provider", workspace: "default", email: `${ANN}@identity-provider.invalid`, groupAccess: { workspaces: ["default"] } })]);
+    let code = "none";
+    try {
+      setGrants(ANN, []);
+    } catch (e) {
+      code = e instanceof RoleError ? e.code : "other";
+    }
+    expect(code).toBe("group-account");
   });
 });
 

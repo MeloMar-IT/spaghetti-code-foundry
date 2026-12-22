@@ -1,11 +1,13 @@
 {
-  "apiVersion": "0.4",
+  "apiVersion": "0.6",
   "exports": {
     "ApprovalStep": "type",
     "ClaudeStep": "type",
     "Config": "type",
     "ConfigIssuesError": "class",
     "ConfigSchema": "object",
+    "ContractCase": "type",
+    "ContractFailure": "class",
     "Flow": "type",
     "FlowIssue": "type",
     "FlowListing": "type",
@@ -26,6 +28,10 @@
     "StepRecord": "type",
     "UsageEvent": "type",
     "UsageHandler": "type",
+    "WorkComment": "type",
+    "WorkItem": "type",
+    "WorkSource": "type",
+    "WorkSourceContractSubject": "type",
     "listFlows": "function/1",
     "loadConfig": "function/0",
     "loadFlow": "function/2",
@@ -33,6 +39,7 @@
     "parseFlow": "function/1",
     "resumeRun": "function/1",
     "runFlow": "function/2",
-    "startServer": "function/1"
+    "startServer": "function/1",
+    "workSourceContract": "function/2"
   }
 }
