@@ -1017,7 +1017,7 @@ Variables: `develop_branch` (default `develop`; the run fails when that branch d
 
 ### Check dependencies weekly
 
-`deps-weekly` lists the dependencies of a repository that have a newer version, and the ones with a known vulnerability, and files them as stories on the repository, so each update is built and tested on `develop` before it reaches `main`. It uses no agent. It writes only issues and labels: it opens no pull request and changes nothing in the repository.
+`deps-weekly` lists the dependencies of a repository that have a newer version, and the ones with a known vulnerability, and files them as stories on the repository, so each update is built and tested on `develop` before it reaches `main`. It uses no agent. It writes only issues and labels: it opens no pull request and changes nothing in the repository. For dependencies a story adds, see the **Dependency check** under **Test tiers** in the story section; it runs during the story, not weekly.
 
 Start it by hand, or let a schedule watcher start it every 7 days:
 
@@ -5737,6 +5737,32 @@ flowchart LR
     log says why in one line. `no` turns it off, and so does `flow_check: no` in
     `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
     says in one line that it has no flow check.
+  - **Dependency check** (`deps_check`, default `yes`): after each agent change, before the tests
+    run, the dependencies a story adds are looked up with osv-scanner. The check compares the
+    manifests and lock files that changed since the merge base with `develop` (committed or not, new
+    files too): `package.json` and `package-lock.json` (v1 to v3), `pom.xml`, `build.gradle` and
+    `build.gradle.kts` (with a Gradle lock), `requirements*.txt`, `poetry.lock`, `Pipfile.lock` and
+    `go.mod`. A new package, or a package whose version changed, is listed; a removed or unchanged one
+    is not. The scan runs once per change and sends only the names and versions of the added
+    packages to api.osv.dev. A package with a known vulnerability fails the test step, and the fix
+    step gets the list. The fix step either replaces or removes the package, or keeps it with a line
+    in its answer: `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>`. Kept reasons are
+    saved in `deps-new.json` in the run folder, next to the last verdict, and are shown in the output.
+    The check fails closed: a scan that fails or is incomplete, a manifest that cannot be read or is
+    too large, a declaration the check does not understand, and a failure to find the changed files
+    all fail the test step with the reason. Only a missing osv-scanner is not a failure: the log says
+    in one line that the new dependencies were not checked, and the story goes on. A complete scan of
+    the same dependencies is reused, so the scanner is not called again for an unchanged set. Licences are optional: `deps_licences_allowed`
+    and `deps_licences_refused` take SPDX ids (commas or spaces; an expression with `OR`, `AND`,
+    `WITH` and brackets is read too). A refused licence fails the check. A licence the scanner does
+    not report, or an empty licence, is "licence unknown" and fails the check once licence data is
+    checked. Licence data needs an osv-scanner that supports `--licenses`; with an older one the check
+    runs for vulnerabilities only and says so in a note, and such a result is never kept as complete.
+    osv-scanner needs api.osv.dev, and licences need deps.dev; behind a closed proxy the check says it
+    could not run. Not looked up, and noted in the output: pinned versions in `build.gradle` or
+    `requirements-dev.txt` without a lock file, yarn and pnpm locks, and a `package.json` change
+    without a lock change. Merge repair steps (`fix_develop`, `fix_back`) are not checked. Set
+    `deps_check: no` to turn the check off.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
     is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
