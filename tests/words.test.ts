@@ -8,8 +8,8 @@ const BANNED = ["hold", "precheck", "area lock", "jump_only"];
 const EXPLAIN = "how risky it is to create the smaller issues without you looking, 0–100";
 
 describe("glossary", () => {
-  it("has 46 distinct kinds", () => {
-    expect(new Set(KINDS).size).toBe(46);
+  it("has 47 distinct kinds", () => {
+    expect(new Set(KINDS).size).toBe(47);
   });
 
   const rows: [NextKind, WordFacts, string][] = [
@@ -58,6 +58,7 @@ describe("glossary", () => {
     ["import_paused", {}, "waiting for you — confirm the import"],
     ["install_retired", {}, "retired — the work moved to another computer"],
     ["other_install", {}, "waiting for you — another Foundry is at work"],
+    ["campaign", {}, "waiting for you — a campaign"],
     ["restart", {}, "restarting soon"],
     ["chore_late", {}, "schedule run late"],
     ["superseded", {}, "replaced by a newer run"],
