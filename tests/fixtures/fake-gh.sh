@@ -104,6 +104,22 @@ if [ -n "$FAKE_GH_ISSUES_BY_REPO" ] && [ -n "$fake_repo" ]; then
 fi
 # Edit or delete of a comment (gh api repos/…/issues/comments/<id> [-X DELETE]): logged, the edit with the body field of the JSON on stdin.
 all="$*"
+# Review of a pull request (the pr-review flow). "pr view <n> --json number,state,title,body,baseRefName,headRefOid" answers the object in
+# $FAKE_GH_LOG.pr-view.json (404 when it is missing); "api --paginate repos/R/pulls/<n>/reviews?per_page=100 --jq …" prints one {body,commitId,login}
+# per line from the list in $FAKE_GH_LOG.pr-reviews.json; "api -X POST repos/R/pulls/<n>/reviews --input -" logs "--- pr review:", the JSON from stdin and
+# "--- end pr review", and keeps it in that list (login $FAKE_GH_LOGIN, default foundry-owner). $FAKE_GH_FAIL_API=review: rejected, nothing kept;
+# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
+PRV_JS='const fs=require("fs"),e=process.env;const f=e.FAKE_GH_LOG+".pr-reviews.json";const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const what=process.argv[1];
+if(what==="view"){const p=e.FAKE_GH_LOG+".pr-view.json";if(!fs.existsSync(p)){console.error("GraphQL: Could not resolve to a PullRequest");process.exit(1)}console.log(JSON.stringify(read(p,{})))}
+if(what==="list"){for(const r of read(f,[]))console.log(JSON.stringify(r))}
+if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
+ fs.appendFileSync(e.FAKE_GH_LOG,"--- pr review:\n"+JSON.stringify(j)+"\n--- end pr review\n");const l=read(f,[]);l.push({body:j.body,commitId:j.commit_id,login:e.FAKE_GH_LOGIN||"foundry-owner"});fs.writeFileSync(f,JSON.stringify(l));
+ if(mode==="review-lost"){console.error("connection lost");process.exit(1)}console.log(JSON.stringify({id:l.length,html_url:"https://github.com/owner/repo/pull/7#pullrequestreview-"+l.length}))}'
+case "$all" in
+  "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
+  "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
+  "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
+esac
 case "$all" in "api repos/"*"/issues/comments/"*)
   id=${all##*/issues/comments/}; id=${id%% *}
   case "$all" in

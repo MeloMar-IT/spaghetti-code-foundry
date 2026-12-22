@@ -6,6 +6,8 @@ node_modules
 # macOS writes these into every folder it shows; a tracked one blocks the self-update.
 .DS_Store
 dist/
+# Scratch folder of a local test run (not project files; never commit it).
+/.tmp-prr/
 **/.claude-factory/*
 # This repository's own settings (risky paths) are tracked.
 !/.claude-factory/config.yaml
