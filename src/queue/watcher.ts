@@ -60,6 +60,7 @@ import { runDriverHolder } from "../engine/run-driver.js";
 import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/superseded.js";
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
+import { headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview, type ReviewHistoryEntry } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
 import { holdsFeature, isReliabilityWork, reliabilityEpics, type RepoBudget } from "../reliability/budget.js";
@@ -105,6 +106,7 @@ export function failureComment(s: RunSummary, next: NextStep, appUrl?: string): 
 export const DEFAULT_FLOWS: Partial<Record<WatcherConfig["source"], string>> = {
   issues: "issue-gitflow",
   schedule: "release-daily",
+  "pr-review": "pr-review",
   // pr-feedback and ci-failures have no shipped flow any more: such a watcher names its own.
 };
 
@@ -128,6 +130,9 @@ export function loadWatcherFlow(w: { flow: string; source: string }, repo: strin
 }
 
 export { parseInterval } from "./interval.js";
+
+/** Pages of 100 open pull requests that a pr-review check reads (the oldest first). */
+const REVIEW_PAGES = 10;
 
 /** The newest run per issue or pull request number. */
 type LatestRuns = Pick<Map<string, RunSummary>, "get" | "has">;
@@ -610,6 +615,7 @@ export class Watcher {
     if (this.cfg.source === "issues") await this.tickIssues(token, checkStartedAt);
     else if (this.cfg.source === "pr-feedback") await this.tickPrs();
     else if (this.cfg.source === "ci-failures") await this.tickCi();
+    else if (this.cfg.source === "pr-review") await this.tickPrReviews(token);
     else await this.tickSchedule(token);
   }
 
@@ -1197,7 +1203,10 @@ export class Watcher {
     // a new run reads the watcher's reference repositories (#878); a resume keeps the list saved with the run
     const refs = this.cfg.reference_repos;
     const withRefs = job.kind === "run" && refs?.length ? { ...job, references: { repos: [...refs], ...(this.cfg.reference_private_ok ? { privateOk: true as const } : {}) } } : job;
-    const runId = this.d.scheduler.submit(withRefs, { ...meta, ...queuedBy, ...(job.kind === "run" ? { owner } : {}) });
+    // a new run also reads the connectors the watcher allows (#1739); an admin sets them
+    const conns = this.cfg.connectors;
+    const withConns = job.kind === "run" && conns?.length ? { ...withRefs, connectors: [...conns] } : withRefs;
+    const runId = this.d.scheduler.submit(withConns, { ...meta, ...queuedBy, ...(job.kind === "run" ? { owner } : {}) });
     const actor = ActorSchema.safeParse({ kind: "watcher", id: this.cfg.id });
     emitLiveTelemetry("watcher", "watcher.queued", { ...this.teleLabels(), runId, ...(actor.success ? { actor: actor.data } : {}) });
     return runId;
@@ -3374,6 +3383,56 @@ export class Watcher {
       return { approved: m[1]!.toLowerCase() === "approve", by: c.author.login, note: m[2]?.trim() || undefined };
     }
     return undefined;
+  }
+
+  /** Every run of this watcher for a pull request, started or still queued (each run once; see reviewsToday). */
+  private reviewHistory(): ReviewHistoryEntry[] {
+    const prefix = `watcher ${this.cfg.id} pr #`;
+    const sch = this.d.scheduler;
+    const stored = sch.briefs().flatMap((b) => (b.source?.startsWith(prefix) ? [{ runId: b.runId, source: b.source, startedAt: b.startedAt, status: b.status as string }] : []));
+    const queued = sch.queue().pending.flatMap((p) => (p.source?.startsWith(prefix) ? [{ runId: p.runId, source: p.source, startedAt: p.enqueuedAt, status: "queued" }] : []));
+    return [...stored, ...queued];
+  }
+
+  /** One review run per open pull request a person opened, once per head commit (see pr-review-watch.ts). */
+  // (The list is read in pages of 100, at most REVIEW_PAGES of them, every check: a check costs that many calls at most.)
+  private async tickPrReviews(token: number) {
+    if (!this.store.openChangesForReview) throw new Error("this repository cannot list pull requests for review");
+    const listed = await this.store.openChangesForReview(REVIEW_PAGES, 60_000);
+    // a check that was given up (its timeout) must not start anything with a late answer
+    if (token !== this.tickToken || this.retired) throw new Error("this check was given up");
+    if (listed.more) {
+      const msg = `more than ${REVIEW_PAGES * 100} open pull requests: only the oldest ${REVIEW_PAGES * 100} are looked at`;
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+    }
+    const prs = listed.entries.flatMap((raw) => reviewCandidate(raw, this.repo) ?? []).sort((a, b) => a.number - b.number);
+    const history = this.reviewHistory();
+    const today = reviewsToday(history, this.cfg.id);
+    let started = 0;
+    for (const pr of prs) {
+      if (started >= this.cfg.max_per_tick) break;
+      const verdict = shouldReview(pr, { excludeLabels: this.cfg.exclude_labels, headNeedsRun: headNeedsRun(history, this.cfg.id, pr.number, pr.headRefOid) });
+      if (!verdict.review) continue;
+      const lockKey = `${this.repo}#${pr.number}`;
+      if (this.d.scheduler.isLocked(lockKey)) continue;
+      const why = reviewLimitReason({
+        cap: this.cfg.max_reviews_per_day, today: today + started,
+        repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft(),
+      });
+      if (why) {
+        const msg = `no new reviews: ${why}`;
+        if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+        break;
+      }
+      const { flow } = loadFlow(this.flowName(), this.d.repo);
+      if (refusalFor(this.refusals(), this.repo, flow.name)) continue; // it would be refused again (#922)
+      const runId = this.queue({
+        kind: "run", flow, task: "", repo: this.d.repo,
+        vars: { ...this.cfg.vars, github_repo: this.repo, pr: String(pr.number), pr_head: pr.headRefOid },
+      }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
+      this.act(`PR #${pr.number}${pr.fork ? " (from a fork)" : ""} head ${pr.headRefOid.slice(0, 12)} → review run ${runId}`);
+      started++;
+    }
   }
 
   private async tickPrs() {

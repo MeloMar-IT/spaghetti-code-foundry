@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { disposeWorkspaces, REASON_LIST_ASYNC, REASON_LIST_BAD, suppliedWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
+import { disposeWorkspaces, REASON_LIST_ASYNC, REASON_LIST_BAD, suppliedWorkspaces, supplyWorkspaces, WorkspaceSchema } from "../src/workspaces/list.js";
+import { workspaceConnectors } from "../src/workspaces/index.js";
 
 let reasons: string[];
 let unhandled: unknown[];
@@ -74,5 +75,39 @@ describe("suppliedWorkspaces with a list that is not synchronous", () => {
     suppliedWorkspaces();
     expect(reasons).toHaveLength(1);
     await settle();
+  });
+});
+
+describe("workspaceConnectors reads the run's own configuration (#1739)", () => {
+  const team = (connectors: string[]) => WorkspaceSchema.parse({ id: "team", name: "Team", connectors });
+
+  it("uses the list of the configuration it is given when no plugin supplies one", () => {
+    expect(workspaceConnectors("team", { workspaces: [team(["jira"])] })).toEqual(["jira"]);
+    expect(workspaceConnectors("other", { workspaces: [team(["jira"])] })).toEqual([]);
+    expect(workspaceConnectors(undefined, { workspaces: [team(["jira"])] })).toEqual([]);
+  });
+
+  it("lets a plugin's list win over the configuration, and a bad plugin list allow nothing", () => {
+    supply(() => [team([])]);
+    expect(workspaceConnectors("team", { workspaces: [team(["jira"])] })).toEqual([]);
+    disposeWorkspaces("t");
+    supply(() => "not a list");
+    expect(workspaceConnectors("team", { workspaces: [team(["jira"])] })).toEqual([]);
+  });
+});
+
+describe("the connectors of a workspace (#1739)", () => {
+  const w = (extra: Record<string, unknown> = {}) => WorkspaceSchema.safeParse({ id: "team", name: "Team", ...extra });
+
+  it("defaults to none and keeps the ids it is given", () => {
+    const none = w();
+    expect(none.success && none.data.connectors).toEqual([]);
+    const some = w({ connectors: ["jira"] });
+    expect(some.success && some.data.connectors).toEqual(["jira"]);
+  });
+
+  it("refuses a repeat and an id that is not a slug", () => {
+    expect(w({ connectors: ["jira", "jira"] }).success).toBe(false);
+    expect(w({ connectors: ["Jira"] }).success).toBe(false);
   });
 });

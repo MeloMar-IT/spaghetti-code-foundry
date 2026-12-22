@@ -57,6 +57,7 @@ export const RecipeSchema = z
     timeout_minutes: z.number().int("timeout_minutes: a whole number from 1 to 480").min(1, "timeout_minutes: at least 1").max(480, "timeout_minutes: at most 480").default(60),
     builds: z.array(BuildSchema).min(1, "builds: list at least one build"),
     assemble: z.string().trim().min(1, "assemble: the command is empty").optional(),
+    sbom: z.enum(["auto", "required", "off"], { error: "sbom: one of auto, required, off" }).default("auto"),
   })
   .superRefine((r, ctx) => {
     const seen = new Set<string>();

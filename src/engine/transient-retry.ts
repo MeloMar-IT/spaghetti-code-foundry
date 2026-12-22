@@ -1,14 +1,14 @@
 import { basename, dirname } from "node:path";
 import { isAuthError, isTransientError } from "../agents/targets.js";
-import { isTimedOut } from "../errors.js";
+import { isAgentCrash, isTimedOut } from "../errors.js";
 import type { Step } from "../flow/schema.js";
 import { SLOT_WAITS_DIR } from "../steps/slot-waits.js";
 
 /**
- * Why a shell step is tried again: a brief outage (always 2 retries), its own test run did not start, or any other failure
- * (both `shellFailureRetries()`).
+ * Why a step is tried again: a brief outage (always 2 retries), its own test run did not start, or any other failure
+ * (both `shellFailureRetries()`), or a crashed top-level agent step (`agentFailureRetries()`).
  */
-export type ShellRetryCause = "outage" | "failure" | "not-run";
+export type ShellRetryCause = "outage" | "failure" | "not-run" | "agent";
 
 /** How many times a shell step is tried again after a brief outage (3 tries in all). */
 export const SHELL_RETRIES = 2;
@@ -106,6 +106,47 @@ export function shellRetryAction(o: ShellRetryAsk): ShellRetry | undefined {
   if (o.tries >= of) return undefined;
   const waits = transientWaits();
   return { attempt: o.tries + 1, of, waitMs: waits[Math.min(o.tries, waits.length - 1)] ?? 0, cause };
+}
+
+/** How many times a crashed top-level agent step is tried again: FACTORY_AGENT_FAILURE_RETRIES (0 to 5), default 2. */
+export function agentFailureRetries(): number {
+  const raw = process.env.FACTORY_AGENT_FAILURE_RETRIES ?? "";
+  if (!/^\d+$/.test(raw)) return 2;
+  const n = Number.parseInt(raw, 10);
+  return n <= 5 ? n : 2;
+}
+
+export interface StepRetryAsk extends ShellRetryAsk {
+  /** retries for a crashed agent step (default 0: none) */
+  agentRetries?: number;
+  /** the adapter saw the agent's execution fail (a structured event), not only the text of the error */
+  crashed?: boolean;
+  /** the step has repository operations: the broker carries out pushes, pull requests or comments after it, so a repeat could repeat them */
+  externalEffects?: boolean;
+}
+
+/** Whether a crashed agent step is tried again, and after how long. */
+export function agentRetryAction(o: StepRetryAsk): ShellRetry | undefined {
+  if (o.stepType !== "claude" || o.ownFailurePath || o.accessFailed || o.envFailed || o.ranAndFailed === false) return undefined;
+  if (o.externalEffects) return undefined;
+  if (!(o.crashed || isAgentCrash(o.error)) || isAuthError(o.error, o.output)) return undefined;
+  const of = o.agentRetries ?? 0;
+  if (o.tries >= of) return undefined;
+  const waits = transientWaits();
+  return { attempt: o.tries + 1, of, waitMs: waits[Math.min(o.tries, waits.length - 1)] ?? 0, cause: "agent" };
+}
+
+/** The retry of a failed step: agent steps by `agentRetryAction`, all others by `shellRetryAction`. */
+export function stepRetryAction(o: StepRetryAsk): ShellRetry | undefined {
+  return o.stepType === "claude" ? agentRetryAction(o) : shellRetryAction(o);
+}
+
+/** True when a step was tried again and still fails: the "no retry left" line is due. */
+export function noRetryLeft(o: Pick<StepRetryAsk, "stepType" | "ownFailurePath" | "notRun" | "error" | "ranAndFailed" | "tries" | "crashed" | "externalEffects">): boolean {
+  if (o.tries <= 0 || !o.ranAndFailed) return false;
+  if (o.stepType === "shell") return !o.ownFailurePath || o.notRun === true;
+  if (o.stepType === "claude") return !o.ownFailurePath && !o.externalEffects && (o.crashed === true || isAgentCrash(o.error));
+  return false;
 }
 
 function firstLine(error: string | undefined, output: string): string {

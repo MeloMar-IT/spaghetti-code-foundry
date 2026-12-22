@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.4",
+  "apiVersion": "0.5",
   "exports": {
     "ApprovalStep": "type",
     "ClaudeStep": "type",
@@ -26,6 +26,9 @@
     "StepRecord": "type",
     "UsageEvent": "type",
     "UsageHandler": "type",
+    "WorkComment": "type",
+    "WorkItem": "type",
+    "WorkSource": "type",
     "listFlows": "function/1",
     "loadConfig": "function/0",
     "loadFlow": "function/2",

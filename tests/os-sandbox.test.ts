@@ -7,7 +7,7 @@ import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
 import { evaluationLimits, OUTBOUND_REFUSED, READ_DENY_REFUSED, setEvaluationLimits } from "../src/engine/eval-limits.js";
 import { toolDependencyDirs } from "../src/engine/guards.js";
-import { DELIVERY_KEYS_DIR, installDir, ownDir, RUN_DELIVERY_DIR, readPlainFile, resetSandboxCache, SANDBOX_FOLDER_FAILED, SANDBOX_REFUSED, sandboxedRun, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, wrapsStep, type SandboxPaths } from "../src/engine/os-sandbox.js";
+import { DELIVERY_KEYS_DIR, installDir, ownDir, RUN_DELIVERY_DIR, RUN_PROVENANCE_DIR, readPlainFile, resetSandboxCache, SANDBOX_FOLDER_FAILED, SANDBOX_REFUSED, sandboxedRun, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, wrapsStep, type SandboxPaths } from "../src/engine/os-sandbox.js";
 import { spawnTarget } from "../src/steps/process.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 
@@ -243,6 +243,15 @@ describe("sandboxProfile for an agent step", () => {
       const t = sandboxProfile(base, same);
       const line = '(deny file-write* (subpath "/Users/mac/.data/runs/r1/delivery"))';
       expect(at(t, line)).toBeGreaterThan(at(t, "(deny file-write* (literal \"/Users/mac/.data/runs/r1/evidence"));
+    });
+
+    it("denies writes to the provenance folder of the run, next to the delivery line (#1723)", () => {
+      expect(RUN_PROVENANCE_DIR).toBe("provenance");
+      const line = '(deny file-write* (subpath "/Users/mac/.data/runs/r1/provenance"))';
+      for (const t of [sandboxProfile(base, same), sandboxProfile({ ...base, workspaceReadOnly: true }, same)]) {
+        expect(at(t, line)).toBeGreaterThan(at(t, '(deny file-write* (subpath "/Users/mac/.data/runs/r1/delivery"))'));
+      }
+      expect(at(sandboxProfile(base, same), line)).toBeGreaterThan(at(sandboxProfile(base, same), '(allow file-write* (subpath "/Users/mac/.data/runs/r1"))'));
     });
 
     it("denies writes (and chmod) to the reference copies of the run, after the allow lines, in both variants (#878)", () => {

@@ -293,6 +293,10 @@ export class FakePlatform {
         r.assets = r.assets.filter((a) => a.id !== id);
         return "";
       },
+      updateNotes: async (id, body) => {
+        this.release(id).body = body;
+        return this.releaseJson(this.release(id));
+      },
       upload: async (uploadUrl, name, file) => {
         const m = /\/releases\/(\d+)\/assets/.exec(uploadUrl);
         const r = this.release(Number(m?.[1]));

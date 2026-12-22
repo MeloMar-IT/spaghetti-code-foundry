@@ -164,6 +164,24 @@ describe("repeated-tool-denial", () => {
     expect(f[0]!.summary).toContain("3 times in 2 runs of acme/app");
     expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] })).toEqual([]);
   });
+  it("names the most refused shell commands, most first, without changing fingerprint or counts", () => {
+    const withCommands = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3, commands: ["rm", "git mv", "rm"] })] }), measured({ toolDenials: [denial({ count: 2, commands: ["git mv", "rm"] })] })] });
+    const without = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3 })] }), measured({ toolDenials: [denial({ count: 2 })] })] });
+    expect(withCommands[0]!.evidence.lines).toEqual(["tool Bash", "command rm: 3 refusals", "command git mv: 2 refusals"]);
+    expect(withCommands[0]!.summary).toContain("Most refused: rm (3), git mv (2)");
+    expect(withCommands[0]!.fingerprint).toBe(without[0]!.fingerprint);
+    expect(withCommands[0]!.evidence.counts).toEqual(without[0]!.evidence.counts);
+    expect(without[0]!.evidence.lines).toEqual(["tool Bash"]);
+    expect(without[0]!.summary).not.toContain("Most refused");
+  });
+  it("lists at most 4 commands, ties by name, and not those of expected denials", () => {
+    const names = (list: [string, number][]) => list.flatMap(([n, c]) => Array.from({ length: c }, () => n));
+    const f = find("repeated-tool-denial", { measures: [
+      measured({ toolDenials: [denial({ count: 5, commands: names([["e", 1], ["d", 2], ["c", 2]]) })] }),
+      measured({ toolDenials: [denial({ count: 5, commands: names([["b", 3], ["a", 1]]) }), denial({ count: 2, expected: 2, commands: ["x"] })] }),
+    ] });
+    expect(f[0]!.evidence.lines).toEqual(["tool Bash", "command b: 3 refusals", "command c: 2 refusals", "command d: 2 refusals", "command a: 1 refusal"]);
+  });
   it("does not add different tools or repositories, and leaves out old denials", () => {
     const second = (over: Partial<ToolDenial>) => find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial(over)] })] });
     expect(second({ tool: "Read" })).toEqual([]);
@@ -292,6 +310,41 @@ describe("abnormal-output", () => {
       expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|build"]);
       expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 60000, median_tokens: 10000 });
     }
+  });
+  describe("model turns (#1693)", () => {
+    const small = [7383, 7383, 7383, 7383, 7383];
+    const run = (large: Partial<StepVisit>[], extra: MeasuredRun[] = [], smallOver: Partial<StepVisit> = { turns: 20 }) =>
+      find("abnormal-output", joined(samples(small, smallOver), samples([40286, 40286], large[0]), ...extra));
+    it("still reports large visits that only had more turns, and shows the turns", () => {
+      const f = run([{ turns: 110 }]);
+      expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|build"]);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 40286, median_tokens: 7383, largest_turns: 110, largest_tokens_per_turn: 366, median_tokens_per_turn: 369 });
+      expect(f[0]!.summary).toContain("366 tokens per model turn over 110 turns");
+      expect(f[0]!.summary).toContain("usual 369 per turn");
+    });
+    it("shows a runaway visit: the same turns, far more output per turn", () => {
+      const f = run([{ turns: 20 }]);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ largest_turns: 20, largest_tokens_per_turn: 2014, median_tokens_per_turn: 369 });
+    });
+    it("gives no per-turn median with fewer than min_samples visits that have turns", () => {
+      const f = run([{ turns: 110 }], [], {});
+      expect(f).toHaveLength(1);
+      const counts = f[0]!.evidence.counts;
+      expect(counts).toMatchObject({ largest_turns: 110, largest_tokens_per_turn: 366 });
+      expect(counts).not.toHaveProperty("median_tokens_per_turn");
+    });
+    it("shows no per-turn numbers when the largest visit has no turns", () => {
+      const f = find("abnormal-output", joined(samples(small, { turns: 20 }), samples([40286], {}), samples([38000], { turns: 110 })));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 40286, median_tokens: 7383 });
+      expect(f[0]!.summary).not.toContain("per model turn");
+    });
+    it("keeps the per-turn median within the setup of the largest visit", () => {
+      const f = find("abnormal-output", joined(samples(base, { ...A, turns: 20 }), samples([25000, 25000, 25000, 25000, 25000], { ...high, turns: 10 }), samples([130000, 130000], { ...high, turns: 50 })));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ largest_tokens: 130000, median_tokens_per_turn: 2500, largest_tokens_per_turn: 2600 });
+    });
   });
   it("says in its threshold and description that it needs 2 visits in one repository", () => {
     const info = detectorInfo(config).find((d) => d.name === "abnormal-output");
@@ -575,6 +628,15 @@ describe("files", () => {
       for (const effort of ["", "e".repeat(41), 42]) expect(await measure({ effort }), `effort ${effort}`).not.toHaveProperty("effort");
     });
 
+    it("keeps a visit's model turns and drops unusable ones (#1693)", async () => {
+      const tokens = { input: 1, output: 9000 };
+      const time = (turns: unknown) => ({ turns, modelMs: 1, toolMs: 1, calls: 1 });
+      expect(await measure({ type: "claude", tokens, agentTime: time(12) })).toMatchObject({ turns: 12 });
+      for (const turns of [0, -1, 1.5, "12", Number.NaN, Number.POSITIVE_INFINITY]) expect(await measure({ type: "claude", tokens, agentTime: time(turns) }), `turns ${String(turns)}`).not.toHaveProperty("turns");
+      for (const agentTime of [undefined, "x", []]) expect(await measure({ type: "claude", tokens, agentTime }), `agentTime ${JSON.stringify(agentTime)}`).not.toHaveProperty("turns");
+      expect(await measure({ type: "claude", agentTime: { turns: 12 } })).not.toHaveProperty("turns");
+    });
+
     it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {
       const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, pausedMs: 10 * MIN });
       expect(v.durationMs).toBe(60 * MIN);
@@ -692,6 +754,15 @@ describe("files", () => {
     it("marks only the always-refused commands in a failed step", async () => {
       const out = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Bash: npm test"] })]);
       expect(out.measures[0]!.toolDenials[0]).toMatchObject({ tool: "Bash", count: 2, expected: 1 });
+    });
+
+    it("names the refused commands that count, only for a visit that is not ok", async () => {
+      const failed = await denialsOf([rec({ ok: false, denied: ["Bash: rm -rf x", "Bash: git push origin x", "Bash: rm y"] })]);
+      expect(failed.measures[0]!.toolDenials[0]).toMatchObject({ count: 3, expected: 1, commands: ["rm", "rm"] });
+      const good = await denialsOf([rec({ ok: true, denied: ["Bash: rm -rf x"] })]);
+      expect(good.measures[0]!.toolDenials[0]).not.toHaveProperty("commands");
+      const pushed = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Read: q"] })]);
+      for (const d of pushed.measures[0]!.toolDenials) expect(d).not.toHaveProperty("commands");
     });
 
     it("does not trust a command with a comment word", async () => {

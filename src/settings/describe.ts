@@ -266,7 +266,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.queue_stalled.minutes": M("Queue stalled (minutes)", "Queued jobs with free slots and nothing started for this long are reported."),
   "monitor.monitor_blind.minutes": M("Blind monitor (minutes)", "A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported."),
   "monitor.restart_overdue.hours": M("Restart overdue (hours)", "A new version is installed and the server waited longer than this to restart."),
-  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named)."),
+  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named); a failure that the story's own first fix is still working on does not count."),
   "monitor.develop_red.within_hours": M("Develop red window (hours)", "How far back the failed tests after merges are looked at."),
   "monitor.slow_step.factor": M("Slow step: factor", "A step that took more than this many times its usual time counts as slow."),
   "monitor.slow_step.times": M("Slow step: times", "A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below."),
@@ -405,7 +405,7 @@ export const ITEM_SETTINGS: Record<string, ItemSettingText> = {
     help: "What each watcher follows and how it starts runs, with the variables of its flow.",
     effect: "now",
     fields: {
-      ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "at", "timezone", "owner", "release_build"]),
+      ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "max_reviews_per_day", "at", "timezone", "owner", "release_build"]),
       ...on("watcher-options.js", [
         "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed", "status_labels.queued",
         "wait_for_dependencies", "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "restart_on_environment_failure", "status_comment",

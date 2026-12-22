@@ -283,11 +283,20 @@ describe("sessionToolGrant", () => {
     const tools = st({ step: { allowed_tools: ["Bash"] } });
     const check = checkSkillTools([need("a", { profile: { shell: true } }), need("b", { profile: { network: true } })], tools.capabilities, policy({ missing: "degrade" }), "session");
     const g = sessionToolGrant(tools, check);
-    expect(g).toMatchObject({ mode: tools.mode, approved: tools.approved, sandbox: false, capabilities: tools.capabilities, connectors: [] });
+    expect(g).toMatchObject({ mode: tools.mode, approved: tools.approved, sandbox: false, capabilities: tools.capabilities, connectors: [], mcp: [] });
     expect(g.met).toEqual([{ key: "a@1.0.0", need: "shell" }]);
     expect(g.leftOut).toEqual(check.leftOut);
     expect(g.settingSources).toEqual(["user", "project", "local"]);
     expect(sessionToolGrant(tools, check, true).settingSources).toEqual(["project", "local"]);
+  });
+
+  it("shows the connectors and mcp targets the step was granted (#1739)", () => {
+    const tools = st({ step: {} });
+    const check = checkSkillTools([], tools.capabilities, policy(), "session");
+    const g = sessionToolGrant(tools, check, false, { connectors: ["jira"], mcp: ["jira/search"] });
+    expect(g).toMatchObject({ connectors: ["jira"], mcp: ["jira/search"] });
+    expect(sessionToolGrant(tools, check)).toMatchObject({ connectors: [], mcp: [] });
+    expect(sessionToolsLine(tools, ["jira", "wiki"])).toContain("connectors: jira, wiki");
   });
 });
 

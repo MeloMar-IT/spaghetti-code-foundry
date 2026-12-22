@@ -1,0 +1,99 @@
+name: Security review (fix until approved)
+category: Claude
+description: When the plan's "## Security" section names a risk, or the change touches a path listed in security_paths (.claude-factory/config.yaml), a reviewer checks the change for security with the security skill's checks; the coder fixes the findings and it reviews again (max 3 reviews). Findings still open are listed in security-review.md (for the issue report) and security-open.txt (for the commit message) in the run folder. Needs a risk_gate step (the plan) or the Foundry's plan comment in the run's issue files; keep the step ids as they are.
+steps:
+  - id: security_gate
+    type: shell
+    description: "Does this change need a security review? A risk named in the plan, or a security path touched (the output says why not)"
+    run: |
+      node "$FACTORY_TOOLS/security-review.mjs" gate "{{run.dir}}"
+    routes:
+      - if: "^SECURITY: skip\\b"
+        goto: security_settle
+    on_success: security_review
+
+  - id: security_review
+    type: claude
+    agent_role: reviewer
+    permission_mode: dontAsk
+    allowed_tools: [Read, Glob, Grep]
+    max_visits: 3
+    prompt: |
+      Security review. Another AI implemented the GitHub issue below; its changes are
+      uncommitted in this repository (run `git status` and `git diff HEAD`).
+      Review them for security only: correctness and style are for other reviews.
+      Report only real problems, each on one line with file, line, problem and the fix.
+      Start each problem with its severity: [high] (untrusted input reaches a shell, query, path or
+      deserialiser; a missing authentication or permission check; a secret in code or logs), [medium] or [low].
+
+      Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the
+      problems you find, all at once, each once.
+      If the list is not empty, this is a later round: check each earlier finding. Repeat every still-open
+      finding, of any severity, and add any new finding (also one a fix caused). Do not repeat a finding that is fixed.
+
+      Earlier findings (empty in round 1):
+      {{steps.security_round.output}}
+
+      The checks:
+
+      # Security review checks
+
+      - Is input validated at the boundary, with limits on size?
+      - Is identity set by the repository's authentication framework, with the session or token validated and invalid or expired credentials rejected?
+      - Is permission checked on the server for each request and object, denying by default?
+      - Is any secret in code, tests, logs or responses?
+      - Is a shell command, SQL query or path built from untrusted text? Is path containment separator-aware (not a bare prefix), with symlinks (real paths) and the check-then-use race handled? For a write, is the target checked before it is created or truncated?
+      - Is untrusted data deserialised into objects?
+      - Does a test cover a refused case?
+      - Report a real problem as `[high]` when untrusted input reaches a shell, query, path or deserialiser, or an authentication or permission check is missing; otherwise `[medium]`.
+
+      The security gate:
+      {{steps.security_gate.output}}
+
+      {{steps.pull_ticket.output}}
+      {{task}}
+
+      Write VERDICT: APPROVE when no [high] or [medium] finding is open; a [low] finding does not block, list it.
+      End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
+      VERDICT: APPROVE   or   VERDICT: CHANGES
+    routes:
+      - if: "^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\\]"
+        goto: security_round
+      - if: "^VERDICT: APPROVE\\s*$"
+        goto: security_settle
+    on_success: security_round
+
+  - id: security_round
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: "Keep the findings of this round; after the third review (or when they cannot be kept) the loop ends"
+    run: |
+      node "$FACTORY_TOOLS/security-review.mjs" record "{{run.dir}}" || { echo "security review: the findings could not be recorded"; echo "NEXT: settle"; }
+    routes:
+      - if: "^NEXT: settle\\s*$"
+        goto: security_settle
+    on_success: address_security
+
+  - id: address_security
+    type: claude
+    jump_only: true
+    max_visits: 2
+    permission_mode: acceptEdits
+    allowed_tools: [Read, Edit, Write, Glob, Grep, "Bash(npm *)", "Bash(npx *)", "Bash(git diff*)"]
+    prompt: |
+      A security review of your change found the problems below. Fix every [high] and [medium] point;
+      a [low] point may stay. For a point you disagree with, say why in one line.
+      Never weaken a check, a validation or a test to make a finding go away. Keep the tests passing.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
+
+      {{steps.security_review.output}}
+    on_success: security_review
+
+  - id: security_settle
+    type: shell
+    jump_only: true
+    description: "Record the security review: skipped, approved, not approved, or the findings left open (open findings never fail the run; a result that cannot be written does)"
+    run: |
+      node "$FACTORY_TOOLS/security-review.mjs" settle "{{run.dir}}" || { echo "security review: the result could not be written — the run stops here, the work is kept"; exit 1; }

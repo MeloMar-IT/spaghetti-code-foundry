@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isLocalRepoName, localRepoName } from "../auth/local-name.js";
 import { githubNameOf, validGithubName } from "../auth/repo-url.js";
+import type { NextStep } from "../next-step.js";
 import { validWorkspaceId, WORKSPACE_ID_RE } from "../workspaces/list.js";
 
 /**
@@ -10,13 +11,43 @@ import { validWorkspaceId, WORKSPACE_ID_RE } from "../workspaces/list.js";
 
 export const CAMPAIGN_LIMITS = { title: 200, text: 20_000, repos: 200, search: 100, name: 200 } as const;
 export const CAMPAIGN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** A lowercase word. Later parts add states; this part only writes `draft`. */
-export const STATE_RE = /^[a-z][a-z-]{0,39}$/;
+/** A lowercase word (`draft`, `dry_run`). Later parts add states. */
+export const STATE_RE = /^[a-z][a-z_-]{0,39}$/;
 export const DRAFT = "draft";
+export const DRY_RUN = "dry_run";
+/** The number of repositories a dry run files stories in (#1762). */
+export const DRY_RUN_LIMITS = { min: 1, max: 5, default: 2 } as const;
+export const AWAITING_APPROVAL = "awaiting_approval";
+export const RUNNING = "running";
+export const CAP_REACHED = "cap_reached";
+export const FINISHED = "finished";
+/** What an approval may set (#1763): stories open at once, and the spending cap in USD. */
+export const APPROVE_LIMITS = { parallel: { min: 1, max: 20, default: 3 }, capMaxUsd: 1_000_000 } as const;
+/** The create calls one repository gets before a lookup that proves no story exists saves `failed`. */
+export const MAX_TRIES = 3;
+/** How the filing of one repository ended; `pending` is an attempt whose result is not known yet (#1763). */
+export const FILINGS = ["filed", "not_watched", "failed", "pending"] as const;
+export type Filing = (typeof FILINGS)[number];
 
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
-export const CampaignRepoSchema = z.object({ name: z.string().min(1).max(CAMPAIGN_LIMITS.name), repoId: z.string().min(1).max(100) }).strict();
+// The fields after `repoId` are written by a start (#1762); a file saved before it has none of them.
+export const CampaignRepoSchema = z
+  .object({
+    name: z.string().min(1).max(CAMPAIGN_LIMITS.name),
+    repoId: z.string().min(1).max(100),
+    issue: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+    url: z.string().min(1).max(500).optional(),
+    filing: z.enum(FILINGS).optional(),
+    reason: z.string().min(1).max(300).optional(),
+    // written by the sweep (#1763)
+    outcome: z.enum(["done", "failed"]).optional(),
+    tries: z.number().int().min(1).max(MAX_TRIES).optional(),
+    attemptAt: z.iso.datetime().optional(),
+    /** A `failed` filing that a marker lookup found no story for (or that failed before any call): its verdict is final. Without it a failure may hide a story whose answer was lost. */
+    checked: z.literal(true).optional(),
+  })
+  .strict();
 export const CampaignSchema = z
   .object({
     version: z.literal(1),
@@ -28,13 +59,25 @@ export const CampaignSchema = z
     created: z.iso.datetime(),
     state: z.string().regex(STATE_RE),
     repos: z.array(CampaignRepoSchema).max(CAMPAIGN_LIMITS.repos),
+    dryRun: z.number().int().min(DRY_RUN_LIMITS.min).max(DRY_RUN_LIMITS.max).optional(),
+    started: z.iso.datetime().optional(),
+    // written by an approval and the sweep (#1763)
+    parallel: z.number().int().min(APPROVE_LIMITS.parallel.min).max(APPROVE_LIMITS.parallel.max).optional(),
+    capUsd: z.number().positive().max(APPROVE_LIMITS.capMaxUsd).optional(),
+    approvedBy: z.string().min(1).max(200).optional(),
+    approvedAt: z.iso.datetime().optional(),
+    stateSince: z.iso.datetime().optional(),
+    /** The lease of the sweep that files for this campaign: never shown. */
+    sweep: z.object({ by: z.string().min(1).max(100), until: z.iso.datetime() }).strict().optional(),
   })
   .strict();
 
 export type Campaign = z.infer<typeof CampaignSchema>;
 export type CampaignRepo = z.infer<typeof CampaignRepoSchema>;
-export type CampaignSummary = Omit<Campaign, "version" | "text">;
-export type CampaignView = Omit<Campaign, "version">;
+export type CampaignSummary = Omit<Campaign, "version" | "text" | "sweep">;
+/** A repository of a campaign as the API shows it: a filed one adds where its story stands (`state`, `status`, `pullRequest`). */
+export type CampaignRepoView = CampaignRepo & { state?: string; status?: string; pullRequest?: string };
+export type CampaignView = Omit<Campaign, "version" | "repos" | "sweep"> & { repos: CampaignRepoView[]; next?: NextStep };
 
 /** A refused input: answered with 400. */
 export class CampaignInputError extends Error {
@@ -153,12 +196,42 @@ export function parseCampaignBody(body: Record<string, unknown>, mode: "create" 
   return out;
 }
 
+/** Checks the body of a start: only `dryRun`, a whole number from 1 to 5. */
+export function parseStartBody(body: Record<string, unknown>): { dryRun?: number } {
+  for (const k of Object.keys(body)) if (k !== "dryRun") throw new CampaignInputError(`unknown field: ${k.length > 40 || CONTROL_RE.test(k) ? "…" : k}`);
+  const v = body.dryRun;
+  if (v === undefined) return {};
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < DRY_RUN_LIMITS.min || v > DRY_RUN_LIMITS.max) {
+    throw new CampaignInputError(`give dryRun as a whole number from ${DRY_RUN_LIMITS.min} to ${DRY_RUN_LIMITS.max}`);
+  }
+  return { dryRun: v };
+}
+
+/** The repositories a started campaign files in first: the first `dryRun` of them, in the stored order. */
+export function dryRunTargets(c: Campaign): CampaignRepo[] {
+  return c.repos.slice(0, c.dryRun ?? 0);
+}
+
+/** Checks the body of an approval: `parallel` (a whole number 1 to 20, optional) and `capUsd` (above 0, at most 1,000,000, required). */
+export function parseApproveBody(body: Record<string, unknown>): { parallel?: number; capUsd: number } {
+  for (const k of Object.keys(body)) if (k !== "parallel" && k !== "capUsd") throw new CampaignInputError(`unknown field: ${k.length > 40 || CONTROL_RE.test(k) ? "…" : k}`);
+  const { parallel: p, capUsd: cap } = body;
+  const lim = APPROVE_LIMITS.parallel;
+  if (p !== undefined && (typeof p !== "number" || !Number.isSafeInteger(p) || p < lim.min || p > lim.max)) {
+    throw new CampaignInputError(`give parallel as a whole number from ${lim.min} to ${lim.max}`);
+  }
+  if (typeof cap !== "number" || !Number.isFinite(cap) || cap <= 0 || cap > APPROVE_LIMITS.capMaxUsd) {
+    throw new CampaignInputError(`give capUsd as a number above 0 and at most ${APPROVE_LIMITS.capMaxUsd}`);
+  }
+  return { ...(p !== undefined ? { parallel: p } : {}), capUsd: cap };
+}
+
 export function summaryOf(c: Campaign): CampaignSummary {
-  const { version: _v, text: _t, ...rest } = c;
+  const { version: _v, text: _t, sweep: _s, ...rest } = c;
   return rest;
 }
 
 export function viewOf(c: Campaign): CampaignView {
-  const { version: _v, ...rest } = c;
+  const { version: _v, sweep: _s, ...rest } = c;
   return rest;
 }

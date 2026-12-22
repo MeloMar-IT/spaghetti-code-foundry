@@ -215,10 +215,21 @@ or running, so fix it when it is a mistake and leave it when it is on purpose.
   skill_role: reviewer              # optional: give this read-only step compact review checks from the run's skills (coder is the default)
   skills: selected                  # optional: catalog | selected (default) | off; see "Skills" below
   repo_ops: [commit, status]        # optional: repository operations the agent may ask the engine for (clone, fetch, branch, commit, push, pull-request, status)
+  connectors: [jira]                # optional: approved MCP connectors this step may use; the workspace or the watcher must allow them too
 ```
 
 - `on_no_result`: where to go when the agent ends without a result (no result event, or out of time).
   Other failures follow `on_failure`.
+- `connectors`: approved connector ids (from `config.yaml`) this `claude` step may use. A step gets a
+  connector only when it names it **and** its workspace or its watcher allows it; the default is none.
+  Give a unique list of ids, at most 50. An id that is not in the approved list is a load error
+  (`steps.<i>.connectors.<j>: unknown connector "…"`), and the run does not start. An id that is approved
+  but not allowed for the run stops the step with `[connector-unavailable]` before any agent starts.
+  Only `claude` steps may name connectors. Read tools are granted by default; write tools are granted
+  only when the declared tool profile allows `mcp` calls to them. The granted ids are on the step
+  record as `connectors` (and in `skills.grant`). The session loads only the granted connectors; no
+  other MCP server is loaded. A step whose agent cannot hold the grant (Copilot, a stdio connector, a
+  Codex grant of some tools only) is refused before the agent starts; see the user guide.
 - `repo_ops`: the agent may ask the engine for these repository operations; the agent never runs
   them with a credential itself. Give a unique list of names from `clone`, `fetch`, `branch`,
   `commit`, `push`, `pull-request`, `status`. Not on a reviewer step or a step listed in a `parallel` step.
@@ -307,6 +318,15 @@ The output is stdout + stderr (long output is trimmed to the end).
   repo_access: true                 # this step talks to the repository's host (gh, git clone/fetch/pull/push/ls-remote)
   run: git push -q -u origin HEAD
 ```
+
+```yaml
+- id: tag
+  type: shell
+  sign: true                        # commits and tags of this step are signed with the repository's signing key
+  run: git tag -a -m "v1" v1
+```
+
+- `sign: true` is only for shell steps. It cannot be combined with `sandbox: true` and the step cannot be listed in a `parallel` step. The step gets `FACTORY_SIGNING=on` only when it signs; other steps never see the key.
 
 ```yaml
 - id: tests

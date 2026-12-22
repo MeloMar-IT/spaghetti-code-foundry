@@ -290,6 +290,32 @@ describe("Monitor.storyNow", () => {
     expect(m.status.lastActions[0]).toContain("an admin asked for it");
   });
 
+  it("investigates product faults once per normal check, never for a wished story, and a throw does not fail the check (#1803)", async () => {
+    const seen: Date[] = [];
+    const logs: string[] = [];
+    let boom = false;
+    const rep = new Reporter({ config, buildLabel: () => "go", names: () => NAMES, builtinSteps: () => ({}), log: () => {} });
+    const scheduler = new Scheduler({ runsDir: join(gh.tmp, "runs"), config: () => ConfigSchema.parse({}) });
+    const m = new Monitor(WatcherSchema.parse({ id: "mon", source: "monitor", every: "1h" }), {
+      scheduler, watchers: () => [], thresholds: config, log: (l) => logs.push(l), file, reporter: rep, detectors: [{ name: "t", description: "t", run: () => sheet.map((f) => ({ ...f })) }],
+      productFaults: async (now) => {
+        seen.push(now);
+        if (boom) throw new Error("the faults are broken");
+      },
+    });
+    await m.tick(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toBeInstanceOf(Date);
+    // A wished story is a check of its own: no investigation.
+    expect(await m.storyNow(hash("a"), "admin-1")).toMatchObject({ ok: true, made: true });
+    expect(seen).toHaveLength(1);
+    boom = true;
+    await m.tick(true);
+    expect(seen).toHaveLength(2);
+    expect(m.status.lastError).toBeUndefined();
+    expect(logs.some((l) => l.includes("product faults: the faults are broken"))).toBe(true);
+  });
+
   it("real chain: an issue list becomes a dead-chain finding, is saved and reloaded, and its story names the blocker, the reason and the chains", async () => {
     const rec = (number: number, labels: string[], dependsOn: number[] = []) => ({ number, title: `t${number}`, state: "open" as const, labels, createdAt: T0.toISOString(), dependsOn });
     saveIssueList(TARGET, [rec(12, ["claude-factory"], [13]), rec(13, ["claude-factory"], [7]), rec(7, [])], T0, false);

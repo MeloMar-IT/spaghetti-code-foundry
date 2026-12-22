@@ -78,6 +78,7 @@ import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
+import { environmentRoutes } from "./api-environments.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
 import { restartRoutes, type SettingsRestart } from "./api-restart.js";
@@ -95,7 +96,9 @@ import { hasAdmin, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
-import { campaignRoutes } from "./api-campaigns.js";
+import { startCampaignSweep } from "../campaigns/sweep.js";
+import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
+import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
@@ -127,7 +130,9 @@ import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
 import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
+import { replayRoleAudits } from "../auth/roles.js";
 import { userRoutes } from "./api-users.js";
+import { roleRoutes } from "./api-roles.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
@@ -181,6 +186,8 @@ export interface ServerOptions {
   refinementSweepMs?: number;
   /** How often stopped runs that the daily cap of their project stopped are looked at again, in ms (#792; default 300000). */
   projectBudgetSweepMs?: number;
+  /** How often the approved campaigns file their next stories, in ms (#1763; default 60000). */
+  campaignSweepMs?: number;
   /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
   signInSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
@@ -282,7 +289,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, campaignRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -661,6 +668,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let helpSweep: () => void = () => {};
   let auditSweep: () => void = () => {};
   let stopProjectSweep: () => void = () => {};
+  let stopCampaignSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
   let stopCopilotRecovery: () => void = () => {};
@@ -705,6 +713,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
     // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
     stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink, off: retired }, opts.projectBudgetSweepMs);
+    // Approved campaigns file their next stories within their limits (#1763); nothing runs on a retired or import-paused install.
+    stopCampaignSweep = startCampaignSweep(campaignSweepDeps(ctx, () => retired() || importWaits(), sink), opts.campaignSweepMs).stop;
     // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
     stopSignInSweep = startSignInSweep(
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
@@ -722,6 +732,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
+    replayRoleAudits(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
@@ -794,6 +805,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // GET /api/session is the one call that ignores `as`; every other call with `as` passes the view checks below
     const plain = as === undefined || (seg.length === 1 && seg[0] === "session");
     if (!call && plain && (await authRoutes(ctx, req, res, seg, method))) return;
+    // a product's signed alert (#1799): no session, the signature is the check
+    if (!call && plain && (await productSignalRoute(ctx, req, res, seg, method))) return;
     const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";
@@ -1174,6 +1187,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(sweepTimer);
       clearInterval(refinementTimer);
       stopProjectSweep();
+      stopCampaignSweep();
       stopSignInSweep();
       stopDependencySweep();
       stopCopilotRecovery();

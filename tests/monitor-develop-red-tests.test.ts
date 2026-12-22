@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { StepRecord } from "../src/engine/state.js";
-import { failingTestKey, redVisitKeys, storiesAlike, summaryTestKeys, type StoryTests } from "../src/monitor/develop-red-tests.js";
+import type { RunSummary, StepRecord } from "../src/engine/state.js";
+import { failingTestKey, firstOwnFix, redVisitKeys, storiesAlike, summaryTestKeys, type StoryTests } from "../src/monitor/develop-red-tests.js";
 
 const header = (from = "the test log", n = 1) => `| The failing tests (from ${from}), ${n} in all:`;
 const keys = (output: string) => [...(summaryTestKeys(output) ?? [])];
@@ -68,5 +68,74 @@ describe("storiesAlike", () => {
     [[unknown, unknown], 2],
   ])("counts %#", (stories, count) => {
     expect(storiesAlike(new Map(stories.map((s, i) => [String(i), s])))).toBe(count);
+  });
+});
+
+describe("firstOwnFix", () => {
+  const NOW = Date.parse("2026-12-21T12:00:00Z");
+  const flowDef = { defaults: { timeout_sec: 600 }, steps: [] };
+  const runOf = (output: string | undefined, over: Record<string, unknown> = {}, next: Record<string, unknown> = {}): RunSummary =>
+    // a minimal run record: only the fields firstOwnFix reads
+    ({ status: "running", flowDef, history: [{ id: "test_develop", ok: false }, ...(output === undefined ? [] : [{ id: "red_develop", output, ...next }])], ...over }) as unknown as RunSummary;
+  const at = NOW - 60_000;
+  const FIX = "fix attempt 1 of 2, on feature/6-x";
+
+  it("is true for a named or unnamed summary followed by the first-fix line, while the run goes on", () => {
+    expect(firstOwnFix(runOf(`| The failing tests (from the test log), 1 in all:\n|   - a.test.ts > t: x\ngave up develop\n${FIX}\n`), 0, at, NOW)).toBe(true);
+    expect(firstOwnFix(runOf(`| No failing test could be named\r\n${FIX}\r\n`), 0, at, NOW)).toBe(true);
+    expect(firstOwnFix(runOf(FIX, { status: "failed", reason: "interrupted: the server stopped" }), 0, at, NOW)).toBe(true);
+  });
+
+  it("is false for the second fix, a stop and a test again", () => {
+    expect(firstOwnFix(runOf("fix attempt 2 of 2, on x"), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(runOf("stopped after 2 fix attempts"), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(runOf("RETEST\ntest again 1 of 2"), 0, at, NOW)).toBe(false);
+  });
+
+  it("is false when the marker is inside the summary or after a Unicode line separator", () => {
+    expect(firstOwnFix(runOf(`| ${FIX}`), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(runOf(`x\u2028${FIX}`), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(runOf(`x\u2029${FIX}`), 0, at, NOW)).toBe(false);
+  });
+
+  it("is false without a top-level red_develop record right after", () => {
+    expect(firstOwnFix(runOf(undefined), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(runOf(FIX, {}, { parent: "p" }), 0, at, NOW)).toBe(false);
+  });
+
+  it("is false once the story's fix has been tested again", () => {
+    const retested = (...after: StepRecord[]): RunSummary =>
+      ({ status: "running", flowDef, history: [{ id: "test_develop", ok: false }, { id: "red_develop", output: FIX }, { id: "fix_develop" }, { id: "commit_develop_fix" }, ...after] }) as unknown as RunSummary;
+    expect(firstOwnFix(retested(), 0, at, NOW)).toBe(true); // the fix is pending, no retest yet
+    expect(firstOwnFix(retested({ id: "test_develop", ok: false }), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(retested({ id: "test_develop", ok: true }), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(retested({ id: "test_develop", ok: false, parent: "x" }), 0, at, NOW)).toBe(true);
+  });
+
+  it("is false for an ended run, a run past its timeouts and a flow without timeouts", () => {
+    for (const status of ["failed", "cancelled", "succeeded"]) expect(firstOwnFix(runOf(FIX, { status }), 0, at, NOW)).toBe(false);
+    expect(firstOwnFix(runOf(FIX, { status: "failed", reason: "step failed" }), 0, at, NOW)).toBe(false);
+    // 6 steps of 600 s (fix, commit, merge, wait, conflicts, test) plus the margin of 10 minutes
+    expect(firstOwnFix(runOf(FIX), 0, NOW - 69 * 60_000, NOW)).toBe(true);
+    expect(firstOwnFix(runOf(FIX), 0, NOW - 71 * 60_000, NOW)).toBe(false);
+    expect(firstOwnFix(runOf(FIX, { flowDef: { steps: [] } }), 0, at, NOW)).toBe(false);
+  });
+
+  it("keeps waiting through the merge turn of develop (lock contention) and counts from a resume", () => {
+    const long = { defaults: { timeout_sec: 600 }, steps: [{ id: "wait_develop", timeout_sec: 28_800 }] };
+    const HOUR = 3_600_000;
+    // red ended 8 hours ago: far past the limits of the fix steps alone (50 minutes), but the run waits for the lock (limit 8 hours)
+    expect(firstOwnFix(runOf(FIX, { flowDef: long }), 0, NOW - 8 * HOUR, NOW)).toBe(true);
+    expect(firstOwnFix(runOf(FIX, { flowDef: long, stepStartedAt: new Date(NOW - 2 * HOUR).toISOString() }), 0, NOW - 30 * HOUR, NOW)).toBe(true);
+    // far past every limit, with no sign of life
+    expect(firstOwnFix(runOf(FIX, { flowDef: long }), 0, NOW - 30 * HOUR, NOW)).toBe(false);
+    // a restart: the time of the downtime does not count, the window starts at the resume
+    const resumed = { flowDef: long, status: "failed", reason: "interrupted: the server stopped", resumeLog: [{ at: new Date(NOW - 5 * 60_000).toISOString(), from: "wait_develop" }] };
+    expect(firstOwnFix(runOf(FIX, resumed), 0, NOW - 30 * HOUR, NOW)).toBe(true);
+    // interrupted, not resumed yet: recovery removed stepStartedAt and saved the last write of the run as finishedAt
+    const waiting = { flowDef: long, status: "failed", reason: "interrupted: the server stopped" };
+    expect(firstOwnFix(runOf(FIX, { ...waiting, finishedAt: new Date(NOW - HOUR).toISOString() }), 0, NOW - 20 * HOUR, NOW)).toBe(true);
+    expect(firstOwnFix(runOf(FIX, { ...waiting, finishedAt: new Date(NOW - 30 * HOUR).toISOString() }), 0, NOW - 31 * HOUR, NOW)).toBe(false);
+    expect(firstOwnFix(runOf(FIX, { ...resumed, resumeLog: [{ at: new Date(NOW - 30 * HOUR).toISOString(), from: "wait_develop" }] }), 0, NOW - 31 * HOUR, NOW)).toBe(false);
   });
 });
