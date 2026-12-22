@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.5`):
+The public names are (plugin API `0.6`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.5"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.6"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -42,13 +42,18 @@ The public names are (plugin API `0.5`):
 | `PluginApi` | type | The object `register(api)` gets |
 | `UsageEvent`, `UsageHandler` | types | A usage event, and the function `api.onUsage` takes |
 | `WorkSource`, `WorkItem`, `WorkComment` | types | A work source a plugin supplies, and the items and comments it returns (see [Work sources](#work-sources)) |
+| `workSourceContract(make, options?)` | function | The contract tests of a work source, as cases for your test runner (see [Contract tests](#contract-tests)) |
+| `ContractCase` | type | One case of the contract: `name` and `run()` |
+| `WorkSourceContractSubject` | type | What `make()` returns for the contract tests |
+| `ContractFailure` | class | The error a contract case fails with; its message says which rule is broken |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
 `api.workspaces(store)` (see [Workspaces](#workspaces)) and `api.check(point, fn)` (see
 [Checks before a run or a step](#checks-before-a-run-or-a-step)). Version `0.4` added
 `api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
-`api.workSource(source)` (see [Work sources](#work-sources)).
+`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added the contract tests
+for work sources (see [Contract tests](#contract-tests)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -72,12 +77,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.5") throw new Error("needs plugin API 0.5");
+  if (api.version !== "0.6") throw new Error("needs plugin API 0.6");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.5"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.6"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -146,7 +151,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.5"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.6"` in this release.
 
 ## Usage events
 
@@ -386,6 +391,72 @@ The source has seven functions. Each may return a value or a promise.
   items. A watcher that uses a plugin source will not run flows that read the item with the story tool,
   and comments from a plugin source cannot approve or overrule a run. Branches, pull requests, merges and
   CI stay with the repository.
+
+### Contract tests
+
+`workSourceContract(make, options?)` turns the contract above into test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework, so you run it with the runner you already use.
+Run it against your own source before you install the plugin. Each case is `{ name, run() }`; `run()`
+returns a promise that rejects when the source breaks a rule.
+
+```ts
+// tracker.contract.test.ts (vitest)
+import { describe, it } from "vitest";
+import { workSourceContract } from "@melomar-it/scf-core";
+import { createTracker } from "./tracker.js";
+
+describe("tracker work source", () => {
+  for (const c of workSourceContract(async () => {
+    // A fresh fixture for every case. Use a test server or a disposable project, never real work.
+    const tracker = await createTracker({ fixture: "contract" });
+    return {
+      source: tracker.source,                       // the source under test (name "tracker")
+      open: { id: 1, status: "ready" },             // open, with this status; at most 1000 items have it
+      missing: 9999,                                // an id with no item
+      closed: 2,                                    // a closed item
+      // unusedStatus: "scf-contract-none",         // optional: a status no item has (default shown)
+      // addedStatus: "scf-contract-added",         // optional: a status the open item does not have yet
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+- **`make()`** builds the subject. It runs again for every case, so each case starts from the same
+  fixture. It may return a value or a promise. It must answer an object with `source`, `open`
+  (`id` and `status`), `missing` and `closed`. The four ids differ from each other, and the
+  statuses (`open.status`, `unusedStatus`, `addedStatus`) differ from each other.
+- **Options.** `timeoutMs` is the deadline of one whole case, the making of the subject included: a
+  whole number from 1 to 30000, default 4000. A bad option throws a `TypeError` at once.
+- **Cases.** The cases run in this order:
+
+  1. has a valid name and all seven functions
+  2. lists open items with a status
+  3. lists nothing for a status no item has
+  4. reads an item with its comments
+  5. answers null for an item that is not there
+  6. tells that an open item is not closed
+  7. posts a comment and answers its id
+  8. edits the comment it posted
+  9. adds and removes a status
+  10. tells that a closed item is closed
+  11. shows a posted and edited comment on the next read
+  12. shows an added status, and not after removing it
+
+- **The fixture changes.** Cases 7 to 9 and 11 to 12 post comments and add and remove a status on the
+  open item. Point them at a disposable fixture only.
+- **Failures.** A broken rule rejects with `ContractFailure`. Its message names the source, the call and
+  the rule, for example `work source "tracker": read(1) answered an item that is not valid: title: ...`.
+  Text from your source is cut to 300 characters, and control characters are shown as spaces. A call
+  that does not answer within the case deadline fails with `did not answer within 4 s`.
+- **Passing answers.** The checks are the rules of this section: item and comment shapes, the
+  `open` and `closed` states, `null` for a missing item, `true` or `false` from `isClosed`, and
+  that a comment or status you change is shown by the next `read` or `listOpen`.
+
+The Foundry's own tests run the same twelve cases against the built-in GitHub work source and against a
+test fake, so a source that passes them meets the same rules as the built-in one. Later contract parts add suites for other
+plugin kinds in the same style.
 
 ## Semantic versioning
 
