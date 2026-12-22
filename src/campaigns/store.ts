@@ -15,6 +15,7 @@ import {
   MAX_TRIES,
   RUNNING,
   type Campaign,
+  type CampaignNote,
   type CampaignRepo,
 } from "./model.js";
 
@@ -111,9 +112,30 @@ export type NewCampaign = Pick<Campaign, "title" | "text" | "owner" | "workspace
 export type CampaignChange = Partial<Pick<Campaign, "title" | "text">>;
 export type Refused = { ok: false; why: "missing" | "not-draft" };
 
+const jsonOf = (c: Campaign): string => JSON.stringify(c, null, 2) + "\n";
+
+/** Drops the oldest notes (the first stored on equal times) until the file fits `MAX_CAMPAIGN_BYTES`, or none is left (#1765). */
+function fitNotes(c: Campaign): Campaign {
+  let cur = c;
+  while (Buffer.byteLength(jsonOf(cur)) > MAX_CAMPAIGN_BYTES) {
+    let oldest = -1;
+    cur.repos.forEach((r, i) => {
+      if (r.note !== undefined && (oldest < 0 || r.note.at < (cur.repos[oldest]?.note?.at ?? ""))) oldest = i;
+    });
+    if (oldest < 0) break;
+    const drop = oldest;
+    cur = { ...cur, repos: cur.repos.map((r, i) => (i === drop ? (({ note: _n, ...rest }) => rest)(r) : r)) };
+  }
+  return cur;
+}
+
+/** Every write goes here: a file that would pass `MAX_CAMPAIGN_BYTES` (and then `readCampaign` would drop it) loses notes, else it is not written. */
 function write(c: Campaign): void {
+  const fitted = fitNotes(c);
+  const text = jsonOf(fitted);
+  if (Buffer.byteLength(text) > MAX_CAMPAIGN_BYTES) throw new StoreError("cannot-write", FOLDER, "failed (too large)");
   try {
-    writeAtomic(fileOf(c.id), JSON.stringify(c, null, 2) + "\n");
+    writeAtomic(fileOf(c.id), text);
   } catch (e) {
     throw fail("cannot-write", e);
   }
@@ -267,11 +289,11 @@ export function moveCampaign(id: string, from: string, to: string, o: Options & 
   return mutate(id, o, (c) => (c.state === from ? { ...c, state: to, stateSince: stamp(o.now ?? new Date()) } : undefined));
 }
 
-/** Saves how a filed story ended, once: a saved outcome is never changed. */
-export function recordOutcome(id: string, repoId: string, outcome: "done" | "failed", o: Options = {}): void {
+/** Saves how a filed story ended, once: a saved outcome is never changed. A `note` (#1765) is saved in the same write. */
+export function recordOutcome(id: string, repoId: string, outcome: "done" | "failed", o: Options & { note?: CampaignNote } = {}): void {
   mutate(id, o, (c) => {
     const have = c.repos.find((r) => r.repoId === repoId);
-    return have && have.filing === "filed" && have.outcome === undefined ? setRepo(c, repoId, (r) => ({ ...r, outcome })) : undefined;
+    return have && have.filing === "filed" && have.outcome === undefined ? setRepo(c, repoId, (r) => ({ ...r, outcome, ...(o.note ? { note: o.note } : {}) })) : undefined;
   });
 }
 

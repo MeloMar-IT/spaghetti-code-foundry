@@ -22,8 +22,9 @@ export const REASON_MAX = 200;
 
 export const campaignMarker = (id: string): string => `<!-- claude-factory campaign=${id} -->`;
 
-/** The text of the story: the campaign's text, then the marker on the last line. */
-export const bodyOf = (c: Pick<Campaign, "id" | "text">): string => `${c.text}\n\n${campaignMarker(c.id)}`;
+/** The text of the story: the campaign's text, then (when given) the section of what earlier repositories learned (#1765), then the marker on the last line. */
+export const bodyOf = (c: Pick<Campaign, "id" | "text">, learned = ""): string =>
+  learned ? `${c.text}\n\n${learned}\n\n${campaignMarker(c.id)}` : `${c.text}\n\n${campaignMarker(c.id)}`;
 
 /** The issue whose last non-empty line is the marker (not a pull request); the lowest number when there are several. */
 export function issueWithCampaignMarker<T extends { number: number; body?: string | null; pull_request?: unknown }>(issues: readonly T[], id: string): T | undefined {

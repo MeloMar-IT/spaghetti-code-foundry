@@ -13,8 +13,10 @@ import {
   RUNNING,
   dryRunTargets,
   type Campaign,
+  type CampaignNote,
   type CampaignRepo,
 } from "./model.js";
+import { learnedSection, pickNotes, type NoteResult } from "./notes.js";
 import { beginAttempt, claimLease, endFiling, keepAttempt, markChecked, markCreating, moveCampaign, readCampaign, recordFiling, recordOutcome, releaseAttempt } from "./store.js";
 
 /**
@@ -29,7 +31,7 @@ export const CAMPAIGN_SWEEP_MS = 60_000;
 const READY_MS = 10_000;
 
 /** Where each repository's story stands, by `repoId`. */
-export type SweepProgress = Map<string, { state: string }>;
+export type SweepProgress = Map<string, { state: string; runId?: string }>;
 export type RepoEnd = "unfiled" | "open" | "ended";
 
 /**
@@ -106,6 +108,8 @@ export interface CampaignSweepDeps {
   /** Read fresh for each attempt, so a turned-off watcher is seen. */
   filing: () => Omit<FilingDeps, "record">;
   log: (m: string) => void;
+  /** The note of the newest run of a finished story (#1765). May throw: then the outcome is saved with no note, and a diagnostic is logged. */
+  noteOf?: (runId: string, r: CampaignRepo) => NoteResult;
   /** Resolves when the run index is ready (waited for at most 10 s). */
   ready?: () => Promise<void>;
   now?: () => Date;
@@ -209,7 +213,9 @@ export async function fileNew(c: Campaign, r: CampaignRepo, x: Pass): Promise<At
       // The lease is checked right here, under the lock. The gap between this check and the create call below is accepted: a sweep that
       // lost its lease in it can still create one story. The marker in the body repairs that: every pass reconciles first.
       if (markCreating(c.id, r.repoId, x.token, x.now()) === undefined) return lostLease();
-      const made = await store.create({ title: c.title, body: bodyOf(c), labels: [label] }, f.timeoutMs, guard);
+      // what the campaign's other repositories learned, only from those the owner still owns (#1765)
+      const learned = learnedSection(pickNotes(c, r.repoId, (o) => f.stillOwned(c.owner, o)));
+      const made = await store.create({ title: c.title, body: bodyOf(c, learned), labels: [label] }, f.timeoutMs, guard);
       // a known story is always recorded, also after a stop or a lost lease
       recordFiling(c.id, r.repoId, { filing: "filed", issue: made.number, url: issueUrl(r.name, made.number, made.html_url) });
       return { kind: "filed", issue: made.number };
@@ -221,13 +227,29 @@ export async function fileNew(c: Campaign, r: CampaignRepo, x: Pass): Promise<At
 
 // ---- One pass --------------------------------------------------------------------------------------------------------------------
 
+/** The note of a finished story, once. None without a report; an unreadable run or credential store (or a throwing `noteOf`) logs a reason code only. */
+function noteFor(r: CampaignRepo, runId: string | undefined, x: Pass): CampaignNote | undefined {
+  if (!x.d.noteOf || runId === undefined) return undefined;
+  let res: NoteResult;
+  try {
+    res = x.d.noteOf(runId, r);
+  } catch {
+    res = { none: "unreadable" };
+  }
+  if ("text" in res) return { text: res.text, at: x.now().toISOString() };
+  if (res.none === "unreadable") x.d.log("! campaigns: a story's note could not be read");
+  return undefined;
+}
+
 /** The end of every filed story that the progress knows is saved once on the repository, so a later pass does not need it. */
-function saveOutcomes(c: Campaign, progress: SweepProgress): Campaign {
+function saveOutcomes(c: Campaign, progress: SweepProgress, x: Pass): Campaign {
   let any = false;
   for (const r of c.repos) {
-    const s = progress.get(r.repoId)?.state;
+    const p = progress.get(r.repoId);
+    const s = p?.state;
     if (r.filing === "filed" && r.outcome === undefined && (s === "done" || s === "failed")) {
-      recordOutcome(c.id, r.repoId, s);
+      const note = noteFor(r, p?.runId, x);
+      recordOutcome(c.id, r.repoId, s, note ? { note } : {});
       any = true;
     }
   }
@@ -318,14 +340,14 @@ async function sweepOne(c0: Campaign, x: Pass): Promise<{ moved: number; filed: 
     const fresh = readCampaign(c0.id) ?? c0;
     if (fresh.state !== DRY_RUN) return out;
     const progress = x.d.progress(fresh);
-    const c = saveOutcomes(fresh, progress);
+    const c = saveOutcomes(fresh, progress, x);
     const d = decideCampaign(c, progress, undefined);
     if (d.state !== c.state && moveCampaign(c.id, c.state, d.state, { now: x.now() })) out.moved++;
     return out;
   }
   if (c0.state !== RUNNING && c0.state !== CAP_REACHED) return out;
   if (!claimLease(c0.id, x.token, x.now())) return out;
-  let c = saveOutcomes(c0, x.d.progress(c0));
+  let c = saveOutcomes(c0, x.d.progress(c0), x);
   if (!(await reconcile(c, x))) return out;
   // each round files one story, or ends the pass: at most one round per repository, and one more to see the end
   for (let round = 0; round <= c0.repos.length; round++) {
@@ -336,7 +358,7 @@ async function sweepOne(c0: Campaign, x: Pass): Promise<{ moved: number; filed: 
     if (c.repos.some(unsettled)) return out;
     if (!claimLease(c.id, x.token, x.now())) return out;
     const progress = x.d.progress(c);
-    c = saveOutcomes(c, progress);
+    c = saveOutcomes(c, progress, x);
     const d = decideCampaign(c, progress, spendOf(c, x));
     if (d.state !== c.state) {
       const moved = moveCampaign(c.id, c.state, d.state, { now: x.now() });
