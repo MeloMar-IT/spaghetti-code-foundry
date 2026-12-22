@@ -1513,6 +1513,7 @@ const STORY_DEVELOP = {};
   // approved. Code that changes after that (see RISKY_RECHECK below) is checked again before it is committed or pushed. The
   // step that asked for the recheck wrote where to go back to (risky-return); a first approval goes on to docs.
   const RISKY_APPROVAL = 'node "$FACTORY_TOOLS/risky-approval.mjs"';
+  const RF = 'node "$FACTORY_TOOLS/risky-findings.mjs"';
   const RISKY_RETURNS = ["final_guard", "merge_develop", "push_back"];
   const riskyApprove = {
     id: "risky_approve", on_failure: "fail",
@@ -1619,6 +1620,11 @@ const STORY_DEVELOP = {};
         "- If you cannot tell, repeat F<n> with [question] after its tags, and the question. It stays [high] and blocks like any",
         "  [high] [changed] finding.",
         "{{steps.address_reliability.output}}",
+        "",
+        "The owner's answers to your questions about repeated findings (empty when nobody was asked). `A — fix it` means the finding is",
+        "real: repeat it until it is fixed, without [reason wrong] or [question]. `B — keep it` means the owner decided to keep the code",
+        "as it is: leave that finding out. `/defaults` means A. These answers hold in every later round:",
+        "{{steps.reliability_reread.output}}",
       ]),
       "",
       RELIABILITY_CHECKS,
@@ -1667,7 +1673,50 @@ const STORY_DEVELOP = {};
         routes: [{ if: "^NEXT: fix_chain\\s*$", goto: "fix_chain" }],
         on_success: "address_reliability",
       },
-      reliabilityReviewStep("reliability_review", { checkId: "risky_check", blocked: "risky_round", approved: "risky_approve" }),
+      reliabilityReviewStep("reliability_review", { checkId: "risky_check", blocked: "reliability_question", approved: "risky_approve" }),
+      // A blocking finding the coder disputed and the review repeated is asked on the issue (#1810); the run stops until the owner
+      // replies (or /defaults). Nothing to ask: on to risky_round, which counts the fix round. The question is written before it is posted,
+      // the post is looked up by its own marker line first, and the "asked" record comes after the post: a retry posts at most once.
+      {
+        id: "reliability_question",
+        type: "shell",
+        repo_access: true,
+        jump_only: true,
+        max_visits: 6,
+        description: "A blocking finding the coder disputed and the review repeated: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round",
+        resume_from: "reliability_reread",
+        run: [
+          'out=$(' + RF + ' gate "{{run.dir}}"); code=$?',
+          'if [ "$code" -ne 0 ]; then printf \'%s\\n\' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi',
+          'if ! printf \'%s\\n\' "$out" | grep -q \'^QUESTION: ask \'; then printf \'%s\\n\' "$out"; echo "NEXT: risky_round"; exit 0; fi',
+          'view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }',
+          'printf \'%s\' "$view" | ' + RF + ' posted "{{run.dir}}"; pc=$?',
+          'body=$( { echo "$FACTORY_FIRST_QUESTIONS"; echo',
+          '  ' + RF + ' comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }',
+          'case "$pc" in',
+          '  0) ;; # already on the issue: not posted again',
+          '  1) printf \'%s\\n\' "$body" | node "$FACTORY_TOOLS/story" comment >/dev/null || { echo "reliability question: the comment could not be posted"; exit 1; } ;;',
+          '  *) echo "reliability question: it could not be checked whether the question is on the issue — nothing was posted"; exit 1 ;;',
+          "esac",
+          RF + ' asked "{{run.dir}}" || { echo "reliability question: the question was posted but could not be recorded — the run stops here, a retry does not post it again"; exit 1; }',
+          'printf \'%s\\n\' "$body"',
+        ].join("\n"),
+        routes: [{ if: "^NEXT: risky_round\\s*$", goto: "risky_round" }],
+        on_success: "stop",
+      },
+      // The owner answered (or /defaults): the answers are kept in the run and go to the review and to the coder.
+      {
+        id: "reliability_reread",
+        type: "shell",
+        repo_access: true,
+        jump_only: true,
+        description: "Read the owner's answer to the reliability question on the issue and keep it for the review and the coder",
+        run: [
+          'view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — the question stays open"; exit 1; }',
+          'printf \'%s\' "$view" | ' + RF + ' reread "{{run.dir}}" || { echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }',
+        ].join("\n"),
+        on_success: "reliability_review",
+      },
       {
         id: "fix_chain",
         type: "claude",
@@ -1710,6 +1759,10 @@ const STORY_DEVELOP = {};
           "",
           "The review:",
           "{{steps.reliability_review.output}}",
+          "",
+          "The owner's answers about findings you disagreed with (empty when nobody was asked). `A — fix it` (and `/defaults`) means fix",
+          "the finding: do not write a DISAGREE line for it again. `B — keep it` means the owner keeps the code as it is: leave it alone.",
+          "{{steps.reliability_reread.output}}",
         ].join("\n"),
         on_success: "run_tests_3",
       },
@@ -2311,7 +2364,7 @@ const STORY_DEVELOP = {};
       "                                       └─ otherwise → code straight away",
       "  → Sonnet codes → guard → tests ⟲ fix → 2 × (review → fix → tests)",
       "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
-      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
+      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)",
       "  → docs → guard",
       "  → commit \"Resolve #N\" → push → open/update the factory PR → report on the issue",
     ],
@@ -2433,7 +2486,7 @@ const STORY_DEVELOP = {};
       "  → review 1 → Claude fixes → tests ⟲ fix (max 3)",
       "  → review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)",
       "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
-      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
+      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)",
       "  (Claude codes and Codex reviews unless roles.coder / roles.reviewer say otherwise)",
       "  → docs → guard (+ docs updated) → commit \"Resolve #N\" → push → report on the issue",
       "implement times out again after the retries → the planner splits it (split gate) or asks",
@@ -2971,11 +3024,12 @@ const STORY_DEVELOP = {};
       '[ -n "$areas" ] || areas="*"',
       'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" $(printf \'%s\' "$areas" | tr \',\' \' \') --wait-sec 0); code=$?',
       'printf \'%s\\n\' "$out"',
-      '[ "$code" = 0 ] && exit 0',
+      // A run that stopped with a reliability question (#1810) lost its area locks: after the claim it goes on to the reread.
+      'if [ "$code" = 0 ]; then [ -f "{{run.dir}}/reliability-asked" ] && echo "RESUME: reliability_reread"; exit 0; fi',
       'printf \'%s\\n\' "$out" | grep -q "^TIMEOUT:" && { echo "WAIT_AREA"; exit 0; }',
       'exit "$code"',
     ].join("\n"),
-    routes: [{ if: "^WAIT_AREA\\s*$", goto: "wait_for_area" }],
+    routes: [{ if: "^WAIT_AREA\\s*$", goto: "wait_for_area" }, { if: "^RESUME: reliability_reread\\s*$", goto: "reliability_reread" }],
     on_success: "implement",
   };
   const waitForArea = {
@@ -3767,6 +3821,8 @@ const STORY_DEVELOP = {};
     byId("baseline_failed"),
   ];
   // push_develop is followed by the report; the plan steps by risk_gate etc. (their jumps are explicit)
+  // The area locks are gone after a stop: a reliability question resumes by taking the areas back (claim_areas goes on to the reread).
+  gitflowSteps.find((x) => x.id === "reliability_question").resume_from = "claim_areas";
   gitflowSteps.find((x) => x.id === "risk_gate").on_success = "close_parts";
   gitflowSteps.find((x) => x.id === "approve_plan").on_success = "close_parts";
   for (const id of ["plan", "revise_plan"]) gitflowSteps.find((x) => x.id === id).max_budget_usd = 8;
@@ -3818,7 +3874,7 @@ const STORY_DEVELOP = {};
       "  → lock the plan's code areas (runs on other areas code at the same time)",
       "  → Sonnet codes → tests ⟲ fix → 2 × review",
       "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
-      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
+      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)",
       "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
       "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue",

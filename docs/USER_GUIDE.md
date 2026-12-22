@@ -8207,8 +8207,12 @@ the code reviews and before `docs`. Where it goes next:
   it, and the ledger shows the reason under "THE CODER DISAGREES WITH". If the reason is right, the review leaves the
   finding out and it no longer blocks. If the review thinks the reason is wrong, it repeats the finding with
   `[reason wrong]`; if it cannot tell, it repeats it with `[question]`. Both stay `[high]` and block. A finding the coder
-  neither fixes nor answers this way is reported again, as before. Nothing asks the owner yet: a disagreement that
-  keeps repeating still fails the run at `risky_round`.
+  neither fixes nor answers this way is reported again, as before.
+- A `[high]` finding that the coder disagreed with and the review repeats is asked of the owner, once. All such questions of
+  one review come in one comment on the issue, each with the fix and keep options and a recommendation. The run then stops
+  (status `stopped`, with the needs-info label). A reply on the issue, or `/defaults` (which takes the recommendation),
+  resumes it, and the answer goes to the next review and to the coder. A `[reason wrong]` after only one disagreement goes
+  to `risky_round` as before, without a question.
 - Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
   finding, and a `[high]` one in untouched code, never blocks.
 - When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
