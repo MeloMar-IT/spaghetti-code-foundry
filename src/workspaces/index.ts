@@ -24,6 +24,20 @@ export function currentWorkspaces(): readonly Workspace[] {
   }
 }
 
+/**
+ * The connector ids a workspace allows (#1739), read from the configuration the run was given, not from the default one:
+ * a plugin that supplies the list still wins, as everywhere else. [] for an unknown or missing workspace; never throws.
+ */
+export function workspaceConnectors(workspaceId: string | undefined, config: { workspaces: readonly Workspace[] }): string[] {
+  try {
+    const supplied = suppliedWorkspaces();
+    const list = supplied ? (supplied.ok ? supplied.list : []) : config.workspaces;
+    return [...(list.find((w) => w.id === workspaceId)?.connectors ?? [])];
+  } catch {
+    return [];
+  }
+}
+
 /** Every workspace that lists the account, in list order; ["default"] when none does. */
 export function workspacesOf(userId: string): string[] {
   try {

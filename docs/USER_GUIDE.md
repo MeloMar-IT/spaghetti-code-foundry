@@ -8436,7 +8436,23 @@ A config without `connectors` loads as before: the list is empty.
 
 To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
 
-Nothing is connected yet. No run uses a connector, so approving one does not change any run.
+Nothing is connected yet. No MCP server is started, so a granted connector gives a step no access yet; approving one does not change any run.
+
+#### Who may use a connector (#1739)
+
+Approving a connector is not enough. A connector reaches a step only when three things agree. The default is none.
+
+- **The step names it.** A `claude` step lists the ids in `connectors: [jira]` (see [Flow format](FLOW_AUTHORING.md)).
+- **The workspace or the watcher allows it.** `workspaces` in `config.yaml` take `connectors: [jira]`, and a watcher takes the same key. Either one is enough: a connector listed by the workspace or by the watcher that started the run is allowed.
+- **It is approved.** The id must be in the list above.
+
+What happens when it does not fit:
+
+- **An unknown id** in a flow is a load error. The run does not start, and a sub-flow step fails when its flow loads. `scf validate` does not check connector ids yet, so a flow can pass `validate` and still fail to start.
+- **An approved id that is not allowed** stops the step before any agent starts, with `[connector-unavailable]` in the reason and the log. The whole step is refused, not only the one connector.
+- **A write tool** is granted only when the run's declared tool profile allows `mcp` calls to it. Without a declared profile, only read tools are granted and the log says how many were left out.
+
+The granted connectors appear in the step record as `connectors`, and in `skills.grant` when skills are on. The step log has one `connectors: granted …` line. A step that names nothing gets none, and its record shows `connectors: []`.
 
 ### Automatic skills
 
@@ -10306,7 +10322,7 @@ It decides whether a run may go on with a skill. It does not limit what a sessio
 - **Loaded only where it fits.** A skill that needs a shell is loaded only into a step that has one. In a step without it (for example a read-only step) the skill is not loaded and the step is not refused. The log says `· skill tools: <key> not loaded in this step [tool-not-in-step]`.
 - **Policy changed after the lock.** The session is refused with `skill tools: <key> [tool-not-approved]: …`. Allow it under `skills.tools`, or set `skills.tools.missing: degrade`, then resume the run. With `degrade` the skill is left out and the log says `! skill tools: <key> left out [tool-not-approved]`. A skill that depends on it is left out too.
 - **Isolation.** A session stays without your personal Claude setup when a skill was left out. A step with `resume:` starts a new session instead of continuing one that may hold the skill.
-- **What the run records.** The step record has `skills.grant`: the permission mode, the approved tool rules, the sandbox, the capabilities (shell, network, files) with where each came from, `connectors: []`, what was met and what was left out. The log has one line with the same counts.
+- **What the run records.** The step record has `skills.grant`: the permission mode, the approved tool rules, the sandbox, the capabilities (shell, network, files) with where each came from, the connectors granted (`connectors`, see [Approved connectors](#approved-connectors); `[]` when none), what was met and what was left out. The log has one line with the same counts.
 - **It is an estimate.** It is built from the step's settings and decides only which skills are loaded. It does not limit the session. The repository's own `.claude/settings.json` can approve more tools than the record lists.
 - **`allowed-tools` in SKILL.md is never granted.** Tools come only from the step's `allowed_tools` and the permission mode.
 - Codex sessions and reviewer steps are not checked this way.
@@ -10519,6 +10535,7 @@ workspaces:
   - it never uses the machine's GitHub login, and it needs a commit identity;
   - `inplace` and `worktree` flows are refused, because they work in the server's own folder.
   - Known gap: a team's agent does not yet get a key from its workspace, so set its agent key in the usual way for now.
+- **`connectors`.** The approved connector ids (up to 50) the steps of a run in this workspace may use, when they name them. Default: none. See [Approved connectors](#approved-connectors) (#1739).
 - **`hosts`.** Each entry is a host name (`api.example.com`), a host name with a port (`api.example.com:8443`) or `*.example.com` for subdomains. Up to 100 entries. IP addresses are refused. Port 443 is used when no port is given.
 - **Limits.** Each limit holds for the workspace only:
   - `max_concurrent`: no new job of the workspace starts while it has that many running. The account limits still apply on top.
@@ -14406,6 +14423,8 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.monthly_budget_usd` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
+| `watchers.*.connectors` | Connectors reach company systems: an admin allows them in config.yaml or the repository-watcher API only (#1739). |
 | `plugin_settings` | The settings of a plugin are drawn from the fields the plugin registers (#787), so there is no fixed control for them. |
 | `usage.prices.*.input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
 | `usage.prices.*.cached_input_per_mtok` | Prices are set in config.yaml by model name; a Settings control is a follow-up. |
