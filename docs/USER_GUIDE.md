@@ -74,6 +74,14 @@ re-read on every action, so a change in the account system applies at once. A bl
 account cannot use the Foundry, and a provider that does not answer stops your session for that call (the page shows that sign-in is not working for now). Passwords,
 links and profile edits of such accounts are changed in the account system only. Such an account has no **Change password** in its account menu.
 
+**Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
+Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
+groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role
+names one workspace or one repository) and the place. Once rows are set and the provider sends `groups`, the
+groups decide your rights, on every visit and every action: a group you leave takes its rights away at once,
+and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
+back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
+
 **Emergency sign-in.** One local admin can still sign in with a password while a provider is active,
 for when the account system is down. The sign-in page then says "Emergency sign-in (local admin)" and
 has no "Forgot password" text. An administrator marks that account on the machine with
@@ -14424,6 +14432,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
 | `metrics_sharing.allowed` | **Ask to share metrics:** Whether each account is asked once to share the numbers-only metrics of its runs and can change it in Account settings; off, nobody is asked, nothing is sent, and the answers given are kept. | `true` | `true` or `false` | at once | Settings |
+
+### Settings: identity
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
 
 ### Lists of records
 

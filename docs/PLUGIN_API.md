@@ -295,7 +295,13 @@ export function register(api) {
 - **`signal`** is an `AbortSignal` that is aborted at the deadline. Stop your work when it fires.
 - **The answer** is `null` (nobody) or an object with exactly these keys: `id` (a UUID; it is lower-cased),
   `name` (1 to 100 characters), `roles` (`"admin"` and/or `"user"`; any other role is refused), and
-  optional `workspace` (a workspace id; an unknown one becomes `default`). No other key is allowed.
+  optional `workspace` (a workspace id; an unknown one becomes `default`), and optional `groups` (a list of
+  up to 200 group names, each 1 to 256 characters, trimmed, without control characters; any other shape is
+  refused as `REASON_BAD`). No other key is allowed.
+  When the admin has set **Identity provider groups** (setting `identity.group_roles`), the groups decide the
+  roles, workspaces and repositories of the person; a person with no matching group gets no access. If the
+  groups give more than 20 grants, the answer is refused as `REASON_GROUPS`. Without such rows, or without
+  `groups` in the answer, `roles` and `workspace` are used as before.
 - **Limits.** `resolve` has 5 seconds. At most 8 calls can be waiting at once; a call beyond that is
   refused without asking. A rejection after the deadline is handled, and nothing is logged twice.
 - **Failure.** A throw, a rejection, a timeout or an invalid answer signs nobody in. The problem is listed

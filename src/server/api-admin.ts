@@ -53,7 +53,7 @@ function fileSnapshot(text: string): Config | undefined {
 }
 
 /** Settings whose change must be in the audit log: without a log that can be written, config.yaml is not changed. */
-const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed"]);
+const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed", "identity.group_roles"]);
 export const AUDIT_REQUIRED_FAILED = "the settings were not saved: the audit log cannot be written; see the server log";
 
 /** How a save of config.yaml is backed up. */
