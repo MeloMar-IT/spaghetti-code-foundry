@@ -74,6 +74,14 @@ re-read on every action, so a change in the account system applies at once. A bl
 account cannot use the Foundry, and a provider that does not answer stops your session for that call (the page shows that sign-in is not working for now). Passwords,
 links and profile edits of such accounts are changed in the account system only. Such an account has no **Change password** in its account menu.
 
+**Groups from the account system.** An administrator can map the groups your provider gives (Entra ID,
+Okta or another) to roles, per workspace or per repository, on the Settings page under **Identity provider
+groups** (setting `identity.group_roles`). Rows give a group, a role (`admin` names no place; any other role
+names one workspace or one repository) and the place. Once rows are set and the provider sends `groups`, the
+groups decide your rights, on every visit and every action: a group you leave takes its rights away at once,
+and a person with no matching group gets no access. Hand-set grants of such an account are kept aside and come
+back when the groups stop deciding. Without rows, the provider's `roles` and `workspace` are used as before.
+
 **Emergency sign-in.** One local admin can still sign in with a password while a provider is active,
 for when the account system is down. The sign-in page then says "Emergency sign-in (local admin)" and
 has no "Forgot password" text. An administrator marks that account on the machine with
@@ -1423,6 +1431,7 @@ A campaign is one change written once, with the repositories it applies to. Ther
 - **Progress:** `GET /api/campaigns/:id` adds to each filed repository `state` (`queued`, `building`, `waiting`, `pull_request`, `done` or `failed`), `status` and, when there is one, `pullRequest` (the link to the pull request of that repository). These come from the stored records and the run; the Foundry makes no call to GitHub for them.
 - **Approve:** `POST /api/campaigns/:id/approve` with `capUsd` (required: a number above 0, at most 1,000,000) and `parallel` (a whole number from 1 to 20, default 3: how many stories may be open at once). Only from `awaiting_approval` (the dry run is finished), `running` or `cap_reached`; the campaign becomes `running` with `approvedBy` and `approvedAt`. Calling it again on a running campaign or one that reached its cap raises the cap or changes `parallel`. Any other field or value answers 400; a draft, a campaign in its dry run or a finished one answers 409; a campaign that is not yours answers 404, but an admin may approve any.
 - **The sweep:** every 60 seconds the server files the rest of each running campaign's stories, one repository at a time, with the owner's GitHub sign-in. It keeps at most `parallel` stories open; a story is open until its run ends. Before each story it reads the campaign again and checks the spend. The spend is the cost of all runs of the campaign's stories, over all days, archived runs included. When it reaches `capUsd`, the campaign becomes `cap_reached` and nothing more is filed until a higher cap is approved. The cap is checked before each story, not during a run: stories already open keep spending, so the total can go above `capUsd` by what they spend, and runs of split parts (new issues) are not counted. If a run folder cannot be read, that minute files nothing and the log says so. A repository whose watcher is no longer the owner's is marked `failed` and the sweep goes on. Only one server process should use a data folder: two servers on the same folder are not covered, and could file twice.
+- **What the repositories learned:** when a story of the campaign finishes, its repository keeps a short note of up to 1,500 characters: the "What was done" text of the run's `implement` step, from a run whose `report` step finished ok. Secrets, tokens, absolute paths, markers, headings and @mentions are removed from it. Stories filed later get a section "What earlier repositories learned" above the hidden marker, with the newest notes of the campaign's other repositories: at most 5 notes and 6,000 characters in all. Only repositories the campaign owner still owns are used, and a note never goes into a repository outside the campaign. A run without a report leaves no note; the outcome is kept either way. `GET /api/campaigns/:id` shows a repository's `note` only while the owner still owns that repository. Campaigns saved before this change have no notes until their stories finish again.
 - **Your turn:** a campaign in `awaiting_approval` or `cap_reached` is an item in Your turn (the status "waiting for you — a campaign"). An admin sees it, and so does its owner under `GET /api/your-turn/mine`, with `campaign` set and no actions; approve it with the endpoint above.
 - **Next step:** `GET /api/campaigns/:id` shows `next` for a campaign in `awaiting_approval` or `cap_reached`: who acts (`You`), why, and where (the approve URL). It shows no amounts. A running or finished campaign has no `next`.
 - **Older versions:** a build from before this part cannot use a campaign that has been started. Rolling back after a start is not supported.
@@ -14436,6 +14445,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | Setting | What it does | Default | Values | Takes effect | Where |
 | --- | --- | --- | --- | --- | --- |
 | `metrics_sharing.allowed` | **Ask to share metrics:** Whether each account is asked once to share the numbers-only metrics of its runs and can change it in Account settings; off, nobody is asked, nothing is sent, and the answers given are kept. | `true` | `true` or `false` | at once | Settings |
+
+### Settings: identity
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `identity.group_roles` | **Identity provider groups:** Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives. | none | list of `group`, `role`, `workspace`, `repo`, at most 200 | at once | Settings |
 
 ### Lists of records
 

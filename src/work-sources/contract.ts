@@ -118,8 +118,9 @@ export function readWorkSource(source: unknown): { source: WorkSource } | { prob
 }
 
 const text =(max: number, min = 0) => z.string().min(min).max(max);
-const label = (max: number) => z.string().min(1).max(max).refine((s) => !CONTROL.test(s));
-const date = z.string().max(40).refine((s) => !Number.isNaN(Date.parse(s)));
+const label = (max: number) => z.string().min(1).max(max).refine((s) => !CONTROL.test(s), "has a control character");
+const date = z.string().max(40).refine((s) => !Number.isNaN(Date.parse(s)), "is not a date");
+export const MAX_COMMENTS = 5000;
 
 const ItemSchema = z.object({
   id: z.number().int().positive().refine((n) => Number.isSafeInteger(n)),
@@ -137,7 +138,7 @@ const CommentSchema = z.object({
   createdAt: date,
   mine: z.boolean(),
 });
-const ReadSchema = z.object({ item: ItemSchema, comments: z.array(CommentSchema).max(5000) });
+const ReadSchema = z.object({ item: ItemSchema, comments: z.array(CommentSchema).max(MAX_COMMENTS) });
 const PostedSchema = z.object({ id: label(100) });
 
 function toItem(d: z.infer<typeof ItemSchema>): WorkItem {
@@ -169,6 +170,27 @@ export function parseWorkComment(value: unknown): WorkComment | undefined {
   } catch {
     return undefined;
   }
+}
+
+function firstProblem(schema: z.ZodType, value: unknown): string | undefined {
+  try {
+    const p = schema.safeParse(value);
+    if (p.success) return undefined;
+    const issue = p.error.issues[0];
+    if (!issue) return "the value is not valid";
+    const path = issue.path.map((k) => String(k)).join(".");
+    return `${path === "" ? "the value" : path}: ${issue.message}`;
+  } catch {
+    return "the value is not valid";
+  }
+}
+/** Why `value` is not a valid item, as "<field>: <reason>"; undefined when it is valid. Never throws. */
+export function workItemProblem(value: unknown): string | undefined {
+  return firstProblem(ItemSchema, value);
+}
+/** Why `value` is not a valid comment, as "<field>: <reason>"; undefined when it is valid. Never throws. */
+export function workCommentProblem(value: unknown): string | undefined {
+  return firstProblem(CommentSchema, value);
 }
 
 // ---- argument checks (TypeError, before the plugin is called) ----
@@ -232,7 +254,7 @@ export function disposeWorkSources(owner: string): void {
   }
 }
 
-function limitText(ms: number): string {
+export function limitText(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
 }
 
