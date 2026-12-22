@@ -48,7 +48,7 @@ export const isBuiltInRole = (name: string): name is "admin" | "user" => name ==
 export const MAX_ROLES = 100;
 export const MAX_GRANTS = 20;
 
-export type RoleErrorCode = "bad-name" | "bad-permissions" | "bad-grant" | "exists" | "built-in" | "in-use" | "not-found" | "admin-account" | "service-account";
+export type RoleErrorCode = "bad-name" | "bad-permissions" | "bad-grant" | "exists" | "built-in" | "in-use" | "not-found" | "admin-account" | "service-account" | "group-account";
 
 /** A problem with what the caller asked for. The message is safe to show. */
 export class RoleError extends Error {
@@ -109,6 +109,11 @@ export function listRoles(): RoleView[] {
   ];
 }
 
+/** True when the role is built in or in roles.json. Throws a StoreError for a roles.json that cannot be used. */
+export function roleExists(name: string): boolean {
+  return listRoles().some((r) => r.name === name);
+}
+
 export type RoleMap = ReadonlyMap<string, ReadonlySet<Permission>>;
 
 /** Every role by name, the built-in ones and the file's. Throws a StoreError for a roles.json that cannot be used. */
@@ -123,7 +128,7 @@ export interface GrantTarget {
   workspace: string;
   repo?: string;
 }
-type Holder = { role: "admin" | "user"; grants?: readonly Grant[] };
+type Holder = { role: "admin" | "user"; grants?: readonly Grant[]; groupAccess?: object };
 
 const ALL: ReadonlySet<Permission> = new Set(PERMISSIONS);
 const BASE: ReadonlySet<Permission> = new Set(BUILT_IN_ROLES.user);
@@ -147,13 +152,14 @@ export function permissionsAt(user: Holder, target: GrantTarget, roles: RoleMap)
   if (forRepo.length) return united(forRepo, roles);
   const forWorkspace = grants.filter((g) => !repoGrant(g) && g.workspace === target.workspace);
   if (forWorkspace.length) return united(forWorkspace, roles);
-  return BASE;
+  // an account whose access comes from groups (#1705) has no built-in fallback: only the grants that match the target count
+  return user.groupAccess ? new Set<Permission>() : BASE;
 }
 
 /** The permissions the account holds somewhere: its built-in role and every granted role. Used for a read of a list (the handler filters). */
 export function permissionsAnywhere(user: Holder, roles: RoleMap): ReadonlySet<Permission> {
   if (user.role === "admin") return ALL;
-  return new Set([...BASE, ...united(user.grants ?? [], roles)]);
+  return new Set([...(user.groupAccess ? [] : BASE), ...united(user.grants ?? [], roles)]);
 }
 
 /**
@@ -171,8 +177,10 @@ export function permissionsEverywhere(user: Holder, workspaces: Iterable<string>
   }
   const sets: ReadonlySet<Permission>[] = [...perPlace.values()].map((gs) => united(gs, roles));
   const granted = new Set(grants.flatMap((g) => (repoGrant(g) ? [] : [g.workspace])));
-  for (const w of workspaces) if (!granted.has(w)) sets.push(BASE);
-  if (!sets.length) return BASE;
+  // A workspace without a workspace grant counts the built-in role, except for a group-managed account: there a repository grant
+  // covers only its own repository, so the other repositories of the workspace give nothing (a list change fails closed, #1705).
+  for (const w of workspaces) if (!granted.has(w)) sets.push(user.groupAccess ? new Set<Permission>() : BASE);
+  if (!sets.length) return user.groupAccess ? new Set<Permission>() : BASE;
   return new Set(PERMISSIONS.filter((p) => sets.every((s) => s.has(p))));
 }
 
@@ -386,6 +394,9 @@ export function setGrants(userId: string, input: unknown, opts: ChangeOptions = 
     const account = file.users.find((u) => u.id === userId);
     if (!account) throw new RoleError("not-found", "no such account");
     if (account.kind === "service") throw new RoleError("service-account", "a service account cannot hold a role");
+    if (account.groupAccess) {
+      throw new RoleError("group-account", "the roles of this account come from its groups in the identity provider; change the groups or the setting identity.group_roles");
+    }
     if (account.role === "admin") throw new RoleError("admin-account", "an admin holds every permission everywhere; make the account a user first");
     const roles = readRolesFile();
     for (const g of grants) {

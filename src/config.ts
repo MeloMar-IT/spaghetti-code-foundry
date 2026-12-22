@@ -16,6 +16,7 @@ import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
+import { GroupRoleListSchema } from "./auth/group-roles.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
 import { CATALOGUE_COST, CATALOGUE_DEFAULTS, CATALOGUE_RANGE } from "./skills/catalogue-rules.js";
 import { CANONICAL_LIMITS } from "./skills/canonical-rules.js";
@@ -1231,6 +1232,11 @@ export const ConfigSchema = z
       .prefault({}),
     /** Workspaces (#816): teams with members and limits. There is always an implicit "default". A plugin may supply the list instead. */
     workspaces: WorkspaceListSchema.default([]),
+    /**
+     * Identity provider groups (#1705): rows that map a group to a role. With rows and a `groups` list in the provider's answer,
+     * the groups decide the role, grants and workspaces; a person with no matching row gets no access. Empty: the answer's `roles` and `workspace` apply.
+     */
+    identity: z.object({ group_roles: GroupRoleListSchema.default([]) }).strict().prefault({}),
     /** Plugins: code loaded once when the server starts, in this order. Set in config.yaml only; applies after a restart. */
     plugins: z
       .array(PluginEntrySchema)
