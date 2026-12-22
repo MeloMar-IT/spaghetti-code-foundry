@@ -24,6 +24,8 @@ import { isPublished, userVars } from "../flow/publish.js";
 import { isVarName, type Flow } from "../flow/schema.js";
 import { guardedRepos } from "./api-repos.js";
 import { adminOrGranted, checkReleaseRef, isReleaseBuildFlow, publishedFlows } from "./permissions.js";
+import { requirePermission, targetOfRepo } from "./role-check.js";
+import { workspaceForJob } from "../workspaces/index.js";
 import { HttpError, NAME_RE, readJson, send, str } from "./http.js";
 import { hideForeign, nextFor, ownQueue, ownRecord, queueWithNext, runSince } from "./next.js";
 import { asideCheck, putAside, withNotNow } from "./your-turn.js";
@@ -293,6 +295,15 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
         const repoName = runVars.github_repo ?? "";
         const dflt = guardedRepos(ctx, () => findScopedRepo(user, repoName)?.settings?.mainBranch) ?? "main";
         runVars = checkReleaseRef(flow, vars, runVars, dflt);
+      }
+      // The roles granted to the account (#1702): start-work, and release for a release build, on the repository the run works on.
+      // A repository lookup that fails answers a sanitized 500: the run does not start.
+      if (user.grants?.length) {
+        const name = runVars.github_repo;
+        const rec = name === undefined ? undefined : guardedRepos(ctx, () => findScopedRepo(user, name));
+        // without a repository the run is in the workspace of the job, so the workspace grants still apply
+        const target = rec ? targetOfRepo(rec) : { workspace: workspaceForJob({ githubRepo: name, owner: user.id }) };
+        requirePermission(ctx, user, isReleaseBuildFlow(flow) ? ["start-work", "release"] : ["start-work"], target);
       }
     }
     const lockKey = runVars.github_repo && (runVars.issue || runVars.pr) ? `${runVars.github_repo}#${runVars.issue || runVars.pr}` : undefined;
