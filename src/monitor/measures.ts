@@ -147,7 +147,7 @@ function stepMeasures(run: RunSummary, events: readonly EvidenceEvent[]): StepMe
 }
 
 /** Ids of the approval steps (top level) of the flow of the run. */
-function approvalSteps(run: RunSummary): Set<string> {
+export function approvalSteps(run: RunSummary): Set<string> {
   const steps: unknown[] = Array.isArray(run.flowDef?.steps) ? run.flowDef.steps : [];
   return new Set(steps.flatMap((s) => (s && typeof s === "object" && (s as { type?: unknown }).type === "approval" && typeof (s as { id?: unknown }).id === "string" ? [(s as { id: string }).id] : [])));
 }

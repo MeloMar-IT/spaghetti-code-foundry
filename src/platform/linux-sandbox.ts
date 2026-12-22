@@ -28,7 +28,7 @@ import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
 import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { REFERENCE_DIR } from "../engine/state.js";
-import { DELIVERY_KEYS_DIR, installDir, RUN_DELIVERY_DIR, type SandboxPaths } from "../engine/os-sandbox.js";
+import { DELIVERY_KEYS_DIR, installDir, RUN_DELIVERY_DIR, RUN_PROVENANCE_DIR, type SandboxPaths } from "../engine/os-sandbox.js";
 import type { Platform } from "./index.js";
 import { NET_DIR, seccompFilter } from "./linux-net.js";
 
@@ -279,7 +279,7 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
     join(runDir, "run.json"), join(runDir, "live.log"), join(runDir, "logs"), join(runDir, "skill-lock.json"),
     join(runDir, EVIDENCE_EVENTS_FILE), join(runDir, EVIDENCE_MANIFEST_FILE), join(runDir, EVIDENCE_DIFF_FILE), join(runDir, EVIDENCE_INCOMPLETE_FILE),
     join(runDir, CONTEXT_BUNDLE_FILE), join(runDir, CONTEXT_ATTEMPT_FILE), join(runDir, CONTEXT_SOURCES_DIR),
-    join(runDir, RUN_DELIVERY_DIR), join(runDir, REFERENCE_DIR), join(runDir, "step-pids"), join(lockDir, ".running"),
+    join(runDir, RUN_DELIVERY_DIR), join(runDir, RUN_PROVENANCE_DIR), join(runDir, REFERENCE_DIR), join(runDir, "step-pids"), join(lockDir, ".running"),
   ];
 
   const mounts: Mount[] = [];

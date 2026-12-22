@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -11,7 +11,10 @@ import { KeyError, KeyRemoveUnconfirmed, setKeychainBackendForTests } from "../s
 import { copilotTokenRoutes } from "../src/server/api-copilot-token.js";
 import type { Route } from "../src/server/server.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
+import { agentsWithCopilot, copilotStatus, type AgentStatus } from "../src/agents/health.js";
+import { matchRule } from "../src/agents/targets.js";
 import { ConfigSchema } from "../src/config.js";
+import { adminRoutes } from "../src/server/api-admin.js";
 import { budgetFallback, budgetFallbackLine, copilotCostNoter } from "../src/engine/budget-fallback.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { limitsSet } from "../src/ops/cli.js";
@@ -131,7 +134,17 @@ vi.mock("../src/auth/copilot-token.js", async (orig) => {
 
 // Built at run time, so this file holds no token-shaped string.
 const TOKEN = "fake-" + "Cq5".repeat(10);
-const VARS = ["FACTORY_HOME", "COPILOT_GITHUB_TOKEN", "SCF_SECURITY_BIN", "SCF_CREDENTIAL_KEY_FILE", "SCF_CREDENTIAL_OLD_KEY_FILE"];
+// Only the Copilot probe is real in this file: the other probes of the providers route answer with fixed rows.
+vi.mock("../src/agents/health.js", async (original) => ({
+  ...(await original<typeof import("../src/agents/health.js")>()),
+  agentStatuses: async () => [
+    { agent: "claude", installed: true, detail: "Claude Code CLI" },
+    { agent: "codex", installed: true, loggedIn: true, detail: "ok" },
+  ],
+  providerStatuses: async () => [],
+}));
+
+const VARS = ["FACTORY_HOME", "FACTORY_COPILOT_BIN", "COPILOT_GITHUB_TOKEN", "SCF_SECURITY_BIN", "SCF_CREDENTIAL_KEY_FILE", "SCF_CREDENTIAL_OLD_KEY_FILE"];
 const ADMIN_ID = "6f1f2f4e-3c1a-4c53-9a53-0a4b8d0a1111";
 type Ctx = Parameters<Route>[0];
 type Req = Parameters<Route>[1];
@@ -345,5 +358,76 @@ describe("other requests", () => {
     expect((await call("POST", ["admin", "copilot", "token"])).handled).toBe(false);
     expect((await call("GET", ["admin", "copilot", "x"])).handled).toBe(false);
     expect((await call("GET", ["admin", "mail"])).handled).toBe(false);
+  });
+});
+
+describe("GET /api/providers and GitHub Copilot (#1695)", () => {
+  const claudeRow: AgentStatus = { agent: "claude", installed: true, detail: "Claude Code CLI" };
+  const codexRow: AgentStatus = { agent: "codex", installed: true, loggedIn: true, detail: "ok" };
+  const rows = [claudeRow, codexRow];
+
+  /** A fake Copilot program that prints a version. */
+  const fakeCopilot = () => {
+    const file = join(dir, "copilot-fake");
+    writeFileSync(file, "#!/bin/sh\necho 1.0.0\n");
+    chmodSync(file, 0o755);
+    return file;
+  };
+
+  /** Calls the providers route; `agentStatuses` and `providerStatuses` are the fakes of the mock at the top. */
+  async function providers(): Promise<{ agents: AgentStatus[] }> {
+    const out: { status?: number; body?: string } = {};
+    const res = { writeHead: (s: number) => void (out.status = s), end: (b: string) => void (out.body = b) } as unknown as Res;
+    const ctx = { config: () => ConfigSchema.parse({}) } as unknown as Ctx;
+    const req = doubles(logs).req;
+    expect(await adminRoutes(ctx, req, res, ["providers"], "GET", admin)).toBe(true);
+    expect(out.status).toBe(200);
+    return JSON.parse(out.body ?? "{}") as { agents: AgentStatus[] };
+  }
+
+  it("leaves the list as it is when Copilot is not installed", () => {
+    const missing: AgentStatus = { agent: "copilot", installed: false, detail: "not found" };
+    expect(agentsWithCopilot(rows, missing)).toEqual(rows);
+  });
+
+  it("appends the Copilot row when it is installed", () => {
+    const row: AgentStatus = { agent: "copilot", installed: true, loggedIn: false, tokenState: "missing", detail: "no token" };
+    expect(agentsWithCopilot(rows, row)).toEqual([...rows, row]);
+  });
+
+  it("answers without a Copilot row when the program is missing", async () => {
+    process.env.FACTORY_COPILOT_BIN = join(dir, "no-such-copilot");
+    expect((await copilotStatus()).installed).toBe(false);
+    expect((await providers()).agents).toEqual(rows);
+  });
+
+  it("answers with a Copilot row that says no token is stored", async () => {
+    process.env.FACTORY_COPILOT_BIN = fakeCopilot();
+    const { agents } = await providers();
+    expect(agents.slice(0, 2)).toEqual(rows);
+    expect(agents).toHaveLength(3);
+    expect(agents[2]).toMatchObject({ agent: "copilot", installed: true, loggedIn: false, tokenState: "missing" });
+  });
+
+  it("answers with a ready row when a token is stored", async () => {
+    process.env.FACTORY_COPILOT_BIN = fakeCopilot();
+    expect(await put(TOKEN)).toMatchObject({ status: 200 });
+    const { agents } = await providers();
+    expect(agents[2]).toMatchObject({ agent: "copilot", loggedIn: true, tokenState: "stored" });
+    expect(JSON.stringify(agents)).not.toContain(TOKEN);
+  });
+
+  it("shows an unreadable secret store as such, not as a missing token", async () => {
+    process.env.FACTORY_COPILOT_BIN = fakeCopilot();
+    kc.fail("find");
+    const { agents } = await providers();
+    expect(agents[2]).toMatchObject({ agent: "copilot", loggedIn: false, tokenState: "unreadable" });
+  });
+
+  it("accepts the copilot agent in a routing rule and matches a Copilot step", () => {
+    const config = ConfigSchema.parse({ router: { rules: [{ agent: "copilot", model: "sonnet" }] } });
+    expect(matchRule(config, "f", "s", 1, () => "copilot")).toBeDefined();
+    expect(matchRule(config, "f", "s", 1, () => "claude")).toBeUndefined();
+    expect(() => ConfigSchema.parse({ router: { rules: [{ agent: "gemini", model: "sonnet" }] } })).toThrow();
   });
 });
