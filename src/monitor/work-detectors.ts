@@ -362,19 +362,20 @@ export function readyWork(queue: DetectorInput["queue"]): { ready: DetectorInput
 
 /**
  * Since when starts stand still: ready work and a free slot exist, and no job started. The latest of the last start, the oldest
- * ready job and the wake-up; undefined when this cannot be judged. `monitor-blind` (blind.ts) and `restart-overdue` share it, so
+ * ready job, the wake-up and the start of a waiting restart (a drain holds work on purpose: a stand-still before it is
+ * `queue-stalled`'s); undefined when this cannot be judged. `monitor-blind` (blind.ts) and `restart-overdue` share it, so
  * the detector never speaks later than the blind check.
  */
-export function startsStandStillSince({ queue, lastStart, wokeAt }: Pick<DetectorInput, "queue" | "lastStart" | "wokeAt">): number | undefined {
+export function startsStandStillSince({ queue, lastStart, wokeAt, restart }: Pick<DetectorInput, "queue" | "lastStart" | "wokeAt" | "restart">): number | undefined {
   const { ready, free } = readyWork(queue);
   if (!lastStart || free <= 0 || !ready.length) return undefined;
-  return Math.max(num(lastStart), Math.min(...ready.map((p) => num(p.enqueuedAt))), num(wokeAt)) || undefined;
+  return Math.max(num(lastStart), Math.min(...ready.map((p) => num(p.enqueuedAt))), num(wokeAt), num(restart?.since)) || undefined;
 }
 
 /**
  * Jobs are queued, slots are free, and nothing started. Quiet while the server waits to restart, on purpose: a drain holds
  * new work back. `restart-overdue` reports a drain that holds work too long, also when starts stay away for the monitor-blind
- * limit while a slot is free.
+ * limit while a slot is free, counted from the start of the restart's wait.
  */
 const queueStalled: Detector = {
   name: "queue-stalled",
@@ -446,7 +447,7 @@ const restartOverdue: Detector = {
     // A new version is reported with no work held; the other kinds only while ready work is held back.
     const overdue = waited > config.restart_overdue.hours * HOUR && (restart.why === "new_version" || held > 0);
     // After a sleep the timers are overdue, so a standstill is not judged then.
-    const still = asleep ? undefined : startsStandStillSince({ queue, lastStart, wokeAt });
+    const still = asleep ? undefined : startsStandStillSince({ queue, lastStart, wokeAt, restart });
     const stalledMs = still === undefined ? 0 : now.getTime() - still;
     const stalled = still !== undefined && stalledMs >= config.monitor_blind.minutes * MIN;
     if (!overdue && !stalled) return [];
