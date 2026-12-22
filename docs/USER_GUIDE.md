@@ -644,6 +644,13 @@ move or delete a file, and that `git push` and Keychain (`security`) commands ar
 when Claude's own sandbox lets Bash through, and when Bash is not one of the step's tools. Over 120 rules, the note says
 how many are not listed.
 
+The note also names the shell commands that were refused earlier in the same run, in any earlier step (for example
+`implement` before `fix_develop`), so the step does not try them again or a variant of them. The list is newest first,
+without repeats, at most 10 commands, and each command is cut to 80 characters (with ` …` added when cut). Backticks and
+control characters are removed. `git push` and Keychain commands are left out (the note already says they are refused),
+and so are commands the step's own rules allow. The list comes from the run's own records and is only text in the
+system prompt: it is never put into a shell command, and the flow's `allowed_tools` and permissions do not change.
+
 - **`images`**: the image tools `magick`, `sips`, `cwebp`, `dwebp`, `pngquant` and `qlmanage -t`. Only the tools that
   are installed on the computer are allowed. Each call goes through a checked gate (`tools/image-gate.mjs`). The gate
   allows a fixed list of options and paths that stay inside the run's workspace (links are followed). It refuses
@@ -759,6 +766,7 @@ The flow `release-build` builds the release files of any repository on the Found
 | `timeout_minutes` | `60` | The time limit of each build, 1 to 480 minutes. |
 | `builds` | (required) | The list of builds, at least one. |
 | `assemble` | (none) | A command that runs after all builds. |
+| `sbom` | `auto` | The SBOM of the release: `auto`, `required` or `off`. See "SBOM and build provenance of a release". |
 
 `tag`, `prerelease` and `keep` are used by the upload, described below.
 
@@ -788,7 +796,9 @@ Each build has:
 - A build whose `artifacts` match no file fails.
 - The matching files go to `release/in/<name>/` in the run folder. Each build has its log in `release/logs/<name>.log`.
 - `assemble` runs after all builds. It reads `release/in` and writes its files to `release/out`. Without `assemble`, the collected files are copied to `release/out` as they are.
-- A `SHA256SUMS` file is added to `release/out` when there is none.
+- An SBOM, `sbom.cdx.json`, is added to `release/out` after the check for empty output, as set by the recipe's `sbom` key (see "SBOM and build provenance of a release").
+- A `SHA256SUMS` file is added to `release/out` when there is none. It lists the SBOM too, when the Foundry made one.
+- After the build, the server writes the build provenance into `release/out` (see "SBOM and build provenance of a release").
 - Stopping the run stops the running build and its whole process tree.
 
 **Environment of a build.** The `run` and `assemble` commands get a short environment, not the Foundry's: `PATH`, `HOME`, `LANG`, a fixed list of toolchain variables, and the five release variables below. The list of toolchain variables is `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `JAVA_HOME`, `GOPATH`, `GOROOT`, `GOCACHE`, `GOMODCACHE`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`, `ANDROID_HOME`, `ANDROID_SDK_ROOT`, `ANDROID_NDK_HOME`, `PYENV_ROOT`, `DEVELOPER_DIR`, `SDKROOT`, the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` and the lower-case forms; a proxy with a password in it is left out), and on Windows `SystemRoot`, `ComSpec`, `PATHEXT`, `WINDIR`, `USERPROFILE`, `APPDATA` and `LOCALAPPDATA`.
@@ -930,6 +940,48 @@ Each draft is checked again just before it is deleted. A draft that changed sinc
 scf run release-build --repo owner/repo             # the default branch (main)
 scf run release-build --repo owner/repo --ref v2.4.0
 ```
+
+### SBOM and build provenance of a release
+
+A release built by `release-build` (see "Build release files on this machine") can carry three extra files. They are made on the Foundry machine, in the build's own folder, and uploaded with the other files:
+
+- `sbom.cdx.json`: the software bill of materials of the source tree, in CycloneDX JSON. It is made by `syft` (`syft dir:. -o cyclonedx-json=…`) in a fresh checkout of the built commit, with syft's update check off. The Foundry checks that the file is CycloneDX JSON before it is used.
+- `provenance.intoto.json`: the build provenance, an in-toto statement with the SLSA v1 provenance predicate. Its subjects are every file of the release, with the SHA-256 of the bytes that are uploaded (so `SHA256SUMS` counts as the rewritten text, with the release names). It names the repository, ref, tag, version and commit that were built, the run and the flow, and the start and finish times. It holds no paths and no text from the issue or the task.
+- `provenance.intoto.json.sig`: the SSH signature of `provenance.intoto.json`, made with the delivery signing key (`delivery.signing_key_path` in the settings) in the namespace `scf-release-provenance`. Only written when a key is set.
+
+**The SBOM and `syft`.** The recipe key `sbom` decides what happens:
+
+- `auto` (default): when `syft` is found, the SBOM is made. When it is not, the log says `sbom: skipped, syft is not installed on this machine …` and the release has no SBOM; the build goes on. A tool that fails, or a file that is not CycloneDX JSON, is skipped in the same way and logged.
+- `required`: the build step fails when `syft` is missing or the SBOM is not made.
+- `off`: no SBOM is made.
+
+`syft` is looked up on the `PATH` the build gets, which holds only absolute folders (see "Environment of a build"). To use another program, set `FACTORY_SBOM_BIN` to its absolute path. If the recipe's own files already include `sbom.cdx.json`, the build fails: the Foundry adds that file itself.
+
+**The provenance.** The server does the work, not the build commands:
+
+- After `resolve`, the commit is recorded in the run folder (`provenance/source.json`). Build commands cannot write that folder.
+- After `build`, the statement is written into `release/out`, after every file of the build has been read. Its signature is written too when a key is set. Both files are written to a temporary name, then renamed, and read back before the step goes on.
+- With no key set (`delivery.signing_key_path` not set), the statement is written unsigned. The log says `not signed: no delivery signing key is set`, and the release notes say the statement is not signed. Installs without a key keep working.
+- A key that is set but cannot be used fails the build step, and nothing is uploaded.
+- Any other provenance failure also fails the build step before upload, and the files it wrote are removed. Examples: the commit of the plan changed after it was resolved, `release/out` holds a link or a special file, a file has a name that is reserved, or reading the files takes more than 10 minutes.
+- A container run cannot be read by the server. Its build gets one line, `provenance: skipped, this run builds in a run container …`, and the release has no provenance. The build does not fail.
+- `release-daily` makes no SBOM and no provenance.
+
+When a draft is reused, its old SBOM and provenance files are replaced by this build's: a file this build does not make (for example the signature of an earlier signed build) is removed, and the release notes get one line that says whether the statement is signed. A new draft gets that line in its notes when it is made.
+
+**Check a release without the Foundry.** Download the files of the draft release into one folder, then run these in that folder. `ssh-keygen` and `jq` are needed; on Linux use `sha256sum -c` for `shasum -a 256 -c`.
+
+```sh
+scf delivery public-key > allowed_signers   # the trusted key as an allowed_signers line
+ssh-keygen -Y verify -f allowed_signers -I scf-delivery -n scf-release-provenance \
+  -s provenance.intoto.json.sig < provenance.intoto.json
+jq -r '.subject[] | "\(.digest.sha256)  \(.name)"' provenance.intoto.json | shasum -a 256 -c   # every file has the digest of its subject
+jq -r '.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit' provenance.intoto.json
+git rev-parse "v1.2.3^{commit}"      # in a clone of the repository: must print the same commit
+jq '.bomFormat, .specVersion, (.components | length)' sbom.cdx.json
+```
+
+The first command checks the signature: `ssh-keygen` prints a line that starts with `Good "scf-release-provenance" signature` and exits 0 for a statement that was not changed; a changed statement fails. The `shasum` line checks every release file against the statement. Replace `v1.2.3` with the tag of the release. An unsigned statement has no `.sig` file to check.
 
 ### Review a pull request
 
@@ -1352,6 +1404,24 @@ Dates on the page use your browser's time zone, except the chart's day labels (U
 - **a person's answer** — time a story waits for someone to answer a question or approve a plan ("waiting for a person's answer").
 
 It cannot know when a usage limit stops work or when a person will answer. It also cannot know stories that nobody has written yet, and it assumes the pace of the last 14 days goes on. When a forecast looks wrong, first check **Held up by** on the Epics page and the **Waiting** stories on this page.
+
+### Campaigns (API)
+
+A campaign is one change written once, with the repositories it applies to. There is no page yet, so use the API. Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that come in later parts.
+
+- **Make one:** `POST /api/campaigns` with `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories. Give them as `repos`, a list of names (`owner/name` or `local:…`, at most 200), or as `search`, part of a name in any case over your repositories. Give one of the two, not both. `workspace` is optional and must be one of yours; by default it is your first workspace. The answer is 201 with the campaign.
+- **Which repositories you can use:** only repositories you own and that are in your workspaces. Any other name answers 400 `no such repository: <name>`, the same as a name that does not exist, so the answer does not show that the repository is there.
+- **See them:** `GET /api/campaigns` lists your campaigns, newest first, without their text. `GET /api/campaigns/:id` gives one with its text. A campaign that is not yours, is outside your workspaces or does not exist answers 404 `no such campaign`. An admin sees every campaign.
+- **Change one:** `PATCH /api/campaigns/:id` changes the `title`, the `text` or the repositories of a draft. Anything else answers 409.
+- **Delete one:** `DELETE /api/campaigns/:id` deletes a draft. Anything else answers 409.
+- **Start a dry run:** `POST /api/campaigns/:id/start` with `{ "dryRun": 2 }` (a whole number from 1 to 5, default 2; any other field answers 400). The campaign becomes `dry_run` and one story is filed in each of its first `dryRun` repositories, in the order they were given, with your GitHub sign-in. Each story has the campaign's text, the trigger label of that repository's enabled issues watcher (so the Foundry builds it) and a hidden marker, `<!-- claude-factory campaign=<id> -->`. A text that already holds a Foundry marker answers 400. The answer is 200 with the campaign.
+- **Only one start:** only the owner or an admin may start a campaign. A start of a campaign that is not a draft answers 409, and so does a second start. A repository with no enabled issues watcher is not filed: it shows `state` `not_watched` with a `reason`. A failed create shows `failed` with a short reason, and only that repository is affected.
+- **Safe to repeat:** before it creates a story, filing searches that repository's issues for the marker (the 300 most recent, open or closed) and uses the story it finds instead of making a second one. If that search is cut short and finds nothing, the repository is `failed` and nothing is created. A start that stops halfway leaves the campaign in `dry_run` with some repositories not filed; a second start is refused, so the rest are not filed by the Foundry.
+- **Progress:** `GET /api/campaigns/:id` adds to each filed repository `state` (`queued`, `building`, `waiting`, `pull_request`, `done` or `failed`), `status` and, when there is one, `pullRequest` (the link to the pull request of that repository). These come from the stored records and the run; the Foundry makes no call to GitHub for them.
+- **Older versions:** a build from before this part cannot use a campaign that has been started. Rolling back after a start is not supported.
+- **Limits:** the text must not contain control characters, not even a line break. Unknown fields are refused with 400. Each account can keep 500 campaigns; a new one after that answers 409 until one is deleted.
+
+The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Stories as files
 
@@ -2581,6 +2651,8 @@ citations and no warning.
 
 **Asked and assumed.** The plan lists its points in two kinds of line. `ASKED:` is a point taken from the issue, its comments or the task. `ASSUMED:` is a choice the planner made itself that the issue does not settle, such as a file location, a default value or who may see something. Read the `ASSUMED:` lines first: a wrong guess is easier to catch before the work is built. The run record keeps them as `planPoints`, a list of `{ kind: "asked" | "assumed", text }`. A plan without these lines, and an older run, has no list.
 
+**Security section of the plan.** A READY plan has a `## Security` section (after the risks). It lists each security risk of the story that applies, one item per category, starting with its name: untrusted input, sign-in and permissions, personal or secret data, or new dependencies. Each item says how the plan handles it. A story with no such risk has the one line `none`. When the section lists a risk, the planner also requests the `security` skill (see [Security skill](#security-skill)). The plan comment shows one line under its heading: `**Security:** untrusted input, …` (with ` — the \`security\` skill is not requested` when a risk is listed but the skill is not), `**Security:** none`, or `**Security:** the plan has no security section` for a plan without the section. A plan without the section still works; older plans and runs are unchanged. The line is only in the comment; the plan's text, and so the risk parsing, is unchanged.
+
 **Your request.** When a run has these points, its Progress tab shows a **Your request** box after the acceptance criteria. **You asked** and **Assumed** are marked with a word and an icon, and an assumption has a dashed edge, so the two are told apart without colour. The box is not shown when there are no points. **Change this** on an assumption opens a box for the correction in plain words; **Send correction** sends it as a reject of the plan on the issue, with the text `Assumed: <assumption> — Correction: <your words>`, so the planner makes the plan again with it. **Change this** is offered only while the plan waits for a decision and you may reject it (the same rule as **Approve** and **Reject**). Otherwise the box is read-only and says why. In Simple, the same box is on the check card of a plan that waits for a decision, under **What you need to do** on the project page; it sends the correction the same way as **Something is not right**.
 
 - **The settings.** The `context:` section of `config.yaml` has seven keys, all optional:
@@ -3261,6 +3333,8 @@ contract. The evidence (`evidence.jsonl`) must be whole, must not be marked `evi
 contract's `count` events must form the chain its evidence hash names. Events after the last contract's `count`
 may be added, and the result is still verified; a broken event after that count is a failure. A file that is
 not plain UTF-8 or ends in a line that is not complete is a failure.
+
+The build provenance of a release is signed with the same key and is checked the same way, with `ssh-keygen -Y verify`: see [SBOM and build provenance of a release](#sbom-and-build-provenance-of-a-release).
 
 A contract over a local-test run (its events have `localTest` on `run.created`) fails with the fault `local-test`,
 whether it is signed or not. No contract is written for such a run, so this only applies to a folder made before.
@@ -4006,8 +4080,11 @@ Agent steps run on one of three command-line agents:
   `npm install -g @github/copilot`, then run `scf auth set-copilot-token` (chapter 7). A step chooses it
   with `agent: copilot` or a `copilot` model spec.
 
-The **Coding agents** panel shows whether each is installed and logged in. For Copilot, "logged in" means
-that a token is stored.
+The **Coding agents** panel shows whether each is installed and logged in. The **GitHub Copilot** row appears only when the Copilot program is installed; without it the panel and the Models page show no Copilot row, pill or warning. For Copilot, "logged in" means
+that a token is stored. Under the panel, the **GitHub Copilot token** card says "Token: stored" or "Token: not stored".
+An admin can store or replace the token there: type it in **New token** and choose **Save**; the field is cleared and the
+token is never shown again. **Remove** asks first, and Copilot steps then wait as signed out until a new token is stored.
+Without Copilot, the card only says "Token: not stored", with no error.
 
 **What the Copilot messages mean.**
 
@@ -4071,6 +4148,9 @@ The **Reviewer** list also offers **Claude API (no command-line tool)** and **Op
 Such a choice is ready only when its key is set on the server (see "Model specs" below); next to it the page
 says "API review, no repository search — the diff and requested files are sent to Anthropic" (or OpenAI).
 The **Main coder** list does not offer them, and an `api:` coder is refused.
+Once Copilot is installed, both lists also offer **GitHub Copilot**. It is ready only when a token is stored
+(see "Agents" above); otherwise the entry says "token not stored", "token not valid" or "token not readable"
+and cannot be saved. Choosing Copilot for both roles saves, with the same warning as for two Claude or Codex roles.
 In a repository's run settings, a repository admin sees the same two lists, starting with the Foundry
 setting; **Use the Foundry setting** removes the repository's own roles. Only admins can change the
 roles; everyone else gets a refusal.
@@ -4147,7 +4227,7 @@ often fail to call tools. Use **Try a model** to check one works before you rely
 
 **Rules** decide which model runs which step. The first matching rule wins — even over models
 written in flows and blocks. A rule matches on a step id pattern, a flow name pattern and/or a
-visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps* or *Codex steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
+visit number (`From visit 2` = only retries). The **Agent** column narrows a rule to the steps of one tool: *Claude Code steps*, *Codex steps* or *Copilot steps* match only the steps whose own target (before the router) runs on that tool; *any agent* (the default) matches every step. The rule's model then picks the model, and a Codex model moves the step to Codex.
 
 A rule can also set a **Max plan risk** (`max_risk`, 0 to 100). It matches only when the run's plan risk score, the score the flow's `risk_gate` step decided on, is at or below that number. This lets a cheaper or local model do the easy work while risky work stays on the stronger model. A run with no score (not scored yet, not readable, or a flow without a plan) never matches such a rule, so unknown risk counts as high. A resumed run uses the same score. The run log names the score and the rule when the rule picks the model. Before a run has a score, the sign-in and container checks still count the step's own model next to the rule's model, so a rule with a max plan risk never hides the model a step falls back to. The server refuses a value outside 0 to 100.
 
@@ -4456,6 +4536,13 @@ Notes:
   still counts. Refusals of other tools always count. A step that is refused a command it needs but
   still finishes is not reported here. The fix for a reported `Bash` refusal is to allow only that
   command (for example with `allow_commands`), not all of Bash.
+- The evidence of a repeated tool denial for `Bash` names the refused commands. The first line is
+  `tool Bash`; then up to 4 lines `command <name>: N refusals`, most refused first (ties by name). A
+  name is the program, and for `git`, `gh`, `npm`, `npx`, `pnpm` and `yarn` also the subcommand, so
+  `git rm --cached a` is `git rm` and `CI=1 npm test` is `VAR=… npm test`. A chain of up to 3 commands
+  is joined with ` + ` (`cd + npx tsc`). Paths and arguments never appear; a program that cannot be
+  named safely is `?`. The summary ends with `Most refused: …`. Use the names to allow exactly that
+  command, or to change the prompt. Only refusals that count (see above) are named.
 - Slow step compares with the newest 500 succeeded runs that finished before the last
   `within_hours`, rebuilt about once an hour. A visit that ran several full test suites is compared
   per full test run, so a batched merge with five suites is not slow only because it ran five. An agent
@@ -4538,6 +4625,13 @@ summary names the story, the failed step and the first line of its error. No fin
 run of that story is active, when the newest run was interrupted, or when its finish time is missing
 or not valid. The finding is kept in the same cases as `branch-red`. Once the story has a newer run
 that is active or succeeded, the finding ends.
+
+The `red-fix-waiting` finding also does not wait for the half hour. It is made at the first check that
+finds a red `develop` or `main` whose fix story (or CI bug story) has a newest run that waits for a
+person. Its summary names the story, the step it waits on and how many minutes it has waited. The
+wait message itself is not used. No finding is made while a run of that story is busy, when the newest
+run was interrupted, or when its state cannot be read. The finding is kept in the same cases as
+`red-fix-failed`. Once the story is answered and its newest run is no longer waiting, the finding ends.
 
 Cancelled, stopped and interrupted runs neither count as failures nor end a streak. A record has a
 kind, the repository (or none for the Foundry itself), the start time, the end time once known, a
@@ -7317,7 +7411,7 @@ An account with the role `user` never sees the link or the page; a user who open
 
 **Reading the audit log over the API.** Admins only; a user gets 403. `GET /api/audit` answers `{entries, more}`. An `actor` is `{type: "cli"}`, `{type: "anonymous"}` or `{type: "account", id, name}`; a `target` is an account in the same form, `{type: "text", text}`, or `null`. Account lines show `result: "ok"` and the account as target; a role change has `detail` like `user -> admin`, and a block that stops work has `stop work`. `name` is the current name, or `deleted user`; the file keeps ids only. Filters: `user` (the account id exactly as stored; it matches the actor or the target account), `action`, `client` (the label of a service request, part of it, case-insensitive; `client` is set per entry in the answer), `from` and `to` (ISO times with seconds, such as `2026-10-02T09:00:00Z`; both are included). A `+` in an offset must be written `%2B`. An unknown, empty or repeated filter, a `user` that is not an id, an `action` that is not an audit action, a bad time, or `from` after `to` answers 400. At most 500 entries come back, newest first by the order of the lines; when `more` is true, narrow the filters or use the export. `GET /api/audit/export` takes the same filters and downloads every matching line as `audit.csv`, in the order of the file (oldest first), with the header row `time,actor,actor_name,action,target,target_name,result,detail`. A cell that starts with `=`, `+`, `-` or `@` gets a `'` in front. Stored secrets are hidden as in every other answer; a CSV row that would show one is hidden whole. Lines that do not parse are left out. An unreadable file answers a plain 500, and the log says `audit: audit.jsonl unreadable`. A download that breaks half-way is cut off, not ended early.
 
-**How long the audit log is kept.** Lines older than `audit.retention_days` (Settings → Safety, "Keep the audit log for … days"; 1 to 3650, default 180) are removed when the server starts and once a day after that. A changed setting counts at the next round, without a restart. There is no "keep for ever": download the log with `GET /api/audit/export`, or copy `audit.jsonl`, before lines age out. Only a line that can be read and is too old is removed. Lines that cannot be read stay, also a line with bytes that are not valid UTF-8; the order and the mode `0600` stay. The file is replaced in one step and is not touched when no line is old enough. If the clean-up fails or `auth.lock` is busy, the server keeps running, the log says `audit: <file> <kind> (clean-up)`, and the next round tries again. `scf` commands never remove lines. The first start after an upgrade removes lines older than 180 days; to keep more, set `audit.retention_days` in `config.yaml` before that start.
+**How long the audit log is kept.** Lines older than `audit.retention_days` (Settings → Safety, "Keep the audit log for … days"; 1 to 3650, default 180) are removed when the server starts and once a day after that. A changed setting counts at the next round, without a restart. There is no "keep for ever": download the log with `GET /api/audit/export`, or copy `audit.jsonl`, before lines age out. Only a line that can be read and is too old is removed. A Copilot token line (the set or clear of the GitHub Copilot token, chapter 7) stays while its change is still pending, so that the next start can tell whether the change succeeded (#1699). Lines that cannot be read stay, also a line with bytes that are not valid UTF-8; the order and the mode `0600` stay. The file is replaced in one step and is not touched when no line is old enough. If the clean-up fails or `auth.lock` is busy, the server keeps running, the log says `audit: <file> <kind> (clean-up)`, and the next round tries again. `scf` commands never remove lines. The first start after an upgrade removes lines older than 180 days; to keep more, set `audit.retention_days` in `config.yaml` before that start.
 
 **Sign-in and sessions.** The UI and its API need a signed-in account; only the sign-in, sign-out,
 first-admin and set-password calls and the static files are open. A session is kept on the server in
@@ -7654,6 +7748,18 @@ log". If the key was removed with `DELETE /api/credentials/<id>`, generate a new
 
 If `repos.json` cannot be read, the calls answer "the repository list is not working; see the server log".
 
+**Signing settings of a repository (#1818).** An admin sets three things for a repository in the repository's
+settings dialog: **Signing key**, a select (with **None**) of the owner's SSH key credentials (`ssh-key`; only
+those are listed), **Require signed commits** (a checkbox; it needs a signing key), and **Allowed signers (one
+public key per line)**, a text area with at most 50 keys. A key line is accepted only when its type is one of
+`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521`,
+`sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`, its base64 part is complete, and a comment after the key is dropped.
+The server refuses a signing key that is not an `ssh-key` credential of the repository's owner (400). The
+settings are kept in `repo-signing.json` in the data folder, beside `repos.json`, and removing the repository
+removes them. A save that stops half way is put right at the next start or read: signing stays on if either side
+had it on. A file that cannot be explained is kept as `repo-signing.unresolved.<id>.json` for a person to look at.
+These settings have no effect yet: runs do not check signatures until a later release.
+
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
 flow that is not saved") and never in a folder of their choice (403 "only an admin can choose
@@ -7727,10 +7833,11 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | Call | Admin | User | Data | What it does |
 |---|---|---|---|---|
 | `GET /api/info` | yes | no | admin | server settings and today's cost |
-| `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins` and `services` are not returned |
+| `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned |
+| `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
 | `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version and what each registered), and plugin problems; never their options |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
-| `PUT /api/config` | yes | no | secret | change the settings (not `plugins` or `services`: a body with either key is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
+| `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
 | `GET /api/settings` | yes | no | secret | the description of the settings (label, help, kind, range, default, when a change takes effect) and the start-up settings with their values; no secret |
 | `POST /api/settings/reset` | yes | no | secret | remove one described setting from `config.yaml` so it takes its default (a parent left empty goes too; comments above it stay). With an `X-Config-Version` header a stale version is refused with 409; the answer carries the new version and `removed`, and a `warning` when the folder flush failed; optional `?reason=`, kept with the backup of the change |
 | `GET /api/settings/backups` | yes | no | secret | the backups of settings changes, newest first (`limit`): who, when, why, the changed settings (never a secret) and whether each can be undone |
@@ -7880,6 +7987,12 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/repos/:id/test` | yes | yes | admin | test the connection of your repository (an admin: any repository); the result is saved as its connection status |
 | `GET /api/repos/:id/ready` | yes | yes | summary | the Definition of Ready of your repository (an admin: any repository) |
 | `GET /api/repos/:id/epics` | yes | yes | summary | the epics of your repository with counts, growth, the expected finish and what holds each up, from what the watchers saved (no call to GitHub); saves the day's forecast (an admin: any repository) |
+| `GET /api/campaigns` | yes | yes | summary | your campaigns (one change written once, with the repositories it applies to), newest first, without their text; only those in your workspaces (an admin: the campaigns of all accounts) |
+| `POST /api/campaigns` | yes | yes | summary | make a campaign in state `draft`: `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories as `repos` (at most 200 names, `owner/name` or `local:…`) or `search` (part of a name, any case, over your repositories); optional `workspace` (one of yours); a repository that is not yours or not in your workspaces answers 400 like an unknown one; at most 500 campaigns per account |
+| `GET /api/campaigns/:id` | yes | yes | summary | one campaign with its text; a campaign that is not yours or not in your workspaces answers 404 like an unknown one (an admin: any campaign) |
+| `PATCH /api/campaigns/:id` | yes | yes | summary | change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it |
+| `DELETE /api/campaigns/:id` | yes | yes | summary | delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it |
+| `POST /api/campaigns/:id/start` | yes | yes | summary | start a draft campaign as a dry run: it becomes `dry_run` and one story is filed in each of its first `dryRun` repositories (1 to 5, default 2), with the owner's GitHub sign-in; a repository with no enabled issues watcher is `not_watched`, a failure marks only that repository `failed`; 409 when it is not a draft; 404 as for reading it |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
 | `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry |
@@ -7937,6 +8050,9 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/admin/mail` | yes | no | secret | the mail server (SMTP) settings, whether e-mail is on and whether a password is stored; never the password |
 | `PUT /api/admin/mail/password` | yes | no | secret | store or replace the SMTP password in the Keychain or the secret file (`{ password }`); never shown again; audited |
 | `DELETE /api/admin/mail/password` | yes | no | secret | remove the SMTP password; audited |
+| `GET /api/admin/copilot` | yes | no | secret | whether a GitHub Copilot token is stored (`{ tokenSet }`); never the token |
+| `PUT /api/admin/copilot/token` | yes | no | secret | store or replace the GitHub Copilot token in the Keychain or the secret file (`{ token }`, 8 to 4096 characters, no spaces or control characters); never shown again; audited |
+| `DELETE /api/admin/copilot/token` | yes | no | secret | remove the GitHub Copilot token: `{ removed }`; audited |
 | `POST /api/admin/mail/test` | yes | no | secret | send a test e-mail to your own address: `{ sent: true, to }` or `{ sent: false, error, unconfirmed? }`; 400 without a mail server or sender address, 409 while another test runs; audited |
 | `POST /api/admin/data/import-confirm` | yes | no | secret | confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited |
 | `GET /api/admin/data/export-hold` | yes | no | secret | the export hold that drains the Foundry for `scf data export --out`, or null; run ids only |
@@ -8164,6 +8280,14 @@ the code reviews and before `docs`. Where it goes next:
   `[changed]` (the behaviour the change adds or changes) or `[untouched]` (code the change did not touch).
 - Later rounds get the findings of the earlier rounds in their prompt. They only check that each one is fixed and that
   the fixes broke nothing. A new finding is allowed only when a fix caused it, and it is marked `[caused by fix]`.
+- Every finding has an id, `F1`, `F2`, and so on, shown in the ledger. A later round keeps the id of a finding it repeats,
+  when the line names it as `(F<n>)` or uses the same words. An id that the round does not know is ignored.
+- The coder answers a `[high]` finding it does not fix with one line, `DISAGREE F<n>: <reason>`. The next review reads
+  it, and the ledger shows the reason under "THE CODER DISAGREES WITH". If the reason is right, the review leaves the
+  finding out and it no longer blocks. If the review thinks the reason is wrong, it repeats the finding with
+  `[reason wrong]`; if it cannot tell, it repeats it with `[question]`. Both stay `[high]` and block. A finding the coder
+  neither fixes nor answers this way is reported again, as before. Nothing asks the owner yet: a disagreement that
+  keeps repeating still fails the run at `risky_round`.
 - Only a `[high]` `[changed]` finding returns `VERDICT: CHANGES` and starts a fix round. A `[medium]` or `[low]`
   finding, and a `[high]` one in untouched code, never blocks.
 - When the review approves, the findings that did not block are written to **one follow-up story for the run**: a GitHub
@@ -8213,6 +8337,40 @@ fails the run, with the work kept on the feature branch (the commit is not made,
 `push_develop` refuses a risky change with no approval, or with a repair waiting, and says to resume at
 `merge_develop`; `push_back` leaves develop behind when a repair is waiting. A project in which `risky_paths`
 or the config cannot be read fails the check (`cannot-check`) and publishes nothing.
+
+### Approved connectors
+
+Connectors are MCP servers that give an agent access to a company system. An admin approves them in one list, so a run can only ever use a connector from that list (#1738, part 1 of #1636). The list is set in `config.yaml` only; the Foundry shows it read-only.
+
+```yaml
+connectors:
+  - id: jira                       # a slug: lower case letters, digits, . _ -
+    title: Jira
+    transport:
+      type: http                   # or: type: stdio, command: npx, args: [-y, "@example/jira-mcp"]
+      url: https://jira.example.com/mcp
+    hosts: [jira.example.com]      # the hosts it reaches
+    tools:
+      - name: jira/search_issues   # always "<id>/<tool>", the form of MCP_TOOL in profiles
+        access: read               # read or write
+      - name: jira/create_issue
+        access: write
+    credential: jira-token         # optional: the name of a stored credential, never the secret
+```
+
+Rules, checked when the file loads:
+
+- `id` is unique and a slug. Every tool name starts with the connector's `id` and a `/`.
+- Each tool has a `name` and `access: read` or `access: write`. Any other value is refused.
+- A connector has at least one tool. Unknown keys are refused.
+- An `http` address is `https`, or plain `http` for this computer only. It has no user, password, `?` or `#`.
+- A file with a bad entry does not load, and the message names the connector, for example `(connector "jira")`.
+
+A config without `connectors` loads as before: the list is empty.
+
+To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
+
+Nothing is connected yet. No run uses a connector, so approving one does not change any run.
 
 ### Automatic skills
 
@@ -8343,7 +8501,7 @@ Not yet in the Foundry: an improve signal for a gate that blocks an automatic up
    risk: low
    ```
 
-   More fields: `detectors`, `connectors`, `tool_profile`, `provider`, `composable` (see [Complementary providers](#complementary-providers)). A `provider` block says that the skill needs a vendor: `provider: {name: acme, products: [{name: kafka, version: "3.7"}], tools: [kafka-admin]}`. `name` is a slug; at most 16 products and 16 tools. A skill without it is portable. The block is text only: it grants no connector, shell or network access. The catalogue and `scf skills` show it (see [Skill catalogue](#skill-catalogue)). The eleven built-in packages in `skills/` (`typescript`, `java`, `spring-boot`, `nodejs`, `rest-openapi`, `kafka`, `ibm-mq`, `cassandra`, `oracle`, `integration-testing`, `small-changes`) are examples; `spring-boot` shows a dependency (on `java`).
+   More fields: `detectors`, `connectors`, `tool_profile`, `provider`, `composable` (see [Complementary providers](#complementary-providers)). A `provider` block says that the skill needs a vendor: `provider: {name: acme, products: [{name: kafka, version: "3.7"}], tools: [kafka-admin]}`. `name` is a slug; at most 16 products and 16 tools. A skill without it is portable. The block is text only: it grants no connector, shell or network access. The catalogue and `scf skills` show it (see [Skill catalogue](#skill-catalogue)). The built-in packages in `skills/` (`typescript`, `java`, `spring-boot`, `nodejs`, `rest-openapi`, `kafka`, `ibm-mq`, `cassandra`, `oracle`, `integration-testing`, `small-changes`, `reliability-checklist`, `security`) are examples; `spring-boot` shows a dependency (on `java`).
 4. Optional: `REVIEW.md`, a few short checks for a reviewer, at most 8 KiB. The package needs the `reviewer` role or no roles.
 5. Versions are `MAJOR.MINOR.PATCH`. Any change to a pinned package needs a new version, or `pin --replace`.
 6. Pin it: run `scf skills`, check the package, copy the digest, then run `scf skills pin <id@version> <digest>`.
@@ -9895,6 +10053,47 @@ The built-in `reliability-checklist` skill gives a coder and a reviewer nine che
 - **Reviewers answer per item.** A reviewer step with the checklist writes one answer for each of the nine items: `covered by …` (the code or the test that handles it) or `not relevant because …`. The answers go in the reply, not in a file, since a reviewer step cannot write files. They are not problems: the reviewer still reports only real problems.
 - **Evaluation.** `evals/skill-gate/reliability/suite.yaml` has selection cases (which stories get the skill) and three reviews of past defects in `fixtures/ops-agent`: a health probe with a short timeout, an outbox record erased before it was reported, and a state file written in place. Each review runs as a reviewer scenario. A review passes when it has a `[high]` or `[medium]` finding that names the file, the line and the defect, answers all nine items, and changes no source file. Run it with `scf skills effect <source-id> reliability-checklist evals/skill-gate/reliability/suite.yaml`.
 
+### Security skill
+
+The built-in `security` skill (`skills/security/`) gives a planner and a coder rules that prevent the most common vulnerabilities before the code is written: input validation at the boundary, authentication and authorisation (checked on the server, denied by default), secrets, injection (shell, SQL and path, including separator-aware containment, symlinks and the check-then-use race) and unsafe deserialisation. It has a short section for TypeScript and Node.js and one for Java. A reviewer gets the security review checks in `skills/security/REVIEW.md`; a real problem is `[high]` when untrusted input reaches a shell, query, path or deserialiser, or when an authentication or permission check is missing.
+
+- **Requested, not automatic.** The planner asks for it with `SKILL_REQUEST` (`"id": "security"`), like any other skill. The catalogue shows it for TypeScript, Node.js and Java work: the signal is half the best language score of the repository (at most 30), so it ranks below a skill of the language itself. A plan that does not request it loads the same skills as before.
+- **Limits.** It is a low-risk skill with the same budgets as the others; the administrator's `skills.selection.exclude` and `skills.catalogue.exclude` still apply.
+- **Not a scanner.** The skill is text the agent follows. It does not run a scan and does not change the merge gates.
+
+#### Add the repository's own security rules
+
+A repository adds its own rules in the files its agents already read, not in a skill:
+
+1. Write the rules in the repository's `AGENTS.md` or `CLAUDE.md`, for example the approved sign-in method, the secret store and the paths that must never be built from input. The context bundle of an issue run holds both files, and a Claude or Codex session in the workspace reads them with the task.
+2. Keep the rules short and specific; they are not checked by the Foundry.
+
+A skill in the repository's own `skills/` folder is not used for this: repository skills are `unapproved`, never pinned and never selected by a `SKILL_REQUEST` (see [Skill lifecycle](#skill-lifecycle) and [Skill selection](#skill-selection)). To use a rule set as a skill, an administrator installs it as a skill of the data folder (see [Write a skill](#write-a-skill)) and pins it.
+
+### Security review of a story
+
+A change that touches a security-relevant area gets its own review, with the `security` skill's checks (`skills/security/REVIEW.md`). It runs in the story flows (`issue-gitflow` and `issue-code-daily`) after the tests are fixed and before the risky-path check.
+
+- **When it runs.** The step `security_gate` decides. It runs the review when the plan's `## Security` section names a risk, or when a changed file is under a path the repository lists in `security_paths` in `.claude-factory/config.yaml`:
+
+  ```yaml
+  security_paths:
+    - src/auth/
+    - src/server/permissions.ts
+  ```
+
+  Each entry is a repository path prefix, at most 100 entries of at most 200 characters, and a path that is unsafe (for example `..` or an absolute path) is refused. If the paths or the plan cannot be checked, the review runs.
+- **When it skips.** The run log says why, on the line `SECURITY: skip — …` (for example "the plan names no security risk and the change touches no security path"). Nothing else changes.
+- **The loop.** A reviewer reports each problem with its severity: `[high]`, `[medium]` or `[low]`. The coder fixes every `[high]` and `[medium]` finding; a `[low]` one may stay. The review runs again, at most three times in all. The review is approved only with `VERDICT: APPROVE` and no `[high]` or `[medium]` finding.
+- **Open findings never stop the run.** A finding still open after the loop is written in two places:
+  - the issue report, in a `### Security review` section, with each finding and why the review is not approved or which low findings were left open;
+  - the commit message, as lines `Security finding (open, #N): [severity] …`. At most 20 lines are written; the rest say "see the story report".
+
+  If the result cannot be written, the step stops the run, so the work is kept but nothing is committed with an out-of-date result.
+- **Where the result is kept.** `security-review.json` (the rounds), `security-review.md` and `security-open.txt` in the run folder.
+
+The review is one more reviewer, not a scanner: it reads the change and the checks in the skill, and it does not run a tool.
+
 ### Skill lock of a run
 
 When a run has a plan that is ready to code, the first agent step resolves the plan's skill request and saves the result as `skill-lock.json` in the run folder. It names each skill by `id@version` and digest, with its source kind (`admin` or `builtin`), reason and evidence, and holds the plan hash and the repository commit. It holds no credentials, no paths and no issue text. `run.json` keeps a short copy (`skillLock`).
@@ -10194,6 +10393,8 @@ scf auth clear-copilot-token   # removes the item
 ```
 
 Use a fine-grained GitHub token that has only the Copilot Requests permission. `set-copilot-token` takes no operand or option. The item is a generic password, service `spaghetti-code-foundry`, account `copilot-github-token`. The token must be 8 to 4096 characters with no spaces or control characters, and it is not trimmed. `scf auth status` shows `copilot token: stored` when one is set, and never the value. Each set and clear writes one audit line without the value. If the process stops during a change, the next server start (or the next set or clear) writes one `failed` line saying the outcome is not known, so check `scf auth status` for the real state. If another process holds `auth.lock` at that start, the server keeps trying: again after 1, 5, 15 and 60 seconds, then every 5 minutes, until the line is written. The log says when it waits for the lock. Only the Copilot process gets the token, as `COPILOT_GITHUB_TOKEN`. A `COPILOT_GITHUB_TOKEN` in the server's own environment is ignored: no step, Codex check or provider key gets it. A flow step chooses Copilot with `agent: copilot` (chapter 5, "Agents").
+
+**Setting the Copilot token in the web UI.** An admin can also store, replace or remove the token on the **Models** page, in the **GitHub Copilot token** card under **Coding agents**, with the same rules as the command. The answers are `GET /api/admin/copilot` (`{ tokenSet }`), `PUT /api/admin/copilot/token` (`{ token }`) and `DELETE /api/admin/copilot/token` (`{ removed }`). A token that is not valid gets 400 with the reason. If the secret store cannot be written, the answer is 500 with fixed words, and the card says whether the token was stored or removed or whether that is not known; in that last case, check the status and try again. Each change writes the audit line `copilot-token-set` or `copilot-token-clear`, without the value. The routes are for admins only.
 
 **When the AI sign-in is missing.** Claude steps need a token, or Claude Code's own login on this Mac (`claude /login`). When neither works, the Foundry does not fail the runs. AI jobs wait in the queue, shell-only flows still run, and **Your turn** shows one item for admins, **AI sign-in**: "The Foundry has no AI sign-in", with the two steps `claude setup-token`, then `scf auth set-token`. Every run that stopped on the sign-in is listed under that one item. A user's own waiting run says "waiting for the sign-in" and shows no steps; an admin must set the token. The sign-in is treated as missing only when no token and no key variable is set, and Claude Code's start check says it is signed out, or a step stopped on a sign-in error (`Failed to refresh OAuth token`, `can't save to the Keychain`, `OAuth token has expired`). An install that works with Claude Code's own login is not held. A sign-in error from a user's run stops only that run and does not hold the queue for everyone.
 
@@ -10741,7 +10942,7 @@ A server that waits to restart shows in the
 
 ### Outcomes
 
-The **Outcomes** card sits on the Dashboard after **Cost per day**. It shows the ten outcome
+The **Outcomes** card sits on the Dashboard after **Cost per day**. It shows the twelve outcome
 measures of the runs you can see, for one window: 7, 30 or 90 days (default 30). Each speed or
 cost measure leads a group with the measures to read it with, so a faster number is never shown
 without its quality, rework, policy and user numbers. Measures that are left over are under
@@ -10763,13 +10964,18 @@ does not wait for it.
 
 A user sees only the measures they may see: no **Cost per successful run** and no **Returning users**.
 
+**Top causes.** Under the table, the card lists the causes of **Rounds after the first** with the most
+rounds in the window, at most five, most first: for example "Review findings: 12 rounds". A cause
+with no round is not listed. If no story run was counted, the list says the causes are not known. If
+counted runs had no round, it says "No rounds after the first in this window."
+
 If the card cannot load, it says "Could not load the outcomes." with **Retry**, and the rest of the
 Dashboard is shown. With no data, a measure with no value shows `—` with its **Counted** and
 **Left out** numbers, so you can see how many runs were not counted. If the answer has no measures
 at all, the card says "No outcome measures yet." and shows no table; the filters stay, so you can
 pick another repository, flow or window.
 
-**The ten measures.** Each entry gives the owner, what it is read with, what it counts, the
+**The twelve measures.** Each entry gives the owner, what it is read with, what it counts, the
 definition, and what is not counted.
 
 - **Issue to pull request** (speed, time; owner: repository owner; counts work items). Read with
@@ -10838,6 +11044,25 @@ definition, and what is not counted.
   - *Definition:* The number of accounts that started a run that ended in the window and one that
     ended in the window before it. Only counts are given, never an account.
   - *Not counted:* Runs without an owner. Refinement runs.
+- **Rounds after the first** (rework, count; owner: repository owner; counts runs). Read with
+  First-pass test success and Finished without a person. Decision: whether stories are sent back too
+  often, and for which cause: weak review steps, weak tests or plans that need redoing (setting: review
+  and test steps of the flow).
+  - *Definition:* The mean number of send-back rounds per story run: fix and address steps after the
+    first build, a replan, a red baseline and a resume after the build. A resume that ends an approval
+    wait is not a round. The details give the rounds per cause (review findings, failing tests, replan,
+    baseline red, other), and the number of runs with a round.
+  - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
+    Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
+    such as plan-only flows and runs without an issue. Refinement runs.
+- **Finished without a person** (quality, share; owner: repository owner; counts runs). Read with
+  Rounds after the first and Merge rate. Decision: whether stories reach a delivery without a person
+  approving, answering or resuming them (setting: approval steps of the flow).
+  - *Definition:* The share of story runs delivered with no approval, no answer to a question and no
+    resume by hand. A run delivers when it succeeded and a push policy decision did not deny it.
+  - *Not counted:* Runs without readable evidence (older runs, or a file that is missing, too large or a link).
+    Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs,
+    such as plan-only flows and runs without an issue. Refinement runs.
 
 The card reads `GET /api/outcomes`; its query and who may send which filter are in the API table
 under **Roles and permissions** in section 7.
@@ -11479,6 +11704,7 @@ For the variables below, both names work; if both are set, `SCF_…` wins.
 | `FACTORY_DEVELOP_SETTLE_SEC` | — | Seconds `develop` must stay on one commit before a run that waited for it tries again (default `120`) |
 | `FACTORY_DEVELOP_QUIET_MAX_SEC` | — | The longest wait for a quiet moment in seconds (default `1800`, at most `2100`) |
 | `FACTORY_DEVELOP_QUIET_POLL_SEC` | — | Seconds between two checks while waiting for a quiet moment (default `15`) |
+| `FACTORY_SBOM_BIN` | — | The `syft` program that makes a release's SBOM: an absolute path to an executable file. When it is set, `syft` is not looked up on `PATH` (a wrong value means no tool). Unset, `syft` is found on the build's `PATH` |
 
 Self-update settings for tests and rehearsals. Only the `FACTORY_SELF_UPDATE_…` names are read; they are not in `config.yaml` or the API. Read when the server starts; unset, the normal values apply.
 
@@ -12225,6 +12451,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `branch-red` | asks you first | `develop` or `main` of a watched repository has been red for 30 minutes, in GitHub CI or the Foundry's baseline tests; names the failing workflow or commit. A workflow that `ci-main-red` reports is left out (major) |
 | `red-fix-blocked` | asks you first | `develop` or `main` of a watched repository is red and the latest attempt to make or start its fix story was blocked (for example a hotfix label, the autonomy level, or a fix story closed while the tests still fail); reported at once, with the reason (major) |
 | `red-fix-failed` | asks you first | `develop` or `main` of a watched repository is red and the newest run of its fix story (or CI bug story) failed; reported at once, with the story number, the failed step and its error (major) |
+| `red-fix-waiting` | asks you first | `develop` or `main` of a watched repository is red and the newest run of its fix story (or CI bug story) waits for a person; reported at once, with the story number, the step and the minutes waited (major) |
 | `bot-prs` | asks you first | dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask (minor) |
 
 The automatic repairs the Foundry does today:
@@ -14089,6 +14316,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `context.max_classification` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
 | `context.consumers` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
 | `context.task_max_age_seconds` | Context selection is not used by runs yet; the keys are set in config.yaml for now, and a Settings control is a follow-up. |
+| `connectors.*.id` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.title` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.transport` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.hosts` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.tools` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `connectors.*.credential` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |

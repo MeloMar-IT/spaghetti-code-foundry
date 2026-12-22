@@ -3,7 +3,7 @@ import { validGithubName, githubKey } from "../auth/repo-url.js";
 import { validBranchName } from "../auth/repo-settings.js";
 import { getRepo } from "../auth/repos.js";
 import type { WatcherConfig } from "../config.js";
-import { gh } from "../github.js";
+import { storeFor } from "../stories/store.js";
 import { RECIPE_PATH, storedReleaseRecipes } from "../release/recipe.js";
 import { hasCommit, markCommit, readReleaseState, validCommit, writeReleaseState } from "../release/build-claims.js";
 
@@ -69,13 +69,11 @@ const notFound = (e: unknown): boolean => {
   const err = e as { stderr?: Buffer | string; message?: string };
   return /not found|HTTP 404/i.test(`${err.stderr ?? ""}${err.message ?? ""}`);
 };
-/** A branch name for the URL path: every part encoded, the separators kept. */
-const urlBranch = (branch: string) => branch.split("/").map(encodeURIComponent).join("/");
 
 export async function readMain(repo: string, branch: string, timeoutMs: number): Promise<string> {
   let text: string;
   try {
-    text = await gh(["api", `repos/${repo}/git/ref/heads/${urlBranch(branch)}`], undefined, timeoutMs);
+    text = await storeFor(repo).branchHead(branch, timeoutMs);
   } catch (e) {
     throw new Error(`cannot read the newest commit of ${branch} in ${repo}: ${firstLine(e)}`, { cause: e });
   }
@@ -93,7 +91,7 @@ export async function readMain(repo: string, branch: string, timeoutMs: number):
 async function hasRecipe(repo: string, sha: string, timeoutMs: number): Promise<boolean> {
   if (storedReleaseRecipes(repo).texts.length > 0) return true;
   try {
-    const text = await gh(["api", `repos/${repo}/contents/${RECIPE_PATH}?ref=${sha}`], undefined, timeoutMs);
+    const text = await storeFor(repo).fileAt(RECIPE_PATH, sha, timeoutMs);
     return (JSON.parse(text) as { type?: unknown }).type === "file";
   } catch (e) {
     if (notFound(e)) return false;

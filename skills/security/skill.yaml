@@ -1,0 +1,7 @@
+# Offered by the fixed rules of src/skills/security-rules.ts for TypeScript, Node.js and Java work; loaded only when a plan requests it.
+id: security
+version: 1.0.0
+category: quality
+capabilities: [secure-coding, input-validation, access-control, secrets-handling, injection-prevention, safe-deserialization]
+roles: [coder, reviewer]
+risk: low

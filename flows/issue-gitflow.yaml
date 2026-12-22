@@ -11,6 +11,7 @@
 #   → a split parent built as one change: close its open parts, their dependants wait for it
 #   → lock the plan's code areas (runs on other areas code at the same time)
 #   → Sonnet codes → tests ⟲ fix → 2 × review
+#   → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)
 #   → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)
 #   → docs → commit → push the feature branch
 #   → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)
@@ -736,6 +737,10 @@ steps:
         ## Tests — the concrete test cases to add (unit/integration), including edge cases and failure paths.
         ## Documentation — what goes in the changelog / user guide.
         ## Risks & open points — what could go wrong, migrations, performance, security, compatibility.
+        ## Security — the security risks of this story and how the plan handles each one. One list item per category
+           that applies, starting with its name: `- untrusted input: …`, `- sign-in and permissions: …`,
+           `- personal or secret data: …`, `- new dependencies: …`. When none applies, write the one line `none` instead.
+           When the section lists a risk, request the `security` skill in the SKILL_REQUEST line if the catalogue offers it.
         No new dependencies unless the issue asks for them. Be concrete; skip filler.
       A READY plan has these three sections, each with its own heading: ## Requirements, ## Constraints and ## Acceptance criteria.
       When a CONTEXT list is given above (between === CONTEXT and === END CONTEXT ===), end each item under
@@ -809,6 +814,7 @@ steps:
       - Is the SKILL_REQUEST line valid JSON in the asked form, and is each requested skill justified by its evidence?
       - Is every choice the issue does not settle marked ASSUMED, and no guess marked ASKED?
       - Are the CHECK lines (or the NO_CHECKS reason) things a person can really try, taken from the acceptance criteria?
+      - Does the ## Security section name each security risk of the story (untrusted input, sign-in and permissions, personal or secret data, new dependencies) with how it is handled, or rightly say none? With a risk, does the plan request the security skill?
       Report only real problems, each with what is wrong and what the plan should say instead.
       If review checks given to you ask for a checklist with one answer per item, write it too, before your
       closing lines; its answers are not problems.
@@ -880,6 +886,11 @@ steps:
         ## Missing context — the left-out entries of the CONTEXT list the plan needed, each with its reason, or "none".
         Without a CONTEXT list, leave the [source: …] citations out.
       Keep the ## Asked and assumed section with its ASKED: and ASSUMED: lines, updated to the final plan.
+      Keep the ## Security section of the draft (its list items, or the line none), updated to the final plan:
+        ## Security — the security risks of this story and how the plan handles each one. One list item per category
+           that applies, starting with its name: `- untrusted input: …`, `- sign-in and permissions: …`,
+           `- personal or secret data: …`, `- new dependencies: …`. When none applies, write the one line `none` instead.
+           When the section lists a risk, request the `security` skill in the SKILL_REQUEST line if the catalogue offers it.
       For READY, also add a "## Try it" section right after ## Acceptance criteria: 2 to 4 things that the person who
         approves the change can try, taken from the acceptance criteria, in plain words, each as one list item:
         - CHECK: Try: <what to do> — Expect: <what they should see>
@@ -1377,6 +1388,7 @@ steps:
       out=$(printf '%s\n' "$out" | sed '/^SKILL_REQUEST:/d')
       score() { printf '%s\n' "$1" | sed -n 's/^RISK_SCORE: *\([0-9][0-9]*\).*/\1/p' | tail -1; }
       p=$(score "$out"); [ -n "$p" ] || p=$(score "$FACTORY_OUT_PLAN"); c=$(score "$FACTORY_OUT_PLAN_REVIEW")
+      sec=$(printf '%s\n%s\n' "$out" "$skill_line" | node "$FACTORY_TOOLS/plan-security.mjs" 2>/dev/null) || sec=""
       reason=$(printf '%s\n' "$out" | sed -n 's/^RISK_REASON: *//p' | tail -1)
       if [ -z "$p" ]; then risk=100; reason="the plan has no risk score"; else risk=$p; fi
       rn="${FACTORY_AGENT_OF_PLAN_REVIEW:-the reviewer}"
@@ -1398,6 +1410,7 @@ steps:
       if [ "$gate" = yes ]; then first="$FACTORY_FIRST_APPROVE_PLAN"; else first="$FACTORY_FIRST_NOTHING"; fi
       { echo "$first"; echo
         echo "🤖 **Spaghetti Code Foundry plan**$reviewed"; echo; echo "**Risk: $risk/100**${reason:+ — $reason}"; echo
+        [ -n "$sec" ] && { echo "$sec"; echo; }
         [ -n "$size_note" ] && { echo "**Size:** $size_note"; echo; }
         printf '%s\n' "$plan"
         echo; printf '%s\n' "$skills"
@@ -1863,7 +1876,7 @@ steps:
       VERDICT: APPROVE   or   VERDICT: CHANGES
     routes:
       - if: "^VERDICT: APPROVE\\s*$"
-        goto: risky_check
+        goto: security_gate
   - id: address_review_1
     type: claude
     resume: implement
@@ -2102,7 +2115,7 @@ steps:
       else echo "no round 2 needed: severity $sev, risk $risk"; echo "DONE"; fi
     routes:
       - if: ^DONE\s*$
-        goto: risky_check
+        goto: security_gate
   - id: test_budget_2
     type: shell
     timeout_sec: 3600
@@ -2168,7 +2181,7 @@ steps:
       VERDICT: APPROVE   or   VERDICT: CHANGES
     routes:
       - if: "^VERDICT: APPROVE\\s*$"
-        goto: risky_check
+        goto: security_gate
   - id: address_review_2
     type: claude
     resume: implement
@@ -2395,6 +2408,327 @@ steps:
       - images
       - project_scripts
       - read_only
+  - id: security_gate
+    type: shell
+    description: Does this change need a security review? A risk named in the plan, or a security path touched (the output says why not)
+    run: |
+      node "$FACTORY_TOOLS/security-review.mjs" gate "{{run.dir}}"
+    routes:
+      - if: "^SECURITY: skip\\b"
+        goto: security_settle
+    on_success: security_review
+  - id: security_review
+    type: claude
+    agent_role: reviewer
+    permission_mode: dontAsk
+    allowed_tools:
+      - Read
+      - Glob
+      - Grep
+    max_visits: 3
+    prompt: |
+      Security review. Another AI implemented the GitHub issue below; its changes are
+      uncommitted in this repository (run `git status` and `git diff HEAD`).
+      If the repository name below starts with `local:` (here: {{vars.github_repo}}), it is a local project, and the feature branch may also hold earlier
+      commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too.
+      Review them for security only: correctness and style are for other reviews.
+      Report only real problems, each on one line with file, line, problem and the fix.
+      Start each problem with its severity: [high] (untrusted input reaches a shell, query, path or
+      deserialiser; a missing authentication or permission check; a secret in code or logs), [medium] or [low].
+
+      Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the
+      problems you find, all at once, each once.
+      If the list is not empty, this is a later round: check each earlier finding. Repeat every still-open
+      finding, of any severity, and add any new finding (also one a fix caused). Do not repeat a finding that is fixed.
+
+      Earlier findings (empty in round 1):
+      {{steps.security_round.output}}
+
+      The checks:
+
+      # Security review checks
+
+      - Is input validated at the boundary, with limits on size?
+      - Is identity set by the repository's authentication framework, with the session or token validated and invalid or expired credentials rejected?
+      - Is permission checked on the server for each request and object, denying by default?
+      - Is any secret in code, tests, logs or responses?
+      - Is a shell command, SQL query or path built from untrusted text? Is path containment separator-aware (not a bare prefix), with symlinks (real paths) and the check-then-use race handled? For a write, is the target checked before it is created or truncated?
+      - Is untrusted data deserialised into objects?
+      - Does a test cover a refused case?
+      - Report a real problem as `[high]` when untrusted input reaches a shell, query, path or deserialiser, or an authentication or permission check is missing; otherwise `[medium]`.
+
+      The security gate:
+      {{steps.security_gate.output}}
+
+      {{steps.pull_ticket.output}}
+      {{task}}
+
+      Write VERDICT: APPROVE when no [high] or [medium] finding is open; a [low] finding does not block, list it.
+      End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
+      VERDICT: APPROVE   or   VERDICT: CHANGES
+    routes:
+      - if: ^\s*(?:[-*]\s+|\d+[.)]\s+)?(?:\*\*)?\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\]
+        goto: security_round
+      - if: "^VERDICT: APPROVE\\s*$"
+        goto: security_settle
+    on_success: security_round
+  - id: security_round
+    type: shell
+    jump_only: true
+    max_visits: 3
+    description: Keep the findings of this round; after the third review (or when they cannot be kept) the loop ends
+    run: |
+      node "$FACTORY_TOOLS/security-review.mjs" record "{{run.dir}}" || { echo "security review: the findings could not be recorded"; echo "NEXT: settle"; }
+    routes:
+      - if: "^NEXT: settle\\s*$"
+        goto: security_settle
+    on_success: address_security
+  - id: address_security
+    type: claude
+    jump_only: true
+    max_visits: 2
+    prompt: |-
+      A security review of your change found the problems below. Fix every [high] and [medium] point;
+      a [low] point may stay. For a point you disagree with, say why in one line.
+      Never weaken a check, a validation or a test to make a finding go away. Keep the tests passing.
+      If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it
+      (in whichever of the two files has it) and follow its rules in your change.
+
+      Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+      You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      {{steps.security_review.output}}
+
+
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
+    on_success: run_tests_security
+    resume: implement
+    allow_commands:
+      - images
+      - project_scripts
+      - read_only
+  - id: run_tests_security
+    type: shell
+    timeout_sec: 7200
+    github_tests: unless_quick
+    run: |-
+      quarantine_ok=yes
+      rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
+      git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
+      flow_unchecked=""; node "$FACTORY_TOOLS/flow-check" 2>&1 || { rc=$?; flow_unchecked=1; [ "$rc" -eq 3 ] || echo "flow check: could not run (exit $rc) — the full test suite runs"; }
+      if [ -f "{{run.dir}}/static-check-off" ]; then echo "static checks: off for this story — $(cat "{{run.dir}}/static-check-off")"
+      else
+      sc="$FACTORY_VAR_STATIC_CHECK_CMD"
+      case "$sc" in
+        ""|off|no|none) sc=""; echo "static checks: off (static_check_cmd is empty or off)" ;;
+        auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
+      esac
+      if [ -n "$sc" ]; then
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        case "$scode" in
+          0) echo "static checks passed" ;;
+          126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
+          *) tail -150 "{{run.dir}}/static.log"; echo "static checks FAILED (exit $scode) — the tests of this loop did not run"
+            exit 1 ;;
+        esac
+      fi
+      fi
+      cmd="$FACTORY_VAR_TEST_CMD"
+      if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
+      if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
+      suite="$cmd"
+      export FACTORY_TEST_REPORT_DIR="{{run.dir}}"
+      [ ! -f "$FACTORY_TOOLS/test-activity/env.sh" ] || . "$FACTORY_TOOLS/test-activity/env.sh"
+      marker="{{run.dir}}/tests.marker"; touch "$marker"
+      if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""
+      else
+      all_cmd="$cmd"; q="$FACTORY_VAR_QUICK_TEST_CMD"
+      case "$q" in
+        ""|off|no|none) q=""; echo "quick tests: none set (quick_test_cmd) — the full suite runs" ;;
+        auto) q=""; picked="{{run.dir}}/affected-command"; rm -f "$picked"
+          node "$FACTORY_TOOLS/affected-tests.mjs" select "{{run.dir}}" "$cmd" "$picked" || echo "affected tests: the selection could not run — the full suite runs"
+          if [ -s "$picked" ]; then q=$(cat "$picked"); cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):"; fi ;;
+        *) cmd="$q"; echo "the quick tests of this story (the full tests run on the merge result):" ;;
+      esac
+      if [ -n "$q" ] && [ -f package.json ]; then s=$(printf '%s\n' "$q" | sed -nE 's/^(npm|pnpm|yarn|bun) run ([^ &|;]+).*/\2/p'); if [ -n "$s" ] && ! grep -Fq "\"$s\":" package.json; then echo "quick tests: quick_test_cmd runs the script $s, which package.json does not have — the full suite runs"; cmd="$all_cmd"; q=""; fi; fi
+      fi
+      echo "\$ $cmd"
+      gh_out=""; gh_code=2
+      [ -f "{{run.dir}}/baseline-red.json" ] || { gh_out=$(node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null); gh_code=$?; }
+      [ -z "$gh_out" ] || printf '%s\n' "$gh_out"
+      if [ "$gh_code" -le 1 ]; then
+        if [ "$gh_code" -eq 0 ]; then code=0; else code=1; fi
+        printf '%s\n' "$gh_out" > "{{run.dir}}/tests.log"
+        echo; echo "=== summary ==="
+        { [ "$code" -eq 0 ] && echo "result: PASSED (on GitHub)" || echo "result: FAILED (on GitHub)"; } | tee "{{run.dir}}/last-tests.txt"
+        exit "${code}"
+      fi
+      loads=0; alone_failed=""; alone_left=""
+      trap 'if [ -n "$alone_failed" ]; then echo; echo "load check: they fail alone too (exit $alone_failed) — the fix step gets the output of the run alone:"; tail -100 "{{run.dir}}/tests.alone.log"; fi' EXIT
+      load_check() {
+        FACTORY_ENV_STOP_FILE=/dev/null node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" no-hung >/dev/null 2>&1 || return 2
+        alone=$(node "$FACTORY_TOOLS/load-check.mjs" judge "$marker" "{{run.dir}}" "$1") && [ -n "$alone" ] || return 2
+        excuse=""; if [ -n "$quarantine_ok" ] && node "$FACTORY_TOOLS/quarantine.mjs" check "{{run.dir}}" "$1"; then excuse=yes; fi
+        [ "$2" != quarantine ] || [ -n "$excuse" ] || return 2
+        echo "load check: every failing test failed by a timeout — running only those test files, with one worker:"; echo "\$ $alone"
+        adir="{{run.dir}}/load-alone"; rm -rf "$adir"; rm -f "{{run.dir}}/tests.alone.log"
+        mkdir -p "$adir" && node "$FACTORY_TOOLS/load-check.mjs" snapshot "$adir" || return 2
+        w=SCF; env "${w}_TEST_WORKERS=1" PYTEST_XDIST_AUTO_NUM_WORKERS=1 FACTORY_TEST_REPORT_DIR="$adir" node "$FACTORY_TOOLS/test-env" silence "$FACTORY_TOOLS/test-slot" "{{run.dir}}/../../test-slots" sh -c "$alone" > "{{run.dir}}/tests.alone.log" 2>&1; acode=$?
+        alone_left=yes
+        result=$(node "$FACTORY_TOOLS/load-check.mjs" alone "{{run.dir}}" "$adir" "{{run.dir}}/tests.alone.log" "$acode") || result=unproven
+        if [ "$result" = failed ]; then alone_failed=$acode; node "$FACTORY_TOOLS/quarantine.mjs" real "{{run.dir}}" || true; return 1; fi
+        if [ "$result" != passed ]; then
+          if [ "$result" = unfinished ]; then echo "load check: the run alone did not finish or could not run (exit $acode) — the step goes on as without this check"
+          else echo "load check: cannot tell that the run alone ran the tests of every one of those files — the step goes on as without this check"; fi
+          echo "the end of the run alone:"; tail -15 "{{run.dir}}/tests.alone.log"
+          echo "load check: the end of the failed run:"; tail -60 "{{run.dir}}/tests.log"; return 2
+        fi
+        node "$FACTORY_TOOLS/quarantine.mjs" note "{{run.dir}}" || true
+        if [ -n "$excuse" ]; then alone_left=""; node "$FACTORY_TOOLS/quarantine.mjs" show "{{run.dir}}" || true; return 3; fi
+        loads=$((loads + 1)); alone_left=""
+        if [ "$loads" -ge 2 ]; then
+          if [ -n "$holds_develop" ]; then "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || echo "load check: could not give up develop"; fi
+          node "$FACTORY_TOOLS/load-check.mjs" busy "{{run.dir}}"; exit 1
+        fi
+        echo "load check: failed on load, passed alone — the whole suite runs once more when the machine is calmer"
+        node "$FACTORY_TOOLS/load-check.mjs" calm "{{run.dir}}" || true
+        return 0
+      }
+      pass_quarantined() { code=0; rm -f "{{run.dir}}/failed-tests.txt"; echo "result: PASSED except quarantined tests (they failed by a timeout and passed alone)" | tee -a "{{run.dir}}/last-tests.txt"; }
+      node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+      first=""; [ -s "{{run.dir}}/failed-tests.txt" ] && first=$(node "$FACTORY_TOOLS/failed-first.mjs" command "{{run.dir}}" "$cmd")
+      if [ -n "$first" ]; then
+        full="$cmd"; cmd="$first"
+        echo "first the tests that failed last time (the whole suite runs when they pass):"; echo "\$ $cmd"
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+        cmd="$full"; loaded=""
+        if [ "$code" -ne 0 ] && node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code"; then
+          tail -150 "{{run.dir}}/tests.log"; echo; echo "=== summary ==="
+          { "$FACTORY_TOOLS/test-summary" "$marker"; echo "result: FAILED (exit $code) — tests that failed before still fail; the whole suite did not run"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+          load_check "$cmd"; lc=$?
+          if [ "$lc" -eq 0 ] || [ "$lc" -eq 3 ]; then loaded=yes
+          else
+            node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
+            exit 1
+          fi
+        fi
+        if [ -n "$loaded" ]; then
+          cmd="$suite"; echo "\$ $cmd"
+          node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        else
+          node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" || { node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"; exit 1; }
+          if [ "$code" -eq 0 ]; then echo "they pass now — running the whole suite"; else tail -20 "{{run.dir}}/tests.log"; echo "the first run named no failing test — running the whole suite"; fi
+        fi
+        touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
+      fi
+      FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      if { [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; } && [ -n "$q" ] && [ "$cmd" = "$q" ]; then
+        echo "the quick test command could not run (exit $code) — running the full suite"; cmd="$all_cmd"; echo "\$ $cmd"; touch "$marker"; [ -z "$FACTORY_TEST_ACTIVITY_FILE" ] || rm -f "$FACTORY_TEST_ACTIVITY_FILE"
+        node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+      fi
+      tail -150 "{{run.dir}}/tests.log"
+      echo; echo "=== summary ==="
+      { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+      node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+      node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
+      if [ "$code" -ne 0 ]; then
+        load_check "$cmd"; lc=$?; again=""
+        if [ "$lc" -eq 0 ]; then
+          again=load; cmd="$suite"; echo "\$ $cmd"
+          node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true
+        elif [ "$lc" -eq 3 ]; then pass_quarantined
+        fi
+        while [ -n "$again" ]; do
+          alone_left=""; touch "$marker"; if [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" purge "{{run.dir}}"; fi
+          mv -f "{{run.dir}}/tests.log" "{{run.dir}}/tests.first.log"
+          FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?
+          tail -150 "{{run.dir}}/tests.log"
+          echo; echo "=== summary ==="
+          { "$FACTORY_TOOLS/test-summary" "$marker"; [ "$code" -eq 0 ] && echo "result: PASSED" || echo "result: FAILED (exit $code)"; } | tee "{{run.dir}}/last-tests.txt"
+          node "$FACTORY_TOOLS/test-times.mjs" "$marker" "{{run.dir}}" || true; FACTORY_TEST_ACTIVITY_CMD="$cmd" node "$FACTORY_TOOLS/test-activity.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/test-sizes.mjs" "{{run.dir}}" || true; node "$FACTORY_TOOLS/home-watch.mjs" after "{{run.dir}}" 2>/dev/null || echo "home-watch: not checked — the check could not run"
+          node "$FACTORY_TOOLS/failed-first.mjs" record "$marker" "{{run.dir}}" "$code" || true
+          again=""
+          if [ "$code" -eq 0 ]; then echo "passed the second time: a flaky test, not a real failure"; else rm -f "{{run.dir}}/tests.first.log"; fi
+          if [ "$code" -ne 0 ]; then
+            load_check "$cmd"; lc=$?
+            if [ "$lc" -eq 0 ]; then again=load; cmd="$suite"; echo "\$ $cmd"; node "$FACTORY_TOOLS/test-env" docker "{{run.dir}}" "$cmd" || exit 1; node "$FACTORY_TOOLS/home-watch.mjs" before "{{run.dir}}" 2>/dev/null || true; elif [ "$lc" -eq 3 ]; then pass_quarantined; fi
+          fi
+        done
+      elif [ "$cmd" = "$suite" ]; then node "$FACTORY_TOOLS/quarantine.mjs" clean "{{run.dir}}" || true
+      fi
+      node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
+      exit "$code"
+    on_failure: fix_tests_security
+    on_success: security_review
+    jump_only: true
+    max_visits: 5
+  - id: fix_tests_security
+    type: claude
+    resume: implement
+    jump_only: true
+    max_visits: 3
+    prompt: |-
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      change a test only if the test itself is wrong, and say so.
+      You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
+
+      Rules for tests (for every test runner):
+      Setting test_rules is `{{vars.test_rules}}`: when it is `no`, ignore every rule below except the time budget.
+      - If the repository has docs/TESTING.md, follow it; where it differs from these rules, it wins.
+      - Test the details in small unit tests (call the function: no server, process or real repository). Keep end-to-end tests few.
+      - A decision made by one step (a gate or a check) is tested by running just that step, with the repository's own helper for it if there is one, not by a whole pipeline run.
+      - Use fakes and a fake clock instead of real processes and fixed waits; wait for the event you expect, never for a fixed time.
+      - Build expensive setup once per file (`beforeAll`, a fixture with module or class scope), not in every test.
+      - In a test helper, don't start a new process for each call when an in-process fake works.
+      - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
+      - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
+      - A test that checks timing uses a generous limit or a fake clock.
+      - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
+        `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
+        If it passes alone, it is load, not code: say so and don't change the timeout.
+        If you cannot run one file alone, skip this check, say why, don't raise the timeout, and go on with the fix.
+      - Time budget (setting test_file_budget_sec: `{{vars.test_file_budget_sec}}` seconds; `0` means no budget, ignore this rule):
+        each new or changed test file should pass alone within it. When it is over, make it faster, or add a comment line in
+        the file that starts with `test-budget:` and gives the reason.
+      - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
+
+      {{steps.run_tests_security.output}}
+
+      Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
+    on_success: run_tests_security
+    allow_commands:
+      - images
+      - project_scripts
+      - read_only
+  - id: security_settle
+    type: shell
+    jump_only: true
+    description: "Record the security review: skipped, approved, not approved, or the findings left open (open findings never fail the run; a result that cannot be written does)"
+    run: |
+      node "$FACTORY_TOOLS/security-review.mjs" settle "{{run.dir}}" || { echo "security review: the result could not be written — the run stops here, the work is kept"; exit 1; }
+    on_success: risky_check
   - id: risky_check
     type: shell
     on_failure: fail
@@ -2463,12 +2797,20 @@ steps:
       Which round is this? If the list of earlier findings below is empty, this is round 1: report ALL the problems you find, all at
       once, each once. Do not keep a problem back for a later round.
       If the list is not empty, this is a later round: do not look for new problems. For each earlier [high] [changed] finding,
-      check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags. Add a new
+      check that it is fixed; check that the fixes broke nothing. Repeat a finding that is not fixed, with its tags and its id
+      from the list, e.g. `[high] [changed] (F1) src/a.ts:12 problem, fix`. Add a new
       finding only when a fix of an earlier round caused it, and then write [caused by fix] after its tags. Leave out all other
       new findings, however real they look: the earlier rounds had their chance.
 
       Earlier findings (empty in round 1):
       {{steps.risky_round.output}}
+
+      The coder's answer to the last round (empty in round 1). A line `DISAGREE F<n>: <reason>` says the coder did not fix F<n>, and why:
+      - If the reason is right, leave F<n> out: it no longer blocks.
+      - If the reason is wrong, repeat F<n> with [reason wrong] after its tags, and say in one line why the reason does not hold.
+      - If you cannot tell, repeat F<n> with [question] after its tags, and the question. It stays [high] and blocks like any
+        [high] [changed] finding.
+      {{steps.address_reliability.output}}
 
       # Reliability review checks
 
@@ -2495,7 +2837,7 @@ steps:
 
       {{steps.pull_ticket.output}}
 
-      Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed, or a new one caused by a fix).
+      Write VERDICT: CHANGES only when a [high] [changed] finding is open (an earlier one not fixed and not rightly disputed, one marked [reason wrong] or [question], or a new one caused by a fix).
       A [medium] or [low] finding, and a [high] finding marked [untouched], never block: they go to a follow-up story, so list them
       (in round 1) but write VERDICT: APPROVE when no [high] [changed] finding is open.
       End with these two lines: SEVERITY: high | medium | low | none   (the most serious problem)
@@ -2554,8 +2896,10 @@ steps:
     max_visits: 2
     prompt: |-
       A reliability review of your change found the problems below. Fix every [high] point of the changed behaviour (not the
-      ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. For a point you disagree with,
-      explain why in one line. Where a failure is covered only by fakes or not at all, add a test of the
+      ones marked [untouched]); a [medium] or [low] point goes to a follow-up story, so leave it alone. Each finding has an id
+      (F1, F2, …) in the list below. For a [high] point you do not fix because you disagree with it, write one line
+      `DISAGREE F<n>: <your reason>` (the id from the list, the reason on the same line). The next review round reads these lines;
+      a point you neither fix nor answer this way is reported again. Where a failure is covered only by fakes or not at all, add a test of the
       real chain. Keep tests passing; don't write docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
@@ -2579,6 +2923,10 @@ steps:
         the file that starts with `test-budget:` and gives the reason.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
+      The findings with their ids:
+      {{steps.risky_round.output}}
+
+      The review:
       {{steps.reliability_review.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
@@ -3071,7 +3419,10 @@ steps:
       esac
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
-      git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
+      set -- -m "Resolve #$FACTORY_VAR_ISSUE: $title" -m "Written by ${FACTORY_AGENT_OF_IMPLEMENT:-Claude}, reviewed by $rv, tests passing. Spaghetti Code Foundry run $FACTORY_RUN_ID"
+      open=""; if [ -e "{{run.dir}}/security-open.txt" ]; then open=$(cat "{{run.dir}}/security-open.txt") || { echo "security review: the open findings cannot be read — nothing is committed"; exit 1; }; fi
+      [ -n "$open" ] && set -- "$@" -m "$open"
+      git commit -q "$@"
       git log --oneline -1
     routes:
       - if: "^RISKY_RECHECK:"
@@ -4639,6 +4990,7 @@ steps:
         echo; echo "### Review ($rv)"
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
+        [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
         [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }
