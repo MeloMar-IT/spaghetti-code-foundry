@@ -279,6 +279,11 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE users/:id/second-factor": no(`users/${UNKNOWN}/second-factor`, 404),
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
+  "GET roles": no("roles", 200),
+  "POST roles": no("roles", 400, {}),
+  "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
+  "DELETE roles/:name": no("roles/nope", 404),
+  "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
   "GET service-accounts": no("service-accounts", 200),
   "POST service-accounts": no("service-accounts", 400, {}),
   "PUT service-accounts/:id": no(`service-accounts/${UNKNOWN}`, 404, {}),
@@ -1620,6 +1625,110 @@ describe("starting release-build through the server", () => {
     expect(like.status).toBe(403);
     expect(like.error()).toContain('not "feature"');
     await ctx.scheduler.idle();
+  });
+});
+
+describe("roles and grants over HTTP (#1702)", () => {
+  const start = (who: TestSession, body: unknown) => call(who, "POST", "/api/runs", body);
+  const grant = (grants: unknown) => call(admin, "PUT", `/api/users/${ann.user.email}/grants`, { grants });
+  const lines = () => readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { action: string; target?: string });
+  const DENIED = "your role does not allow this here";
+  let repoId: string;
+  let waiting: string;
+
+  beforeAll(async () => {
+    waiting = await waitingRun(ann);
+    const repos = (await call(ann, "GET", "/api/repos")).json() as { id: string }[];
+    repoId = repos.find((r) => JSON.stringify(r).includes("acme/app"))!.id;
+    expect((await call(admin, "PUT", "/api/flows/owned", { yaml: QUICK("owned", "vars:\n  github_repo: acme/app\n"), scope: "repo" })).status).toBe(200);
+  });
+  afterAll(async () => {
+    await grant([]);
+    await ctx.scheduler.idle();
+  });
+
+  it("lets an admin make roles and a user not", async () => {
+    expect((await call(admin, "POST", "/api/roles", { name: "reader", permissions: ["see-work"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "worker", permissions: ["see-work", "start-work"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "releaser", permissions: ["see-work", "start-work", "release"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "reader", permissions: [] })).status).toBe(409);
+    expect((await call(admin, "PUT", "/api/roles/user", { permissions: [] })).status).toBe(409);
+    expect((await call(admin, "DELETE", "/api/roles/admin")).status).toBe(409);
+    expect((await call(ann, "POST", "/api/roles", { name: "mine", permissions: [] })).status).toBe(403);
+    expect((await call(ann, "PUT", `/api/users/${ann.user.id}/grants`, { grants: [] })).status).toBe(403);
+    const listed = (await call(admin, "GET", "/api/roles")).json() as { roles: { name: string }[] };
+    expect(listed.roles.map((r) => r.name)).toEqual(["admin", "user", "reader", "releaser", "worker"]);
+  });
+
+  it("takes the approval away for a workspace, and still lets the run be read", async () => {
+    expect((await grant([{ role: "reader", workspace: "default" }])).status).toBe(200);
+    expect((await call(ann, "GET", `/api/runs/${waiting}`)).status).toBe(200);
+    const denied = await call(ann, "POST", `/api/runs/${waiting}/approve`, {});
+    expect(denied.status).toBe(403);
+    expect(denied.error()).toBe(DENIED);
+    // a run that names no repository is in the workspace of its job: the workspace grant still stops it
+    const noRepo = await start(ann, { flow: "walk", task: "no repository" });
+    expect(noRepo.status).toBe(403);
+    expect(noRepo.error()).toBe(DENIED);
+  });
+
+  it("checks start-work and release against the repository of a started run", async () => {
+    expect((await grant([{ role: "reader", repo: repoId }])).status).toBe(200);
+    const none = await start(ann, { flow: "owned" });
+    expect(none.status).toBe(403);
+    expect(none.error()).toBe(DENIED);
+    expect((await grant([{ role: "worker", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "rb-input", vars: { github_repo: "acme/app" } })).status).toBe(403);
+    expect((await start(ann, { flow: "owned" })).status).toBe(201);
+    expect((await grant([{ role: "releaser", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "rb-input", vars: { github_repo: "acme/app" } })).status).toBe(201);
+  });
+
+  it("lets a repository grant beat a workspace grant", async () => {
+    expect((await grant([{ role: "reader", workspace: "default" }, { role: "worker", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "owned" })).status).toBe(201);
+    expect((await grant([{ role: "reader", workspace: "default" }])).status).toBe(200);
+    expect((await start(ann, { flow: "owned" })).status).toBe(403);
+  });
+
+  it("refuses a bad grant and an admin account", async () => {
+    expect((await grant([{ role: "nope", workspace: "default" }])).status).toBe(400);
+    expect((await call(admin, "PUT", `/api/users/${admin.user.id}/grants`, { grants: [] })).status).toBe(409);
+  });
+
+  it("refuses to delete a role that is granted, and then deletes it and lets the run go on", async () => {
+    const busy = await call(admin, "DELETE", "/api/roles/reader");
+    expect(busy.status).toBe(409);
+    expect(busy.error()).toBe("the role is granted to 1 account; take the grants away first");
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "POST", `/api/runs/${waiting}/approve`, {})).status).toBe(202);
+    expect((await call(admin, "DELETE", "/api/roles/reader")).status).toBe(200);
+    await ctx.scheduler.idle();
+  });
+
+  it("writes an audit line for each change", () => {
+    const seen = lines().map((l) => l.action);
+    for (const action of ["role-create", "grant-change", "role-delete"]) expect(seen, action).toContain(action);
+    expect(lines().filter((l) => l.action === "role-create").map((l) => l.target)).toEqual(["reader", "worker", "releaser"]);
+  });
+
+  it("keeps a repository that a role is granted for, so removing it cannot drop the restriction", async () => {
+    // a role that may remove repositories but not approve: without the guard, removing the record would end the restriction
+    expect((await call(admin, "POST", "/api/roles", { name: "keeper", permissions: ["see-work", "manage-repos"] })).status).toBe(201);
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "POST", "/api/repos", { name: "acme/granted" })).status).toBe(201);
+    const repos = (await call(ann, "GET", "/api/repos")).json() as { id: string }[];
+    const id = repos.find((r) => JSON.stringify(r).includes("acme/granted"))!.id;
+    expect((await grant([{ role: "keeper", repo: id }])).status).toBe(200);
+    for (const path of [`/api/repos/${id}`, "/api/repos/acme/granted"]) {
+      const refused = await call(ann, "DELETE", path);
+      expect(refused.status, path).toBe(409);
+      expect(refused.error()).toBe("a role is granted for this repository; take the grant away first");
+    }
+    expect(JSON.stringify((await call(ann, "GET", "/api/repos")).json())).toContain("acme/granted");
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "DELETE", `/api/repos/${id}`)).status).toBe(200);
+    expect((await call(admin, "DELETE", "/api/roles/keeper")).status).toBe(200);
   });
 });
 

@@ -8045,6 +8045,11 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/users/:id/app-repos` | yes | no | secret | set the repositories an account may connect through the GitHub App (`owner/name` or `owner/*`); an empty list allows none |
 | `PUT /api/users/:id/ai-account` | yes | no | secret | choose the shared AI account of one account for its Claude steps (`claude`) and its Codex steps (`codex`); `null` or an empty text means the owner's setup, a field left out stays; audited |
 | `DELETE /api/users/:id` | yes | no | secret | delete an account with its sessions, repositories, refinement sessions, Ask Foundry conversations and stored credentials |
+| `GET /api/roles` | yes | no | secret | the permissions, the built-in roles (`admin`, `user`) and the custom roles with their permissions, and the grants of each account that has any |
+| `POST /api/roles` | yes | no | secret | make a custom role (`name`: lowercase letters, digits and dashes, at most 40; `permissions`: a list of permission names, may be empty); `admin` and `user` are built in (409); an existing name answers 409; answers 201; writes the audit line `role-create` |
+| `PUT /api/roles/:name` | yes | no | secret | replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change` |
+| `DELETE /api/roles/:name` | yes | no | secret | delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete` |
+| `PUT /api/users/:id/grants` | yes | no | secret | set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{"role":"reader","workspace":"default"}` or `{"role":"reader","repo":"<repository id>"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change` |
 | `GET /api/service-accounts` | yes | no | secret | list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token |
 | `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
 | `PUT /api/service-accounts/:id` | yes | no | secret | change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it) |
@@ -8205,6 +8210,37 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `POST /api/help/context` | yes | yes | inbox | what Ask Foundry would take from a page context, before you send it with a question: the envelope as it would be kept (the page, the selected things, the filters, the marked text; what is too much is cut and named), its size and the limits, the page it is for your role, and the things on it that the server finds for your account; a thing that does not exist and one you may not see are only counted together; nothing is stored and no model is called; 400 for a context that holds anything else, 503 while Ask Foundry is switched off |
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
+
+**Named permissions, custom roles and grants (#1702).** Every call in the table is also checked against a named permission. The eleven permissions are:
+
+- `see-work`: read runs, the queue, the feed, search, repositories and refinement sessions
+- `start-work`: start, cancel, resume and archive runs; make changes and refinement sessions
+- `approve`: answer, approve or reject a run, and act on a card in Your turn
+- `release`: start a release build of a repository
+- `see-costs`: read the cost of work: server totals, statistics and the spending limit of an issue
+- `manage-watchers`: change and run the watchers of repositories
+- `manage-repos`: connect, change and remove repositories and their settings
+- `ask-foundry`: use Ask Foundry
+- `own-account`: change your own password, view, stored secrets and notification settings
+- `manage-accounts`: manage accounts, service accounts, roles, grants and the audit log
+- `manage-install`: change the settings, flows, plugins and everything else of the install
+
+The built-in role `admin` holds all eleven. The built-in role `user` holds `see-work`, `start-work`, `approve`, `release`, `manage-repos`, `ask-foundry` and `own-account`. Both built-in roles cannot be deleted. An install with no custom roles and no grants works exactly as before; `users.json` needs no migration.
+
+**Custom roles.** An admin makes a role from any list of permissions, changes its permissions and deletes it: `scf roles add <name> --permissions see-work,approve`, `scf roles set <name> --permissions …`, `scf roles remove <name>`, or the routes `POST /api/roles`, `PUT /api/roles/:name` and `DELETE /api/roles/:name`. A role that is still granted to an account cannot be deleted; take the grants away first. The web interface has no screen for roles yet.
+
+**Grants.** An admin gives a role to one person for one workspace or one repository: `scf users grants <id> --grants '[{"role":"reader","workspace":"default"}]'`, or `PUT /api/users/:id/grants` with `{"role":"reader","repo":"<repository id>"}` in the list. `[]` takes every grant away. Each role, grant and role change writes an audit line: `role-create`, `role-change`, `role-delete` or `grant-change`. Setting the same roles again writes nothing.
+
+How a grant applies:
+
+- The most specific place wins: a repository grant beats a workspace grant, which beats the built-in role of the account. Several grants at the same level add up. With no grant, the built-in role applies.
+- A grant can only take rights away. It never opens a call that the table answers `no` for a user, and an admin ignores grants. A service account cannot hold grants.
+- A read through a list (runs, feed, search, repositories and so on) is allowed when the permission is held in the built-in role or in any grant. In this part the list itself is not filtered by grant: a workspace whose grant lacks `see-work` still shows its items in a list. Filtering lists by grant is left for a later part.
+- A change through a list rule (for example `POST changes` or `POST your-turn/act`) needs the permission in every grant and in every workspace without one, because the rule cannot say which repository it changes.
+- Starting a run (`POST runs`) needs `start-work` on the repository the run works on, and `release` too for a release build.
+- A failed read of the roles, or a `roles.json` that cannot be used, gives an account with grants a plain 500 (`the role list is not working; see the server log`). It never gives a wider answer. Accounts without grants do not read `roles.json`.
+
+**Going back to an older version.** An older version cannot read `users.json` once an account has a grant. Before you go back, take every grant away (`scf users grants <id> --grants '[]'` for each such account). Custom roles in `roles.json` are then ignored by the older version.
 
 
 ### SonarQube
