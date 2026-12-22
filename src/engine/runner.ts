@@ -902,9 +902,10 @@ async function drive(
         if (docker) log("· run container: Docker for tests is on for this repository (a rootless Docker of its own, removed with the run)");
         // the hosts the run's proxy lets through: GitHub, the package registries, the workspace's hosts and the model hosts (#1468)
         const egress = summary.flowDef
-          ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts, readAccount })
+          ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts, readAccount, watcherConnectors: summary.watcherConnectors, toolProfile: summary.toolProfile })
           : undefined;
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
+        if (egress) engine.connectorHosts = egress.connectors;
         // the tools the run needs: the service checks the run image for them before the first step (#1465)
         const tools = summary.flowDef ? runTools({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary) }) : undefined;
         const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, place: () => engine.heldPlace, save, restartReason: RESTART_INTERRUPT, log });

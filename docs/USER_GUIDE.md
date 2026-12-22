@@ -8512,6 +8512,16 @@ What happens when it does not fit:
 
 The granted connectors appear in the step record as `connectors`, and in `skills.grant` when skills are on. The step log has one `connectors: granted …` line. A step that names nothing gets none, and its record shows `connectors: []`.
 
+#### Connector hosts in a run container (#1743)
+
+A run container reaches only the hosts on its proxy's list: GitHub, the package registries, the model hosts, the workspace's own hosts, and now the `hosts` of the connectors its steps are granted. A run without connectors gets exactly the same list as before.
+
+- A connector's hosts are added after the rest of the list. A wildcard host (`*.example.com`), a private or loopback address, `localhost` and an IPv6 address cannot be listed. Such a connector is not listed, and its reason is shown; its other hosts are still added.
+- A step that is granted a connector that cannot be reached is refused before any agent starts, with `[connector-host]` and the reason in the log.
+- The step log has one `network: connector hosts: …` line with the hosts added, and one `network: connector <id> cannot be reached from the run container: <reason>` line for each connector with a gap.
+- A run container still does not load connectors (`[connector-container]`), so the list is in place for later work and does not yet let a step use a connector in a container.
+- A running proxy keeps the list it was started with. A later start of a step that asks for a different list is refused with "stop the run to apply it"; the retained step's result is kept.
+
 ### Automatic skills
 
 Skills are on by default. For the shipped flows nobody has to set anything up: the Foundry picks the skills, checks them, locks them and loads them. It never installs, downloads or grants anything. This part gives the whole picture and links to the sections below for the detail.
