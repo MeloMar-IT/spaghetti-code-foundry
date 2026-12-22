@@ -1203,7 +1203,10 @@ export class Watcher {
     // a new run reads the watcher's reference repositories (#878); a resume keeps the list saved with the run
     const refs = this.cfg.reference_repos;
     const withRefs = job.kind === "run" && refs?.length ? { ...job, references: { repos: [...refs], ...(this.cfg.reference_private_ok ? { privateOk: true as const } : {}) } } : job;
-    const runId = this.d.scheduler.submit(withRefs, { ...meta, ...queuedBy, ...(job.kind === "run" ? { owner } : {}) });
+    // a new run also reads the connectors the watcher allows (#1739); an admin sets them
+    const conns = this.cfg.connectors;
+    const withConns = job.kind === "run" && conns?.length ? { ...withRefs, connectors: [...conns] } : withRefs;
+    const runId = this.d.scheduler.submit(withConns, { ...meta, ...queuedBy, ...(job.kind === "run" ? { owner } : {}) });
     const actor = ActorSchema.safeParse({ kind: "watcher", id: this.cfg.id });
     emitLiveTelemetry("watcher", "watcher.queued", { ...this.teleLabels(), runId, ...(actor.success ? { actor: actor.data } : {}) });
     return runId;

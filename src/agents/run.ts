@@ -66,7 +66,9 @@ import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { repositoryFact } from "../engine/policy-hooks.js";
 import type { ToolProfile } from "../tool-profile/schema.js";
 import type { SessionMapping } from "../tool-profile/session.js";
-import { agentSandboxed, claudeIsolated, codexIsolated, codexSandbox, gateTarget, isolationSkills, resolveStepProfile, type StepProfile, type StepProfiledFields } from "./tool-gate.js";
+import { agentSandboxed, claudeIsolated, codexIsolated, codexSandbox, gateTarget, isolationSkills, resolveStepProfile, stepConnectorGrant, type StepProfile, type StepProfiledFields } from "./tool-gate.js";
+import type { StepConnectorGrant } from "../tool-profile/resolve.js";
+import { workspaceConnectors } from "../workspaces/index.js";
 
 export { codexSandbox, claudeIsolated, isolationSkills };
 
@@ -330,6 +332,8 @@ interface Gate {
   bounded: BoundPrompt;
   /** Folders the agent may read but not edit (the run's context folder). Claude only; Codex reads the disk and never writes there. */
   readOnlyDirs?: string[];
+  /** The connectors the step names and got (#1739); kept out of `toolCheck`, which exists only when skills are on. */
+  connectorGrant?: StepConnectorGrant;
 }
 
 interface WithOptions extends Gate {
@@ -698,8 +702,8 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   if (isolatedSession && !engine.config.isolate_agents && !isolated) engine.log("    · skills: this session runs without the personal Claude setup");
   let claudeSkills = skills;
   if (o.toolCheck) {
-    claudeSkills = skillsRecord(o.skills, attach, sessionToolGrant(o.toolCheck.tools, o.toolCheck.check, isolatedSession));
-    engine.log(`    · ${sessionToolsLine(o.toolCheck.tools)}`);
+    claudeSkills = skillsRecord(o.skills, attach, sessionToolGrant(o.toolCheck.tools, o.toolCheck.check, isolatedSession, o.connectorGrant));
+    engine.log(`    · ${sessionToolsLine(o.toolCheck.tools, o.connectorGrant?.connectors)}`);
   }
   logSkills();
   const limit = evaluationLimits();
@@ -931,6 +935,20 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     engine.accessFailed = true;
     return { ok: false, output: resolved.refused, error: resolved.refused };
   }
+  // The connectors the step names (#1739), worked out once per step: only ones approved and allowed by the workspace or the watcher.
+  const connected = stepConnectorGrant({
+    connectors: step.connectors,
+    approved: engine.config.connectors,
+    watcherConnectors: engine.summary.watcherConnectors,
+    workspaceAllows: workspaceConnectors(engine.summary.workspace, engine.config),
+    ...(resolved.session.source === "declared" ? { declared: resolved.session.profile } : {}),
+  });
+  if ("refused" in connected) {
+    engine.log(`    ! ${connected.refused}`);
+    engine.accessFailed = true;
+    return { ok: false, output: connected.refused, error: connected.refused };
+  }
+  if (connected.line) engine.log(`    · ${connected.line}`);
   // Deterministic bounding of everything from outside the policy; a refusal here is a denial like the ones above.
   let bounded: BoundPrompt;
   let handoffBound: BoundPrompt | undefined;
@@ -1100,7 +1118,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     try {
       attempt = api
         ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
-        : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+        : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs, connectorGrant: connected.grant }, records, meter);
     } finally {
       // the record still names the step: it goes on in the run container, so its place is not free (#1657)
       if (wait.place && keeps && engine.summary.containerStep?.stepId === step.id) keepReservedPlace(engine.summary.runId, target.providerName, wait.place);
@@ -1110,6 +1128,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     const { final, lostSession, noResult, busy, ...ran } = attempt;
     attempts++;
     let r: StepResult = attempts > 1 ? withoutAgentTime(ran) : ran;
+    // the grant is on every try's result, whichever agent ran it and after a fallback (#1739)
+    if (step.connectors?.length) r = { ...r, connectors: connected.grant };
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
     if (!r.ok && !final && isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) && !isAuthError(r.error, r.output)) lostMs += Date.now() - tryStarted;

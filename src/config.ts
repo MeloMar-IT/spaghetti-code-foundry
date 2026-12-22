@@ -15,7 +15,7 @@ import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
-import { WorkspaceListSchema } from "./workspaces/list.js";
+import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
 import { CATALOGUE_COST, CATALOGUE_DEFAULTS, CATALOGUE_RANGE } from "./skills/catalogue-rules.js";
 import { CANONICAL_LIMITS } from "./skills/canonical-rules.js";
@@ -101,6 +101,8 @@ const watcherShape = {
     reference_repos: z.array(z.string().regex(/^[\w.-]+\/[\w.-]+$/, "owner/name")).max(10).optional(),
     /** Allow a private reference for a run on a repository that is not known to be private. */
     reference_private_ok: z.boolean().optional(),
+    /** Approved connector ids (#1739) the runs of this watcher may use when their steps name them. Only an admin can set it. */
+    connectors: ConnectorIdListSchema.optional(),
 };
 
 /** The folder of a reference copy under `<run folder>/reference`: "Acme/Lib" → "acme-lib". */
@@ -164,6 +166,7 @@ const WatcherSchema = z
     no("owner", w.owner !== undefined);
     no("reference_repos", w.reference_repos !== undefined);
     no("reference_private_ok", w.reference_private_ok !== undefined);
+    no("connectors", w.connectors !== undefined);
   });
 
 /** The watcher-settings controller (#1317): a Foundry-wide switch and the limits of the changes it makes by itself (tier 1). */

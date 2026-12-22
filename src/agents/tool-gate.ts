@@ -9,6 +9,9 @@ import {
   adapterFit, codexShellFilesystem, declaredToolProfile, mapSessionSettings, mappedExcess, toolSession,
   type AdapterFit, type FitGap, type SessionMapping, type ToolSession,
 } from "../tool-profile/session.js";
+import type { Connector } from "../connectors/schema.js";
+import { resolveStepConnectors, type StepConnectorGrant } from "../tool-profile/resolve.js";
+import { checkedConnectorIds } from "../workspaces/list.js";
 import { ALL_TARGETS, type ToolProfile } from "../tool-profile/schema.js";
 import { ToolProfileSchemaError } from "../tool-profile/version.js";
 import { codexMustIsolate, codexPushAllowed } from "./codex-home.js";
@@ -156,6 +159,34 @@ export function resolveStepProfile(
   } catch (e) {
     return profileUnusable(e);
   }
+}
+
+/**
+ * The connectors one step gets (#1739), once per step like the profile. A refusal carries the reason (code `connector-unavailable`).
+ * The watcher's list comes from run.json, so it is checked again here: a value that fails the check grants nothing.
+ * `line` is set only when the step names connectors. Pure apart from reading the engine's settings.
+ */
+export function stepConnectorGrant(o: {
+  /** The step's `connectors` value as stored (checked by resolveStepConnectors). */
+  connectors: unknown;
+  approved: readonly Connector[];
+  /** The watcher's list as saved in run.json: untrusted on resume, checked here. */
+  watcherConnectors: unknown;
+  workspaceAllows: readonly string[];
+  /** The declared tool profile of the run, when there is one. */
+  declared?: ToolProfile;
+}): { grant: StepConnectorGrant; line?: string } | { refused: string } {
+  const r = resolveStepConnectors({
+    step: o.connectors,
+    approved: o.approved,
+    allowed: { workspace: o.workspaceAllows, repository: checkedConnectorIds(o.watcherConnectors) ?? [] },
+    ...(o.declared ? { profile: o.declared } : {}),
+  });
+  if (!r.ok) return { refused: r.reason };
+  if (!Array.isArray(o.connectors) || o.connectors.length === 0) return { grant: r.grant };
+  const g = r.grant;
+  const line = `connectors: granted ${g.connectors.length ? g.connectors.join(", ") : "none"} — ${countText(g.mcp.length)} MCP tool(s), ${countText(g.withheld.length)} left out (write tools need a declared tool profile that allows them); no MCP server is started yet`;
+  return { grant: g, line };
 }
 
 export interface GateOptions {

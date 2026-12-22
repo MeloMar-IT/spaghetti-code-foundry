@@ -55,6 +55,7 @@ const rules: Record<string, TierRule> = {
   release_build: t3("builds release files"),
   reference_repos: t3("gives the agent access to other repositories"),
   reference_private_ok: t3("gives the agent access to private repositories"),
+  connectors: t3("gives the agent access to company systems"),
   enabled: t2("turns the watcher on or off"),
   label: t2("which issues the watcher picks"),
   every: t2("how often the watcher checks"),
