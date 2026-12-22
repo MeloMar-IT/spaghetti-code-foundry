@@ -1,12 +1,10 @@
 import { isLocalRepoName } from "../auth/local-name.js";
-import { commentId, commentOnIssue, gh, ghJson, issueComments } from "../github.js";
+import { commentId, commentOnIssue, issueComments } from "../github.js";
 import type { Comment } from "../github.js";
-import { isNotFound } from "../stories/github-store.js";
-import { storeFor } from "../stories/store.js";
+import { GitHubStore, isNotFound } from "../stories/github-store.js";
 import { GITHUB_SOURCE_NAME, WORK_SOURCE_TIMEOUT_MS, parseWorkComment, parseWorkItem, type WorkComment, type WorkItem, type WorkSource } from "./contract.js";
 
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
-const COMMENT_ID_RE = /^\d{1,20}$/;
 
 interface IssueView {
   number: number;
@@ -39,6 +37,7 @@ function toItem(x: IssueView, state: "open" | "closed"): WorkItem {
 export function githubWorkSource(repo: string, o?: { timeoutMs?: number }): WorkSource {
   if (typeof repo !== "string" || !REPO_RE.test(repo) || isLocalRepoName(repo)) throw new TypeError("githubWorkSource(repo): not a GitHub repository");
   const total = o?.timeoutMs ?? WORK_SOURCE_TIMEOUT_MS;
+  const store = new GitHubStore(repo);
   /** The time left of one function's deadline; throws when the signal is aborted or the time is up. */
   const budget = (signal: AbortSignal): (() => number) => {
     const end = Date.now() + total;
@@ -53,7 +52,7 @@ export function githubWorkSource(repo: string, o?: { timeoutMs?: number }): Work
     name: GITHUB_SOURCE_NAME,
     async listOpen(status, limit, signal) {
       const left = budget(signal);
-      const issues = await storeFor(repo).listOpenWithLabel(status, { limit, timeoutMs: left() });
+      const issues = await store.listOpenWithLabel(status, { limit, timeoutMs: left() });
       if (!Array.isArray(issues)) throw new Error("GitHub gave a list that is not valid");
       return issues.map((i) => toItem(i, "open"));
     },
@@ -61,7 +60,7 @@ export function githubWorkSource(repo: string, o?: { timeoutMs?: number }): Work
       const left = budget(signal);
       let view: IssueView;
       try {
-        view = await ghJson<IssueView>(["issue", "view", String(id), "--repo", repo, "--json", "number,title,state,body,labels"], undefined, left());
+        view = await store.viewForSource(id, left());
       } catch (e) {
         if (isNotFound(e)) return null;
         throw e;
@@ -86,17 +85,16 @@ export function githubWorkSource(repo: string, o?: { timeoutMs?: number }): Work
       return { id: posted };
     },
     async editComment(id, cid, body, signal) {
-      if (typeof cid !== "string" || !COMMENT_ID_RE.test(cid)) throw new TypeError("not a GitHub comment id");
-      await gh(["api", `repos/${repo}/issues/comments/${cid}`, "-X", "PATCH", "--input", "-"], undefined, budget(signal)(), JSON.stringify({ body }));
+      await store.editCommentText(cid, body, budget(signal)());
     },
     async addStatus(id, status, signal) {
-      await storeFor(repo).setLabels(id, status, [], budget(signal)());
+      await store.setLabels(id, status, [], budget(signal)());
     },
     async removeStatus(id, status, signal) {
-      await storeFor(repo).setLabels(id, undefined, [status], budget(signal)());
+      await store.setLabels(id, undefined, [status], budget(signal)());
     },
     async isClosed(id, signal) {
-      const out = (await gh(["issue", "view", String(id), "--repo", repo, "--json", "state", "--jq", ".state"], undefined, budget(signal)())).trim().toUpperCase();
+      const out = await store.stateText(id, budget(signal)());
       if (out !== "OPEN" && out !== "CLOSED") throw new Error("GitHub gave a state that is not valid");
       return out === "CLOSED";
     },
