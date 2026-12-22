@@ -96,6 +96,10 @@ export const EVENT_ACTIONS = [
   "mail-password-clear",
   "mail-test",
   "password-reset-mail",
+  "second-factor-codes",
+  "second-factor-off",
+  "second-factor-on",
+  "second-factor-reset",
   "role-create",
   "role-change",
   "role-delete",
@@ -599,7 +603,7 @@ const PURGE_CHUNK = 64 * 1024;
  * True when the line (without its newline) is one a reader can read and its time is before `before`. Bytes that are
  * not valid UTF-8 never count: the reader would turn them into U+FFFD, but they are not ours to remove.
  */
-function oldLine(line: Buffer, before: number): boolean {
+function oldLine(line: Buffer, before: number, keep: (r: AuditRecord) => boolean): boolean {
   if (!isUtf8(line)) return false;
   const text = line.toString("utf8");
   if (!text.trim()) return false;
@@ -612,7 +616,8 @@ function oldLine(line: Buffer, before: number): boolean {
   const parsed = AuditEntrySchema.safeParse(json);
   if (!parsed.success) return false;
   const t = Date.parse(parsed.data.time);
-  return !Number.isNaN(t) && t < before;
+  if (Number.isNaN(t) || t >= before) return false;
+  return !keep(auditRecord(parsed.data));
 }
 
 interface Piece {
@@ -625,7 +630,12 @@ interface Piece {
  * The lines of a file, in order, each with the bytes to keep and whether it is old. `read(buf, pos)` fills `buf` from
  * `pos` and returns the bytes read (0 at the end). A line longer than MAX_LINE is never old, as the reader skips it.
  */
-function* purgePieces(read: (buf: Buffer, pos: number) => number, before: number, chunk: number): Generator<Piece> {
+function* purgePieces(
+  read: (buf: Buffer, pos: number) => number,
+  before: number,
+  chunk: number,
+  keep: (r: AuditRecord) => boolean,
+): Generator<Piece> {
   let parts: Buffer[] = [];
   let size = 0; // bytes of the line so far, without the newline
   let passing = false; // the line is over MAX_LINE: its bytes go out at once
@@ -652,7 +662,7 @@ function* purgePieces(read: (buf: Buffer, pos: number) => number, before: number
       if (nl !== -1) {
         if (!passing) {
           const line = Buffer.concat(parts);
-          yield { bytes: line, old: oldLine(line.subarray(0, line.length - 1), before) };
+          yield { bytes: line, old: oldLine(line.subarray(0, line.length - 1), before, keep) };
         }
         parts = [];
         size = 0;
@@ -663,7 +673,7 @@ function* purgePieces(read: (buf: Buffer, pos: number) => number, before: number
   }
   if (parts.length > 0) {
     const line = Buffer.concat(parts); // a last line without a newline
-    yield { bytes: line, old: oldLine(line, before) };
+    yield { bytes: line, old: oldLine(line, before, keep) };
   }
 }
 
@@ -671,9 +681,13 @@ function* purgePieces(read: (buf: Buffer, pos: number) => number, before: number
  * Removes the lines older than `days` days and returns how many. Only a line a reader can read goes; every other byte
  * stays, in order. The file is read in chunks, replaced in one step, and not touched when no line goes; a missing file
  * stays missing. Throws a StoreError. The short lock wait keeps a busy lock from holding the event loop; the caller
- * tries again later. `chunk` is for tests.
+ * tries again later. `chunk` is for tests. `keepLocked` runs once, under the lock, and returns the check for lines that
+ * stay however old they are (the server passes the Copilot rule: a line whose pending record is still there, #1699).
  */
-export function purgeAudit(days: number, opts: { now?: number; waitMs?: number; chunk?: number } = {}): number {
+export function purgeAudit(
+  days: number,
+  opts: { now?: number; waitMs?: number; chunk?: number; keepLocked?: () => (r: AuditRecord) => boolean } = {},
+): number {
   if (!Number.isInteger(days) || days < 1) throw new Error("audit: the days to keep must be a whole number from 1");
   const now = opts.now ?? Date.now();
   const waitMs = opts.waitMs ?? 500;
@@ -710,7 +724,8 @@ export function purgeAudit(days: number, opts: { now?: number; waitMs?: number; 
           throw unreadable();
         }
       };
-      const pieces = () => purgePieces(read, before, chunk);
+      const keep = opts.keepLocked?.() ?? (() => false);
+      const pieces = () => purgePieces(read, before, chunk, keep);
       let any = false;
       for (const p of pieces()) {
         if (p.old) {
@@ -737,11 +752,15 @@ export function purgeAudit(days: number, opts: { now?: number; waitMs?: number; 
  * The clean-up for the timer. Best effort: never throws. `days` is read on every round. A problem is named in `log`
  * (fixed words: a file name and the kind); the next round tries again.
  */
-export function auditSweeper(days: () => number, log: ((msg: string) => void) | undefined): () => void {
+export function auditSweeper(
+  days: () => number,
+  log: ((msg: string) => void) | undefined,
+  keepLocked?: () => (r: AuditRecord) => boolean,
+): () => void {
   return () => {
     try {
       const d = days();
-      const n = purgeAudit(d);
+      const n = purgeAudit(d, { keepLocked });
       if (n > 0) log?.(`audit: removed ${n} line(s) older than ${d} days`);
     } catch (e) {
       try {

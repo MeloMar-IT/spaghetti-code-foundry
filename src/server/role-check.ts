@@ -39,6 +39,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "GET flows": "see-work",
   "GET plugins/ui": "see-work",
   "GET help/usage": "manage-install",
+  "POST product-signals/:owner/:name": "start-work",
 };
 
 /**
@@ -48,6 +49,10 @@ const KEYS: Readonly<Record<string, Permission>> = {
 const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permission]>> = {
   runs: ["see-work", "start-work"],
   changes: ["see-work", "start-work"],
+  campaigns: ["see-work", "start-work"],
+  "product-faults": "see-work",
+  connectors: "manage-install",
+  "admin/copilot": "manage-install",
   refinement: ["see-work", "start-work"],
   repos: ["see-work", "manage-repos"],
   "your-turn": ["see-work", "approve"],

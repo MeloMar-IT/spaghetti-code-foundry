@@ -53,6 +53,8 @@ export interface SessionToolGrant {
   sandbox: boolean;
   capabilities: Capabilities;
   connectors: string[];
+  /** The `mcp` targets `<connector>/<tool>` granted to the session (#1739). */
+  mcp: string[];
   settingSources: string[];
   met: { key: string; need: ToolNeed }[];
   leftOut: { key: string; code: ToolCode; via?: string }[];
@@ -292,19 +294,22 @@ export function assessSkillTools(needs: SkillToolNeed[], flow: FlowTools, policy
 }
 
 /** One log line for what a Claude session was given. Counts and sources only, never rule text. */
-export function sessionToolsLine(t: SessionTools): string {
+export function sessionToolsLine(t: SessionTools, connectors: readonly string[] = []): string {
   const c = t.capabilities;
-  return `skill tools: mode ${t.mode.value} (${t.mode.source}); ${t.approved.rules.length} approved rule(s) (${t.approved.source}); sandbox ${t.sandbox ? "on" : "off"}; shell ${c.shell ? "yes" : "no"}, network ${c.network ? "yes" : "no"}, files ${c.filesystem}; connectors: none`;
+  const granted = connectors.length > 0 ? connectors.join(", ") : "none";
+  return `skill tools: mode ${t.mode.value} (${t.mode.source}); ${t.approved.rules.length} approved rule(s) (${t.approved.source}); sandbox ${t.sandbox ? "on" : "off"}; shell ${c.shell ? "yes" : "no"}, network ${c.network ? "yes" : "no"}, files ${c.filesystem}; connectors: ${granted}`;
 }
 
-export function sessionToolGrant(tools: SessionTools, check: ToolCheck, isolated = false): SessionToolGrant {
+/** `granted` is what the step got from `resolveStepConnectors` (#1739); without it the session has no connectors. */
+export function sessionToolGrant(tools: SessionTools, check: ToolCheck, isolated = false, granted?: { connectors: readonly string[]; mcp: readonly string[] }): SessionToolGrant {
   const out = new Set(check.leftOut.map((l) => l.key));
   return {
     mode: tools.mode,
     approved: tools.approved,
     sandbox: tools.sandbox,
     capabilities: tools.capabilities,
-    connectors: [],
+    connectors: [...(granted?.connectors ?? [])],
+    mcp: [...(granted?.mcp ?? [])],
     settingSources: isolated ? ["project", "local"] : ["user", "project", "local"],
     met: check.met.filter((m) => !out.has(m.key)).map((m) => ({ key: m.key, need: m.need })),
     leftOut: check.leftOut,

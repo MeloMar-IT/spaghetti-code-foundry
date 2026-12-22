@@ -187,8 +187,11 @@ export function isVerbatimFile(name: string): boolean {
   return name.startsWith("sonar-hold.unresolved.") && name.endsWith(".json") && !name.includes("/");
 }
 
-/** Top-level folders the move copies byte for byte. Must equal QUARANTINE_DIR in src/skills/import-stage.ts (a test ties them). */
-export const VERBATIM_DIRS = ["skill-quarantine"];
+/**
+ * Top-level folders the move copies byte for byte. `skill-quarantine` must equal QUARANTINE_DIR in src/skills/import-stage.ts
+ * (a test ties them). `campaigns` holds text people wrote (#1761): a path inside it must not be rewritten to the new folder.
+ */
+export const VERBATIM_DIRS = ["skill-quarantine", "campaigns"];
 
 /** Every `*.json` outside runs/<id>/workspace, except the top-level account files and the verbatim folders. */
 export function jsonFiles(root: string): string[] {

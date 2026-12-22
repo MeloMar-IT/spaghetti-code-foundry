@@ -78,10 +78,18 @@ export const FAULTS: Fault[] = [
   { id: "a branch stays red after its fix story failed", detector: "red-fix-failed", fingerprint: "red-fix-failed|acme/app|develop", limitMinutes: 5,
     at: (t) => (t < 0 ? { ciReds: [], baseReds: [], fixRuns: [] }
       : { ciReds: [], baseReds: [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), fix: 77 }], fixRuns: [{ repo: "acme/app", issue: 77, status: "failed" as const, finishedAt: T0.toISOString() }] }) },
+  { id: "a branch stays red while its fix story waits for a person", detector: "red-fix-waiting", fingerprint: "red-fix-waiting|acme/app|develop", limitMinutes: 5,
+    at: (t) => (t < 0 ? { ciReds: [], baseReds: [], fixRuns: [] }
+      : { ciReds: [], baseReds: [{ repo: "acme/app", branch: "develop", commit: "a".repeat(40), since: T0.toISOString(), fix: 77 }], fixRuns: [{ repo: "acme/app", issue: 77, status: "waiting" as const, waitStep: "approve_plan", waitSince: T0.toISOString() }] }) },
   // ── the Foundry's own measures ──
   // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. `restart-overdue` reports it.
   { id: "2026-11-22 stall", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
     at: (t) => ({ ...stall()(t), ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },
+  // 2026-12-21: a drain began with full slots; one run ended, so a slot is free and a ready job is held on purpose. The stand-still counts from the drain.
+  { id: "2026-12-21 a slot frees during a drain", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
+    at: (t) => (t < 0
+      ? { queue: queue([job()], [{ runId: "a0" }, { runId: "a1" }]), lastStart: iso(T0.getTime() - 40 * MIN) }
+      : { queue: queue([job()], [{ runId: "a0" }]), lastStart: iso(T0.getTime() - 40 * MIN), restart: { why: "new_version" as const, since: T0.toISOString() } }) },
   { id: "watchers stand still during a drain", detector: "monitor-blind", fingerprint: "monitor-blind|watcher-checks", limitMinutes: 60,
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastTick: iso(t < 0 ? at(t).getTime() : T0.getTime()) } }], ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },
   { id: "server log stopped", detector: "monitor-blind", fingerprint: "monitor-blind|log-lines", limitMinutes: 60, blind: { logKnown: true },

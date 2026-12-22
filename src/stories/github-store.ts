@@ -3,7 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
-import type { BranchMergeState, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, ChangeActivity, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, GhCall, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
 
@@ -430,6 +430,35 @@ export class GitHubStore implements StoryStore {
     return ghJson<ChangeActivity>(["pr", "view", String(pr), "--repo", this.repo, "--json", "comments,reviews,commits"], undefined, timeoutMs);
   }
 
+  async changeForReview(pr: number, timeoutMs?: number): Promise<ChangeForReview> {
+    number(pr, "a pull request number");
+    const v = await ghJson<Record<string, unknown> | null>(["pr", "view", String(pr), "--repo", this.repo, "--json", "number,state,title,body,baseRefName,headRefOid"], undefined, timeoutMs);
+    if (!v || typeof v.state !== "string" || typeof v.baseRefName !== "string" || typeof v.headRefOid !== "string") throw new Error("gh gave no usable answer for the pull request");
+    return { number: pr, state: v.state, title: typeof v.title === "string" ? v.title : "", body: typeof v.body === "string" ? v.body : "", baseRefName: v.baseRefName, headRefOid: v.headRefOid };
+  }
+  async changeReviews(pr: number, timeoutMs?: number): Promise<ChangeReview[]> {
+    number(pr, "a pull request number");
+    const jq = '.[] | {body: (.body // ""), commitId: (.commit_id // ""), login: (.user.login // "")}';
+    const out = await gh(["api", "--paginate", `repos/${this.repo}/pulls/${pr}/reviews?per_page=100`, "--jq", jq], undefined, timeoutMs);
+    const list: ChangeReview[] = [];
+    for (const l of out.split("\n")) {
+      if (l.trim() === "") continue;
+      const r = JSON.parse(l) as { body?: unknown; commitId?: unknown; login?: unknown } | null;
+      if (r && typeof r.body === "string" && typeof r.commitId === "string" && typeof r.login === "string") list.push({ body: r.body, commitId: r.commitId, login: r.login });
+    }
+    return list;
+  }
+  async postReview(pr: number, review: ReviewToPost, timeoutMs?: number): Promise<{ id: number; url: string }> {
+    number(pr, "a pull request number");
+    if (!/^[0-9a-f]{40}$/.test(review.commitId)) throw new Error("not a commit");
+    if (review.comments.length > 50) throw new Error("too many line comments");
+    for (const c of review.comments) if (typeof c.path !== "string" || c.path === "" || !whole(c.line)) throw new Error("a line comment needs a path and a line");
+    const payload = JSON.stringify({ commit_id: review.commitId, body: review.body, event: "COMMENT", comments: review.comments.map((c) => ({ path: c.path, line: c.line, side: c.side, body: c.body })) });
+    const out = await gh(["api", "-X", "POST", `repos/${this.repo}/pulls/${pr}/reviews`, "--input", "-"], undefined, timeoutMs, payload);
+    const r = JSON.parse(out) as { id?: unknown; html_url?: unknown } | null;
+    return { id: typeof r?.id === "number" ? r.id : 0, url: typeof r?.html_url === "string" ? r.html_url : "" };
+  }
+
   async probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
     const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", "github.com"], "");
     const [stories, changes] = await Promise.allSettled([probe("issues?per_page=1"), probe("pulls?per_page=1&state=all")]);
@@ -510,4 +539,111 @@ export class GitHubStore implements StoryStore {
       },
     };
   }
+
+  // code platform: commits, CI, releases. Each returns the text of gh, unchanged; the caller parses it.
+  async branchHead(branch: string, timeoutMs?: number): Promise<string> {
+    return this.read(`git/ref/heads/${pathOf(nonEmptyBranch(branch))}`, timeoutMs);
+  }
+  async fileAt(path: string, commit: string, timeoutMs?: number): Promise<string> {
+    return this.read(`contents/${filePath(path)}?ref=${commitSha(commit)}`, timeoutMs);
+  }
+  async compareCommits(from: string, to: string, timeoutMs?: number): Promise<string> {
+    return this.read(`compare/${commitSha(from)}...${commitSha(to)}`, timeoutMs);
+  }
+  async ciRuns(branch: string, timeoutMs?: number): Promise<string> {
+    return this.read(`actions/runs?branch=${encodeURIComponent(nonEmptyBranch(branch))}&status=completed&per_page=30`, timeoutMs);
+  }
+  async ciJobs(runId: number, timeoutMs?: number): Promise<string> {
+    return this.read(`actions/runs/${number(runId, "a run number")}/jobs?filter=latest`, timeoutMs);
+  }
+  async ciJobLog(jobId: number, timeoutMs?: number): Promise<string> {
+    return this.read(`actions/jobs/${number(jobId, "a job number")}/logs`, timeoutMs);
+  }
+  async ciRun(runId: number, timeoutMs?: number): Promise<string> {
+    return this.read(`actions/runs/${number(runId, "a run number")}`, timeoutMs);
+  }
+  async ciRunLog(runId: number, timeoutMs?: number): Promise<string> {
+    return this.read(`actions/runs/${number(runId, "a run number")}/logs`, timeoutMs);
+  }
+  async ciLatestFailed(branch: string, timeoutMs?: number): Promise<string> {
+    return this.read(`actions/runs?branch=${encodeURIComponent(nonEmptyBranch(branch))}&status=failure&per_page=1`, timeoutMs);
+  }
+  async ciWorkflowRuns(workflow: string, o: { page: number; perPage: number }, timeoutMs?: number): Promise<string> {
+    if (typeof workflow !== "string" || !/^\w[\w.-]*$/.test(workflow)) throw new Error("not a workflow");
+    if (!whole(o.perPage, 100)) throw new Error("not a list size");
+    return this.read(`actions/workflows/${workflow}/runs?status=completed&per_page=${o.perPage}&page=${number(o.page, "a page")}`, timeoutMs);
+  }
+  permission(login: string, timeoutMs?: number): Promise<string> {
+    return github.repoPermission(this.repo, login, timeoutMs);
+  }
+
+  /** One read of the API on the current sign-in. `input` stays undefined, so the read may be tried again. */
+  private async read(path: string, timeoutMs?: number): Promise<string> {
+    return gh(["api", `repos/${this.repo}/${path}`], undefined, timeoutMs);
+  }
+
+  /** The tags and releases of this repository on the caller's runner: the store builds the arguments and passes the answer or the error on. */
+  releases(run: PlatformRunner): ReleaseCalls {
+    const repo = this.repo;
+    const json = (o: unknown): string => JSON.stringify(o);
+    return {
+      list: async () => run(["api", "--paginate", `repos/${repo}/releases?per_page=100`, "--jq", LIST_JQ]),
+      get: async (id) => run(["api", `repos/${repo}/releases/${number(id, "a release number")}`]),
+      latest: async () => run(["api", `repos/${repo}/releases/latest`]),
+      create: async (o) => {
+        const tag = tagName(o.tag);
+        if (o.latest !== undefined && o.latest !== "false" && o.latest !== "legacy") throw new Error("not a latest setting");
+        return run([
+          "api", "-X", "POST", `repos/${repo}/releases`,
+          "-f", `tag_name=${tag}`, ...(o.commit ? ["-f", `target_commitish=${o.commit}`] : []), "-f", `name=${tag}`, "-f", `body=${o.body}`,
+          "-F", "draft=true", "-F", `prerelease=${o.prerelease ? "true" : "false"}`, ...(o.latest ? ["-f", `make_latest=${o.latest}`] : []),
+        ]);
+      },
+      remove: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/${number(id, "a release number")}`]),
+      removeAsset: async (id) => run(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${number(id, "an asset number")}`]),
+      updateNotes: async (id, body) => run(["api", "-X", "PATCH", `repos/${repo}/releases/${number(id, "a release number")}`, "-f", `body=${body}`]),
+      upload: async (uploadUrl, name, file) => {
+        if (typeof uploadUrl !== "string" || !/^https:\/\/[^\s?#]+$/.test(uploadUrl)) throw new Error("not an upload address");
+        if (typeof file !== "string" || !file) throw new Error("not a file");
+        return run(["api", "-X", "POST", `${uploadUrl}?name=${encodeURIComponent(name)}`, "-H", "Content-Type: application/octet-stream", "--input", file]);
+      },
+      tagObject: async (sha) => run(["api", `repos/${repo}/git/tags/${commitSha(sha)}`]),
+      tagRefs: async (prefix) => run(["api", "--paginate", `repos/${repo}/git/matching-refs/tags/${pathOf(tagName(prefix, true))}`, "--jq", '.[] | "\\(.ref) \\(.object.type) \\(.object.sha)"']),
+      tagRef: async (name) => run(["api", `repos/${repo}/git/ref/tags/${tagName(name)}`]),
+      createTagObject: async (o) => run(["api", `repos/${repo}/git/tags`, "-X", "POST", "--input", "-"], json({ tag: tagName(o.tag), message: o.message, object: commitSha(o.commit), type: "commit" })),
+      createTagRef: async (name, tagSha) => run(["api", `repos/${repo}/git/refs`, "-X", "POST", "--input", "-"], json({ ref: `refs/tags/${tagName(name)}`, sha: commitSha(tagSha) })),
+    };
+  }
+}
+
+/** The jq program of the release list, one JSON object per line. */
+const LIST_JQ =
+  ".[] | {id, tag_name, draft, prerelease, created_at, html_url, upload_url, body, assets: [.assets[] | {id, name, size}]} | tojson";
+
+const pathOf = (s: string): string => s.split("/").map(encodeURIComponent).join("/");
+
+function nonEmptyBranch(branch: string): string {
+  if (!branchRef(branch)) throw new Error("not a branch");
+  return branch;
+}
+
+function commitSha(sha: unknown): string {
+  if (typeof sha !== "string" || !/^[0-9a-f]{7,64}$/i.test(sha)) throw new Error("not a commit");
+  return sha;
+}
+
+/** A path inside the repository: no empty, `.` or `..` part. */
+function filePath(path: unknown): string {
+  if (typeof path !== "string" || !path.split("/").every((p) => /^[\w.-]+$/.test(p) && p !== "." && p !== "..")) throw new Error("not a file path");
+  return path;
+}
+
+/**
+ * A tag name, or the start of one (`allowEmpty`): a loose safety check, not the rule of the release names. No length limit: a recipe's
+ * `{version}` placeholders expand the tag beyond the 128 characters of the template, and every name a recipe makes must pass.
+ * What could become an option, a path or whitespace does not.
+ */
+function tagName(tag: unknown, allowEmpty = false): string {
+  if (typeof tag !== "string" || (!allowEmpty && !tag) || /[\s\u0000-\u001f\u007f]/.test(tag) || tag.startsWith("-") || tag.includes("..")) throw new Error("not a tag name");
+  return tag;
 }

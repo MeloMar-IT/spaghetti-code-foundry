@@ -8,7 +8,7 @@ import { checkFields, commentLines, foundryIds, jsonText, pickFields, plainText,
 import { type FileStory, type FileStoryState, formatStoryFile, GITHUB_REPO_RE, GO_STATE, highestCommentId, nextCommentId, storyFileName, withCommentIds } from "./story-file.js";
 import { commitStory, type StoryChange } from "./story-commit.js";
 import { pidAlive, type StoryLockOptions, withStoryLock, withStoryLockSync } from "./story-lock.js";
-import type { BranchMergeState, StoryFileCopy, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, StoryFileCopy, ChangeActivity, ChangeForReview, ChangeReview, ReviewToPost, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 import type { CheckRun } from "../delivery/handoff.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
@@ -51,6 +51,8 @@ function pageCount(n: number, what: string): void {
   if (!Number.isInteger(n) || n < 1) throw new Error(`${what} must be a whole number of 1 or more`);
 }
 const noChanges = (): never => { throw new Error(NO_CHANGES); };
+export const NO_PLATFORM = "Releases, tags and CI runs are not supported for a local project";
+const noPlatform = (): never => { throw new Error(NO_PLATFORM); };
 const notYet = (name: string): never => { throw new Error(`${name} is not yet available for a local project`); };
 const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 const desc = (a: Entry, b: Entry): number => b.n - a.n;
@@ -561,5 +563,38 @@ export class LocalStore implements StoryStore {
   async reviewComments(_pr: number): Promise<ReviewComment[]> { return noChanges(); }
   async openChanges(_limit: number): Promise<OpenChange[]> { return noChanges(); }
   async changeActivity(_pr: number): Promise<ChangeActivity> { return noChanges(); }
+  async changeForReview(_pr: number): Promise<ChangeForReview> { return noChanges(); }
+  async changeReviews(_pr: number): Promise<ChangeReview[]> { return noChanges(); }
+  async postReview(_pr: number, _review: ReviewToPost): Promise<{ id: number; url: string }> { return noChanges(); }
   async probeAccess<R>(_run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> { return noChanges(); }
+
+  // code platform: a local project has no releases, tags or CI runs; its owner is the owner of this machine
+  async branchHead(_branch: string): Promise<string> { return noPlatform(); }
+  async fileAt(_path: string, _commit: string): Promise<string> { return noPlatform(); }
+  async compareCommits(_from: string, _to: string): Promise<string> { return noPlatform(); }
+  async ciRuns(_branch: string): Promise<string> { return noPlatform(); }
+  async ciJobs(_runId: number): Promise<string> { return noPlatform(); }
+  async ciJobLog(_jobId: number): Promise<string> { return noPlatform(); }
+  async ciRun(_runId: number): Promise<string> { return noPlatform(); }
+  async ciRunLog(_runId: number): Promise<string> { return noPlatform(); }
+  async ciLatestFailed(_branch: string): Promise<string> { return noPlatform(); }
+  async ciWorkflowRuns(_workflow: string, _o: { page: number; perPage: number }): Promise<string> { return noPlatform(); }
+  async permission(_login: string): Promise<string> { return "admin"; }
+  releases(_run: PlatformRunner): ReleaseCalls {
+    return {
+      list: async () => noPlatform(),
+      get: async () => noPlatform(),
+      latest: async () => noPlatform(),
+      create: async () => noPlatform(),
+      remove: async () => noPlatform(),
+      removeAsset: async () => noPlatform(),
+      updateNotes: async () => noPlatform(),
+      upload: async () => noPlatform(),
+      tagObject: async () => noPlatform(),
+      tagRefs: async () => noPlatform(),
+      tagRef: async () => noPlatform(),
+      createTagObject: async () => noPlatform(),
+      createTagRef: async () => noPlatform(),
+    };
+  }
 }

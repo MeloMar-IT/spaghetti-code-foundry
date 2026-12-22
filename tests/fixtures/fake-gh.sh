@@ -10,8 +10,14 @@
 # "repo create <owner/name|name> --private|--public" logs "--- repo create <owner/name> <flag>" and keeps the name in $FAKE_GH_LOG.repos (a bare name gets
 # $FAKE_GH_LOGIN, default foundry-owner); a name that is kept already, or $FAKE_GH_REPO_EXISTS=1, fails with "Name already exists".
 # "repo view <owner/name> --json name" succeeds for a kept name or with $FAKE_GH_REPO_EXISTS=1, else "Could not resolve to a Repository"; $FAKE_GH_VIEW_ERROR=1 fails it with HTTP 401.
+# $FAKE_GH_ISSUES_PER_REPO=1: the paged "api repos/R/issues?…&page=N" answer keeps only issues whose html_url starts with https://github.com/R/issues/,
+# so issues the POST made in other repositories are not shown. $FAKE_GH_PAGES_FULL=1: every such page answers exactly per_page items (filler issues
+# pad it). Without them nothing changes.
 # $FAKE_GH_LIST_LIMIT=<n>: "issue list" (not --search, not --state closed) returns at most the first n issues.
 # "host" when GH_CONFIG_DIR is unset (else the number of entries in that folder), and the arguments.
+# $FAKE_GH_CONTRACT=1 (the store contract, tests/store-contract.ts; with FAKE_GH_STORIES): a story that does not exist is not found ("issue
+# view|comment|edit|close", and the graphql state is null with NOT_FOUND), "api …/pulls/<n>" falls back to the pull requests of "pr create" in
+# $FAKE_GH_LOG.prs.json (OPEN, CLOSED or MERGED), and "pr merge <n>" marks that one MERGED. Without it nothing here changes.
 if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   if [ -z "${GH_CONFIG_DIR+x}" ]; then cfg=host; else cfg=$(ls -A "$GH_CONFIG_DIR" 2>/dev/null | wc -l | tr -d ' '); fi
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
@@ -98,6 +104,22 @@ if [ -n "$FAKE_GH_ISSUES_BY_REPO" ] && [ -n "$fake_repo" ]; then
 fi
 # Edit or delete of a comment (gh api repos/…/issues/comments/<id> [-X DELETE]): logged, the edit with the body field of the JSON on stdin.
 all="$*"
+# Review of a pull request (the pr-review flow). "pr view <n> --json number,state,title,body,baseRefName,headRefOid" answers the object in
+# $FAKE_GH_LOG.pr-view.json (404 when it is missing); "api --paginate repos/R/pulls/<n>/reviews?per_page=100 --jq …" prints one {body,commitId,login}
+# per line from the list in $FAKE_GH_LOG.pr-reviews.json; "api -X POST repos/R/pulls/<n>/reviews --input -" logs "--- pr review:", the JSON from stdin and
+# "--- end pr review", and keeps it in that list (login $FAKE_GH_LOGIN, default foundry-owner). $FAKE_GH_FAIL_API=review: rejected, nothing kept;
+# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
+PRV_JS='const fs=require("fs"),e=process.env;const f=e.FAKE_GH_LOG+".pr-reviews.json";const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const what=process.argv[1];
+if(what==="view"){const p=e.FAKE_GH_LOG+".pr-view.json";if(!fs.existsSync(p)){console.error("GraphQL: Could not resolve to a PullRequest");process.exit(1)}console.log(JSON.stringify(read(p,{})))}
+if(what==="list"){for(const r of read(f,[]))console.log(JSON.stringify(r))}
+if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
+ fs.appendFileSync(e.FAKE_GH_LOG,"--- pr review:\n"+JSON.stringify(j)+"\n--- end pr review\n");const l=read(f,[]);l.push({body:j.body,commitId:j.commit_id,login:e.FAKE_GH_LOGIN||"foundry-owner"});fs.writeFileSync(f,JSON.stringify(l));
+ if(mode==="review-lost"){console.error("connection lost");process.exit(1)}console.log(JSON.stringify({id:l.length,html_url:"https://github.com/owner/repo/pull/7#pullrequestreview-"+l.length}))}'
+case "$all" in
+  "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
+  "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
+  "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
+esac
 case "$all" in "api repos/"*"/issues/comments/"*)
   id=${all##*/issues/comments/}; id=${id%% *}
   case "$all" in
@@ -231,9 +253,12 @@ try{const by=process.env.FAKE_GH_ISSUES_BY_REPO?JSON.parse(process.env.FAKE_GH_I
 if(!Array.isArray(base))base=[];
 base=base.map(x=>({number:x.number,title:x.title,body:x.body,labels:x.labels||[],state:String(x.state||"open").toLowerCase(),state_reason:x.state_reason??(x.stateReason?String(x.stateReason).toLowerCase():null),closed_at:null,created_at:x.createdAt||"2026-01-01T00:00:00Z",html_url:"https://github.com/"+repo+"/issues/"+x.number}));
 const have=new Set(base.map(x=>x.number));l=[...base,...l.filter(x=>!have.has(x&&x.number))]}
+if(process.env.FAKE_GH_ISSUES_PER_REPO){const pre="https://github.com/"+a.slice(6).split("/").slice(0,2).join("/")+"/issues/";l=l.filter(x=>x&&typeof x.html_url==="string"&&x.html_url.startsWith(pre))}
 if(q.get("labels")){const w=q.get("labels").split(",");l=l.filter(x=>w.every(n=>(x&&Array.isArray(x.labels)?x.labels:[]).some(y=>(typeof y==="string"?y:y&&y.name)===n)))}
 if(q.get("state")==="open")l=l.filter(x=>x.state==="open");
-const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.number)||0)-((y&&y.number)||0)));const pp=Number(q.get("per_page")||30),p=Number(q.get("page"));console.log(JSON.stringify(l.slice((p-1)*pp,p*pp)))' "$FAKE_GH_LOG.issues.json" "$2"
+const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.number)||0)-((y&&y.number)||0)));const pp=Number(q.get("per_page")||30),p=Number(q.get("page"));let out=l.slice((p-1)*pp,p*pp);
+if(process.env.FAKE_GH_PAGES_FULL){let k=0;while(out.length<pp){k++;const n=900000+(p-1)*pp+k;out.push({number:n,title:"filler",body:"",labels:[],state:"open",state_reason:null,closed_at:null,created_at:"2026-01-01T00:00:00Z",html_url:"https://github.com/filler/filler/issues/"+n})}}
+console.log(JSON.stringify(out))' "$FAKE_GH_LOG.issues.json" "$2"
       exit 0 ;;
     esac
     if [ -n "$FAKE_GH_BUG_ISSUES" ]; then printf '%s\n' "$FAKE_GH_BUG_ISSUES"
@@ -261,7 +286,10 @@ const dir=q.get("direction")==="desc"?-1:1;l=l.slice().sort((x,y)=>dir*(((x&&x.n
   "api repos/"*"/pulls/"*[!0-9]*) ;; # a sub-path of a pull request (comments, …) is not answered here
   "api repos/"*"/pulls/"[0-9]*)
     api_fail read
-    node -e 'const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const p=l.find(x=>x.number===Number(process.argv[2]));if(!p){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify({number:p.number,state:p.state,merged:p.merged===true,merged_at:p.merged===true?"2026-01-01T00:00:00Z":null}))' "$FAKE_GH_LOG.pulls.json" "${all##*/pulls/}"
+    # $FAKE_GH_CONTRACT: a number that pulls.json does not have is looked up among the pull requests of "pr create" (prs.json).
+    node -e 'const f=process.argv[1],fs=require("fs");const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];const n=Number(process.argv[2]);let p=l.find(x=>x.number===n);
+if(!p&&process.env.FAKE_GH_CONTRACT&&fs.existsSync(process.argv[3])){const q=JSON.parse(fs.readFileSync(process.argv[3],"utf8")).find(x=>x.number===n);if(q){const merged=q.state==="MERGED";p={number:q.number,state:q.state==="OPEN"?"open":"closed",merged}}}
+if(!p){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify({number:p.number,state:p.state,merged:p.merged===true,merged_at:p.merged===true?"2026-01-01T00:00:00Z":null}))' "$FAKE_GH_LOG.pulls.json" "${all##*/pulls/}" "$FAKE_GH_LOG.prs.json"
     exit $? ;;
   # pull_ticket saves the comments: answers $FAKE_GH_ISSUE_COMMENTS_JSONL as it is (set, also when empty), else 404.
   "api --paginate repos/"*"/issues/"[0-9]*"/comments"*)
@@ -318,6 +346,15 @@ esac
 case "$1 $2" in
   "api repos/"*"/pulls?state=open"*) printf '%s\n' "${FAKE_GH_OPEN_PULLS:-[]}"; exit 0 ;;
 esac
+# Deployments (src/environments/read.ts): $FAKE_GH_DEPLOYMENTS is JSON {"owner/name": {"<environment>": [{ id, sha, created_at, statuses: [{ state,
+# created_at, environment_url }] }, …newest first]}}. "api repos/R/deployments?environment=E&per_page=N&page=P" answers page P without the
+# statuses; "api repos/R/deployments/<id>/statuses?per_page=N" answers the first N statuses of that deployment, or 404. Unset: no deployments.
+case "$1 $2" in
+  "api repos/"*"/deployments/"[0-9]*"/statuses?"*)
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const m=/^repos\/(.+)\/deployments\/(\d+)\/statuses$/.exec(p);const all=JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[m[1]]||{};let f;for(const l of Object.values(all))for(const d of l)if(String(d.id)===m[2])f=d;if(!f){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify((f.statuses||[]).slice(0,+q.get("per_page")||30)))' "$2"; exit $? ;;
+  "api repos/"*"/deployments?"*)
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const r=p.slice(6,-12);const l=(JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[r]||{})[q.get("environment")]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify(l.slice(i,i+n).map(({statuses,...d})=>d)))' "$2"; exit $? ;;
+esac
 # GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
 # "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS
@@ -334,6 +371,12 @@ case "$1 $2" in
   "api repos/"*"/actions/jobs/"[0-9]*"/logs")
     if [ -z "${FAKE_GH_JOB_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '%s\n' "$FAKE_GH_JOB_LOG"; exit 0 ;;
+  # "actions/runs/<id>/logs" (the log of a whole run) answers $FAKE_GH_RUN_LOG, else 404; "actions/runs/<id>" answers {"id": <id>, "conclusion": "failure"}.
+  "api repos/"*"/actions/runs/"[0-9]*"/logs")
+    if [ -z "${FAKE_GH_RUN_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+    printf '%s\n' "$FAKE_GH_RUN_LOG"; exit 0 ;;
+  "api repos/"*"/actions/runs/"[0-9]*)
+    id=${2##*/actions/runs/}; printf '{"id":%s,"conclusion":"failure"}\n' "$id"; exit 0 ;;
 esac
 # Releases. State: $FAKE_GH_LOG.releases.json, a list of { id, tag_name, draft, prerelease, created_at, body, html_url, upload_url, name, target_commitish,
 # assets: [{ id, name, size, text? }] } (a test may write it first). Calls: "api --paginate repos/R/releases?per_page=100 --jq …" (one compact JSON line per
@@ -405,6 +448,11 @@ if(mode==="body")console.log(i.body);
 if(mode==="close"){i.state="closed";i.state_reason=a[1]||"completed";i.closed_at=new Date().toISOString();fs.writeFileSync(f,JSON.stringify(l))}'
 story() { node -e "$STORY_JS" "$FAKE_GH_LOG.issues.json" "$@"; }
 if [ -n "$FAKE_GH_STORIES" ]; then
+  if [ -n "$FAKE_GH_CONTRACT" ]; then
+    case "$1 $2" in "issue view"|"issue comment"|"issue edit"|"issue close")
+      if ! story has "$3" 2>/dev/null; then echo "GraphQL: Could not resolve to an Issue with the number of $3. (repository.issue)" >&2; exit 1; fi ;;
+    esac
+  fi
   case "$1 $2" in
     "issue list") case "$*" in *"--state closed"*|*"--search"*) ;;
       *) lab=""; prev=""; for a in "$@"; do [ "$prev" = "--label" ] && lab="$a"; prev="$a"; done
@@ -453,7 +501,9 @@ case "$all" in "api graphql"*)
       if (missing.includes(String(n))) { repository["i" + n] = null; errors.push({ type: "NOT_FOUND", path: ["repository", "i" + n], message: "Could not resolve to an Issue with the number of " + n + "." }); continue; }
       const found = list.find((x) => x.number === n);
       let state = found && found.state;
-      if (!found && e.FAKE_GH_STORIES) { try { const made = JSON.parse(require("fs").readFileSync(e.FAKE_GH_LOG + ".issues.json", "utf8")).find((x) => x.number === n); if (made) state = made.state; } catch {} }
+      let made;
+      if (!found && e.FAKE_GH_STORIES) { try { made = JSON.parse(require("fs").readFileSync(e.FAKE_GH_LOG + ".issues.json", "utf8")).find((x) => x.number === n); if (made) state = made.state; } catch {} }
+      if (!found && !made && e.FAKE_GH_CONTRACT) { repository["i" + n] = null; errors.push({ type: "NOT_FOUND", path: ["repository", "i" + n], message: "Could not resolve to an Issue with the number of " + n + "." }); continue; }
       repository["i" + n] = { state: String(state || "OPEN").toUpperCase() };
     }
     const body = { data: { repository } };
@@ -608,7 +658,11 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
     echo "test  pass  1m" ;;
   "run list")    case "$*" in *workflowName*) printf '%s' "${FAKE_GH_RUNS:-[]}" ;; *) echo 123 ;; esac ;;
   "run view")    echo "FAIL src/app.test.js: expected 2, got 3" ;;
-  "pr merge")    echo "merged" ;;
+  "pr merge")    # $FAKE_GH_CONTRACT: "pr merge <n>" marks that pull request of $FAKE_GH_LOG.prs.json as MERGED
+                 if [ -n "$FAKE_GH_CONTRACT" ] && [ -f "$FAKE_GH_LOG.prs.json" ]; then
+                   node -e 'const fs=require("fs"),[f,n]=process.argv.slice(1);const l=JSON.parse(fs.readFileSync(f,"utf8"));for(const p of l)if(String(p.number)===n)p.state="MERGED";fs.writeFileSync(f,JSON.stringify(l))' "$FAKE_GH_LOG.prs.json" "$3"
+                 fi
+                 echo "merged" ;;
   "pr close")    echo "$3" >> "$FAKE_GH_LOG.prclosed"
                  # a PR of $FAKE_GH_LOG.prs.json is closed there too
                  if [ -f "$FAKE_GH_LOG.prs.json" ]; then

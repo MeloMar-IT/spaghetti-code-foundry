@@ -1,4 +1,5 @@
 import { isTemporaryGitHubError, GITHUB_LIMIT_RE } from "../errors.js";
+import { storeFor } from "../stories/store.js";
 import { listReleases, type GhRunner } from "./upload.js";
 
 /**
@@ -61,11 +62,9 @@ export async function makeTagRelease(i: TagReleaseInput): Promise<TagReleaseResu
     const there = same.find((r) => r.draft) ?? same[0];
     if (there) return { kind: "left", id: there.id, draft: there.draft, url: there.url };
     const newer = all.some((r) => !r.draft && !r.prerelease && Date.parse(r.createdAt) > i.at.getTime());
-    const answer = await i.gh([
-      "api", "-X", "POST", `repos/${i.repo}/releases`,
-      "-f", `tag_name=${i.tag}`, "-f", `name=${i.tag}`, "-f", `body=${i.body}\n\n${tagReleaseMarker(i.tag)}`,
-      "-F", "draft=true", "-F", "prerelease=false", "-f", `make_latest=${newer ? "false" : "legacy"}`,
-    ]);
+    const answer = await storeFor(i.repo).releases(i.gh).create({
+      tag: i.tag, body: `${i.body}\n\n${tagReleaseMarker(i.tag)}`, prerelease: false, latest: newer ? "false" : "legacy",
+    });
     const made = JSON.parse(answer) as { id?: unknown; html_url?: unknown };
     if (typeof made.id !== "number") throw new Error("GitHub gave no release id");
     return { kind: "created", id: made.id, url: typeof made.html_url === "string" ? made.html_url : "", latest: !newer };

@@ -90,6 +90,11 @@ export function buildEnv(source: NodeJS.ProcessEnv, r: ReleaseVars, denied: Set<
 
 /** Is `name` an executable file in a folder of `pathVar`? No shell. */
 export function findCommand(name: string, pathVar: string, platform: string = process.platform): boolean {
+  return commandPath(name, pathVar, platform) !== undefined;
+}
+
+/** The first executable file called `name` in a folder of `pathVar`, or undefined. No shell. */
+export function commandPath(name: string, pathVar: string, platform: string = process.platform): string | undefined {
   const win = platform === "win32";
   const exts = win ? ["", ...(process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)] : [""];
   for (const dir of pathVar.split(win ? ";" : ":")) {
@@ -99,13 +104,13 @@ export function findCommand(name: string, pathVar: string, platform: string = pr
       try {
         if (!statSync(file).isFile()) continue;
         accessSync(file, win ? constants.F_OK : constants.X_OK);
-        return true;
+        return file;
       } catch {
         /* not here */
       }
     }
   }
-  return false;
+  return undefined;
 }
 
 /** Send a signal to a process and everything it started: its process group, or taskkill /T on Windows (no group there). */

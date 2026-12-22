@@ -4,7 +4,7 @@ import { ConfigSchema } from "../src/config.js";
 import { parseFlow } from "../src/flow/load.js";
 import type { ClaudeStep } from "../src/flow/schema.js";
 import {
-  agentsView, applyAnswers, currentValues, FIX_STEPS, keptKeys, parseAgentsRequest, REVIEW_STEPS, settingsFor, settle, summaryLines, valuesOf,
+  agentsView, applyAnswers, StoredAgentsSchema, currentValues, FIX_STEPS, keptKeys, parseAgentsRequest, REVIEW_STEPS, settingsFor, settle, summaryLines, valuesOf,
   type AgentAnswers, type AgentStatus, type StoredAgents,
 } from "../src/onboarding/agents.js";
 
@@ -300,5 +300,85 @@ describe("agentsView", () => {
     expect(v.current.concurrency).toBe(4);
     expect(v.summary).toContain("Up to 4 runs at the same time.");
     expect(agentsView(r.record, r.config, "v").kept).toEqual([]);
+  });
+});
+
+// Copilot is only named on the page, never an answer (#1696). These literals were copied from the output before that change.
+const BOTH = { claude: "max", codex: "plus" } as const;
+const RUNS = "Up to 1 run at the same time.";
+const LIMIT = (n: number) => `The usage threshold is ${n}% of a weekly limit; with 1 run at the same time it lowers nothing.`;
+const BOTH_HEAD = ["You use Claude Code and Codex.", "Claude Code: Max plan.", "Codex: Plus plan."];
+const AUTO_TAIL = "The Foundry picks the tool for each step. When Claude Code hits a limit, Codex takes over.";
+const LOW = "Runs give way a little to your other programs.";
+const EVEN_SUMMARY = [...BOTH_HEAD, RUNS, LIMIT(70), LOW, "Claude Code plans and writes the code; Codex reviews it and fixes failed tests. Each takes over when the other hits a limit."];
+const EVEN_RULES = [{ step: "^(plan_|cross_)?review(_\\d+)?$", model: "codex" }, { step: "^fix_", model: "codex" }];
+const PINNED: [string, AgentAnswers, unknown, string[]][] = [
+  ["none", { have: "none", plans: {}, busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 60, priority: "low" }, router: { fallback: [], rules: [] } },
+    ["You have neither Claude Code nor Codex yet. Set one up on the Setup check page first.", RUNS, LIMIT(60), LOW]],
+  ["claude pro", { have: "claude", plans: { claude: "pro" }, busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 70, priority: "low" }, default_model: "sonnet", router: { fallback: [], rules: [{ agent: "codex", model: "sonnet" }] } },
+    ["You use Claude Code.", "Claude Code: Pro plan.", RUNS, LIMIT(70), LOW, "Claude Code runs every step, also the ones made for Codex."]],
+  ["codex plus", { have: "codex", plans: { codex: "plus" }, busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 70, priority: "low" }, router: { fallback: [], rules: [{ agent: "claude", model: "codex" }] } },
+    ["You use Codex.", "Codex: Plus plan.", RUNS, LIMIT(70), LOW, "Codex runs every step. Ask Foundry needs Claude Code, so it does not work with Codex alone."]],
+  ["both auto", { have: "both", plans: BOTH, share: "auto", busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 70, priority: "low" }, router: { fallback: ["codex"], rules: [] } },
+    [...BOTH_HEAD, RUNS, LIMIT(70), LOW, AUTO_TAIL]],
+  ["both claude", { have: "both", plans: BOTH, share: "claude", busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 70, priority: "low" }, default_model: "sonnet", router: { fallback: ["codex"], rules: [] } },
+    [...BOTH_HEAD, RUNS, LIMIT(70), LOW, "Claude Code does most of the work. When it hits a limit, Codex takes over."]],
+  ["both codex", { have: "both", plans: BOTH, share: "codex", busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 70, priority: "low" }, router: { fallback: ["sonnet"], rules: [{ agent: "claude", model: "codex" }] } },
+    [...BOTH_HEAD, RUNS, LIMIT(70), LOW, "Codex does most of the work. When it hits a limit, Claude Code takes over."]],
+  ["both even", { have: "both", plans: BOTH, share: "even", busy: "normal" },
+    { concurrency: 1, governor: { usage_percent: 70, priority: "low" }, router: { fallback: ["codex", "sonnet"], rules: EVEN_RULES } },
+    EVEN_SUMMARY],
+  ["both little", { have: "both", plans: BOTH, share: "auto", busy: "little" },
+    { concurrency: 1, governor: { usage_percent: 50, priority: "background" }, router: { fallback: ["codex"], rules: [] } },
+    [...BOTH_HEAD, RUNS, LIMIT(50), "Runs work in the background, so this computer stays quick for you.", AUTO_TAIL]],
+  ["both fast", { have: "both", plans: BOTH, share: "auto", busy: "fast" },
+    { concurrency: 1, governor: { usage_percent: 90, priority: "normal" }, router: { fallback: ["codex"], rules: [] } },
+    [...BOTH_HEAD, RUNS, LIMIT(90), "Runs get the computer's full speed.", AUTO_TAIL]],
+];
+
+describe("without Copilot nothing changes (#1696)", () => {
+  it.each(PINNED)("%s: the six settings and the summary are the same", (_name, a, settings, lines) => {
+    expect(settingsFor(a)).toEqual(settings);
+    expect(summaryLines(a, { applied: true, kept: [], current: valuesOf(settingsFor(a)) })).toEqual(lines);
+  });
+
+  it("reads an agents.json from before", () => {
+    const text = JSON.stringify({
+      version: 1,
+      answers: { have: "both", plans: { claude: "max", codex: "plus" }, share: "even", busy: "normal" },
+      applied: {
+        concurrency: 1, "governor.usage_percent": 70, "governor.priority": "low", default_model: null,
+        "router.fallback": ["codex", "sonnet"],
+        "router.rules": [{ step: "^(plan_|cross_)?review(_\\d+)?$", model: "codex" }, { step: "^fix_", model: "codex" }],
+      },
+      at: "2026-11-04T10:00:00.000Z",
+    });
+    const stored = StoredAgentsSchema.parse(JSON.parse(text));
+    const config = ConfigSchema.parse({ concurrency: 1, governor: { usage_percent: 70, priority: "low" }, router: { fallback: ["codex", "sonnet"], rules: EVEN_RULES } });
+    const v = agentsView(stored, config, "v");
+    expect(v.answers).toEqual({ have: "both", plans: { claude: "max", codex: "plus" }, share: "even", busy: "normal" });
+    expect(v.settings).toEqual({
+      concurrency: 1, "governor.usage_percent": 70, "governor.priority": "low", default_model: null,
+      "router.fallback": ["codex", "sonnet"],
+      "router.rules": EVEN_RULES,
+    });
+    expect(v.kept).toEqual([]);
+    expect(v.summary).toEqual(EVEN_SUMMARY);
+  });
+
+  it("reads an agents.json with a pending save", () => {
+    const answers = { have: "none", plans: {}, busy: "normal" };
+    const stored = StoredAgentsSchema.parse({ version: 1, answers: null, applied: {}, at: "2026-11-04T10:00:00.000Z", pending: { answers, applied: {}, at: "2026-11-04T11:00:00.000Z", to: "w" } });
+    expect(agentsView(stored, ConfigSchema.parse({}), "w").answers).toEqual(answers);
+  });
+
+  it("refuses Copilot as an answer, so nothing new is written", () => {
+    expect(() => parseAgentsRequest({ answers: { have: "copilot", busy: "normal" } })).toThrow(/^invalid answers: answers\.have:/);
   });
 });

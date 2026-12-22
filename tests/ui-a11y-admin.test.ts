@@ -224,7 +224,7 @@ describe("pages", () => {
     noViolations(main());
   });
   it("Models", async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles, "GET /api/admin/copilot": { tokenSet: false } };
     await m.models.renderModels(main());
     noViolations(main());
     tablesOk(main());
@@ -875,7 +875,7 @@ describe("Audit", () => {
 
 describe("Models", () => {
   const show = async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles, "GET /api/admin/copilot": { tokenSet: false } };
     await m.models.renderModels(main());
   };
   it("names the routing controls", async () => {

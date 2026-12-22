@@ -44,7 +44,9 @@ import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSessio
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
 import { adminRoutes } from "./api-admin.js";
+import { connectorRoutes } from "./api-connectors.js";
 import { mailRoutes } from "./api-mail.js";
+import { copilotTokenRoutes } from "./api-copilot-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
@@ -76,6 +78,7 @@ import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
+import { environmentRoutes } from "./api-environments.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
 import { restartRoutes, type SettingsRestart } from "./api-restart.js";
@@ -93,6 +96,8 @@ import { hasAdmin, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
+import { campaignRoutes } from "./api-campaigns.js";
+import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
@@ -122,6 +127,7 @@ import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
 import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
+import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { replayRoleAudits } from "../auth/roles.js";
 import { userRoutes } from "./api-users.js";
@@ -280,7 +286,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -714,7 +720,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     kickDependencySweep = () => void dependencySweep.kick();
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
-    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, copilotPurgeKeeperLocked));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
     stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
@@ -793,6 +799,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // GET /api/session is the one call that ignores `as`; every other call with `as` passes the view checks below
     const plain = as === undefined || (seg.length === 1 && seg[0] === "session");
     if (!call && plain && (await authRoutes(ctx, req, res, seg, method))) return;
+    // a product's signed alert (#1799): no session, the signature is the check
+    if (!call && plain && (await productSignalRoute(ctx, req, res, seg, method))) return;
     const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";

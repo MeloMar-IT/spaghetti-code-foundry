@@ -10,6 +10,7 @@ import { userCommand } from "../src/auth/cli.js";
 import { auditPath } from "../src/auth/audit.js";
 import { reposPath } from "../src/auth/repos.js";
 import { readRunDockerAllowed } from "../src/containers/run-docker.js";
+import { environmentReadsCached, repoEnvironments, type DeploymentReader } from "../src/environments/read.js";
 import { parseFlow } from "../src/flow/load.js";
 import { emptyRedactor } from "../src/credentials/redact.js";
 import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
@@ -135,6 +136,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET info": no("info", 200),
   "GET config": no("config", 200),
   "GET plugins": no("plugins", 200),
+  "GET connectors": no("connectors", 200),
   "GET plugins/ui": { path: "plugins/ui", user: 200, admin: 200 },
   "PUT config": no("config", 400, { concurrency: 0 }),
   "GET settings": no("settings", 200),
@@ -268,6 +270,13 @@ const EXAMPLES: Record<string, Example> = {
   "PUT account/metrics-sharing": { path: "account/metrics-sharing", body: {}, user: 400, admin: 400 },
   "GET account/mail-notifications": { path: "account/mail-notifications", user: 200, admin: 200 },
   "PUT account/mail-notifications": { path: "account/mail-notifications", body: {}, user: 400, admin: 400 },
+  "GET account/second-factor": { path: "account/second-factor", user: 200, admin: 200 },
+  "POST account/second-factor": { path: "account/second-factor", body: {}, user: 200, admin: 200 },
+  "POST account/second-factor/confirm": { path: "account/second-factor/confirm", body: {}, user: 400, admin: 400 },
+  "POST account/second-factor/off": { path: "account/second-factor/off", body: {}, user: 400, admin: 400 },
+  "POST account/second-factor/recovery-codes": { path: "account/second-factor/recovery-codes", body: {}, user: 409, admin: 409 },
+  "PUT users/second-factor-required": no("users/second-factor-required", 400, {}),
+  "DELETE users/:id/second-factor": no(`users/${UNKNOWN}/second-factor`, 404),
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
   "GET roles": no("roles", 200),
@@ -299,7 +308,16 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
+  "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
+  "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
+  "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
+  "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
+  "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
+  "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
+  "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
@@ -395,6 +413,9 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/mail": no("admin/mail", 200),
   "PUT admin/mail/password": no("admin/mail/password", 400, { password: "" }),
   "DELETE admin/mail/password": no("admin/mail/password", 200),
+  "GET admin/copilot": no("admin/copilot", 200),
+  "PUT admin/copilot/token": no("admin/copilot/token", 400, { token: "" }),
+  "DELETE admin/copilot/token": no("admin/copilot/token", 200),
   "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
@@ -410,6 +431,7 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
   "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
+  "PUT admin/repos/:id/environments": no(`admin/repos/${UNKNOWN}/environments`, 404, { environments: null }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
   "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
@@ -474,6 +496,9 @@ describe("the table", () => {
     expect(findRule("PUT", ["repos", "a", "auth"])?.path).toBe("repos/:id/auth");
     expect(findRule("POST", ["repos", "a", "test"])?.path).toBe("repos/:id/test");
     expect(findRule("GET", ["repos", "a", "ready"])?.path).toBe("repos/:id/ready");
+    expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
+    expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
+    expect(findRule("POST", ["campaigns", "a", "start"])?.path).toBe("campaigns/:id/start");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
@@ -1304,6 +1329,64 @@ describe("the Docker-for-tests switch of a repository over HTTP (#1240)", () => 
       expect(readRunDockerAllowed().size).toBe(0);
     } finally {
       writeFileSync(file, original);
+    }
+  });
+});
+
+describe("the environments of a repository over HTTP (#1812)", () => {
+  it("are set by an admin only, checked with the field path, saved with one audit line, and cleared", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = `/api/admin/repos/${mine}/environments`;
+    const audits = () => readFileSync(auditPath(), "utf8").split("\n").filter((l) => l.includes("environments: "));
+    const list = [{ name: "staging", github_environment: "staging" }, { name: "prod", github_environment: "production", production: true }];
+    try {
+      expect((await call(ann, "PUT", path, { environments: list })).status).toBe(403);
+      const before = audits().length;
+      const put = await call(admin, "PUT", path, { environments: list });
+      expect([put.status, put.json()]).toEqual([200, { environments: list }]);
+      expect(audits()).toHaveLength(before + 1);
+      expect(audits()[before]).toContain("environments: staging, prod");
+      expect((await call(admin, "PUT", path, { environments: list })).status).toBe(200);
+      expect(audits()).toHaveLength(before + 1); // unchanged: no new line
+      const bad = await call(admin, "PUT", path, { environments: [{ name: "Staging!", github_environment: "s" }] });
+      expect(bad.status).toBe(400);
+      expect((bad.json() as { error: string }).error).toMatch(/^environments\.0\.name:/);
+      const yaml = await call(admin, "PUT", path, { environments: "- name: staging\n  github_environment: staging" });
+      expect([yaml.status, (yaml.json() as { environments: unknown[] }).environments]).toEqual([200, [{ name: "staging", github_environment: "staging" }]]);
+    } finally {
+      const cleared = await call(admin, "PUT", path, { environments: null });
+      expect([cleared.status, cleared.json()]).toEqual([200, { environments: [] }]);
+    }
+  });
+});
+
+describe("the environments of a repository read over HTTP (#1813)", () => {
+  it("are read by the owner and an admin only, and a save empties the cache", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const get = `/api/repos/${mine}/environments`;
+    const put = `/api/admin/repos/${mine}/environments`;
+    const list = [{ name: "prod", github_environment: "production", production: true }];
+    try {
+      for (const who of [ann, admin]) {
+        const r = await call(who, "GET", get);
+        expect([r.status, r.json()]).toEqual([200, { environments: [], list: [] }]);
+      }
+      expect((await call(bob, "GET", get)).status).toBe(404);
+      expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);
+      const read = await call(ann, "GET", get);
+      const body = read.json() as { environments: { name: string; production: boolean; deployed: { state: string } }[] };
+      expect(read.status).toBe(200);
+      expect(body.environments.map((e) => [e.name, e.production])).toEqual([["prod", true]]);
+      expect(["deployed", "none", "unknown"]).toContain(body.environments[0]!.deployed.state);
+      // fill the shared cache, then a save over HTTP empties it
+      const reader: DeploymentReader = { deployments: async () => [], statuses: async () => [] };
+      const entry = { id: "x", environments: [{ name: "prod", github_environment: "production" }] };
+      await repoEnvironments({ id: "x", url: "https://github.com/acme/app", method: "github-token" }, entry, { reader, signIn: async (fn) => ({ ok: true, value: await fn() }) });
+      expect(environmentReadsCached()).toBeGreaterThan(0);
+      expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);
+      expect(environmentReadsCached()).toBe(0);
+    } finally {
+      await call(admin, "PUT", put, { environments: null });
     }
   });
 });

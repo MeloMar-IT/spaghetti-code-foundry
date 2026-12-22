@@ -59,6 +59,9 @@ const LOG = "Look at the log of the step on the run page";
 export const isTimedOut = (e?: string): boolean => /^timed out\b/.test(e ?? "");
 /** The Claude CLI ended without printing a result event (the message of steps/claude.ts). */
 export const isNoResult = (e?: string): boolean => /^claude exited with code \S+ and no result\b/.test(e ?? "");
+/** An agent step crashed: no result, a Codex or Copilot exit with a code, or `error_during_execution`. Not a limit or a time-out. */
+export const isAgentCrash = (e?: string): boolean =>
+  isNoResult(e) || /^(?:codex|copilot) exited with code \S+/.test(e ?? "") || /^claude result: error_during_execution\b/.test(e ?? "");
 /** An agent ended without a result: no result event, or out of time. Other failures are something else. */
 export const endedWithoutResult = (e?: string): boolean => isNoResult(e) || isTimedOut(e);
 

@@ -1158,11 +1158,14 @@ export function nextStepEnv({ autoDefaults = false }: { autoDefaults?: boolean }
   };
 }
 
-/** The run stopped at a step that asks the person questions (`send_back` or `ask_for_info`). */
+/** The steps at which a run stops to ask the person questions: the planner's (`send_back`, `ask_for_info`) and the reliability review's (`reliability_question`). */
+export const QUESTION_STEPS: readonly string[] = ["send_back", "ask_for_info", "reliability_question"];
+
+/** The run stopped at a step that asks the person questions (see QUESTION_STEPS). */
 export function asksQuestions(run: Pick<RunSummary, "status" | "reason">): boolean {
   if (run.status !== "stopped") return false;
   const step = stoppedStep(run.reason);
-  return step === "send_back" || step === "ask_for_info";
+  return step !== undefined && QUESTION_STEPS.includes(step);
 }
 
 /** Last "stopped at step" id of a reason, without sub-flow prefix. */

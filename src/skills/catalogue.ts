@@ -17,6 +17,7 @@ import { detectSkillCandidates } from "./candidates.js";
 import { detectIntegrationCandidates } from "./integration-candidates.js";
 import { riskySignals } from "./reliability-rules.js";
 import { RepoProfileSchema, type RepoProfile } from "./repo-profile.js";
+import { securitySignals } from "./security-rules.js";
 import type { RegisteredSkill, SkillRegistry } from "./registry.js";
 import { relativePathProblem, SKILL_ID_RE, SkillIdSchema, SkillVersionSchema, type SkillProvider } from "./schema.js";
 
@@ -193,8 +194,10 @@ const validIds = (list: readonly string[] | undefined, max: number) => (list ?? 
 function rankItems(skills: readonly RegisteredSkill[], opts: CatalogueOptions, pins: ReadonlySet<string>): Item[] {
   const modules = normaliseModules(opts.modules);
   const task = (opts.task ?? "").slice(0, S.taskChars);
-  // The reliability signal is added here and not in `detect`, which also names the technologies of a repository.
-  const detected = [...detect(opts.profile, modules), ...riskySignals(task, modules)];
+  // The reliability and security signals are added here and not in `detect`, which also names the technologies of a repository.
+  // The security signal is capped (half of the best language score); the "named in the task" bonus comes after it.
+  const found = detect(opts.profile, modules);
+  const detected = [...found, ...riskySignals(task, modules), ...securitySignals(found)];
   const items = skills.map((s) => ({ ...scoreEntry(s, detected, task), pinned: pins.has(s.id) }));
   return items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.score - a.score || cmp(a.skill.id, b.skill.id) || cmp(a.skill.version, b.skill.version));
 }

@@ -164,6 +164,24 @@ describe("repeated-tool-denial", () => {
     expect(f[0]!.summary).toContain("3 times in 2 runs of acme/app");
     expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] })).toEqual([]);
   });
+  it("names the most refused shell commands, most first, without changing fingerprint or counts", () => {
+    const withCommands = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3, commands: ["rm", "git mv", "rm"] })] }), measured({ toolDenials: [denial({ count: 2, commands: ["git mv", "rm"] })] })] });
+    const without = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3 })] }), measured({ toolDenials: [denial({ count: 2 })] })] });
+    expect(withCommands[0]!.evidence.lines).toEqual(["tool Bash", "command rm: 3 refusals", "command git mv: 2 refusals"]);
+    expect(withCommands[0]!.summary).toContain("Most refused: rm (3), git mv (2)");
+    expect(withCommands[0]!.fingerprint).toBe(without[0]!.fingerprint);
+    expect(withCommands[0]!.evidence.counts).toEqual(without[0]!.evidence.counts);
+    expect(without[0]!.evidence.lines).toEqual(["tool Bash"]);
+    expect(without[0]!.summary).not.toContain("Most refused");
+  });
+  it("lists at most 4 commands, ties by name, and not those of expected denials", () => {
+    const names = (list: [string, number][]) => list.flatMap(([n, c]) => Array.from({ length: c }, () => n));
+    const f = find("repeated-tool-denial", { measures: [
+      measured({ toolDenials: [denial({ count: 5, commands: names([["e", 1], ["d", 2], ["c", 2]]) })] }),
+      measured({ toolDenials: [denial({ count: 5, commands: names([["b", 3], ["a", 1]]) }), denial({ count: 2, expected: 2, commands: ["x"] })] }),
+    ] });
+    expect(f[0]!.evidence.lines).toEqual(["tool Bash", "command b: 3 refusals", "command c: 2 refusals", "command d: 2 refusals", "command a: 1 refusal"]);
+  });
   it("does not add different tools or repositories, and leaves out old denials", () => {
     const second = (over: Partial<ToolDenial>) => find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial(over)] })] });
     expect(second({ tool: "Read" })).toEqual([]);
@@ -692,6 +710,15 @@ describe("files", () => {
     it("marks only the always-refused commands in a failed step", async () => {
       const out = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Bash: npm test"] })]);
       expect(out.measures[0]!.toolDenials[0]).toMatchObject({ tool: "Bash", count: 2, expected: 1 });
+    });
+
+    it("names the refused commands that count, only for a visit that is not ok", async () => {
+      const failed = await denialsOf([rec({ ok: false, denied: ["Bash: rm -rf x", "Bash: git push origin x", "Bash: rm y"] })]);
+      expect(failed.measures[0]!.toolDenials[0]).toMatchObject({ count: 3, expected: 1, commands: ["rm", "rm"] });
+      const good = await denialsOf([rec({ ok: true, denied: ["Bash: rm -rf x"] })]);
+      expect(good.measures[0]!.toolDenials[0]).not.toHaveProperty("commands");
+      const pushed = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Read: q"] })]);
+      for (const d of pushed.measures[0]!.toolDenials) expect(d).not.toHaveProperty("commands");
     });
 
     it("does not trust a command with a comment word", async () => {

@@ -80,6 +80,15 @@ describe("bwrapArgs", () => {
     expect(t.filter((x) => x.includes("skill-lock") || x.includes("evidence"))).toEqual([]);
   });
 
+  it("mounts the provenance folder of the run read-only when it exists, and not otherwise (#1723)", () => {
+    const m = `--ro-bind ${R}/provenance ${R}/provenance`;
+    expect(t).not.toContain(m);
+    const withDir = fsOf(["/usr", "/etc", `${R}/provenance`], ["/home/ubuntu/.scf/delivery-keys"], { "/bin": "usr/bin" });
+    const u = triples(bwrapArgs(base, same, withDir));
+    expect(u).toContain(m);
+    expect(u.indexOf(m)).toBeGreaterThan(u.indexOf(`--bind ${R} ${R}`));
+  });
+
   it("hides the delivery keys again after every mount, also when user_read opens the data folder; without it they are not mounted at all", () => {
     const k = "--tmpfs /home/ubuntu/.scf/delivery-keys";
     expect(t).not.toContain(k);
