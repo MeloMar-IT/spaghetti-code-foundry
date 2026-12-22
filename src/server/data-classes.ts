@@ -20,7 +20,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   ],
   summary: [
     "GET stats", "GET queue", "GET runs", "GET run-owners", "GET run-filters", "GET outcomes", "GET test-times", "POST runs", "GET runs/:id",
-    "POST runs/:id/cancel", "POST runs/:id/archive", "POST runs/:id/unarchive", "POST runs/:id/resume", "GET runs/:id/evidence", "GET runs/:id/context", "GET runs/:id/test-times",
+    "POST runs/:id/cancel", "POST runs/:id/archive", "POST runs/:id/unarchive", "POST runs/:id/resume", "GET runs/:id/evidence", "GET runs/:id/context", "GET runs/:id/test-times", "GET runs/:id/environments",
     "GET next", "GET live", "POST forgot-password", "GET board", "GET search", "GET since", "GET feed","GET repos", "GET repos/:id/ready", "GET repos/:id/epics", "GET repos/:id/epics/:issue", "POST product-signals/:owner/:name", "GET product-faults", "GET campaigns", "POST campaigns", "GET campaigns/:id", "PATCH campaigns/:id", "DELETE campaigns/:id", "POST campaigns/:id/start", "GET repos/:id/safe-points", "GET repos/:id/ci", "GET repos/:id/run-image", "GET repos/:id/environments",
   ],
   admin: [

@@ -730,7 +730,7 @@ async function main(argv: string[]): Promise<number> {
         warmUp.ready();
         const go = await warmUp.go();
         if (!go) {
-          started.close(); // the channel closed first: nothing was written
+          void started.close(); // the channel closed first: nothing was written
           return 0;
         }
         url = await started.begin!(go.port, pinSkills);
