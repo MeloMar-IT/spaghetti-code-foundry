@@ -1,5 +1,10 @@
 let csrf = "";
 
+/** Time limits of the campaign calls (#1764): reads, the writes that only save a record, and a start that files stories. */
+export const CAMPAIGN_READ_MS = 15_000;
+export const CAMPAIGN_WRITE_MS = 30_000;
+export const CAMPAIGN_START_MS = 600_000;
+
 // The version of config.yaml that each answer came from (X-Config-Version), kept by the answer object.
 const configVersions = new WeakMap();
 /** The version of the settings file `data` was read from, or undefined. */
@@ -254,6 +259,13 @@ export const api = {
   setRepoRunImage: (id, image) => req("PUT", `/api/repos/${enc(id)}/run-image`, { image }),
   restoreSafePoint:(id, body) => req("POST", `/api/repos/${enc(id)}/safe-points/restore`, body),
   epic: (id, epicId) => req("GET", `/api/repos/${enc(id)}/epics/${enc(epicId)}`),
+  // Campaigns (#1764). Every call has a bound. A call that times out gives no answer: the page then reads the state again and never sends the POST twice.
+  campaigns: () => req("GET", "/api/campaigns", undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
+  campaign: (id) => req("GET", `/api/campaigns/${enc(id)}`, undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
+  createCampaign: (body) => req("POST", "/api/campaigns", body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  // A start files one story per repository of the dry run, each with GitHub calls of up to 15 s: 10 minutes is above the worst case.
+  startCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/start`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_START_MS)),
+  approveCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/approve`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
   repoMethods: () => req("GET", "/api/repos/methods"),
   addRepo: (body) => req("POST", "/api/repos", body),
   setRepoAuth: (id, body) => req("PUT", `/api/repos/${enc(id)}/auth`, body),

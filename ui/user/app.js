@@ -7,6 +7,7 @@ import { needsOf, renderSetupCheck } from "/setup-check.js";
 import { renderOnboardingAgents } from "/onboarding-agents.js";
 import { renderOnboardingGuide } from "/onboarding-guide.js";
 import { parseFilter } from "/runs-filter.js";
+import { renderCampaign, renderCampaigns } from "/campaigns.js";
 import { renderEpic } from "/epic-page.js";
 import { renderEpics } from "/epics.js";
 import { renderRefinement } from "/refinement.js";
@@ -124,6 +125,8 @@ async function route() {
     else if (page.section === "start") done = await renderStart(box, { readOnly, admin: ownAdmin, simple, contextRepo: () => context?.current().repo ?? "" });
     else if (page.section === "epics" && page.id) done = await renderEpic(box, { id: page.id, admin: false, me, query: to.query, onName: (n) => { if (mine === generation) namePage(n); } });
     else if (page.section === "epics") done = await renderEpics(box, { admin: false, me, readOnly, query: to.query, go });
+    else if (page.section === "campaigns" && page.id) done = await renderCampaign(box, { id: page.id, admin: false, readOnly, onName: (n) => { if (mine === generation) namePage(n); } });
+    else if (page.section === "campaigns") done = await renderCampaigns(box, { admin: false, readOnly });
     else if (page.section === "refinement") done = await renderRefinement(box, { admin: false, id: page.id, readOnly, query: to.query, go });
     else if (page.section === "repos" && page.id) done = await renderRepo(box, { id: page.id, admin: false, readOnly, onName: (n) => { if (mine === generation) namePage(n); } });
     else if (page.section === "repos") done = await renderRepos(box, { admin: false, readOnly, query: to.query, go });

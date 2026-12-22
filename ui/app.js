@@ -24,6 +24,7 @@ import { adminSections, adminSource } from "./repo-admin-sections.js";
 import { renderCredentials } from "./admin-credentials.js";
 import { renderAiAccounts } from "./admin-ai-accounts.js";
 import { renderOperations } from "./operations.js";
+import { renderCampaign, renderCampaigns } from "./campaigns.js";
 import { renderEpic } from "./epic-page.js";
 import { renderEpics } from "./epics.js";
 import { renderRefinement } from "./refinement.js";
@@ -230,6 +231,20 @@ async function route() {
       const box = h("div", {});
       mount(main, box);
       const off = await renderEpics(box, { admin: true, me: S.me, query: to.query, go });
+      if (mine === routeGen) S.cleanup = off;
+      else off();
+    }
+    else if (section === "campaigns" && arg) {
+      const box = h("div", {});
+      mount(main, box);
+      const off = await renderCampaign(box, { id: arg, admin: true, readOnly, onName: (n) => { if (mine === routeGen) namePage(n); } });
+      if (mine === routeGen) S.cleanup = off;
+      else off();
+    }
+    else if (section === "campaigns") {
+      const box = h("div", {});
+      mount(main, box);
+      const off = await renderCampaigns(box, { admin: true, readOnly });
       if (mine === routeGen) S.cleanup = off;
       else off();
     }

@@ -32,6 +32,8 @@ export const PAGES = [
   { id: "board-repo", path: "#/board/:id", title: "Board", area: "work", dest: "board", parent: "board", nav: "detail", label: {}, roles: A, scope: true },
   { id: "epics", path: "#/epics", title: "Epics", area: "work", dest: "epics", parent: null, nav: "primary", label: { admin: "Epics", user: "Epics" }, roles: AU, scope: true },
   { id: "epic", path: "#/epics/:id", title: (id) => (/^\d+$/.test(id ?? "") ? `Epic #${id}` : "Epic"), area: "work", dest: "epics", parent: "epics", nav: "detail", label: {}, roles: AU, keepRepo: true },
+  { id: "campaigns", path: "#/campaigns", title: "Campaigns", area: "work", dest: "epics", parent: null, nav: "secondary", label: { admin: "Campaigns", user: "Campaigns" }, roles: AU },
+  { id: "campaign", path: "#/campaigns/:id", title: "Campaign", area: "work", dest: "epics", parent: "campaigns", nav: "detail", label: {}, roles: AU },
   { id: "refinement", path: "#/refinement", title: "Refinement", area: "work", dest: "refinement", parent: null, nav: "primary", label: { admin: "Refinement", user: "Refinement" }, roles: AU, scope: true },
   { id: "refinement-backlog", path: "#/refinement/backlog", title: "Backlog readiness", area: "work", dest: "refinement", parent: "refinement", nav: "detail", label: {}, roles: AU },
   { id: "refinement-session", path: "#/refinement/:id", title: "Refinement session", area: "work", dest: "refinement", parent: "refinement", nav: "detail", label: {}, roles: AU },
