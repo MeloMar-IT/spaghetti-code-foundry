@@ -424,6 +424,7 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
   "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
+  "PUT admin/repos/:id/environments": no(`admin/repos/${UNKNOWN}/environments`, 404, { environments: null }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
   "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
@@ -1321,6 +1322,33 @@ describe("the Docker-for-tests switch of a repository over HTTP (#1240)", () => 
       expect(readRunDockerAllowed().size).toBe(0);
     } finally {
       writeFileSync(file, original);
+    }
+  });
+});
+
+describe("the environments of a repository over HTTP (#1812)", () => {
+  it("are set by an admin only, checked with the field path, saved with one audit line, and cleared", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = `/api/admin/repos/${mine}/environments`;
+    const audits = () => readFileSync(auditPath(), "utf8").split("\n").filter((l) => l.includes("environments: "));
+    const list = [{ name: "staging", github_environment: "staging" }, { name: "prod", github_environment: "production", production: true }];
+    try {
+      expect((await call(ann, "PUT", path, { environments: list })).status).toBe(403);
+      const before = audits().length;
+      const put = await call(admin, "PUT", path, { environments: list });
+      expect([put.status, put.json()]).toEqual([200, { environments: list }]);
+      expect(audits()).toHaveLength(before + 1);
+      expect(audits()[before]).toContain("environments: staging, prod");
+      expect((await call(admin, "PUT", path, { environments: list })).status).toBe(200);
+      expect(audits()).toHaveLength(before + 1); // unchanged: no new line
+      const bad = await call(admin, "PUT", path, { environments: [{ name: "Staging!", github_environment: "s" }] });
+      expect(bad.status).toBe(400);
+      expect((bad.json() as { error: string }).error).toMatch(/^environments\.0\.name:/);
+      const yaml = await call(admin, "PUT", path, { environments: "- name: staging\n  github_environment: staging" });
+      expect([yaml.status, (yaml.json() as { environments: unknown[] }).environments]).toEqual([200, [{ name: "staging", github_environment: "staging" }]]);
+    } finally {
+      const cleared = await call(admin, "PUT", path, { environments: null });
+      expect([cleared.status, cleared.json()]).toEqual([200, { environments: [] }]);
     }
   });
 });
