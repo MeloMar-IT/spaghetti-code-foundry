@@ -6787,7 +6787,7 @@ workspace. If the server stops or a delete fails, the next clean-up deletes the 
 that does not finish within 5 minutes is stopped, logged, and tried again by a later clean-up; it does not hold up the
 other runs. Pruning the repository's worktree list (`git worktree prune`) is limited to 30 seconds and runs without
 blocking the server, so the server keeps answering requests meanwhile. While the disk is nearly full, the clean-up removes the runs past the limit first, then the younger runs, oldest first, and
-stops as soon as the disk has room again.
+stops as soon as the disk has room again. A run stopped at `reliability_question` that has not been answered keeps its workspace for at least 14 days (a fixed period, not a setting), also while the disk is nearly full, so a reply on the issue resumes it with the uncommitted changes still in place; after that the folder is removed as above.
 
 **Low disk space.** The monitor reads the free space of the disk of the data folder at each check. Under
 `monitor.disk_low.percent` (default 10, 0 turns it off) it reports `disk-low`, with the free space, the size of
