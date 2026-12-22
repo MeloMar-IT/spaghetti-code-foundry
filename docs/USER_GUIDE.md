@@ -5939,6 +5939,21 @@ flowchart LR
     (the default) or `off` means none. `auto` finds no command from the project files: it uses only
     a `slow_test_cmd` pinned in `.claude-factory/config.yaml`. A failure blocks the release like a
     failed test.
+  - **Fast scanners** (`scan_cmds`, #1717): static analysis, secret and dependency scanners, one
+    command per line. Each command writes SARIF 2.1.0 to the file in `$FACTORY_SARIF_FILE`, or to its
+    standard output. Examples (not run by the tests): `semgrep scan --sarif --output "$FACTORY_SARIF_FILE"`,
+    `gitleaks detect --report-format sarif --report-path "$FACTORY_SARIF_FILE"`,
+    `osv-scanner --format sarif --output "$FACTORY_SARIF_FILE" .`. They run after the tests of each
+    story test step pass, and only the findings in the files the story changed count (a new,
+    untracked file counts too; a dependency finding counts only when its manifest or lock file
+    changed). The findings go to the fix step as failing tests, one fix round per loop. After that
+    round the findings still there are listed in the log and do not stop the story. A scanner that
+    cannot be read, fails, or runs past its limit (10 minutes, or `FACTORY_SCAN_TIMEOUT_MS`) is
+    skipped with one line, and its child processes are stopped. A scan that a limit cut short
+    (more than 5 000 results or 20 MB of SARIF) is reported as incomplete, and the log never says
+    "no findings" for it. The findings block is capped at 15 000 characters; secrets are hidden
+    before the text is cut, and code snippets are never shown. Empty (the default) or `off` means no
+    scanners. Only `issue-gitflow` runs them.
 - **Stories tested together before the merge (`merge_batch_size`, #1001).** When more than one story
   waits for its turn to merge into `develop`, the story that has the turn merges the others on top of
   its own merge, one after the other, and runs the full tests once on the result. `develop` gets
