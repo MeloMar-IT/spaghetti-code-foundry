@@ -309,6 +309,15 @@ The output is stdout + stderr (long output is trimmed to the end).
 ```
 
 ```yaml
+- id: tag
+  type: shell
+  sign: true                        # commits and tags of this step are signed with the repository's signing key
+  run: git tag -a -m "v1" v1
+```
+
+- `sign: true` is only for shell steps. It cannot be combined with `sandbox: true` and the step cannot be listed in a `parallel` step. The step gets `FACTORY_SIGNING=on` only when it signs; other steps never see the key.
+
+```yaml
 - id: tests
   type: shell
   github_tests: unless_quick        # a test step: GitHub's answer first (true, or unless_quick); see below

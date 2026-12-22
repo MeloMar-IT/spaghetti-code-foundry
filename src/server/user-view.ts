@@ -10,7 +10,7 @@ import { REASON_CODES } from "../policy/reasons.js";
 import { BOUNDARIES } from "../policy/schema.js";
 import { usesTask } from "../flow/publish.js";
 import { REFINE_ROUND_FLOW } from "../flow/usage.js";
-import { beforeDecided, trackingWatcher, type NextStep } from "../next-step.js";
+import { beforeDecided, QUESTION_STEPS, trackingWatcher, type NextStep } from "../next-step.js";
 import { runOrigin } from "../your-turn.js";
 import type { RunSkillView } from "./skill-view.js";
 import { WORKSPACE_REMOVED_NOTE } from "../engine/workspace-cleanup.js";
@@ -116,7 +116,6 @@ export function userPlanPoints(s: { planPoints?: unknown }): PlanPoint[] | undef
   return out.length ? out : undefined;
 }
 
-const QUESTION_STEPS = ["send_back", "ask_for_info"];
 const MAX_QUESTIONS = 4000;
 
 /** The text of the questions a run stopped with, taken from the step that asks them. */

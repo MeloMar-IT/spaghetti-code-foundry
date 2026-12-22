@@ -228,11 +228,15 @@ describe("repairBlind", () => {
 
   it.each(["new_version", "data_folder", "settings", "health"] as const)("covers every standstill of runs-started while a restart for %s waits", (why) => {
     for (const minutes of [59, 60, 90, 150]) {
-      const i = ready({ lastStart: ago(minutes * MIN), restart: { why, since: ago(10 * MIN) } });
+      const i = ready({ lastStart: ago((minutes + 60) * MIN), restart: { why, since: ago(minutes * MIN) } });
       const stopped = stoppedMeasures(i, opts);
       expect(stopped.map((s) => s.measure)).toEqual(minutes < 60 ? [] : ["runs-started"]);
       expect(uncovered(stopped, detectAll(ALL_DETECTORS, i, opts).found)).toEqual([]);
     }
+    // a restart that began recently: the old last start does not count
+    const young = ready({ lastStart: ago(150 * MIN), restart: { why, since: ago(10 * MIN) } });
+    expect(stoppedMeasures(young, opts)).toEqual([]);
+    expect(detectAll(ALL_DETECTORS, young, opts).found.map((x) => x.detector)).not.toContain("restart-overdue");
   });
 });
 
@@ -268,8 +272,8 @@ describe("a Monitor check", () => {
     return { first, second: open() };
   };
 
-  it("saves restart-overdue, not monitor-blind, while a restart waits and nothing started for 2 hours", async () => {
-    const { first, second } = await twoChecks({ scheduler: scheduler([job()], ago(2 * 60 * MIN)), restart: () => ({ why: "new_version", since: ago(50 * MIN) }) });
+  it("saves restart-overdue, not monitor-blind, while the fixture's restart started 65 minutes back and its last start is 120 minutes back", async () => {
+    const { first, second } = await twoChecks({ scheduler: scheduler([job()], ago(2 * 60 * MIN)), restart: () => ({ why: "new_version", since: ago(65 * MIN) }) });
     expect(first).toContain("restart-overdue");
     expect([...first, ...second].filter((x) => x.startsWith("monitor-blind|") || x.startsWith("repair-failed|"))).toEqual([]);
   });

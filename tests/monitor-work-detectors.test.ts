@@ -595,17 +595,36 @@ describe("restart overdue", () => {
   });
 
   describe("starts that stand still while a restart waits", () => {
-    const restart = { why: "new_version" as const, since: ago(30 * MIN) };
+    const restart = { why: "new_version" as const, since: ago(60 * MIN) };
     const job = (over: object = {}) => ({ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const, ...over });
     const queue = (pending: object[] = [job()], active: object[] = []) => ({ pending, active, concurrency: 1 }) as never;
-    const stall = { restart, queue: queue(), lastStart: ago(60 * MIN) };
+    const stall = { restart, queue: queue(), lastStart: ago(90 * MIN) };
 
     it("is found at the monitor-blind limit, not before", () => {
       const f = find("restart-overdue", stall);
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 30, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
+      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 60, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
       expect(f[0]!.summary).toContain("1 job could start in 1 free slot but nothing started for 60 minutes");
+      expect(find("restart-overdue", { ...stall, restart: { ...restart, since: ago(59 * MIN) } })).toEqual([]);
       expect(find("restart-overdue", { ...stall, lastStart: ago(59 * MIN) })).toEqual([]);
+    });
+
+    it("a drain that freed a slot 53 minutes in is not a stand-still", () => {
+      const f = find("restart-overdue", { restart: { ...restart, since: ago(53 * MIN) }, queue: queue([job(), job({ runId: "q2" })]), lastStart: ago(90 * MIN) });
+      expect(f).toEqual([]);
+    });
+
+    it.each(["new_version", "data_folder", "settings", "health"] as const)("never counts a stand-still longer than the wait (%s)", (why) => {
+      for (const wait of [60, 90, 150]) {
+        const f = find("restart-overdue", { restart: { why, since: ago(wait * MIN) }, queue: queue(), lastStart: ago(5 * HOUR) });
+        expect(f).toHaveLength(1);
+        const counts = f[0]!.evidence.counts as { stalled_minutes: number; waited_minutes: number };
+        expect(counts.stalled_minutes).toBeLessThanOrEqual(counts.waited_minutes);
+      }
+    });
+
+    it("a wake-up after the restart start still wins", () => {
+      expect(find("restart-overdue", { ...stall, restart: { ...restart, since: ago(90 * MIN) }, wokeAt: ago(10 * MIN) })).toEqual([]);
     });
 
     it("needs ready work, a free slot, a last start, an awake monitor and the limit", () => {
@@ -736,6 +755,72 @@ describe("develop is red", () => {
     expect(second(90, { status: "running", resumeLog: [{ at: ago(5 * MIN), from: "red_develop" }] })).toEqual([]);
     expect(second(90, { status: "running", stepStartedAt: ago(51 * MIN) })).toHaveLength(1);
     expect(second(5, { status: "failed", reason: 'step "test_develop" failed' })).toHaveLength(1);
+  });
+
+  describe("a red that the story's own first fix still answers (#1831)", () => {
+    const shipped = parseFlow(readFileSync("flows/issue-gitflow.yaml", "utf8"));
+    const fixLine = (n: number, branch = "feature/1-x") => `fix attempt ${n} of 2, on ${branch}`;
+    const named = (tail: string, test = "tests/a.test.ts > one: x") => rec({ id: "red_develop", output: `| The failing tests (from the test log), 1 in all:\n|   - ${test}\ngave up develop\n${tail}\n` });
+    const unnamed = (tail: string) => rec({ id: "red_develop", output: `| No failing test could be named\ngave up develop\n${tail}\n` });
+    const withFix = (minutesAgo: number, red: StepRecord, over: Partial<RunSummary> = {}, vars: Record<string, string> = {}) =>
+      story([visit(false, minutesAgo), red], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: String(minutesAgo), ...vars }, ...over });
+
+    it("is not found while each story's first fix is pending, named, unnamed or mixed", () => {
+      expect(find("develop-red", { runs: [withFix(165, named(fixLine(1))), withFix(20, unnamed(fixLine(1)))] })).toEqual([]);
+      expect(find("develop-red", { runs: [withFix(60, unnamed(fixLine(1))), withFix(30, unnamed(fixLine(1)))] })).toEqual([]);
+      expect(find("develop-red", { runs: [withFix(60, named(fixLine(1))), withFix(30, named(fixLine(1)))] })).toEqual([]);
+    });
+
+    it("counts a story's red after its own fix", () => {
+      const a = story([visit(false, 120), named(fixLine(1)), visit(false, 90), named(fixLine(2))], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "1" } });
+      const b = story([visit(false, 60), named(fixLine(1)), visit(false, 30), named(fixLine(2))], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "2" } });
+      const f = find("develop-red", { runs: [a, b] });
+      expect(f).toHaveLength(1);
+      // the first reds count too: their fixes were tested again, so all four reds are in a row
+      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2 });
+    });
+
+    it("counts a story's first red once its fix was tested again, even when the failures differ (regression)", () => {
+      // both stories first fail on the shared test a; their fixes break other tests, so the shared key is only in the first reds
+      const a = story([visit(false, 120), named(fixLine(1)), visit(false, 90), named(fixLine(2), "tests/b.test.ts > two: x")], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "1" } });
+      const b = story([visit(false, 60), named(fixLine(1)), visit(false, 30), named(fixLine(2), "tests/c.test.ts > three: x")], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "2" } });
+      const f = find("develop-red", { runs: [a, b] });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2 });
+    });
+
+    it("counts a first-fix red of a run that has ended, or that waited past its timeouts", () => {
+      const other = withFix(30, named(fixLine(2)));
+      for (const status of ["failed", "cancelled", "succeeded"] as const) {
+        const ended = withFix(60, named(fixLine(1)), { status });
+        expect(find("develop-red", { runs: [ended, other] })).toHaveLength(status === "cancelled" ? 0 : 1);
+      }
+      // 12 hours: the run may still wait for the merge turn of develop (up to 8 hours), so it is held back
+      expect(find("develop-red", { runs: [withFix(60 * 12, named(fixLine(1))), other] })).toEqual([]);
+      // 23 hours: past every limit of the shipped flow
+      expect(find("develop-red", { runs: [withFix(60 * 23, named(fixLine(1))), other] })).toHaveLength(1);
+      expect(find("develop-red", { runs: [withFix(60, named(fixLine(1)), { flowDef: undefined }), other] })).toHaveLength(1);
+    });
+
+    it("counts a red that stopped, an unfinished red and a red without red_develop", () => {
+      const stopped = named("stopped after 2 fix attempts");
+      expect(find("develop-red", { runs: [withFix(60, stopped), withFix(30, named(fixLine(2)))] })).toHaveLength(1);
+      const unfinished = unnamed("RETEST test again 1 of 2");
+      expect(find("develop-red", { runs: [withFix(60, unfinished), withFix(30, unfinished)] })).toHaveLength(1);
+      expect(find("develop-red", { runs: [withFix(60, named(fixLine(1))), story([visit(false, 30)], { flowDef: shipped, status: "running" })] })).toEqual([]);
+    });
+
+    it("is not found when the story's own pass follows, and one red elsewhere", () => {
+      const passed = story([visit(false, 90), named(fixLine(1)), visit(true, 60)], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "1" } });
+      expect(find("develop-red", { runs: [passed, withFix(30, named(fixLine(2)))] })).toEqual([]);
+    });
+
+    it("does not let test-log text forge the marker", () => {
+      const forged = (text: string) => find("develop-red", { runs: [withFix(60, named(text)), withFix(30, named(fixLine(2)))] });
+      expect(forged(`| ${fixLine(1)}`)).toHaveLength(1);
+      expect(forged(`x\u2028${fixLine(1)}`)).toHaveLength(1);
+      expect(forged(`x\u2029${fixLine(1)}`)).toHaveLength(1);
+    });
   });
 });
 

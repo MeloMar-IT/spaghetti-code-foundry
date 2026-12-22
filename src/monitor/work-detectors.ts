@@ -9,7 +9,7 @@ import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
 import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-red.js";
 import { deadChains } from "./chains.js";
-import { redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
+import { firstOwnFix, redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
@@ -362,19 +362,20 @@ export function readyWork(queue: DetectorInput["queue"]): { ready: DetectorInput
 
 /**
  * Since when starts stand still: ready work and a free slot exist, and no job started. The latest of the last start, the oldest
- * ready job and the wake-up; undefined when this cannot be judged. `monitor-blind` (blind.ts) and `restart-overdue` share it, so
+ * ready job, the wake-up and the start of a waiting restart (a drain holds work on purpose: a stand-still before it is
+ * `queue-stalled`'s); undefined when this cannot be judged. `monitor-blind` (blind.ts) and `restart-overdue` share it, so
  * the detector never speaks later than the blind check.
  */
-export function startsStandStillSince({ queue, lastStart, wokeAt }: Pick<DetectorInput, "queue" | "lastStart" | "wokeAt">): number | undefined {
+export function startsStandStillSince({ queue, lastStart, wokeAt, restart }: Pick<DetectorInput, "queue" | "lastStart" | "wokeAt" | "restart">): number | undefined {
   const { ready, free } = readyWork(queue);
   if (!lastStart || free <= 0 || !ready.length) return undefined;
-  return Math.max(num(lastStart), Math.min(...ready.map((p) => num(p.enqueuedAt))), num(wokeAt)) || undefined;
+  return Math.max(num(lastStart), Math.min(...ready.map((p) => num(p.enqueuedAt))), num(wokeAt), num(restart?.since)) || undefined;
 }
 
 /**
  * Jobs are queued, slots are free, and nothing started. Quiet while the server waits to restart, on purpose: a drain holds
  * new work back. `restart-overdue` reports a drain that holds work too long, also when starts stay away for the monitor-blind
- * limit while a slot is free.
+ * limit while a slot is free, counted from the start of the restart's wait.
  */
 const queueStalled: Detector = {
   name: "queue-stalled",
@@ -446,7 +447,7 @@ const restartOverdue: Detector = {
     // A new version is reported with no work held; the other kinds only while ready work is held back.
     const overdue = waited > config.restart_overdue.hours * HOUR && (restart.why === "new_version" || held > 0);
     // After a sleep the timers are overdue, so a standstill is not judged then.
-    const still = asleep ? undefined : startsStandStillSince({ queue, lastStart, wokeAt });
+    const still = asleep ? undefined : startsStandStillSince({ queue, lastStart, wokeAt, restart });
     const stalledMs = still === undefined ? 0 : now.getTime() - still;
     const stalled = still !== undefined && stalledMs >= config.monitor_blind.minutes * MIN;
     if (!overdue && !stalled) return [];
@@ -480,12 +481,12 @@ const restartOverdue: Detector = {
  * The tests after a merge into develop failed for several different stories in a row. `test_develop` tests a merge that is
  * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
  * Stories that fail on different tests do not show a shared cause: enough of them must list one same test, or have failing
- * tests that cannot be named.
+ * tests that cannot be named. A failure counts once the story's own first fix has been tried, or its time has run out.
  */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
+  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. A failure that the story's own first fix is still working on does not count.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
@@ -498,6 +499,7 @@ const developRed: Detector = {
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         if (!r.ok && summaryPending(run, i, at, now.getTime())) continue; // judged once red_develop has named the tests
+        if (!r.ok && firstOwnFix(run, i, at, now.getTime())) continue; // the story's own first fix answers it first
         const list = byRepo.get(repoOf(run)) ?? [];
         const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
         list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok ? undefined : redVisitKeys(history, i) });

@@ -40,6 +40,7 @@ import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepP
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
 import { stepContextUncited } from "./context-index.js";
+import { SIGN_NOT_READY, SIGN_NOT_REMOVED, SIGNING_OFF, SigningError, prepareSignStep, removeSignDir, signRefusal, signingFor } from "./repo-signing.js";
 import { clearEnvStop, envStopFile, readEnvStop } from "./env-stop.js";
 import { claimAfterResolve } from "./release-claim.js";
 import { planPointsAfter } from "./plan-points.js";
@@ -678,6 +679,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const envStop = envStopFile(engine.summary.runDir, logFile);
       clearEnvStop(envStop);
       env.FACTORY_ENV_STOP_FILE = envStop;
+      // Only a step that signs (#1819) sees the switch: an inherited value is removed from every other shell step.
+      Object.assign(env, { FACTORY_SIGNING: undefined, SCF_SIGNING: undefined });
       // The stored token of the repository, looked up now, only for a step with repo_access (or the old grant by name).
       // The release sign-in (#1688) takes its place for release_pr of the built-in release-daily: the owner's token, or a refusal.
       const release = releaseSignInAccess(step, scope.depth, scope.flow, engine.summary, ctx.vars);
@@ -691,6 +694,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         if (access.detail) engine.log(`    ! ${step.id}: the stored ${access.reason === KEY_UNREADABLE ? "deploy key" : "token"} could not be read: ${access.detail}`);
         return refuse(access.reason);
       }
+      // The repository's signing key (#1819), only for a step marked `sign`; a key that cannot be used stops the run before the script.
+      const signing = step.sign === true ? signingFor(engine.summary.owner, ctx.vars.github_repo) : SIGNING_OFF;
+      const signStop = signRefusal(signing, { container: Boolean(engine.container), dockerImage: Boolean(step.sandbox && image) });
+      if (signStop) return refuse(signStop);
       // A step of an isolated run never sees the machine's login or the bot's token (see isolation.ts).
       const holds = access?.kind === "token" || access?.kind === "app" || access?.kind === "key";
       const iso = stepIsolation(engine, ctx.vars, holds);
@@ -739,6 +746,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         }
       }
       Object.assign(env, readEnv);
+      const signs = signing.kind === "on";
       // The local mirror of this repository for this owner and credential (#1325): an id the tool turns into a folder; undefined removes an inherited one.
       const mirror = stepMirror({ owner: engine.summary.owner, githubRepo: ctx.vars.github_repo, access, held, contained: Boolean(step.sandbox && image) });
       delete env.FACTORY_MIRROR_ID;
@@ -754,9 +762,25 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       if (grant) Object.assign(env, grant.env);
       // A step of a user's run gets only the short environment, not the server's (see short-env.ts).
       const short = shortEnvRun(engine.summary.owner, engine.summary.workspace);
+      // The signing key (#1819) is written last, just before the step's own try: nothing that can throw comes after it.
+      if (signing.kind === "on") {
+        try {
+          Object.assign(env, prepareSignStep(signing, runDir, env).env);
+          engine.log(`    · ${step.id}: commits and tags of this step are signed`);
+        } catch (e) {
+          grant?.revoke();
+          // the key goes first, and the run stops when the folder cannot be removed
+          const signGone = removeSignDir(runDir);
+          const allGone = removeSignInDir(runDir);
+          if (ghDir) removeGhConfigDir(ghDir);
+          if (!signGone || !allGone) return refuse(SIGN_NOT_REMOVED);
+          return refuse(e instanceof SigningError ? e.message : SIGN_NOT_READY);
+        }
+      }
       let r: Awaited<ReturnType<typeof runShell>> | undefined;
       let thrown: unknown;
       let gone = true;
+      let signGone = true;
       let noGh = false;
       let egress: Egress | undefined;
       let sandbox: StepSandbox | undefined;
@@ -813,6 +837,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         } else if (step.run.includes("test-slot")) {
           engine.log(`    · ${step.id}: ${uncheckedLeftoversLine(step.sandbox && image ? "the step runs in a Docker container, which ends its processes itself" : "the folder for the report could not be made")}`);
         }
+        const pinned = [...(tokenAccess ? [tokenAccess.token] : keyAccess ? [keyAccess.key] : []), ...(signing.kind === "on" ? [signing.key] : [])];
         const command: Parameters<typeof runShell>[0] = {
           slotWaits,
           command: renderTrusted(step.run, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS),
@@ -830,10 +855,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           dockerEnv,
           dockerMounts: contained && stepDir ? [{ path: stepDir.dir, writable: true }] : undefined,
           // the token or key of this step stays hidden even if the stored one is changed or removed while it runs
-          pinnedSecrets: tokenAccess ? [tokenAccess.token] : keyAccess ? [keyAccess.key] : undefined,
+          pinnedSecrets: pinned.length ? pinned : undefined,
           scan: tokenAccess ? tokenRefusedScan : keyAccess ? keyRefusedScan : undefined,
           maxOutput: stepMaxOutput(step, scope.depth, scope.flow.name),
-          ownGroup: Boolean(tokenAccess || keyAccess),
+          ownGroup: Boolean(tokenAccess || keyAccess || signs),
           meter,
         };
         // a step that signs in does not run beside the AI: it gets the GitHub container of the run (#1522)
@@ -845,6 +870,14 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       } catch (e) {
         thrown = e;
       } finally {
+        // the signing key goes first: nothing below (closing the sandbox, revoking a grant, other folders) can skip it (#1819)
+        if (signs) {
+          try {
+            signGone = removeSignDir(runDir);
+          } catch {
+            signGone = false;
+          }
+        }
         // a step that was killed left its home folder check open: it is closed before the step's end is recorded
         const unfinished = closeHomeWatch(runDir);
         if (unfinished) {
@@ -864,11 +897,18 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           if (refusedHosts.length) engine.log(`    · ${step.id}: hosts refused: ${refusedHosts.join(", ")}`);
         }
         grant?.revoke();
-        if (ghDir) removeGhConfigDir(ghDir);
-        if (keyAccess) {
-          noGh = ghStandInCalled(marker);
-          gone = removeSignInDir(runDir);
+        try {
+          if (ghDir) removeGhConfigDir(ghDir);
+        } finally {
+          if (keyAccess) {
+            noGh = ghStandInCalled(marker);
+            gone = removeSignInDir(runDir);
+          } else if (signs) signGone = removeSignInDir(runDir) && signGone;
         }
+      }
+      if (signs && !signGone) {
+        engine.log(`    ! ${step.id}: the signing folder could not be removed`);
+        return refuse(SIGN_NOT_REMOVED);
       }
       // A folder with the key that cannot be removed fails the step, whatever else happened.
       if (keyAccess && !gone) {

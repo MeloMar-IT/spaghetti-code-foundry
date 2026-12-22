@@ -3,7 +3,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs
 import { join } from "node:path";
 import { dataHome, StoreError, withAuthLock } from "../auth/store.js";
 import { writeAtomic } from "../engine/policy-store.js";
-import { CAMPAIGN_ID_RE, CampaignSchema, DRAFT, type Campaign, type CampaignRepo } from "./model.js";
+import { CAMPAIGN_ID_RE, CampaignSchema, DRAFT, DRY_RUN, DRY_RUN_LIMITS, type Campaign, type CampaignRepo } from "./model.js";
 
 /**
  * The campaign files (#1761): `<data folder>/campaigns/<id>.json`, one each. A read takes no lock (every write is one atomic
@@ -144,6 +144,53 @@ export function updateCampaign(
       ensureDir();
       write(next);
       return { ok: true as const, campaign: next };
+    },
+    undefined,
+    o.onUnlockFailed,
+  );
+}
+
+export type StartClaim = { ok: true; campaign: Campaign } | Refused;
+
+/**
+ * The claim of a start (#1762): a draft becomes `dry_run`, with `dryRun` and `started` saved, under the account lock. It is the only guard
+ * against two starts, also across processes: after it the state is no longer `draft`, so a second start is refused.
+ */
+export function beginDryRun(id: string, dryRun: number | undefined, may: (c: Campaign) => boolean, o: Options & { now?: Date } = {}): StartClaim {
+  return withAuthLock(
+    () => {
+      const c = readCampaign(id);
+      if (!c || !may(c)) return { ok: false as const, why: "missing" as const };
+      if (c.state !== DRAFT) return { ok: false as const, why: "not-draft" as const };
+      const next: Campaign = { ...c, state: DRY_RUN, dryRun: dryRun ?? DRY_RUN_LIMITS.default, started: (o.now ?? new Date()).toISOString() };
+      ensureDir();
+      write(next);
+      return { ok: true as const, campaign: next };
+    },
+    undefined,
+    o.onUnlockFailed,
+  );
+}
+
+/** How the filing of one repository ended: the story's number (and link), or why there is none. */
+export type FilingRecord = { filing: "filed"; issue: number; url?: string } | { filing: "not_watched" | "failed"; reason: string };
+
+/** Saves the filing of one repository, under the lock, from a fresh read. undefined when the campaign or the repository is gone. */
+export function recordFiling(id: string, repoId: string, rec: FilingRecord, o: Options = {}): Campaign | undefined {
+  return withAuthLock(
+    () => {
+      const c = readCampaign(id);
+      if (!c || !c.repos.some((r) => r.repoId === repoId)) return undefined;
+      const repos = c.repos.map((r): CampaignRepo => {
+        if (r.repoId !== repoId) return r;
+        const { reason: _reason, issue: _issue, url: _url, ...rest } = r;
+        if (rec.filing === "filed") return { ...rest, filing: "filed", issue: rec.issue, ...(rec.url !== undefined ? { url: rec.url } : {}) };
+        return { ...rest, filing: rec.filing, reason: rec.reason };
+      });
+      const next: Campaign = { ...c, repos };
+      ensureDir();
+      write(next);
+      return next;
     },
     undefined,
     o.onUnlockFailed,

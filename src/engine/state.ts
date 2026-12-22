@@ -490,7 +490,7 @@ function outputLines(text: string, keepLast = false): string {
   return out.join("\n");
 }
 /** Steps whose newest output a reader shows in full (cut at SLIM_OUTPUT_MAX). */
-const HEAD_STEPS = ["send_back", "ask_for_info", "wait_for_story", "claim_areas"];
+const HEAD_STEPS = ["send_back", "ask_for_info", "reliability_question", "wait_for_story", "claim_areas"];
 /** Lines of a step text that name the task or close the issue (flow/publish.ts usesTask, next-step.ts). */
 const STEP_TEXT_MARKERS = [/\{\{\s*task\s*\}\}|\b(?:FACTORY|SCF)_TASK\b/, /gh issue close|(?:FACTORY|SCF)_TOOLS\}?\/story"? close\b/];
 const STEP_TEXT_KEYS = ["prompt", "system_prompt", "run", "message"];

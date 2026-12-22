@@ -3,7 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
-import type { BranchMergeState, ChangeActivity, ChangeId, ChangeRef, ChangeState, GhCall, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, ChangeActivity, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, GhCall, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
 
@@ -428,6 +428,35 @@ export class GitHubStore implements StoryStore {
   async changeActivity(pr: number, timeoutMs?: number): Promise<ChangeActivity> {
     number(pr, "a pull request number");
     return ghJson<ChangeActivity>(["pr", "view", String(pr), "--repo", this.repo, "--json", "comments,reviews,commits"], undefined, timeoutMs);
+  }
+
+  async changeForReview(pr: number, timeoutMs?: number): Promise<ChangeForReview> {
+    number(pr, "a pull request number");
+    const v = await ghJson<Record<string, unknown> | null>(["pr", "view", String(pr), "--repo", this.repo, "--json", "number,state,title,body,baseRefName,headRefOid"], undefined, timeoutMs);
+    if (!v || typeof v.state !== "string" || typeof v.baseRefName !== "string" || typeof v.headRefOid !== "string") throw new Error("gh gave no usable answer for the pull request");
+    return { number: pr, state: v.state, title: typeof v.title === "string" ? v.title : "", body: typeof v.body === "string" ? v.body : "", baseRefName: v.baseRefName, headRefOid: v.headRefOid };
+  }
+  async changeReviews(pr: number, timeoutMs?: number): Promise<ChangeReview[]> {
+    number(pr, "a pull request number");
+    const jq = '.[] | {body: (.body // ""), commitId: (.commit_id // ""), login: (.user.login // "")}';
+    const out = await gh(["api", "--paginate", `repos/${this.repo}/pulls/${pr}/reviews?per_page=100`, "--jq", jq], undefined, timeoutMs);
+    const list: ChangeReview[] = [];
+    for (const l of out.split("\n")) {
+      if (l.trim() === "") continue;
+      const r = JSON.parse(l) as { body?: unknown; commitId?: unknown; login?: unknown } | null;
+      if (r && typeof r.body === "string" && typeof r.commitId === "string" && typeof r.login === "string") list.push({ body: r.body, commitId: r.commitId, login: r.login });
+    }
+    return list;
+  }
+  async postReview(pr: number, review: ReviewToPost, timeoutMs?: number): Promise<{ id: number; url: string }> {
+    number(pr, "a pull request number");
+    if (!/^[0-9a-f]{40}$/.test(review.commitId)) throw new Error("not a commit");
+    if (review.comments.length > 50) throw new Error("too many line comments");
+    for (const c of review.comments) if (typeof c.path !== "string" || c.path === "" || !whole(c.line)) throw new Error("a line comment needs a path and a line");
+    const payload = JSON.stringify({ commit_id: review.commitId, body: review.body, event: "COMMENT", comments: review.comments.map((c) => ({ path: c.path, line: c.line, side: c.side, body: c.body })) });
+    const out = await gh(["api", "-X", "POST", `repos/${this.repo}/pulls/${pr}/reviews`, "--input", "-"], undefined, timeoutMs, payload);
+    const r = JSON.parse(out) as { id?: unknown; html_url?: unknown } | null;
+    return { id: typeof r?.id === "number" ? r.id : 0, url: typeof r?.html_url === "string" ? r.html_url : "" };
   }
 
   async probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {

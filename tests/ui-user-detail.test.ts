@@ -151,6 +151,12 @@ describe("groupsFor", () => {
     for (const k of ["block", "unblock", "delete", "reset", "unlock"]) expect(routine).not.toContain(k);
     expect(groups[2].kinds).toEqual(["delete"]);
   });
+  it("puts Reset second factor in the Security group, once a person has one (#1704)", () => {
+    const groups = detail.groupsFor(user({ secondFactor: true }));
+    expect(groups.flatMap((g: any) => g.kinds).sort()).toEqual([...ui.actionsFor(user({ secondFactor: true }))].sort());
+    expect(groups[1].kinds).toEqual(["reset", "second-factor", "block"]);
+    expect(detail.groupsFor(user())[1].kinds).not.toContain("second-factor");
+  });
   it("offers View as user only for a user, and a link only without a password", () => {
     expect(detail.groupsFor(user())[0].kinds).toEqual(["edit", "limits", "app", "view"]);
     expect(detail.groupsFor(user({ role: "admin" }))[0].kinds).toEqual(["edit", "limits", "app"]);

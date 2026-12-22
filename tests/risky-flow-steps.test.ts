@@ -25,7 +25,27 @@ describe("the risky-area steps in the story flows", () => {
     const at = ids.indexOf("risky_check");
     expect(ids[ids.indexOf("security_settle") + 1]).toBe("risky_check");
     expect(ids.indexOf("run_tests_2")).toBeLessThan(at);
-    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
+    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
+  });
+
+  it.each(FLOWS)("%s: reliability_question asks the owner and stops; reliability_reread goes back to the review", (name) => {
+    const ask = stepOf(name, "reliability_question") as ShellStep;
+    expect(ask).toMatchObject({ type: "shell", jump_only: true, max_visits: 6, repo_access: true, on_success: "stop" });
+    expect(ask.routes).toEqual([{ if: "^NEXT: risky_round\\s*$", goto: "risky_round" }]);
+    // gitflow lost its area locks when the run stopped: it resumes at claim_areas, which goes on to the reread
+    expect(ask.resume_from).toBe(name === "issue-gitflow" ? "claim_areas" : "reliability_reread");
+    expect(stepOf(name, "reliability_reread")).toMatchObject({ type: "shell", jump_only: true, repo_access: true, on_success: "reliability_review" });
+    // the answers reach the reviewer and the coder
+    for (const id of ["reliability_review", "address_reliability"]) expect((stepOf(name, id) as ClaudeStep).prompt, id).toContain("{{steps.reliability_reread.output}}");
+    // the hotfix recheck is unchanged: no question there
+    if (name === "issue-gitflow") expect((stepOf(name, "reliability_review_back") as ClaudeStep).prompt).not.toContain("reliability_reread");
+  });
+
+  it("gitflow: claim_areas goes on to the reread when a reliability question is open", () => {
+    const claim = stepOf("issue-gitflow", "claim_areas") as ShellStep;
+    expect(claim.run).toContain('[ -f "{{run.dir}}/reliability-asked" ] && echo "RESUME: reliability_reread"');
+    expect(claim.routes).toEqual([{ if: "^WAIT_AREA\\s*$", goto: "wait_for_area" }, { if: "^RESUME: reliability_reread\\s*$", goto: "reliability_reread" }]);
+    expect(stepOf("issue-gitflow", "wait_for_area")).toMatchObject({ resume_from: "claim_areas" });
   });
 
   it.each(FLOWS)("%s: the reviews go to the security gate, not to docs", (name) => {
@@ -48,12 +68,12 @@ describe("the risky-area steps in the story flows", () => {
     expect(round).toMatchObject({ max_visits: 2, jump_only: true, on_success: "address_reliability" });
     expect(round.routes?.map((r) => r.goto)).toEqual(["fix_chain"]);
     const review = stepOf(name, "reliability_review") as ClaudeStep;
-    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
+    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "reliability_question" });
     // the reviewer role gives Codex unless roles.reviewer says otherwise (#1388): no fixed agent on the step
     expect(review.agent).toBeUndefined();
     expect(review.on_failure).toBeUndefined();
     expect(review.skill_role).toBeUndefined();
-    expect(review.routes?.map((r) => r.goto)).toEqual(["risky_round", "risky_approve"]);
+    expect(review.routes?.map((r) => r.goto)).toEqual(["reliability_question", "risky_approve"]);
     expect(review.max_visits).toBe(6);
     for (const id of ["fix_chain", "address_reliability"]) expect(stepOf(name, id)).toMatchObject({ resume: "implement", on_success: "run_tests_3" });
     expect(stepOf(name, "run_tests_3")).toMatchObject({ on_failure: "fix_tests_3", on_success: "risky_check" });

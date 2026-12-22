@@ -10,6 +10,8 @@
 // The coding turn can hang: FAKE_HANG_IMPLEMENT leaves half-done.txt in the folder and waits to be killed. The forced split (prompt "This issue has to be split.") has a canned answer, FAKE_FORCED_SPLIT; FAKE_FORCED_SPLIT_CAPTURE (a file path) gets its CLI arguments and prompt.
 // repo-review: FAKE_REPO_REVIEW is the answer of a prompt that starts "Repository review: find the problems", FAKE_REPO_VERIFY of one that starts
 // "Repository review: verify the findings", FAKE_REPO_VERIFY_FIX of "Repository review: fix the verify answer" (default: FAKE_REPO_VERIFY).
+// pr-review likewise: FAKE_PR_REVIEW ("Pull request review: find the problems"; FAKE_PR_REVIEW_CAPTURE gets "gh_token=…" and the prompt), FAKE_PR_VERIFY
+// ("Pull request review: confirm the findings") and FAKE_PR_VERIFY_FIX ("Pull request review: fix the verify answer"; default FAKE_PR_VERIFY).
 // The question round of refine-round likewise: FAKE_ROUND replaces its JSON answer, FAKE_ROUND=ECHO adds an `echo` field.
 // For "What is asked of you now: suggest" it reads the field from the line "The field, when it is `suggest`: <field>" and
 // answers { field, suggestions }: criteria (R1, E1), dependsOn (issue 12, draft D1) or one text for any other field.
@@ -289,6 +291,30 @@ if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(fail ? 1 : 0);
 }
+// The investigation of a product fault ("Investigate one fault of a product"): FAKE_FAULT_INVESTIGATE replaces the JSON answer (default: a bug at the first
+// commit of commits.txt), FAKE_FAULT_INVESTIGATE_COST the cost, FAKE_FAULT_INVESTIGATE_FAIL=error|noresult makes it fail. FAKE_FAULT_INVESTIGATE_CAPTURE
+// (a file path) gets one JSON line per call: the arguments, the working folder, its files and the whole environment.
+if (prompt.startsWith("Investigate one fault of a product")) {
+  const capture = process.env.FAKE_FAULT_INVESTIGATE_CAPTURE;
+  const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+  if (capture) appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, env: process.env })}\n`);
+  const fail = process.env.FAKE_FAULT_INVESTIGATE_FAIL;
+  if (fail !== "noresult") {
+    const first = (files["commits.txt"] ?? "").split("\n")[0]?.split(" ")[0] ?? "";
+    const bug = { verdict: "bug", commit: first, cause: "The parser drops the last line.", evidence: [{ kind: "observed", text: "The fault names the parser." }], files: ["src/app.js"] };
+    emit({
+      type: "result",
+      subtype: "success",
+      is_error: Boolean(fail),
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_FAULT_INVESTIGATE ?? JSON.stringify(bug),
+      session_id: "s",
+      total_cost_usd: Number(process.env.FAKE_FAULT_INVESTIGATE_COST ?? 0.02),
+      num_turns: 1,
+    });
+  }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
 // The setup agent's watcher proposal ("Setup agent: propose a watcher"): FAKE_SETUP_PROPOSAL replaces the answer (default: the JSON after the line "Draft: ");
 // FAKE_SETUP_PROPOSAL_FAIL=error gives an error result. FAKE_SETUP_PROPOSAL_CAPTURE (a file path) gets one JSON line per call: args, cwd, files, tokens, prompt.
 if (prompt.startsWith("Setup agent: propose a watcher")) {
@@ -371,6 +397,16 @@ if (prompt.includes("You are Ask Foundry, the help assistant")) {
 } else if (prompt.startsWith("Repository review: fix the verify answer")) {
   // The retry after a wrong verify answer. FAKE_REPO_VERIFY_FIX replaces the answer (default: FAKE_REPO_VERIFY).
   canned = process.env.FAKE_REPO_VERIFY_FIX ?? process.env.FAKE_REPO_VERIFY ?? '{"stories":[],"dropped":[]}';
+} else if (prompt.startsWith("Pull request review: find the problems")) {
+  // The review of pr-review. FAKE_PR_REVIEW replaces the answer (default: no findings). FAKE_PR_REVIEW_CAPTURE (a file path) gets the prompt.
+  if (process.env.FAKE_PR_REVIEW_CAPTURE) writeFileSync(process.env.FAKE_PR_REVIEW_CAPTURE, `gh_token=${ghSeen}\n${prompt}`);
+  canned = process.env.FAKE_PR_REVIEW ?? '{"findings":[]}';
+} else if (prompt.startsWith("Pull request review: confirm the findings")) {
+  // The verify turn of pr-review. FAKE_PR_VERIFY replaces the answer (default: nothing confirmed, nothing dropped).
+  canned = process.env.FAKE_PR_VERIFY ?? '{"confirmed":[],"dropped":[]}';
+} else if (prompt.startsWith("Pull request review: fix the verify answer")) {
+  // The retry after a wrong verify answer. FAKE_PR_VERIFY_FIX replaces the answer (default: FAKE_PR_VERIFY).
+  canned = process.env.FAKE_PR_VERIFY_FIX ?? process.env.FAKE_PR_VERIFY ?? '{"confirmed":[],"dropped":[]}';
 } else if (prompt.includes("This is a question round of a refinement session.")) {
   // The architect's question round (refine-round). FAKE_ROUND replaces the answer; FAKE_ROUND=ECHO adds the CLI arguments, the working folder and the prompt.
   const found = `The README is ${existsSync("repo/README.md") ? "found" : "missing"} (README.md).`;
