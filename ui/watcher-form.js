@@ -318,7 +318,7 @@ export function repoWatcherDialog({ repos, flows, existing }) {
     } }, "Save watcher");
     const labelPart = f("Trigger label", label);
     const localNote = h("p", { class: "muted text-sm flush" }, 'A local project: the watcher starts the changes set to "Yes, build this" (state go). Review comments, CI failures and release files need GitHub.');
-    const labelField = h("div", { class: "grid" }, labelPart, f("Skip issues or pull requests with these labels", exclude));
+    const labelField = h("div", { class: "grid" }, labelPart, f("Skip GitHub issues or pull requests with these labels", exclude));
     const reviewsField = f("Reviews per day (at most)", reviews, "Empty: no limit. The repository's daily budget applies too.");
     const atField = h("div", { class: "grid" }, f("Once a day at", at, "Instead of every interval"), f("Time zone", tz));
     const taskField = h("div", {}, f("Chore", task, "Becomes the run's task. The flow opens a PR only if something changed."),
