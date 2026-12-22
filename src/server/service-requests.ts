@@ -154,7 +154,7 @@ export function serviceCaller(ctx: ApiContext, req: IncomingMessage, call: Servi
     ctx.diagLog?.(e instanceof StoreError ? `auth: ${basename(e.file)} ${e.kind}` : "auth: unexpected error");
     throw new HttpError(500, INTERNAL);
   }
-  if (call.seg.length === 1 && PUBLIC_AUTH.has(call.seg[0]!)) throw new HttpError(403, "a service token cannot be used here");
+  if ((call.seg.length === 1 && PUBLIC_AUTH.has(call.seg[0]!)) || call.seg[0] === "product-signals") throw new HttpError(403, "a service token cannot be used here");
   if (!requestAccess(req, ctx.config().server, ctx.opts.port).local) throw new HttpError(403, "a service token works only on this computer");
   if (as !== undefined) throw new HttpError(403, "a service account has no display to view");
   const f = call.found;

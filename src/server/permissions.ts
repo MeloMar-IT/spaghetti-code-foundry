@@ -15,6 +15,7 @@ export type { DataClass };
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
  * /api/forgot-password (#1374) needs no session and is in the table.
+ * /api/product-signals/… (#1799) needs no session and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -155,6 +156,7 @@ export const RULES: Rule[] = [
   r("GET", "health", "no", "server health, with the package version (`package`)"),
   r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
   r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
+  r("POST", "product-signals/:owner/:name", "yes", "a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`) and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -219,6 +221,7 @@ export const RULES: Rule[] = [
   r("GET", "campaigns/:id", "yes", "one campaign with its text; a campaign that is not yours or not in your workspaces answers 404 like an unknown one (an admin: any campaign)", "list"),
   r("PATCH", "campaigns/:id", "yes", "change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it", "list"),
   r("DELETE", "campaigns/:id", "yes", "delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it", "list"),
+  r("GET", "product-faults", "yes", "the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo`", "list"),
   r("GET", "repos/:id/epics/:issue", "yes", "one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository)"),
   r("POST", "repos/:id/safe-points/restore", "yes", "Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line"),
   r("GET", "repos/:id/ci", "yes", "the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry"),
