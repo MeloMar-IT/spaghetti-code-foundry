@@ -23,6 +23,7 @@
 // FAKE_UNDERSTAND replaces only the answer of "understand", FAKE_SIMPLE_ROUND only the answer of a round with "The words: simple"; both win over FAKE_ROUND.
 // For "What is asked of you now: impact" it answers a small draft: the README area, and (as `found`) an overlap with the first issue of issues.md.
 // "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
+// "NO_RESULT_ONCE <path>" ends with no result the first time (creates <path>), and answers normally when <path> exists.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
@@ -622,7 +623,14 @@ if (canned && prompt.includes('SKILL_REQUEST: {"version":1') && /PLAN_STATUS: RE
 const resumed = args[args.indexOf("--resume") + 1];
 const isError = prompt.includes("ERROR");
 // NO_RESULT: the work is done, then the CLI ends with an exit code and no result event.
-if (prompt.includes("NO_RESULT")) noResult = true;
+// NO_RESULT_ONCE <path>: ends with no result when <path> does not exist yet (and creates it), else answers normally.
+const once = /\bNO_RESULT_ONCE (\S+)/.exec(prompt);
+if (once) {
+  if (!existsSync(once[1])) {
+    writeFileSync(once[1], "x");
+    noResult = true;
+  }
+} else if (/\bNO_RESULT\b/.test(prompt)) noResult = true;
 if (noResult) {
   process.stderr.write("fake claude: ended without a result\n");
   process.exitCode = 1;

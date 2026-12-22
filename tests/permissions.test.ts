@@ -10,6 +10,7 @@ import { userCommand } from "../src/auth/cli.js";
 import { auditPath } from "../src/auth/audit.js";
 import { reposPath } from "../src/auth/repos.js";
 import { readRunDockerAllowed } from "../src/containers/run-docker.js";
+import { environmentReadsCached, repoEnvironments, type DeploymentReader } from "../src/environments/read.js";
 import { parseFlow } from "../src/flow/load.js";
 import { emptyRedactor } from "../src/credentials/redact.js";
 import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
@@ -312,6 +313,7 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
+  "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
@@ -1350,6 +1352,37 @@ describe("the environments of a repository over HTTP (#1812)", () => {
     } finally {
       const cleared = await call(admin, "PUT", path, { environments: null });
       expect([cleared.status, cleared.json()]).toEqual([200, { environments: [] }]);
+    }
+  });
+});
+
+describe("the environments of a repository read over HTTP (#1813)", () => {
+  it("are read by the owner and an admin only, and a save empties the cache", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const get = `/api/repos/${mine}/environments`;
+    const put = `/api/admin/repos/${mine}/environments`;
+    const list = [{ name: "prod", github_environment: "production", production: true }];
+    try {
+      for (const who of [ann, admin]) {
+        const r = await call(who, "GET", get);
+        expect([r.status, r.json()]).toEqual([200, { environments: [], list: [] }]);
+      }
+      expect((await call(bob, "GET", get)).status).toBe(404);
+      expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);
+      const read = await call(ann, "GET", get);
+      const body = read.json() as { environments: { name: string; production: boolean; deployed: { state: string } }[] };
+      expect(read.status).toBe(200);
+      expect(body.environments.map((e) => [e.name, e.production])).toEqual([["prod", true]]);
+      expect(["deployed", "none", "unknown"]).toContain(body.environments[0]!.deployed.state);
+      // fill the shared cache, then a save over HTTP empties it
+      const reader: DeploymentReader = { deployments: async () => [], statuses: async () => [] };
+      const entry = { id: "x", environments: [{ name: "prod", github_environment: "production" }] };
+      await repoEnvironments({ id: "x", url: "https://github.com/acme/app", method: "github-token" }, entry, { reader, signIn: async (fn) => ({ ok: true, value: await fn() }) });
+      expect(environmentReadsCached()).toBeGreaterThan(0);
+      expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);
+      expect(environmentReadsCached()).toBe(0);
+    } finally {
+      await call(admin, "PUT", put, { environments: null });
     }
   });
 });
