@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
+import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
@@ -15,7 +16,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.6";
+export const PLUGIN_API_VERSION = "0.7";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -66,6 +67,13 @@ export interface PluginApi {
    * Detect it with `typeof api.secret === "function"`.
    */
   readonly secret: (name: string) => string | undefined;
+  /**
+   * Supplies a notice channel (#1773): `channel.send(notice, signal)` gets the same notices as Slack (a frozen copy with a title,
+   * a message and an optional http(s) link) and answers true or false. Once per plugin, and only while register(api) runs; an
+   * invalid channel stops the start. A name another plugin holds is reported in the problem list. Detect it with
+   * `typeof api.noticeChannel === "function"`.
+   */
+  readonly noticeChannel: (channel: NoticeChannel) => void;
 }
 export interface Registration {
   point: string;
@@ -200,6 +208,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeChecks(owner);
     disposeIdentity(owner);
     disposeWorkSources(owner);
+    disposeNoticeChannels(owner);
     life.disposed = true;
     throw e;
   }
@@ -250,6 +259,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let checkCount = 0;
     let suppliesIdentity = false;
     let suppliesWorkSource = false;
+    let suppliesNoticeChannel = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -373,6 +383,28 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         if (life.disposed) throw new Error("secret(name): the plugin is no longer loaded");
         return (deps.secret ?? pluginSecret)(checkSecretName(name));
       },
+      noticeChannel: (channel: NoticeChannel): void => {
+        if (!open) throw new Error("noticeChannel(channel) can only be called while register(api) runs");
+        if (suppliesNoticeChannel) throw new Error("noticeChannel(channel) can only be called once");
+        const read = readNoticeChannel(channel);
+        if ("problem" in read) throw new TypeError(`noticeChannel(channel): ${read.problem}`);
+        suppliesNoticeChannel = true;
+        const name = read.channel.name;
+        const r = supplyNoticeChannel({
+          owner,
+          plugin: label,
+          channel: read.channel,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `noticeChannel(channel): plugin "${r.taken}" supplies the notice channel "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "notice-channel", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -404,6 +436,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeChecks(owner);
       disposeIdentity(owner);
       disposeWorkSources(owner);
+      disposeNoticeChannels(owner);
     },
   };
 }
