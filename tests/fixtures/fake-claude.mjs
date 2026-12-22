@@ -167,6 +167,21 @@ for (const line of prompt.split("\n")) {
   if (s) result = s[1];
   if (line === "SHOWPROMPT") result = `args=${args.join(" ")}`; // the PROMPT<<…>> part is appended below
   if (line === "SHOWGH") result = `gh_token=${ghSeen}`;
+  // "MCP_CALL <server> <tool>": POSTs a JSON-RPC tools/call to the url the --mcp-config file gives <server>, and shows `mcp=<status> <body>`.
+  // "MCP_DUMP <path>": writes the arguments and the whole environment to <path> (JSON), to prove what the agent was given.
+  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)$/);
+  if (mcpCall) {
+    const file = args[args.indexOf("--mcp-config") + 1];
+    const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    const answer = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
+    });
+    shown.push(`mcp=${answer.status} ${await answer.text()}`);
+  }
+  const mcpDump = line.match(/^MCP_DUMP (.+)$/);
+  if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
   // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
   // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
   const rd = noTools ? null : line.match(/^READ (.*)$/);

@@ -8570,6 +8570,18 @@ A run container reaches only the hosts on its proxy's list: GitHub, the package 
 - A run container still does not load connectors (`[connector-container]`), so the list is in place for later work and does not yet let a step use a connector in a container.
 - A running proxy keeps the list it was started with. A later start of a step that asks for a different list is refused with "stop the run to apply it"; the retained step's result is kept.
 
+#### Connector credentials (#1741)
+
+A connector that needs a login names its secret with `credential` in `config.yaml`. The secret is kept by the Foundry, and the agent never sees it.
+
+- Store the secret under the name the connector gives: `scf credential connector-set <name>` asks for it on a terminal, or reads the first line of stdin. Nothing is printed back.
+- `scf credential connector-list` shows the stored names with a fingerprint and the last use, never the secret. `scf credential connector-remove <name>` removes one.
+- The admin list (`GET /api/admin/credentials`) shows these entries as owned by `connectors (Foundry)`.
+- For an `http` connector, a step's agent talks to a broker on the Foundry's own computer (127.0.0.1). The broker adds the secret to each request, and only for the tools the step was granted. The broker stops when the run ends.
+- A step stops before any agent starts when the secret is missing (`[connector-credential]`) or the credential store cannot be read (`[connector-credential-locked]`). A busy store is retried.
+- A Codex step that uses a connector with a credential is refused (`[connector-credential-codex]`). Run it on Claude Code.
+- A `stdio` connector with a credential is refused (`[connector-stdio]`) until its own change is done.
+
 ### Automatic skills
 
 Skills are on by default. For the shipped flows nobody has to set anything up: the Foundry picks the skills, checks them, locks them and loads them. It never installs, downloads or grants anything. This part gives the whole picture and links to the sections below for the detail.
