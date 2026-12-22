@@ -60,6 +60,7 @@ const press = async (box: FakeElement, label: string, n = 0) => {
 };
 const pressed = (box: FakeElement) => box.all("button").filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
 
+const d_ = (have: string) => ({ have, plans: { claude: "pro", codex: "plus" }, share: "auto", busy: "normal" });
 describe("the model", () => {
   const d = (have: string | null) => ({ have, plans: {}, share: "auto", busy: "normal" });
   it("lists the steps that apply", () => {
@@ -117,10 +118,17 @@ describe("the model", () => {
     expect(text).not.toContain("does most of the work");
     expect(text).toContain("as the Foundry sees fit");
   });
+  it("names Copilot in Advanced with the token and the Models page, and keeps four answers", () => {
+    const t = model.copilotNote(false).text;
+    for (const s of ["GitHub Copilot", "admin", "installs", "token on the Models page"]) expect(t).toContain(s);
+    expect(model.copilotNote(true).link).toBeNull();
+    expect(model.HAVE_OPTIONS.map((o: any) => o.value)).toEqual(["claude", "codex", "both", "none"]);
+    expect(JSON.stringify(model.requestOf(d_("both")))).not.toContain("copilot");
+  });
   it("has no forbidden word in its own texts", () => {
     const all = [model.ASK_ADMIN, model.API_KEY_NOTE, model.CONFLICT, ...Object.values<string>(model.QUESTIONS),
       ...[...model.HAVE_OPTIONS, ...model.SHARE_OPTIONS, ...model.BUSY_OPTIONS, ...model.PLAN_OPTIONS.claude, ...model.PLAN_OPTIONS.codex].flatMap((o: any) => [o.label, o.note ?? ""]),
-      model.keptText(KEYS)];
+      model.keptText(KEYS), model.COPILOT_NOTE_SIMPLE, model.copilotNote(true).text];
     for (const t of all) expect(words.forbiddenIn(t), t).toEqual([]);
     for (const kind of ["signin", "test"]) {
       for (const state of ["started", "done", "missing", "failed", "ok", "signed-out"]) {
@@ -136,15 +144,33 @@ describe("question 1", () => {
     expect(box.all("button").map((b) => b.textContent).filter((t) => ["Claude Code", "Codex", "Both", "Neither yet"].includes(t))).toEqual(["Claude Code", "Codex", "Both", "Neither yet"]);
     expect(box.textContent).toContain("Question 1 of 1");
     expect(box.textContent).toContain("When one reaches its limit, the other takes over.");
-    const links = box.all("a");
+    const links = box.all("a").filter((l) => l.getAttribute("target") === "_blank");
     expect(links).toHaveLength(2);
-    for (const l of links) {
-      expect(l.getAttribute("target")).toBe("_blank");
-      expect(l.getAttribute("rel")).toBe("noopener noreferrer");
-    }
+    for (const l of links) expect(l.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(box.textContent).toContain("GitHub Copilot is another option");
+    expect(box.textContent).toContain("token on the Models page");
+    const models = box.all("a").filter((l) => l.getAttribute("href") === "#/models");
+    expect(models.map((l) => l.textContent)).toEqual(["Open the Models page"]);
+    expect(box.all("*").filter((e) => ["alert", "status"].includes(e.getAttribute("role") ?? ""))).toHaveLength(0);
     expect(box.all("input")).toHaveLength(0);
     expect(box.all("textarea")).toHaveLength(0);
     expect(audit(box)).toEqual([]);
+  });
+  it("points the Copilot link to the address passed in", async () => {
+    const { box } = await draw(make(), { modelsHref: "/#/models" });
+    expect(box.all("a").filter((l) => l.getAttribute("href") === "/#/models")).toHaveLength(1);
+  });
+  it("shows the Simple Copilot note without a link", async () => {
+    const { box } = await draw(make(), { simple: true });
+    expect(box.textContent).toContain("GitHub Copilot");
+    expect(box.textContent).toContain("Admin view");
+    expect(words.forbiddenIn(box.textContent)).toEqual([]);
+    expect(box.all("a").filter((l) => l.getAttribute("href") === "#/models")).toHaveLength(0);
+  });
+  it("shows the note only on the first question", async () => {
+    const { box } = await draw(make());
+    await press(box, "Claude Code");
+    expect(box.textContent).not.toContain("GitHub Copilot");
   });
 });
 

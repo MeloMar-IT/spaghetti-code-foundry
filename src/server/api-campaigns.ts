@@ -1,0 +1,238 @@
+import { RepoError } from "../auth/repo-url.js";
+import { isLocalRepoName } from "../auth/local-name.js";
+import { listRepos } from "../auth/repos.js";
+import { StoreError } from "../auth/store.js";
+import type { User } from "../auth/users.js";
+import { stepProgress } from "../board.js";
+import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
+import {
+  CampaignInputError,
+  dryRunTargets,
+  parseCampaignBody,
+  parseStartBody,
+  selectByNames,
+  selectBySearch,
+  summaryOf,
+  type Campaign,
+  type CampaignRepo,
+  type CampaignSummary,
+  type CampaignView,
+  type Pick_,
+} from "../campaigns/model.js";
+import { progressOf, pullRequestOf, type RepoProgress } from "../campaigns/progress.js";
+import { beginDryRun, createCampaign, deleteCampaign, listCampaigns, MAX_CAMPAIGNS_PER_OWNER, readCampaign, recordFiling, updateCampaign } from "../campaigns/store.js";
+import type { NextStep } from "../next-step.js";
+import { isBot } from "../github.js";
+import { knownWorkspace } from "../workspaces/index.js";
+import { GH_TIMEOUT_MS } from "./api-refinement-import.js";
+import { boardSources } from "./board.js";
+import { HttpError, readJson, send } from "./http.js";
+import { ownRecord } from "./next.js";
+import { asOwnedProject, stillOwnsProject } from "./repo-sign-in.js";
+import type { ApiContext, Route } from "./server.js";
+import { userRecord } from "./user-view.js";
+import { callerWorkspaces, findScopedProject, inWorkspaces, runInScope, scopedRepos, userWorkspaces } from "./workspace-scope.js";
+
+/** Campaigns (#1761, #1762): GET and POST campaigns, GET, PATCH and DELETE campaigns/:id, POST campaigns/:id/start. The request logic is in the functions below. */
+
+type Who = Pick<User, "id" | "role">;
+type Log = ((m: string) => void) | undefined;
+export type ProgressOf = (c: Campaign) => Map<string, RepoProgress>;
+
+/**
+ * The campaign as the API shows it. A repository that was filed adds where its story stands; one that was not watched or failed shows
+ * that as its `state`. A filed repository the progress does not know yet is queued.
+ */
+export function viewWith(c: Campaign, progress?: Map<string, RepoProgress>): CampaignView {
+  const { version: _v, ...rest } = c;
+  return {
+    ...rest,
+    repos: c.repos.map((r) => {
+      if (r.filing === "filed") return { ...r, ...(progress?.get(r.repoId) ?? { state: "queued" }) };
+      if (r.filing !== undefined) return { ...r, state: r.filing };
+      return r;
+    }),
+  };
+}
+
+/** The same answer for an unknown campaign, another account's and one outside the caller's workspaces. */
+export const NO_CAMPAIGN = "no such campaign";
+
+/** An admin sees every campaign; a user the ones they own that are in their workspaces. */
+export function canSeeCampaign(user: Who, c: Campaign): boolean {
+  return user.role === "admin" || (c.owner === user.id && inWorkspaces(callerWorkspaces(user), c.workspace));
+}
+
+/** Makes the repository lookup of a body. The store runs it inside its lock. */
+function pickResolver(owner: Who, pick: Pick_): () => CampaignRepo[] {
+  if ("repos" in pick) return () => selectByNames(pick.repos, (name) => findScopedProject(owner, name));
+  return () => selectBySearch(pick.search, scopedRepos(owner, listRepos(owner.id)));
+}
+
+const unlockLogger = (log: Log) => (e: StoreError) => log?.(`campaigns: unlock ${e.kind}`);
+
+function visible(user: Who, id: string): Campaign {
+  const c = readCampaign(id);
+  if (!c || !canSeeCampaign(user, c)) throw new HttpError(404, NO_CAMPAIGN);
+  return c;
+}
+
+export function listFor(user: Who): { campaigns: CampaignSummary[] } {
+  return { campaigns: listCampaigns().filter((c) => canSeeCampaign(user, c)).map(summaryOf) };
+}
+
+export function getFor(user: Who, id: string, progress?: ProgressOf): CampaignView {
+  const c = visible(user, id);
+  return viewWith(c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined);
+}
+
+function workspaceFor(user: Who, given: string | undefined): string {
+  if (user.role === "admin") {
+    if (given === undefined) return "default";
+    if (!knownWorkspace(given)) throw new CampaignInputError("there is no workspace with that id");
+    return given;
+  }
+  const mine = [...userWorkspaces(user.id)];
+  if (given !== undefined) {
+    if (!mine.includes(given)) throw new CampaignInputError("that is not one of your workspaces");
+    return given;
+  }
+  const first = mine[0];
+  if (first === undefined) throw new HttpError(503, "the workspaces of your account cannot be read; try again later");
+  return first;
+}
+
+export function createFor(user: Who, body: Record<string, unknown>, log?: Log): CampaignView {
+  const input = parseCampaignBody(body, "create");
+  const workspace = workspaceFor(user, input.workspace);
+  const made = createCampaign({ title: input.title!, text: input.text!, owner: user.id, workspace }, pickResolver(user, input.pick!), { onUnlockFailed: unlockLogger(log) });
+  if (!made.ok) throw new HttpError(409, `you have ${MAX_CAMPAIGNS_PER_OWNER} campaigns; delete one first`);
+  return viewWith(made.campaign);
+}
+
+export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
+  visible(user, id);
+  const input = parseCampaignBody(body, "edit");
+  const pick = input.pick;
+  // The repositories are checked against the owner, so a campaign only ever holds repositories its owner owns.
+  const resolve = pick ? (c: Campaign) => pickResolver(c.owner === user.id ? user : { id: c.owner, role: "user" }, pick)() : undefined;
+  const change = { ...(input.title !== undefined ? { title: input.title } : {}), ...(input.text !== undefined ? { text: input.text } : {}) };
+  const done = updateCampaign(id, change, resolve, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  if (!done.ok) throw refusal(done.why, "changed");
+  return viewWith(done.campaign);
+}
+
+export function deleteFor(user: Who, id: string, log?: Log): { deleted: string } {
+  visible(user, id);
+  const done = deleteCampaign(id, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  if (!done.ok) throw refusal(done.why, "deleted");
+  return { deleted: id };
+}
+
+const refusal = (why: "missing" | "not-draft", verb: string): HttpError =>
+  why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, `only a draft campaign can be ${verb}`);
+
+/** What a start does, in order: the claim (a draft becomes `dry_run`), then one story per target, each result saved as it is known. */
+export async function startFor(user: Who, id: string, body: Record<string, unknown>, deps: Omit<FilingDeps, "record">, log?: Log): Promise<CampaignView> {
+  const first = visible(user, id);
+  const input = parseStartBody(body);
+  // A marker in the text could be taken for the Foundry's own, in the story and in the lookup.
+  if (isBot({ body: first.text })) throw new HttpError(400, "the text of the campaign holds a Foundry marker; remove it before starting");
+  const claim = beginDryRun(id, input.dryRun, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  if (!claim.ok) throw claim.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "this campaign was started already");
+  const c = claim.campaign;
+  // A failed save is not caught: the answer is 500 and the campaign stays `dry_run` with the repositories not filed.
+  await fileDryRun(c, dryRunTargets(c), { ...deps, record: (repoId, rec) => void recordFiling(id, repoId, rec, { onUnlockFailed: unlockLogger(log) }) });
+  return viewWith(readCampaign(id) ?? c);
+}
+
+/** What filing needs from the server: the watchers, the owner's sign-in for each repository and the ownership checks. */
+export function startDeps(ctx: ApiContext): Omit<FilingDeps, "record"> {
+  return {
+    watchers: ctx.config().watchers,
+    asOwner: (owner, name, fn) => asOwnedProject(ctx, owner, name, () => fn()),
+    stillOwned: (owner, r) => findScopedProject({ id: owner, role: "user" }, r.name)?.id === r.repoId,
+    guardFor: (owner, name) => (isLocalRepoName(name) ? () => stillOwnsProject(owner, name) : undefined),
+    timeoutMs: ctx.opts.ghTimeoutMs ?? GH_TIMEOUT_MS,
+  };
+}
+
+/**
+ * Where the story of each filed repository stands, by `repoId`. From the watchers' records and the runs only (as the epics view): no call
+ * to GitHub. The record of a story is the one with the lowest rank among the runs the caller may see.
+ */
+export function progressFor(ctx: ApiContext, user: Who, c: Campaign, now = new Date()): Map<string, RepoProgress> {
+  const wanted = new Map(c.repos.flatMap((r) => (r.filing === "filed" && r.issue !== undefined ? [[`${r.name}#${r.issue}`.toLowerCase(), r] as const] : [])));
+  const admin = user.role === "admin";
+  const ws = callerWorkspaces(user);
+  const runVisible = (runId: string | undefined) => runId === undefined || inWorkspaces(ws, ctx.scheduler.workspaceOf(runId));
+  const picked = new Map<string, { rank: number; next: NextStep; phase: ReturnType<typeof stepProgress>; runId: string | undefined }>();
+  for (const s of boardSources(ctx, now, !admin).sources) {
+    const key = `${s.next.repo}#${s.next.issue}`.toLowerCase();
+    if (s.next.issue === undefined || !wanted.has(key) || !runVisible(s.next.runId)) continue;
+    const have = picked.get(key);
+    const rank = s.rank ?? 1;
+    if (have && rank >= have.rank) continue;
+    const next = admin ? s.next : userRecord(ownRecord(s.next, (runId) => runInScope(ctx, user, runId)));
+    picked.set(key, { rank, next, phase: stepProgress(s.run), runId: s.next.runId ?? s.runId });
+  }
+  const out = new Map<string, RepoProgress>();
+  for (const [key, r] of wanted) {
+    const p = picked.get(key);
+    const link = p?.runId ? pullRequestOf(ctx.scheduler.slimOf(p.runId)?.outputs?.pull_request, r.name) : undefined;
+    out.set(r.repoId, progressOf(p?.next, { ...(p?.phase ? { phase: p.phase.phase } : {}), ...(link !== undefined ? { pullRequest: link } : {}) }));
+  }
+  return out;
+}
+
+function answerOf(e: unknown, log: Log): never {
+  if (e instanceof HttpError) throw e;
+  if (e instanceof CampaignInputError || e instanceof RepoError) throw new HttpError(400, e.message);
+  if (e instanceof StoreError) {
+    if (e.kind === "locked") throw new HttpError(503, "the data folder is busy; try again");
+    log?.(`campaigns: ${e.kind}`);
+    throw new HttpError(500, "the campaigns could not be read or saved; see the server log");
+  }
+  throw e;
+}
+
+/** Runs `fn` and turns the errors of the campaigns into answers. No file path is ever in an answer. */
+export function guardedCampaigns<T>(log: Log, fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    return answerOf(e, log);
+  }
+}
+
+export async function guardedCampaignsAsync<T>(log: Log, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    return answerOf(e, log);
+  }
+}
+
+export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) => {
+  if (seg[0] !== "campaigns" || seg.length > 3 || (seg.length === 3 && (seg[2] !== "start" || method !== "POST"))) return false;
+  const log = ctx.diagLog;
+  if (seg.length === 3) {
+    const body = await readJson(req);
+    return send(res, 200, await guardedCampaignsAsync(log, () => startFor(user, seg[1]!, body, startDeps(ctx), log))), true;
+  }
+  if (seg.length === 1) {
+    if (method === "GET") return send(res, 200, guardedCampaigns(log, () => listFor(user))), true;
+    if (method !== "POST") return false;
+    const body = await readJson(req);
+    return send(res, 201, guardedCampaigns(log, () => createFor(user, body, log))), true;
+  }
+  const id = seg[1]!;
+  if (method === "GET") {
+    await ctx.scheduler.whenIndexReady();
+    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c)))), true;
+  }
+  if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
+  if (method !== "PATCH") return false;
+  const body = await readJson(req);
+  return send(res, 200, guardedCampaigns(log, () => editFor(user, id, body, log))), true;
+};

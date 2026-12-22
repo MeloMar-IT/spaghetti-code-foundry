@@ -62,6 +62,7 @@ export function isolateTestEnv(): void {
   process.env.FACTORY_NO_SELF_REPAIR = "1";
   process.env.FACTORY_TRANSIENT_RETRY_MS = "20,20"; // retries of a briefly unavailable service: quick in tests
   process.env.FACTORY_SHELL_FAILURE_RETRIES = "0"; // a plain shell failure is not tried again here: other suites keep their speed; the retry tests set it
+  process.env.FACTORY_AGENT_FAILURE_RETRIES = "0"; // a crashed agent step is not tried again here: other suites keep their speed; the retry tests set it
   process.env.FACTORY_GH_RETRY_MS = "10,10"; // retries of a gh read that failed with a temporary error
   // A user's shell steps are held in an OS sandbox on macOS (and refused where that is not possible). Suites run as before on every
   // system; the macOS sandbox tests delete this variable themselves.

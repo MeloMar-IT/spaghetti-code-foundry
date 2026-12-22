@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createCampaign, readCampaign } from "../src/campaigns/store.js";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -94,6 +95,26 @@ describe("account files in the move", () => {
     expect(readFileSync(join(to, "audit.jsonl.tmp"), "utf8")).toBe(`{"note":"${from}/tmp"}\n`);
     expect(readFileSync(join(to, "queue.json"), "utf8")).toContain(to);
     expect(readFileSync(join(to, "runs", "r9", "users.json"), "utf8")).toContain(to);
+  });
+
+  it("copies the campaign files byte for byte: a path in the text of a campaign is not rewritten", () => {
+    const saved = process.env.FACTORY_HOME;
+    try {
+      process.env.FACTORY_HOME = from;
+      const made = createCampaign({ title: "Move cache", text: `Use ${from}/cache for the build`, owner: "u1", workspace: "default" }, () => [{ name: "acme/app", repoId: "r1" }]);
+      if (!made.ok) throw new Error("campaign not made");
+      const file = join("campaigns", `${made.campaign.id}.json`);
+      const bytes = readFileSync(join(from, file));
+      expect(bytes.toString("utf8")).toContain(from);
+      expect(migrate().status).toBe("migrated");
+      expect(readFileSync(join(to, file))).toEqual(bytes);
+      expect(statSync(join(to, file)).mode & 0o777).toBe(0o600);
+      process.env.FACTORY_HOME = to;
+      expect(readCampaign(made.campaign.id)?.text).toBe(`Use ${from}/cache for the build`);
+    } finally {
+      if (saved === undefined) delete process.env.FACTORY_HOME;
+      else process.env.FACTORY_HOME = saved;
+    }
   });
 
   it("a moved sessions.json still finds its session", async () => {

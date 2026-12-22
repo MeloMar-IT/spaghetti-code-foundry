@@ -11,6 +11,7 @@ import { isLocalRepoName } from "../auth/local-name.js";
 import { githubNameOf } from "../auth/repo-url.js";
 import { closedToServices } from "../auth/repo-settings.js";
 import type { User } from "../auth/users.js";
+import { campaignRepoNames } from "../campaigns/store.js";
 import { getSession, listSessions } from "../refinement/store.js";
 import { REPO_FREE } from "./data-classes.js";
 import { findRule, ruleKey, serviceAllows, type Rule } from "./permissions.js";
@@ -153,7 +154,7 @@ export function serviceCaller(ctx: ApiContext, req: IncomingMessage, call: Servi
     ctx.diagLog?.(e instanceof StoreError ? `auth: ${basename(e.file)} ${e.kind}` : "auth: unexpected error");
     throw new HttpError(500, INTERNAL);
   }
-  if (call.seg.length === 1 && PUBLIC_AUTH.has(call.seg[0]!)) throw new HttpError(403, "a service token cannot be used here");
+  if ((call.seg.length === 1 && PUBLIC_AUTH.has(call.seg[0]!)) || call.seg[0] === "product-signals") throw new HttpError(403, "a service token cannot be used here");
   if (!requestAccess(req, ctx.config().server, ctx.opts.port).local) throw new HttpError(403, "a service token works only on this computer");
   if (as !== undefined) throw new HttpError(403, "a service account has no display to view");
   const f = call.found;
@@ -224,11 +225,12 @@ function nameClosed(name: string, closed: ReadonlySet<string>): boolean {
 }
 
 /** The repositories an account has runs, queued jobs or refinement sessions on. */
-function ownedRepoNames(ctx: ApiContext, user: User): string[] {
+export function ownedRepoNames(ctx: ApiContext, user: User): string[] {
   const names = new Set<string>();
   for (const b of ctx.scheduler.briefs()) if (b.owner === user.id && b.githubRepo) names.add(b.githubRepo);
   for (const n of ctx.scheduler.queuedRepos(user.id)) names.add(n);
   for (const s of listSessions(user.id)) names.add(s.repo);
+  for (const n of campaignRepoNames(user.id)) names.add(n);
   return [...names];
 }
 

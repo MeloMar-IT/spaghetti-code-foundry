@@ -27,6 +27,8 @@ export interface AgentStatus {
   installed: boolean;
   version?: string;
   loggedIn?: boolean;
+  /** Copilot only: why `loggedIn` is false (no token, a bad one, or a store that cannot be read). */
+  tokenState?: "stored" | "missing" | "invalid" | "unreadable";
   detail: string;
 }
 
@@ -70,7 +72,15 @@ export async function agentStatuses(): Promise<AgentStatus[]> {
   ];
 }
 
-/** GitHub Copilot: is the program there, and is a token stored? Not in `agentStatuses`: that list feeds an admin page. */
+/** The Coding agents list of `GET /api/providers`: Copilot joins it only when its program is installed (#1695). */
+export function agentsWithCopilot(agents: readonly AgentStatus[], copilot: AgentStatus): AgentStatus[] {
+  return copilot.installed ? [...agents, copilot] : [...agents];
+}
+
+/**
+ * GitHub Copilot: is the program there, and is a token stored? Not in `agentStatuses`: that list feeds an admin page.
+ * `GET /api/providers` adds it with `agentsWithCopilot`, only when installed.
+ */
 export async function copilotStatus(): Promise<AgentStatus> {
   // inheritedEnv: a Copilot token of the server's environment never reaches the program
   const [version, read] = await Promise.all([run(resolveCopilotBin(), ["--version"], 10_000, inheritedEnv()), readCopilotToken()]);
@@ -79,7 +89,7 @@ export async function copilotStatus(): Promise<AgentStatus> {
   return {
     agent: "copilot",
     installed: version.ok,
-    ...(version.ok ? { version: version.out.split("\n")[0], loggedIn } : {}),
+    ...(version.ok ? { version: version.out.split("\n")[0], loggedIn, tokenState: read.state } : {}),
     detail: version.ok ? signIn : COPILOT_NOT_FOUND,
   };
 }

@@ -148,6 +148,7 @@ const stepLatencyP95: Detector = {
 
 /** Policy: refusals from one run alone are one agent that keeps trying. `times: 1` reports every refusal. */
 const MIN_RUNS = 2;
+const MAX_COMMAND_LINES = 4;
 
 const repeatedToolDenial: Detector = {
   name: "repeated-tool-denial",
@@ -158,11 +159,11 @@ const repeatedToolDenial: Detector = {
     owner: "repository owner",
     threshold: (c) => `the same tool refused ${plural(c.repeated_tool_denial.times, "time")} in one repository${Math.min(c.repeated_tool_denial.times, MIN_RUNS) > 1 ? `, in at least ${plural(MIN_RUNS, "run")}` : ""} (a shell command counts only in a step that failed or whose outcome is unknown; in a read-only step such as a reviewer not when it only reads or searches, never git push or Keychain reads and deletes)`,
     window: (c) => hours(c.repeated_tool_denial.within_hours),
-    action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; for a shell command allow only that command (for example with `allow_commands`), never all of Bash. A read-only step (a reviewer, a planner with a skill catalogue) gets no shell on purpose: there change the prompt. Otherwise change the prompt so the agent does not ask for it.",
+    action: "Add the tool to `allowed_tools` of the step or the flow's defaults if the step needs it; for a shell command allow only that command (for example with `allow_commands`), never all of Bash. A read-only step (a reviewer, a planner with a skill catalogue) gets no shell on purpose: there change the prompt. Otherwise change the prompt so the agent does not ask for it. For a shell command the evidence names the refused commands (program and subcommand only), most refused first.",
   },
   run({ now, config, measures }) {
     const { times, within_hours } = config.repeated_tool_denial;
-    const groups = new Map<string, { repo: string; tool: string; count: number; runs: Set<string>; at: number[]; steps: Set<string>; flows: Set<string> }>();
+    const groups = new Map<string, { repo: string; tool: string; count: number; runs: Set<string>; at: number[]; steps: Set<string>; flows: Set<string>; commands: Map<string, number> }>();
     const first5 = (s: Set<string>) => [...s].sort(compareCodeUnits).slice(0, 5);
     for (const m of measures ?? []) {
       for (const d of m.toolDenials) {
@@ -171,7 +172,8 @@ const repeatedToolDenial: Detector = {
         if (counted <= 0) continue;
         const repo = d.repo ?? "";
         const key = `${repo}|${d.tool}`;
-        const g = groups.get(key) ?? { repo, tool: d.tool, count: 0, runs: new Set(), at: [], steps: new Set(), flows: new Set() };
+        const g = groups.get(key) ?? { repo, tool: d.tool, count: 0, runs: new Set(), at: [], steps: new Set(), flows: new Set(), commands: new Map<string, number>() };
+        for (const c of d.commands ?? []) if (typeof c === "string" && c) g.commands.set(c, (g.commands.get(c) ?? 0) + 1);
         g.count += counted;
         g.runs.add(m.runId);
         g.at.push(d.at);
@@ -181,15 +183,19 @@ const repeatedToolDenial: Detector = {
       }
     }
     const needRuns = Math.min(times, MIN_RUNS);
-    return [...groups].filter(([, g]) => g.count >= times && g.runs.size >= needRuns).map(([key, g]) => ({
-      detector: "repeated-tool-denial",
-      fingerprint: `repeated-tool-denial|${key}`,
-      severity: "minor" as const,
-      summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}${g.tool === "Bash" ? ", in steps that failed or whose outcome is unknown (lookups in read-only steps do not count)" : ""}.`,
-      evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`], ...(g.repo ? { repos: [g.repo] } : {}), ...(g.steps.size ? { steps: first5(g.steps) } : {}), ...(g.flows.size ? { flows: first5(g.flows) } : {}) },
-      about: "project" as const,
-      ...(g.repo ? { repo: g.repo } : {}),
-    }));
+    return [...groups].filter(([, g]) => g.count >= times && g.runs.size >= needRuns).map(([key, g]) => {
+      const top = [...g.commands].sort((a, b) => b[1] - a[1] || compareCodeUnits(a[0], b[0])).slice(0, MAX_COMMAND_LINES);
+      const name = (n: string) => cleanLine(n).slice(0, 100);
+      return {
+        detector: "repeated-tool-denial",
+        fingerprint: `repeated-tool-denial|${key}`,
+        severity: "minor" as const,
+        summary: `The tool ${cleanLine(g.tool).slice(0, 100)} was refused ${plural(g.count, "time")} in ${plural(g.runs.size, "run")}${g.repo ? ` of ${g.repo}` : ""} in the last ${plural(within_hours, "hour")}${g.tool === "Bash" ? ", in steps that failed or whose outcome is unknown (lookups in read-only steps do not count)" : ""}.${top.length ? ` Most refused: ${top.map(([n, c]) => `${name(n)} (${c})`).join(", ")}.` : ""}`,
+        evidence: { counts: { denials: g.count, runs: g.runs.size }, times: latest(g.at), lines: [`tool ${cleanLine(g.tool).slice(0, 100)}`, ...top.map(([n, c]) => `command ${name(n)}: ${plural(c, "refusal")}`)], ...(g.repo ? { repos: [g.repo] } : {}), ...(g.steps.size ? { steps: first5(g.steps) } : {}), ...(g.flows.size ? { flows: first5(g.flows) } : {}) },
+        about: "project" as const,
+        ...(g.repo ? { repo: g.repo } : {}),
+      };
+    });
   },
 };
 

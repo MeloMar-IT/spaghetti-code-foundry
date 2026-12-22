@@ -289,6 +289,17 @@ export interface CleanedLines {
 
 const MAX_LINES = 5;
 
+const COMMAND_LINE = /^command (.{1,100}): \d{1,5} refusals?$/;
+const NAME_PART = "(?:VAR=… )?(?:\\?|[A-Za-z0-9._+-]{1,40})(?: [a-z][a-z0-9:._-]{0,30})?";
+const COMMAND_NAME = new RegExp(`^${NAME_PART}(?: \\+ ${NAME_PART}){0,2}$`);
+
+/** A line `command <name>: N refusals` made by the repeated-tool-denial detector, with a strict name that holds no word of a name of this install. Such a line skips only the vocabulary step. */
+function commandLine(line: string, blocked: ReadonlySet<string>): boolean {
+  const m = COMMAND_LINE.exec(line);
+  if (!m || !COMMAND_NAME.test(m[1]!)) return false;
+  return !m[1]!.toLowerCase().split(/[^\p{L}\p{N}]+/u).some((w) => w !== "" && blocked.has(w));
+}
+
 /**
  * Cleans log lines for a bug story: cut, names removed, stored secrets and the secret scan applied, only known words kept.
  * Every line is judged on its own: one that cannot be cleaned with certainty is left out alone and counted. Undefined when
@@ -317,7 +328,7 @@ export async function cleanLines(lines: string[] | undefined, names: Names, deps
       const l = raw.replace(/\[removed\]/g, "<token>");
       // Nothing may be left after the first passes: a leftover means a pass missed something, so the line is dropped.
       if (LEFTOVER.some((re) => re.test(l.replace(/<url>/g, ""))) || EXTRA_PATHS.some((re) => re.test(l)) || /npm_[A-Za-z0-9]{8,}/.test(l) || cleanText(l, names) !== l) { leftOut++; continue; }
-      const w = safeWords(l, blocked);
+      const w = commandLine(l, blocked) ? l : safeWords(l, blocked);
       if (!w || LEFTOVER.some((re) => re.test(w)) || cleanText(w, names) !== w || redactor.redact(w) !== w) { leftOut++; continue; }
       out.push(w);
     }

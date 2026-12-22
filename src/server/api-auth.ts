@@ -7,6 +7,9 @@ import { hasIdentityProvider } from "../auth/identity.js";
 import {
   changePassword, checkPassword, createUser, checkSignIn, findUserByEmail, getUser, hasAdmin, isBreakGlass, PROVIDER_ACCOUNT, redeemPasswordLink, setMetricsSharing, setView, sharingAnswer, startSession, UserError, type User,
 } from "../auth/users.js";
+import {
+  SecondFactorError, SignInChallenges, confirmEnrollment, disableSecondFactor, enrollmentCodeFits, newRecoveryCodes, otpauthUri, secondFactorCodeFits, secondFactorStatus, secondStepOf, startEnrollment, useSecondFactorCode,
+} from "../auth/second-factors.js";
 import { asParam } from "./view-as.js";
 import { findServiceByToken } from "../auth/service-accounts.js";
 import { clientLabel, refuseBearer, resolveActing, serviceBearer } from "./service-requests.js";
@@ -15,7 +18,7 @@ import { isView, viewOf, viewsFor } from "../auth/views.js";
 import { SESSION_TTL_MS, csrfToken, findSession, revokeSession, sessionId } from "../auth/sessions.js";
 import { StoreError } from "../auth/store.js";
 import { homeMoved } from "../home.js";
-import { HttpError, readJson, send, str } from "./http.js";
+import { HttpError, readJson, readOptionalJson, send, str } from "./http.js";
 import { forgotPasswordRoute, resetMailReady } from "./forgot-password.js";
 import { localGateway } from "./gateway.js";
 import { clientAddress, isLoopback, requestAccess } from "./net.js";
@@ -32,6 +35,8 @@ export interface Throttles {
   /** Forgot-password requests per address and per client (#1374): separate from sign-in, never lock. */
   resetAddresses: Throttle;
   resetClients: Throttle;
+  /** The sign-ins that wait for a second-factor code (#1704). Only in memory. */
+  challenges: SignInChallenges;
 }
 const throttles = new WeakMap<ApiContext, Throttles>();
 export function throttlesOf(ctx: ApiContext): Throttles {
@@ -43,6 +48,7 @@ export function throttlesOf(ctx: ApiContext): Throttles {
       clients: new Throttle({ lock: false, now }),
       resetAddresses: new Throttle({ lock: false, now }),
       resetClients: new Throttle({ lock: false, now }),
+      challenges: new SignInChallenges({ now }),
     };
     throttles.set(ctx, t);
   }
@@ -279,6 +285,25 @@ async function signIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse
       throw new HttpError(403, "this account is blocked");
     }
     const old = cookieToken(ctx, req);
+    // A right password for an account with a second factor (or one that must set it up) starts no session: it asks for a
+    // code. The counters stay as they are; only a finished sign-in clears them.
+    const step = secondStepOf(user);
+    if (step) {
+      if (user.passwordHash === undefined) throw new HttpError(401, BAD_LOGIN);
+      let enrolment: { secret: string } | undefined;
+      if (step === "enroll") {
+        try {
+          enrolment = startEnrollment(user.id);
+        } catch (e) {
+          if (e instanceof SecondFactorError) throw new HttpError(409, "the second factor changed; sign in again");
+          throw e;
+        }
+      }
+      const challenge = throttlesOf(ctx).challenges.add({
+        userId: user.id, email, verifiedHash: user.passwordHash, breakGlass: glass, mode: step, replaces: old ? sessionId(old) : undefined, passwordTry: clientTry,
+      });
+      return void send(res, 200, { secondFactor: step, challenge, ...(enrolment ? { secret: enrolment.secret, uri: otpauthUri(enrolment.secret, user.email) } : {}) });
+    }
     const started = startSession(user.id, user.passwordHash, old ? sessionId(old) : undefined, { audit: !glass, breakGlass: glass });
     if (!started) {
       auditFailedSignIn(ctx, user.id);
@@ -290,6 +315,97 @@ async function signIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse
     clientTry.giveBack();
     setCookie(ctx, req, res, started.token);
     send(res, 200, sessionBody({ token: started.token, user: started.user }));
+  });
+}
+
+/** Ends a session that was saved but never reached the browser. Best effort: a failure is logged, never thrown. */
+function endSession(ctx: ApiContext, token: string): void {
+  try {
+    revokeSession(sessionId(token));
+  } catch {
+    ctx.opts.log?.("auth: sessions.json cannot-write");
+  }
+}
+
+const WRONG_CODE = "wrong code";
+
+/**
+ * POST /api/session/second-factor { challenge, code } (#1704): the second step of a sign-in. The order is fixed:
+ * check the code read-only, save the session, use the code up (or turn the factor on), then send the cookie. If using
+ * the code up fails or finds it used, the new session is revoked and no cookie is sent. If it committed but the lock could
+ * not be released, the sign-in still succeeds.
+ */
+async function secondFactorSignIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse) {
+  notMoved();
+  const body = await readJson(req);
+  const { accounts, clients, challenges } = throttlesOf(ctx);
+  const client = clientKey(req);
+  refuse(clients.check(client));
+  const token = body.challenge;
+  const c = challenges.find(token);
+  if (!c) {
+    clients.count(client);
+    throw new HttpError(401, "the sign-in took too long; sign in again");
+  }
+  const code = body.code;
+  if (typeof code !== "string" || code.length > 32) throw new HttpError(400, `"code" must be a text of at most 32 characters`);
+  if (hasIdentityProvider() !== c.breakGlass) {
+    challenges.drop(token);
+    throw new HttpError(401, BAD_LOGIN);
+  }
+  refuse(worst(clients.check(client), accounts.check(c.email)));
+  const clientTry = clients.count(client);
+  accounts.count(c.email, { keep: true });
+  await guarded(ctx, () => {
+    const enroll = c.mode === "enroll";
+    const fits = enroll ? enrollmentCodeFits(c.userId, code) : secondFactorCodeFits(c.userId, code) !== undefined;
+    if (!fits) {
+      auditFailedSignIn(ctx, c.userId);
+      throw new HttpError(401, WRONG_CODE);
+    }
+    const started = startSession(c.userId, c.verifiedHash, c.replaces, { audit: !c.breakGlass, breakGlass: c.breakGlass });
+    if (!started) {
+      challenges.drop(token);
+      auditFailedSignIn(ctx, c.userId);
+      throw new HttpError(401, BAD_LOGIN);
+    }
+    let unlockFailed = false;
+    const onUnlockFailed = () => {
+      unlockFailed = true;
+    };
+    let recoveryCodes: string[] | undefined;
+    let recoveryLeft: number | undefined;
+    let committed = false;
+    try {
+      if (enroll) {
+        const r = confirmEnrollment(c.userId, code, c.userId, c.verifiedHash, undefined, onUnlockFailed);
+        recoveryCodes = r?.recoveryCodes;
+        committed = r !== undefined;
+      } else {
+        const r = useSecondFactorCode(c.userId, code, c.verifiedHash, undefined, onUnlockFailed);
+        recoveryLeft = r?.kind === "recovery" ? r.recoveryLeft : undefined;
+        committed = r !== undefined;
+      }
+    } catch (e) {
+      endSession(ctx, started.token);
+      auditFailedSignIn(ctx, c.userId);
+      throw e;
+    }
+    if (!committed) {
+      endSession(ctx, started.token);
+      auditFailedSignIn(ctx, c.userId);
+      throw new HttpError(401, WRONG_CODE);
+    }
+    // committed: the code is used up, so the sign-in stands even if the lock could not be released
+    if (unlockFailed) ctx.opts.log?.("auth: second-factors.json cannot-unlock");
+    if (c.breakGlass) ctx.opts.log?.(`! auth: break-glass sign-in by local admin ${c.userId} while an identity provider is active`);
+    if (started.auditFailed) auditLost(ctx);
+    challenges.drop(token);
+    accounts.clear(c.email);
+    clientTry.giveBack();
+    c.passwordTry.giveBack();
+    setCookie(ctx, req, res, started.token);
+    send(res, 200, { ...sessionBody({ token: started.token, user: started.user }), ...(recoveryCodes ? { recoveryCodes } : {}), ...(recoveryLeft !== undefined ? { recoveryLeft } : {}) });
   });
 }
 
@@ -359,6 +475,8 @@ async function setup(ctx: ApiContext, req: IncomingMessage, res: ServerResponse)
 
 /** The routes that need no session: GET /api/live and /api/ready, GET/POST/DELETE /api/session, POST /api/setup, POST /api/set-password and POST /api/forgot-password. */
 export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string): Promise<boolean> {
+  // POST /api/session/second-factor (#1704) finishes a sign-in that asked for a code; it needs no session
+  if (seg.length === 2 && seg[0] === "session" && seg[1] === "second-factor" && method === "POST") return await secondFactorSignIn(ctx, req, res), true;
   if (seg.length !== 1) return false;
   // Liveness for a container's health check (#1369): no session, from anywhere, says nothing.
   if (seg[0] === "live" && method === "GET") return send(res, 200, { ok: true }), true;
@@ -430,9 +548,74 @@ async function metricsSharingRoute(ctx: ApiContext, req: IncomingMessage, res: S
   return true;
 }
 
+const SECOND_FACTOR_SUB = new Set(["confirm", "off", "recovery-codes"]);
+
+/** A SecondFactorError as the 4xx the caller sees. */
+function factorHttpError(e: SecondFactorError): HttpError {
+  if (e.code === "gone") return new HttpError(401, "sign in first");
+  return new HttpError(409, e.code === "on" ? "the second factor is on already" : e.code === "off" ? "the second factor is not on" : "an admin requires a second factor");
+}
+
+/**
+ * GET/POST /api/account/second-factor and its confirm, off and recovery-codes calls (#1704): the signed-in account's own
+ * second factor. The key and the recovery codes are shown once, in the answer that makes them; GET never has them.
+ */
+async function secondFactorRoute(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, user: User): Promise<boolean> {
+  const sub = seg[2];
+  const known = sub === undefined ? method === "GET" || method === "POST" : method === "POST" && SECOND_FACTOR_SUB.has(sub);
+  if (!known) return false;
+  if (asParam(req) !== undefined) throw new HttpError(403, "the second factor of another account is not shown or changed");
+  if (user.source === "provider") {
+    if (method === "GET") {
+      // the requirement is an install setting: the Users page of a provider admin reads it here
+      await guarded(ctx, () => send(res, 200, { available: false, on: false, recoveryLeft: 0, required: secondFactorStatus(user.id).required }));
+      return true;
+    }
+    throw new HttpError(409, PROVIDER_ACCOUNT);
+  }
+  if (method === "GET") {
+    await guarded(ctx, () => send(res, 200, { available: true, ...secondFactorStatus(user.id) }));
+    return true;
+  }
+  notMoved();
+  const body = sub === undefined || sub === "recovery-codes" ? await readOptionalJson(req) : await readJson(req);
+  const code = body.code;
+  if ((sub === "confirm" || sub === "off") && (typeof code !== "string" || code === "" || code.length > 32)) throw new HttpError(400, `"code" must be the code from your authenticator app`);
+  const codeText = typeof code === "string" ? code : "";
+  await guarded(ctx, () => {
+    try {
+      if (sub === undefined) {
+        const { secret } = startEnrollment(user.id);
+        return send(res, 200, { secret, uri: otpauthUri(secret, user.email) });
+      }
+      if (sub === "confirm") {
+        const r = confirmEnrollment(user.id, codeText, user.id);
+        if (!r) throw new HttpError(400, "wrong code, or the set-up ran out; start again");
+        return send(res, 200, { on: true, recoveryCodes: r.recoveryCodes });
+      }
+      if (sub === "recovery-codes") return send(res, 200, { recoveryCodes: newRecoveryCodes(user.id) });
+      // off: counted like a password change (one counter per e-mail, shared with sign-in); a right code gives the tries back
+      const { accounts, clients } = throttlesOf(ctx);
+      const client = clientKey(req);
+      refuse(worst(clients.check(client), accounts.check(user.email)));
+      const clientTry = clients.count(client);
+      accounts.count(user.email, { keep: true });
+      if (!disableSecondFactor(user.id, codeText)) throw new HttpError(403, WRONG_CODE);
+      accounts.clear(user.email);
+      clientTry.giveBack();
+      return send(res, 200, { on: false });
+    } catch (e) {
+      if (e instanceof SecondFactorError) throw factorHttpError(e);
+      throw e;
+    }
+  });
+  return true;
+}
+
 /** GET and PUT /api/me/view: the account's own view (GET also carries the contact text of the Help page). It changes what the display shows, never what the server allows. */
 export const meRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg[0] === "account" && seg[1] === "metrics-sharing" && seg.length === 2) return metricsSharingRoute(ctx, req, res, method, user);
+  if (seg[0] === "account" && seg[1] === "second-factor" && seg.length <= 3) return secondFactorRoute(ctx, req, res, seg, method, user);
   if (seg[0] !== "me" || seg[1] !== "view" || seg.length !== 2) return false;
   if (method === "GET") return send(res, 200, { ...viewFields(user), helpContact: ctx.config().simple.help_contact ?? "" }), true;
   if (method !== "PUT") return false;
