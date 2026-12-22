@@ -216,6 +216,13 @@ describe("with the fake gh", () => {
       process.env.FAKE_GH_NO_USER = "1";
       expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
     });
+    it("refuses a head that moved since the run was queued for it, and reads the queued one", async () => {
+      view();
+      const moved = await step("read_pr", { vars: { pr_head: OTHER } });
+      expect(moved.exitCode).toBe(1);
+      expect(moved.stderr).toContain("new head");
+      expect((await step("read_pr", { vars: { pr_head: HEAD } })).ok).toBe(true);
+    });
     it("routes an already reviewed head to the end", () => {
       expect(flow().steps.find((x) => x.id === "read_pr")!.routes).toEqual([{ if: "^ALREADY_REVIEWED: yes$", goto: "end" }]);
     });

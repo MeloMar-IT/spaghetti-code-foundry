@@ -85,6 +85,9 @@ async function info() {
   }
   if (String(change.state).toUpperCase() !== "OPEN") fail(`pull request #${prNumber} is ${String(change.state).toLowerCase()}: only an open one is reviewed`);
   if (!P.SHA.test(change.headRefOid)) fail("the head commit of the pull request is not a commit id");
+  // A run queued for one head (pr_head, set by the pr-review watcher) must not review a newer one: that head gets its own run.
+  const queuedHead = env.FACTORY_VAR_PR_HEAD ?? "";
+  if (queuedHead && queuedHead !== change.headRefOid) fail(`pull request #${prNumber} has a new head (${change.headRefOid.slice(0, 12)}) since this run was queued for ${queuedHead.slice(0, 12)}: the new head gets its own review run`);
   if (!P.plainBranch(change.baseRefName)) fail("the base branch of the pull request has an unusual name");
   saveJson(dir, "pr.json", { number: prNumber, head: change.headRefOid, base: change.baseRefName });
   writeFileSync("pr.md.tmp", P.prText(change.title, change.body, prNumber));

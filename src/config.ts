@@ -15,7 +15,7 @@ import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
-import { WorkspaceListSchema } from "./workspaces/list.js";
+import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
 import { CATALOGUE_COST, CATALOGUE_DEFAULTS, CATALOGUE_RANGE } from "./skills/catalogue-rules.js";
 import { CANONICAL_LIMITS } from "./skills/canonical-rules.js";
@@ -29,8 +29,9 @@ const watcherShape = {
     /**
      * issues: labelled issues → flow. pr-feedback: new review comments on factory PRs → flow.
      * ci-failures: CI red on the default branch → ci-fix. schedule: run a chore every `every`.
+     * pr-review: every open pull request a person opened → pr-review (one run per head commit).
      */
-    source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "monitor"]).default("issues"),
+    source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review"]).default("issues"),
     /** "default": the flow for the source (issues → issue-gitflow, schedule → release-daily). */
     flow: z.string().default("default"),
     /** Empty for a monitor (source "monitor": checks the Foundry itself, only one allowed). */
@@ -45,8 +46,10 @@ const watcherShape = {
     task: z.string().max(5000).optional(),
     /** ci-failures: branch to watch (default: the repo's default branch). */
     branch: z.string().regex(/^[\w./-]+$/).optional(),
-    /** issues: skip issues that carry any of these labels. */
+    /** issues, pr-review: skip issues or pull requests that carry any of these labels. */
     exclude_labels: z.array(z.string()).default([]),
+    /** pr-review: at most this many reviews a day (this watcher). */
+    max_reviews_per_day: z.number().int().min(1).max(1000).optional(),
     /** issues: your own names for the status labels (default factory:working, factory:done, …). */
     status_labels: z
       .object({ working: z.string(), done: z.string(), needs_info: z.string(), waiting: z.string(), failed: z.string(), queued: z.string() })
@@ -98,6 +101,8 @@ const watcherShape = {
     reference_repos: z.array(z.string().regex(/^[\w.-]+\/[\w.-]+$/, "owner/name")).max(10).optional(),
     /** Allow a private reference for a run on a repository that is not known to be private. */
     reference_private_ok: z.boolean().optional(),
+    /** Approved connector ids (#1739) the runs of this watcher may use when their steps name them. Only an admin can set it. */
+    connectors: ConnectorIdListSchema.optional(),
 };
 
 /** The folder of a reference copy under `<run folder>/reference`: "Acme/Lib" → "acme-lib". */
@@ -124,6 +129,8 @@ const referencesOk = (w: { reference_repos?: string[] }, ctx: z.RefinementCtx) =
 const scheduleNeedsTask = (w: { source: string; task?: string }) => w.source !== "schedule" || !!w.task?.trim();
 const releaseNeedsSchedule = (w: { source: string; release_build?: boolean }) => !w.release_build || w.source === "schedule";
 const zoneKnown = (w: { timezone?: string }) => !w.timezone || validTimeZone(w.timezone);
+const reviewsNeedPrReview = (w: { source: string; max_reviews_per_day?: number }) => w.max_reviews_per_day === undefined || w.source === "pr-review";
+const REVIEWS_ISSUE = { message: "only a pr-review watcher has max_reviews_per_day", path: ["max_reviews_per_day"] };
 
 /**
  * The options of a watcher that belongs to a repository (stored in repo-watchers.json): the same as in config.yaml,
@@ -131,11 +138,12 @@ const zoneKnown = (w: { timezone?: string }) => !w.timezone || validTimeZone(w.t
  */
 const { github_repo: _repo, owner: _owner, ...repoWatcherShape } = watcherShape;
 const RepoWatcherSchema = z
-  .object({ ...repoWatcherShape, source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule"]).default("issues") })
+  .object({ ...repoWatcherShape, source: z.enum(["issues", "pr-feedback", "ci-failures", "schedule", "pr-review"]).default("issues") })
   .strict()
   .refine(scheduleNeedsTask, { message: "a schedule watcher needs a task", path: ["task"] })
   .refine(zoneKnown, { message: "unknown time zone (use e.g. Europe/Berlin)", path: ["timezone"] })
   .refine(releaseNeedsSchedule, { message: "only a schedule watcher builds release files", path: ["release_build"] })
+  .refine(reviewsNeedPrReview, REVIEWS_ISSUE)
   .superRefine(referencesOk);
 
 const WatcherSchema = z
@@ -144,6 +152,7 @@ const WatcherSchema = z
   .refine(scheduleNeedsTask, { message: "a schedule watcher needs a task", path: ["task"] })
   .refine(zoneKnown, { message: "unknown time zone (use e.g. Europe/Berlin)", path: ["timezone"] })
   .refine(releaseNeedsSchedule, { message: "only a schedule watcher builds release files", path: ["release_build"] })
+  .refine(reviewsNeedPrReview, REVIEWS_ISSUE)
   .superRefine((w, ctx) => {
     if (w.source !== "monitor") {
       if (!/^[\w.-]+\/[\w.-]+$/.test(w.github_repo)) ctx.addIssue({ code: "custom", message: "owner/repo", path: ["github_repo"] });
@@ -157,6 +166,7 @@ const WatcherSchema = z
     no("owner", w.owner !== undefined);
     no("reference_repos", w.reference_repos !== undefined);
     no("reference_private_ok", w.reference_private_ok !== undefined);
+    no("connectors", w.connectors !== undefined);
   });
 
 /** The watcher-settings controller (#1317): a Foundry-wide switch and the limits of the changes it makes by itself (tier 1). */

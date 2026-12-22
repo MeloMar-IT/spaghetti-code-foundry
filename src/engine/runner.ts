@@ -110,7 +110,8 @@ import { runEndEvents, runStartedEvent } from "../usage/events.js";
 import { contractsEnv } from "../contracts/config.js";
 import { emitUsage } from "../usage/hub.js";
 import { knownWorkspace, workspaceForJob, workspaceSlotEnv } from "../workspaces/index.js";
-import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
+import { checkedConnectorIds, DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
+import { unknownConnectorsText, unknownFlowConnectors } from "../tool-profile/resolve.js";
 
 export type { RunSummary, StepRecord } from "./state.js";
 
@@ -185,6 +186,8 @@ export interface RunOptions extends CommonOptions {
   flowId?: string;
   /** The reference repositories of the watcher that started the run (#878); checked, then saved in run.json. */
   references?: unknown;
+  /** The connector ids the watcher that started the run allows (#1739); checked, then saved in run.json. */
+  connectors?: unknown;
   /** A watcher's new run that replaces one whose workspace was never made: how many restarts were used, so the limit holds. */
   envRestarts?: number;
   /** A local test (#740): never checked against `promotion.enforce`, and it never counts as a promoted delivery. Governance (#665) still applies to a connected repository, unless `evalRun` is set. Set by `scf run --local-test` and by the Scheduler option for evals; never read from a job. */
@@ -269,6 +272,8 @@ export function effectiveVars(flow: Flow, repo: string, given: Record<string, st
 export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary> {
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
+  const unknownConnectors = unknownFlowConnectors(flow.steps, config.connectors);
+  if (unknownConnectors.length > 0) throw new Error(unknownConnectorsText(unknownConnectors));
   const runId = opts.runId ?? newRunId();
   if (!RUN_ID_RE.test(runId)) throw new Error("invalid run id");
 
@@ -286,6 +291,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
+  const watcherConnectors = checkedConnectorIds(opts.connectors);
   const aiAccounts = aiAccountIdsOf(owner);
   const startedAt = new Date().toISOString();
   // a new run of a story goes on with the open failure of an earlier one (#1568). The history is read once the run is saved:
@@ -316,6 +322,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     ...(owner ? { owner } : {}),
     ...(aiAccounts ? { aiAccounts } : {}),
     ...(referenceRepos ? { referenceRepos } : {}),
+    ...(watcherConnectors ? { watcherConnectors } : {}),
     // never the raw value: JSON would drop a function and the run would quietly get the generated profile
     ...(opts.toolProfile !== undefined ? { toolProfile: snapshotToolProfile(opts.toolProfile) } : {}),
     ...(opts.localTest ? { localTest: true as const } : {}),

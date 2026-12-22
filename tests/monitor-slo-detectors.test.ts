@@ -311,6 +311,41 @@ describe("abnormal-output", () => {
       expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 60000, median_tokens: 10000 });
     }
   });
+  describe("model turns (#1693)", () => {
+    const small = [7383, 7383, 7383, 7383, 7383];
+    const run = (large: Partial<StepVisit>[], extra: MeasuredRun[] = [], smallOver: Partial<StepVisit> = { turns: 20 }) =>
+      find("abnormal-output", joined(samples(small, smallOver), samples([40286, 40286], large[0]), ...extra));
+    it("still reports large visits that only had more turns, and shows the turns", () => {
+      const f = run([{ turns: 110 }]);
+      expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|build"]);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 40286, median_tokens: 7383, largest_turns: 110, largest_tokens_per_turn: 366, median_tokens_per_turn: 369 });
+      expect(f[0]!.summary).toContain("366 tokens per model turn over 110 turns");
+      expect(f[0]!.summary).toContain("usual 369 per turn");
+    });
+    it("shows a runaway visit: the same turns, far more output per turn", () => {
+      const f = run([{ turns: 20 }]);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ largest_turns: 20, largest_tokens_per_turn: 2014, median_tokens_per_turn: 369 });
+    });
+    it("gives no per-turn median with fewer than min_samples visits that have turns", () => {
+      const f = run([{ turns: 110 }], [], {});
+      expect(f).toHaveLength(1);
+      const counts = f[0]!.evidence.counts;
+      expect(counts).toMatchObject({ largest_turns: 110, largest_tokens_per_turn: 366 });
+      expect(counts).not.toHaveProperty("median_tokens_per_turn");
+    });
+    it("shows no per-turn numbers when the largest visit has no turns", () => {
+      const f = find("abnormal-output", joined(samples(small, { turns: 20 }), samples([40286], {}), samples([38000], { turns: 110 })));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 40286, median_tokens: 7383 });
+      expect(f[0]!.summary).not.toContain("per model turn");
+    });
+    it("keeps the per-turn median within the setup of the largest visit", () => {
+      const f = find("abnormal-output", joined(samples(base, { ...A, turns: 20 }), samples([25000, 25000, 25000, 25000, 25000], { ...high, turns: 10 }), samples([130000, 130000], { ...high, turns: 50 })));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ largest_tokens: 130000, median_tokens_per_turn: 2500, largest_tokens_per_turn: 2600 });
+    });
+  });
   it("says in its threshold and description that it needs 2 visits in one repository", () => {
     const info = detectorInfo(config).find((d) => d.name === "abnormal-output");
     expect(info?.slo?.threshold).toContain("in at least 2 visits in one repository");
@@ -591,6 +626,15 @@ describe("files", () => {
       expect(kept).toMatchObject({ agent: "a".repeat(200), effort: "e".repeat(40) });
       for (const agent of ["", "a".repeat(201), 42]) expect(await measure({ agent }), `agent ${agent}`).not.toHaveProperty("agent");
       for (const effort of ["", "e".repeat(41), 42]) expect(await measure({ effort }), `effort ${effort}`).not.toHaveProperty("effort");
+    });
+
+    it("keeps a visit's model turns and drops unusable ones (#1693)", async () => {
+      const tokens = { input: 1, output: 9000 };
+      const time = (turns: unknown) => ({ turns, modelMs: 1, toolMs: 1, calls: 1 });
+      expect(await measure({ type: "claude", tokens, agentTime: time(12) })).toMatchObject({ turns: 12 });
+      for (const turns of [0, -1, 1.5, "12", Number.NaN, Number.POSITIVE_INFINITY]) expect(await measure({ type: "claude", tokens, agentTime: time(turns) }), `turns ${String(turns)}`).not.toHaveProperty("turns");
+      for (const agentTime of [undefined, "x", []]) expect(await measure({ type: "claude", tokens, agentTime }), `agentTime ${JSON.stringify(agentTime)}`).not.toHaveProperty("turns");
+      expect(await measure({ type: "claude", agentTime: { turns: 12 } })).not.toHaveProperty("turns");
     });
 
     it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {
