@@ -17,8 +17,10 @@ const unconfirmed = (e) => typeof e?.message === "string" && e.message.includes(
 /**
  * The GitHub Copilot token (#1694): whether it is stored, and the way to store, replace or remove it. The token is never
  * shown. The status is read again after every action, also a failed one, so the panel shows what is really stored.
+ * `changed` (optional) runs after a save or a removal that went through: the page uses it to refresh the agent status and the
+ * coder and reviewer lists, which depend on the token.
  */
-export function copilotTokenPanel() {
+export function copilotTokenPanel(changed) {
   const box = h("div", {});
   const failed = h("div", {});
   // One field for every redraw, so a failed save keeps what was typed.
@@ -43,6 +45,7 @@ export function copilotTokenPanel() {
       return;
     }
     await load();
+    if (typeof changed === "function") await changed();
   };
 
   const view = (tokenSet) => {

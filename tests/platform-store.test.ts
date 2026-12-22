@@ -300,7 +300,7 @@ describe("LocalStore", () => {
     const rec = recorder();
     const r = store.releases(rec.run);
     const refused: Promise<unknown>[] = [
-      r.list(), r.get(1), r.latest(), r.create({ tag: "v1", body: "", prerelease: false }), r.remove(1), r.removeAsset(1), r.upload("https://x.example.invalid", "n", "f"),
+      r.list(), r.get(1), r.latest(), r.create({ tag: "v1", body: "", prerelease: false }), r.remove(1), r.removeAsset(1), r.updateNotes(1, ""), r.upload("https://x.example.invalid", "n", "f"),
       r.tagObject(SHA), r.tagRefs("v"), r.tagRef("v1"), r.createTagObject({ tag: "v1", message: "m", commit: SHA }), r.createTagRef("v1", SHA),
     ];
     for (const p of refused) await expect(p).rejects.toThrow(NO_PLATFORM);

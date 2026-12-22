@@ -23,16 +23,16 @@ describe("the risky-area steps in the story flows", () => {
   it.each(FLOWS)("%s: risky_check sits directly after run_tests_2/fix_tests_2 and before docs", (name) => {
     const ids = idsOf(name);
     const at = ids.indexOf("risky_check");
-    expect(ids[ids.indexOf("fix_tests_2") + 1]).toBe("risky_check");
+    expect(ids[ids.indexOf("security_settle") + 1]).toBe("risky_check");
     expect(ids.indexOf("run_tests_2")).toBeLessThan(at);
     expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
   });
 
-  it.each(FLOWS)("%s: the reviews go to risky_check, not to docs", (name) => {
+  it.each(FLOWS)("%s: the reviews go to the security gate, not to docs", (name) => {
     for (const id of ["review_1", "review_2"]) {
-      expect((stepOf(name, id) as ClaudeStep).routes).toEqual([{ if: "^VERDICT: APPROVE\\s*$", goto: "risky_check" }]);
+      expect((stepOf(name, id) as ClaudeStep).routes).toEqual([{ if: "^VERDICT: APPROVE\\s*$", goto: "security_gate" }]);
     }
-    if (name === "issue-gitflow") expect((stepOf(name, "review_gate") as ShellStep).routes).toEqual([{ if: "^DONE\\s*$", goto: "risky_check" }]);
+    if (name === "issue-gitflow") expect((stepOf(name, "review_gate") as ShellStep).routes).toEqual([{ if: "^DONE\\s*$", goto: "security_gate" }]);
   });
 
   it.each(FLOWS)("%s: the control fields of the steps", (name) => {
@@ -58,6 +58,61 @@ describe("the risky-area steps in the story flows", () => {
     for (const id of ["fix_chain", "address_reliability"]) expect(stepOf(name, id)).toMatchObject({ resume: "implement", on_success: "run_tests_3" });
     expect(stepOf(name, "run_tests_3")).toMatchObject({ on_failure: "fix_tests_3", on_success: "risky_check" });
     expect(stepOf(name, "fix_tests_3")).toMatchObject({ on_success: "run_tests_3" });
+  });
+
+  it.each(FLOWS)("%s: the security review steps sit between fix_tests_2 and risky_check", (name) => {
+    const ids = idsOf(name);
+    const SEC = ["security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle"];
+    expect(ids.slice(ids.indexOf("fix_tests_2") + 1, ids.indexOf("risky_check"))).toEqual(SEC);
+    expect(stepOf(name, "security_settle")).toMatchObject({ on_success: "risky_check", jump_only: true });
+    const gate = stepOf(name, "security_gate") as ShellStep;
+    expect(gate.on_success).toBe("security_review");
+    expect(gate.routes).toEqual([{ if: "^SECURITY: skip\\b", goto: "security_settle" }]);
+    const review = stepOf(name, "security_review") as ClaudeStep;
+    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], max_visits: 3, on_success: "security_round" });
+    expect(review.skill_role).toBeUndefined();
+    expect(review.routes?.map((r) => r.goto)).toEqual(["security_round", "security_settle"]);
+    const round = stepOf(name, "security_round") as ShellStep;
+    expect(round).toMatchObject({ max_visits: 3, jump_only: true, on_success: "address_security" });
+    expect(round.routes).toEqual([{ if: "^NEXT: settle\\s*$", goto: "security_settle" }]);
+    expect(stepOf(name, "address_security")).toMatchObject({ resume: "implement", on_success: "run_tests_security" });
+    if (name !== "issue-deliver") expect((stepOf(name, "address_security") as ClaudeStep).allow_commands).toEqual(["images", "project_scripts", "read_only"]);
+    expect(stepOf(name, "run_tests_security")).toMatchObject({ on_failure: "fix_tests_security", on_success: "security_review" });
+    expect(stepOf(name, "fix_tests_security")).toMatchObject({ on_success: "run_tests_security" });
+  });
+
+  it("the security_review prompt holds the full checks of the security skill, in the block and in every flow", () => {
+    const checks = readFileSync("skills/security/REVIEW.md", "utf8").trim();
+    const block = readFileSync("blocks/security-review.yaml", "utf8")
+      .split("\n")
+      .map((l) => l.replace(/^ {6}/, ""))
+      .join("\n");
+    expect(block).toContain(checks);
+    for (const name of FLOWS) {
+      const prompt = (stepOf(name, "security_review") as ClaudeStep).prompt;
+      expect(prompt, name).toContain(checks);
+      expect(prompt, name).toContain("{{steps.security_gate.output}}");
+      expect(prompt, name).toContain("{{steps.security_round.output}}");
+      expect(prompt, name).toContain("Repeat every still-open");
+    }
+    expect((stepOf("issue-gitflow", "security_review") as ClaudeStep).prompt).toContain("git diff origin/{{vars.develop_branch}}...HEAD");
+  });
+
+  it("the security review blocks on [high] and [medium] only", () => {
+    const routes = (stepOf("issue-gitflow", "security_review") as ClaudeStep).routes!;
+    const [block, pass] = routes.map((r) => new RegExp(r.if, "m"));
+    // the BLOCKING_FINDING text of scripts/build-flows.mjs
+    expect(routes[0]!.if).toBe("^\\s*(?:[-*]\\s+|\\d+[.)]\\s+)?(?:\\*\\*)?\\[(?:[Hh][Ii][Gg][Hh]|[Mm][Ee][Dd][Ii][Uu][Mm])\\]");
+    for (const yes of ["[medium] x", "- [HIGH] x"]) expect(block!.test(yes), yes).toBe(true);
+    for (const no of ["[low] x", "VERDICT: APPROVE"]) expect(block!.test(no), no).toBe(false);
+    expect(pass!.test("VERDICT: APPROVE")).toBe(true);
+  });
+
+  it.each(FLOWS)("%s: the commit holds the open findings, the report lists them", (name) => {
+    const commit = (stepOf(name, "commit") as ShellStep).run;
+    expect(commit).toContain("security-open.txt");
+    expect(commit).toContain('git commit -q "$@"');
+    expect((stepOf(name, "report") as ShellStep).run).toContain("security-review.md");
   });
 
   it("the reliability_review prompt holds the full checklist, read from the skill", () => {

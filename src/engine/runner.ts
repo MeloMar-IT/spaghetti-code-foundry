@@ -45,6 +45,9 @@ import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { explainFailure } from "../failure-explain.js";
 import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
+import { clearPublishingMarker, releaseProvenanceAfterStep } from "./release-provenance.js";
+import { containerReleaseTransport } from "../containers/release-copy.js";
+import { RELEASE_BUILD_FLOW } from "../release/auto-build.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
@@ -544,7 +547,7 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
   dropRunEvidence(summary.runDir); // the run is no longer at the end its manifest describes
   const evidence = runRecorder(summary);
   evidence.queued(opts.queuedAt);
-  evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR);
+  evidence.resumed(from, opts.actor ?? SYSTEM_ACTOR, resumeHealer(opts));
   // a risky check that the end of its process cut off: its record and its end event are finished before any step runs (#1128)
   const pending = recoverRiskyStep(summary);
   if (pending) {
@@ -577,8 +580,13 @@ async function resumeHeld(opts: ResumeOptions, config: Config, summary: RunSumma
 function recordResume(opts: ResumeOptions, summary: RunSummary, before: RunHealing | undefined, at: string): void {
   let healing = before;
   if (summary.status === "running") healing = noteFailure(healing, { cause: "interrupted", at: runUpdatedAt(summary.runDir) ?? at, runId: summary.runId });
-  healing = noteStart(healing, { at, by: healerOfResume({ decision: !!opts.decision, healer: opts.healer, envRestart: !!opts.envRestart || !!opts.dependencyRetry, person: isPersonActor(opts.actor) }) });
+  healing = noteStart(healing, { at, by: resumeHealer(opts) });
   if (healing) summary.healing = healing;
+}
+
+/** Who made a resume: a person ("owner") or a rule. Written to the healing record and to the `run.resumed` evidence event. */
+function resumeHealer(opts: ResumeOptions): HealedBy {
+  return healerOfResume({ decision: !!opts.decision, healer: opts.healer, envRestart: !!opts.envRestart || !!opts.dependencyRetry, person: isPersonActor(opts.actor) });
 }
 
 /** The log of a run: redacted, in the live log and to the caller. A driver that lost its lock writes no more to the run. */
@@ -1377,6 +1385,17 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const paths = await stepAfterPaths(engine);
     // looked at after the last wait before the record: the step may have run for hours
     if (engine.lost?.()) return lostResult();
+    // the build provenance of a release (#1723): the server records the commit after `resolve` and signs after `build`
+    if (top && res.ok) {
+      const prov = await releaseProvenanceAfterStep({
+        flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
+        vars: scope.ctx.vars, ...(engine.container ? { container: containerReleaseTransport(engine.container) } : {}), delivery: engine.deliverySettings?.() ?? config.delivery,
+        dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
+      });
+      if (prov.line) engine.log(prov.line);
+      if (prov.failure) res = { ...res, ok: false, error: prov.failure, output: `${res.output}\n${prov.failure}` };
+      if (engine.lost?.()) return lostResult();
+    }
     const retryKey = scope.prefix + step.id;
     const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     const failureRetries = shellFailureRetries();
@@ -1387,6 +1406,8 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
+    // the statement written into a run container counts as published only now (#1787); a crash before this line is recovered by the next build
+    if (top && rec.ok && res.ok && engine.container && step.id === "build" && summary.flow === RELEASE_BUILD_FLOW) clearPublishingMarker(summary.runDir);
     if (engine.container) collectDeps(engine);
     // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
     if (!scope.prefix && engine.container) {

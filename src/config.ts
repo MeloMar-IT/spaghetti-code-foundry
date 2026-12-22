@@ -294,7 +294,7 @@ export const RouterRuleSchema = z
     /** Only from this visit on (2 = retries / fix loops). */
     min_visit: z.number().int().positive().optional(),
     /** Only steps whose own target (without the router) runs on this agent. */
-    agent: z.enum(["claude", "codex"]).optional(),
+    agent: z.enum(["claude", "codex", "copilot"]).optional(),
     /** Only when the run's plan risk score (risk_gate) is at or below this; a run with no score never matches. */
     max_risk: z.number().int().min(0).max(100).optional(),
     /** Model spec, e.g. sonnet, codex, codex:gpt-5, ollama:qwen3-coder. */
@@ -1236,6 +1236,39 @@ export const ConfigSchema = z
     /** Approved MCP connectors (#1738). Set in config.yaml only; nothing is connected yet. */
     connectors: ConnectorListSchema.default([]),
     /**
+     * Product alerts (#1799): per repository ("owner/name", lower case), the signed webhook a product calls. `secret` is the
+     * name of a stored token credential (never its value); `owner` is the e-mail of the account that holds it (default: the first admin).
+     */
+    product_signals: z
+      .object({
+        repositories: z
+          .record(
+            z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case'),
+            z
+              .object({
+                webhook: z
+                  .object({
+                    secret: z
+                      .string()
+                      .min(1)
+                      .max(100)
+                      .refine(
+                        (s) => s === s.trim() && !/[\u0000-\u001f\u007f-\u009f]/.test(s) && !s.toLowerCase().startsWith("repo:"),
+                        "the name of one of your stored token credentials (1 to 100 characters, not repo:…)",
+                      ),
+                    owner: z.string().max(254).optional(),
+                  })
+                  .strict()
+                  .optional(),
+              })
+              .strict(),
+          )
+          .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
+          .default({}),
+      })
+      .strict()
+      .prefault({}),
+    /**
      * The values of the settings sections plugins add (#787), by the plugin's web address name. Checked loosely here, because
      * config.yaml is read before the plugins load; PUT /api/config checks them against each loaded plugin's own fields.
      */
@@ -1262,6 +1295,7 @@ export type WatcherConfig = z.infer<typeof WatcherSchema> & {
   reportRepoId?: string;
 };
 export type Config = Omit<z.infer<typeof ConfigSchema>, "watchers"> & { watchers: WatcherConfig[] };
+export type ProductSignalsConfig = Config["product_signals"];
 /** The settings of the run containers (#1450). */
 export type ContainersConfig = Config["containers"];
 

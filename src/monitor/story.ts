@@ -235,6 +235,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the failed step and its log.", "Run the failing tests on the newest commit of the branch."],
     where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the code or tests that fail on the branch"],
   },
+  "red-fix-waiting": {
+    title: "The fix story of a red branch waits for a person",
+    happened: "A develop or main branch of a watched repository is red, and the newest run of the story that should fix it waits for a person. The evidence names the story, the step and how long it has waited.",
+    effect: "The branch stays red until someone answers, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "A fix story that waits for a person is noticed at once and answered, so the branch is green within the hour.",
+    reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the step it waits on in Your turn.", "Answer it, or fix the failing tests by hand."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the flow step that waits for approval"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
@@ -358,8 +366,8 @@ const TEMPLATES: Record<string, Template> = {
     happened: "An agent of the Foundry was refused a tool in a repository, and the monitor saw it as a problem.",
     effect: "The steps may miss a tool they need and work around it, or fail; or their prompt asks for a tool they should not use.",
     expected: "A step has the tools it needs in `allowed_tools`, and its prompt does not ask for tools it may not use.",
-    reproduce: ["Open the Problems page and read which tool was refused, and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
-    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
+    reproduce: ["Open the Problems page and read which tool and which commands were refused (for `Bash` the evidence lists them, most refused first), and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
+    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/agents/shell-note.ts` (the note that tells a session which shell commands it may run)", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
   },
   "abnormal-output": {
     title: "A step writes far more output than usual, visit after visit",

@@ -269,6 +269,13 @@ const EXAMPLES: Record<string, Example> = {
   "PUT account/metrics-sharing": { path: "account/metrics-sharing", body: {}, user: 400, admin: 400 },
   "GET account/mail-notifications": { path: "account/mail-notifications", user: 200, admin: 200 },
   "PUT account/mail-notifications": { path: "account/mail-notifications", body: {}, user: 400, admin: 400 },
+  "GET account/second-factor": { path: "account/second-factor", user: 200, admin: 200 },
+  "POST account/second-factor": { path: "account/second-factor", body: {}, user: 200, admin: 200 },
+  "POST account/second-factor/confirm": { path: "account/second-factor/confirm", body: {}, user: 400, admin: 400 },
+  "POST account/second-factor/off": { path: "account/second-factor/off", body: {}, user: 400, admin: 400 },
+  "POST account/second-factor/recovery-codes": { path: "account/second-factor/recovery-codes", body: {}, user: 409, admin: 409 },
+  "PUT users/second-factor-required": no("users/second-factor-required", 400, {}),
+  "DELETE users/:id/second-factor": no(`users/${UNKNOWN}/second-factor`, 404),
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
   "GET service-accounts": no("service-accounts", 200),
@@ -296,10 +303,13 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
+  "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
+  "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
   "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
   "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
   "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
@@ -481,6 +491,7 @@ describe("the table", () => {
     expect(findRule("GET", ["repos", "a", "ready"])?.path).toBe("repos/:id/ready");
     expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
     expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
+    expect(findRule("POST", ["campaigns", "a", "start"])?.path).toBe("campaigns/:id/start");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");

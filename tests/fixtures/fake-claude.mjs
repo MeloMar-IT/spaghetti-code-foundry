@@ -10,6 +10,8 @@
 // The coding turn can hang: FAKE_HANG_IMPLEMENT leaves half-done.txt in the folder and waits to be killed. The forced split (prompt "This issue has to be split.") has a canned answer, FAKE_FORCED_SPLIT; FAKE_FORCED_SPLIT_CAPTURE (a file path) gets its CLI arguments and prompt.
 // repo-review: FAKE_REPO_REVIEW is the answer of a prompt that starts "Repository review: find the problems", FAKE_REPO_VERIFY of one that starts
 // "Repository review: verify the findings", FAKE_REPO_VERIFY_FIX of "Repository review: fix the verify answer" (default: FAKE_REPO_VERIFY).
+// pr-review likewise: FAKE_PR_REVIEW ("Pull request review: find the problems"; FAKE_PR_REVIEW_CAPTURE gets "gh_token=…" and the prompt), FAKE_PR_VERIFY
+// ("Pull request review: confirm the findings") and FAKE_PR_VERIFY_FIX ("Pull request review: fix the verify answer"; default FAKE_PR_VERIFY).
 // The question round of refine-round likewise: FAKE_ROUND replaces its JSON answer, FAKE_ROUND=ECHO adds an `echo` field.
 // For "What is asked of you now: suggest" it reads the field from the line "The field, when it is `suggest`: <field>" and
 // answers { field, suggestions }: criteria (R1, E1), dependsOn (issue 12, draft D1) or one text for any other field.
@@ -23,6 +25,7 @@
 // "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
+// The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -370,6 +373,16 @@ if (prompt.includes("You are Ask Foundry, the help assistant")) {
 } else if (prompt.startsWith("Repository review: fix the verify answer")) {
   // The retry after a wrong verify answer. FAKE_REPO_VERIFY_FIX replaces the answer (default: FAKE_REPO_VERIFY).
   canned = process.env.FAKE_REPO_VERIFY_FIX ?? process.env.FAKE_REPO_VERIFY ?? '{"stories":[],"dropped":[]}';
+} else if (prompt.startsWith("Pull request review: find the problems")) {
+  // The review of pr-review. FAKE_PR_REVIEW replaces the answer (default: no findings). FAKE_PR_REVIEW_CAPTURE (a file path) gets the prompt.
+  if (process.env.FAKE_PR_REVIEW_CAPTURE) writeFileSync(process.env.FAKE_PR_REVIEW_CAPTURE, `gh_token=${ghSeen}\n${prompt}`);
+  canned = process.env.FAKE_PR_REVIEW ?? '{"findings":[]}';
+} else if (prompt.startsWith("Pull request review: confirm the findings")) {
+  // The verify turn of pr-review. FAKE_PR_VERIFY replaces the answer (default: nothing confirmed, nothing dropped).
+  canned = process.env.FAKE_PR_VERIFY ?? '{"confirmed":[],"dropped":[]}';
+} else if (prompt.startsWith("Pull request review: fix the verify answer")) {
+  // The retry after a wrong verify answer. FAKE_PR_VERIFY_FIX replaces the answer (default: FAKE_PR_VERIFY).
+  canned = process.env.FAKE_PR_VERIFY_FIX ?? process.env.FAKE_PR_VERIFY ?? '{"confirmed":[],"dropped":[]}';
 } else if (prompt.includes("This is a question round of a refinement session.")) {
   // The architect's question round (refine-round). FAKE_ROUND replaces the answer; FAKE_ROUND=ECHO adds the CLI arguments, the working folder and the prompt.
   const found = `The README is ${existsSync("repo/README.md") ? "found" : "missing"} (README.md).`;
@@ -472,7 +485,13 @@ else if (prompt.includes("Write the whole plan again")) { // plan_rewrite: FAKE_
   if (process.env.FAKE_FORCED_SPLIT_CAPTURE) appendFileSync(process.env.FAKE_FORCED_SPLIT_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);
   canned = process.env.FAKE_FORCED_SPLIT ?? "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\nDo one.\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
 } else if (prompt.includes("PLAN_STATUS: NEEDS_INFO")) canned = process.env.FAKE_PLAN ?? "1. change feature.txt\nPLAN_STATUS: READY";
-else if (prompt.includes("VERDICT: APPROVE")) canned = "Looks good.\nVERDICT: APPROVE";
+else if (prompt.includes("A reliability review of your change found the problems below")) {
+  // the fix round of the reliability review (address_reliability): one line per call in reliability-fix.txt;
+  // FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets one JSON line {"prompt": …} per call
+  if (process.env.FAKE_RELIABILITY_FIX_CAPTURE) appendFileSync(process.env.FAKE_RELIABILITY_FIX_CAPTURE, `${JSON.stringify({ prompt })}\n`);
+  appendFileSync("reliability-fix.txt", "fixed\n");
+  canned = "- fixed the [high] finding of the reliability review";
+} else if (prompt.includes("VERDICT: APPROVE")) canned = "Looks good.\nVERDICT: APPROVE";
 else if (prompt.includes("CI failed on this branch")) {
   writeFileSync("ci-fix.txt", "fixed\n");
   canned = "fixed the failing assertion";

@@ -28,6 +28,8 @@ export const SANDBOX_FOLDER_FAILED = "SANDBOX_FOLDER_FAILED";
 export const DELIVERY_KEYS_DIR = "delivery-keys";
 /** The folder in a run folder with the delivery contract: the server alone writes it. */
 export const RUN_DELIVERY_DIR = "delivery";
+/** The run folder only the server writes: the source record of a release (`source.json`) for its build provenance (#1723). */
+export const RUN_PROVENANCE_DIR = "provenance";
 
 const SANDBOX_EXEC ="/usr/bin/sandbox-exec";
 const WRITABLE_DEVICES = ["/dev/null", "/dev/tty", "/dev/dtracehelper"];
@@ -283,6 +285,7 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   out.push(`(deny file-write* (literal ${quote(join(runDir, EVIDENCE_EVENTS_FILE))}) (literal ${quote(join(runDir, EVIDENCE_MANIFEST_FILE))}) (literal ${quote(join(runDir, EVIDENCE_DIFF_FILE))}) (literal ${quote(join(runDir, EVIDENCE_INCOMPLETE_FILE))}))`);
   out.push(`(deny file-write* (literal ${quote(join(runDir, CONTEXT_BUNDLE_FILE))}) (literal ${quote(join(runDir, CONTEXT_ATTEMPT_FILE))}) (subpath ${quote(join(runDir, CONTEXT_SOURCES_DIR))}))`);
   out.push(`(deny file-write* (subpath ${quote(join(runDir, RUN_DELIVERY_DIR))}))`);
+  out.push(`(deny file-write* (subpath ${quote(join(runDir, RUN_PROVENANCE_DIR))}))`);
   // the read-only copies of the reference repositories (#878): no write and no chmod
   out.push(`(deny file-write* (subpath ${quote(join(runDir, REFERENCE_DIR))}))`);
   out.push(`(deny file-write* (subpath ${quote(join(runDir, "step-pids"))}))`);

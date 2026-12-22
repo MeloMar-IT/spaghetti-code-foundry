@@ -158,8 +158,8 @@ export class RunRecorder {
     });
   }
 
-  resumed(from: string, by: Actor): void {
-    this.put(() => ({ type: "run.resumed", from, by }));
+  resumed(from: string, by: Actor, healer?: "rule" | "owner"): void {
+    this.put(() => ({ type: "run.resumed", from, by, ...(healer ? { healer } : {}) }));
   }
 
   /** The end of one start of the run: its last event until it is started again. */
