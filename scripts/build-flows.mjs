@@ -6106,7 +6106,7 @@ write("pr-review", {
   limits: { max_cost_usd: 10 },
   vars: { github_repo: "owner/repo", pr: "" },
   var_info: {
-    pr: { label: "Pull request", help: "The number of the open pull request to review.", kind: "text" },
+    pr: RUN_SET, // the number of the open pull request: chosen for each run, like github_repo
   },
   steps: [
     {
