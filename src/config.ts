@@ -14,7 +14,7 @@ import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
-import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
+import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
 import { CATALOGUE_COST, CATALOGUE_DEFAULTS, CATALOGUE_RANGE } from "./skills/catalogue-rules.js";

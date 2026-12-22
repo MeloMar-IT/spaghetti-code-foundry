@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.5`):
+The public names are (plugin API `0.6`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.5"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.6"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -48,7 +48,8 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 `api.workspaces(store)` (see [Workspaces](#workspaces)) and `api.check(point, fn)` (see
 [Checks before a run or a step](#checks-before-a-run-or-a-step)). Version `0.4` added
 `api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
-`api.workSource(source)` (see [Work sources](#work-sources)).
+`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added `api.secret(name)`
+(see [Secrets](#secrets)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -72,12 +73,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.5") throw new Error("needs plugin API 0.5");
+  if (api.version !== "0.6") throw new Error("needs plugin API 0.6");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.5"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.6"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -146,7 +147,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.5"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.6"` in this release.
 
 ## Usage events
 
@@ -380,6 +381,33 @@ The source has seven functions. Each may return a value or a promise.
   items. A watcher that uses a plugin source will not run flows that read the item with the story tool,
   and comments from a plugin source cannot approve or overrule a run. Branches, pull requests, merges and
   CI stay with the repository.
+
+## Secrets
+
+`api.secret(name)` (plugin API `0.6`) reads one stored token by its name, so a plugin can call a
+service without the token in `config.yaml` or in the environment (child processes get the environment,
+so a token there would reach them). Detect it with `typeof api.secret === "function"`.
+
+```js
+export function register(api) {
+  const token = api.secret("tracker-token");   // a string, or undefined when none is stored
+}
+```
+
+- **Storing.** An admin stores the token through the credentials API, as a `token` credential:
+  `POST /api/credentials` with `{"type": "token", "name": "tracker-token", "secret": "<token>"}`. The
+  Credentials page lists it with its fingerprint, never the secret; it does not add one.
+- **Which one.** The stored token of that name belonging to the oldest active admin that has one.
+  `undefined` when none has it.
+- **Each call reads the store again**, so a token that was removed is not used after that. Read it at
+  the moment of each use rather than keeping the value.
+- **Names.** 1 to 100 characters, no control characters and no spaces at either end. A name that
+  starts with `repo:` (the repository tokens and keys) is refused. A bad name throws a `TypeError`.
+- **When.** During and after `register(api)`, until the plugins are disposed; a call after that throws.
+- **Failure.** If the store cannot be read, the call throws `secret(name): the stored credentials cannot
+  be read`, with no cause, so no value can reach a log.
+- **Keep it out of output.** The value and anything made from it (a header, a URL) must not reach logs,
+  problem messages or responses. The plugin's own errors should use fixed words.
 
 ## Semantic versioning
 
