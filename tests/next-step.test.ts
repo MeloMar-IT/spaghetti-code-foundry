@@ -9,7 +9,7 @@ import { statusName } from "../src/words.js";
 import { SIGN_IN_REASON } from "../src/errors.js";
 import { userWords } from "../src/server/next.js";
 import type { RunNextOptions } from "../src/next-step.js";
-import { blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
+import { asksQuestions, QUESTION_STEPS, blockerUrl, briefFailure, COMMENT_KINDS, REPORT_KINDS, reportFirst, commentFirst, commentText, firstLine, countQuestions, nextStep, nextStepEnv, releaseAtFor, releaseWatchersFor, runClosedIssue, runNextStep, splitMade, trackingWatcher, type NextKind, type NextStep } from "../src/next-step.js";
 import { needsUser } from "../src/your-turn.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { failureComment, finishedLine, labelLies, labelNote, labelWriteError } from "../src/queue/watcher.js";
@@ -1451,5 +1451,18 @@ describe("a run whose step ran out of time", () => {
     expect(body).not.toContain("itself failed");
     expect(body).not.toContain("The Foundry failed");
     expect(body).not.toContain("A model read");
+  });
+});
+
+describe("the steps that ask the owner a question", () => {
+  it("asksQuestions is true only for a stopped run at one of QUESTION_STEPS, also in a sub-flow", () => {
+    for (const step of ["send_back", "ask_for_info", "reliability_question"]) {
+      expect(QUESTION_STEPS).toContain(step);
+      expect(asksQuestions({ status: "stopped", reason: `stopped at step "${step}"` })).toBe(true);
+      expect(asksQuestions({ status: "stopped", reason: `stopped at step "sub/${step}"` })).toBe(true);
+      expect(asksQuestions({ status: "failed", reason: `stopped at step "${step}"` })).toBe(false);
+    }
+    expect(asksQuestions({ status: "stopped", reason: 'stopped at step "wait_for_area"' })).toBe(false);
+    expect(asksQuestions({ status: "stopped", reason: undefined })).toBe(false);
   });
 });

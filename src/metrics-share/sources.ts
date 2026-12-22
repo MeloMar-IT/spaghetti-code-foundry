@@ -10,6 +10,7 @@ import type { EvidenceEvent } from "../evidence/schema.js";
 import { readPlainBytes } from "../evidence/stream.js";
 import { approvalWaitsMs as approvalWaitsMsOf, measureRun } from "../monitor/measures.js";
 import { evidenceFiles, MAX_EVIDENCE_BYTES, readEvidenceEvents } from "../monitor/slo-input.js";
+import { QUESTION_STEPS as QUESTION_STEP_IDS } from "../next-step.js";
 import { outcomeFactsOf } from "../outcome-facts.js";
 import { listRepoWatchers } from "../repos/watchers.js";
 import { narrowBriefs } from "../server/api-outcomes.js";
@@ -26,7 +27,7 @@ const DAY_MS = 86_400_000;
 /** A usage file above this size is not read: the splits are then left out. */
 export const MAX_USAGE_BYTES = 64 * 1024 * 1024;
 /** The steps at which a run stops with questions for a person. */
-const QUESTION_STEPS = new Set(["send_back", "ask_for_info"]);
+const QUESTION_STEPS: ReadonlySet<string> = new Set(QUESTION_STEP_IDS);
 /** Top-level steps of release-daily that only run when a release is made (pull request develop → main, or the local merge). */
 const RELEASE_STEPS = new Set(["handoff", "final_merge"]);
 const YIELD_EVERY = 10;

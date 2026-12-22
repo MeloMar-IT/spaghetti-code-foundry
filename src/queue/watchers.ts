@@ -35,6 +35,7 @@ import { factoryHome } from "../flow/load.js";
 import type { DiskInput } from "../disk.js";
 import { Watcher, type LabelCorrection, type WatcherStatus } from "./watcher.js";
 import { investigateFinding } from "../monitor/investigate.js";
+import { investigateOpenFaults } from "../product-faults/investigate.js";
 
 /** The monitor waits at most this long for the budget of one repository. */
 const BUDGET_REFRESH_MS = 30_000;
@@ -327,6 +328,18 @@ export class WatcherManager {
       guard: { startedAt: this.o.startedAt, onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) },
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c), changed: (c) => changedFiles(c, selfDir()) } : undefined,
       reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
+      ...(process.env.FACTORY_NO_MONITOR_MODEL ? {} : {
+        productFaults: async (now: Date) => {
+          const n = await investigateOpenFaults(now, {
+            config: this.o.config,
+            names: (t) => collectNames(t, this.o.config()),
+            runsDir: this.o.runsDir,
+            claudeBin: this.o.claudeBin,
+            log: (m) => this.o.log(`[${cfg.id}] ${m}`),
+          });
+          if (n) monitor.act(`${n} product faults investigated`);
+        },
+      }),
     });
     this.monitor = { monitor, key: key!, identity };
     monitor.start();

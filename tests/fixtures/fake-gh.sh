@@ -350,6 +350,15 @@ esac
 case "$1 $2" in
   "api repos/"*"/pulls?state=open"*) printf '%s\n' "${FAKE_GH_OPEN_PULLS:-[]}"; exit 0 ;;
 esac
+# Deployments (src/environments/read.ts): $FAKE_GH_DEPLOYMENTS is JSON {"owner/name": {"<environment>": [{ id, sha, created_at, statuses: [{ state,
+# created_at, environment_url }] }, …newest first]}}. "api repos/R/deployments?environment=E&per_page=N&page=P" answers page P without the
+# statuses; "api repos/R/deployments/<id>/statuses?per_page=N" answers the first N statuses of that deployment, or 404. Unset: no deployments.
+case "$1 $2" in
+  "api repos/"*"/deployments/"[0-9]*"/statuses?"*)
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const m=/^repos\/(.+)\/deployments\/(\d+)\/statuses$/.exec(p);const all=JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[m[1]]||{};let f;for(const l of Object.values(all))for(const d of l)if(String(d.id)===m[2])f=d;if(!f){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify((f.statuses||[]).slice(0,+q.get("per_page")||30)))' "$2"; exit $? ;;
+  "api repos/"*"/deployments?"*)
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const r=p.slice(6,-12);const l=(JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[r]||{})[q.get("environment")]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify(l.slice(i,i+n).map(({statuses,...d})=>d)))' "$2"; exit $? ;;
+esac
 # GitHub Actions (src/ci-watch.ts): "api repos/R/actions/runs?branch=B…" answers from $FAKE_GH_ACTION_RUNS (JSON {"branch": [runs]}), else no runs;
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
 # "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS

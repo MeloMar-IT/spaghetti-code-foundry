@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
-import { noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine } from "./transient-retry.js";
+import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -45,7 +45,9 @@ import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { explainFailure } from "../failure-explain.js";
 import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
-import { releaseProvenanceAfterStep } from "./release-provenance.js";
+import { clearPublishingMarker, releaseProvenanceAfterStep } from "./release-provenance.js";
+import { containerReleaseTransport } from "../containers/release-copy.js";
+import { RELEASE_BUILD_FLOW } from "../release/auto-build.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
@@ -1387,7 +1389,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     if (top && res.ok) {
       const prov = await releaseProvenanceAfterStep({
         flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
-        vars: scope.ctx.vars, container: Boolean(engine.container), delivery: engine.deliverySettings?.() ?? config.delivery,
+        vars: scope.ctx.vars, ...(engine.container ? { container: containerReleaseTransport(engine.container) } : {}), delivery: engine.deliverySettings?.() ?? config.delivery,
         dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
       });
       if (prov.line) engine.log(prov.line);
@@ -1397,13 +1399,19 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const retryKey = scope.prefix + step.id;
     const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     const failureRetries = shellFailureRetries();
+    // only the top level keeps a resume position, so only there a crashed agent step can be tried again safely
+    const agentRetries = top ? agentFailureRetries() : 0;
+    const ownFailurePath = step.on_failure !== undefined || (step.type === "claude" && step.on_no_result !== undefined);
+    const externalEffects = step.type === "claude" && stepRepoOps(step) !== undefined;
     const shellRetryBefore = summary.shellRetry;
     const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together
-    if (!res.ok && shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries })) {
+    if (!res.ok && stepRetryAction({ stepType: step.type, ownFailurePath, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects })) {
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
+    // the statement written into a run container counts as published only now (#1787); a crash before this line is recovered by the next build
+    if (top && rec.ok && res.ok && engine.container && step.id === "build" && summary.flow === RELEASE_BUILD_FLOW) clearPublishingMarker(summary.runDir);
     if (engine.container) collectDeps(engine);
     // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
     if (!scope.prefix && engine.container) {
@@ -1471,7 +1479,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
 
     if (!res.ok) {
-      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries });
+      const again = stepRetryAction({ stepType: step.type, ownFailurePath, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects });
       if (again) {
         // Docker's file sharing stopped (#1572): the retry waits for Docker, not for a set time
         const box = res.dockerSharing ? engine.container : undefined;
@@ -1493,7 +1501,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           continue;
         }
         // a step with a failure path that now fails for another reason was not out of retries: no such line
-      } else if (tries > 0 && step.type === "shell" && ranAndFailed && (step.on_failure === undefined || notRun)) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+      } else if (noRetryLeft({ stepType: step.type, ownFailurePath, notRun, error: res.error, ranAndFailed, tries, crashed: res.crashed, externalEffects })) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
     }
     if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 

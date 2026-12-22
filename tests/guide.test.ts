@@ -120,7 +120,8 @@ describe("flow authoring guide matches the schema", () => {
     for (const b of yamlBlocks(text)) {
       for (const step of parse(b) as { type?: string }[]) if (step.type === type) for (const k of Object.keys(step)) used.add(k);
     }
-    const own = Object.keys(STEP_SCHEMAS[type as keyof typeof STEP_SCHEMAS].shape).filter((k) => !SHARED.includes(k));
+    // `sign` is on the claude schema only to refuse it with a plain message (#1819): the guide shows it on a shell step
+    const own = Object.keys(STEP_SCHEMAS[type as keyof typeof STEP_SCHEMAS].shape).filter((k) => !SHARED.includes(k) && !(type === "claude" && k === "sign"));
     expect(sorted([...used].filter((k) => !SHARED.includes(k)))).toEqual(sorted(own));
   });
 

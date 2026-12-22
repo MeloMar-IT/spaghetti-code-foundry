@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, rmSync, type Stats } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { makeRedactor } from "../credentials/redact.js";
 import { DiffTimeout, SAFE_OPTIONS, type PathsGit } from "../engine/diff.js";
@@ -57,6 +58,66 @@ export function maskedOf(bytes: Buffer): boolean {
 
 const sameFolder = (a: Stats, b: Stats): boolean => a.ino === b.ino && a.dev === b.dev;
 
+interface Located {
+  dir: string;
+  before: Stats;
+  real: string;
+  path: string;
+  named: Stats;
+}
+
+/** The path checks before a result file is opened: the folder is a plain folder inside the results folder, the file is a plain file. */
+function locateResult(resultsDir: string, id: string, name: "stdout" | "exit.json"): Located | { why: string } {
+  const root = realpathSync(resultsDir);
+  const dir = join(resultsDir, id);
+  const before = lstatSync(dir);
+  if (!before.isDirectory()) return { why: "the result folder is not a folder" };
+  const real = realpathSync(dir);
+  if (real !== join(root, id) || !real.startsWith(root + sep)) return { why: "the result folder is outside the results folder" };
+  const path = join(real, name);
+  const named = lstatSync(path);
+  if (!named.isFile()) return { why: "the output file is not a plain file" };
+  return { dir, before, real, path, named };
+}
+
+export interface OpenedResult {
+  fh: FileHandle;
+  size: number;
+  /** Is the result folder still the one that was opened? */
+  same(): boolean;
+}
+
+/** Opens `<resultsDir>/<id>/stdout` for reading with the checks of `readResultFile`. The caller closes `fh`. Never throws. */
+export async function openResultFile(resultsDir: string, id: string, name: "stdout"): Promise<OpenedResult | { why: string }> {
+  let fh: FileHandle | undefined;
+  try {
+    const at = locateResult(resultsDir, id, name);
+    if ("why" in at) return at;
+    const { dir, before, real, path, named } = at;
+    fh = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const st = await fh.stat();
+    if (!st.isFile() || !sameFolder(st, named)) {
+      await fh.close();
+      return { why: "the output file is not a plain file" };
+    }
+    const opened = fh;
+    return {
+      fh: opened,
+      size: st.size,
+      same: () => {
+        try {
+          return sameFolder(before, lstatSync(dir)) && realpathSync(dir) === real;
+        } catch {
+          return false;
+        }
+      },
+    };
+  } catch {
+    await fh?.close().catch(() => undefined);
+    return { why: "the output of the call cannot be read" };
+  }
+}
+
 /**
  * Reads `<resultsDir>/<id>/<name>` (`stdout` or `exit.json`), which the container wrote: the real path of the folder must lie inside
  * the results folder, the folder must be the same before and after, a file that is not a plain file is refused before it is opened
@@ -66,15 +127,9 @@ const sameFolder = (a: Stats, b: Stats): boolean => a.ino === b.ino && a.dev ===
 export function readResultFile(resultsDir: string, id: string, name: "stdout" | "exit.json", max: number, sizeOnly = false): ResultRead {
   let fd: number | undefined;
   try {
-    const root = realpathSync(resultsDir);
-    const dir = join(resultsDir, id);
-    const before = lstatSync(dir);
-    if (!before.isDirectory()) return { ok: false, why: "the result folder is not a folder" };
-    const real = realpathSync(dir);
-    if (real !== join(root, id) || !real.startsWith(root + sep)) return { ok: false, why: "the result folder is outside the results folder" };
-    const path = join(real, name);
-    const named = lstatSync(path);
-    if (!named.isFile()) return { ok: false, why: "the output file is not a plain file" };
+    const at = locateResult(resultsDir, id, name);
+    if ("why" in at) return { ok: false, why: at.why };
+    const { dir, before, real, path, named } = at;
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd);
     if (!st.isFile() || !sameFolder(st, named)) return { ok: false, why: "the output file is not a plain file" };
@@ -107,8 +162,14 @@ interface Command {
   args: readonly string[];
 }
 
-async function inContainer(container: StepContainer, cmd: Command, o: ContainerGitOptions): Promise<GitOutcome> {
-  const out = (over: Partial<GitOutcome>): GitOutcome => ({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, tooLarge: false, ...over });
+/** What one request to the container came to. `use` runs, with the result folder still there, only after a clean exit code. */
+type Called<T> = { kind: "failed"; why: string; stderr?: string } | { kind: "timedOut"; stderr: string } | { kind: "tooLarge" } | { kind: "done"; code: number; stderr: string; value: T };
+
+/**
+ * One request to the container: the abort wiring, the overflow poll on stdout and the removal of the result folder are here.
+ * Never rejects. `use` gets the folder of the results and the id of the request.
+ */
+async function request<T>(container: StepContainer, cmd: Command, env: Record<string, string>, o: ContainerGitOptions, use: (resultsDir: string, id: string, code: number) => Promise<T> | T): Promise<Called<T>> {
   const max = o.maxBytes ?? DEFAULT_MAX_BYTES;
   // a copy without the keeper: a call of ours is never the step that goes on through a restart of the server (#1467)
   const { restart: dropped, ...rest } = container;
@@ -116,7 +177,7 @@ async function inContainer(container: StepContainer, cmd: Command, o: ContainerG
   const box: StepContainer = rest;
   const own = new AbortController();
   const onAbort = (): void => own.abort(o.signal?.reason);
-  if (o.signal?.aborted) return out({ failed: "cancelled" });
+  if (o.signal?.aborted) return { kind: "failed", why: "cancelled" };
   o.signal?.addEventListener("abort", onAbort, { once: true });
   let id: string | undefined;
   let overflow = false;
@@ -124,7 +185,7 @@ async function inContainer(container: StepContainer, cmd: Command, o: ContainerG
   try {
     const run = runProcess(cmd.program, [...cmd.args], {
       cwd: o.cwd,
-      env: { ...o.env, ...FIXED_ENV },
+      env,
       stdin: o.stdin ?? "",
       timeoutMs: o.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       signal: own.signal,
@@ -146,20 +207,13 @@ async function inContainer(container: StepContainer, cmd: Command, o: ContainerG
     const r = await run;
     if (timer) clearInterval(timer);
     timer = undefined;
-    if (!id) return out({ failed: "the call was not made" });
-    if (overflow) return out({ tooLarge: true });
-    if (r.timedOut) return out({ timedOut: true, stderr: r.stderr });
-    if (r.aborted || r.exitCode === null) return out({ failed: o.signal?.aborted ? "cancelled" : "the call did not finish", stderr: r.stderr });
-    const read = readResultFile(box.resultsDir, id, "stdout", max);
-    if (!read.ok) return out({ failed: read.why, stderr: r.stderr });
-    if (read.tooLarge) return out({ tooLarge: true });
-    // the step runner says in exit.json whether it hid a run credential in the stdout; masked bytes are never used as facts
-    const exit = readResultFile(box.resultsDir, id, "exit.json", 4096);
-    if (!exit.ok) return out({ failed: exit.why, stderr: r.stderr });
-    if (maskedOf(exit.bytes)) return out({ failed: "output was masked", stderr: r.stderr });
-    return out({ code: r.exitCode, stdout: read.bytes, stderr: r.stderr });
+    if (!id) return { kind: "failed", why: "the call was not made" };
+    if (overflow) return { kind: "tooLarge" };
+    if (r.timedOut) return { kind: "timedOut", stderr: r.stderr };
+    if (r.aborted || r.exitCode === null) return { kind: "failed", why: o.signal?.aborted ? "cancelled" : "the call did not finish", stderr: r.stderr };
+    return { kind: "done", code: r.exitCode, stderr: r.stderr, value: await use(box.resultsDir, id, r.exitCode) };
   } catch (e) {
-    return out({ failed: e instanceof Error ? e.message : String(e) });
+    return { kind: "failed", why: e instanceof Error ? e.message : String(e) };
   } finally {
     if (timer) clearInterval(timer);
     o.signal?.removeEventListener("abort", onAbort);
@@ -170,6 +224,67 @@ async function inContainer(container: StepContainer, cmd: Command, o: ContainerG
         // the run's folder goes with the run
       }
     }
+  }
+}
+
+/** The step runner says in exit.json whether it hid a run credential in the stdout; masked bytes are never used as facts. */
+function exitProblem(resultsDir: string, id: string): string | undefined {
+  const exit = readResultFile(resultsDir, id, "exit.json", 4096);
+  if (!exit.ok) return exit.why;
+  return maskedOf(exit.bytes) ? "output was masked" : undefined;
+}
+
+type StdoutRead = { failed: string } | { tooLarge: true } | { bytes: Buffer };
+
+async function inContainer(container: StepContainer, cmd: Command, o: ContainerGitOptions): Promise<GitOutcome> {
+  const out = (over: Partial<GitOutcome>): GitOutcome => ({ code: null, stdout: Buffer.alloc(0), stderr: "", timedOut: false, tooLarge: false, ...over });
+  const max = o.maxBytes ?? DEFAULT_MAX_BYTES;
+  const c = await request<StdoutRead>(container, cmd, { ...o.env, ...FIXED_ENV }, o, (resultsDir, id) => {
+    const read = readResultFile(resultsDir, id, "stdout", max);
+    if (!read.ok) return { failed: read.why };
+    if (read.tooLarge) return { tooLarge: true };
+    const bad = exitProblem(resultsDir, id);
+    return bad === undefined ? { bytes: read.bytes } : { failed: bad };
+  });
+  switch (c.kind) {
+    case "failed":
+      return out({ failed: c.why, ...(c.stderr === undefined ? {} : { stderr: c.stderr }) });
+    case "timedOut":
+      return out({ timedOut: true, stderr: c.stderr });
+    case "tooLarge":
+      return out({ tooLarge: true });
+    case "done":
+      if ("failed" in c.value) return out({ failed: c.value.failed, stderr: c.stderr });
+      if ("tooLarge" in c.value) return out({ tooLarge: true });
+      return out({ code: c.code, stdout: c.value.bytes, stderr: c.stderr });
+  }
+}
+
+/**
+ * Runs a program in the container and lets `use` read its raw stdout (see `openResultFile`) while the result folder still exists
+ * (#1787). `use` runs only after an exit code, no overflow past `maxBytes`, no timeout, no abort, and an exit.json that is
+ * readable and not masked. Never rejects: a problem is `{ ok: false }` with a short reason.
+ */
+export async function containerOutput<T>(
+  container: StepContainer,
+  program: string,
+  args: readonly string[],
+  o: ContainerGitOptions & { maxBytes: number },
+  use: (resultsDir: string, id: string, code: number) => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false; why: string }> {
+  const c = await request<{ value: T } | { failed: string }>(container, { program, args }, { ...o.env }, o, async (resultsDir, id, code) => {
+    const bad = exitProblem(resultsDir, id);
+    return bad === undefined ? { value: await use(resultsDir, id, code) } : { failed: bad };
+  });
+  switch (c.kind) {
+    case "failed":
+      return { ok: false, why: c.why };
+    case "timedOut":
+      return { ok: false, why: "the call timed out" };
+    case "tooLarge":
+      return { ok: false, why: "the output of the call is too large" };
+    case "done":
+      return "failed" in c.value ? { ok: false, why: c.value.failed } : { ok: true, value: c.value.value };
   }
 }
 
