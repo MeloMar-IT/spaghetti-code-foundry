@@ -202,7 +202,7 @@ export function readConfiguredSigningKey(signingKeyPath: string, dataDir: string
 export type SigningKeyState = { kind: "none" } | { kind: "unusable"; fault: "keyPlace" | "key" } | { kind: "key"; key: KeyObject };
 
 /** What the delivery settings say about the signing key: none set, set but not usable, or the key. */
-export function deliverySigningKey(delivery: Config["delivery"], dataDir: string): SigningKeyState {
+export function deliverySigningKey(delivery: Pick<Config["delivery"], "signing_key_path">, dataDir: string): SigningKeyState {
   const path = delivery.signing_key_path;
   if (path === undefined) return { kind: "none" };
   try {

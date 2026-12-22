@@ -74,6 +74,7 @@ export type ReferenceCheck = (names: string[]) => string | undefined;
 /** A sentence (starting with the option's name) when a watcher with these options needs GitHub, so a local repository cannot have it. */
 export function localWatcherProblem(o: { source: string; release_build?: boolean; pause_while_pr_open?: string }): string | undefined {
   if (o.source === "pr-feedback") return "source: a local project has no pull requests, so it cannot have a watcher for review comments";
+  if (o.source === "pr-review") return "source: a local project has no pull requests, so it cannot have a watcher that reviews them";
   if (o.source === "ci-failures") return "source: a local project has no GitHub CI, so it cannot have a watcher for CI failures";
   if (o.release_build) return "release_build: a local project has no GitHub releases, so it cannot build release files";
   if (o.pause_while_pr_open) return "pause_while_pr_open: a local project has no pull requests";

@@ -7,7 +7,7 @@ import type { Config, WatcherConfig } from "../config.js";
 import { selfBuild, selfContains, selfDir } from "../engine/guards.js";
 import { changedFiles } from "../monitor/attempts.js";
 import { flowDir, parseFlow } from "../flow/load.js";
-import { readRateLimit, type RateReading } from "../github.js";
+import { readRateLimit, withGhEnv, type RateReading } from "../github.js";
 import { dropIssueStates, storedIssueRepos } from "../issue-states.js";
 import { dropIssueList, storedIssueListRepos } from "./issue-list.js";
 import { signInWith, withRepoSignIn } from "../monitor/builtin.js";
@@ -35,6 +35,8 @@ import { factoryHome } from "../flow/load.js";
 import type { DiskInput } from "../disk.js";
 import { Watcher, type LabelCorrection, type WatcherStatus } from "./watcher.js";
 import { investigateFinding } from "../monitor/investigate.js";
+import { investigateOpenFaults } from "../product-faults/investigate.js";
+import { fileFaultStories } from "../product-faults/stories.js";
 
 /** The monitor waits at most this long for the budget of one repository. */
 const BUDGET_REFRESH_MS = 30_000;
@@ -327,6 +329,38 @@ export class WatcherManager {
       guard: { startedAt: this.o.startedAt, onLogError: (m) => this.o.log(`[${cfg.id}] ${m}`) },
       self: this.self ? { repo: this.self.repo, contains: (c) => selfContains(c), changed: (c) => changedFiles(c, selfDir()) } : undefined,
       reporter: identity ? withRepoSignIn(reporter, identity, (m) => this.o.log(`[${cfg.id}] ${m}`)) : reporter,
+      ...(process.env.FACTORY_NO_MONITOR_MODEL ? {} : {
+        productFaults: async (now: Date, left: number) => {
+          const n = await investigateOpenFaults(now, {
+            config: this.o.config,
+            names: (t) => collectNames(t, this.o.config()),
+            runsDir: this.o.runsDir,
+            claudeBin: this.o.claudeBin,
+            log: (m) => this.o.log(`[${cfg.id}] ${m}`),
+          });
+          if (n) monitor.act(`${n} product faults investigated`);
+          // Stories of the faults judged a bug (#1804): the guard, the limits and the autonomy level apply, and are asked again before each create.
+          // The calls are the ones of this check that the Reporter has not spent (one budget for the whole check).
+          let calls = left;
+          const r = await fileFaultStories(now, {
+            config: this.o.config,
+            names: (t) => collectNames(t, this.o.config()),
+            guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
+            policy: (t) => this.gapPolicy(t),
+            signIn: async (t, fn) => {
+              const w = this.o.config().watchers.find((x) => x.enabled && x.source === "issues" && x.github_repo.toLowerCase() === t.toLowerCase());
+              const id = w ? this.identityOf(w) : undefined;
+              return id ? withGhEnv(await id.prepare(), fn) : fn();
+            },
+            act: (m) => monitor.act(m),
+            log: (m) => this.o.log(`[${cfg.id}] ${m}`),
+            record: (e, at) => writeLog(e, { ...(at ? { now: at } : {}), onError: (m) => this.o.log(`[${cfg.id}] ${m}`) }),
+            budget: { left: () => Math.max(0, calls), spend: (c) => { calls -= c; } },
+            guardOptions: { patterns: this.o.config().help.sensitive_patterns ?? [] },
+          });
+          if (r.made) monitor.act(`${r.made} bug stories made for product faults`);
+        },
+      }),
     });
     this.monitor = { monitor, key: key!, identity };
     monitor.start();

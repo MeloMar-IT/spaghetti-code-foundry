@@ -197,6 +197,35 @@ another platform needs one store and nothing else in the server calls `gh` for r
   self-update, the skill catalogue and two permission checks in `src/turn-actions.ts` still call `gh`
   directly. Self-update and move-to-github belong to github.com and may stay.
 
+### Store contract and fake platform (#1728)
+
+Every `StoryStore` adapter is held to one behaviour by a shared contract suite, and tests run it
+without real services.
+
+- **The fake.** `FakeStore` (`tests/fixtures/fake-store.ts`, built on `FakePlatform` in
+  `tests/fixtures/fake-platform.ts`) is an in-memory store with issues, comments, labels, change
+  requests, checks, releases, tags and CI runs. `openChangeWith` records a change only after its runner
+  succeeds, so a runner that rejects leaves nothing behind. Its `sync()` lists and views change requests
+  with its own field list and rejects an unknown JSON field, as `gh` does.
+- **The suite.** `describeStoreContract(name, makeStore, { texts? })` (`tests/store-contract.ts`) runs the
+  story cases of `tests/story-store-contract.ts`, then the cases for states and labels, the status
+  comment and its two markers, `findChange`, `changeState` and `branchMerged` (also with a commit id as
+  the head), the not-found errors and the not-supported errors. `texts: false` skips the cases that need
+  the text steps. Each test gets a fresh subject from `makeStore`.
+- **A subject.** `makeStore` returns a `StoreSubject`: the `store`, the `login` its comments are written
+  under, and what the adapter can do. Give `branches` (a `BranchSeed` that makes branches and fast-forwards
+  them) when the store has change requests. Otherwise give `noChanges`, the exact error text every
+  change-request call must reject with. Give `noPlatform` when the store has no CI, commits, tags or
+  releases. A subject with neither `branches` nor `noChanges` fails with "give branches or noChanges".
+- **The adapters.** `tests/fake-store.test.ts` runs the suite on `FakeStore` and adds its own cases for
+  checks, CI, releases, tags, change requests and `sync`. `tests/github-store-contract.test.ts` runs it on
+  `GitHubStore` with the fake `gh`; the fake answers the contract only with `FAKE_GH_CONTRACT=1`, so the
+  other `gh` tests keep their answers. Branches come from a bare git repository. `tests/local-store.test.ts`
+  runs it on `LocalStore`. Its error texts are written out in full, so a changed text in `src/` fails.
+- **A new adapter.** Add a test file that calls `describeStoreContract` with a `makeStore` for the new
+  adapter, and fake its platform calls the way `tests/fixtures/fake-gh.sh` does. Each run should take a
+  few seconds; a longer file is split or moved to unit tests.
+
 ### The public package (#780)
 
 The package `@melomar-it/scf-core` has one public entry, `src/index.ts`, and `package.json`
@@ -796,6 +825,14 @@ API). Its network is therefore not Docker's default.
   target the flow can use (`modelHosts`, worked out from the environment the agent step gets, so an AI account's
   cleared endpoint overrides count), and the workspace's own `hosts`. The list is capped at 64 entries; when it is cut,
   the model hosts are kept and the workspace's hosts are dropped first.
+- **Connector hosts (#1743).** After the list above, `withConnectorHosts` in `src/containers/connector-hosts.ts` adds the
+  `hosts` of the connectors the run's steps are granted (`flowConnectors`, from `resolveStepConnectors`, so a connector
+  counts only with a granted tool). It runs in three passes, so the order of connectors does not matter: each connector's
+  entries are checked (a wildcard, a private or loopback literal, or an invalid entry is a gap for that connector), the
+  accepted entries are added, and an http connector's address must be covered by an entry. A gap is reported with its
+  reason and the connector is not listed; the rest of its hosts still count. The list is written to
+  `container/proxy-hosts.json` (`src/containers/proxy-hosts.ts`) before the proxy is made, and a later start against a running
+  proxy with another list is refused (`sameHostList`). The file is not mounted into the run container.
 - **Start order** (`start` in `src/containers/service.ts`): ensure the egress network; ensure the run network and
   check it with `checkNetworkInspect` (`internal`, `bridge`, this install, this run, `inhibit_ipv4`); create the proxy,
   connect it to the egress network and start it; wait up to `PROXY_READY_MS` (10 s, polled every `PROXY_POLL_MS`)
@@ -2273,7 +2310,7 @@ the evidence and nothing depends on it.
     creation tokens from the `usage` of each assistant message). Claude steps only; Codex has none.
   - **Retries.** Tool times and context size are kept over all tries of an agent step, so a retry never hides an
     earlier, slower call or larger context.
-- **Outcomes (#617, part 1 of 4 of #157).** `src/outcomes.ts` holds `OUTCOME_DEFINITIONS`, the ten outcome measures, and
+- **Outcomes (#617, part 1 of 4 of #157).** `src/outcomes.ts` holds `OUTCOME_DEFINITIONS`, the twelve outcome measures, and
   `computeOutcomes(runs, facts, window)`, which is pure and never throws (on an error or a bad window every measure is
   `null`). `src/outcome-facts.ts` turns one run's events into small facts (`outcomeFactsOf`, pure). `OutcomeFactsCache`
   reads `evidence.jsonl` for them. Each definition has a decision sentence and the detector or setting it informs.
@@ -2737,6 +2774,7 @@ say "nothing — it continues by itself" when that is true; use one vocabulary
 - **Blocking** an account signs it out at once, optionally stopping its work.
 - An audit log records sign-ins, account changes and what signed-in people do in the web interface. Lines older than `audit.retention_days` (default 180) are removed by the server, in a chunked scan under `auth.lock`.
 - **Release pull request sign-in (#1688).** `releaseSignInAccess()` (`src/engine/release-sign-in.ts`) gives only `release_pr` of the shipped `release-daily` the run owner's stored token, named by the variable `release_pr_sign_in`. It returns a token access or a refusal with a plain reason, never the App's token, and it is tier 3 in `setting-tiers.ts`. `execute.ts` skips the App's place wait for that step and reports GitHub's refusal with its own message. The release shell step (generated by `scripts/build-flows.mjs`, `RELEASE_PR_AUTHOR` and `RELEASE_PR_TAKE_OVER`) reads the token's login with `tools/story login` and the author of an open pull request with `pr-list` (the author is now in its output). A pull request by a bot is closed with `pr-close` and replaced; one by another person stops the step. A create that fails briefly counts a pull request it finds only when the token's account made it. Tests: `tests/release-sign-in*.test.ts`, `tests/release-pr-account.test.ts`; the fake `gh` records authors and closes pull requests.
+- **Second factor (#1704).** `src/auth/second-factors.ts` holds the TOTP code (RFC 6238 and RFC 4648 base32, `node:crypto` only: HMAC, `randomBytes`, `timingSafeEqual`) and the store `second-factors.json` (mode 0600, catalogued as secret): one entry per account with the key, the last used time step (`lastStep`, the replay guard) and the hashed recovery codes, plus the `required` flag. Sign-in is two steps. The password step checks the password; for an account with a factor, or with `required` set, it answers `secondFactor: "code"` or `"enroll"` with a challenge (`SignInChallenges`, in memory, 5 minutes, at most 1000, no durable state). The password counters are not cleared at that step. The second step (`POST /api/session/second-factor`) takes the same locks and checks the code under `auth.lock`. Every change follows one order: check the account under the lock (its hash is the one the password step verified), write the audit line, write the state, then send the answer. A turn-off is one locked operation, so a read of `required` and the change cannot interleave. For a sign-in the order is: save the session, use the code up, then send the cookie. If the code cannot be used up (a failed write, or the code was used already), the new session is revoked and no cookie is sent. Once the code is used up, the cookie is the only step left, so the sign-in stands even if the lock cannot be released; that failure is logged. Wrong codes use the password throttles (`accounts` with lock, `clients` without). Limit: a stop between the two steps loses the challenge, and the user types the password again.
 
 ---
 

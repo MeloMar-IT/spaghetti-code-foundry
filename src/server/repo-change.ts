@@ -12,6 +12,7 @@ import { labelNames } from "../queue/watcher.js";
 import { branchRefusal, proposedChange, type ProposedChange } from "../queue/owner-change.js";
 import { isLocalRepoName, storeFor } from "../stories/store.js";
 import { composeComment } from "../turn-actions.js";
+import { approvalRefusal, storyStarter } from "./four-eyes.js";
 import { ActionRefused } from "./help-actions.js";
 import { questionHold, readQuestion } from "./help-story-answer.js";
 import type { ApiContext } from "./server.js";
@@ -107,11 +108,18 @@ async function openQuestion(r: ChangeRequest, cfg: WatcherConfig) {
   return question;
 }
 
+/** Four-eyes (#1703): running a change is an approval. 403 before anything is cloned, committed or pushed. */
+function fourEyes(ctx: ApiContext, user: Pick<User, "id" | "kind">, cfg: WatcherConfig, issue: number): void {
+  const why = approvalRefusal(ctx.config(), user, storyStarter(ctx, cfg, questionHold(ctx, cfg, issue)?.runId));
+  if (why) throw new ActionRefused("not-allowed", 403, `${why} Run the commands yourself, then answer.`);
+}
+
 async function plan(r: ChangeRequest): Promise<Planned> {
   const { ctx, about } = r;
   const { user, cfg } = r.check();
   if (isLocalRepoName(about.repo)) throw no("This project is on this computer: run the commands in its folder.");
   if (!mayPush(cfg, user)) throw no(NOT_YOURS, 403);
+  fourEyes(ctx, user, cfg, about.issue);
   const question = await openQuestion(r, cfg);
   const change = proposedChange(question.body);
   if (!change) throw no("the question does not name commands to run");
@@ -182,6 +190,7 @@ export async function runChange(r: ChangeRequest & { shown: string; approve: (vi
       // again: the clone took a while
       const { user, cfg } = r.check();
       if (!mayPush(cfg, user)) throw no(NOT_YOURS, 403);
+      fourEyes(ctx, user, cfg, issue);
       if ((await openQuestion(r, cfg)).digest !== p.question) throw stale();
       const run = p.runId ? ctx.scheduler.get(p.runId) : undefined;
       checkAutonomy(repo, run?.flow ?? "issue-gitflow", { ...cfg.vars, ...run?.vars });

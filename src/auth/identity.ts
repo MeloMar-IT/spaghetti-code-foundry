@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
+import { GroupNameSchema, MAX_GROUPS } from "./group-roles.js";
 
 /**
  * The identity provider (#833): the slot for the one plugin that says who is signing in, and the strict check of its answer.
- * It knows nothing about HTTP or files. It imports only zod and workspaces/list.ts, so plugins/load.ts can use it without
+ * It knows nothing about HTTP or files. It imports only zod, workspaces/list.ts and group-roles.ts (which imports only those), so plugins/load.ts can use it without
  * an import cycle. Nothing the provider says (an error, an answer) is ever passed on as text: only the fixed reasons below.
  */
 
@@ -22,13 +23,15 @@ export interface IdentityAnswer {
   name: string;
   roles: ("admin" | "user")[];
   workspace?: string;
+  /** The groups of the person (#1705), at most 200. They decide the access when `identity.group_roles` has rows. */
+  groups?: string[];
 }
 /** What a plugin gives `api.identityProvider`. `resolve` may be synchronous or return a promise. */
 export interface IdentityProvider {
   resolve(request: Readonly<IdentityRequest>, signal: AbortSignal): IdentityAnswer | null | PromiseLike<IdentityAnswer | null>;
 }
 export type Resolution =
-  | { kind: "user"; id: string; name: string; role: "admin" | "user"; workspace?: string }
+  | { kind: "user"; id: string; name: string; role: "admin" | "user"; workspace?: string; groups?: string[] }
   | { kind: "none" }
   | { kind: "error" };
 
@@ -37,6 +40,7 @@ export const REASON_TIMEOUT = "identityProvider resolve() did not answer within 
 export const REASON_BAD = "identityProvider resolve() gave an answer that is not valid; nobody is signed in";
 export const REASON_BUSY = "identityProvider resolve() has 8 calls waiting; nobody is signed in";
 export const REASON_TAKEN = "identityProvider resolve() named a local account; nobody is signed in";
+export const REASON_GROUPS = "identityProvider groups give more than 20 roles; nobody is signed in";
 
 interface Supplier {
   owner: string;
@@ -91,6 +95,11 @@ const AnswerSchema = z
       .max(2)
       .refine((l) => new Set(l).size === l.length),
     workspace: z.string().regex(WORKSPACE_ID_RE).optional(),
+    groups: z
+      .array(GroupNameSchema)
+      .max(MAX_GROUPS)
+      .refine((l) => new Set(l).size === l.length)
+      .optional(),
   })
   .strict();
 
@@ -107,6 +116,7 @@ export function readIdentityAnswer(value: unknown): Resolution {
       name: a.name,
       role: a.roles.includes("admin") ? "admin" : "user",
       ...(a.workspace !== undefined ? { workspace: a.workspace } : {}),
+      ...(a.groups !== undefined ? { groups: a.groups } : {}),
     };
   } catch {
     return { kind: "error" };

@@ -235,6 +235,14 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the failed step and its log.", "Run the failing tests on the newest commit of the branch."],
     where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the code or tests that fail on the branch"],
   },
+  "red-fix-waiting": {
+    title: "The fix story of a red branch waits for a person",
+    happened: "A develop or main branch of a watched repository is red, and the newest run of the story that should fix it waits for a person. The evidence names the story, the step and how long it has waited.",
+    effect: "The branch stays red until someone answers, and the stories of the repository wait or fail meanwhile. After an hour the Foundry records an incident.",
+    expected: "A fix story that waits for a person is noticed at once and answered, so the branch is green within the hour.",
+    reproduce: ["Open the fix story named on the Problems page and its newest run.", "Read the step it waits on in Your turn.", "Answer it, or fix the failing tests by hand."],
+    where: ["`src/red-base.ts` and `src/ci-watch.ts` (the stories that fix a red branch)", "the flow step that waits for approval"],
+  },
   "bot-prs": {
     title: "Pull requests of dependency-update bots are open",
     happened: "Dependency-update bots have open pull requests on a watched repository whose Bot pull requests setting is Ask.",
@@ -358,15 +366,15 @@ const TEMPLATES: Record<string, Template> = {
     happened: "An agent of the Foundry was refused a tool in a repository, and the monitor saw it as a problem.",
     effect: "The steps may miss a tool they need and work around it, or fail; or their prompt asks for a tool they should not use.",
     expected: "A step has the tools it needs in `allowed_tools`, and its prompt does not ask for tools it may not use.",
-    reproduce: ["Open the Problems page and read which tool was refused, and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
-    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
+    reproduce: ["Open the Problems page and read which tool and which commands were refused (for `Bash` the evidence lists them, most refused first), and in which repository.", "Open the newest runs of that repository and look for the refused calls in the step logs.", "Run the same step again: the tool is refused again."],
+    where: ["the `allowed_tools` of the step, or the defaults of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "the prompt of the step", "`src/agents/shell-note.ts` (the note that tells a session which shell commands it may run)", "`src/monitor/slo-detectors.ts` (the `repeated-tool-denial` detector)"],
   },
   "abnormal-output": {
     title: "A step writes far more output than usual, visit after visit",
     happened: "At least 2 visits of a step in one repository wrote more output tokens than the monitor's limit: more than the factor times the usual (median) output of that flow and step on the same model and effort, and more than the least tokens.",
     effect: "The step uses more tokens and time than it should; it may loop or have a task that is too wide.",
     expected: "The output of the step's visits stays below the monitor's limit.",
-    reproduce: ["Open the Problems page and read the step, the flow, the largest and the median tokens.", "Open the newest runs of that flow and read the transcript of the step's largest visits.", "Look for a loop, or a task or prompt that is too wide."],
+    reproduce: ["Open the Problems page and read the step, the flow, the largest and the median tokens, and, when shown, the turns and the tokens per model turn.", "Open the newest runs of that flow and read the transcript of the step's largest visits.", "Look for a loop, or a task or prompt that is too wide."],
     where: ["the step's prompt in the definition of its flow (for a built-in flow: `scripts/build-flows.mjs`)", "`src/monitor/slo-detectors.ts` (the `abnormal-output` detector)", "`src/monitor/slo-input.ts` (how the output tokens of a visit are read)"],
   },
 };

@@ -99,6 +99,33 @@ describe("data-field and data-section markers", () => {
   });
 });
 
+describe("GitHub Copilot in the agent selects (#1695)", () => {
+  const stepCtx = { onChange: () => {}, rerender: () => {}, vars: [], earlier: [], priorClaude: [] };
+  const agentSelect = (nodes: FakeElement[]) => nodes.flatMap((n) => [n, ...n.querySelectorAll("[data-field]")]).find((e) => e.getAttribute("data-field") === "agent")!;
+  const option = (select: FakeElement) => select.all("option").find((o) => o.value === "copilot");
+
+  it("the step's Agent select offers it, and the model hint names it", () => {
+    const step: any = { id: "a", type: "claude", prompt: "p" };
+    const flow = { name: "t", steps: [step] };
+    const select = agentSelect(types.stepBody(flow, step, 0, stepCtx));
+    expect(option(select)?.textContent).toBe("GitHub Copilot");
+    select.value = "copilot";
+    select.fire("change", { target: select });
+    expect(step.agent).toBe("copilot");
+    const main: FakeElement[] = types.stepMain(flow, step, 0, stepCtx);
+    expect(main.map((n) => n.textContent).join("|")).toContain("copilot");
+  });
+
+  it("the flow defaults offer it", async () => {
+    const editor: any = await import("../ui/editor.js" as string);
+    const ctx = { onChange: () => {}, rerender: () => {}, onSelect: () => {} };
+    const tree: FakeElement = editor.renderEditor({ name: "t", steps: [{ id: "a", type: "shell", run: "x" }] }, ctx);
+    const defaults = tree.querySelectorAll("[data-section]").find((e) => e.getAttribute("data-section") === "defaults")!;
+    const select = defaults.all("select").find((s) => s.getAttribute("data-field") === "agent")!;
+    expect(option(select)?.textContent).toBe("GitHub Copilot");
+  });
+});
+
 describe("stepMain and stepGroups", () => {
   const ctx = { onChange: () => {}, rerender: () => {}, vars: [], earlier: [] };
   const mk = (step: any) => ({ name: "t", steps: [step, { id: "z", type: "shell", run: "x" }, { id: "y", type: "claude", prompt: "p" }] });

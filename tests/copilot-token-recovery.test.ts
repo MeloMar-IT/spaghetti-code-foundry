@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type CopilotPendingOutcome } from "../src/auth/copilot-token.js";
 import { startCopilotTokenRecovery } from "../src/auth/copilot-token-recovery.js";
-import { copilotTokenPendingPath, pendingRef } from "../src/auth/copilot-token-pending.js";
+import { copilotPurgeKeeperLocked, copilotTokenPendingPath, pendingRef } from "../src/auth/copilot-token-pending.js";
+import { auditSweeper, purgeAudit } from "../src/auth/audit.js";
+import { withAuthLock } from "../src/auth/store.js";
 
 let dir: string;
 let home: string;
@@ -37,10 +39,18 @@ const auditFile = () => join(home, "audit.jsonl");
 const auditLines = () => (existsSync(auditFile()) ? readFileSync(auditFile(), "utf8").split("\n").filter(Boolean) : []);
 const lockDir = () => join(home, "auth.lock");
 
-function plant(id = randomUUID()): string {
-  writeFileSync(copilotTokenPendingPath(), JSON.stringify({ version: 1, id, action: "copilot-token-set", by: "cli", time: new Date().toISOString() }));
+function plant(id = randomUUID(), time = new Date().toISOString()): string {
+  writeFileSync(copilotTokenPendingPath(), JSON.stringify({ version: 1, id, action: "copilot-token-set", by: "cli", time }));
   return pendingRef(id);
 }
+const DAY = 86_400_000;
+const daysAgo = (n: number) => new Date(Date.now() - n * DAY).toISOString();
+const copilotLine = (time: string, id: string, result: "ok" | "failed" = "ok", action = "copilot-token-set") =>
+  JSON.stringify({ time, by: "cli", action, result, target: "copilot", detail: pendingRef(id) });
+const otherLine = (time: string) => JSON.stringify({ time, by: "cli", action: "run-start", result: "ok", target: "run-1" });
+const seedAudit = (lines: string[]) => writeFileSync(auditFile(), lines.map((l) => `${l}\n`).join(""));
+const FIRST = "11111111-1111-4111-8111-111111111111";
+const SECOND = "11111111-2222-4222-8222-222222222222";
 /** A lock of another live process (the parent of this one). */
 function holdLock(): void {
   mkdirSync(lockDir());
@@ -197,5 +207,71 @@ describe("copilot token recovery", () => {
     expect(auditLines()).toHaveLength(1);
     expect(auditLines()[0]).toContain(ref);
     expect(r.log).toContain("audit: the outcome of an unfinished Copilot token change was written");
+  });
+});
+
+describe("audit clean-up while a record is pending (#1699)", () => {
+  const keep = { keepLocked: copilotPurgeKeeperLocked };
+
+  it("the rule needs the lock", () => {
+    expect(() => copilotPurgeKeeperLocked()).toThrow();
+  });
+
+  it("keeps nothing without a record", () => {
+    seedAudit([copilotLine(daysAgo(10), FIRST), otherLine(daysAgo(10))]);
+    expect(purgeAudit(1, keep)).toBe(2);
+  });
+
+  it("keeps the lines of the record, both results, and nothing else", () => {
+    plant(FIRST, daysAgo(10));
+    const ok = copilotLine(daysAgo(10), FIRST);
+    const failed = copilotLine(daysAgo(9), FIRST, "failed", "copilot-token-clear");
+    seedAudit([ok, copilotLine(daysAgo(10), SECOND), otherLine(daysAgo(10)), failed]);
+    expect(purgeAudit(1, keep)).toBe(2);
+    expect(auditLines()).toEqual([ok, failed]);
+  });
+
+  it("keeps every old Copilot line when the record is broken", () => {
+    writeFileSync(copilotTokenPendingPath(), "{ not json");
+    const a = copilotLine(daysAgo(10), FIRST);
+    const b = copilotLine(daysAgo(10), SECOND, "failed", "copilot-token-clear");
+    seedAudit([a, otherLine(daysAgo(10)), b]);
+    expect(purgeAudit(1, keep)).toBe(1);
+    expect(auditLines()).toEqual([a, b]);
+    expect(readFileSync(copilotTokenPendingPath(), "utf8")).toBe("{ not json");
+  });
+
+  function scenario(withRule: boolean) {
+    fakeTimers();
+    const ref = plant(FIRST, daysAgo(10));
+    const ok = copilotLine(daysAgo(10), FIRST);
+    seedAudit([ok, otherLine(daysAgo(10))]);
+    holdLock();
+    const r = start({ retryMs: [10], everyMs: 100, waitMs: 0 });
+    expect(r.outcomes).toEqual(["locked"]);
+    releaseLock();
+    auditSweeper(() => 1, undefined, withRule ? copilotPurgeKeeperLocked : undefined)();
+    vi.advanceTimersByTime(10);
+    return { r, ok, ref };
+  }
+
+  it("recovery finds the line the clean-up kept and writes no failed line", () => {
+    const { r, ok } = scenario(true);
+    expect(r.outcomes.at(-1)).toBe("done");
+    expect(auditLines()).toEqual([ok]);
+    expect(readFileSync(auditFile(), "utf8")).not.toContain('"result":"failed"');
+    expect(existsSync(copilotTokenPendingPath())).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(purgeAudit(1, keep)).toBe(1);
+  });
+
+  it("without the rule the clean-up loses the line (guard)", () => {
+    const { r } = scenario(false);
+    expect(r.outcomes.at(-1)).toBe("written");
+    expect(readFileSync(auditFile(), "utf8")).toContain('"result":"failed"');
+  });
+
+  it("the rule is a function under the lock", () => {
+    expect(typeof withAuthLock(() => copilotPurgeKeeperLocked())).toBe("function");
   });
 });

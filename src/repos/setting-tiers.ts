@@ -55,13 +55,15 @@ const rules: Record<string, TierRule> = {
   release_build: t3("builds release files"),
   reference_repos: t3("gives the agent access to other repositories"),
   reference_private_ok: t3("gives the agent access to private repositories"),
+  connectors: t3("gives the agent access to company systems"),
   enabled: t2("turns the watcher on or off"),
   label: t2("which issues the watcher picks"),
   every: t2("how often the watcher checks"),
   priority_labels: t2("the order of the work"),
   task: t2("the task text of a schedule watcher"),
   branch: t2("the branch of a schedule watcher"),
-  exclude_labels: t2("which issues are skipped"),
+  exclude_labels: t2("which issues or pull requests are skipped"),
+  max_reviews_per_day: t2("how many pull requests a pr-review watcher reviews a day (a spending limit)"),
   status_labels: t2("the labels the watcher sets"),
   wait_for_dependencies: t2("whether a story waits for its dependencies"),
   dependency_done_labels: t2("when a dependency counts as done"),
@@ -88,7 +90,7 @@ const tier1Vars: Record<string, [string, (v: unknown) => boolean]> = {
 for (const [name, [why, safe]] of Object.entries(tier1Vars)) rules[`vars.${name}`] = t1(why, safe);
 
 for (const name of [
-  "test_cmd", "quick_test_cmd", "static_check_cmd", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
+  "test_cmd", "quick_test_cmd", "static_check_cmd", "scan_cmds", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
 ]) rules[`vars.${name}`] = t3(COMMAND);
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
 for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate"]) rules[`vars.${name}`] = t3(GATE);

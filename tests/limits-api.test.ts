@@ -142,9 +142,9 @@ describe("limits API", () => {
     expect(r.text).toContain("limits-change");
   });
 
-  it("keeps the account view at eleven keys", async () => {
+  it("keeps the account view at twelve keys (the twelfth is secondFactor, #1704)", async () => {
     const r = await call(admin, "GET", "/api/users");
-    for (const u of r.json()) expect(Object.keys(u)).toHaveLength(11);
+    for (const u of r.json()) expect(Object.keys(u)).toHaveLength(12);
   });
 
   it("a broken limits.json gives a plain 500 and the account list still works", async () => {

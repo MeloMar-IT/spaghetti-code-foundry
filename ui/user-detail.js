@@ -13,7 +13,7 @@ export const NO_ACCOUNT = "This account does not exist.";
 // The buttons of an account in three groups. Every kind of `actionsFor` is in exactly one of them.
 const GROUPS = [
   { id: "routine", label: "Actions", kinds: ["edit", "limits", "app", "link", "view"] },
-  { id: "security", label: "Security", kinds: ["reset", "unlock", "block", "unblock"] },
+  { id: "security", label: "Security", kinds: ["reset", "second-factor", "unlock", "block", "unblock"] },
   { id: "danger", label: "Danger", kinds: ["delete"] },
 ];
 
@@ -109,6 +109,7 @@ export async function renderUserDetail(main, id, { me = "", page = browserPage, 
     if (answer && kind === "block") next = { text: cancelledText(u.name, cancelledTotal(answer.cancelled)) };
     else if (answer && (kind === "edit" || kind === "limits" || kind === "app")) toast("Saved");
     else if (answer && kind === "unlock") toast(`${u.name} is unlocked`);
+    else if (answer && kind === "second-factor") toast(`The second factor of ${u.name} is reset`);
     else if (answer && kind === "unblock") toast(`${u.name} is unblocked`);
     else if (answer && kind === "delete") {
       toast(`${u.name} was deleted`);

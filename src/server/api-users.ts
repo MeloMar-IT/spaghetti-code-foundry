@@ -11,6 +11,7 @@ import {
 import { KeyError } from "../credentials/keychain.js";
 import { removeRunPictureCopies } from "../engine/workspace.js";
 import { architectRunsOf, cancelReads, pictureWorkdirsOf } from "../refinement/architect.js";
+import { resetSecondFactor, secondFactorUsers, setSecondFactorRequired } from "../auth/second-factors.js";
 import { cancelAccountNow } from "./account-work.js";
 import { throttlesOf } from "./api-auth.js";
 import { OLD_KEY_LEFT } from "./api-credentials.js";
@@ -34,7 +35,7 @@ export function lookupHttpError(e: LookupError): HttpError {
   return e.code === "ambiguous" ? new HttpError(409, e.message, undefined, { ids: e.ids }) : new HttpError(404, e.message);
 }
 
-const PERSON_ROUTES = new Set(["limits", "block", "unblock", "unlock", "app-repos", "link", "reset"]);
+const PERSON_ROUTES = new Set(["limits", "block", "unblock", "unlock", "app-repos", "link", "reset", "second-factor"]);
 
 /**
  * The server splits the decoded path, so `Team%2F` and `Team/` would both read as `Team` and could reach another account.
@@ -88,11 +89,21 @@ function runCounts(ctx: ApiContext): Map<string, number> {
   return counts;
 }
 
-/** The account as the API shows it: eleven or twelve fields picked one by one (`provider` only for a provider account), never a hash or a token. */
-function view(ctx: ApiContext, u: PublicUser, runs: number, hasPassword: boolean) {
+/** The ids with a second factor, or null when second-factors.json cannot be read (logged in fixed words). */
+function factorsOf(ctx: ApiContext): Set<string> | null {
+  try {
+    return secondFactorUsers();
+  } catch {
+    ctx.diagLog?.("users: second-factors.json cannot-read");
+    return null;
+  }
+}
+
+/** The account as the API shows it: twelve or thirteen fields picked one by one (`provider` only for a provider account), never a hash or a token. */
+function view(ctx: ApiContext, u: PublicUser, runs: number, hasPassword: boolean, factors: Set<string> | null = factorsOf(ctx)) {
   const until = throttlesOf(ctx).accounts.lockedUntilOf(u.email);
   const lockedUntil = until === undefined ? null : new Date(until).toISOString();
-  return { id: u.id, name: u.name, email: u.email, role: u.role, view: viewOf(u), status: u.status, created: u.created, lastSignIn: u.lastSignIn, runs, hasPassword, lockedUntil, ...(u.source === "provider" ? { provider: true } : {}) };
+  return { id: u.id, name: u.name, email: u.email, role: u.role, view: viewOf(u), status: u.status, created: u.created, lastSignIn: u.lastSignIn, runs, hasPassword, lockedUntil, secondFactor: factors ? factors.has(u.id) : null, ...(u.source === "provider" ? { provider: true } : {}) };
 }
 
 /** Cancels the account's work at once; a queue.json that cannot be written is logged in fixed words only. */
@@ -123,8 +134,9 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
 
   if (seg.length === 1 && method === "GET") {
     const runs = runCounts(ctx);
+    const factors = factorsOf(ctx);
     // people only: service accounts have their own list (GET /api/service-accounts)
-    return send(res, 200, guardedUsers(ctx, () => listUsers().filter((u) => u.kind !== "service")).map((u) => view(ctx, u, runs.get(u.id) ?? 0, hasPassword(u)))), true;
+    return send(res, 200, guardedUsers(ctx, () => listUsers().filter((u) => u.kind !== "service")).map((u) => view(ctx, u, runs.get(u.id) ?? 0, hasPassword(u), factors))), true;
   }
 
   if (seg.length === 1 && method === "POST") {
@@ -155,6 +167,15 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
   if (seg.length === 2 && seg[1] === "limits" && method === "PUT") {
     const body = await readJson(req);
     return answer("defaults", guardedUsers(ctx, () => setDefaultLimits(checkLimitsPatch(body), { by })));
+  }
+
+  // the requirement for a second factor (#1704): before the person routes, which would read "second-factor-required" as a name
+  if (seg.length === 2 && seg[1] === "second-factor-required" && method === "PUT") {
+    const body = await readJson(req);
+    if (typeof body.required !== "boolean") throw new HttpError(400, "required must be true or false");
+    const required = body.required;
+    guardedUsers(ctx, () => setSecondFactorRequired(required, by));
+    return send(res, 200, { required }), true;
   }
 
   const raw = seg[1];
@@ -225,6 +246,14 @@ export const userRoutes: Route = async (ctx, req, res, seg, method, caller) => {
   if (seg.length === 3 && seg[2] === "reset" && method === "POST") {
     const r = await guardedUsersAsync(ctx, () => resetPassword(id, { by }));
     return send(res, 200, { user: view(ctx, r.user, runsOf(id), false), token: r.token, expires: r.expires }), true;
+  }
+
+  if (seg.length === 3 && seg[2] === "second-factor" && method === "DELETE") {
+    if (!guardedUsers(ctx, () => getUser(id))) throw new HttpError(404, "no such account");
+    if (!guardedUsers(ctx, () => resetSecondFactor(id, by))) throw new HttpError(409, "this account has no second factor");
+    const u = guardedUsers(ctx, () => getUser(id));
+    if (!u) throw new HttpError(404, "no such account");
+    return send(res, 200, { user: view(ctx, u, runsOf(id), hasPassword(u)) }), true;
   }
 
   if (seg.length === 2 && method === "DELETE") {

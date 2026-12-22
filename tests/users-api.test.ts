@@ -154,7 +154,7 @@ describe("users API", () => {
     expect(r.status).toBe(200);
     const list = r.json() as Record<string, unknown>[];
     expect(list).toHaveLength(4);
-    for (const u of list) expect(Object.keys(u).sort()).toEqual(["created", "email", "hasPassword", "id", "lastSignIn", "lockedUntil", "name", "role", "runs", "status", "view"]);
+    for (const u of list) expect(Object.keys(u).sort()).toEqual(["created", "email", "hasPassword", "id", "lastSignIn", "lockedUntil", "name", "role", "runs", "secondFactor", "status", "view"]);
     for (const u of list) expect(u.lockedUntil).toBeNull();
     const by = (email: string) => list.find((u) => u.email === email)!;
     expect(by("cy@example.com")).toMatchObject({ hasPassword: false, lastSignIn: null, runs: 0, view: "advanced" });
@@ -543,7 +543,7 @@ describe("users API", () => {
       expect(r.status).toBe(200);
       const body = r.json();
       expect(Object.keys(body).sort()).toEqual(["expires", "token", "user"]);
-      expect(Object.keys(body.user).sort()).toEqual(["created", "email", "hasPassword", "id", "lastSignIn", "lockedUntil", "name", "role", "runs", "status", "view"]);
+      expect(Object.keys(body.user).sort()).toEqual(["created", "email", "hasPassword", "id", "lastSignIn", "lockedUntil", "name", "role", "runs", "secondFactor", "status", "view"]);
       expect(body.user.hasPassword).toBe(false);
       for (const bad of ["passwordHash", "passwordLink", "scrypt$", createHash("sha256").update(body.token).digest("hex")]) expect(r.text).not.toContain(bad);
       expect((await call(s, ann, "GET", "/api/runs")).status).toBe(401);

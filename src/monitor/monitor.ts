@@ -32,7 +32,7 @@ import { describeEntry, inQuietTime, loadGuard, openBreaker, storiesState, write
 import { activeMutes, expireMutes, muteFor } from "./mutes.js";
 import { repairsSince } from "./repair-log.js";
 import { openRepairSubjects, pruneRepairSubjects, reconcileRepairs, readRepairSubjects, REPAIR_FAILED, repairedSubjects, repairStateFile } from "./repair-state.js";
-import type { Reporter, StoryNowResult } from "./report.js";
+import { CALL_BUDGET, type Reporter, type StoryNowResult } from "./report.js";
 import { withStory } from "./state.js";
 import { errorBudgetResolved, keptSeverity } from "./slo-detectors.js";
 import { SloInputCache, sloLookbackHours } from "./slo-input.js";
@@ -62,6 +62,9 @@ export interface MonitorDeps {
   needsYou?: () => readonly { repo: string; issue: number }[] | undefined;
   /** Writes bug stories for findings that last (only when `report_to` is set). */
   reporter?: Pick<Reporter, "report"> & Partial<Pick<Reporter, "storyNow">>;
+  /** Investigates new product faults (#1803), once per normal check, not for "make a story now". A throw does not fail the check. */
+  /** `left`: the GitHub calls of this check that are not spent yet (the monitor's CALL_BUDGET, less what it spent). */
+  productFaults?: (now: Date, left: number) => Promise<void>;
   /** GitHub CI workflows that are red on main (see ci-watch.ts). */
   ciWatch?: () => DetectorInput["ciWatch"];
   /** Sources of the incident record (incident-check.ts) that only the server knows. */
@@ -500,6 +503,8 @@ export class Monitor {
       }
     }
     let filed = 0;
+    // The calls to GitHub this check has spent so far; the product fault stories get what is left of the same budget (#1804).
+    let reportCalls = githubCalls;
     const wish = this.wish;
     this.wish = undefined;
     if (wish && this.d.reporter?.storyNow) {
@@ -513,9 +518,17 @@ export class Monitor {
       this.noted = new Set(r.notes);
       this.status.notes = r.notes.length ? r.notes : undefined;
       filed = r.made ?? 0;
+      reportCalls = r.calls ?? reportCalls;
     }
     // A wished check makes its one story and nothing else.
     if (!wish) {
+      if (this.d.productFaults) {
+        try {
+          await this.d.productFaults(start, Math.max(0, CALL_BUDGET - reportCalls));
+        } catch (e) {
+          this.d.log(`[${this.cfg.id}] product faults: ${e instanceof Error ? e.message.slice(0, 200) : "failed"}`);
+        }
+      }
       await checkPostmortems({
         now: start, load: (dir) => this.d.scheduler.get(dir), findings, target: config.report_to, epic: config.gap_epic, sources: this.d.incidents ?? {},
         log: (l) => this.d.log(`[${this.cfg.id}] ${l}`), act: (m) => this.act(m),

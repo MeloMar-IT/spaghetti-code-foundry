@@ -26,13 +26,15 @@ const decision = { policy: { id: "baseline", version: "1" }, boundary: "push", m
 const step = { id: "code", visit: 1, type: "claude" };
 
 /** A run folder with a run.json, and the evidence of a run that routed a model and passed a policy when `evidence` is set. */
-function writeRun(id: string, o: { owner?: string; repo: string; evidence?: boolean; finishedDaysAgo?: number; status?: string }) {
+function writeRun(id: string, o: { owner?: string; repo: string; evidence?: boolean; finishedDaysAgo?: number; status?: string; story?: boolean }) {
   const dir = join(runsDir, id);
   mkdirSync(dir, { recursive: true });
   const finished = ago(o.finishedDaysAgo ?? 3);
+  // a story run: on an issue, built once and sent back once for failing tests
+  const story = ["implement", "run_tests", "fix_tests"].map((sid) => ({ id: sid, type: "shell", visit: 1, ok: true, output: "" }));
   writeFileSync(join(dir, "run.json"), JSON.stringify({
-    runId: id, flow: "build", task: "t", vars: { github_repo: o.repo }, repo: "", status: o.status ?? "succeeded", runDir: dir,
-    startedAt: ago((o.finishedDaysAgo ?? 3) + 0.01), finishedAt: finished, totalCostUsd: 1.5, history: [], state: { next: null, steps: {}, visits: {} },
+    runId: id, flow: "build", task: "t", vars: { github_repo: o.repo, ...(o.story ? { issue: "7" } : {}) }, repo: "", status: o.status ?? "succeeded", runDir: dir,
+    startedAt: ago((o.finishedDaysAgo ?? 3) + 0.01), finishedAt: finished, totalCostUsd: 1.5, history: o.story ? story : [], state: { next: null, steps: {}, visits: {} },
     ...(o.owner ? { owner: o.owner } : {}),
   }));
   if (o.evidence) {
@@ -40,6 +42,7 @@ function writeRun(id: string, o: { owner?: string; repo: string; evidence?: bool
       { type: "run.created", time: ago(3.01), flow: { name: "build" }, by: { kind: "cli" } },
       { type: "step.routed", time: ago(3.005), step, model: opus },
       { type: "policy.decided", time: ago(3.004), decision, step },
+      { type: "run.completed", time: ago(3.003) },
     ], id);
     writeFileSync(join(dir, "evidence.jsonl"), lines.map((l) => `${l}\n`).join(""));
   }
@@ -79,7 +82,7 @@ beforeAll(async () => {
   const oldId = ((await old.json()) as { id: string }).id;
   expect((await fetch(`${base}/api/repos/${oldId}`, { method: "DELETE", headers: ann.headers("DELETE") })).status).toBeLessThan(300);
   expect((await post(bob, "/api/repos", { name: "bob/tool" })).status).toBe(201);
-  writeRun("a1", { owner: ann.user.id, repo: "acme/app", evidence: true });
+  writeRun("a1", { owner: ann.user.id, repo: "acme/app", evidence: true, story: true });
   writeRun("a2", { owner: ann.user.id, repo: "acme/old" });
   writeRun("b1", { owner: bob.user.id, repo: "bob/tool" });
   writeRun("b2", { owner: bob.user.id, repo: "acme/app" });
@@ -105,9 +108,21 @@ describe("GET /api/outcomes", () => {
     expect(j.values.flows).toEqual(["build"]);
     expect(j.values.models).toEqual(["claude:anthropic:opus"]);
     expect(j.values.policies).toEqual(["baseline@1"]);
-    expect(j.measures).toHaveLength(10);
-    expect(j.definitions).toHaveLength(10);
+    expect(j.measures).toHaveLength(12);
+    expect(j.definitions).toHaveLength(12);
     expect(counted(j)).toBe(5);
+  });
+
+  it("measures send-back rounds and finishing without a person from a stored story run", async () => {
+    const j = (await get(admin)).json();
+    const rounds = j.measures.find((m: any) => m.id === "rounds_after_first");
+    expect(rounds).toMatchObject({ value: 1, counted: 1, excluded: 4, detail: { tests: 1, review: 0, runsWithRounds: 1 } });
+    const alone = j.measures.find((m: any) => m.id === "finished_without_person");
+    expect(alone).toMatchObject({ value: 1, counted: 1, excluded: 4, detail: { delivered: 1, waitedForApproval: 0 } });
+    expect((await get(admin, "repo=bob/tool")).json().measures.find((m: any) => m.id === "rounds_after_first")).toMatchObject({ value: null, counted: 0 });
+    const user = (await get(ann)).json();
+    expect(user.measures.find((m: any) => m.id === "rounds_after_first")).toMatchObject({ value: 1, counted: 1 });
+    expect(user.definitions.map((d: any) => d.id)).toContain("finished_without_person");
   });
 
   it("narrows an admin's view by model and by policy", async () => {
@@ -132,7 +147,7 @@ describe("GET /api/outcomes", () => {
     expect(j.values).toEqual({ repos: ["acme/app"], flows: ["build"] });
     expect(j.measures.map((m: any) => m.id)).not.toContain("cost_per_successful_run");
     expect(j.measures.map((m: any) => m.id)).not.toContain("returning_users");
-    expect(j.definitions).toHaveLength(8);
+    expect(j.definitions).toHaveLength(10);
     expect(r.text).not.toContain("costUsd");
   });
 

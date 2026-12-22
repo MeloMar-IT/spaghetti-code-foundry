@@ -77,12 +77,18 @@ const enc = encodeURIComponent;
 /** How long a call about the view may take; a stalled server must not hold the page. */
 export const VIEW_TIMEOUT_MS = 10000;
 
+/** How long a second-factor call may take (#1704). After a timeout the screen reads the state from the server again. */
+export const SECOND_FACTOR_TIMEOUT_MS = 15000;
+const sfSignal = () => AbortSignal.timeout(SECOND_FACTOR_TIMEOUT_MS);
+
 /** How long making a project from a starter may take (the git copy and the connection test). */
 export const START_TIMEOUT_MS = 180000;
 /** How long a read or save of the guide's place may take: a stalled one must not hold the guide's buttons. */
 export const PROGRESS_TIMEOUT_MS = 15000;
 /** How long a call about the SonarQube token may take: a wait for the lock and three Keychain calls of 10 s each. */
 export const SONAR_TIMEOUT_MS = 45000;
+/** How long a call about the Copilot token may take: a wait for the lock and the secret store calls. */
+export const COPILOT_TOKEN_TIMEOUT_MS = 45000;
 /**
  * How long the test e-mail call may take: up to 14 SMTP waits of 30 s (src/mail/smtp.ts SMTP_MAX_WAITS), and room for the
  * lock and the Keychain. After it the panel says "Not confirmed" and the button works again.
@@ -173,6 +179,18 @@ export const api = {
   setPassword: (token, password) => req("POST", "/api/set-password", { token, password }),
   forgotPassword: (email) => req("POST", "/api/forgot-password", { email }),
   changePassword: (current, password) => req("POST", "/api/password", { current, password }),
+  // the second factor (#1704): the code step of a sign-in, the own account's dialog and the two admin calls; each has a deadline
+  signInCode: (challenge, code) => req("POST", "/api/session/second-factor", { challenge, code }, true, true, undefined, sfSignal()),
+  secondFactor: () => req("GET", "/api/account/second-factor", undefined, false, true, undefined, sfSignal()),
+  startSecondFactor: () => req("POST", "/api/account/second-factor", {}, false, true, undefined, sfSignal()),
+  confirmSecondFactor: (code) => req("POST", "/api/account/second-factor/confirm", { code }, false, true, undefined, sfSignal()),
+  secondFactorOff: (code) => req("POST", "/api/account/second-factor/off", { code }, false, true, undefined, sfSignal()),
+  newRecoveryCodes: () => req("POST", "/api/account/second-factor/recovery-codes", {}, false, true, undefined, sfSignal()),
+  // the reads that check on a call whose answer was lost (#1704): bounded like the calls above
+  sessionWithDeadline: () => req("GET", "/api/session", undefined, false, true, undefined, sfSignal()),
+  usersWithDeadline: () => req("GET", "/api/users", undefined, false, false, undefined, sfSignal()),
+  resetUserSecondFactor: (id) => req("DELETE", `/api/users/${enc(id)}/second-factor`, undefined, false, false, undefined, sfSignal()),
+  setSecondFactorRequired: (required) => req("PUT", "/api/users/second-factor-required", { required }, false, false, undefined, sfSignal()),
   myView: () => req("GET", "/api/me/view", undefined, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   setView: (view) => req("PUT", "/api/me/view", { view }, false, false, undefined, AbortSignal.timeout(VIEW_TIMEOUT_MS)),
   // the caller's own sharing answer (#887); never in a preview of another account (the server refuses it, and that 403 would end the view)
@@ -226,10 +244,15 @@ export const api = {
   evidence: (id) => req("GET", `/api/runs/${enc(id)}/evidence`),
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
+  runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
   repos: () => req("GET", "/api/repos"),
+  productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
+  productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
   repoCi: (id) => req("GET", `/api/repos/${enc(id)}/ci`),
+  repoEnvironments: (id) => req("GET", `/api/repos/${enc(id)}/environments`),
+  setRepoEnvironments: (id, environments) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, { environments }),
   repoRunImage: (id) => req("GET", `/api/repos/${enc(id)}/run-image`),
   setRepoRunImage: (id, image) => req("PUT", `/api/repos/${enc(id)}/run-image`, { image }),
   restoreSafePoint:(id, body) => req("POST", `/api/repos/${enc(id)}/safe-points/restore`, body),
@@ -329,6 +352,9 @@ export const api = {
   sonar: () => req("GET", "/api/admin/sonar", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   setSonarToken: (token) => req("PUT", "/api/admin/sonar/token", { token }, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
   clearSonarToken: () => req("DELETE", "/api/admin/sonar/token", undefined, false, false, undefined, AbortSignal.timeout(SONAR_TIMEOUT_MS)),
+  copilotToken: () => req("GET", "/api/admin/copilot", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
+  setCopilotToken: (token) => req("PUT", "/api/admin/copilot/token", { token }, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
+  clearCopilotToken: () => req("DELETE", "/api/admin/copilot/token", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
   checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),

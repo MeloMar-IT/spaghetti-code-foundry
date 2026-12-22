@@ -34,7 +34,7 @@ import { modelHosts, proxyEnv, startEgress, type Egress } from "../engine/egress
 import { containerSignInEnv, shortEnv, shortEnvRun } from "../engine/short-env.js";
 import { addAiToken } from "../auth/ai-token.js";
 import { accountIdFor, aiAccountRefused, aiAccountSettingsConflict, claudeSettingsConflict, stepAccountSignIn } from "./ai-account-env.js";
-import { shellNote } from "./shell-note.js";
+import { refusedBefore, shellNote } from "./shell-note.js";
 import { type StepCommands,gateDenied, readGateRefusals, refusedCommandStop, stepCommands, storyOfRun } from "./command-allow.js";
 import { applyRepoRequests, repoRequestsEnv } from "../engine/repo-requests.js";
 import { TOOLS_DIR, botIdentityEnv } from "../engine/guards.js";
@@ -66,7 +66,10 @@ import { emitLiveTelemetry } from "../telemetry/telemetry.js";
 import { repositoryFact } from "../engine/policy-hooks.js";
 import type { ToolProfile } from "../tool-profile/schema.js";
 import type { SessionMapping } from "../tool-profile/session.js";
-import { agentSandboxed, claudeIsolated, codexIsolated, codexSandbox, gateTarget, isolationSkills, resolveStepProfile, type StepProfile, type StepProfiledFields } from "./tool-gate.js";
+import { claudeConnectorRules, claudeMcpConfig, codexMcpServers, connectorConfigFile, grantedServers, writeConnectorConfig } from "../connectors/session.js";
+import { agentSandboxed, claudeIsolated, codexIsolated, codexSandbox, connectorTargetRefusal, gateTarget, reachesMcp, isolationSkills, resolveStepProfile, stepConnectorGrant, type StepProfile, type StepProfiledFields } from "./tool-gate.js";
+import type { StepConnectorGrant } from "../tool-profile/resolve.js";
+import { workspaceConnectors } from "../workspaces/index.js";
 
 export { codexSandbox, claudeIsolated, isolationSkills };
 
@@ -330,6 +333,8 @@ interface Gate {
   bounded: BoundPrompt;
   /** Folders the agent may read but not edit (the run's context folder). Claude only; Codex reads the disk and never writes there. */
   readOnlyDirs?: string[];
+  /** The connectors the step names and got (#1739); kept out of `toolCheck`, which exists only when skills are on. */
+  connectorGrant?: StepConnectorGrant;
 }
 
 interface WithOptions extends Gate {
@@ -480,6 +485,7 @@ async function runCopilotWith(t: Target, step: ClaudeStep, scope: Scope, engine:
     sessionId: r.sessionId,
     agent: t.label,
     ...(r.noResult ? { noResult: true } : {}),
+    ...(r.crashed ? { crashed: true as const } : {}),
     ...(r.denied ? { denied: r.denied } : {}),
     ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}),
     ...skillsRecord(o.skills, attach),
@@ -543,6 +549,9 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   if (tuned && tuned !== (step.effort ?? d.effort)) engine.log(`    · effort ${tuned}: set by the analyst`);
   const effort = tuned ?? step.effort ?? d.effort;
   if (t.agent === "copilot") return runCopilotWith(t, step, scope, engine, logFile, timeoutMs, env, o, effort);
+  // The connectors this session loads (#1740): empty when the step names none; the try was already checked by connectorTargetRefusal.
+  const requested = step.connectors ?? [];
+  const servers = requested.length && o.connectorGrant ? grantedServers(o.connectorGrant, engine.config.connectors) : [];
   const { asked: resumeAsked, id: askedId, prevAgent, holds, switched } = sessionToResume(step, o.records, t.agent);
   let resumeId = askedId;
   if (resumeAsked && !resumeId) {
@@ -616,6 +625,13 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     const line = containerHome ? CODEX_CONTAINER_LINE : mode ? codexIsolationLine(mode) : undefined;
     if (line) engine.log(`    · ${line}`);
     if (clean && !clean.push) engine.log(`    · ${CODEX_PUSH_BLOCKED_LINE}`);
+    if (requested.length && !clean) {
+      // `-c mcp_servers=…` is merged with the personal config.toml, so only a clean folder can hold the session to the granted servers
+      const refused = "connectors: this Codex session would also load the personal MCP servers — turn isolate_agents on, or run the step on Claude Code";
+      engine.log(`    ! ${refused}`);
+      engine.accessFailed = true;
+      return { ok: false, output: refused, error: refused, final: true };
+    }
   }
   // Codex never reuses a block: a resumed Codex session gets it again.
   const attach = o.skills ? attachSkillPayload(o.skills, { continues: t.agent === "claude" && Boolean(resumeId), holds, again: resumeAsked || Boolean(o.again) }) : undefined;
@@ -637,6 +653,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   };
   engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
   if (defaulted) engine.log(`    · ${CODEX_DEFAULT_MODEL_LINE}`);
+  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -664,6 +681,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
         // unset (not isolated): a reviewer skips the personal config as before; a clean folder never needs the flag
         ignoreUserConfig: mode === "off" ? undefined : false,
         clean: Boolean(clean),
+        ...(servers.length ? { mcpServers: codexMcpServers(servers) } : {}),
         noNetwork: Boolean(clean && !clean.push),
         writableRoots: writable(env, o.slotWaits, o.extraWritable),
         effort,
@@ -678,17 +696,17 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     if (t.agent === "codex" && !boxed && o.mapping.codexSandbox === "read-only") {
       const identity = stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1);
       const stopped = (r.refusals ?? []).map((a) => autonomyStop(engine, identity, a === "push" ? "push" : "pull-request")).find(Boolean);
-      if (stopped) r = { ...r, ok: false, error: stopped.error, noResult: undefined };
+      if (stopped) r = { ...r, ok: false, error: stopped.error, noResult: undefined, crashed: undefined };
     }
     // OpenAI's "model not found" becomes a plain message that names the settings to change (local providers keep their own text)
     if (!r.ok && t.provider.kind === "openai" && isCodexModelNotFound(r.error)) {
       const role = step.agent_role ?? (step.skill_role === "reviewer" ? "reviewer" : undefined);
-      r = { ...r, error: codexModelNotFoundError({ model: t.model, defaulted, role, raw: r.error }) };
+      r = { ...r, error: codexModelNotFoundError({ model: t.model, defaulted, role, raw: r.error }), crashed: undefined }; // a setting to change, not a crash
     }
     // Local models cost nothing; others are priced by model (config, the provider's price, the built-in table). An unknown model has no cost.
     const cached = r.cachedInputTokens ?? 0;
     const costUsd = local ? 0 : costOf({ input: r.inputTokens, cached, output: r.outputTokens }, priceFor(t.model, engine.config, t.provider));
-    return { ok: r.ok, ...(r.noResult ? { noResult: true } : {}), output: r.output, error: r.error, sessionId: r.sessionId, codexHome: home, ...(costUsd !== undefined ? { costUsd } : {}), agent: t.label, ...(effort ? { effort } : {}), tokens: { input: r.inputTokens, output: r.outputTokens, cached }, ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...skills, ...catalogueRecord(o) };
+    return { ok: r.ok, ...(r.noResult ? { noResult: true } : {}), ...(r.crashed ? { crashed: true as const } : {}), output: r.output, error: r.error, sessionId: r.sessionId, codexHome: home, ...(costUsd !== undefined ? { costUsd } : {}), agent: t.label, ...(effort ? { effort } : {}), tokens: { input: r.inputTokens, output: r.outputTokens, cached }, ...(r.slotWaitMs ? { slotWaitMs: r.slotWaitMs } : {}), ...skills, ...catalogueRecord(o) };
   }
 
   // No --max-budget-usd at all when cost limits are off (fixed-price subscriptions); costs are still recorded.
@@ -697,14 +715,35 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   if (isolatedSession && !engine.config.isolate_agents && !isolated) engine.log("    · skills: this session runs without the personal Claude setup");
   let claudeSkills = skills;
   if (o.toolCheck) {
-    claudeSkills = skillsRecord(o.skills, attach, sessionToolGrant(o.toolCheck.tools, o.toolCheck.check, isolatedSession));
-    engine.log(`    · ${sessionToolsLine(o.toolCheck.tools)}`);
+    claudeSkills = skillsRecord(o.skills, attach, sessionToolGrant(o.toolCheck.tools, o.toolCheck.check, isolatedSession, o.connectorGrant));
+    engine.log(`    · ${sessionToolsLine(o.toolCheck.tools, o.connectorGrant?.connectors)}`);
   }
   logSkills();
   const limit = evaluationLimits();
   const stepId = stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1);
   const repository = repositoryOf(scope.ctx.vars);
   const allowRules = mergeRules(step.allowed_tools ?? d.allowed_tools, o.extraAllowed);
+  let connectors: { configFile: string; allow: string[]; deny: string[] } | undefined;
+  if (servers.length && o.connectorGrant) {
+    // the factory's own command rules are added to the step's here: an MCP rule among them would widen the grant too
+    if (reachesMcp(allowRules ?? [])) {
+      const refused = "connectors: an allow rule names an MCP server or tool outside the grant; remove it, the granted connectors set the MCP rules [connector-own-rule]";
+      engine.log(`    ! ${refused}`);
+      engine.accessFailed = true;
+      return { ok: false, output: refused, error: refused, final: true };
+    }
+    const configFile = connectorConfigFile(engine.summary.runDir, scope.prefix + step.id, scope.visits[step.id] ?? 1, "claude");
+    try {
+      writeConnectorConfig(configFile, claudeMcpConfig(servers));
+    } catch (e) {
+      const code = e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : "error";
+      const refused = `connectors: the MCP config file could not be written (${code})`;
+      engine.log(`    ! ${refused}`);
+      engine.accessFailed = true;
+      return { ok: false, output: refused, error: refused, final: true };
+    }
+    connectors = { configFile, ...claudeConnectorRules(o.connectorGrant) };
+  }
   const r = await runClaude({
     ...common,
     env,
@@ -715,12 +754,13 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
-    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools })].filter(Boolean).join("\n\n") || undefined,
+    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools, refusedBefore: refusedBefore(engine.summary.history, allowRules) })].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
     readOnlyDirs: o.readOnlyDirs,
     noMcp: local,
+    ...(connectors ? { connectors } : {}),
     isolated: isolatedSession,
     effort,
     onTool: (name, durationMs) => {
@@ -930,6 +970,20 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     engine.accessFailed = true;
     return { ok: false, output: resolved.refused, error: resolved.refused };
   }
+  // The connectors the step names (#1739), worked out once per step: only ones approved and allowed by the workspace or the watcher.
+  const connected = stepConnectorGrant({
+    connectors: step.connectors,
+    approved: engine.config.connectors,
+    watcherConnectors: engine.summary.watcherConnectors,
+    workspaceAllows: workspaceConnectors(engine.summary.workspace, engine.config),
+    ...(resolved.session.source === "declared" ? { declared: resolved.session.profile } : {}),
+  });
+  if ("refused" in connected) {
+    engine.log(`    ! ${connected.refused}`);
+    engine.accessFailed = true;
+    return { ok: false, output: connected.refused, error: connected.refused };
+  }
+  if (connected.line) engine.log(`    · ${connected.line}`);
   // Deterministic bounding of everything from outside the policy; a refusal here is a denial like the ones above.
   let bounded: BoundPrompt;
   let handoffBound: BoundPrompt | undefined;
@@ -1046,6 +1100,23 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       engine.accessFailed = true;
       return { ok: false, output: gated.refused, error: gated.refused, ...tries() };
     }
+    // The connectors the step was granted must be held by this agent too (#1740); a step that names none is never refused here.
+    const unheld = connectorTargetRefusal({
+      agent: target.agent,
+      via: Boolean(target.via),
+      container: Boolean(engine.container),
+      permissionMode: step.permission_mode ?? scope.flow.defaults.permission_mode ?? DEFAULT_PERMISSION_MODE,
+      requested: step.connectors ?? [],
+      grant: connected.grant,
+      approved: config.connectors,
+      allowedRules: step.allowed_tools ?? scope.flow.defaults.allowed_tools ?? [],
+      ...(engine.container && engine.connectorHosts ? { hosts: engine.connectorHosts } : {}),
+    });
+    if (unheld) {
+      engine.log(`    ! ${unheld}`);
+      engine.accessFailed = true;
+      return { ok: false, output: unheld, error: unheld, ...tries() };
+    }
     // After every deterministic denial: the optional classifier, then the hold for a person's approval.
     // an API call has no session to continue, so it always needs the earlier answer
     let asks = handoffBound && (target.via || needsHandoff(own, records, target.agent)) ? handoffBound : bounded;
@@ -1099,7 +1170,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     try {
       attempt = api
         ? await runApiStep({ target, step: own, engine, context: api.context, bounded: sent, logFile, timeoutMs, skills: session.payload, catalogue, effort: own.effort ?? scope.flow.defaults.effort })
-        : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs }, records, meter);
+        : await runOn(target, own, scope, engine, logFile, timeoutMs, iso, boxed, session.payload, blips + models > 0 || lost || switched !== undefined, Boolean(session.draft), catalogue, session.tools && { tools, check: session.tools }, { mapping: gated.mapping, toolProfile: resolved.session.profile, bounded: sent, readOnlyDirs, connectorGrant: connected.grant }, records, meter);
     } finally {
       // the record still names the step: it goes on in the run container, so its place is not free (#1657)
       if (wait.place && keeps && engine.summary.containerStep?.stepId === step.id) keepReservedPlace(engine.summary.runId, target.providerName, wait.place);
@@ -1109,6 +1180,8 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     const { final, lostSession, noResult, busy, ...ran } = attempt;
     attempts++;
     let r: StepResult = attempts > 1 ? withoutAgentTime(ran) : ran;
+    // the grant is on every try's result, whichever agent ran it and after a fallback (#1739)
+    if (step.connectors?.length) r = { ...r, connectors: connected.grant };
     seen(r);
     // A failed try that could not reach the service counts once, whatever follows (a retry, a fallback, the end).
     if (!r.ok && !final && isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) && !isAuthError(r.error, r.output)) lostMs += Date.now() - tryStarted;
@@ -1224,11 +1297,11 @@ export function readOnlyNote(step: ClaudeStep, defaults: Flow["defaults"], rules
 }
 
 /** The shell note of a Claude session: the read-only note, else the commands its rules allow (not when Claude's sandbox lets Bash through, or Bash is not one of its tools). */
-export function sessionShellNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined, o: { sandboxed: boolean; tools?: readonly string[] }): string | undefined {
+export function sessionShellNote(step: ClaudeStep, defaults: Flow["defaults"], rules: string[] | undefined, o: { sandboxed: boolean; tools?: readonly string[]; refusedBefore?: readonly string[] }): string | undefined {
   const readOnly = readOnlyNote(step, defaults, rules);
   if (readOnly) return readOnly;
   const noShellList = o.sandboxed || (o.tools !== undefined && !o.tools.includes("Bash"));
-  return noShellList ? undefined : shellNote(rules);
+  return noShellList ? undefined : shellNote(rules, o.refusedBefore);
 }
 
 /** Why the `security` wrapper of tools/agent-bin cannot guard the Keychain, or undefined when it can. Changes nothing. */

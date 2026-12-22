@@ -88,6 +88,8 @@ export interface StepRecord {
   /** The test environment of the step could not be used (Docker, skipped container tests, a hung test run): the run ended there and `on_failure` was not followed. Absent on older runs. */
   envFailed?: boolean;
   /** Foundry skills given to this agent session: `id@version` in load order, and the size of the block. `state` and `digest` say whether the session got the block (`loaded`, `reloaded`) or already held it (`reused`); `attached*` is what this step added to the prompt (0 when reused). `role` is set for a reviewer block. Absent without a current skill lock. `grant`: what a Claude coder session was given when the skill tools were checked; an estimate, absent on older runs, Codex and reviewer steps. */
+  /** The connectors the step was granted (#1739): ids, `mcp` targets and tools left out. Set for a Claude step that names connectors, with skills on or off. */
+  connectors?: { connectors: string[]; mcp: string[]; withheld: string[] };
   skills?: { grant?: SessionToolGrant; loaded: string[]; omitted?: string[]; bytes: number; estimatedTokens: number; role?: "reviewer"; state?: "loaded" | "reloaded" | "reused"; digest?: string; attachedBytes?: number; attachedEstimatedTokens?: number };
   /** A skill catalogue was put before this step's prompt: counts only, never the text. `hidden`: skills left out only because they are not pinned. */
   skillCatalogue?: { entries: number; omitted: number; estimatedTokens: number; hidden?: number; /** Skills with the same text, offered once: `id@version` only. */ mirrors?: { kept: string; collapsed: string[] }[]; mirrorsOmitted?: number; choices?: AppliedChoice[]; choicesOmitted?: number; choicesSource?: { pins: { commit: string; blob: string } }; canonical?: CanonicalSelectionRecord[]; /** Owner catalogue descriptions the agent saw, with their release. */ descriptions?: { skill: string; text: string; from: "skill-selections"; release: string }[]; descriptionsOmitted?: number; /** Technologies seen in the repository profile (observations only). */ technologies?: { name: string; confidence: string; version?: string }[] };
@@ -290,6 +292,8 @@ export interface RunSummary {
   aiAccounts?: { claude?: string; codex?: string; unreadable?: true };
   /** The reference repositories of the watcher that started the run (#878), checked at start. Trusted like `owner`. Absent: none. */
   referenceRepos?: RunReferences;
+  /** The connector ids (#1739) the starting watcher allowed, checked at start and again at each use (the stored value is not trusted on resume). Absent: none. */
+  watcherConnectors?: string[];
   /** What each preparation of the reference copies found, oldest first (the newest 50). Absent: no reference was prepared. */
   references?: ReferenceRecord[];
   /** The declared tool profile saved at start: the parsed profile, or `null` when the supplied one could not be read (`null` always refuses). Trusted like `owner`. Absent: steps get the profile their settings give. */
@@ -332,7 +336,7 @@ export interface RunSummary {
   planPoints?: PlanPoint[];
   /** The run stopped at this step because content it reads needs a person's approval (sha256 of each content). Only a resume by a person from that step approves it. Absent on older runs and when nothing is held. */
   heldContent?: { step: string; sha256: string[] };
-  /** A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
+  /** (Name kept for old runs; it holds the retries of a failed shell step or crashed top-level agent step.) A shell step that hit a brief outage and is tried again: its key (scope prefix + step id) and the retries used so far. Kept across a restart so the limit holds. Absent on older runs and when no retry is pending. */
   shellRetry?: { step: string; tries: number };
   /** A shell step that failed because Docker's file sharing stopped (#1572) and waits for Docker: its key and the deadline (ISO time). Kept across a restart; the step is not run again before Docker answers. Absent otherwise. */
   dockerHold?: { step: string; until: string };
@@ -465,7 +469,8 @@ const TITLE_LINE = /^# #\d+: /;
 const OUTPUT_MARKERS = [
   /^SPLIT_PARTS: /, /^#\d+ \S/, /^#{2,4}\s*ISSUE\s+\d+\s*:/i, /^PUSHED:/, /closed #\d+/, TITLE_LINE,
   // safe-points.ts: push_develop, verify and changes outputs.
-  /^COMMIT: /i, /^BATCH: /, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
+  // `MAIN: ` of hotfix_done is read by src/monitor/fix.ts and src/environments/deployed.ts.
+  /^COMMIT: /i, /^MAIN: /, /^BATCH: /, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
 ];
 /** A first or last output line longer than this is cut (first) or replaced (last), so memory stays small. */
 export const SLIM_LINE_MAX = 2000;
@@ -490,7 +495,7 @@ function outputLines(text: string, keepLast = false): string {
   return out.join("\n");
 }
 /** Steps whose newest output a reader shows in full (cut at SLIM_OUTPUT_MAX). */
-const HEAD_STEPS = ["send_back", "ask_for_info", "wait_for_story", "claim_areas"];
+const HEAD_STEPS = ["send_back", "ask_for_info", "reliability_question", "wait_for_story", "claim_areas"];
 /** Lines of a step text that name the task or close the issue (flow/publish.ts usesTask, next-step.ts). */
 const STEP_TEXT_MARKERS = [/\{\{\s*task\s*\}\}|\b(?:FACTORY|SCF)_TASK\b/, /gh issue close|(?:FACTORY|SCF)_TOOLS\}?\/story"? close\b/];
 const STEP_TEXT_KEYS = ["prompt", "system_prompt", "run", "message"];
@@ -1102,7 +1107,8 @@ export function spentTodayByProject(runsDir: string, project: ProjectRef, now = 
   }
   return total;
 }
-const monthCache = new Map<string, { mtimeMs: number; size: number; startedAt: string; workspace: string; cost: number }>();
+type RunEntry = { mtimeMs: number; size: number; startedAt: string; workspace: string; cost: number; story?: string; status: string; interrupted: boolean };
+const monthCache = new Map<string, RunEntry>();
 
 /**
  * The runs folders for spend accounting (#786): the given one, then the `runs` folder of every workspace folder. Unlike
@@ -1159,6 +1165,23 @@ export function accountingRunIds(dir: string): string[] {
   });
 }
 
+const STORY_ISSUE_RE = /^\d{1,15}$/;
+
+/** What the accounting reads of one run.json, cached by the file's mtime and size. THROWS when the file cannot be read. */
+function cachedRunEntry(file: string): RunEntry {
+  const st = statSync(file);
+  let e = monthCache.get(file);
+  if (!e || e.mtimeMs !== st.mtimeMs || e.size !== st.size) {
+    const s = parseRunText(readFileSync(file, "utf8")) as RunSummary;
+    const repo = s.vars?.github_repo;
+    const issue = s.vars?.issue;
+    const story = typeof repo === "string" && repo !== "" && typeof issue === "string" && STORY_ISSUE_RE.test(issue) ? `${repo}#${issue}`.toLowerCase() : undefined;
+    e = { mtimeMs: st.mtimeMs, size: st.size, startedAt: String(s.startedAt), workspace: validWorkspaceId(s.workspace) ? s.workspace : DEFAULT_WORKSPACE, cost: s.totalCostUsd, status: String(s.status), interrupted: (s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? ""), ...(story !== undefined ? { story } : {}) };
+    monthCache.set(file, e);
+  }
+  return e;
+}
+
 /** Every run.json of the accounting folders, parsed with the mtime/size cache. THROWS when a file cannot be read. */
 function monthSpend(runsDir: string, now: Date, keep: (workspace: string) => boolean): number {
   const from = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
@@ -1166,14 +1189,7 @@ function monthSpend(runsDir: string, now: Date, keep: (workspace: string) => boo
   let total = 0;
   for (const dir of accountingRunsDirs(runsDir)) {
     for (const id of accountingRunIds(dir)) {
-      const file = runFile(join(dir, id));
-      const st = statSync(file);
-      let e = monthCache.get(file);
-      if (!e || e.mtimeMs !== st.mtimeMs || e.size !== st.size) {
-        const s = parseRunText(readFileSync(file, "utf8")) as RunSummary;
-        e = { mtimeMs: st.mtimeMs, size: st.size, startedAt: String(s.startedAt), workspace: validWorkspaceId(s.workspace) ? s.workspace : DEFAULT_WORKSPACE, cost: s.totalCostUsd };
-        monthCache.set(file, e);
-      }
+      const e = cachedRunEntry(runFile(join(dir, id)));
       const at = Date.parse(e.startedAt);
       if (keep(e.workspace) && at >= from && at < to && Number.isFinite(e.cost)) total += e.cost;
     }
@@ -1194,6 +1210,53 @@ export function spentThisMonthByWorkspace(runsDir: string, workspace: string, no
 /** Total spend of all runs of all workspaces that started in the current UTC month (#786). May throw, like spentThisMonthByWorkspace. */
 export function spentThisMonth(runsDir: string, now = new Date()): number {
   return monthSpend(runsDir, now, () => true);
+}
+
+/**
+ * The summed cost of the runs of each story (`github_repo#issue`, lowercase), over all days, in the runs folder, runs-archive and the
+ * workspace folders (#1763). A cost that is not finite is skipped. THROWS like spentThisMonth when a folder or file cannot be read.
+ */
+export function spentByStory(runsDir: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const dir of accountingRunsDirs(runsDir)) {
+    for (const id of accountingRunIds(dir)) {
+      const e = cachedRunEntry(runFile(join(dir, id)));
+      if (e.story !== undefined && Number.isFinite(e.cost)) out.set(e.story, (out.get(e.story) ?? 0) + e.cost);
+    }
+  }
+  return out;
+}
+
+/**
+ * Where each story stands by its newest persisted run (#1763): done (succeeded), failed (failed or cancelled), else open. Read from the
+ * run files, so a Done run older than the board's week still counts. THROWS like spentByStory.
+ */
+export function progressFromRuns(runsDir: string): Map<string, { state: "done" | "failed" | "open"; runId: string }> {
+  const newest = new Map<string, { at: number; status: string; interrupted: boolean; runId: string }>();
+  for (const dir of accountingRunsDirs(runsDir)) {
+    for (const id of accountingRunIds(dir)) {
+      const e = cachedRunEntry(runFile(join(dir, id)));
+      if (e.story === undefined) continue;
+      const parsed = Date.parse(e.startedAt);
+      const at = Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+      const have = newest.get(e.story);
+      if (!have || at >= have.at) newest.set(e.story, { at, status: e.status, interrupted: e.interrupted, runId: id });
+    }
+  }
+  const out = new Map<string, { state: "done" | "failed" | "open"; runId: string }>();
+  for (const [story, v] of newest) out.set(story, { state: stateOfRun(v), runId: v.runId });
+  return out;
+}
+
+/**
+ * The state a run gives its story. A run a restart interrupted is resumed by itself (the board's `interrupted` rule), so it is
+ * open, not failed; a run the person cancelled is failed; a succeeded run is done.
+ */
+function stateOfRun(v: { status: string; interrupted: boolean }): "done" | "failed" | "open" {
+  if (v.interrupted) return "open";
+  if (v.status === "succeeded") return "done";
+  if (v.status === "failed" || v.status === "cancelled") return "failed";
+  return "open";
 }
 
 /** A stop that the Foundry answers with a retry after a step ran out of time (see engine/auto-retry.ts). */
