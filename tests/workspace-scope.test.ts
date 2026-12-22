@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RunBrief } from "../src/engine/state.js";
 import { HttpError } from "../src/server/http.js";
-import { briefInScope, callerWorkspaces, checkScope, inWorkspaces, runInScope, scopedRepos, sessionInScope, userWorkspaces } from "../src/server/workspace-scope.js";
+import { usersPath } from "../src/auth/users.js";
+import { accountWorkspaces, briefInScope, callerWorkspaces, checkScope, inWorkspaces, runInScope, scopedRepos, sessionInScope, userWorkspaces } from "../src/server/workspace-scope.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
 
 // The session and its repository record are read from these, so a test can place them (#817).
@@ -57,6 +58,21 @@ describe("callerWorkspaces", () => {
     expect([...userWorkspaces(ANN)]).toEqual(["default"]);
     supply("not a list");
     expect([...userWorkspaces(ANN)]).toEqual(["default"]);
+  });
+  it("accountWorkspaces falls back to the member lists for a missing record", () => {
+    supply(TEAMS);
+    expect([...accountWorkspaces(ANN, undefined)]).toEqual(["team-a"]);
+    expect([...accountWorkspaces(CAT, undefined)]).toEqual(["default"]);
+  });
+  it("accountWorkspaces gives a provider account its one workspace, or the known ones of its groups", () => {
+    supply(TEAMS);
+    const provider = { id: ANN, source: "provider" } as never;
+    expect([...accountWorkspaces(ANN, provider)]).toEqual(["default"]);
+    expect([...accountWorkspaces(ANN, { id: ANN, source: "provider", groupAccess: { workspaces: ["team-a", "unknown"] } } as never)]).toEqual(["team-a"]);
+  });
+  it("userWorkspaces is empty when the account cannot be read", () => {
+    writeFileSync(usersPath(), "not json");
+    expect([...userWorkspaces(ANN)]).toEqual([]);
   });
 });
 

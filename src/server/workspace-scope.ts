@@ -28,6 +28,11 @@ export function userWorkspaces(userId: string): ReadonlySet<string> {
   } catch {
     return new Set();
   }
+  return accountWorkspaces(userId, u);
+}
+
+/** The workspaces of an account whose record is already read (`u` is undefined for a missing record: the member lists decide). */
+export function accountWorkspaces(userId: string, u: User | undefined): ReadonlySet<string> {
   if (u?.source === "provider") {
     // access from identity provider groups (#1705): exactly the workspaces the groups give; none means none
     if (u.groupAccess) return new Set(u.groupAccess.workspaces.filter((w) => knownWorkspace(w)));
