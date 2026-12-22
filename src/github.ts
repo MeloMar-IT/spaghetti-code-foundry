@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { constants } from "node:os";
 import { promisify } from "node:util";
 import { isLocalRepoName } from "./auth/local-name.js";
+import { validGithubName } from "./auth/repo-url.js";
 import { ghReadOnly, ghRetryDelays, retryableGhError } from "./gh-retry.js";
 import { ghTimed } from "./gh-timed.js";
 
@@ -79,6 +80,26 @@ export async function gh(args: string[], env?: NodeJS.ProcessEnv, timeoutMs?: nu
       if (deadline !== undefined && Date.now() + wait >= deadline) throw e; // no time left for another try
       await new Promise((r) => setTimeout(r, wait));
     }
+  }
+}
+
+/** What GitHub says about who may read a repository. Only a confirmed private one is `private`; every doubt is `unknown`. */
+export type RepoVisibility = "public" | "private" | "unknown";
+
+/**
+ * Reads whether `owner/name` is private (`gh api repos/<o>/<n>`). Never throws. A name that is not a valid GitHub name is not asked
+ * about. An error, a time-out or an answer without a boolean `private` is `unknown`: callers treat that like public.
+ */
+export async function repoVisibility(repo: string, o: { timeoutMs?: number; run?: typeof gh } = {}): Promise<RepoVisibility> {
+  if (!validGithubName(repo)) return "unknown";
+  try {
+    const out = await (o.run ?? gh)(["api", `repos/${repo}`], undefined, o.timeoutMs ?? 20_000);
+    const j: unknown = JSON.parse(out);
+    if (typeof j !== "object" || j === null || Array.isArray(j)) return "unknown";
+    const priv = (j as Record<string, unknown>).private;
+    return priv === true ? "private" : priv === false ? "public" : "unknown";
+  } catch {
+    return "unknown";
   }
 }
 
@@ -506,6 +527,21 @@ export async function listAllIssues(repo: string, o: { pages: number; timeoutMs?
   const r = await pagedIssues(repo, "state=all&per_page=100&sort=created&direction=desc", o, checkIssue);
   const seen = new Set<number>();
   return { issues: r.issues.filter((i) => !seen.has(i.number) && !!seen.add(i.number)), cut: r.cut };
+}
+
+/**
+ * The issues (not pull requests) of `repo` whose text holds `needle`, from GitHub's search: one call, at most 100 answers, and it
+ * does not depend on how many issues the repository has. Throws when the call fails or the answer is not a list of issues.
+ * The search index may lag behind a new issue by a short time.
+ */
+export async function searchIssuesWithText(repo: string, needle: string, timeoutMs?: number): Promise<RestIssue[]> {
+  const q = `repo:${repo} in:body ${needle}`;
+  const out = JSON.parse((await gh(["api", "--method", "GET", `search/issues?q=${encodeURIComponent(q)}&per_page=100`], undefined, timeoutMs)).trim()) as unknown;
+  const items = typeof out === "object" && out !== null ? (out as { items?: unknown }).items : undefined;
+  if (!Array.isArray(items)) throw new Error("GitHub gave no list of search results");
+  // An answer GitHub marks as incomplete cannot show that something is absent.
+  if ((out as { incomplete_results?: unknown }).incomplete_results === true) throw new Error("GitHub's search answer was incomplete");
+  return items.filter((i): i is RestIssue => typeof i === "object" && i !== null && Number.isSafeInteger((i as RestIssue).number) && (i as RestIssue).pull_request === undefined);
 }
 
 /** Like listNewestIssues, and whether GitHub's page was full (100 issues and pull requests), so that older ones may be missing. */

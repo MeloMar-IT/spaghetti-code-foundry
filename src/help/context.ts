@@ -197,6 +197,8 @@ export const HELP_PAGES: readonly HelpPage[] = [
   { id: "run-changes", path: "#/runs/:id/changes", title: "What changed in a run", roles: AU, entity: "run" },
   { id: "repos", path: "#/repos", title: "My repositories", roles: AU },
   { id: "repo", path: "#/repos/:id", title: "Repository", roles: AU, entity: "repository" },
+  { id: "product-faults", path: "#/product-faults", title: "Product faults", roles: AU },
+  { id: "product-fault", path: "#/product-faults/:id", title: "Product fault", roles: AU },
   { id: "flows", path: "#/flows", title: "Flows", roles: A },
   { id: "flow", path: "#/flows/:name", title: "Flow", roles: A },
   { id: "new-flow", path: "#/new", title: "New flow", roles: A },
