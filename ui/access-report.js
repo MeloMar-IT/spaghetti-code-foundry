@@ -147,7 +147,7 @@ export function renderAccessReport(main) {
   };
 
   mount(main,
-    pageHeader({ layout: "toolbar", title: "Access report", meta: h("span", { class: "muted" }, "Who holds which role, where, and why"),
+    pageHeader({ layout: "toolbar", title: "Access report", meta: h("span", { class: "muted" }, "Who has which role, where, and why"),
       actions: [h("span", { class: "spacer" }),
         h("a", { class: "btn", href: api.accessReportExportUrl("csv"), download: "access-report.csv" }, "Export CSV"),
         h("a", { class: "btn", href: api.accessReportExportUrl("json"), download: "access-report.json" }, "Export JSON")] }),
