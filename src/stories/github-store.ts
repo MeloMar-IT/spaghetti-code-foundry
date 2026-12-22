@@ -95,7 +95,7 @@ function toStory(x: unknown): SyncStory | undefined {
   return { number: o.number as number, title: o.title, state: typeof o.state === "string" ? o.state.toUpperCase() : "OPEN", body: typeof o.body === "string" ? o.body : "" };
 }
 
-function isNotFound(e: unknown): boolean {
+export function isNotFound(e: unknown): boolean {
   const o = e as { stderr?: unknown; message?: unknown } | undefined;
   return /Could not resolve to an Issue|Not Found|HTTP 404/i.test(`${typeof o?.stderr === "string" ? o.stderr : ""}\n${typeof o?.message === "string" ? o.message : ""}`);
 }
@@ -149,6 +149,21 @@ export class GitHubStore implements StoryStore {
     number(issue, "an issue number");
     const out = await gh(["issue", "view", String(issue), "--repo", this.repo, "--json", "state", "--jq", ".state"], undefined, timeoutMs);
     return out.trim().toUpperCase() === "CLOSED";
+  }
+  /** The state of an issue as gh prints it, upper case and not interpreted (the work source checks it). */
+  async stateText(issue: number, timeoutMs?: number): Promise<string> {
+    number(issue, "an issue number");
+    return (await gh(["issue", "view", String(issue), "--repo", this.repo, "--json", "state", "--jq", ".state"], undefined, timeoutMs)).trim().toUpperCase();
+  }
+  /** An issue as gh answers it, not checked (the work source checks it). Rejects when the issue is not there. */
+  async viewForSource(issue: number, timeoutMs?: number): Promise<{ number: number; title: string; state?: string; body?: string | null; labels?: { name: string }[]; createdAt?: string; updatedAt?: string }> {
+    number(issue, "an issue number");
+    return ghJson<{ number: number; title: string; state?: string; body?: string | null; labels?: { name: string }[]; createdAt?: string; updatedAt?: string }>(["issue", "view", String(issue), "--repo", this.repo, "--json", "number,title,state,body,labels"], undefined, timeoutMs);
+  }
+  /** Replaces the text of one comment; the comment id is digits only, the text goes through stdin. */
+  async editCommentText(commentId: string, body: string, timeoutMs?: number): Promise<void> {
+    if (typeof commentId !== "string" || !/^\d{1,20}$/.test(commentId)) throw new TypeError("not a GitHub comment id");
+    await gh(["api", `repos/${this.repo}/issues/comments/${commentId}`, "-X", "PATCH", "--input", "-"], undefined, timeoutMs, JSON.stringify({ body }));
   }
   async stateAndLabels(issue: number, timeoutMs?: number): Promise<{ state: string; labels: { name: string }[] }> {
     number(issue, "an issue number");
