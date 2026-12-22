@@ -160,7 +160,7 @@ describe("the fault file", () => {
   });
 
   /** The recovery copies of a fault file, oldest name first. */
-  const backups = (f: string) => readdirSync(dirname(f)).filter((x) => x.startsWith(`${basename(f)}.broken-`)).sort((a, b) => a.localeCompare(b)).map((x) => join(dirname(f), x));
+  const backups = (f: string) => readdirSync(dirname(f)).filter((x) => x.startsWith(`${basename(f).replace(/\.json$/, "")}.broken-`)).sort((a, b) => a.localeCompare(b)).map((x) => join(dirname(f), x));
 
   it("keeps a file that is not version 1 as a .broken copy and still records", () => {
     const f = fresh();

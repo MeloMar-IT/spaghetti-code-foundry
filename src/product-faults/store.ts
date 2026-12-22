@@ -50,8 +50,8 @@ export function readProductFaults(file: string = productFaultsFile()): { file: P
 /** The stored credentials cannot be read, so the alert text cannot be redacted. Nothing is written. */
 export class RedactionUnavailableError extends Error {}
 
-/** A name for a recovery copy that no earlier copy has: `<file>.broken-<time>-<random>`. */
-const backupName = (file: string, now: Date): string => `${file}.broken-${now.getTime()}-${randomBytes(4).toString("hex")}`;
+/** A name for a recovery copy that no earlier copy has: `<name>.broken-<time>-<random>.json` beside the file (it ends in .json so the data catalogue's temp-file patterns stay apart). */
+const backupName = (file: string, now: Date): string => `${file.replace(/\.json$/, "")}.broken-${now.getTime()}-${randomBytes(4).toString("hex")}.json`;
 
 /**
  * As readProductFaults. A broken file is moved to a new `<file>.broken-…` name, a partly damaged one is copied to a temporary file
