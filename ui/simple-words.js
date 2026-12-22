@@ -322,6 +322,7 @@ export const KIND_WORDS = {
   decision: { todo: "Decide", line: "Choose what the Foundry may do; then it goes on." },
   import_paused: { todo: "Start the Foundry", line: "It was moved here and waits for your go-ahead." },
   install_retired: { todo: "Use the new computer", line: "This Foundry moved. Nothing starts here." },
+  campaign: { todo: "Approve the campaign", line: "A campaign waits for your go-ahead or a higher cap." },
   other_install: { todo: "Stop one Foundry", line: "Two Foundries work on the same projects." },
   home_changed: { todo: "Take a look", line: "Tests changed your home folder or Keychain." },
   red_base: { todo: "See what it needs", line: "It waits until the project's checks pass again." },

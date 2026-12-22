@@ -180,7 +180,11 @@ if(what==="pulls"){if(a.includes("--search"))die("fake gh: --search is not suppo
  const pool=head===undefined?all:all.concat(Object.keys(read("FAKE_GH_LOOKUP_PULLS")).filter(k=>k.startsWith(repo+"#")).map(k=>read("FAKE_GH_LOOKUP_PULLS")[k]));
  const l=pool.filter(x=>(state==="all"||String(x.state).toLowerCase()===state)&&(head===undefined||x.headRefName===head)).slice(0,Number(opt("--limit")||30));
  console.log(JSON.stringify(l.map(x=>Object.fromEntries(fields.map(f=>[f,x[f]])))))}'
+# $FAKE_GH_PULLS (JSON {"owner/name": [pull requests in REST form, oldest first]}): "api repos/R/pulls?…" answers one page (per_page, page).
+PULLS_JS='const u=new URL("https://x/"+process.argv[2]);const repo=u.pathname.replace(/^\/repos\//,"").replace(/\/pulls$/,"");const per=Number(u.searchParams.get("per_page")||30),page=Number(u.searchParams.get("page")||1);
+const all=JSON.parse(process.env.FAKE_GH_PULLS||"{}")[repo]||[];console.log(JSON.stringify(all.slice((page-1)*per,page*per)))'
 case "$1 $2 $*" in
+  "api repos/"*"/pulls?state=open&sort=created&direction=asc&per_page="*) node -e "$PULLS_JS" "$@"; exit $? ;;
   "issue view "*"--json number,title,state,labels,comments"|"issue view "*"--json closedByPullRequestsReferences") node -e "$LOOKUP_JS" view "$@"; exit $? ;;
   "api repos/"*"/timeline?per_page="*" --method GET") node -e "$LOOKUP_JS" timeline "$@"; exit $? ;;
   "api repos/"*"/pulls/"[0-9]*" --method GET") node -e "$LOOKUP_JS" pull "$@"; exit $? ;;

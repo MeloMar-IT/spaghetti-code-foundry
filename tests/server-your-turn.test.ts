@@ -19,7 +19,10 @@ import type { RaisedNotice } from "../src/notices.js";
 import { TurnNotifier } from "../src/server/notifier.js";
 import { NoticeLog } from "../src/server/notices.js";
 import { allNext, collectNext, knownRuns } from "../src/server/next.js";
-import { asideCheck, dismissTurn, putAside, restoreTurn, turnFor, withNotNow } from "../src/server/your-turn.js";
+import { asideCheck, campaignTurns, dismissTurn, putAside, restoreTurn, turnFor, withNotNow } from "../src/server/your-turn.js";
+import type { Campaign } from "../src/campaigns/model.js";
+import { campaignsDir } from "../src/campaigns/store.js";
+import { turnMine } from "../src/server/turn-actions.js";
 import type { ApiContext } from "../src/server/server.js";
 import { recordHomeChanges } from "../src/test-home.js";
 
@@ -1348,5 +1351,58 @@ describe("Your turn notifications", () => {
       expect(a.notices).toHaveLength(1);
       log.stop();
     });
+  });
+});
+
+describe("Your turn and campaigns (#1763)", () => {
+  const ID = "33333333-3333-4333-8333-333333333333";
+  const OWNER = "11111111-1111-4111-8111-111111111111";
+  const campaign = (over: Record<string, unknown> = {}): Campaign => ({
+    version: 1, id: ID, title: "Bump Node", text: "Use Node 22", owner: OWNER, workspace: "default", created: "2026-01-01T00:00:00.000Z",
+    state: "awaiting_approval", stateSince: "2026-03-01T12:00:00.000Z", dryRun: 2, repos: [{ name: "acme/a", repoId: "ra" }], ...over,
+  }) as Campaign;
+  const put = (c: Campaign) => {
+    mkdirSync(campaignsDir(), { recursive: true });
+    writeFileSync(join(campaignsDir(), `${c.id}.json`), JSON.stringify(c));
+  };
+  afterEach(() => rmSync(campaignsDir(), { recursive: true, force: true }));
+
+  it("campaignTurns: one item for awaiting_approval and cap_reached, none for the other states", () => {
+    const names = (id: string) => (id === OWNER ? "Ann" : "deleted account");
+    const out = campaignTurns([campaign(), campaign({ id: "44444444-4444-4444-8444-444444444444", state: "cap_reached" }), campaign({ state: "running" }), campaign({ state: "finished" }), campaign({ state: "dry_run" })], names);
+    expect(out).toHaveLength(2);
+    expect(out[0]).toMatchObject({ key: `campaign|${ID}|awaiting_approval`, owner: OWNER, ownerName: "Ann", dismissable: false, stamp: "2026-03-01T12:00:00.000Z", since: "2026-03-01T12:00:00.000Z" });
+    expect(out[0]!.next).toMatchObject({ kind: "campaign", who: "You" });
+    expect(out[1]!.next.why).toContain("spending cap");
+    for (const s of out) expect(JSON.stringify(s)).not.toContain("$");
+  });
+
+  it("turnFor lists a waiting campaign for the admin page, with its owner, and nothing for a running one", () => {
+    put(campaign());
+    const found = items(stub()).filter((i) => i.next.kind === "campaign");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ owner: OWNER, dismissable: false });
+    put(campaign({ state: "running" }));
+    expect(items(stub()).some((i) => i.next.kind === "campaign")).toBe(false);
+  });
+
+  it("turnMine: the owner and an admin see the campaign, another account does not, and it is listed once", () => {
+    put(campaign());
+    const ctx = stub();
+    const mine = turnMine(ctx, { id: OWNER }, false, NOW).items.filter((i) => i.kind === "campaign");
+    expect(mine).toMatchObject([{ campaign: ID, acts: [] }]);
+    expect(mine[0]!.key).toMatch(/^m-/);
+    expect(turnMine(ctx, { id: "99999999-9999-4999-8999-999999999999" }, true, NOW).items.filter((i) => i.kind === "campaign")).toHaveLength(1);
+    expect(turnMine(ctx, { id: "22222222-2222-4222-8222-222222222222" }, false, NOW).items.filter((i) => i.kind === "campaign")).toEqual([]);
+    expect(JSON.stringify(turnMine(ctx, { id: OWNER }, false, NOW))).not.toContain("acme/a");
+  });
+
+  it("turnMine leaves a campaign of a workspace the owner is not in out, and lists a campaign once, however often its item is built", () => {
+    put(campaign({ workspace: "some-team" }));
+    expect(turnMine(stub(), { id: OWNER }, false, NOW).items.filter((i) => i.kind === "campaign")).toEqual([]);
+    expect(turnMine(stub(), { id: OWNER }, true, NOW).items.filter((i) => i.kind === "campaign")).toHaveLength(1);
+    // the same campaign twice in the list (an old copy) is one item: the key is the same
+    const twice = campaignTurns([campaign(), campaign()], () => "Ann");
+    expect(new Set(twice.map((s) => s.key)).size).toBe(1);
   });
 });

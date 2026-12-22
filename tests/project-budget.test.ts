@@ -5,7 +5,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { addRepo, checkRepoBudget, getRepo, listAllRepos, listRepos, projectDailyBudget, projectRecord, reposPath, setRepoBudget, setRepoAuth } from "../src/auth/repos.js";
 import { RepoError } from "../src/auth/repo-url.js";
 import { createUser, setView } from "../src/auth/users.js";
-import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, isProjectBudgetStop, isUserBudgetStop, projectOfVars, spentTodayByProject } from "../src/engine/state.js";
+import { PROJECT_BUDGET_REASON, USER_BUDGET_REASON, isProjectBudgetStop, isUserBudgetStop, progressFromRuns, projectOfVars, spentByStory, spentTodayByProject } from "../src/engine/state.js";
+import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { nextStep, runNextStep } from "../src/next-step.js";
 import { projectBudgetLeft } from "../src/queue/watcher.js";
 import { statusHelp, statusName } from "../src/words.js";
@@ -175,5 +176,76 @@ describe("the next step of a project at its cap", () => {
       expect(statusName("project_limit", { user })).toBe("paused — the project's limit for today is reached");
       expect(statusHelp("project_limit", { user })).not.toMatch(/[$\d]/);
     }
+  });
+});
+
+describe("the cost and the end of a campaign's stories (#1763)", () => {
+  let base: string;
+  let runs: string;
+  const put = (dir: string, id: string, over: Record<string, unknown>) => {
+    mkdirSync(join(dir, id), { recursive: true });
+    writeFileSync(join(dir, id, "run.json"), JSON.stringify({ runId: id, startedAt: "2026-03-01T08:00:00.000Z", totalCostUsd: 1, owner: "ann", status: "succeeded", vars: {}, ...over }));
+  };
+  const story = (repo: string, issue: string | number) => ({ vars: { github_repo: repo, issue: String(issue) } });
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), "factory-story-spent-"));
+    runs = join(base, "runs");
+    mkdirSync(runs);
+  });
+  afterEach(() => rmSync(base, { recursive: true, force: true }));
+
+  it("spentByStory sums per story over all days, in any case, and leaves other issues and runs without an issue out", () => {
+    put(runs, "20260101-080000-0001", { ...story("Acme/A", 7), startedAt: "2026-01-01T08:00:00.000Z", totalCostUsd: 1.5 });
+    put(runs, "20260301-080000-0002", { ...story("acme/a", 7), totalCostUsd: 2 });
+    put(runs, "20260301-080000-0003", { ...story("acme/a", 8), totalCostUsd: 9 });
+    put(runs, "20260301-080000-0004", { vars: { github_repo: "acme/a" }, totalCostUsd: 9 });
+    put(runs, "20260301-080000-0005", { ...story("acme/a", "x1"), totalCostUsd: 9 });
+    const by = spentByStory(runs);
+    expect(by.get("acme/a#7")).toBeCloseTo(3.5);
+    expect(by.get("acme/a#8")).toBe(9);
+    expect(by.size).toBe(2);
+  });
+
+  it("counts runs-archive and workspace runs folders, and skips a cost that is not finite", () => {
+    put(join(base, "runs-archive"), "20260301-080000-0001", { ...story("acme/a", 7), totalCostUsd: 2 });
+    put(join(base, "workspaces", "team-a", "runs"), "20260301-080000-0002", { ...story("acme/a", 7), totalCostUsd: 3 });
+    put(runs, "20260301-080000-0003", { ...story("acme/a", 7), totalCostUsd: "NaN" });
+    put(runs, "20260301-080000-0004", { ...story("acme/a", 7), totalCostUsd: null });
+    expect(spentByStory(runs).get("acme/a#7")).toBe(5);
+  });
+
+  it("spentByStory throws when a run file cannot be read, so nothing is filed on a guess", () => {
+    put(runs, "20260301-080000-0001", { ...story("acme/a", 7) });
+    writeFileSync(join(runs, "20260301-080000-0001", "run.json"), "{not json");
+    expect(() => spentByStory(runs)).toThrow();
+  });
+
+  it("progressFromRuns: the latest run of a story gives done, failed or open; a Done run older than the board's week still counts", () => {
+    put(runs, "20250101-080000-0001", { ...story("acme/a", 1), startedAt: "2025-01-01T08:00:00.000Z", status: "succeeded" });
+    put(runs, "20260301-080000-0002", { ...story("acme/b", 2), status: "failed" });
+    put(runs, "20260301-080000-0003", { ...story("acme/c", 3), status: "cancelled" });
+    put(runs, "20260301-080000-0004", { ...story("acme/d", 4), status: "running" });
+    put(runs, "20260301-080000-0005", { ...story("acme/e", 5), status: "waiting" });
+    put(runs, "20260301-080000-0006", { ...story("acme/f", 6), status: "stopped" });
+    // an earlier failure that a later success replaced, and an earlier success that a later failure replaced
+    put(runs, "20260201-080000-0007", { ...story("acme/g", 7), startedAt: "2026-02-01T08:00:00.000Z", status: "failed" });
+    put(runs, "20260301-080000-0008", { ...story("acme/g", 7), status: "succeeded" });
+    put(runs, "20260201-080000-0009", { ...story("acme/h", 8), startedAt: "2026-02-01T08:00:00.000Z", status: "succeeded" });
+    put(runs, "20260301-080000-0010", { ...story("acme/h", 8), status: "failed" });
+    const p = progressFromRuns(runs);
+    expect([...p].map(([k, v]) => [k, v.state]).sort((a, b) => (a[0]! < b[0]! ? -1 : 1))).toEqual([
+      ["acme/a#1", "done"], ["acme/b#2", "failed"], ["acme/c#3", "failed"], ["acme/d#4", "open"], ["acme/e#5", "open"], ["acme/f#6", "open"], ["acme/g#7", "done"], ["acme/h#8", "failed"],
+    ]);
+    expect(p.has("acme/z#9")).toBe(false);
+  });
+
+  it("progressFromRuns: a run a restart interrupted is open (it resumes by itself), a cancelled one is failed", () => {
+    put(runs, "20260301-080000-0001", { ...story("acme/r", 1), status: "failed", reason: RESTART_INTERRUPTED });
+    put(runs, "20260301-080000-0002", { ...story("acme/c", 2), status: "cancelled", reason: "cancelled by a person" });
+    put(runs, "20260301-080000-0003", { ...story("acme/k", 3), status: "cancelled", reason: RESTART_INTERRUPTED });
+    const p = progressFromRuns(runs);
+    expect(p.get("acme/r#1")?.state).toBe("open");
+    expect(p.get("acme/c#2")?.state).toBe("failed");
+    expect(p.get("acme/k#3")?.state).toBe("open");
   });
 });

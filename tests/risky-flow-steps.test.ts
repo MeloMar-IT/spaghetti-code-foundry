@@ -148,6 +148,21 @@ describe("the risky-area steps in the story flows", () => {
     expect(pass!.test("VERDICT: CHANGES")).toBe(false);
   });
 
+  it.each(FLOWS)("%s: address_reliability works only on the newest round's blocking findings (#1836)", (name) => {
+    const prompt = (stepOf(name, "address_reliability") as ClaudeStep).prompt;
+    expect(prompt).toContain("the findings of the newest round");
+    expect(prompt).toContain("marked `<- blocks`");
+    expect(prompt).toContain("do not work on it again");
+    expect(prompt).toContain("If the list is empty or has no such block, use the [high]");
+    expect(prompt).toContain("Add no tests for other");
+    expect(prompt).not.toContain("Where a failure is covered only by fakes or not at all, add a test of the");
+    expect(prompt).toContain("A reliability review of your change found the problems below");
+    expect(prompt).toContain("DISAGREE F<n>: ");
+    expect(prompt).toContain("{{steps.risky_round.output}}");
+    expect(prompt).toContain("{{steps.reliability_review.output}}");
+    expect((stepOf(name, "fix_chain") as ClaudeStep).prompt).toContain("write it as a real test of the whole chain");
+  });
+
   it.each(FLOWS)("%s: the three fix prompts tell the coder never to remove areas or chain tests", (name) => {
     for (const id of ["fix_chain", "address_reliability", "fix_tests_3"]) {
       const prompt = (stepOf(name, id) as ClaudeStep).prompt;

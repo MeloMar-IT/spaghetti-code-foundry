@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.4`):
+The public names are (plugin API `0.5`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.4"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.5"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -41,12 +41,14 @@ The public names are (plugin API `0.4`):
 | `RunOptions`, `ResumeOptions`, `RunSummary`, `StepRecord`, `RunStatus` | types | Options and results of a run |
 | `PluginApi` | type | The object `register(api)` gets |
 | `UsageEvent`, `UsageHandler` | types | A usage event, and the function `api.onUsage` takes |
+| `WorkSource`, `WorkItem`, `WorkComment` | types | A work source a plugin supplies, and the items and comments it returns (see [Work sources](#work-sources)) |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
 `api.workspaces(store)` (see [Workspaces](#workspaces)) and `api.check(point, fn)` (see
 [Checks before a run or a step](#checks-before-a-run-or-a-step)). Version `0.4` added
-`api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)).
+`api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
+`api.workSource(source)` (see [Work sources](#work-sources)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -70,12 +72,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.4") throw new Error("needs plugin API 0.3");
+  if (api.version !== "0.5") throw new Error("needs plugin API 0.5");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.4"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.5"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -84,6 +86,7 @@ export function register(api) {
 - `api.workspaces(store)` supplies the list of workspaces. See [Workspaces](#workspaces).
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
+- `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - A plugin fails the start when it cannot be found or imported, has no `register`, throws, or does
   not finish `register` within 30 seconds. The server then does not start at all.
 - Refused: a relative path, a URL, a built-in Node module, and a module inside a runs folder or a
@@ -143,7 +146,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.4"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.5"` in this release.
 
 ## Usage events
 
@@ -316,6 +319,67 @@ and password and profile changes of provider accounts answer 409. Blocking and d
 provider user sees only its one workspace (or `default`) and cannot read `GET /api/info`; an admin can.
 Each sign-in is audited as `sign-in` with `target: "identity-provider"`, and later actions carry the
 account's id as `by`.
+
+## Work sources
+
+`api.workSource(source)` supplies a named source of work items (#1767, part 1 of #1644). It may be
+called once, and only while `register(api)` runs. Detect it with `typeof api.workSource === "function"`.
+In this release the watcher does not read a plugin source yet: the supply, the checks and the GitHub
+adapter are in place, and a watcher that picks a source comes in a later part. The GitHub issues
+source is the built-in one and keeps its own path.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.workSource({
+    name: "tracker",                                   // 1 to 40 lower-case letters, digits or dashes, starting with a letter
+    async listOpen(status, limit, signal) { return [{ id: 1, title: "Fix it", body: "", statuses: [status], state: "open" }]; },
+    async read(id, signal) { return null; },           // null when there is no such item
+    async postComment(id, body, signal) { return { id: "c1" }; },
+    async editComment(id, commentId, body, signal) {},
+    async addStatus(id, status, signal) {},
+    async removeStatus(id, status, signal) {},
+    async isClosed(id, signal) { return false; },
+  });
+}
+```
+
+The source has seven functions. Each may return a value or a promise.
+
+| Function | Arguments | Answer |
+|---|---|---|
+| `listOpen` | `status` (a status name), `limit` (1 to 1000), `signal` | an array of open items with that status; more than `limit` are cut to `limit` |
+| `read` | `id`, `signal` | `{ item, comments }`, or `null` when there is no such item |
+| `postComment` | `id`, `body`, `signal` | `{ id }`: the id of the new comment (a string) |
+| `editComment` | `id`, `commentId`, `body`, `signal` | anything; the answer is not read |
+| `addStatus` | `id`, `status`, `signal` | anything; the answer is not read |
+| `removeStatus` | `id`, `status`, `signal` | anything; the answer is not read |
+| `isClosed` | `id`, `signal` | `true` or `false` |
+
+- **Item.** `id` (a positive whole number, unique in the source), `title` (1 to 1000 characters),
+  `body` (text, at most 100000 characters), `statuses` (up to 100 names), `state` (`"open"` or
+  `"closed"`; `listOpen` only accepts `"open"`), and optional `createdAt` and `updatedAt` (dates).
+- **Comment.** `id` (a string, up to 100 characters), `author`, `body`, `createdAt` (a date) and
+  `mine` (`true` for a comment the Foundry wrote through this source). A `read` answer has at most 5000 comments.
+- **Ids are numbers.** A comment id is a string. Names are text up to 100 characters with no control
+  characters.
+- **Limits.** Each call has 30 seconds. The `signal` is aborted at the deadline; stop your work when it
+  fires. At most 8 calls may be waiting at once; a call beyond that is refused without asking. A call
+  that runs past its deadline keeps running in your code, but its answer is ignored.
+- **Failure.** A throw, a rejection, a timeout, a refused call or an answer that is not valid makes the
+  call fail with a message in fixed words, such as `work source "tracker": read() failed`. The text of
+  your error is not passed on. Each problem is listed once in the problem list (`scf plugins`, `GET /api/plugins`).
+- **Wrong use stops the start.** A second `workSource` call (in this plugin or another), a call after
+  `register(api)` has ended, or a source without all seven functions gives a `PluginLoadError` that names
+  the plugin.
+- **Names.** The name `github` is reserved for the built-in source. A second plugin with a name that is
+  already supplied is not used; the problem list says which plugin holds the name, and the first one stays.
+- **Removal.** When the plugin is disposed, or the start fails after this plugin, its source is removed,
+  and any handle kept from before refuses every call.
+- **Not in this part.** A source cannot create, close or reopen items, search for items, or tidy closed
+  items. A watcher that uses a plugin source will not run flows that read the item with the story tool,
+  and comments from a plugin source cannot approve or overrule a run. Branches, pull requests, merges and
+  CI stay with the repository.
 
 ## Semantic versioning
 
