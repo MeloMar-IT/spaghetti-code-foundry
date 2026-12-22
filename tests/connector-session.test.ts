@@ -115,6 +115,13 @@ describe("connectorTargetRefusal", () => {
     expect(connectorTargetRefusal(o)).toBeUndefined();
   });
 
+  it("refuses a connector with a credential on Codex (its address would be on the command line), and not on Claude", () => {
+    const withCredential = approved.map((c) => (c.id === "jira" ? { ...c, credential: "jira-token" } : c));
+    expect(connectorTargetRefusal({ ...o, agent: "codex", grant: whole, approved: withCredential })).toContain("[connector-credential-codex]");
+    expect(connectorTargetRefusal({ ...o, agent: "claude", approved: withCredential })).toBeUndefined();
+    expect(connectorTargetRefusal({ ...o, agent: "codex", grant: whole })).toBeUndefined();
+  });
+
   it("refuses stdio on every agent, and Copilot always", () => {
     const grant = { connectors: ["local"], mcp: ["local/run"], withheld: [] };
     for (const agent of ["claude", "codex", "copilot"] as const) expect(connectorTargetRefusal({ ...o, agent, requested: ["local"], grant })).toContain("[connector-stdio]");
