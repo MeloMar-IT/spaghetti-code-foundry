@@ -87,6 +87,13 @@ describe("a buildable story", () => {
   const story = (parts: BuildableParts = PARTS, o: Partial<Parameters<typeof buildStory>[1]> = {}) =>
     buildStory(finding(), { lines: undefined, builtinSteps: steps, buildable: parts, ...o });
 
+  it("shows the size counts of a disk-low finding, also when the lines are left out", () => {
+    const f = finding({ detector: "disk-low", fingerprint: "disk-low", evidence: { counts: { free_mb: 100, total_mb: 1000, limit_percent: 10, other_used_mb: 700, runs_workspace_mb: 50 } } });
+    const { body } = buildStory(f, { lines: undefined, builtinSteps: steps });
+    expect(body).toContain("other used mb: 700");
+    expect(body).toContain("runs workspace mb: 50");
+  });
+
   it("has all headings, numbered criteria, one fenced verification command and the fact marks", () => {
     const { title, body } = story();
     expect(title).toBe(PARTS.title);
