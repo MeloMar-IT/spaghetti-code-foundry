@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models.", "approvals."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -163,6 +163,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "router.fallback": A("Fallback models", "Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets.", "new-runs", "models.js"),
   "router.fallback_on": A("Fall back on", "Whether a rate limit, a used-up budget or both make an agent step try the fallback models.", "new-runs", "models.js"),
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
+  "approvals.four_eyes": G("A second person approves", "On, nobody may approve a change they started (a run or a story) and service accounts may not approve at all; off, approvals work as before."),
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
   "local_models.places": N("Steps at once per local model", "How many agent steps run at once on each local provider (Ollama, LM Studio); the others wait their turn, and the wait does not count against their time limit; 0 means no limit."),

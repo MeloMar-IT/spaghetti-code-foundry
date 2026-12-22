@@ -658,6 +658,8 @@ export const ConfigSchema = z
     isolate_agents: z.boolean().default(true),
     /** Block pushes whose new commits add secrets (API keys, private keys, .env files). */
     secret_scan: z.boolean().default(true),
+    /** Approvals (#1703). `four_eyes`: nobody approves a change they started (a run or a story), and service accounts approve nothing. */
+    approvals: z.object({ four_eyes: z.boolean().default(false) }).strict().prefault({}),
     /** The redesigned pages (still being built); off by default. */
     ui: z.object({ redesign: z.boolean().default(false) }).strict().prefault({}),
     /** The Simple view. `help_contact`: who a person can ask, shown as plain text on the Help page (`#/help`); not set: the line is hidden. */
