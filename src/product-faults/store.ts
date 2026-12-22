@@ -201,13 +201,126 @@ export function saveFaultInvestigation(id: string, inv: FaultInvestigation, expe
   return true;
 }
 
+/** The bug story of one fault (#1804), kept in `<name>.stories.json`. `pending` is saved before the create call and kept until its effect is known. */
+export interface FaultStory {
+  at: string;
+  issue?: number;
+  url?: string;
+  pending?: { at: string };
+  /** Why there is no story now (one short fixed line). */
+  problem?: string;
+}
+
+const MAX_PROBLEM = 300;
+
+/**
+ * The stories live beside the fault record, in `<name>.stories.json`, for the same reason as the investigations: an older Foundry
+ * rewrites the record from the fields it knows, and never reads or writes this file. (#1804)
+ */
+export const storiesFile = (file: string): string => `${file.replace(/\.json$/, "")}.stories.json`;
+
+function tidyStory(v: unknown): FaultStory | undefined {
+  if (!isObject(v)) return undefined;
+  const { at, issue, url, pending, problem } = v;
+  if (!isTime(at)) return undefined;
+  if (issue !== undefined && !(typeof issue === "number" && Number.isSafeInteger(issue) && issue >= 1)) return undefined;
+  if (url !== undefined && !(typeof url === "string" && url.startsWith("https://github.com/") && url.length <= 300)) return undefined;
+  if (problem !== undefined && !(typeof problem === "string" && problem.length >= 1 && problem.length <= MAX_PROBLEM)) return undefined;
+  let pend: FaultStory["pending"];
+  if (pending !== undefined) {
+    if (!isObject(pending) || !isTime(pending.at)) return undefined;
+    pend = { at: pending.at };
+  }
+  return { at, ...(issue !== undefined ? { issue } : {}), ...(url !== undefined ? { url } : {}), ...(pend ? { pending: pend } : {}), ...(problem !== undefined ? { problem } : {}) };
+}
+
+/** As readInvestigations: missing is none; not JSON or not version 1 is none and `broken`; a malformed entry is left out (`partial`). */
+export function readFaultStories(file: string = productFaultsFile()): { map: Map<string, FaultStory>; broken: boolean; partial: boolean } {
+  const map = new Map<string, FaultStory>();
+  let text: string;
+  try {
+    text = readFileSync(storiesFile(file), "utf8");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { map, broken: false, partial: false };
+    throw e;
+  }
+  let j: unknown;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return { map, broken: true, partial: false };
+  }
+  if (!isObject(j) || j.version !== 1 || !isObject(j.stories)) return { map, broken: true, partial: false };
+  const entries = Object.entries(j.stories);
+  for (const [id, v] of entries) {
+    const s = /^[0-9a-f]{64}$/.test(id) ? tidyStory(v) : undefined;
+    if (s) map.set(id, s);
+  }
+  return { map, broken: false, partial: map.size < entries.length };
+}
+
+/**
+ * Changes the story entry of one fault: `next` gets the current entry and returns the new one, or undefined for no write. Entries of
+ * faults that are gone are dropped. False when nothing was written (the fault is gone, or `next` said no). Load and write with no
+ * await between: the caller holds withAuthLock. A damaged stories file is kept under a new name first; when that fails this throws.
+ */
+export function saveFaultStory(id: string, next: (cur: FaultStory | undefined) => FaultStory | undefined, now: Date, file: string = productFaultsFile()): boolean {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const faults = readProductFaults(file).file.faults;
+  if (!faults.some((f) => f.id === id)) return false;
+  const side = readFaultStories(file);
+  const entry = next(side.map.get(id));
+  if (!entry) return false;
+  keepDamaged(storiesFile(file), side.broken, side.partial, now);
+  side.map.set(id, entry);
+  const live = new Set(faults.map((f) => f.id));
+  const stories = Object.fromEntries([...side.map].filter(([k]) => live.has(k)));
+  writeAtomic(storiesFile(file), JSON.stringify({ version: 1, stories }, null, 2) + "\n");
+  return true;
+}
+
+/** A fault in the list: the summary, the verdict (never `template`), whether only a person can fix it, its story and why there is none. */
+export type FaultListItem = FaultSummary & {
+  verdict?: "bug" | "one-off" | "person";
+  forPerson?: true;
+  story?: { issue: number; url?: string };
+  problem?: string;
+};
+
+function listItem(f: ProductFault, story: FaultStory | undefined): FaultListItem {
+  const verdict = f.investigation && f.investigation.verdict !== "template" ? f.investigation.verdict : undefined;
+  return {
+    ...faultSummary(f),
+    ...(verdict ? { verdict } : {}),
+    ...(verdict === "person" ? { forPerson: true as const } : {}),
+    ...(story?.issue !== undefined ? { story: { issue: story.issue, ...(story.url !== undefined ? { url: story.url } : {}) } } : {}),
+    ...(story?.problem !== undefined && story.issue === undefined ? { problem: story.problem } : {}),
+  };
+}
+
+/** Stories are an extra: a stories file that cannot be read leaves the faults without them. */
+function storiesOrNone(file: string): Map<string, FaultStory> {
+  try {
+    return readFaultStories(file).map;
+  } catch {
+    return new Map();
+  }
+}
+
 /** The faults of one repository, newest `lastSeen` first (ties by id), without their text. `partial` says that records of the file were lost. */
-export function listProductFaults(repo: string, file: string = productFaultsFile()): { faults: FaultSummary[]; partial: boolean } {
+export function listProductFaults(repo: string, file: string = productFaultsFile()): { faults: FaultListItem[]; partial: boolean } {
   const r = readProductFaults(file);
   const want = repo.toLowerCase();
+  const stories = storiesOrNone(file);
   const faults = r.file.faults
     .filter((f) => f.repo.toLowerCase() === want)
     .sort((a, b) => (a.lastSeen > b.lastSeen ? -1 : a.lastSeen < b.lastSeen ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(faultSummary);
+    .map((f) => listItem(f, stories.get(f.id)));
   return { faults, partial: r.partial === true || r.broken };
+}
+
+/** One fault with its text, investigation and story; undefined when there is none with this id. */
+export function readProductFault(id: string, file: string = productFaultsFile()): { fault: ProductFault; item: FaultListItem } | undefined {
+  const fault = readProductFaults(file).file.faults.find((f) => f.id === id);
+  return fault ? { fault, item: listItem(fault, storiesOrNone(file).get(id)) } : undefined;
 }

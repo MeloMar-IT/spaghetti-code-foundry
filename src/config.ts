@@ -14,7 +14,7 @@ import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
-import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
+import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { GroupRoleListSchema } from "./auth/group-roles.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
@@ -659,6 +659,8 @@ export const ConfigSchema = z
     isolate_agents: z.boolean().default(true),
     /** Block pushes whose new commits add secrets (API keys, private keys, .env files). */
     secret_scan: z.boolean().default(true),
+    /** Approvals (#1703). `four_eyes`: nobody approves a change they started (a run or a story), and service accounts approve nothing. */
+    approvals: z.object({ four_eyes: z.boolean().default(false) }).strict().prefault({}),
     /** The redesigned pages (still being built); off by default. */
     ui: z.object({ redesign: z.boolean().default(false) }).strict().prefault({}),
     /** The Simple view. `help_contact`: who a person can ask, shown as plain text on the Help page (`#/help`); not set: the line is hidden. */

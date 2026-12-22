@@ -1,0 +1,267 @@
+// The Jira Cloud work source (REST API v2). Plain ESM, no dependencies, Node's global fetch.
+// Rules: the API token is read for each operation and kept nowhere; no header, request or raw error object goes into any
+// message; writes are never repeated by this code; every request refuses redirects and has the caller's signal.
+
+const MAX_ANSWER = 10 * 1024 * 1024;
+const MAX_TEXT = 100_000;
+const PAGE = 100;
+const MAX_COMMENTS = 5000;
+const FIELDS = ["summary", "labels", "status", "created", "updated"];
+// eslint-disable-next-line no-control-regex
+const CONTROL_G = /[\u0000-\u001f\u007f-\u009f]/g;
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
+
+export const UNKNOWN_OUTCOME = "Jira write outcome unknown; check the issue before repeating it";
+/** A successful answer whose shape is not what the plugin needs: never turned into an empty or false result. */
+const badAnswer = () => new Error("Jira gave an answer that is not valid");
+
+const clean = (v, max) => (typeof v === "string" ? v.replace(CONTROL_G, " ").trim().slice(0, max) : "");
+const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+/** A JQL string value: quoted, with backslash and quote escaped. */
+export function jqlQuote(v) {
+  return `"${String(v).replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+/** An ISO date from a Jira date such as 2026-01-01T10:00:00.000+0000; undefined when it is none. */
+export function isoDate(s) {
+  if (typeof s !== "string" || s.length > 40) return undefined;
+  const t = Date.parse(s.replace(/([+-]\d\d)(\d\d)$/, "$1:$2"));
+  return Number.isNaN(t) ? undefined : new Date(t).toISOString();
+}
+
+function abortReason(signal) {
+  return signal.reason ?? new DOMException("The operation was aborted", "AbortError");
+}
+
+async function readCapped(res, signal) {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  try {
+    let r = await reader.read();
+    while (!r.done) {
+      size += r.value.byteLength;
+      if (size > MAX_ANSWER) throw new Error("Jira gave an answer that is too large");
+      chunks.push(r.value);
+      if (signal.aborted) throw abortReason(signal);
+      r = await reader.read();
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/**
+ * `opts`: { origin, email, project?, jql?, inProgress, done }. `deps`: { token: () => string | undefined, forgetToken?, fetch? }.
+ * Returns the seven functions of the work source contract, named "jira".
+ */
+export function createJiraSource(opts, deps) {
+  const configured = (s) => same(s, opts.inProgress) || same(s, opts.done);
+  const base = opts.project !== undefined ? `project = ${jqlQuote(opts.project)}` : `(${opts.jql})`;
+
+  /** One operation: reads the token once and gives a request function. Nothing is kept after the operation. */
+  function begin(signal) {
+    const token = deps.token();
+    if (typeof token !== "string" || token === "") throw new Error("no Jira API token is stored");
+    const auth = `Basic ${Buffer.from(`${opts.email}:${token}`, "utf8").toString("base64")}`;
+    const once = async (method, path, body, write) => {
+      const doFetch = deps.fetch ?? globalThis.fetch;
+      let res;
+      try {
+        res = await doFetch(`${opts.origin}/rest/api/2${path}`, {
+          method,
+          redirect: "error",
+          signal,
+          headers: { authorization: auth, accept: "application/json", ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        });
+      } catch {
+        if (signal.aborted && !write) throw abortReason(signal);
+        throw new Error(write ? UNKNOWN_OUTCOME : "Jira did not answer");
+      }
+      if (!res.ok) {
+        res.body?.cancel().catch(() => {});
+        if (res.status === 401) deps.forgetToken?.();
+        const e = new Error(`Jira answered ${res.status}`);
+        e.status = res.status;
+        throw e;
+      }
+      let raw;
+      try {
+        raw = await readCapped(res, signal);
+      } catch (e) {
+        if (!write && signal.aborted) throw abortReason(signal);
+        throw new Error(write ? UNKNOWN_OUTCOME : e instanceof Error && e.message === "Jira gave an answer that is too large" ? e.message : "Jira did not answer");
+      }
+      if (raw === "") return null;
+      try {
+        return JSON.parse(raw);
+      } catch {
+        throw new Error("Jira gave an answer that is not JSON");
+      }
+    };
+    return {
+      /** A read: tried once more after a network failure (not after an abort or an answer). */
+      async read(path, method = "GET", body = undefined) {
+        try {
+          return await once(method, path, body, false);
+        } catch (e) {
+          if (e instanceof Error && e.message === "Jira did not answer" && !signal.aborted) return once(method, path, body, false);
+          throw e;
+        }
+      },
+      /** A write: sent once, never repeated. */
+      write: (method, path, body) => once(method, path, body, true),
+    };
+  }
+
+  /** An item from an issue answer; undefined when a field the plugin needs is missing or has the wrong type. */
+  const itemOf = (issue) => {
+    const f = issue?.fields;
+    if (!f || typeof f !== "object" || typeof f.summary !== "string" || !Array.isArray(f.labels)) return undefined;
+    if (!f.labels.every((l) => typeof l === "string")) return undefined;
+    if (!f.status || typeof f.status !== "object" || typeof f.status.name !== "string") return undefined;
+    if (typeof issue.key !== "string" || typeof issue.id !== "string") return undefined;
+    if (f.description !== undefined && f.description !== null && typeof f.description !== "string") return undefined;
+    const id = Number.parseInt(issue.id, 10);
+    if (!Number.isSafeInteger(id) || id < 1 || String(id) !== issue.id) return undefined;
+    const statusName = clean(f.status.name, 100);
+    const labels = f.labels.map((l) => clean(l, 100)).filter(Boolean);
+    const statuses = [...new Set([...labels, ...(statusName ? [statusName] : [])])].slice(0, 100);
+    const closed = f.status?.statusCategory?.key === "done" || (statusName !== "" && same(statusName, opts.done));
+    const key = clean(issue?.key, 60);
+    const created = isoDate(f.created);
+    const updated = isoDate(f.updated);
+    return {
+      id,
+      title: clean(`${key}: ${clean(f.summary, 900)}`, 1000) || `Issue ${id}`,
+      body: typeof f.description === "string" ? f.description.slice(0, MAX_TEXT) : "",
+      statuses,
+      state: closed ? "closed" : "open",
+      ...(created ? { createdAt: created } : {}),
+      ...(updated ? { updatedAt: updated } : {}),
+    };
+  };
+
+  const path = (id) => `/issue/${encodeURIComponent(String(id))}`;
+
+  async function listOpen(status, limit, signal) {
+    const clause = configured(status) ? `status = ${jqlQuote(status)}` : `labels = ${jqlQuote(status)}`;
+    const jql = `(${base}) AND ${clause} AND statusCategory != Done AND status != ${jqlQuote(opts.done)} ORDER BY created ASC`;
+    const api = begin(signal);
+    const items = [];
+    let next;
+    do {
+      if (signal.aborted) throw abortReason(signal);
+      const page = await api.read("/search/jql", "POST", { jql, fields: FIELDS, maxResults: Math.min(PAGE, limit - items.length), ...(next ? { nextPageToken: next } : {}) });
+      const issues = page?.issues;
+      if (!Array.isArray(issues)) throw badAnswer();
+      for (const issue of issues) {
+        const it = itemOf(issue);
+        if (!it) throw badAnswer();
+        if (it.state === "open" && items.length < limit) items.push(it);
+      }
+      next = typeof page.nextPageToken === "string" && page.isLast !== true ? page.nextPageToken : undefined;
+    } while (next && items.length < limit);
+    return items;
+  }
+
+  async function read(id, signal) {
+    const api = begin(signal);
+    let issue;
+    try {
+      issue = await api.read(`${path(id)}?fields=${[...FIELDS, "description"].join(",")}`);
+    } catch (e) {
+      if (e?.status === 404) return null;
+      throw e;
+    }
+    const item = itemOf(issue);
+    if (!item || item.id !== id) throw new Error("Jira gave an answer that is not valid");
+    const comments = [];
+    let me;
+    let start = 0;
+    let total = 0;
+    do {
+      if (signal.aborted) throw abortReason(signal);
+      const page = await api.read(`${path(id)}/comment?startAt=${start}&maxResults=${PAGE}&orderBy=created`);
+      if (!Array.isArray(page?.comments) || !Number.isSafeInteger(page.total) || page.total < 0) throw badAnswer();
+      const list = page.comments;
+      total = page.total;
+      if (list.length > 0 && me === undefined) {
+        const who = await api.read("/myself");
+        if (typeof who?.accountId !== "string" || who.accountId === "") throw badAnswer();
+        me = who.accountId;
+      }
+      for (const c of list) {
+        if (comments.length >= MAX_COMMENTS) break;
+        const cid = c?.id;
+        const created = isoDate(c?.created);
+        if (typeof cid !== "string" || cid === "" || cid.length > 100 || CONTROL.test(cid)) throw badAnswer();
+        if (!created || typeof c.body !== "string" || !c.author || typeof c.author !== "object") throw badAnswer();
+        comments.push({
+          id: cid,
+          author: clean(c.author.displayName, 100) || clean(c.author.accountId, 100) || "unknown",
+          body: c.body.slice(0, MAX_TEXT),
+          createdAt: created,
+          mine: typeof c.author.accountId === "string" && c.author.accountId === me,
+        });
+      }
+      start += list.length;
+      // a page with nothing on it while the total says more is an answer that does not add up
+      if (list.length === 0 && start < total) throw badAnswer();
+    } while (start < total && comments.length < MAX_COMMENTS);
+    return { item, comments };
+  }
+
+  async function postComment(id, body, signal) {
+    const r = await begin(signal).write("POST", `${path(id)}/comment`, { body });
+    const cid = String(r?.id ?? "");
+    if (!cid) throw new Error("Jira gave an answer that is not valid");
+    return { id: cid };
+  }
+
+  async function editComment(id, commentId, body, signal) {
+    if (!/^\d{1,20}$/.test(commentId)) throw new Error("the comment id is not a Jira comment id");
+    await begin(signal).write("PUT", `${path(id)}/comment/${commentId}`, { body });
+    return true;
+  }
+
+  async function addStatus(id, status, signal) {
+    if (!configured(status)) {
+      if (/\s/.test(status)) throw new Error("a Jira label must not contain spaces");
+      await begin(signal).write("PUT", path(id), { update: { labels: [{ add: status }] } });
+      return true;
+    }
+    const api = begin(signal);
+    const now = await api.read(`${path(id)}?fields=status`);
+    if (typeof now?.fields?.status?.name !== "string") throw badAnswer();
+    if (same(now.fields.status.name, status)) return true;
+    const t = await api.read(`${path(id)}/transitions`);
+    if (!Array.isArray(t?.transitions)) throw badAnswer();
+    const hit = t.transitions.find((x) => typeof x?.to?.name === "string" && same(x.to.name, status));
+    const tid = String(hit?.id ?? "");
+    if (!/^\d{1,10}$/.test(tid)) throw new Error("no Jira transition leads to that status");
+    await api.write("POST", `${path(id)}/transitions`, { transition: { id: tid } });
+    return true;
+  }
+
+  async function removeStatus(id, status, signal) {
+    if (configured(status)) return true; // a workflow status is left by a transition, not removed
+    if (/\s/.test(status)) throw new Error("a Jira label must not contain spaces");
+    await begin(signal).write("PUT", path(id), { update: { labels: [{ remove: status }] } });
+    return true;
+  }
+
+  async function isClosed(id, signal) {
+    const issue = await begin(signal).read(`${path(id)}?fields=status`);
+    const s = issue?.fields?.status;
+    if (!s || typeof s !== "object" || typeof s.name !== "string") throw badAnswer();
+    return s.statusCategory?.key === "done" || same(s.name, opts.done);
+  }
+
+  return { name: "jira", listOpen, read, postComment, editComment, addStatus, removeStatus, isClosed };
+}

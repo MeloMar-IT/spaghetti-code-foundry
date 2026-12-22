@@ -1441,7 +1441,7 @@ The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Faults in your product
 
-A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry then looks at each new fault once with a read-only agent, and keeps the result on the fault. There is no page yet, so read the list with the API. It is parts 1 and 5 of the self-repair work (#1799, #1803, #1638).
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 5 and 6 of the self-repair work (#1799, #1803, #1804, #1638).
 
 - **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
 
@@ -1457,9 +1457,12 @@ A product can tell the Foundry about a fault in the running product, so the faul
 - **Refused alerts:** a bad or missing signature, or a repository with no webhook, answers 401 with the same text for all three. A body over 64 KB answers 413, a body that is not JSON 415, a body without a usable `title` 400, and more than 60 alerts a minute for one sender or one repository answers 429 with `retry-after`.
 - **Same fault, one record:** the fault is keyed by the repository, the title and the first stack frame. A second alert with the same key adds to `count` and moves `last seen` on; it does not make a new record. The record starts in state `open`.
 - **Look at the fault:** at a normal monitor check, the Foundry looks at up to 3 open faults of the configured repositories, one after another, with a read-only agent. The agent reads the fault text and a clean copy of the default branch with its 20 newest commits, and may only read files. It does not change code, and it gets no token of the product, GitHub, Sentry or PagerDuty. Its answer is one of three verdicts: `bug` (the code is wrong; the likely commit is named), `one-off` (a one-time hiccup that needs no change) or `person` (only a person can fix it; the answer says what to do). Each answer lists the cause, the evidence (marked `observed`, `inferred` or `unknown`) and the files involved. A check does not look at a fault again when the answer is `bug` or `person`. A `one-off` waits 24 hours, and then only a newer alert brings it back. An attempt that gives no usable answer (a limit, a failed checkout or call, an unclear answer) is tried again after 1 hour. The answer is stored on the fault record in `product-faults.json`. The spend limits of the monitor's own investigations apply (`monitor.investigate` in the settings), and nothing is looked at while that switch is off.
+- **Bug story:** a fault judged `bug` gets one bug story in its own repository (`owner/name`), made with the owner's GitHub sign-in and the build label of the flow. The story title starts with `Product fault:`, and its body has the cause, the suspected commit, the files and the evidence. A hidden marker in the body finds the story again, open or closed, so a fault never gets a second one, even when a create answer was lost. `one-off` faults get no story. A `person` fault gets none either, and is shown as `forPerson`. No story is made, and the reason is kept on the fault as `problem` (shown in the list), when the autonomy level of the flow does not let a story push, when no issues watcher follows the repository, when the monitor is not allowed to make stories (off, quiet time or the circuit breaker is open), or when the daily or per-check limit of stories is used up. Fault stories count in the same limits as the Reporter's stories. A check tries at most 3 faults, and a failed GitHub call waits for the next check.
+- **Public repositories:** a repository that is public, or whose visibility GitHub does not answer for, gets a story with only a cleaned summary: no alert text and no first frame. The full text stays in the Foundry and the story links to `#/product-faults/<id>`, when `server.public_url` is set. A private repository gets the cleaned text of the alert too (the last 60 lines, at most 4,000 characters).
 - **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial.
 - **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
-- **Read the list:** `GET /api/product-faults?repo=owner/name` lists the faults of one repository: id, title, first frame, count, first and last seen and state. It never includes the alert text, and it does not include the agent's answer yet (that is kept in `product-faults.json`). An admin can read any repository; a user only a repository they own in their workspaces, and any other answers 404. A missing or badly formed `repo` answers 400.
+- **Read the list:** `GET /api/product-faults?repo=owner/name` lists the faults of one repository: id, title, first frame, count, first and last seen and state, the verdict, `forPerson`, the story and the `problem`. It never includes the alert text. An admin can read any repository; a user only a repository they own in their workspaces, and any other answers 404. A missing or badly formed `repo` answers 400. The page `#/product-faults?repo=owner/name` shows the same list; without `server.public_url` it asks for the repository.
+- **Read one fault:** `GET /api/product-faults/:id` (or the page `#/product-faults/<id>`) gives the cleaned text of the alert, the agent's answer and the story. The same access rules apply, and an unknown or badly formed id answers 404.
 
 The rules are in the permission table of section 7 (`/api/product-signals` and `/api/product-faults`).
 
@@ -2164,6 +2167,8 @@ An **approval** step pauses the run until a person decides. Approve or reject on
 `scf approve <run-id>` / `scf reject <run-id>`, or — for GitHub flows — by commenting
 `/approve` or `/reject` on the issue (only people with write access count). A waiting run shows
 a **What happens next** block with **You** as who and the approval message as the reason.
+
+**A second person approves (four-eyes rule, #1703).** With **Settings → Approvals → A second person approves** on, nobody may approve a change they started (a run or a story), and a service account may not approve at all. Approve is then greyed out for your own waiting change, with the reason shown under the header; Reject still works. The server refuses the approval too (403 with the same reason), so a direct API call or `scf approve` gets the same answer. In Your turn, the proposal of your own plan has no Approve button, only Reject. Another person can approve the change as usual. With the setting off (the default), approvals work as before.
 
 ![A change waiting for a decision, with Approve and Reject in its header](images/run-waiting.png)
 
@@ -8115,7 +8120,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `DELETE /api/campaigns/:id` | yes | yes | summary | delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it |
 | `POST /api/campaigns/:id/start` | yes | yes | summary | start a draft campaign as a dry run: it becomes `dry_run` and one story is filed in each of its first `dryRun` repositories (1 to 5, default 2), with the owner's GitHub sign-in; a repository with no enabled issues watcher is `not_watched`, a failure marks only that repository `failed`; 409 when it is not a draft; 404 as for reading it |
 | `POST /api/campaigns/:id/approve` | yes | yes | summary | approve a campaign whose dry run ended (or raise the cap of one that runs or reached it): `parallel` (a whole number 1 to 20, default 3, or the saved one) stories open at once and `capUsd` (above 0, at most 1,000,000, required); it becomes `running`, with `approvedBy` and `approvedAt`, and a sweep files the rest; any other field or value answers 400; 409 when it is a draft, in its dry run or finished; 404 as for reading it |
-| `GET /api/product-faults` | yes | yes | summary | the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo` |
+| `GET /api/product-faults` | yes | yes | summary | the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, the investigation `verdict` (`bug`, `one-off` or `person`), `forPerson`, the bug `story` made for it and the `problem` that kept one from being made, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo` |
+| `GET /api/product-faults/:id` | yes | yes | log | one fault a product reported, with its redacted text and the investigation; an admin: any; a user: only a repository they own in their workspaces, else 404 (also for an unknown or malformed id) |
 | `GET /api/repos/:id/epics/:issue` | yes | yes | summary | one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository) |
 | `POST /api/repos/:id/safe-points/restore` | yes | yes | admin | Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line |
 | `GET /api/repos/:id/ci` | yes | yes | summary | the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry |
@@ -10730,6 +10736,62 @@ A plugin can also add to the web interface. In `register(api)` it calls `api.ui(
 - **Checking.** `GET /api/plugins/ui` (any signed-in role) lists the pages and menu items you may see.
   It never shows a folder, a file path or a plugin option.
 - **Without plugins** the interface is unchanged: no plugin link, no plugin card, no plugin address.
+
+#### Jira Cloud work source
+
+The Jira plugin lets the Foundry use a Jira Cloud site as a source of work items. It is in the repository
+at `plugins/jira/`, and it is not published to a package registry yet, so you load it by its path.
+
+**What it does in this release.** It checks its settings, signs in with your email and an API token, and
+supplies a work source named `jira`. **No watcher reads a Jira site yet**, so a Jira ticket does not start
+a run in this release. Watchers that read a plugin source come in a later part of the epic.
+
+1. **Create an API token** in your Atlassian account (its security settings). Note the email address of
+   that account; the token belongs to it.
+2. **Store the token** as an admin, as a `token` credential, with the credentials API. Choose a name, such
+   as `jira-api-token`:
+
+   ```
+   POST /api/credentials
+   {"type": "token", "name": "jira-api-token", "secret": "<your token>"}
+   ```
+
+   The Credentials page then lists it with its fingerprint, never the value. The token is not written to
+   `config.yaml`, logs or responses. If no token is stored under the name, the plugin warns at start and its
+   calls fail until one is.
+3. **Put the plugin folder outside the runs folders and the repositories the Foundry works on.** A plugin
+   inside one of those folders is refused. The plugin has no dependencies, so copying `plugins/jira/` to
+   another folder is enough.
+4. **List it in `config.yaml`** with the absolute path of `jira-plugin.js`:
+
+   ```yaml
+   plugins:
+     - module: /opt/scf/plugins/jira/jira-plugin.js
+       options:
+         site: https://your-site.atlassian.net       # https, with no path
+         email: you@example.com                      # the account the token belongs to
+         token_secret: jira-api-token                # the name from step 2, not the token
+         project: PROJ                               # a project key; or jql instead (set exactly one)
+         status_in_progress: In Progress
+         status_done: Done
+   ```
+
+   - `project` is a Jira project key such as `PROJ`. `jql` is one line of Jira search text of at most
+     2000 characters, with no `ORDER BY`, such as `project = PROJ AND labels = factory`.
+   - `status_in_progress` and `status_done` are status names of your workflow; they must differ.
+   - An option that would hold a token, a password or a key is refused: the token is only ever named by
+     `token_secret`.
+   - A wrong option stops the start. The message names the option, never its value.
+5. **Restart the server**, because a change to `plugins` is read at start. Then run `scf plugins`: the Jira
+   plugin is listed with its version and with the work source `jira`.
+
+**What it sends to Jira.** Requests go to the Jira REST v2 API of your site only, and no redirect is
+followed. Each call has a 30-second limit. A read that fails on the network is tried once more; a write is
+never tried again. If the answer to a write is lost, the outcome is unknown: check the item in Jira before
+you repeat the step. An answer larger than 10 MB, or one of the wrong shape, is a failure.
+
+**Problems.** A failed call is listed once in `scf plugins` (and `GET /api/plugins`), in fixed words such as
+`work source "jira": read() failed`. Nothing from Jira's answer or from the token is shown.
 
 ### Managed services
 
@@ -14114,6 +14176,12 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `limits.monthly_budget_usd` | **Monthly budget ($):** When this month's spending (UTC) of all runs reaches this, new runs wait until next month; empty means no limit. | not set | number, more than 0 | at once | Settings |
 | `limits.workspace_keep_days` | **Keep a run's workspace (days):** A run that ended keeps its workspace folder this many days, then the folder is removed to free disk space (while the disk is nearly full, under monitor.disk\_low.percent, at most 1 day); the record, logs and evidence stay, and a resume clones again; 0 never removes it. | `3` | whole number from 0 to 3650 | at once | Settings |
 | `limits.min_free_gb` | **Least free disk space (GB):** No new run starts while less than this much disk space is free on the disk of the data folder; runs that work go on; 0 turns the check off. | `3` | number from 0 to 100000 | at once | Settings |
+
+### Settings: approvals
+
+| Setting | What it does | Default | Values | Takes effect | Where |
+| --- | --- | --- | --- | --- | --- |
+| `approvals.four_eyes` | **A second person approves:** On, nobody may approve a change they started (a run or a story) and service accounts may not approve at all; off, approvals work as before. | `false` | `true` or `false` | at once | Settings |
 
 ### Settings: ui
 
