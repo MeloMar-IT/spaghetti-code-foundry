@@ -1756,6 +1756,18 @@ Only an owner of the repository and an admin can use the preview routes. `GET` a
 
 **Where you see it.** Simple's **Try it** button uses this preview (see [Simple: My projects and the project page](#simple-my-projects-and-the-project-page)). On the repository page, Advanced and Admin show a **Preview** section: the state, the version (with the run's id when it is a check), the address when the preview is ready, the start time, the reason, and the output as plain text, with **Read again**. The address is shown as a link only when it is `http://127.0.0.1:<port>/`.
 
+### Environments on the repository page
+
+The repository page has an **Environments** section right after **Preview**. For each environment that an admin named (see the permission table for `PUT /api/admin/repos/:id/environments`), it shows what GitHub's deployments say is live there: the short commit (7 characters), how long ago it was deployed, and its address when it is an `https` address (other text is shown as plain text). An environment with a successful deployment is read from GitHub's newest deployment whose latest status is `success`; a newer deployment that is still in progress is skipped. Each environment shows one of four lines:
+
+- **Commit … · deployed …** — the newest successful deployment was found.
+- **Nothing deployed yet** — GitHub has no deployment for the environment.
+- **Unknown: …** — the reason is given in plain words. Examples: the history ran out of its page limit (the newest 100 deployments) or its time limit (30 seconds) before a successful one was found; GitHub did not answer in time; the answer was not valid (for example, a commit id that is not 40 hex characters); or the repository is local, or uses the server's own sign-in, so GitHub is not asked.
+
+A read uses the repository's own sign-in and stops after 10 seconds per GitHub call and 30 seconds per repository. A good read is kept for 5 minutes and a failed one for 60 seconds, for at most 200 repositories, so reopening the page makes no new call to GitHub. **Read again** asks GitHub again at once. The list is read in the same way for the owner and for an admin; another user gets "not found".
+
+Admins also get a labelled box, **Environments (YAML or JSON)**, with **Save**. A save replaces the list and empties the cache, so the next read is fresh. When no environment is marked `production: true`, the section says "no production environment set".
+
 ### Safe points
 
 A safe point is a recent version of a project that a successful run or a release left green. The Advanced repository page has a **Safe points** section that lists the last 10 of them, newest first. Each line shows the time, the change titles that the version includes, who started it ("you", "the Foundry" or "someone else"; an admin also sees the name), and the short commit id with its branch.
@@ -8046,6 +8058,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/repos/:id/run-image` | yes | yes | admin | name the own run image of your repository (an admin: any repository): { image: "name@sha256:…" } or null for the Foundry's image; only a digest is accepted; runs use it only with containers.runs on and after an administrator adds it to containers.allowed_images; writes an audit line |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
+| `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
 | `DELETE /api/repos/:id/preview` | yes | yes | admin | stop the preview of your repository and remove its folder |
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
