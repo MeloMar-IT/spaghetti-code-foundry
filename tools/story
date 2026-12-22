@@ -19,6 +19,9 @@
 //   story login                                                print the login gh acts as
 //   story pr-text <pr> | pr-review-comments <pr> | pr-reviews <pr>   print what a pull request holds, as text
 //   story ci-last --branch <branch>                            the newest completed GitHub CI run of each workflow on the branch, as JSON (GitHub only)
+//   story ci-failed-run --branch <branch>                      the id of the newest failed CI run of the branch, or nothing (store: ciLatestFailed)
+//   story ci-run <run> | ci-failed-log <run>                   the run's summary or its failed log (live gh, GitHub only)
+//   story permission <login>                                   the login's permission on the repository
 //   story pr-merge <branch> | pr-checks <branch> | pr-checkout <pr>   squash-merge, wait for the checks, check out (live gh)
 // pr-open, pr-close and pr-merge are delivery: below the autonomy level delivery-handoff (FACTORY_NO_PUSH is set) they exit 1 and call no gh.
 // Live gh: gh writes straight to this process's stdout and stderr and the exit status is gh's own (128 + n after signal n).
@@ -35,7 +38,9 @@ function fail(msg) {
 }
 
 const PR = /^[1-9]\d{0,14}$/;
-const branchOk = (v) => !v.startsWith("-") && !/\s/.test(v);
+const RUN = /^[1-9]\d{0,14}$/;
+const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const branchOk =(v) => !v.startsWith("-") && !/\s/.test(v);
 
 // Per subcommand: arg (a positional: "pr" number or "branch"), values (flags with one value), repeats (flags that may repeat),
 // switches, required (flags that must be given; a value may be empty unless it is in `nonEmpty`), branches (flags whose value is a branch),
@@ -45,6 +50,20 @@ const timeoutMs = (c) => (c.values.has("--timeout-sec") ? Number.parseInt(c.valu
 const read = (method) => ({ issue: true, run: (c) => c.store[method](c.issue) });
 const prText = (method) => ({ arg: "pr", run: (c) => c.store[method](Number(c.arg)) });
 const live = (method, arg, gated) => ({ arg, gated, run: (c) => c.store[method](arg === "pr" ? Number(c.arg) : c.arg) });
+const ciLive = (method) => ({
+  arg: "run",
+  run: (c) => (c.store[method] ? c.store[method](Number(c.arg)) : Promise.reject(new Error("story: CI is not available for this store\n"))),
+});
+// The id of the newest failed run, as a line; nothing for an empty list. The parser is src/stories/ci-last.ts.
+function failedRunLine(c, text) {
+  let id;
+  try {
+    id = c.failedRunId(text);
+  } catch (e) {
+    throw new Error(`story: ${e.message}\n`);
+  }
+  return id === undefined ? "" : `${id}\n`;
+}
 const COMMANDS = new Map([
   ["view", read("stepIssue")],
   ["body", read("stepBody")],
@@ -98,6 +117,13 @@ const COMMANDS = new Map([
     values: ["--branch"], required: ["--branch"], nonEmpty: ["--branch"], branches: ["--branch"],
     run: (c) => (c.store.stepLastCi ? c.store.stepLastCi(c.values.get("--branch")) : Promise.reject(new Error("story: CI is not available for this store\n"))),
   }],
+  ["ci-failed-run", {
+    values: ["--branch"], required: ["--branch"], nonEmpty: ["--branch"], branches: ["--branch"],
+    run: async (c) => failedRunLine(c, await c.store.ciLatestFailed(c.values.get("--branch"), 30_000)),
+  }],
+  ["ci-run", ciLive("stepCiRun")],
+  ["ci-failed-log", ciLive("stepCiFailedLog")],
+  ["permission", { arg: "login", run: async (c) => `${(await c.store.permission(c.arg, 30_000)).trim()}\n` }],
   ["pr-merge", live("stepMerge", "branch", true)],
   ["pr-checks", live("stepChecks", "branch")],
   ["pr-checkout", live("stepCheckout", "pr")],
@@ -134,6 +160,8 @@ for (let i = 0; i < rest.length; i++) {
   }
 }
 if (spec.arg === "pr" && !(arg !== undefined && PR.test(arg))) fail("give the pull request number");
+if (spec.arg === "run" && !(arg !== undefined && RUN.test(arg))) fail("give the CI run number");
+if (spec.arg === "login" && !(arg !== undefined && LOGIN.test(arg))) fail("give a login");
 if (spec.arg === "branch" && arg === undefined) fail("give the branch");
 if (spec.arg === "branch" && !branchOk(arg)) fail(`not a branch: ${arg}`);
 for (const f of spec.required ?? []) if (!values.has(f)) fail(`${sub} needs ${f} <value>`);
@@ -156,7 +184,7 @@ const repo = process.env.FACTORY_VAR_GITHUB_REPO ?? "";
 if (lib ? !lib.isStoryRepoName(repo) : !/^[\w.-]+\/[\w.-]+$/.test(repo)) fail("set var github_repo to owner/repo");
 // A local project has no pull requests: refuse before the store is loaded or anything is called.
 if (sub.startsWith("pr-") && (lib ? lib.isLocalRepoName(repo) : repo.startsWith("local:"))) fail("Pull requests are not available for a local project");
-if (sub === "ci-last" && (lib ? lib.isLocalRepoName(repo) : repo.startsWith("local:"))) fail("CI is not available for a local project");
+if (sub.startsWith("ci-") &&(lib ? lib.isLocalRepoName(repo) : repo.startsWith("local:"))) fail("CI is not available for a local project");
 const issueText = process.env.FACTORY_VAR_ISSUE ?? "";
 if (spec.issue && !/^[1-9]\d{0,8}$/.test(issueText)) fail("set var issue to the issue number");
 const issue = Number(issueText);
@@ -164,11 +192,14 @@ const issue = Number(issueText);
 const text = spec.stdin ? readFileSync(0, "utf8") : "";
 let store;
 let refusal;
+let failedRunId;
 try {
   if (!lib) throw new Error(loadProblem);
   store = lib.storeForTool(repo);
   // dependency-free on purpose: this tool also runs in a container that has no node_modules
   ({ pullRequestRefusal: refusal } = await import(new URL("../dist/governance/autonomy-rules.js", import.meta.url).href));
+  // the answer parser of ci-failed-run, dependency-free like the rest
+  ({ failedRunId } = await import(new URL("../dist/stories/ci-last.js", import.meta.url).href));
 } catch (e) {
   fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
 }
@@ -178,7 +209,7 @@ if (spec.gated) {
 }
 
 try {
-  const out = await spec.run({ store, issue, text, arg, values, repeats, switches });
+  const out = await spec.run({ store, failedRunId, issue, text, arg, values, repeats, switches });
   if (typeof out === "number") process.exitCode = out;
   else if (typeof out === "string") process.stdout.write(out);
 } catch (e) {

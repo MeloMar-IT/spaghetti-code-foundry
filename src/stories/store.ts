@@ -147,6 +147,10 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
+  /** Prints workflow, commit, branch and address of one CI run, as gh does (live gh: its output and exit status). GitHub only. */
+  stepCiRun?(runId: number, timeoutMs?: number): Promise<number>;
+  /** Prints the log of the failed jobs of one CI run, as `gh run view --log-failed` (live gh). GitHub only. */
+  stepCiFailedLog?(runId: number, timeoutMs?: number): Promise<number>;
   /** The login the store acts as (`gh api user`). */
   stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
