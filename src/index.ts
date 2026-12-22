@@ -3,6 +3,7 @@
 export { PLUGIN_API_VERSION } from "./plugins/load.js";
 export type { PluginApi } from "./plugins/load.js";
 export type { UsageEvent, UsageHandler } from "./usage/events.js";
+export type { WorkComment, WorkItem, WorkSource } from "./work-sources/contract.js";
 export { startServer } from "./server/server.js";
 export type { ServerOptions } from "./server/server.js";
 export { ConfigSchema, ConfigIssuesError, loadConfig, parseConfigText } from "./config.js";
