@@ -87,6 +87,7 @@ vars:
   reuse_test_results: yes
   github_tests: yes
   static_check_cmd: auto
+  scan_cmds: ""
   flow_check: yes
   quick_test_cmd: auto
   agent_quick_tests: yes
@@ -212,6 +213,11 @@ var_info:
     label: Static check command
     help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks."
     kind: text
+  scan_cmds:
+    label: Fast scanner commands
+    help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none."
+    kind: list
+    separator: line
   flow_check:
     label: Flow check
     help: When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.
@@ -1622,7 +1628,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -1771,6 +1779,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests fix_tests 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests
   - id: fix_tests
     type: claude
@@ -1778,7 +1795,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -1914,7 +1931,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -2063,6 +2082,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests_1 fix_tests_1 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests_1
   - id: fix_tests_1
     type: claude
@@ -2070,7 +2098,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -2219,7 +2247,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -2368,6 +2398,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests_2 fix_tests_2 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests_2
   - id: fix_tests_2
     type: claude
@@ -2375,7 +2414,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -2603,7 +2642,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -2752,6 +2793,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests_3 fix_tests_3 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests_3
     on_success: risky_check
     jump_only: true
@@ -2762,7 +2812,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 

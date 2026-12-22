@@ -51,6 +51,7 @@ const VAR_INFO = {
   quick_test_cmd: { label: "Quick test command", help: "Tests inside a story. auto: only the tests the change affects (vitest, jest, pytest), all when in doubt. Or a faster command. Empty or off: the full test command. The full tests still run on the merge with develop.", kind: "text" },
   agent_quick_tests: { label: "Agents run the quick tests", help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before.", kind: "yes_no" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
+  scan_cmds: { label: "Fast scanner commands", help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none.", kind: "list", separator: "line" },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
   rehearsal_cmd: { label: "Update rehearsal command", help: "Runs after the full tests pass, before the release pull request, e.g. npm ci && npm run test:large. Takes a test slot, has the check time limit. A failure stops the release: no pull request is opened or made ready; an open one becomes a draft. Empty or off: none.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
@@ -3747,6 +3748,7 @@ const STORY_DEVELOP = {};
   gitflowSteps.find((x) => x.id === "risky_approve").routes.push({ if: "^NEXT: merge_develop\\s*$", goto: "merge_develop" }, { if: "^NEXT: push_back\\s*$", goto: "push_back" });
   // Static checks (copies: other flows use the same step objects).
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
+  const SCAN_NOTE = "Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression.";
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
     if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_3", "fixed_tests"].includes(x.id)) {
@@ -3762,8 +3764,36 @@ const STORY_DEVELOP = {};
       const run = swap(x.run, "\n" + before, "\n" + STATIC_PROBE + "\n" + before);
       gitflowSteps[i] = { ...x, run: x.id === "baseline_tests" ? quarantineBaseline(run) : run };
     }
-    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
+    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
+  }
+  // Fast scanners (#1717): after the tests of a story test step passed. The ids and the limit are fixed text of this generator;
+  // the commands are only in $FACTORY_VAR_SCAN_CMDS, never in the script. The subshell catches every exit of the script, so a
+  // failing test step exits exactly as before.
+  for (const [i, x] of gitflowSteps.entries()) {
+    if (!["run_tests", "run_tests_1", "run_tests_2", "run_tests_3"].includes(x.id)) continue;
+    const fix = gitflowSteps.find((s) => s.id === x.on_failure);
+    if (!fix || !Number.isInteger(fix.max_visits)) throw new Error(`${x.id}: on_failure must be a step with max_visits`);
+    // The scan shares the step's own time limit: the tool gets the seconds left of it (less a margin) and never runs past them.
+    if (!Number.isInteger(x.timeout_sec) || x.timeout_sec <= 600) throw new Error(`${x.id}: needs a timeout_sec above 600`);
+    gitflowSteps[i] = {
+      ...x,
+      run: [
+        "scan_t0=$(date +%s)",
+        "(",
+        x.run.replace(/\n+$/, ""),
+        ")",
+        "code=$?",
+        '[ "$code" -eq 0 ] || exit "$code"',
+        `if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \\t\\r\\n')" ]; then`,
+        `  scan_left=$(( ${x.timeout_sec} - 300 - ($(date +%s) - scan_t0) ))`,
+        `  node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" ${x.id} ${fix.id} ${fix.max_visits} "$scan_left"; scode=$?`,
+        '  case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac',
+        "fi",
+        "exit 0",
+        "",
+      ].join("\n"),
+    };
   }
   write("issue-gitflow", {
     title: "Plan and code an issue on a feature branch, merged into develop (gitflow)",
@@ -3796,7 +3826,7 @@ const STORY_DEVELOP = {};
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
