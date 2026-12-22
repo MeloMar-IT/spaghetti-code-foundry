@@ -8,7 +8,7 @@ import { TERMINAL_RUN_STATUSES, type EvidenceEvent } from "../evidence/schema.js
 import { EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { perRunWorkMs, workMs } from "../estimate.js";
 import { readOnlyStep } from "../flow/schema.js";
-import { deliberateRefusal, lookupCommand } from "../agents/command-allow.js";
+import { deliberateRefusal, lookupCommand, refusedCommandName } from "../agents/command-allow.js";
 import { DENIED_HINT_CHARS } from "../steps/claude.js";
 import { ownerRepo } from "./detectors.js";
 
@@ -38,6 +38,8 @@ export interface ToolDenial {
   at: number;
   /** Of `count`, the refusals the Foundry expects (Bash only): a command it always refuses, any shell command in a visit whose record has ok: true, or a command of a read-only step that only reads or searches. Absent when 0. */
   expected?: number;
+  /** Bash only: short names (refusedCommandName) of the refused commands the run record kept that were not expected, in a visit whose record is not ok: true. Absent when none. */
+  commands?: string[];
   /** The record id of the visit. */
   step?: string;
 }
@@ -260,14 +262,22 @@ function measure(run: RunSummary, facts: EventFacts | undefined): MeasuredRun {
     const id = rec.id;
     const shellFree = shellFreeStep(run.flowDef, { id, parent });
     // refusals meant to happen: always refused, or (read-only step) a whole lookup command that Read, Glob and Grep replace
-    const meant = (Array.isArray(rec.denied) ? rec.denied : []).filter((d) => {
+    const denied = Array.isArray(rec.denied) ? rec.denied : [];
+    const hintOf = (d: string) => d.slice(d.indexOf(":") + 2);
+    const isMeant = (d: string): boolean => {
       if (deniedTool(d) !== "Bash") return false;
-      const hint = d.slice(d.indexOf(":") + 2);
+      const hint = hintOf(d);
       return deliberateRefusal(hint.trim()) || (shellFree && hint.length < DENIED_HINT_CHARS && lookupCommand(hint.trim()));
-    }).length;
+    };
+    const meant = denied.filter((d) => isMeant(d)).length;
+    // names of the refusals that count (not meant), only where the record says the step did not succeed
+    const commands = rec.ok === true ? [] : denied
+      .filter((d) => deniedTool(d) === "Bash" && !isMeant(d))
+      .map((d) => refusedCommandName(hintOf(d).trim()))
+      .filter((c): c is string => !!c);
     out.toolDenials.push(...reconcile(fromRecord, facts?.segments.get(key)?.[n]?.tools, at).map((d) => {
       const exp = d.tool === "Bash" ? (rec.ok === true ? d.count : Math.min(d.count, meant)) : 0;
-      return { ...d, step: id, ...(exp > 0 ? { expected: exp } : {}), ...(repo ? { repo } : {}) };
+      return { ...d, step: id, ...(exp > 0 ? { expected: exp } : {}), ...(d.tool === "Bash" && commands.length ? { commands } : {}), ...(repo ? { repo } : {}) };
     }));
   }
   // visits that only the evidence knows (the record was lost or cut)

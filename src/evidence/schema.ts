@@ -126,8 +126,8 @@ const EventUnion = z.discriminatedUnion("type", [
   event("run.started", { base: GitIdentitySchema.optional() }),
   /** The run was paused and can go on later. `at` is the step it will go on with, when one is left. */
   event("run.stopped", { at: StepIdSchema.optional() }),
-  /** A paused, waiting or failed run goes on. `from` is the step it restarts at. */
-  event("run.resumed", { from: StepIdSchema, by: ActorSchema }),
+  /** A paused, waiting or failed run goes on. `from` is the step it restarts at. `healer` is who started it again: "owner" (a person) or "rule"; absent on older evidence (#1753). */
+  event("run.resumed", { from: StepIdSchema, by: ActorSchema, healer: z.enum(["rule", "owner"]).optional() }),
   /** The run was ended on request and will not go on. */
   event("run.cancelled", { by: ActorSchema }),
   /** The run ended without success. `step` is the step that failed, when one did. */

@@ -1,0 +1,246 @@
+#!/usr/bin/env node
+// The steps of the pr-review flow that are code, not agents. The logic is dist/review/pull-request.js (build first).
+// Usage:
+//   pr-review validate                 the variables github_repo and pr
+//   pr-review info <run-dir>           reads the pull request (open only); writes pr.json and pr.md; prints HEAD:, BASE: and ALREADY_REVIEWED: yes
+//   pr-review ref head|base|number <run-dir>   one value of pr.json
+//   pr-review diff <run-dir>           in the workspace: the lines the pull request adds (changed-lines.json) and pr.diff; runs no code of the pull request
+//   pr-review check review|verify <run-dir>   the form of the review and the verify answers (exit 1 with the problems)
+//   pr-review post <run-dir>           posts one review for the head commit, at most once
+// repo-access: remote for info, post
+// Files in <run-dir>: pr.json, changed-lines.json, review.json, verified.json, posting.json, posted.json.
+// Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_PR, FACTORY_RUN_ID, FACTORY_OUT_* and FACTORY_RAN_* of the steps.
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+process.env.FACTORY_GH_BIN ||= "gh";
+const env = process.env;
+const [cmd, ...args] = process.argv.slice(2);
+
+function fail(msg) {
+  process.stderr.write(`pr-review: ${msg}\n`);
+  process.exit(1);
+}
+const firstLine = (e) => String(e?.message || e).split("\n")[0].slice(0, 300);
+
+let P;
+try {
+  P = await import(new URL("../dist/review/pull-request.js", import.meta.url).href);
+} catch (e) {
+  fail(`could not load the review logic: ${firstLine(e)}`);
+}
+const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
+const prNumber = Number.parseInt(env.FACTORY_VAR_PR ?? "", 10);
+const runId = env.FACTORY_RUN_ID ?? "";
+
+function validate() {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) fail("set the variable github_repo to owner/name (a local repository has no pull requests)");
+  if (!/^[1-9][0-9]{0,8}$/.test(env.FACTORY_VAR_PR ?? "")) fail("set the variable pr to the number of the pull request");
+  if (!/^[A-Za-z0-9._-]+$/.test(runId)) fail("FACTORY_RUN_ID is not set");
+}
+
+const readJson = (dir, name) => {
+  try {
+    return JSON.parse(readFileSync(join(dir, name), "utf8"));
+  } catch {
+    return fail(`${name} is missing or not valid; an earlier step did not finish`);
+  }
+};
+// Written next to the target and renamed, so a stop never leaves half a file.
+function saveJson(dir, name, value) {
+  const file = join(dir, name);
+  writeFileSync(`${file}.tmp`, JSON.stringify(value));
+  renameSync(`${file}.tmp`, file);
+}
+const runDirOf = (a) => (a && a.length > 0 ? a : fail("the run folder is missing"));
+
+async function storeOf() {
+  try {
+    const { storeForTool } = await import(new URL("../dist/stories/store.js", import.meta.url).href);
+    return storeForTool(repo);
+  } catch (e) {
+    return fail(`could not load the story store: ${firstLine(e)}`);
+  }
+}
+
+/** The login gh acts as; "" when it cannot be read (for example a GitHub App token). */
+async function loginOf(store) {
+  try {
+    return String((await store.stepLogin?.(30_000)) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+async function info() {
+  validate();
+  const dir = runDirOf(args[0]);
+  const store = await storeOf();
+  let change;
+  try {
+    change = await store.changeForReview(prNumber, 60_000);
+  } catch (e) {
+    fail(`could not read pull request #${prNumber}: ${firstLine(e)}`);
+  }
+  if (String(change.state).toUpperCase() !== "OPEN") fail(`pull request #${prNumber} is ${String(change.state).toLowerCase()}: only an open one is reviewed`);
+  if (!P.SHA.test(change.headRefOid)) fail("the head commit of the pull request is not a commit id");
+  if (!P.plainBranch(change.baseRefName)) fail("the base branch of the pull request has an unusual name");
+  saveJson(dir, "pr.json", { number: prNumber, head: change.headRefOid, base: change.baseRefName });
+  writeFileSync("pr.md.tmp", P.prText(change.title, change.body, prNumber));
+  renameSync("pr.md.tmp", "pr.md");
+  console.log(`HEAD: ${change.headRefOid}`);
+  console.log(`BASE: ${change.baseRefName}`);
+  // Only saves the cost of the agents: the check that counts is the one in `post`.
+  const login = await loginOf(store);
+  if (!login) {
+    console.log("The account gh acts as is not known: earlier reviews are not looked for.");
+    return;
+  }
+  try {
+    if (P.alreadyReviewed(await store.changeReviews(prNumber, 60_000), change.headRefOid, login)) {
+      console.log("ALREADY_REVIEWED: yes");
+      console.log(`The commit ${change.headRefOid.slice(0, 12)} of pull request #${prNumber} has a review of the Foundry already: nothing to do.`);
+    }
+  } catch (e) {
+    console.log(`The earlier reviews could not be read (${firstLine(e)}): the check is made again before posting.`);
+  }
+}
+
+function ref() {
+  const pr = readJson(runDirOf(args[1]), "pr.json");
+  const v = { head: pr.head, base: pr.base, number: pr.number }[args[0]];
+  if (v === undefined) fail("usage: pr-review ref head|base|number <run-dir>");
+  console.log(String(v));
+}
+
+function git(argv, o = {}) {
+  const r = spawnSync("git", ["--literal-pathspecs", ...argv], { cwd: "repo", encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024 * 1024, ...o });
+  if (r.error || r.status !== 0) fail(`git ${argv[0]} failed: ${firstLine(r.error ?? r.stderr)}`);
+  return r.stdout;
+}
+const DIFF_FLAGS = ["--no-ext-diff", "--no-textconv", "--no-color"];
+const MAX_DIFF = 2_000_000;
+const MAX_FILES = 1000;
+
+function diff() {
+  const dir = runDirOf(args[0]);
+  const pr = readJson(dir, "pr.json");
+  const head = git(["rev-parse", "--verify", "refs/pr-review/head^{commit}"]).trim();
+  if (head !== pr.head) fail("the head of the pull request changed since it was read: start the run again");
+  const base = git(["merge-base", "refs/pr-review/base", head]).trim();
+  const names = git(["diff", "--name-status", "-z", "-M", ...DIFF_FLAGS, base, head]).split("\0");
+  // No prototype: a file named "__proto__" or "constructor" is an ordinary key here.
+  const changed = Object.create(null);
+  let files = 0;
+  for (let i = 0; i < names.length && names[i] !== ""; ) {
+    const status = names[i++];
+    const renamed = status.startsWith("R") || status.startsWith("C");
+    const path = names[i++];
+    if (renamed) i++; // the new name; a renamed or copied file gets no line anchors
+    files++;
+    if (renamed || !(status === "A" || status === "M") || path === undefined) continue;
+    if (files > MAX_FILES) continue;
+    changed[path] = P.addedLines(git(["diff", "-U0", ...DIFF_FLAGS, base, head, "--", path]));
+  }
+  saveJson(dir, "changed-lines.json", changed);
+  let text = git(["diff", "-M", ...DIFF_FLAGS, base, head]);
+  if (text.length > MAX_DIFF) text = `${text.slice(0, MAX_DIFF)}\n\n(The diff is cut here: it is too long. Read the files in repo/.)\n`;
+  writeFileSync("pr.diff.tmp", text);
+  renameSync("pr.diff.tmp", "pr.diff");
+  console.log(`${files} changed files, ${Object.keys(changed).length} with lines to comment on${files > MAX_FILES ? ` (only the first ${MAX_FILES} are looked at)` : ""}`);
+}
+
+function check() {
+  const [kind, dirArg] = args;
+  const dir = runDirOf(dirArg);
+  if (kind === "review") {
+    const { findings, problems } = P.checkReview(env.FACTORY_OUT_REVIEW ?? "");
+    if (problems.length > 0) {
+      console.log(["The review answer has these problems:", ...problems.map((p) => `- ${String(p).slice(0, 300)}`)].join("\n"));
+      process.exit(1);
+    }
+    saveJson(dir, "review.json", { findings });
+    console.log(`review answer ok: ${findings.length} findings`);
+  } else if (kind === "verify") {
+    const { findings } = readJson(dir, "review.json");
+    const fixed = Number(env.FACTORY_RAN_FIX_VERIFY ?? 0) > Number(env.FACTORY_RAN_VERIFY ?? 0);
+    const { answer, problems } = P.checkConfirm((fixed ? env.FACTORY_OUT_FIX_VERIFY : env.FACTORY_OUT_VERIFY) ?? "", new Set(findings.map((f) => f.id)));
+    if (!answer) {
+      console.log(["The verify answer has these problems:", ...problems.map((p) => `- ${String(p).slice(0, 300)}`)].join("\n"));
+      process.exit(1);
+    }
+    saveJson(dir, "verified.json", answer);
+    console.log(`verify answer ok: ${answer.confirmed.length} confirmed, ${answer.dropped.length} dropped, ${findings.length} findings`);
+  } else {
+    fail("usage: pr-review check review|verify <run-dir>");
+  }
+}
+
+// What was posted, kept for a rerun of this step; the review on GitHub (its marker) is the proof that counts.
+function receiptOf(dir, name, head) {
+  try {
+    const r = JSON.parse(readFileSync(join(dir, name), "utf8"));
+    return r?.head === head ? r : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function post() {
+  validate();
+  const dir = runDirOf(args[0]);
+  const pr = readJson(dir, "pr.json");
+  const done = receiptOf(dir, "posted.json", pr.head);
+  if (done) {
+    console.log(`Already posted for commit ${pr.head.slice(0, 12)}${done.url ? `: ${done.url}` : ""}. Nothing was posted again.`);
+    return;
+  }
+  const store = await storeOf();
+  const login = await loginOf(store);
+  if (!login) fail("the account gh acts as cannot be read, so an earlier review cannot be told from a forged one: nothing was posted");
+  let reviews;
+  try {
+    reviews = await store.changeReviews(pr.number, 60_000);
+  } catch (e) {
+    return fail(`could not read the reviews of pull request #${pr.number}: ${firstLine(e)}; nothing was posted`);
+  }
+  if (P.alreadyReviewed(reviews, pr.head, login)) {
+    try {
+      saveJson(dir, "posted.json", { head: pr.head, url: "", found: true });
+    } catch {
+      // the review on GitHub is the proof; the receipt is only a convenience
+    }
+    console.log(`The commit ${pr.head.slice(0, 12)} has a review of the Foundry already. Nothing was posted.`);
+    return;
+  }
+  if (receiptOf(dir, "posting.json", pr.head)) {
+    fail(`the last post may or may not have arrived: check pull request #${pr.number}, then start the run again. Nothing was posted.`);
+  }
+  const { findings } = readJson(dir, "review.json");
+  const planned = P.planReview({ findings, answer: readJson(dir, "verified.json"), changed: readJson(dir, "changed-lines.json"), head: pr.head, runId, pr: pr.number });
+  saveJson(dir, "posting.json", { head: pr.head, at: new Date().toISOString() });
+  let made;
+  try {
+    made = await store.postReview(pr.number, planned, 120_000);
+  } catch (e) {
+    return fail(`could not post the review (it may or may not have arrived): ${firstLine(e)}`);
+  }
+  try {
+    saveJson(dir, "posted.json", { head: pr.head, id: made.id, url: made.url });
+  } catch (e) {
+    return fail(`the review was posted but its receipt could not be written (${firstLine(e)}); a rerun finds the review on GitHub`);
+  }
+  console.log(`Posted one review for commit ${pr.head.slice(0, 12)}${made.url ? `: ${made.url}` : ""}`);
+  console.log(`${planned.comments.length} line comments; ${planned.body.includes("no confirmed findings") ? "no confirmed findings" : "the other findings are in the review text"}.`);
+}
+
+if (cmd === "validate") {
+  validate();
+  console.log("settings ok");
+} else if (cmd === "info") await info();
+else if (cmd === "ref") ref();
+else if (cmd === "diff") diff();
+else if (cmd === "check") check();
+else if (cmd === "post") await post();
+else fail("usage: pr-review validate|info|ref|diff|check|post");

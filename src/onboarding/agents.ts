@@ -19,6 +19,7 @@ export const REVIEW_STEPS = "^(plan_|cross_)?review(_\\d+)?$";
 /** Steps that fix failed tests. */
 export const FIX_STEPS = "^fix_";
 
+// GitHub Copilot is not an answer (#1696): the page only names it, so `agents.json` stays readable by older builds.
 export const AgentAnswersSchema = z
   .object({
     have: z.enum(["claude", "codex", "both", "none"]),

@@ -37,7 +37,7 @@ const queue = (name: string, lines: string[], writeReport = false) => {
 };
 
 /** The segment from risky_check to docs of a real flow, with stubs in place of the checks and the agents. */
-function segment(name: string, answers: { risky: string[]; review?: string[]; tests?: string[] }): Flow {
+function segment(name: string, answers: { risky: string[]; review?: string[]; tests?: string[]; address?: string[] }): Flow {
   const flow = load(name);
   const real = (id: string) => flow.steps.find((s) => s.id === id)! as unknown as Record<string, unknown>;
   const stub = (id: string, run: string): Step => ({ id, type: "shell", run, ...Object.fromEntries(CONTROL.filter((k) => real(id)[k] !== undefined).map((k) => [k, real(id)[k]])) }) as Step;
@@ -47,7 +47,7 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
     flow.steps.find((s) => s.id === "risky_round")!,
     stub("reliability_review", queue("review", answers.review ?? [])),
     stub("fix_chain", "echo fixed chain"),
-    stub("address_reliability", "echo addressed review"),
+    stub("address_reliability", answers.address ? queue("address", answers.address) : "echo addressed review"),
     stub("run_tests_3", queue("tests", answers.tests ?? Array(9).fill("0|tests pass"))),
     stub("fix_tests_3", "echo fixed tests"),
     // The real one records the approval in a git repository and goes back to where a recheck came from (risky-recheck-flow.test.ts).
@@ -152,5 +152,43 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
   it("the round picks the fix step by which check ran last", async () => {
     const s = await exec(name, { risky: [OK, missing, NONE], review: [HIGH] });
     expect(ids(s).filter((i) => i.startsWith("fix_") || i.startsWith("address_"))).toEqual(["address_reliability", "fix_chain"]);
+  });
+});
+
+describe("the coder's disagreement (issue-gitflow)", () => {
+  const out = (s: Awaited<ReturnType<typeof exec>>, id: string) => s.history.filter((h) => h.id === id).map((h) => JSON.stringify(h));
+  const WRONG = "0|[high] [changed] [reason wrong] (F1) src/a.ts:3 a hang; the timeout is never set\nSEVERITY: high\nVERDICT: CHANGES";
+  const END = ["start", "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "risky_approve", "docs"];
+
+  it("agreement: the coder fixes it and the review approves", async () => {
+    const s = await exec("issue-gitflow", { risky: [OK, OK], review: [HIGH, APPROVE], address: ["0|fixed the hang"] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(END);
+    expect(out(s, "risky_round")[0]).toContain("F1: [high] [changed] src/a.ts:3 a hang");
+  });
+
+  it("an accepted disagreement ends at docs", async () => {
+    const s = await exec("issue-gitflow", { risky: [OK, OK], review: [HIGH, APPROVE], address: ["0|DISAGREE F1: the read has a timeout, so it cannot hang"] });
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(END);
+  });
+
+  it("a finding repeated three times without a DISAGREE fails at risky_round", async () => {
+    const s = await exec("issue-gitflow", { risky: [OK, OK, OK], review: [HIGH, HIGH, HIGH], address: ["0|tried", "0|tried again"] });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
+  });
+
+  it("a repeated disagreement fails at risky_round, and the ledger shows it", async () => {
+    const s = await exec("issue-gitflow", {
+      risky: [OK, OK, OK],
+      review: [HIGH, WRONG, HIGH],
+      address: ["0|DISAGREE F1: a timeout covers it", "0|DISAGREE F1: still covered"],
+    });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
+    expect(out(s, "risky_round")[1]).toContain("THE CODER DISAGREES WITH");
+    expect(out(s, "risky_round")[1]).toContain("F1 (after round 1): a timeout covers it");
+    expect(ids(s)).not.toContain("docs");
   });
 });

@@ -78,6 +78,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "mail-intents.json", "SMTP password changes and test e-mails whose audit line is not written yet (no password, no address)", { ...PERSONAL, ...VERSIONED }),
   item("state", "sessions.json", "browser and command line sessions", { ...SECRET, ...VERSIONED }),
   item("state", "reset-links.json", "pending password reset links (hashed token, e-mail, password fingerprint)", { ...SECRET, ...VERSIONED }),
+  item("essential", "second-factors.json", "second factors of local accounts: one-time code keys, hashed recovery codes, pending set-ups and whether one is required", { ...SECRET, ...VERSIONED }),
   item("state", "reset-mails.json", "password reset mails not sent yet (account id, hashed link id)", { ...SECRET, ...VERSIONED }),
   item("state", "dependency-notices.json", "since when each dependency of runs is down, so it is told only once", VERSIONED),
   item("essential", "credentials.json","stored credentials", { ...SECRET, ...VERSIONED }),
@@ -90,6 +91,10 @@ const ACCOUNTS: CatalogueItem[] = [
   // kept as opaque evidence: a record that did not parse may have any version field, so it is copied as it is (#1663)
   item("state", "sonar-hold.unresolved.json", "an unfinished change of the release hold that did not match the files, as an older version kept it"),
   item("state", "sonar-hold.unresolved.*.json", "an unfinished change of the release hold that did not match the files, kept to be looked at (one file each)"),
+  item("essential", "repo-signing.json", "the signing key, required signatures and allowed signers of each repository", { ...PERSONAL, ...VERSIONED }),
+  // essential: it belongs to repo-signing.json and repos.json, so it never stays behind when they are copied
+  item("essential", "repo-signing.pending.json", "an unfinished change of the signing settings, put right at the next read", { ...PERSONAL, ...VERSIONED }),
+  item("state", "repo-signing.unresolved.*.json", "an unfinished change of the signing settings that did not match the files, kept to be looked at (one file each)", PERSONAL),
   item("essential", "controller-off.json", "repositories where the controller changes nothing", VERSIONED),
   item("essential", "run-docker.json", "repositories whose run containers get a Docker of their own for tests", VERSIONED),
   item("essential", "run-images.json", "the run image each repository names as its own, and the base version its last run found", VERSIONED),

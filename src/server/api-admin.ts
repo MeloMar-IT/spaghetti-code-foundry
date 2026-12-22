@@ -1,4 +1,4 @@
-import { agentStatuses, providerStatuses, testSpec } from "../agents/health.js";
+import { agentsWithCopilot, agentStatuses, copilotStatus, providerStatuses, testSpec } from "../agents/health.js";
 import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/audit.js";
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError } from "../auth/store.js";
@@ -351,8 +351,8 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
 
   if (seg[0] === "providers" && method === "GET") {
-    const [agents, providers] = await Promise.all([agentStatuses(), providerStatuses(ctx.config())]);
-    return send(res, 200, { agents, providers }), true;
+    const [agents, providers, copilot] = await Promise.all([agentStatuses(), providerStatuses(ctx.config()), copilotStatus()]);
+    return send(res, 200, { agents: agentsWithCopilot(agents, copilot), providers }), true;
   }
 
   if (seg[0] === "setup-check" && seg.length === 1 && method === "GET") {

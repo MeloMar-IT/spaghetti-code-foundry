@@ -10,13 +10,29 @@ import { validWorkspaceId, WORKSPACE_ID_RE } from "../workspaces/list.js";
 
 export const CAMPAIGN_LIMITS = { title: 200, text: 20_000, repos: 200, search: 100, name: 200 } as const;
 export const CAMPAIGN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-/** A lowercase word. Later parts add states; this part only writes `draft`. */
-export const STATE_RE = /^[a-z][a-z-]{0,39}$/;
+/** A lowercase word (`draft`, `dry_run`). Later parts add states. */
+export const STATE_RE = /^[a-z][a-z_-]{0,39}$/;
 export const DRAFT = "draft";
+export const DRY_RUN = "dry_run";
+/** The number of repositories a dry run files stories in (#1762). */
+export const DRY_RUN_LIMITS = { min: 1, max: 5, default: 2 } as const;
+/** How the filing of one repository ended. */
+export const FILINGS = ["filed", "not_watched", "failed"] as const;
+export type Filing = (typeof FILINGS)[number];
 
 const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
-export const CampaignRepoSchema = z.object({ name: z.string().min(1).max(CAMPAIGN_LIMITS.name), repoId: z.string().min(1).max(100) }).strict();
+// The fields after `repoId` are written by a start (#1762); a file saved before it has none of them.
+export const CampaignRepoSchema = z
+  .object({
+    name: z.string().min(1).max(CAMPAIGN_LIMITS.name),
+    repoId: z.string().min(1).max(100),
+    issue: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
+    url: z.string().min(1).max(500).optional(),
+    filing: z.enum(FILINGS).optional(),
+    reason: z.string().min(1).max(300).optional(),
+  })
+  .strict();
 export const CampaignSchema = z
   .object({
     version: z.literal(1),
@@ -28,13 +44,17 @@ export const CampaignSchema = z
     created: z.iso.datetime(),
     state: z.string().regex(STATE_RE),
     repos: z.array(CampaignRepoSchema).max(CAMPAIGN_LIMITS.repos),
+    dryRun: z.number().int().min(DRY_RUN_LIMITS.min).max(DRY_RUN_LIMITS.max).optional(),
+    started: z.iso.datetime().optional(),
   })
   .strict();
 
 export type Campaign = z.infer<typeof CampaignSchema>;
 export type CampaignRepo = z.infer<typeof CampaignRepoSchema>;
 export type CampaignSummary = Omit<Campaign, "version" | "text">;
-export type CampaignView = Omit<Campaign, "version">;
+/** A repository of a campaign as the API shows it: a filed one adds where its story stands (`state`, `status`, `pullRequest`). */
+export type CampaignRepoView = CampaignRepo & { state?: string; status?: string; pullRequest?: string };
+export type CampaignView = Omit<Campaign, "version" | "repos"> & { repos: CampaignRepoView[] };
 
 /** A refused input: answered with 400. */
 export class CampaignInputError extends Error {
@@ -151,6 +171,22 @@ export function parseCampaignBody(body: Record<string, unknown>, mode: "create" 
     throw new CampaignInputError("give something to change: `title`, `text`, `repos` or `search`");
   }
   return out;
+}
+
+/** Checks the body of a start: only `dryRun`, a whole number from 1 to 5. */
+export function parseStartBody(body: Record<string, unknown>): { dryRun?: number } {
+  for (const k of Object.keys(body)) if (k !== "dryRun") throw new CampaignInputError(`unknown field: ${k.length > 40 || CONTROL_RE.test(k) ? "…" : k}`);
+  const v = body.dryRun;
+  if (v === undefined) return {};
+  if (typeof v !== "number" || !Number.isSafeInteger(v) || v < DRY_RUN_LIMITS.min || v > DRY_RUN_LIMITS.max) {
+    throw new CampaignInputError(`give dryRun as a whole number from ${DRY_RUN_LIMITS.min} to ${DRY_RUN_LIMITS.max}`);
+  }
+  return { dryRun: v };
+}
+
+/** The repositories a started campaign files in first: the first `dryRun` of them, in the stored order. */
+export function dryRunTargets(c: Campaign): CampaignRepo[] {
+  return c.repos.slice(0, c.dryRun ?? 0);
 }
 
 export function summaryOf(c: Campaign): CampaignSummary {

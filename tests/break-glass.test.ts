@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { auditPath, prepareAuditLocked, scanAudit } from "../src/auth/audit.js";
 import { startProviderSession } from "../src/auth/provider-users.js";
 import { readSessions } from "../src/auth/sessions.js";
+import { base32Decode, confirmEnrollment, secondStepOf, setSecondFactorRequired, startEnrollment, totp } from "../src/auth/second-factors.js";
 import { withAuthLock } from "../src/auth/store.js";
 import {
   UserError, changePassword, createUser, createUserWithLink, getUser, isBreakGlass, newPasswordLink, readUsersFile, resetPassword, setBreakGlass, setPassword, setStatus, startSession, updateUser,
@@ -196,5 +197,27 @@ describe("break-glass account", () => {
     const prov = { id: PROV_ID, name: "P", email: "p@example.com", role: "admin", status: "active", source: "provider", workspace: "team-a", created: new Date().toISOString(), lastSignIn: null, breakGlass: true };
     writeFileSync(usersPath(), JSON.stringify({ version: 1, users: [prov] }));
     expect(() => getUser(a.id)).toThrow();
+  });
+});
+
+describe("break-glass account and the second factor (#1704)", () => {
+  it("signs in as before unless a factor is set or required; the sign-in line comes only with the session", async () => {
+    fresh();
+    const a = await admin("a");
+    await admin("b");
+    setBreakGlass(a.id, true, { by: "cli" });
+    const pick = () => secondStepOf(getUser(a.id)!);
+    expect(pick()).toBeUndefined(); // the requirement is off: the old sign-in
+    setSecondFactorRequired(true, a.id);
+    expect(pick()).toBe("enroll"); // the requirement covers the break-glass account too
+    setSecondFactorRequired(false, a.id);
+    const { secret } = startEnrollment(a.id);
+    const now = Date.now();
+    expect(confirmEnrollment(a.id, totp(base32Decode(secret)!, now), a.id, getUser(a.id)!.passwordHash, now)).toBeDefined();
+    expect(pick()).toBe("code");
+    // asking for the code writes no line; the break-glass line is the work of startSession, after the code was checked
+    expect((await audit()).filter((r) => r.action === "sign-in")).toEqual([]);
+    expect(startSession(a.id, getUser(a.id)!.passwordHash, undefined, { breakGlass: true })).toBeDefined();
+    expect((await audit()).filter((r) => r.action === "sign-in")).toHaveLength(1);
   });
 });

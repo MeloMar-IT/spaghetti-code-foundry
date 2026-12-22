@@ -6,7 +6,7 @@ import { ConfigSchema } from "../src/config.js";
 import { runFlow } from "../src/engine/runner.js";
 import { parseFlow } from "../src/flow/load.js";
 
-// test-budget: two flow runs with the fake claude; importing the engine alone takes most of the time on a loaded machine.
+// test-budget: three flow runs with the fake claude; importing the engine alone takes most of the time on a loaded machine.
 // Wiring: the arguments the (fake) claude CLI process really gets, for each step of a flow.
 const NOTE = "you have no shell of your own";
 let dir: string;
@@ -82,5 +82,28 @@ steps:
     expect(calls.map((a) => a.includes("--resume"))).toEqual([false, true, false]);
     const listed = (note: string) => ["`make *`", "`npm run build`", "`cargo *`", "`tail *`"].filter((p) => note.includes(p));
     expect(notes.map((n) => listed(n))).toEqual([["`make *`", "`npm run build`"], ["`cargo *`"], ["`tail *`"]]);
+  });
+
+  it("names the commands refused in earlier steps of the run", async () => {
+    const signedIn = join(dir, "signed-in-3");
+    const argsFile = join(dir, "args-3.jsonl");
+    const repo = join(dir, "repo-3");
+    mkdirSync(repo);
+    writeFileSync(signedIn, "1");
+    vi.stubEnv("FAKE_CLAUDE_AUTH_FILE", signedIn);
+    vi.stubEnv("FAKE_CLAUDE_ARGS_FILE", argsFile);
+    const flow = parseFlow(`
+name: t
+workspace: inplace
+defaults: {allowed_tools: [Read, Edit, "Bash(npm *)"]}
+steps:
+  - {id: a, type: claude, prompt: "DENY Bash rm -rf old\\nSAY done", permission_mode: acceptEdits}
+  - {id: b, type: claude, prompt: next, permission_mode: acceptEdits}
+`);
+    const s = await runFlow(flow, { task: "t", repo, runsDir: join(dir, "runs"), claudeBin: resolve("tests/fixtures/fake-claude.mjs"), config: ConfigSchema.parse({ protected_branches: [] }) });
+    expect(s.status, s.reason).toBe("succeeded");
+    const calls = readFileSync(argsFile, "utf8").trim().split("\n").map((line) => parseArgs(line));
+    const notes = calls.map((a) => valueOf(a, "--append-system-prompt"));
+    expect(notes.map((n) => n.includes("\u0060rm -rf old\u0060"))).toEqual([false, true]);
   });
 });

@@ -16,7 +16,7 @@ const okPill = (ok, text) => statusPill(ok ? "success" : "danger", text ?? (ok ?
 
 /** Model specs to suggest in every model field. */
 function specSuggestions(providers) {
-  const out = ["sonnet", "opus", "haiku", "codex"];
+  const out = ["sonnet", "opus", "haiku", "codex", "copilot"];
   for (const p of providers) {
     if (!p.ok || !p.models.length) continue;
     for (const m of p.models) {
@@ -121,18 +121,37 @@ function changeConfig(form, change) {
   return run;
 }
 
-function agentsCard(agents) {
+const AGENT_LABELS = { claude: "Claude Code", codex: "Codex (ChatGPT)", copilot: "GitHub Copilot" };
+// Why a Copilot token is not usable: the pill text and the line under the table.
+const COPILOT_TOKEN_PILLS = { missing: "token not stored", invalid: "token not valid", unreadable: "token not readable" };
+const COPILOT_TOKEN_HINTS = {
+  missing: "To use GitHub Copilot: store a token in the GitHub Copilot token card below.",
+  invalid: "The stored GitHub Copilot token is not valid: store a new one in the GitHub Copilot token card below.",
+  unreadable: "The stored GitHub Copilot token could not be read. See the detail above and the GitHub Copilot token card below.",
+};
+
+function agentPill(a) {
+  if (!a.installed) return "not installed";
+  if (a.loggedIn !== false) return "ready";
+  if (a.agent === "copilot") return COPILOT_TOKEN_PILLS[a.tokenState] ?? COPILOT_TOKEN_PILLS.missing;
+  return "not logged in";
+}
+
+/** `reload` redraws the whole page after a token change: the agent row and the coder and reviewer lists depend on the token. */
+function agentsCard(agents, reload) {
+  const copilotProblem = agents.find((a) => a.agent === "copilot" && a.installed && a.loggedIn === false);
   return section("Coding agents",
-    h("p", { class: "muted flush" }, "Agent steps run on Claude Code or on OpenAI's Codex CLI (with your ChatGPT account). Pick one per step, per flow, or with routing rules below."),
+    h("p", { class: "muted flush" }, "Agent steps run on Claude Code, on OpenAI's Codex CLI (with your ChatGPT account) or on GitHub Copilot. Pick one per step, per flow, or with routing rules below."),
     domTable(["Agent", "Status", "Version", "Detail"], agents.map((a) => h("tr", {},
-      h("td", {}, h("b", {}, a.agent === "claude" ? "Claude Code" : "Codex (ChatGPT)")),
-      h("td", {}, okPill(a.installed && a.loggedIn !== false, !a.installed ? "not installed" : a.loggedIn === false ? "not logged in" : "ready")),
+      h("td", {}, h("b", {}, AGENT_LABELS[a.agent] ?? a.agent)),
+      h("td", {}, okPill(a.installed && a.loggedIn !== false, agentPill(a))),
       h("td", { class: "mono muted" }, a.version ?? ""),
       h("td", { class: "muted" }, a.detail))), { label: "Coding agents", class: "compact" }),
     agents.find((a) => a.agent === "codex" && (!a.installed || a.loggedIn === false))
       ? h("p", { class: "muted flush" }, "To use ChatGPT: run ", h("code", {}, "npm i -g @openai/codex"), " then ", h("code", {}, "codex login"), " in a terminal, and reload this page.")
       : null,
-    copilotTokenPanel());
+    copilotProblem ? h("p", { class: "muted flush" }, COPILOT_TOKEN_HINTS[copilotProblem.tokenState] ?? COPILOT_TOKEN_HINTS.missing) : null,
+    copilotTokenPanel(reload));
 }
 
 function providersCard(cfg, providers, reload, problem, form) {
@@ -228,7 +247,7 @@ function routingCard(cfg, specs, localSpec, form) {
   // Only steps whose own target runs on this agent (before the router).
   const agentCell = (r, i) => {
     const sel = h("select", { "aria-label": `${COLUMN.agent} of rule ${i + 1}`, onChange: (e) => { r.agent = e.target.value || undefined; } },
-      [["", "any agent"], ["claude", "Claude Code steps"], ["codex", "Codex steps"]].map(([v, t]) => h("option", { value: v }, t)));
+      [["", "any agent"], ["claude", "Claude Code steps"], ["codex", "Codex steps"], ["copilot", "Copilot steps"]].map(([v, t]) => h("option", { value: v }, t)));
     sel.value = r.agent ?? "";
     ruleInputs[i].agent = sel;
     return h("td", {}, sel);
@@ -329,16 +348,17 @@ export async function renderModels(main) {
     void refreshModelLists(st.value);
     const specs = specSuggestions(st.value.providers);
     const localSpec = specs.find((s) => /^(ollama|lmstudio):/.test(s) && /coder|gpt-oss|devstral/.test(s)) ?? specs.find((s) => /^(ollama|lmstudio):/.test(s) && !/:(0\.5b|135m|1b)$/.test(s));
-    mount(box, head, agentsCard(st.value.agents), rolesCard(), providersCard(cfg.value, st.value.providers, load, undefined, form), routingCard(cfg.value, specs, localSpec, form));
+    mount(box, head, agentsCard(st.value.agents, load), rolesCard(), providersCard(cfg.value, st.value.providers, load, undefined, form), routingCard(cfg.value, specs, localSpec, form));
   };
   await load();
 }
 
-/** The provider a model spec runs on: the one it names, else the agent's own (codex → openai, others → anthropic). undefined for an empty spec. */
+/** The provider a model spec runs on: the one it names, else the agent's own (codex → openai, copilot → github, others → anthropic). undefined for an empty spec. */
 export function providerOfSpec(spec, names) {
   if (!spec?.trim()) return undefined;
   const parts = spec.trim().split(":");
-  const agent = parts[0] === "claude" || parts[0] === "codex" ? parts.shift() : undefined;
+  const agent = parts[0] === "claude" || parts[0] === "codex" || parts[0] === "copilot" ? parts.shift() : undefined;
+  if (agent === "copilot") return "github";
   if (parts.length && names.includes(parts[0])) return parts[0];
   return agent === "codex" ? "openai" : "anthropic";
 }

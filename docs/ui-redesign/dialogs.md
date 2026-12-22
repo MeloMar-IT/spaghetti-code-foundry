@@ -93,6 +93,7 @@ The call-site count is only where to start. One site can serve several dialogs; 
 | `ui/admin-ai-accounts.js` | Add an AI account | + Add AI account on `#/ai-accounts` | name, kind, secret (password) | Add | `modal` |
 | `ui/user-ai-account.js` | AI accounts of a user | Change AI accounts on `#/users/:id` | Claude steps, Codex steps | Save | `modal` |
 | `ui/mail-notify.js` | E-mail notifications | the E-mail notifications button in the account menu | needs me, finished | none (a switch saves at once) | `modal` |
+| `ui/second-factor.js` | Second factor | the Second factor button in the account menu | code (turn on, turn off) | Turn on, Make new recovery codes, Turn off | `modal` |
 | `ui/users.js` | Add user | Add user on `#/users` | the user form (`userForm`) | Add user | `callDialog` (`addDialog`) |
 | `ui/users.js` | New link | Action on `#/users/:id` | none | New link | `callDialog` (`linkDialog`) |
 | `ui/users.js` | Reset password | Action on `#/users/:id` | none | Reset password | `callDialog` (`resetDialog`) |
@@ -104,6 +105,7 @@ The call-site count is only where to start. One site can serve several dialogs; 
 | `ui/users.js` | Limits | Action on `#/users/:id` | runs at the same time, runs per day, daily budget | Save | `callDialog` (`limitsDialog`) |
 | `ui/users.js` | Default limits | Button on `#/users` | same three fields | Save | `callDialog` (`defaultLimitsDialog`) |
 | `ui/users.js` | App repositories | Action on `#/users/:id` | repository list | Save | `callDialog` (`appReposDialog`) |
+| `ui/users.js` | Reset second factor | Action on `#/users/:id`, for an account with a second factor | none | Reset second factor | `callDialog` (`secondFactorDialog`) |
 | `ui/watcher-form.js` | Add a watcher | Add a watcher on `#/watchers` | id, repository, source, flow, label, every, max per tick, enabled, variables | Save watcher | `modal` (`repoWatcherDialog`) |
 | `ui/watcher-form.js` | Edit watcher (repository) | Edit on a watcher card | same; id is fixed | Save watcher | `modal` (`repoWatcherDialog` with `existing`) |
 | `ui/watcher-form.js` | Add the monitor | Add the monitor on `#/watchers` | id, every, enabled | Save watcher | `modal` (`monitorDialog`) |
