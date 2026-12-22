@@ -26,6 +26,7 @@ import { renderAiAccounts } from "./admin-ai-accounts.js";
 import { renderOperations } from "./operations.js";
 import { renderCampaign, renderCampaigns } from "./campaigns.js";
 import { renderEpic } from "./epic-page.js";
+import { renderProductFault, renderProductFaultList } from "./product-fault.js";
 import { renderEpics } from "./epics.js";
 import { renderRefinement } from "./refinement.js";
 import { SECTIONS, renderRepo } from "./repo-view.js";
@@ -231,6 +232,15 @@ async function route() {
       const box = h("div", {});
       mount(main, box);
       const off = await renderEpics(box, { admin: true, me: S.me, query: to.query, go });
+      if (mine === routeGen) S.cleanup = off;
+      else off();
+    }
+    else if (section === "product-faults") {
+      const box = h("div", {});
+      mount(main, box);
+      const off = arg
+        ? await renderProductFault(box, { id: arg, onName: (n) => { if (mine === routeGen) namePage(n); } })
+        : await renderProductFaultList(box, { repo: to.query?.repo ?? "" });
       if (mine === routeGen) S.cleanup = off;
       else off();
     }

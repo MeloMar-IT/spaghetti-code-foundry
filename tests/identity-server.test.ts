@@ -11,7 +11,7 @@ import { TEST_PASSWORD, signInAs } from "./helpers/session.js";
 
 // The identity provider through a real server (#833). The provider is a fake: the header x-test-identity picks an answer.
 
-type Answer = { id: string; name: string; roles: ("admin" | "user")[]; workspace?: string } | null | "throw";
+type Answer = { id: string; name: string; roles: ("admin" | "user")[]; workspace?: string; groups?: string[] } | null | "throw";
 let tmp: string;
 let home: string;
 let srv: Awaited<ReturnType<typeof startTestServer>>;
@@ -265,6 +265,123 @@ describe("workspaces", () => {
     await enter("a");
     writeFileSync(usersPath(), "not json");
     expect([...userWorkspaces(USER.id)]).toEqual([]);
+  });
+});
+
+// One server for the whole group path over HTTP. The mapping decisions themselves are unit tests (tests/group-access.test.ts).
+describe("groups over HTTP (#1705)", () => {
+  const PIA = { id: randomUUID(), name: "Pia", roles: ["user" as const] };
+  const CONFIG = [
+    "workspaces:",
+    "  - id: team-a",
+    "    name: Team A",
+    "  - id: team-b",
+    "    name: Team B",
+    "identity:",
+    "  group_roles:",
+    "    - { group: readers-a, role: reader, workspace: team-a }",
+    "    - { group: devs-b, role: user, workspace: team-b }",
+    "    - { group: root, role: admin }",
+    "",
+  ].join("\n");
+  const grantsOf = (id: string) => getUser(id)?.grants;
+  /** Saves the rows through PUT /api/config (which replaces the whole config), as the admin `a`. */
+  const putRows = async (a: { cookie: string; csrf: string }, group_roles: unknown[]) => {
+    const current = (await call("GET", "/api/config", "ada", a.cookie)).json;
+    return call("PUT", "/api/config", "ada", a.cookie, a.csrf, { ...current, identity: { group_roles } });
+  };
+  const auditLines = () => readFileSync(join(home, "audit.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+
+  beforeEach(async () => {
+    await boot(CONFIG);
+    const { createRole } = await import("../src/auth/roles.js");
+    createRole("reader", ["see-work"]);
+    answers.set("ada", ADMIN);
+  });
+
+  it("signs in with the group grants, drops one when its group is gone, refuses grants by hand, ends with no group, and audits a rows change", async () => {
+    answers.set("pia", { ...PIA, groups: ["readers-a", "devs-b", "unmapped"] });
+    const s = await enter("pia");
+    expect(s.body.user.id).toBe(PIA.id);
+    expect(grantsOf(PIA.id)).toEqual([{ role: "reader", workspace: "team-a" }, { role: "user", workspace: "team-b" }]);
+    expect([...userWorkspaces(PIA.id)].sort((x, y) => x.localeCompare(y))).toEqual(["team-a", "team-b"]);
+    const a = await enter("ada");
+    expect((await call("GET", "/api/roles", "ada", a.cookie)).text).toContain("team-b");
+
+    // the group is gone in the company system: its grant goes on the next call, with no change in the Foundry
+    answers.set("pia", { ...PIA, groups: ["devs-b"] });
+    expect((await call("GET", "/api/session", "pia", s.cookie)).json.user.id).toBe(PIA.id);
+    expect(grantsOf(PIA.id)).toEqual([{ role: "user", workspace: "team-b" }]);
+    expect([...userWorkspaces(PIA.id)]).toEqual(["team-b"]);
+    expect(JSON.stringify(auditLines().filter((l) => l.action === "grant-change"))).not.toContain("readers-a");
+
+    // a person whose roles come from groups cannot be given grants by hand
+    expect((await call("PUT", `/api/users/${PIA.id}/grants`, "ada", a.cookie, a.csrf, { grants: [] })).status).toBe(409);
+    expect(grantsOf(PIA.id)).toEqual([{ role: "user", workspace: "team-b" }]);
+
+    // no group matches any more: the live session ends on the next call
+    answers.set("pia", { ...PIA, groups: [] });
+    expect((await call("GET", "/api/runs", "pia", s.cookie)).status).toBe(401);
+    expect(sessionsFile()).toHaveLength(1); // only the admin's session is left
+
+    // saving the rows writes a settings-change line that names no group
+    expect((await putRows(a, [{ group: "devs-b", role: "user", workspace: "team-a" }])).status).toBe(200);
+    const change = auditLines().find((l) => l.action === "settings-change" && String(l.detail).includes("identity.group_roles"));
+    expect(change).toBeDefined();
+    expect(JSON.stringify(auditLines())).not.toContain("devs-b");
+  });
+});
+
+describe("repository groups over HTTP (#1705)", () => {
+  const PIA = { id: randomUUID(), name: "Pia", roles: ["user" as const] };
+  const CONFIG = [
+    "identity:",
+    "  group_roles:",
+    "    - { group: ci-a, role: user, repo: acme/a }",
+    "    - { group: ci-b, role: user, repo: acme/b }",
+    "",
+  ].join("\n");
+  const names = async (cookie: string) => ((await call("GET", "/api/repos", "pia", cookie)).json as { url: string }[]).map((r) => r.url.replace("https://github.com/", "")).sort((x, y) => x.localeCompare(y));
+
+  beforeEach(async () => {
+    await boot(CONFIG);
+  });
+
+  it("removes a repository from the list when its group is gone, while the other stays", async () => {
+    // the person connects both repositories first: a repository row gives nothing before that
+    answers.set("pia", PIA);
+    const s = await enter("pia");
+    const { addRepo } = await import("../src/auth/repos.js");
+    addRepo(PIA.id, "https://github.com/acme/a");
+    addRepo(PIA.id, "https://github.com/acme/b");
+    const gone = addRepo(PIA.id, "https://github.com/acme/gone");
+    // a refinement session for each repository, and one whose repository record is removed afterwards
+    const { createSession } = await import("../src/refinement/store.js");
+    for (const [repo, title] of [["acme/a", "Zebra a"], ["acme/b", "Zebra b"], ["acme/gone", "Zebra gone"]] as const) createSession(PIA.id, { idea: "tidy up", title, repo });
+    (await import("../src/auth/repos.js")).removeRepo(PIA.id, gone.id);
+    const refinement = async () => {
+      const body = (await call("GET", "/api/refinement", "pia", s.cookie)).json as { sessions: { title: string }[]; repos: string[] };
+      return { titles: body.sessions.map((x) => x.title).sort((x, y) => x.localeCompare(y)), repos: [...body.repos].sort((x, y) => x.localeCompare(y)) };
+    };
+    const found = async () => {
+      const r = await call("GET", "/api/search?q=Zebra", "pia", s.cookie);
+      expect(r.status).toBe(200);
+      return ([...r.text.matchAll(/Zebra [a-z]+/g)].map((m) => m[0])).filter((v, i, all) => all.indexOf(v) === i).sort((x, y) => x.localeCompare(y));
+    };
+
+    answers.set("pia", { ...PIA, groups: ["ci-a", "ci-b"] });
+    expect(await names(s.cookie)).toEqual(["acme/a", "acme/b"]);
+    expect(getUser(PIA.id)?.grants).toHaveLength(2);
+    // the session with no repository record is hidden from a group-managed account, in the list and in search
+    expect(await refinement()).toEqual({ titles: ["Zebra a", "Zebra b"], repos: ["acme/a", "acme/b"] });
+    expect(await found()).toEqual(["Zebra a", "Zebra b"]);
+
+    answers.set("pia", { ...PIA, groups: ["ci-a"] });
+    expect(await names(s.cookie)).toEqual(["acme/a"]);
+    expect(await refinement()).toEqual({ titles: ["Zebra a"], repos: ["acme/a"] });
+    expect(await found()).toEqual(["Zebra a"]);
+    expect((await call("GET", "/api/runs", "pia", s.cookie)).status).toBe(200);
+    expect(getUser(PIA.id)?.grants).toHaveLength(1);
   });
 });
 

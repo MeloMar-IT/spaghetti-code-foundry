@@ -90,7 +90,7 @@ const tier1Vars: Record<string, [string, (v: unknown) => boolean]> = {
 for (const [name, [why, safe]] of Object.entries(tier1Vars)) rules[`vars.${name}`] = t1(why, safe);
 
 for (const name of [
-  "test_cmd", "quick_test_cmd", "static_check_cmd", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
+  "test_cmd", "quick_test_cmd", "static_check_cmd", "scan_cmds", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
 ]) rules[`vars.${name}`] = t3(COMMAND);
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
 for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate"]) rules[`vars.${name}`] = t3(GATE);

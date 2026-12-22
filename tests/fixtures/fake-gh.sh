@@ -219,6 +219,28 @@ if [ -n "$FAKE_GH_JQ" ]; then
       node -e "$JQ_JS" comments "$FAKE_GH_LOG" "$n" "" "$jq_prog" "$jq_comments"; rc=$?; [ "$rc" -ne 3 ] && exit "$rc" ;; esac ;;
   esac
 fi
+# Repository visibility: exactly "api repos/<owner>/<name>" answers by $FAKE_GH_REPO_VISIBILITY: "private" gives {"private":true,...}, "public" gives
+# {"private":false,...}; unset or "fail" prints "gh: Not Found (HTTP 404)" and exits 1.
+case "$all" in
+  "api repos/"*)
+    vis_rest=${all#api repos/}
+    case "$vis_rest" in
+      */*/* | *" "*) ;;
+      */*)
+        case "$FAKE_GH_REPO_VISIBILITY" in
+          private) echo '{"private":true,"visibility":"private"}'; exit 0 ;;
+          public) echo '{"private":false,"visibility":"public"}'; exit 0 ;;
+          *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+        esac ;;
+    esac ;;
+esac
+# Issue search (product fault stories, #1804): "api --method GET search/issues?q=…" answers the issues of $FAKE_GH_LOG.issues.json whose body
+# holds the 24-hex word of q, in the repository named by "repo:<o/n>" in q (not pull requests). Without a stored issue: no items.
+case "$all" in
+  "api --method GET search/issues?"*)
+    node -e 'const u=new URL("http://x/"+process.argv[1]);const q=u.searchParams.get("q")||"";const r=/repo:(\S+)/.exec(q);const h=/\b[0-9a-f]{24}\b/.exec(q);const f=process.env.FAKE_GH_LOG+".issues.json";const l=require("fs").existsSync(f)?JSON.parse(require("fs").readFileSync(f,"utf8")):[];console.log(JSON.stringify({total_count:0,items:l.filter((i)=>r&&h&&!i.pull_request&&i.html_url.startsWith("https://github.com/"+r[1]+"/")&&(i.body||"").includes(h[0]))}))' "${all#api --method GET }"
+    exit 0 ;;
+esac
 # REST calls for bug stories. State: $FAKE_GH_LOG.issues.json (issues made by the POST). $FAKE_GH_FAIL_API=list|read|create|update|ci makes that call fail.
 # "api repos/…/issues/<n> -X PATCH --input -" sets the title and body of that issue and logs "--- updated issue <n> (api):" with the JSON from stdin.
 # $FAKE_GH_FAIL_CREATE_AT=<n>: the nth create call (the count is kept in $FAKE_GH_LOG.creates) fails with $FAKE_GH_FAIL_TEXT (default "boom").
@@ -352,10 +374,11 @@ case "$1 $2" in
 esac
 # Deployments (src/environments/read.ts): $FAKE_GH_DEPLOYMENTS is JSON {"owner/name": {"<environment>": [{ id, sha, created_at, statuses: [{ state,
 # created_at, environment_url }] }, …newest first]}}. "api repos/R/deployments?environment=E&per_page=N&page=P" answers page P without the
-# statuses; "api repos/R/deployments/<id>/statuses?per_page=N" answers the first N statuses of that deployment, or 404. Unset: no deployments.
+# statuses; "api repos/R/deployments/<id>/statuses?per_page=N" answers the first N statuses of that deployment, or 404 ("statuses": "fail" on the
+# deployment: a server error). Unset: no deployments.
 case "$1 $2" in
   "api repos/"*"/deployments/"[0-9]*"/statuses?"*)
-    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const m=/^repos\/(.+)\/deployments\/(\d+)\/statuses$/.exec(p);const all=JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[m[1]]||{};let f;for(const l of Object.values(all))for(const d of l)if(String(d.id)===m[2])f=d;if(!f){console.error("gh: Not Found (HTTP 404)");process.exit(1)}console.log(JSON.stringify((f.statuses||[]).slice(0,+q.get("per_page")||30)))' "$2"; exit $? ;;
+    node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const m=/^repos\/(.+)\/deployments\/(\d+)\/statuses$/.exec(p);const all=JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[m[1]]||{};let f;for(const l of Object.values(all))for(const d of l)if(String(d.id)===m[2])f=d;if(!f){console.error("gh: Not Found (HTTP 404)");process.exit(1)}if(f.statuses==="fail"){console.error("gh: Server Error (HTTP 500)");process.exit(1)}console.log(JSON.stringify((f.statuses||[]).slice(0,+q.get("per_page")||30)))' "$2"; exit $? ;;
   "api repos/"*"/deployments?"*)
     node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const r=p.slice(6,-12);const l=(JSON.parse(process.env.FAKE_GH_DEPLOYMENTS||"{}")[r]||{})[q.get("environment")]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify(l.slice(i,i+n).map(({statuses,...d})=>d)))' "$2"; exit $? ;;
 esac

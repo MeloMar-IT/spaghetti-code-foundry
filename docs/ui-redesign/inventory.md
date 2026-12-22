@@ -11,7 +11,7 @@ How to read it:
 
 ## Admin display
 
-The page at `/`. 25 route rows (21 sections in `route()` at `ui/app.js:75` and 4 detail forms).
+The page at `/`. 26 route rows (22 sections in `route()` at `ui/app.js:75` and 4 detail forms).
 
 | Route | Nav label | UI module | Renderer | API handlers | Audience | Primary task | Primary action | Pain points |
 |---|---|---|---|---|---|---|---|---|
@@ -20,6 +20,7 @@ The page at `/`. 25 route rows (21 sections in `route()` at `ui/app.js:75` and 4
 | `#/board/:id` | — | `ui/board.js` | `renderBoard(main, arg)` | `board.ts` | admin display only | Same board for the repository in the address | Read the columns | Same module as the list; the repository id is the only difference |
 | `#/epics` | Epics | `ui/epics.js` | `renderEpics` | `api-epics.ts` | admin and user | See how far each epic is | Pick a repository | Shared with the user display |
 | `#/epics/:id` | — | `ui/epic-page.js` | `renderEpic` | `api-epics.ts` | admin and user | See one epic: stories, chains, chart, pace, critical path, forecast and how it moved | Refresh | Sections as cards; the chain graph scrolls in its own box |
+| `#/product-faults` | — | `ui/product-fault.js` | `renderProductFaultList` | `api-product-faults.ts` | admin and user | See the faults a product reported for one repository, and the bug story made for each | Open a fault | Reached by address (`?repo=owner/name`) and by link; no nav entry |
 | `#/campaigns` | Campaigns | `ui/campaigns.js` | `renderCampaigns` | `api-campaigns.ts` | admin and user | See the campaigns you may see and make a new one | Create campaign | Shared with the user display; rows are cards |
 | `#/campaigns/:id` | — | `ui/campaigns.js` | `renderCampaign` | `api-campaigns.ts` | admin and user | See one campaign: state, counts, spend, one row per repository; approve or start | Approve | Sections as cards; rows are cards |
 | `#/refinement` | Refinement | `ui/refinement.js` | `renderRefinement` (list) | `api-refinement.ts` | both displays | Find or start a refinement session | New session | Shares the renderer with the user display via `{ admin }`; 9 buttons in one module |
@@ -118,6 +119,7 @@ Loading, empty, error and live update per route, from the code. "Errors" means t
 | `#/home` | `data.empty` text from the server (`turn.js`), or `EMPTY` when nothing exists | errors box | poll 5 s (Your turn) and 30 s (runs, queue, health) |
 | `#/epics` | `emptyState` | `errorState` with Retry | none (Refresh button) |
 | `#/epics/:id` | `emptyState` (no data, no stories, no repository named) | `errorState` with Retry; stale note on a failed refresh | cleanup returned |
+| `#/product-faults` | `emptyState` (no faults); the page of one fault shows `errorState` for an unknown fault | `errorState` with Retry | cleanup returned |
 | `#/campaigns` | `emptyState` | `errorState` with Retry; form errors as `errorState` above the form | none (Refresh button) |
 | `#/campaigns/:id` | "No repositories to show." | `permissionState` on 403 or 404; `errorState` with Retry; stale note on a failed refresh | cleanup returned |
 | `#/board` | `data.empty` (`board.js:77`) | errors box | poll 5 s |
@@ -182,6 +184,7 @@ From code, not measured. `ui/style.css` has two width rules. R1 is `max-width: 1
 | `#/home` | Cards; 17-link nav is wider than 768 and has no wrap or scroll above 760 | Nav scrolls sideways; sidebar stacks above |
 | `#/epics` | `.table-box` scrolls | Rows are cards |
 | `#/epics/:id` | Chain graph and tables scroll in their own boxes | Same |
+| `#/product-faults` | `.table-box` scrolls | Same |
 | `#/campaigns` | `.table-box` scrolls | Rows are cards |
 | `#/campaigns/:id` | `.table-box` scrolls | Rows are cards |
 | `#/board` | Board columns probably wider than main | Probably clipped; no rule |

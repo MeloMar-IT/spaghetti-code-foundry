@@ -7,7 +7,7 @@ import type { ApiContext, Route } from "./server.js";
 
 const STATUS: Record<RoleErrorCode, number> = {
   "bad-name": 400, "bad-permissions": 400, "bad-grant": 400, "not-found": 404,
-  exists: 409, "built-in": 409, "in-use": 409, "admin-account": 409, "service-account": 409,
+  exists: 409, "built-in": 409, "in-use": 409, "admin-account": 409, "service-account": 409, "group-account": 409,
 };
 
 /**

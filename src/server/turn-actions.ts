@@ -15,6 +15,7 @@ import { labelNames } from "../queue/watcher.js";
 import { CLOSED_MESSAGE, gateRun } from "../run-gate.js";
 import { commentDigest, composeComment, findComment, parseProposal, parseQuestions, visibleText, type ComposeAction, type Proposal, type Question } from "../turn-actions.js";
 import type { TurnAct, TurnItem } from "../your-turn.js";
+import { approvalRefusal, itemStarter, refuseOwnApproval } from "./four-eyes.js";
 import { HttpError, readJson, send, str } from "./http.js";
 import { mayPush } from "./repo-change.js";
 import type { ApiContext, Route } from "./server.js";
@@ -48,6 +49,8 @@ export interface TurnDetail {
   proposal?: Proposal;
   /** The repository change an owner_action question names (#952). `mine`: this account may run it. */
   change?: { repo: string; branch?: string; commands: string[]; refused?: string; mine: boolean };
+  /** Four-eyes (#1703): why this account may not approve this item (display only; the route refuses too). */
+  approveRefused?: string;
 }
 
 export interface ActRequest {
@@ -197,10 +200,14 @@ export async function foundryComment(repo: string, issue: number, kind: string, 
 }
 
 /** The questions, plan or split of an item, read from its comment on the issue. */
-export async function turnDetail(ctx: ApiContext, user: Pick<User, "id">, admin: boolean, key: string, now = new Date()): Promise<TurnDetail> {
+export async function turnDetail(ctx: ApiContext, user: Pick<User, "id" | "kind">, admin: boolean, key: string, now = new Date()): Promise<TurnDetail> {
   const item = findItem(ctx, key, user, admin, now);
   if (!item.acts.length) throw new HttpError(409, "there is nothing to show for this item here");
   const base = { stamp: item.stamp, acts: item.acts, kind: item.next.kind };
+  const refused = (on: boolean): { approveRefused?: string } => {
+    const why = on ? approvalRefusal(ctx.config(), user, itemStarter(ctx, item)) : undefined;
+    return why === undefined ? {} : { approveRefused: why };
+  };
   if (item.next.kind === "failed") return { ...base, text: item.next.text };
   const { repo, issue } = target(item);
   const { c } = await asRepo(ctx, item.watcher, () => foundryComment(repo, issue, item.next.kind, item.next.runId));
@@ -211,11 +218,11 @@ export async function turnDetail(ctx: ApiContext, user: Pick<User, "id">, admin:
     const change = isLocalRepoName(repo) ? undefined : proposedChange(c.body);
     const cfg = ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher;
     return {
-      ...base, digest: commentDigest(c), text: visibleText(c.body), questions,
+      ...base, digest: commentDigest(c), text: visibleText(c.body), questions, ...refused(!!change && !!cfg),
       ...(change && cfg ? { change: { repo, ...(change.branch ? { branch: change.branch } : {}), commands: change.lines, ...(change.refused ? { refused: change.refused } : {}), mine: mayPush(cfg, { id: user.id, role: admin ? "admin" : "user" }) } } : {}),
     };
   }
-  return { ...base, digest: commentDigest(c), text: visibleText(c.body), proposal: parseProposal(c.body) };
+  return { ...base, digest: commentDigest(c), text: visibleText(c.body), proposal: parseProposal(c.body), ...refused(item.acts.includes("approve")) };
 }
 
 /** Checks the body of POST your-turn/act. */
@@ -247,9 +254,11 @@ export function readAct(body: Record<string, unknown>): ActRequest {
 }
 
 /** Posts what the user decided as a normal comment on the issue (or removes the failed label); returns nothing: the page reloads. */
-export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, admin: boolean, req: ActRequest, now = new Date()): Promise<void> {
+export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name" | "kind">, admin: boolean, req: ActRequest, now = new Date()): Promise<void> {
   const item = findItem(ctx, req.key, user, admin, now);
   if (!item.acts.includes(req.action)) throw new HttpError(409, "that is not possible for this item");
+  // Four-eyes (#1703): before anything is read from GitHub or posted.
+  if (req.action === "approve") refuseOwnApproval(ctx.config(), user, itemStarter(ctx, item));
   if (wasActed(ctx, item.key, item.stamp, now)) throw new HttpError(409, "this is done already — it is continuing");
   if (req.stamp !== undefined && req.stamp !== item.stamp) throw new HttpError(409, "this item changed meanwhile — look at it again");
   const name = signerOf(user.name);
