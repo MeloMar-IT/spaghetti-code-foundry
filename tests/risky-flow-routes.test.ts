@@ -297,7 +297,7 @@ describe.each(FLOWS)("%s: the owner answers the reliability question", (name) =>
     const p = prompts(r);
     expect(p.review).toContain("/defaults");
     expect(p.coder).toContain("/defaults");
-    expect(p.coder).toContain("do not write a DISAGREE line for it again");
+    expect(p.coder).toContain("DISAGREE line for it again");
     expect(p.coder).toContain("A — fix it");
     expect(comments()).toHaveLength(1);
   });

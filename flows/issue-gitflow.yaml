@@ -2971,8 +2971,8 @@ steps:
       The review:
       {{steps.reliability_review.output}}
 
-      The owner's answers about findings you disagreed with (empty when nobody was asked). `A — fix it` (and `/defaults`) means fix
-      the finding: do not write a DISAGREE line for it again. `B — keep it` means the owner keeps the code as it is: leave it alone.
+      The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a
+      DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.
       {{steps.reliability_reread.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
