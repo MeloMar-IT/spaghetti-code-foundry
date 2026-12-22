@@ -8452,7 +8452,13 @@ A config without `connectors` loads as before: the list is empty.
 
 To see the list, use `scf connectors` (or `scf connectors list`). It prints each connector with its transport, tools, hosts and credential name. For a `stdio` connector it shows the command and the number of arguments, never the arguments. `GET /api/connectors` (admin only) gives the same data. No secret value is ever shown.
 
-Nothing is connected yet. No MCP server is started, so a granted connector gives a step no access yet; approving one does not change any run.
+A granted connector is loaded into the step's agent session, and no other MCP server is (#1740):
+
+- **Claude Code** gets a generated MCP config file in the run folder (never in the checkout) with only the granted connectors, and runs with `--strict-mcp-config`. Its allow rules name only the granted tools (`mcp__<id>__<tool>`); every other MCP tool is denied.
+- **Codex** gets an `mcp_servers.<id>` entry for each granted connector only, in place of an empty list. A grant that takes only some tools of a connector is refused, because Codex cannot limit a server to some of its tools. Grant every tool of the connector, or run the step on Claude Code.
+- **Copilot** does not yet keep to the granted connectors, so a step that names a connector is refused on Copilot.
+
+A step that names no connector starts exactly as before. A refused step stops before any agent starts, with `[connector-…]` and the reason in the log; it is not retried. Other refusals: a stdio connector, the API runner or a run container, a connector with no granted tool, Claude in `bypassPermissions` or `auto` mode, an allow rule of the agent's own that names an MCP server or tool, and two names that would become the same Claude name. A Codex step that does not run in a clean folder is refused too, because your personal MCP servers would load. Each session logs the connector ids it loads.
 
 #### Who may use a connector (#1739)
 

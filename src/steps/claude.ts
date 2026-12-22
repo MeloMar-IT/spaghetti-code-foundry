@@ -141,6 +141,8 @@ export interface ClaudeRunOptions {
   readOnlyDirs?: string[];
   /** Load no MCP servers (keeps the prompt small for local models). */
   noMcp?: boolean;
+  /** The granted connectors (#1740): the MCP config file, the tool rules to allow and the withheld ones to deny. */
+  connectors?: { configFile: string; allow: readonly string[]; deny: readonly string[] };
   /** Skip the user's personal setup: MCP servers, user settings (hooks, plugins, env), skills. */
   isolated?: boolean;
   /** Give the model no tools at all (`--tools ""`). */
@@ -339,16 +341,18 @@ export function buildClaudeArgs(o: ClaudeRunOptions): string[] {
   if (o.permissionMode) args.push("--permission-mode", o.permissionMode);
   if (o.noTools) args.push("--tools", "");
   else if (o.tools) args.push("--tools", o.tools.join(","));
-  if (o.allowedTools?.length) args.push("--allowedTools", o.allowedTools.join(","));
+  const allowed = [...(o.allowedTools ?? []), ...(o.connectors?.allow ?? [])];
+  if (allowed.length) args.push("--allowedTools", allowed.join(","));
   const system = [o.isolated ? FACTORY_AGENT_NOTE : "", o.systemPrompt ?? ""].filter(Boolean).join("\n\n");
   if (system) args.push("--append-system-prompt", system);
   if (o.resumeSessionId) args.push("--resume", o.resumeSessionId);
   for (const dir of o.writableDirs ?? []) args.push("--add-dir", dir);
   if (o.maxBudgetUsd) args.push("--max-budget-usd", String(o.maxBudgetUsd));
   // Pushing is a flow decision (shell steps + protected-branch hook), never Claude's. Nor is reading or deleting Keychain items.
-  args.push("--disallowedTools", ...SESSION_DENY_RULES);
+  args.push("--disallowedTools", ...SESSION_DENY_RULES, ...(o.connectors?.deny ?? []));
   const strict = o.isolated || Boolean(o.tools);
-  if (o.noMcp || strict) args.push("--strict-mcp-config");
+  if (o.connectors) args.push("--mcp-config", o.connectors.configFile);
+  if (o.noMcp || strict || o.connectors) args.push("--strict-mcp-config");
   if (strict) args.push("--setting-sources", "project,local", "--disable-slash-commands");
   // Through --settings, not --allowedTools: a path with a space or a comma would break the list.
   const readOnly = (o.readOnlyDirs ?? []).map((dir) => `//${dir.replace(/^\/+/, "").replace(/(?<!\/)\/+$/, "")}/**`);
