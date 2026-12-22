@@ -85,6 +85,11 @@ export const FAULTS: Fault[] = [
   // 2026-11-22: free slots, a restart pending since the last start, no start for 80 minutes. `restart-overdue` reports it.
   { id: "2026-11-22 stall", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
     at: (t) => ({ ...stall()(t), ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },
+  // 2026-12-21: a drain began with full slots; one run ended, so a slot is free and a ready job is held on purpose. The stand-still counts from the drain.
+  { id: "2026-12-21 a slot frees during a drain", detector: "restart-overdue", fingerprint: "restart-overdue", limitMinutes: 60,
+    at: (t) => (t < 0
+      ? { queue: queue([job()], [{ runId: "a0" }, { runId: "a1" }]), lastStart: iso(T0.getTime() - 40 * MIN) }
+      : { queue: queue([job()], [{ runId: "a0" }]), lastStart: iso(T0.getTime() - 40 * MIN), restart: { why: "new_version" as const, since: T0.toISOString() } }) },
   { id: "watchers stand still during a drain", detector: "monitor-blind", fingerprint: "monitor-blind|watcher-checks", limitMinutes: 60,
     at: (t) => ({ watchers: [{ cfg: cfg(), status: { id: "w", lastActions: [], lastTick: iso(t < 0 ? at(t).getTime() : T0.getTime()) } }], ...(t < 0 ? {} : { restart: { why: "new_version" as const, since: T0.toISOString() } }) }) },
   { id: "server log stopped", detector: "monitor-blind", fingerprint: "monitor-blind|log-lines", limitMinutes: 60, blind: { logKnown: true },
