@@ -9,7 +9,7 @@ import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
 import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-red.js";
 import { deadChains } from "./chains.js";
-import { redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
+import { firstOwnFix, redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
 import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
@@ -480,12 +480,12 @@ const restartOverdue: Detector = {
  * The tests after a merge into develop failed for several different stories in a row. `test_develop` tests a merge that is
  * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
  * Stories that fail on different tests do not show a shared cause: enough of them must list one same test, or have failing
- * tests that cannot be named.
+ * tests that cannot be named. A failure counts once the story's own first fix has been tried, or its time has run out.
  */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. The cause may be on develop or in the test environment, and those stories cannot merge while their tests fail.",
+  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. A failure that the story's own first fix is still working on does not count.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
@@ -498,6 +498,7 @@ const developRed: Detector = {
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         if (!r.ok && summaryPending(run, i, at, now.getTime())) continue; // judged once red_develop has named the tests
+        if (!r.ok && firstOwnFix(run, i, at, now.getTime())) continue; // the story's own first fix answers it first
         const list = byRepo.get(repoOf(run)) ?? [];
         const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
         list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok ? undefined : redVisitKeys(history, i) });
