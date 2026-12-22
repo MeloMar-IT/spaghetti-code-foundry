@@ -46,6 +46,9 @@ The public names are (plugin API `0.6`):
 | `ContractCase` | type | One case of the contract: `name` and `run()` |
 | `WorkSourceContractSubject` | type | What `make()` returns for the contract tests |
 | `ContractFailure` | class | The error a contract case fails with; its message says which rule is broken |
+| `NoticeChannel`, `ChannelNotice` | types | A notice channel a plugin supplies, and the notice its `send` gets (see [Notice channels](#notice-channels)) |
+| `noticeChannelContract(make, options?)` | function | The contract tests of a notice channel, as cases for your test runner (see [Notice channels](#notice-channels)) |
+| `NoticeChannelContractSubject` | type | What `make()` returns for the notice channel contract tests |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
@@ -54,7 +57,8 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 `api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
 `api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added `api.secret(name)`
 (see [Secrets](#secrets)) and the contract tests for work sources (see
-[Contract tests](#contract-tests)).
+[Contract tests](#contract-tests)). Version `0.7` added `api.noticeChannel(channel)`
+(see [Notice channels](#notice-channels)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -93,6 +97,7 @@ export function register(api) {
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
+- `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
 - A plugin fails the start when it cannot be found or imported, has no `register`, throws, or does
   not finish `register` within 30 seconds. The server then does not start at all.
 - Refused: a relative path, a URL, a built-in Node module, and a module inside a runs folder or a
@@ -485,6 +490,82 @@ export function register(api) {
   be read`, with no cause, so no value can reach a log.
 - **Keep it out of output.** The value and anything made from it (a header, a URL) must not reach logs,
   problem messages or responses. The plugin's own errors should use fixed words.
+
+## Notice channels
+
+`api.noticeChannel(channel)` supplies a channel that gets the notices (#1773, part 7 of #1644). The
+built-in channels are desktop and Slack, and they stay as they are: a plugin channel is one more
+place a notice goes, so a notice reaches the channels a user has set up and the plugin's channel.
+It may be called once, and only while `register(api)` runs. Detect it with
+`typeof api.noticeChannel === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.noticeChannel({
+    name: "chat",
+    // send() gets a frozen copy of the notice and the signal of its deadline.
+    send(notice, signal) {
+      return postToChat(notice.title, notice.message, notice.url, signal); // true when delivered
+    },
+  });
+}
+```
+
+- **The notice.** `send(notice, signal)` gets `title`, `message` and, when the notice has one, `url`:
+  an http or https link, opened by a click. The copy is frozen; the channel cannot change the notice
+  for the other channels.
+- **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else
+  counts as not delivered.
+- **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin
+  is disposed, so pass it to your HTTP call. A send that throws, does not answer in time, or answers
+  something else gives `false`, and the notice still goes to the other channels.
+- **Waiting sends.** At most 8 sends wait at once for one channel. A notice that comes while 8 are
+  waiting is not sent to that channel, and the problem list says so.
+- **Problems.** A problem is listed once, in fixed words, such as `notice channel "chat": send() has 8
+  sends waiting`. The text of your error is not passed on. The list is in `scf plugins` and
+  `GET /api/plugins`.
+- **Wrong use stops the start.** A second `noticeChannel` call (in this plugin), a call after
+  `register(api)` has ended, a channel without a name or a `send` function, or a name that is not one to
+  forty lower-case letters, digits or dashes gives a `PluginLoadError` that names the plugin.
+- **Names.** The names `desktop`, `slack`, `mail` and `command` are reserved for the built-in channels.
+  A second plugin with a name that is already supplied is not used; the problem list says which plugin
+  holds the name, and the first one stays.
+- **Removal.** When the plugin is disposed, or the start fails after this plugin, its channel is
+  removed, its pending sends are aborted, and any handle kept from before answers `false`.
+- **Not in this part.** Slack has not moved out of the core; it sits behind the same contract.
+
+### Notice channel contract tests
+
+`noticeChannelContract(make, options?)` runs the rules above as test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. `make()` returns the channel under test, a
+second channel of the same kind that is set up so delivery fails (it must answer `false`), and,
+optionally, `received()`, which counts the notices the far end got. When `received` is given, each
+delivered notice must raise the count by one.
+
+```ts
+import { describe, it } from "vitest";
+import { noticeChannelContract } from "@melomar-it/scf-core";
+import { createChat, createBrokenChat } from "./chat.js";
+
+describe("chat notice channel", () => {
+  for (const c of noticeChannelContract(async () => {
+    const chat = await createChat({ fixture: "contract" }); // a disposable test room, never a real one
+    return {
+      channel: chat.channel,
+      failing: createBrokenChat().channel,
+      received: () => chat.count(),
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+The cases check the name and the `send` function, a notice with a link, one without, text with
+markup characters, a message of 600 characters, and a failing delivery that answers `false` without
+throwing. `timeoutMs` (default 4000, up to 30000) is the deadline of one whole case. A broken rule
+rejects with `ContractFailure`. Foundry's own tests run the same cases against a fake channel.
 
 ## Semantic versioning
 
