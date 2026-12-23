@@ -517,12 +517,25 @@ const diskLow: Detector = {
       ...(disk.runsBytes !== undefined ? [`runs/: ${gbText(disk.runsBytes)}`] : []),
       ...(disk.biggest ?? []).map((b) => `${b.name.slice(0, 80)}: ${gbText(b.bytes)}`),
     ];
+    const mb = (bytes: number): number => Math.round(bytes / 1048576);
+    const counts: Record<string, number> = { free_mb: mb(disk.freeBytes), total_mb: mb(disk.totalBytes), limit_percent: config.disk_low.percent };
+    const add = (key: string, value: number | undefined): void => { if (value !== undefined) counts[key] = value; };
+    add("data_mb", disk.dataBytes === undefined ? undefined : mb(disk.dataBytes));
+    // An estimate made when the sizes were read, so growth of the Foundry's own folders since then is not counted as outside use.
+    add("other_used_mb", disk.otherBytes === undefined ? undefined : mb(disk.otherBytes));
+    add("runs_mb", disk.runsBytes === undefined ? undefined : mb(disk.runsBytes));
+    add("runs_workspace_mb", disk.runParts === undefined ? undefined : mb(disk.runParts.workspaceBytes));
+    add("runs_home_mb", disk.runParts === undefined ? undefined : mb(disk.runParts.homeBytes));
+    add("runs_tmp_mb", disk.runParts === undefined ? undefined : mb(disk.runParts.tmpBytes));
+    add("run_workspaces", disk.runParts?.workspaces);
+    add("runs_archive_mb", disk.archiveBytes === undefined ? undefined : mb(disk.archiveBytes));
+    if (disk.sizesUnknown) counts.sizes_unknown = 1;
     return [{
       detector: "disk-low",
       fingerprint: "disk-low",
       severity: "major",
       summary: `Only ${freePercent(disk).toFixed(1)}% (${gbText(disk.freeBytes)}) of the disk of the data folder is free, under the limit of ${config.disk_low.percent}%.`,
-      evidence: { counts: { free_mb: Math.round(disk.freeBytes / 1048576), total_mb: Math.round(disk.totalBytes / 1048576), limit_percent: config.disk_low.percent }, lines },
+      evidence: { counts, lines },
       about: "foundry",
     }];
   },

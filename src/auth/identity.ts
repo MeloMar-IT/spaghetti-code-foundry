@@ -5,7 +5,8 @@ import { GroupNameSchema, MAX_GROUPS } from "./group-roles.js";
 /**
  * The identity provider (#833): the slot for the one plugin that says who is signing in, and the strict check of its answer.
  * It knows nothing about HTTP or files. It imports only zod, workspaces/list.ts and group-roles.ts (which imports only those), so plugins/load.ts can use it without
- * an import cycle. Nothing the provider says (an error, an answer) is ever passed on as text: only the fixed reasons below.
+ * an import cycle. This is also the access-system contract (#1775): `workspace` and `groups` are its optional parts, and
+ * `identityProviderContract()` (identity-contract.ts) tests a provider against it. Nothing the provider says (an error, an answer) is ever passed on as text: only the fixed reasons below.
  */
 
 export const IDENTITY_TIMEOUT_MS = 5_000;
@@ -85,23 +86,53 @@ export function reportIdentityProblem(reason: string): void {
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
+const ANSWER_FIELDS: readonly string[] = ["id", "name", "roles", "workspace", "groups"];
+
 const AnswerSchema = z
   .object({
     id: z.uuid(),
-    name: z.string().trim().min(1).max(100).refine((s) => !CONTROL.test(s)),
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(100)
+      .refine((s) => !CONTROL.test(s), { message: "has a control character" }),
     roles: z
       .array(z.enum(["admin", "user"]))
       .min(1)
       .max(2)
-      .refine((l) => new Set(l).size === l.length),
+      .refine((l) => new Set(l).size === l.length, { message: "names a role twice" }),
     workspace: z.string().regex(WORKSPACE_ID_RE).optional(),
     groups: z
       .array(GroupNameSchema)
       .max(MAX_GROUPS)
-      .refine((l) => new Set(l).size === l.length)
+      .refine((l) => new Set(l).size === l.length, { message: "names a group twice" })
       .optional(),
   })
   .strict();
+
+/**
+ * Why an answer is not valid, as "<field path>: <fixed reason>", or undefined when it is valid. For the contract tests only
+ * (`identityProviderContract`): the runtime never uses it. It never shows a value or a key name, and never throws.
+ */
+export function identityAnswerProblem(value: unknown): string | undefined {
+  if (value === null) return "the answer is null, not a person";
+  try {
+    const p = AnswerSchema.safeParse(value);
+    if (p.success) return undefined;
+    const issue = p.error.issues[0];
+    if (!issue) return "the value is not valid";
+    // a key name comes from the provider: only the field names we know are shown
+    const where =
+      issue.path.length > 0
+        ? issue.path.map((x) => (typeof x === "number" ? String(x) : typeof x === "string" && ANSWER_FIELDS.includes(x) ? x : "field")).join(".")
+        : "the value";
+    const reason = issue.code === "unrecognized_keys" ? "has a key that is not allowed" : issue.message;
+    return `${where}: ${reason}`;
+  } catch {
+    return "the value is not valid";
+  }
+}
 
 /** null is "nobody"; a valid answer is a user (id lower-cased, name trimmed); anything else is an error. Never throws. */
 export function readIdentityAnswer(value: unknown): Resolution {
@@ -127,6 +158,16 @@ function deepFreeze<T extends object>(o: T): Readonly<T> {
   return Object.freeze(o);
 }
 
+/** The deeply frozen copy of a request that the provider gets. The runtime and the contract tests use the same one. */
+export function frozenIdentityRequest(request: IdentityRequest): IdentityRequest {
+  return deepFreeze({
+    method: request.method,
+    url: request.url,
+    headers: deepFreeze({ ...request.headers }),
+    remoteAddress: request.remoteAddress,
+  });
+}
+
 /**
  * Asks the provider who the request is. Never throws or rejects. No supplier gives an error. The deadline starts before the
  * call; a synchronous answer that took longer is refused too. A slot is freed only when the call settles.
@@ -139,12 +180,7 @@ export async function resolveIdentity(request: IdentityRequest, o: { timeoutMs?:
     return { kind: "error" };
   }
   const timeoutMs = o.timeoutMs ?? IDENTITY_TIMEOUT_MS;
-  const copy: IdentityRequest = deepFreeze({
-    method: request.method,
-    url: request.url,
-    headers: deepFreeze({ ...request.headers }),
-    remoteAddress: request.remoteAddress,
-  });
+  const copy = frozenIdentityRequest(request);
   const controller = new AbortController();
   s.pending++;
   let timer: NodeJS.Timeout | undefined;

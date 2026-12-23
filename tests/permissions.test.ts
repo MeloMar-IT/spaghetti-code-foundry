@@ -314,6 +314,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
   "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
   "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
+  "GET product-faults/:id": { path: `product-faults/${"0".repeat(64)}`, user: 404, admin: 404 },
   "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
   "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },

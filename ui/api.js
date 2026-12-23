@@ -249,6 +249,8 @@ export const api = {
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
   runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
   repos: () => req("GET", "/api/repos"),
+  productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
+  productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
   repoCi: (id) => req("GET", `/api/repos/${enc(id)}/ci`),

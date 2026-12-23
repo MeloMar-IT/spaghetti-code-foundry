@@ -51,6 +51,7 @@ export interface PluginApi {
    * Supplies the identity provider (#833): `provider.resolve(request, signal)` says who is signing in (sign-in, role and workspace
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
+   * This is the access-system contract; test a provider with `identityProviderContract()`.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**

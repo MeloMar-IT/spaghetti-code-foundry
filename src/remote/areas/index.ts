@@ -98,6 +98,7 @@ export const API_ONLY: Record<string, string> = {
   "GET repos/:id/epics":"the data of the Epics view; no command line use yet (a later part of #408 adds the view)",
   "POST product-signals/:owner/:name": "the signed alert webhook of a product (#1799): the product's own code calls it with an HMAC signature and no session, so the command line has no command for it",
   "GET product-faults": "the faults a product reported (#1799), without their text; `scf api GET product-faults?repo=<owner/name>` makes the call, there is no command for it yet",
+  "GET product-faults/:id": "one fault a product reported (#1804), with its cleaned text, its investigation and its bug story; `scf api GET product-faults/<id>` makes the call, there is no command for it yet",
   "GET campaigns":"campaigns, one change across many repositories (#1761, part 1 of #1640); `scf api GET campaigns` makes the call, there is no command for it yet",
   "POST campaigns": "campaigns, one change across many repositories (#1761, part 1 of #1640); `scf api POST campaigns` makes the call, there is no command for it yet",
   "GET campaigns/:id": "campaigns, one change across many repositories (#1761, part 1 of #1640); `scf api GET campaigns/<id>` makes the call, there is no command for it yet",

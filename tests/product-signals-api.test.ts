@@ -239,6 +239,67 @@ describe("GET /api/product-faults", () => {
   });
 });
 
+describe("GET /api/product-faults/:id", () => {
+  const idOf = (title: string): string => {
+    const f = (JSON.parse(readFileSync(file(), "utf8")) as { faults: { id: string; title: string }[] }).faults.find((x) => x.title === title);
+    return f!.id;
+  };
+  /** Adds a fault record by hand, as the file holds it. */
+  const plant = (fault: Record<string, unknown>) => {
+    const j = JSON.parse(readFileSync(file(), "utf8")) as { version: number; faults: unknown[] };
+    j.faults.push({ count: 1, firstSeen: "2026-03-01T00:00:00.000Z", lastSeen: "2026-03-01T00:00:00.000Z", state: "open", ...fault });
+    writeFileSync(file(), JSON.stringify(j));
+  };
+  const hex = (c: string) => c.repeat(64);
+
+  it("gives an admin the cleaned text and the fault, without the token", async () => {
+    const id = idOf("TypeError: x");
+    const r = await get(admin, `/api/product-faults/${id}`);
+    expect(r.status).toBe(200);
+    const body = JSON.parse(r.text) as { fault: Record<string, unknown> };
+    expect(body.fault).toMatchObject({ id, repo: "acme/shop", title: "TypeError: x", count: 2, state: "open" });
+    expect(String(body.fault.text)).toContain(MARKER);
+    expect(r.text).not.toContain(TOKEN);
+  });
+
+  it("answers 404 with one text for a user who does not own the repository, an unknown id and a malformed id", async () => {
+    const answers = [
+      await get(ann, `/api/product-faults/${idOf("TypeError: x")}`),
+      await get(admin, `/api/product-faults/${hex("0")}`),
+      await get(admin, "/api/product-faults/not-an-id"),
+      await get(ann, "/api/product-faults/not-an-id"),
+      await get(admin, `/api/product-faults/${"A".repeat(64)}`),
+    ];
+    for (const a of answers) expect(a.status).toBe(404);
+    expect(new Set(answers.map((a) => a.text)).size).toBe(1);
+  });
+
+  it("gives a user a fault of a repository of their own, with the investigation, the story and `forPerson`", async () => {
+    const id = hex("1");
+    plant({
+      id, repo: "acme/app", title: "Crash in the parser", frame: "at f (app.js:1:2)", text: "boom in the parser\nsecond line",
+      investigation: { at: "2026-03-01T01:00:00.000Z", verdict: "person", todo: "Renew the sign-in." },
+    });
+    writeFileSync(file().replace(/\.json$/, ".stories.json"), JSON.stringify({ version: 1, stories: { [id]: { at: "2026-03-01T02:00:00.000Z", problem: "Bug stories wait: bug stories are switched off." } } }));
+    const r = await get(ann, `/api/product-faults/${id}`);
+    expect(r.status).toBe(200);
+    const f = (JSON.parse(r.text) as { fault: Record<string, any> }).fault;
+    expect(f).toMatchObject({ verdict: "person", forPerson: true, text: "boom in the parser\nsecond line", investigation: { todo: "Renew the sign-in." } });
+    expect(f.problem).toContain("switched off");
+    const list = JSON.parse((await get(ann, "/api/product-faults?repo=acme/app")).text) as { faults: Record<string, unknown>[] };
+    expect(list.faults[0]).toMatchObject({ id, forPerson: true, verdict: "person" });
+    expect(list.faults[0]).not.toHaveProperty("text");
+  });
+
+  it("answers 500 with fixed text, and sends nothing of the text, when the text cannot be cleaned", async () => {
+    const id = hex("2");
+    plant({ id, repo: "acme/app", title: "Huge", text: "LEAK-ME-TOO " + "x".repeat(400_000) });
+    const r = await get(ann, `/api/product-faults/${id}`);
+    expect(r.status).toBe(500);
+    expect(r.text).not.toContain("LEAK-ME-TOO");
+  });
+});
+
 describe("what is shown and logged", () => {
   it("shows the secret name but not the token in the settings, and no log line holds the token or the alert text", async () => {
     const cfg = await get(admin, "/api/config");

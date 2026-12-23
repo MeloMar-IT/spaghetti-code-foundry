@@ -152,7 +152,7 @@ describe("the step records", () => {
       expect(v.findings.map((f) => f.fingerprint)).toEqual(["step-latency-p95|acme/app|t|single"]);
     });
 
-    it("keeps the whole time of a failed visit and of a rerun cut short by its limit", { timeout: 30_000 }, async () => {
+    it("divides a failed visit per full run and keeps the whole time of a rerun cut short by its limit", { timeout: 30_000 }, async () => {
       // visit 1: a pass, then a failure; visit 2: a pass, then a run that hits test-slot's time limit
       const s = await runInRepo(
         shell(
@@ -166,9 +166,9 @@ describe("the step records", () => {
       expect(r.history.map((h) => [h.ok, h.testRuns, h.testRunsMissing, h.exitCode])).toEqual([[false, { full: 2 }, undefined, 1], [false, { full: 2 }, undefined, 124]]);
 
       const v = await verdict(stretch(r, 120));
-      expect(v.minutes("run_tests")).toEqual([120, 120]);
+      expect(v.minutes("run_tests")).toEqual([60, 120]);
       expect(v.findings.map((f) => f.fingerprint)).toEqual(["step-latency-p95|acme/app|t|run_tests"]);
-      expect(v.findings[0]?.evidence.counts).toEqual({ visits: 2, slow_visits: 2, p95_minutes: 120, slowest_minutes: 120 });
+      expect(v.findings[0]?.evidence.counts).toEqual({ visits: 2, slow_visits: 1, p95_minutes: 120, slowest_minutes: 120, failed_slow_visits: 1 });
     });
 
     it("judges slow-step per recorded full run and leaves out a visit whose counts are missing (#1444)", { timeout: 30_000 }, async () => {
