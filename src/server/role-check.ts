@@ -5,6 +5,7 @@ import {
 } from "../auth/roles.js";
 import { StoreError } from "../auth/store.js";
 import type { User } from "../auth/users.js";
+import { readProductFault } from "../product-faults/story-files.js";
 import { getSession } from "../refinement/store.js";
 import { DEFAULT_WORKSPACE } from "../workspaces/index.js";
 import { validWorkspaceId } from "../workspaces/list.js";
@@ -40,6 +41,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "GET plugins/ui": "see-work",
   "GET help/usage": "manage-install",
   "POST product-signals/:owner/:name": "start-work",
+  "POST product-faults/:id/hotfix": "approve",
 };
 
 /**
@@ -135,6 +137,12 @@ function targetFor(ctx: ApiContext, user: User, rule: Rule, seg: string[]): Gran
     }
     case "repo-name": {
       const rec = findOwnedRepo(user.id, `${seg[1]}/${seg[2]}`);
+      return rec ? targetOfRepo(rec) : WORKSPACE_LEVEL;
+    }
+    case "fault": {
+      // The repository of the fault, checked at that repository only; a missing fault is the workspace level (the handler answers 404).
+      const found = /^[0-9a-f]{64}$/.test(seg[1] ?? "") ? readProductFault(seg[1] ?? "") : undefined;
+      const rec = found ? findOwnedRepo(user.id, found.fault.repo) : undefined;
       return rec ? targetOfRepo(rec) : WORKSPACE_LEVEL;
     }
     case "session": {
