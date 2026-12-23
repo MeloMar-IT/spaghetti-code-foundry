@@ -29,6 +29,7 @@ import { workspaceForJob } from "../workspaces/index.js";
 import { HttpError, NAME_RE, readJson, send, str } from "./http.js";
 import { hideForeign, nextFor, ownQueue, ownRecord, queueWithNext, runSince } from "./next.js";
 import { asideCheck, putAside, withNotNow } from "./your-turn.js";
+import { approvalNote, refuseOwnApproval } from "./four-eyes.js";
 import { adminRun, answerBlock, hidePaths, refinementSessionOf, storyOf, userLogLine, userRecord, userRun, type Criterion } from "./user-view.js";
 import type { NextStep } from "../next-step.js";
 import { cachedSkillRegistryAt } from "../skills/registry.js";
@@ -128,7 +129,7 @@ function refuseHeld(scheduler: ApiContext["scheduler"], id: string): void {
   if (holder) throw new HttpError(409, heldMessage(holder));
 }
 
-/** The checks of a resume, approve or reject in the route's order: 404 run, 400 from, 403 from for a non-admin, 409 refinement, gate 409, 409 not waiting. Changes nothing. */
+/** The checks of a resume, approve or reject in the route's order: 404 run, 400 from, 403 from for a non-admin, 403 four-eyes (approve), 409 refinement, gate 409, 409 not waiting. Changes nothing. */
 export async function checkResume(ctx: ApiContext, user: User, id: string, action: ResumeAction, body: Record<string, unknown>, gate: typeof gateRun = gateRun): Promise<{ run: RunSummary; from?: string }> {
   const s = ctx.scheduler.get(id);
   if (!s) throw new HttpError(404, "run not found");
@@ -137,6 +138,8 @@ export async function checkResume(ctx: ApiContext, user: User, id: string, actio
   if (!ctx.scheduler.isQueued(id)) refuseHeld(ctx.scheduler, id);
   const from = str(body, "from", false) || undefined;
   if (from && user.role !== "admin") throw new HttpError(403, "only an admin can restart a run from a step");
+  // Four-eyes (#1703): before the gate, so a refused call makes no request to GitHub.
+  if (action === "approve") refuseOwnApproval(ctx.config(), user, s.owner ?? ctx.scheduler.ownerOf(id));
   // The one-read-at-a-time rules live in the session: an architect run is continued from there, for every role.
   if (isRefinementRun(s.source)) throw new HttpError(409, "this run belongs to a refinement session; ask the architect again from that session");
   // One live look at the issue; a closed one is not continued (see run-gate.ts).
@@ -180,7 +183,14 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
   const ws = callerWorkspaces(user);
   const view = admin ? (n: NextStep) => n : (n: NextStep) => userRecord(ownRecord(n, mine));
   // What a user sees of a run: no costs and no setup (see user-view.ts).
-  const shape: (r: RunSummary & { next?: NextStep; superseded?: boolean; ownerName?: string; canAnswer?: boolean; skillView?: RunSkillView; paused?: { since: string }; issueTitle?: string; criteria?: Criterion[] }) => unknown = admin ? adminRun : userRun;
+  const base: (r: RunSummary & { next?: NextStep; superseded?: boolean; ownerName?: string; canAnswer?: boolean; skillView?: RunSkillView; paused?: { since: string }; issueTitle?: string; criteria?: Criterion[] }) => unknown = admin ? adminRun : userRun;
+  // Four-eyes (#1703): a run this account may not approve says why (display only; the route refuses too).
+  const refusedOf = (r: RunSummary): string => approvalNote(ctx.config(), user, { status: r.status, owner: r.owner ?? ctx.scheduler.ownerOf(r.runId) }).approveRefused ?? "";
+  const shape: typeof base = (r) => {
+    const why = refusedOf(r);
+    const out = base(r);
+    return why && typeof out === "object" && out !== null ? { ...out, approveRefused: why } : out;
+  };
   // A running run whose test runs are paused by the load governor: since when (a fresh pause record of the step, see slot-waits.ts).
   const pausedOf = (r: RunSummary): { paused?: { since: string } } => {
     const since = r.status === "running" ? pausedSince(r.runDir, Date.now()) : undefined;
@@ -386,6 +396,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
     let last = first ? shown(view(nextFor(ctx, undefined, !admin)(first))) : "";
     let lastCan = false;
     let lastPaused = first ? (pausedOf(first).paused?.since ?? "") : "";
+    let lastRefused = first ? refusedOf(first) : "";
     // The folders of the run, to take out of what a user reads.
     let known = admin ? undefined : scheduler.get(id);
     const write = (e: RunEvent) => {
@@ -398,6 +409,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
         lastCan = "canAnswer" in can;
         const paused = pausedOf(e.summary);
         lastPaused = paused.paused?.since ?? "";
+        lastRefused = refusedOf(e.summary);
         out = { type: "update", summary: shape({ ...withSkills(e.summary), ...storyOf(e.summary), ...can, ...paused, next }) };
       } else if (!admin) {
         const line = userLogLine(e.line);
@@ -414,7 +426,7 @@ export const runRoutes: Route = async (ctx, req, res, seg, method, user) => {
       const s = scheduler.get(id);
       if (!s) return;
       // A queued, dropped or cancelled resume sends no update: also look at whether an answer would be accepted.
-      if (shown(view(nextFor(ctx, undefined, !admin)(s))) !== last || ("canAnswer" in answerable(s)) !== lastCan || (pausedOf(s).paused?.since ?? "") !== lastPaused) write({ type: "update", summary: s });
+      if (shown(view(nextFor(ctx, undefined, !admin)(s))) !== last || ("canAnswer" in answerable(s)) !== lastCan || (pausedOf(s).paused?.since ?? "") !== lastPaused || refusedOf(s) !== lastRefused) write({ type: "update", summary: s });
     }, NEXT_RECHECK_MS);
     const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
     req.on("close", () => {

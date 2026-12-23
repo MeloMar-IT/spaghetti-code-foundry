@@ -14,7 +14,7 @@ import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
-import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/load.js";
+import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { GroupRoleListSchema } from "./auth/group-roles.js";
 import { STATUS_LABEL_NAMES } from "./words.js";
@@ -574,6 +574,23 @@ const ServiceSchema = z
   .strict();
 export type ServiceConfig = z.infer<typeof ServiceSchema>;
 
+/** A GitHub Enterprise Server host the admin lists (#1729), with the CA certificate file its TLS certificate is checked against. */
+const EnterpriseHostSchema = z
+  .object({
+    host: z
+      .string()
+      .regex(/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/, "a host name in lower case, without scheme or port")
+      .refine((h) => h !== "github.com" && !h.endsWith(".ghe.com"), "github.com and *.ghe.com are not GitHub Enterprise Server hosts"),
+    ca_file: z
+      .string()
+      .max(1024)
+      .refine((p) => isAbsolute(p), "must be an absolute path")
+      .refine((p) => !/[\u0000-\u001f\u007f]/.test(p), "no control characters")
+      .optional(),
+  })
+  .strict();
+export type EnterpriseHost = z.infer<typeof EnterpriseHostSchema>;
+
 /** The id of a starter (the name of its folder). */
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -659,6 +676,8 @@ export const ConfigSchema = z
     isolate_agents: z.boolean().default(true),
     /** Block pushes whose new commits add secrets (API keys, private keys, .env files). */
     secret_scan: z.boolean().default(true),
+    /** Approvals (#1703). `four_eyes`: nobody approves a change they started (a run or a story), and service accounts approve nothing. */
+    approvals: z.object({ four_eyes: z.boolean().default(false) }).strict().prefault({}),
     /** The redesigned pages (still being built); off by default. */
     ui: z.object({ redesign: z.boolean().default(false) }).strict().prefault({}),
     /** The Simple view. `help_contact`: who a person can ask, shown as plain text on the Help page (`#/help`); not set: the line is hidden. */
@@ -1251,6 +1270,12 @@ export const ConfigSchema = z
       .default([]),
     /** Approved MCP connectors (#1738). Set in config.yaml only; nothing is connected yet. */
     connectors: ConnectorListSchema.default([]),
+    /** GitHub Enterprise Server hosts and their CA files (#1729). Set in config.yaml only; the API never shows them. */
+    github_enterprise: z
+      .array(EnterpriseHostSchema)
+      .max(20, "at most 20 hosts")
+      .refine((l) => new Set(l.map((h) => h.host)).size === l.length, "names the same host twice")
+      .default([]),
     /**
      * Product alerts (#1799): per repository ("owner/name", lower case), the signed webhook a product calls. `secret` is the
      * name of a stored token credential (never its value); `owner` is the e-mail of the account that holds it (default: the first admin).

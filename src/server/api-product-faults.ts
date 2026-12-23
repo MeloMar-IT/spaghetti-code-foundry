@@ -5,7 +5,9 @@ import { CredentialError, listCredentials, readSecret } from "../credentials/sto
 import { retiredState } from "../data/install.js";
 import { factoryHome, homeMoved } from "../home.js";
 import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, parseAlert, signatureOk, type FaultAlert } from "../product-faults/model.js";
-import { RedactionUnavailableError, listProductFaults, recordAlert } from "../product-faults/store.js";
+import { faultFullText } from "../product-faults/stories.js";
+import { RedactionUnavailableError, listProductFaults, readProductFault, recordAlert } from "../product-faults/store.js";
+import { cleanValues, collectNames } from "../monitor/clean.js";
 import { localGateway } from "./gateway.js";
 import { HttpError, send } from "./http.js";
 import { clientAddress } from "./net.js";
@@ -268,9 +270,69 @@ export async function productSignalRoute(ctx: ApiContext, req: IncomingMessage, 
   return true;
 }
 
-/** GET /api/product-faults?repo=owner/name: an admin any repository, a user a repository of theirs in their workspaces. No alert text. */
+const NO_FAULT = "no such fault";
+const DETAIL_FAILED = "the fault cannot be shown now";
+
+/**
+ * GET /api/product-faults/:id: one fault with its text (cleaned again as for a story: names, e-mail addresses, paths, secrets out),
+ * its investigation and its story. An admin any fault; a user only one of a repository of theirs. A malformed id, an unknown id and
+ * a fault of another user all answer the same 404. When the text cannot be cleaned the answer is a 500 with fixed text.
+ */
+async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: string, user: Parameters<Route>[5]): Promise<void> {
+  if (!/^[0-9a-f]{64}$/.test(id)) throw new HttpError(404, NO_FAULT);
+  let found: ReturnType<typeof readProductFault>;
+  try {
+    found = readProductFault(id);
+  } catch (e) {
+    ctx.opts.log?.(`product-signals: a fault cannot be read (${errorName(e)})`);
+    throw new HttpError(500, DETAIL_FAILED);
+  }
+  if (!found) throw new HttpError(404, NO_FAULT);
+  const { fault, item } = found;
+  if (user.role !== "admin") {
+    let mine: unknown;
+    try {
+      mine = findScopedRepo(user, fault.repo);
+    } catch {
+      mine = undefined;
+    }
+    if (!mine) throw new HttpError(404, NO_FAULT);
+  }
+  const config = ctx.config();
+  const names = collectNames(fault.repo, config);
+  const text = await faultFullText(fault.text, names, { guard: { patterns: config.help.sensitive_patterns ?? [] } });
+  const heads = await cleanValues([fault.title, fault.frame ?? ""], names);
+  if (text === undefined || !heads) {
+    ctx.opts.log?.("product-signals: the text of a fault could not be cleaned; nothing was sent");
+    throw new HttpError(500, DETAIL_FAILED);
+  }
+  // The stored title and frame are not sent: only their cleaned versions are.
+  const shown = Object.fromEntries(Object.entries(item).filter(([k]) => k !== "title" && k !== "frame"));
+  send(res, 200, {
+    fault: {
+      ...shown,
+      title: heads[0] ?? `Product fault ${id.slice(0, 12)}`,
+      ...(heads[1] ? { frame: heads[1] } : {}),
+      text,
+      ...(fault.investigation ? { investigation: fault.investigation } : {}),
+    },
+  });
+}
+
+/** GET /api/product-faults?repo=owner/name (no alert text) and GET /api/product-faults/:id: an admin any repository, a user a repository of theirs in their workspaces. */
 export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user) => {
-  if (method !== "GET" || seg[0] !== "product-faults" || seg.length !== 1) return false;
+  if (method !== "GET" || seg[0] !== "product-faults") return false;
+  if (seg.length === 2) {
+    try {
+      await faultDetail(ctx, res, seg[1] ?? "", user);
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      ctx.opts.log?.(`product-signals: unexpected ${errorName(e)}`);
+      throw new HttpError(500, DETAIL_FAILED);
+    }
+    return true;
+  }
+  if (seg.length !== 1) return false;
   const repo = new URL(req.url ?? "/", "http://x").searchParams.get("repo");
   if (repo === null || !REPO_RE.test(repo)) throw new HttpError(400, "repo must be a repository as owner/name");
   if (user.role !== "admin") {

@@ -112,6 +112,39 @@ describe("bwrapArgs", () => {
     for (const w of [`${R}/home`, `${R}/tmp`, `${R}/requests`, `${R}/push`]) expect(u).toContain(`--bind-try ${w} ${w}`);
   });
 
+  it("hides the connectors folder with a tmpfs after the run folder's mount, and keeps only the step's own folder (#1741)", () => {
+    const all = `${R}/connectors`;
+    const own = `${all}/abc`;
+    const fs = fsOf(["/usr", "/etc", `${R}/run.json`, `${R}/live.log`, `${R}/logs`], ["/home/ubuntu/.scf/delivery-keys", all, own], { "/bin": "usr/bin", "/lib": "usr/lib", "/lib64": "usr/lib64" });
+    for (const workspaceReadOnly of [false, true]) {
+      const u = triples(bwrapArgs({ ...base, workspaceReadOnly, connectorFolder: { all, own } }, same, fs));
+      expect(u).toContain(`--tmpfs ${all}`);
+      expect(u.indexOf(`--ro-bind ${own} ${own}`)).toBeGreaterThan(u.indexOf(`--tmpfs ${all}`));
+      expect(u.findIndex((m) => m.endsWith(` ${R} ${R}`))).toBeLessThan(u.indexOf(`--tmpfs ${all}`));
+      const none = triples(bwrapArgs({ ...base, workspaceReadOnly, connectorFolder: { all } }, same, fs));
+      expect(none).toContain(`--tmpfs ${all}`);
+      expect(none.some((m) => m.startsWith("--ro-bind ") && m.includes(own))).toBe(false);
+    }
+    expect(triples(bwrapArgs(base, same, fs))).not.toContain(`--tmpfs ${all}`);
+  });
+
+  it("makes the connectors folder before the profile, so the tmpfs has a mount point on a read-only run folder (#1741)", () => {
+    const tmp = realpathSync(mkdtempSync(join(tmpdir(), "scf-linux-conn-")));
+    try {
+      const runDir = join(tmp, "data", "runs", "r1");
+      mkdirSync(runDir, { recursive: true });
+      const all = join(runDir, "connectors");
+      const paths = stepSandboxPaths({ runDir, learnings: join(tmp, "data", "learnings", "app.md"), lockDir: join(tmp, "data", "locks"), workspaceReadOnly: true, connectorFolder: { all } });
+      expect(existsSync(all)).toBe(false);
+      const text = linuxProfile(paths, same, undefined, "/usr/bin/bwrap");
+      expect(existsSync(all)).toBe(true);
+      expect(text.startsWith(LINUX_PROFILE_PREFIX)).toBe(true);
+      expect(text).toContain(`--tmpfs","${all}"`);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a network rule without the bridge of openStepSandbox, and port rules outside a team's run", () => {
     expect(() => bwrapArgs({ ...base, network: { proxyPort: 3128, localPorts: [] } }, same, sys)).toThrow(LINUX_NETWORK_RULES);
     expect(() => bwrapArgs({ ...base, outbound: ["*:443"] }, same, sys)).toThrow(LINUX_NETWORK_RULES);
@@ -255,6 +288,19 @@ describe.skipIf(!real)("a user's step in bubblewrap (real)", () => {
     expect(g.out.trim()).toBe("first");
     expect(sh("node -e 'console.log(6*7)'").out.trim()).toBe("42");
     expect(sh("node -e 'require(\"net\").createServer().listen(0,\"127.0.0.1\",function(){console.log(\"listening\");process.exit(0)})'").out.trim()).toBe("listening");
+  });
+
+  it("starts a read-only step whose run folder has no connectors folder yet, and hides a sibling's connector config (#1741)", () => {
+    const all = join(runDir, "connectors");
+    const ro = stepProfile(stepSandboxPaths({ runDir, learnings: join(data, "learnings", "app.md"), lockDir: join(data, "locks"), runsDir: join(data, "runs"), workspaceReadOnly: true, connectorFolder: { all } }));
+    expect(existsSync(all)).toBe(true); // made by the profile
+    mkdirSync(join(all, "sibling"), { recursive: true });
+    writeFileSync(join(all, "sibling", "a-1-claude.json"), "SIBLING-CONFIG");
+    const t = spawnTarget("/bin/sh", ["-c", `echo started; cat ${all}/sibling/a-1-claude.json 2>&1; ls ${all} 2>&1`], ro);
+    const r = spawnSync(t.cmd, t.args, { cwd: join(runDir, "workspace"), env, encoding: "utf8" });
+    const out = `${r.stdout}${r.stderr}`;
+    expect(out).toContain("started");
+    expect(out).not.toContain("SIBLING-CONFIG");
   });
 
   it("cannot use the Docker socket or the system's secrets", () => {

@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.6`):
+The public names are (plugin API `0.7`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.6"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.7"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -46,14 +46,23 @@ The public names are (plugin API `0.6`):
 | `ContractCase` | type | One case of the contract: `name` and `run()` |
 | `WorkSourceContractSubject` | type | What `make()` returns for the contract tests |
 | `ContractFailure` | class | The error a contract case fails with; its message says which rule is broken |
+| `NoticeChannel`, `ChannelNotice` | types | A notice channel a plugin supplies, and the notice its `send` gets (see [Notice channels](#notice-channels)) |
+| `noticeChannelContract(make, options?)` | function | The contract tests of a notice channel, as cases for your test runner (see [Notice channels](#notice-channels)) |
+| `NoticeChannelContractSubject` | type | What `make()` returns for the notice channel contract tests |
+| `identityProviderContract(make, options?)` | function | The contract tests of an identity provider (the access-system contract), as cases for your test runner (see [Identity provider](#identity-provider)) |
+| `IdentityProvider`, `IdentityRequest`, `IdentityAnswer` | types | The `resolve` a plugin supplies, the request it gets and the answer it returns |
+| `IdentityProviderContractSubject` | type | What `make()` returns for the identity contract tests |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
 `api.workspaces(store)` (see [Workspaces](#workspaces)) and `api.check(point, fn)` (see
 [Checks before a run or a step](#checks-before-a-run-or-a-step)). Version `0.4` added
 `api.identityProvider({ resolve })` (see [Identity provider](#identity-provider)). Version `0.5` added
-`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added the contract tests
-for work sources (see [Contract tests](#contract-tests)).
+`api.workSource(source)` (see [Work sources](#work-sources)). Version `0.6` added `api.secret(name)`
+(see [Secrets](#secrets)) and the contract tests for work sources (see
+[Contract tests](#contract-tests)). Version `0.7` added `api.noticeChannel(channel)`
+(see [Notice channels](#notice-channels)) and the contract tests for the identity provider (see
+[Identity provider](#identity-provider)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -77,12 +86,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.6") throw new Error("needs plugin API 0.6");
+  if (api.version !== "0.7") throw new Error("needs plugin API 0.7");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.6"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.7"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -92,6 +101,7 @@ export function register(api) {
 - `api.check(point, fn)` adds a check before a run or a step. See [Checks before a run or a step](#checks-before-a-run-or-a-step).
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
+- `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
 - A plugin fails the start when it cannot be found or imported, has no `register`, throws, or does
   not finish `register` within 30 seconds. The server then does not start at all.
 - Refused: a relative path, a URL, a built-in Node module, and a module inside a runs folder or a
@@ -151,7 +161,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.6"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.7"` in this release.
 
 ## Usage events
 
@@ -283,6 +293,10 @@ workspaces (#833). It may be called once, and only while `register(api)` runs. W
 nothing changes: the Foundry's own accounts sign people in. Detect it with
 `typeof api.identityProvider === "function"`.
 
+This provider is the access-system contract (#1775): sign-in, roles and groups come from your
+company's systems through this one documented shape. `workspace` and `groups` are its optional
+parts, so a provider that gives only `id`, `name` and `roles` is complete and keeps working unchanged.
+
 ```js
 export function register(api) {
   api.identityProvider({
@@ -330,6 +344,54 @@ and password and profile changes of provider accounts answer 409. Blocking and d
 provider user sees only its one workspace (or `default`) and cannot read `GET /api/info`; an admin can.
 Each sign-in is audited as `sign-in` with `target: "identity-provider"`, and later actions carry the
 account's id as `by`.
+
+### Identity contract tests
+
+`identityProviderContract(make, options?)` turns the rules above into test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. Each case is `{ name, run() }`; `run()` returns
+a promise that rejects with `ContractFailure` when the provider breaks a rule. The cases call your
+`resolve` directly; they never take the sign-in slot.
+
+```ts
+// accounts.contract.test.ts (vitest)
+import { describe, it } from "vitest";
+import { identityProviderContract } from "@melomar-it/scf-core";
+import { accountsProvider, signedInRequest, anonymousRequest } from "./accounts.js";
+
+describe("accounts identity provider", () => {
+  for (const c of identityProviderContract(() => ({
+    provider: accountsProvider(),                   // { resolve } as passed to api.identityProvider
+    signedIn: signedInRequest(),                    // a request of a signed-in person
+    signedOut: anonymousRequest(),                  // a request with nobody signed in
+    person: { id: "6f1c2e0a-3b4d-4e5f-8a9b-0c1d2e3f4a5b", name: "Ada", role: "admin" },
+  }))) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+- **`make()`** builds the subject. It runs again for every case, so each case starts fresh. It may
+  return a value or a promise. `person.id` is required; `name`, `role`, `workspace` and `groups` are
+  checked only when you give them. `role` is `"admin"` or `"user"`.
+- **Options.** `timeoutMs` is the deadline of making the subject: a whole number from 1 to 30000,
+  default 5000. A bad option throws a `TypeError` at once. Each call to `resolve` still has the 5 s
+  limit of the Foundry, so a slow but valid lookup is not allowed to pass longer than production does.
+- **Cases.** The cases run in this order:
+
+  1. has a `resolve()` function
+  2. answers a valid person for a signed-in request
+  3. answers the expected person
+  4. answers the expected groups (optional)
+  5. answers the same person on the next request
+  6. answers `null` when nobody is signed in
+
+- **Failures.** A broken rule rejects with `ContractFailure`, and its message starts with
+  `identity provider:` and names the rule. Nothing of the provider reaches a message: no error text,
+  no answer value, no key name and no request content (requests often hold a token). A call that does
+  not answer in time fails and its signal is aborted.
+
+The Foundry's own tests run these cases against an in-file fake provider, so a provider that passes
+them meets the same rules as the runtime check.
 
 ## Work sources
 
@@ -457,6 +519,109 @@ describe("tracker work source", () => {
 The Foundry's own tests run the same twelve cases against the built-in GitHub work source and against a
 test fake, so a source that passes them meets the same rules as the built-in one. Later contract parts add suites for other
 plugin kinds in the same style.
+
+## Secrets
+
+`api.secret(name)` (plugin API `0.6`) reads one stored token by its name, so a plugin can call a
+service without the token in `config.yaml` or in the environment (child processes get the environment,
+so a token there would reach them). Detect it with `typeof api.secret === "function"`.
+
+```js
+export function register(api) {
+  const token = api.secret("tracker-token");   // a string, or undefined when none is stored
+}
+```
+
+- **Storing.** An admin stores the token through the credentials API, as a `token` credential:
+  `POST /api/credentials` with `{"type": "token", "name": "tracker-token", "secret": "<token>"}`. The
+  Credentials page lists it with its fingerprint, never the secret; it does not add one.
+- **Which one.** The stored token of that name belonging to the oldest active admin that has one.
+  `undefined` when none has it.
+- **Each call reads the store again**, so a token that was removed is not used after that. Read it at
+  the moment of each use rather than keeping the value.
+- **Names.** 1 to 100 characters, no control characters and no spaces at either end. A name that
+  starts with `repo:` (the repository tokens and keys) is refused. A bad name throws a `TypeError`.
+- **When.** During and after `register(api)`, until the plugins are disposed; a call after that throws.
+- **Failure.** If the store cannot be read, the call throws `secret(name): the stored credentials cannot
+  be read`, with no cause, so no value can reach a log.
+- **Keep it out of output.** The value and anything made from it (a header, a URL) must not reach logs,
+  problem messages or responses. The plugin's own errors should use fixed words.
+
+## Notice channels
+
+`api.noticeChannel(channel)` supplies a channel that gets the notices (#1773, part 7 of #1644). The
+built-in channels are desktop and Slack, and they stay as they are: a plugin channel is one more
+place a notice goes, so a notice reaches the channels a user has set up and the plugin's channel.
+It may be called once, and only while `register(api)` runs. Detect it with
+`typeof api.noticeChannel === "function"`.
+
+```js
+// plugin.mjs
+export function register(api) {
+  api.noticeChannel({
+    name: "chat",
+    // send() gets a frozen copy of the notice and the signal of its deadline.
+    send(notice, signal) {
+      return postToChat(notice.title, notice.message, notice.url, signal); // true when delivered
+    },
+  });
+}
+```
+
+- **The notice.** `send(notice, signal)` gets `title`, `message` and, when the notice has one, `url`:
+  an http or https link, opened by a click. The copy is frozen; the channel cannot change the notice
+  for the other channels.
+- **The answer.** `send` answers `true` (delivered) or `false`, directly or as a promise. Anything else
+  counts as not delivered.
+- **Deadline.** Each send has 10 seconds. The `signal` is aborted at the deadline and when the plugin
+  is disposed, so pass it to your HTTP call. A send that throws, does not answer in time, or answers
+  something else gives `false`, and the notice still goes to the other channels.
+- **Waiting sends.** At most 8 sends wait at once for one channel. A notice that comes while 8 are
+  waiting is not sent to that channel, and the problem list says so.
+- **Problems.** A problem is listed once, in fixed words, such as `notice channel "chat": send() has 8
+  sends waiting`. The text of your error is not passed on. The list is in `scf plugins` and
+  `GET /api/plugins`.
+- **Wrong use stops the start.** A second `noticeChannel` call (in this plugin), a call after
+  `register(api)` has ended, a channel without a name or a `send` function, or a name that is not one to
+  forty lower-case letters, digits or dashes gives a `PluginLoadError` that names the plugin.
+- **Names.** The names `desktop`, `slack`, `mail` and `command` are reserved for the built-in channels.
+  A second plugin with a name that is already supplied is not used; the problem list says which plugin
+  holds the name, and the first one stays.
+- **Removal.** When the plugin is disposed, or the start fails after this plugin, its channel is
+  removed, its pending sends are aborted, and any handle kept from before answers `false`.
+- **Not in this part.** Slack has not moved out of the core; it sits behind the same contract.
+
+### Notice channel contract tests
+
+`noticeChannelContract(make, options?)` runs the rules above as test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. `make()` returns the channel under test, a
+second channel of the same kind that is set up so delivery fails (it must answer `false`), and,
+optionally, `received()`, which counts the notices the far end got. When `received` is given, each
+delivered notice must raise the count by one.
+
+```ts
+import { describe, it } from "vitest";
+import { noticeChannelContract } from "@melomar-it/scf-core";
+import { createChat, createBrokenChat } from "./chat.js";
+
+describe("chat notice channel", () => {
+  for (const c of noticeChannelContract(async () => {
+    const chat = await createChat({ fixture: "contract" }); // a disposable test room, never a real one
+    return {
+      channel: chat.channel,
+      failing: createBrokenChat().channel,
+      received: () => chat.count(),
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+The cases check the name and the `send` function, a notice with a link, one without, text with
+markup characters, a message of 600 characters, and a failing delivery that answers `false` without
+throwing. `timeoutMs` (default 4000, up to 30000) is the deadline of one whole case. A broken rule
+rejects with `ContractFailure`. Foundry's own tests run the same cases against a fake channel.
 
 ## Semantic versioning
 
