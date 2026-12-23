@@ -12,15 +12,18 @@ export interface CiLast {
 
 export const CI_RED = ["failure", "timed_out", "startup_failure"];
 const RUN_URL = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/actions\/runs\/\d+/;
+const PR_EVENT_PREFIX = "pull_request";
 const clean = (s: string): string => s.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200);
 
-/** What the runs list of the GitHub API says, reduced to the newest completed run per workflow. Throws on an answer that is not a runs list. */
+/** What the runs list of the GitHub API says, reduced to the newest completed run per workflow. Runs of `pull_request*` events are skipped. Throws on an answer that is not a runs list. */
 export function lastCiOf(raw: unknown): CiLast {
   const list = (raw as { workflow_runs?: unknown } | null)?.workflow_runs;
   if (!Array.isArray(list)) throw new Error("GitHub gave an answer that is not a list of workflow runs");
   const newest = new Map<string, CiRunFact & { t: number }>();
   for (const r of list as Record<string, unknown>[]) {
     if (!r || typeof r !== "object" || r.status !== "completed" || typeof r.conclusion !== "string") continue;
+    // A run a pull request started checks the pull request, not the branch.
+    if (typeof r.event === "string" && r.event.startsWith(PR_EVENT_PREFIX)) continue;
     const t = typeof r.created_at === "string" ? Date.parse(r.created_at) : Number.NaN;
     const sha = typeof r.head_sha === "string" ? r.head_sha.toLowerCase() : "";
     if (Number.isNaN(t) || !/^[0-9a-f]{40}$/.test(sha)) continue;
