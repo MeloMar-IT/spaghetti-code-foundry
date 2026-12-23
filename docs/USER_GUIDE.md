@@ -7907,7 +7907,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/info` | yes | no | admin | server settings and today's cost |
 | `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned |
 | `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
-| `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version and what each registered), and plugin problems; never their options |
+| `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered), and plugin problems; never their options |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
 | `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
 | `GET /api/settings` | yes | no | secret | the description of the settings (label, help, kind, range, default, when a change takes effect) and the start-up settings with their values; no secret |
@@ -10664,10 +10664,23 @@ plugins:
   folder or a repository the Foundry works on. At most 20 plugins; no name twice.
 - **Where they are set.** In `config.yaml` only. The **Plugins** card on the Settings page shows them read-only.
   `PUT /api/config` refuses a `plugins` key, and a save from the Settings page keeps the stored list.
-- **Checking.** `scf plugins` lists the loaded plugins in order, with their version, their module and
-  what each registered. It needs a running, signed-in server (admin); `GET /api/plugins` is the same
-  list. The health line shows a plugin problem when `config.yaml` lists other plugins than the ones
-  loaded (restart the server), or when the file cannot be read.
+- **Which API version.** A plugin may declare `export const apiVersion = "0.5"` (the plugin API version it
+  needs) and `export const kind = "…"` (a label of 1 to 40 lower-case letters, digits or dashes). If the
+  major part differs, or the plugin needs a newer minor version than the Foundry has, the start stops
+  before `register` runs and the message names the plugin, the version it needs and the version the
+  Foundry has. A plugin that declares neither loads as before.
+- **Installing.** `scf plugins install <module>` adds a plugin to `config.yaml` (a package name or an
+  absolute path). It first prints a warning: a plugin runs inside the server with the same rights as the
+  Foundry, so install only plugins you trust. Then it asks you to type `yes`; without a terminal, add
+  `--yes`. Comments and other entries stay as they are, and the change is written to the audit log.
+  A restart loads the plugin.
+- **Checking.** `scf plugins check` loads the plugins without starting the server and prints the same
+  table as `scf plugins`; it exits 1 when there is a problem. `--json` prints the result as JSON. It
+  works on the files of this computer, with no server needed.
+- **Listing.** `scf plugins` lists the loaded plugins in order, with their version, kind, the API version
+  they declared, their module and what each registered. It needs a running, signed-in server (admin);
+  `GET /api/plugins` is the same list. The health line shows a plugin problem when `config.yaml` lists
+  other plugins than the ones loaded (restart the server), or when the file cannot be read.
 - **Without `plugins`** nothing changes: no plugin loads and the health line has no plugin entry.
 
 #### Plugin pages, menu items and settings
@@ -11641,7 +11654,9 @@ The command is `scf`. `factory` still works as an alias and prints a short note.
 | `scf watch [flow] --var github_repo=o/r [--source …] [--once] [--preview]` | Run one watcher from the terminal; with `--preview` only print its settings against the flow's defaults and every problem, and save and start nothing |
 | `scf admin import-status` / `scf admin import-confirm [--override]` | After an import: what is still to do, and start watchers, schedules and queued runs (admin) ([Import a bundle](#import-a-bundle)) |
 | `scf admin install` / `scf admin retire --to <name>` / `scf admin activate` / `scf admin watch-again` | This install: retire the old computer, make it active again, or watch again after another install was seen (admin) ([Only one active install](#only-one-active-install)) |
-| `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
+| `scf plugins` (or `scf plugins list`) | List the plugins loaded at server start, with version, kind, declared API version, module and what each registered; needs a running, signed-in server (admin) ([Plugins](#plugins)) |
+| `scf plugins install <module> [--yes]` | Add a plugin to `config.yaml` after a trust warning and a question (`--yes` skips the question) ([Plugins](#plugins)) |
+| `scf plugins check [--json]` | Load the plugins without starting the server and report problems; exit 1 on a problem ([Plugins](#plugins)) |
 | `scf services` (or `scf services list`) | List the managed services with their state, restarts, last exit and problem; needs a running, signed-in server (admin) ([Managed services](#managed-services)) |
 | `scf eval <suite.yaml> [--flows a,b] [--models …] [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run an eval suite; the `--…-bin` options use other programs ([Evals](#evals)) |
 | `scf eval safety [--claude-bin p] [--codex-bin p] [--gh-bin p]` | Run every offline safety suite in `evals/safety`; exits 1 when a case fails ([Safety suites](#safety-suites)) |
