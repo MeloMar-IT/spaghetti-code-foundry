@@ -218,6 +218,7 @@ export const HELP_PAGES: readonly HelpPage[] = [
   admin("credentials", "Credentials"),
   admin("ai-accounts", "AI accounts"),
   admin("audit", "Audit"),
+  admin("access-report", "Access report"),
   admin("autonomy", "Autonomy"),
   admin("settings", "Settings"),
   admin("maintenance", "Maintenance"),
