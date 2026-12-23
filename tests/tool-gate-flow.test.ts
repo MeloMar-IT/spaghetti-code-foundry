@@ -254,7 +254,9 @@ describe("connectors in the session (#1740)", () => {
     const s = await start(step("a", "agent: codex, skills: off, connectors: [jira],", "WRITE out.txt hi"), { config: withBoth(JIRA_RO), connectors: ["jira"] });
     expect(s.status, s.reason).toBe("succeeded");
     const o = out(s, "a");
-    expect(o).toContain('mcp_servers={"jira"={url="https://example.invalid/jira"}}');
+    // the table names only jira; its address is the run's broker (#1742: every http connector is reached through it), never the upstream
+    expect(o).toMatch(/mcp_servers=\{"jira"=\{url="http:\/\/127\.0\.0\.1:\d+\/[^"]+"\}\}/);
+    expect(o).not.toContain("https://example.invalid/jira");
     expect(o).not.toContain("wiki");
     expect(o).not.toContain("mcp_servers={}");
   });
