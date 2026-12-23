@@ -151,8 +151,9 @@ describe("monitor", () => {
     await m.tick();
     expect(m.status.lastError).toBeUndefined();
     const found = loadFindings(file).findings;
-    expect(found).toHaveLength(2);
-    expect(new Set(found.map((f) => f.fingerprint))).toEqual(new Set(["step-latency-p95|acme/app|batched|test_single", "step-latency-p95|acme/app|batched|test_cut_failed"]));
+    // a failed visit with missing counts and no stop sign gives no sample, like a passed one (#1858)
+    expect(found).toHaveLength(1);
+    expect(new Set(found.map((f) => f.fingerprint))).toEqual(new Set(["step-latency-p95|acme/app|batched|test_single"]));
     expect(found.find((f) => f.fingerprint.endsWith("|test_single"))?.evidence.counts).toEqual({ visits: 1, slow_visits: 1, p95_minutes: 120, slowest_minutes: 120 });
   });
 

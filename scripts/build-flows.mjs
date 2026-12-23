@@ -337,10 +337,9 @@ write("pr-feedback", {
       description: "Failed job logs of CI run ci_run (set by the ci-failures watcher)",
       run: [
         'case "$FACTORY_VAR_CI_RUN" in *[!0-9]*|"") echo "set var ci_run to a GitHub Actions run id"; exit 1;; esac',
-        'gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --json workflowName,headSha,headBranch,url \\',
-        '  --jq \'"workflow: \\(.workflowName)\\ncommit: \\(.headSha)\\nbranch: \\(.headBranch)\\nurl: \\(.url)"\'',
+        'node "$FACTORY_TOOLS/story" ci-run "$FACTORY_VAR_CI_RUN"',
         'echo; echo "=== failed job logs (tail) ==="',
-        'gh run view "$FACTORY_VAR_CI_RUN" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed 2>&1 | tail -200',
+        'node "$FACTORY_TOOLS/story" ci-failed-log "$FACTORY_VAR_CI_RUN" 2>&1 | tail -200',
       ].join("\n"),
     },
     {
@@ -2409,7 +2408,7 @@ const STORY_DEVELOP = {};
       '  *)',
       '  who=$(node "$FACTORY_TOOLS/story" authors 2>/dev/null) || who=""',
       '  for l in $who; do case "$l" in *[!A-Za-z0-9-]*) continue ;; esac',
-      '    p=$(gh api "repos/$FACTORY_VAR_GITHUB_REPO/collaborators/$l/permission" --jq .permission 2>/dev/null)',
+      '    p=$(node "$FACTORY_TOOLS/story" permission "$l" 2>/dev/null)',
       '    checked="${checked:+$checked, }$l (${p:-could not check})"',
       '    case "$p" in admin|maintain|write) ok=$l; break ;; esac',
       '  done ;;',

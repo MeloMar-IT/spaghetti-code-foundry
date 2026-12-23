@@ -1773,6 +1773,40 @@ Only an owner of the repository and an admin can use the preview routes. `GET` a
 
 **Where you see it.** Simple's **Try it** button uses this preview (see [Simple: My projects and the project page](#simple-my-projects-and-the-project-page)). On the repository page, Advanced and Admin show a **Preview** section: the state, the version (with the run's id when it is a check), the address when the preview is ready, the start time, the reason, and the output as plain text, with **Read again**. The address is shown as a link only when it is `http://127.0.0.1:<port>/`.
 
+### Environments
+
+An environment is a place where your product runs, such as staging or production. An admin names the environments of a repository. The Foundry then answers two questions: which commit each environment runs, and whether the change of each story is in it.
+
+An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the **Environments** box of the repository page as YAML or JSON. Up to 10 environments, each with these fields:
+
+```yaml
+- name: staging                  # required: 1 to 40 characters; letters, digits, '.', '_' and '-'; starts with a letter or digit
+  github_environment: staging    # required: the GitHub deployment environment with this name (printable ASCII)
+  production: false              # optional: true for the production environment; at most one
+  workflow: deploy.yml           # optional: the workflow file that deploys it, in .github/workflows (no folder)
+  watch_minutes: 30              # optional: a whole number from 1 to 1440
+  smoke:                         # optional: a check of the running app
+    paths: ["/", "/health"]      # 1 to 20 paths, each starting with /
+    workflow: smoke.yml          # optional: the workflow file that runs the check
+```
+
+- `workflow`, `smoke`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
+- The list covers every record of the same GitHub repository, and each save writes an audit line.
+- Only an admin can change it. The owner of the repository and admins can read it, as for the **Environments** section of the repository page.
+
+**Where the answer comes from.** Each environment's commit is the newest successful deployment that GitHub's deployments name, as on the repository page (see below). The story's commit is the commit its newest merged run pushed to `develop` (or to `main` for a hotfix). A story that has a hotfix run counts too. The change is in an environment when the deployed commit contains the story's commit. Git checks this in the local copy of the repository (`git merge-base --is-ancestor`), and a deployed commit that is the story's own commit needs no copy.
+
+**What the answers mean.** Each environment of a story shows one of these:
+
+- **Deployed to staging** — the deployed commit contains the story's change.
+- **Not deployed yet** — the environment has a deployment, but it does not contain the change yet. When nothing is deployed there, the same line appears.
+- **unknown for staging** — the Foundry could not tell. The reason is stored with the answer, and it is one of these: GitHub could not be read; the run pushed no commit to `develop` or `main`; there is no local copy of the repository yet; the check took more than 10 seconds; or the page's 20-second time limit ran out (read again to finish).
+
+**"Deployed to" needs the local copy.** A story whose commit is not the deployed commit is compared in the local copy of the repository. That copy is made by the first run of the repository. Until it exists, such a story shows unknown with the reason that says so. A story that is already the deployed commit shows as deployed without it.
+
+**On the epic page.** Each story of an epic shows a muted line under it, such as "Deployed to staging; unknown for production". A story with no merged run shows no line. The page asks in batches of 50 stories. If a request fails, the epic keeps its stories and shows one muted note, "Could not read where these changes are deployed.". The API answers `storiesComplete: false` when it stopped before every run was read (at most 1,500 runs are read); the page does not show that yet.
+
 ### Environments on the repository page
 
 The repository page has an **Environments** section right after **Preview**. For each environment that an admin named (see the permission table for `PUT /api/admin/repos/:id/environments`), it shows what GitHub's deployments say is live there: the short commit (7 characters), how long ago it was deployed, and its address when it is an `https` address (other text is shown as plain text). An environment with a successful deployment is read from GitHub's newest deployment whose latest status is `success`; a newer deployment that is still in progress is skipped. Each environment shows one of four lines:
@@ -2570,6 +2604,10 @@ can be found.
   the Foundry), the model, the exit code, and for every finished step the path, SHA-256 and size
   of its log or transcript. **What is not:** the task, prompts, outputs, error texts, notes,
   tokens or keys. Logs are named, not copied.
+- **Connector calls:** every tool call of a connector is one `connector.called` event, with the
+  connector, the tool, read or write, where it was seen (the broker or the agent), when it started,
+  how long it took, the outcome, and the size and SHA-256 of the answer. The answer itself is not
+  recorded (see "Connector calls (#1742)").
 - A shell step whose id has the word `test` or `tests` (for example `run_tests`) is recorded as a
   test run, passed or failed.
 - **Older builds.** Evidence version 3 adds `step.profiled`. Version 2 lines are read as before. A
@@ -2589,6 +2627,9 @@ can be found.
   Version 11 adds `resumed: true` to the event `run.autonomy`, written when a resumed run has another level than
   before (see "Autonomy levels"). Versions 1 to 10 are read as before. A delivery validator that only knows
   version 10 refuses version 11 lines, so the validator is 1.4.0 from this change on: update the pin first.
+  Version 14 adds the event `connector.called` (see "Connector calls (#1742)"). Versions 1 to 13 are read as
+  before, and the migration 13 → 14 only sets the version. A delivery validator that only knows version 13
+  refuses version 14 lines, so the validator is 1.5.0 from this change on: update the pin first.
 - **It never stops a run.** If the file cannot be written, the live log says so once
   (`! evidence: …`) and the run goes on without more evidence. The run folder then gets the empty
   file `evidence.incomplete`: the record of this run is not whole, it is not continued, and the run
@@ -4555,7 +4596,7 @@ log; none calls an AI or GitHub.
 | Slow step | a step took much longer than its usual time, not counting the wait for a test slot or the pauses while the machine was overloaded, counted per full test run for a shell step, and over the whole working time for an agent step, which is also slow only when its time per model turn or per tool call is that much longer (the times kept for estimates; needs 3 earlier runs and more than 2 minutes; the turn and tool rule needs 10 usual visits with timing figures) | minor | more than 3 times, 3 times in 24 hours |
 | Policy service failed | policy decisions said the policy was unavailable or invalid (`policy.unavailable`, `policy.invalid`) | major | 1 decision in the last hour |
 | Evidence not finalized | a run ended more than 2 minutes ago with `evidence.jsonl` but no `evidence.json`, or its stream was marked incomplete. An interrupted run (failed, with a reason that starts with "interrupted") counts only when its stream is marked incomplete | major | 1 run in the last 24 hours |
-| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
+| Step latency p95 | the p95 of a step's working time, per repository, flow and step, is above the limit, and at least 2 visits are above the limit (1 when the least visits is 1). Working time leaves out the wait for a test slot and the overload pauses, so a step that only waited is not reported. A visit that ran the full test suite several times is counted per full test run. A failed visit is counted too, unless its test run was stopped (hung and cut by the watchdog, or at a time limit); a failed visit with no stop and no test counts gives no time. Approval and flow steps are not counted | minor | p95 above 60 minutes, from at least 5 visits, with at least 2 above 60 minutes, in the last 24 hours |
 | Repeated tool denial | the same tool was refused again and again in one repository, in at least 2 runs (a refused `Bash` command counts only in some cases, see the notes below) | minor | 3 times in at least 2 runs, in the last 24 hours (with `times: 1`, one run is enough) |
 | Abnormal output | at least 2 visits of a step in one repository have output tokens above 5 times the median of that flow and step on the same model and effort, and above 20000 tokens (the median needs 5 visits of that model and effort). Visits on different models or efforts are not compared with each other. One visit with far more output is not reported, because it is often a large task and not a loop. When the model turns of the visits are known, the finding also shows the turns and the output per model turn of the largest visit, to tell a long task from a runaway one; the alert itself does not change | minor | in the last 24 hours |
 | Self-update failed | an update failed and the old version keeps running (major); the new version did not start healthy, the Foundry could not go back, or `self-update.json` cannot be read (critical). After the third failed try of one commit, one finding per commit (major). When the last try failed in the tests, the self-update files its own bug story naming the failing tests (see [Self-update](#self-update)); the finding asks you first, and while it has no story, **Approve** in Your turn makes it. A set-up, install or build failure files no story by itself | major / critical | always (only when a self-update was tried) |
@@ -6865,7 +6906,9 @@ stops as soon as the disk has room again. A run stopped at `reliability_question
 
 **Low disk space.** The monitor reads the free space of the disk of the data folder at each check. Under
 `monitor.disk_low.percent` (default 10, 0 turns it off) it reports `disk-low`, with the free space, the size of
-`runs/` and the biggest folders (only names and sizes). Under `limits.min_free_gb` (default 3, 0 turns it off) no
+the data folder, the space used outside it (an estimate), `runs/` with its workspace, home and temp folders, the number of run
+folders that still have a workspace, `runs-archive/` and the biggest folders (only names and sizes). When a size cannot be read the
+finding says so (`sizes_unknown`) and gives no number for it. The workspace clean-up does not touch `runs-archive/` or space outside the data folder. Under `limits.min_free_gb` (default 3, 0 turns it off) no
 new run starts: it waits in the queue with "waiting — the disk is nearly full" and a line in the server log; runs
 that already work, and resumes, go on. The queue looks again every minute, so the run starts by itself when space is
 free again.
@@ -8129,7 +8172,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/repos/:id/run-image` | yes | yes | admin | name the own run image of your repository (an admin: any repository): { image: "name@sha256:…" } or null for the Foundry's image; only a digest is accepted; runs use it only with containers.runs on and after an administrator adds it to containers.allowed_images; writes an audit line |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
-| `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told |
+| `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told; with `?issues=1,2` (at most 50 numbers, 400 otherwise) also `stories`: per issue the commit of its newest merged run and whether each environment has it, `unknown` when the checks take longer than 20 seconds |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
 | `DELETE /api/repos/:id/preview` | yes | yes | admin | stop the preview of your repository and remove its folder |
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
@@ -8569,6 +8612,42 @@ A run container reaches only the hosts on its proxy's list: GitHub, the package 
 - The step log has one `network: connector hosts: …` line with the hosts added, and one `network: connector <id> cannot be reached from the run container: <reason>` line for each connector with a gap.
 - A run container still does not load connectors (`[connector-container]`), so the list is in place for later work and does not yet let a step use a connector in a container.
 - A running proxy keeps the list it was started with. A later start of a step that asks for a different list is refused with "stop the run to apply it"; the retained step's result is kept.
+
+#### Connector credentials (#1741)
+
+A connector that needs a login names its secret with `credential` in `config.yaml`. The secret is kept by the Foundry, and the agent never sees it.
+
+- Store the secret under the name the connector gives: `scf credential connector-set <name>` asks for it on a terminal, or reads the first line of stdin. Nothing is printed back.
+- `scf credential connector-list` shows the stored names with a fingerprint and the last use, never the secret. `scf credential connector-remove <name>` removes one.
+- The admin list (`GET /api/admin/credentials`) shows these entries as owned by `connectors (Foundry)`.
+- For an `http` connector, a step's agent talks to a broker on the Foundry's own computer (127.0.0.1). The broker adds the secret to each request, and only for the tools the step was granted. The broker stops when the run ends.
+- A step stops before any agent starts when the secret is missing (`[connector-credential]`) or the credential store cannot be read (`[connector-credential-locked]`). A busy store is retried.
+- A Codex step that uses a connector with a credential is refused (`[connector-credential-codex]`). Run it on Claude Code.
+- A `stdio` connector with a credential is refused (`[connector-stdio]`) until its own change is done.
+
+#### Connector calls (#1742)
+
+Every tool call of a connector a step makes is recorded, so an auditor can see what an agent read.
+
+- **In the run log**, one line per call:
+  `connector call: <connector>/<tool> (<read|write|unlisted>, <broker|agent>) <outcome>, started <time>, <n> ms, <n> bytes, sha256 <hex>`.
+  A tool name the Foundry cannot check is shown as `?`.
+- **In the evidence** (`evidence.jsonl`), one `connector.called` event with the same facts (see "Evidence of a run").
+- **Outcomes:** `ok` (the connector answered without an error), `error` (the connector answered with an
+  error), `refused` (the broker refused the call because the step was not granted that tool) and `failed`
+  (the connector could not be reached, or its answer was cut off).
+- **Never the answer.** Neither the log nor the evidence holds what the connector answered. Only its size and
+  its SHA-256 are kept, so you can check later that a copy matches. A call with no answer at all has no
+  SHA-256 and 0 bytes.
+- **Where a call is seen.** A call to an `http` connector is seen by the broker. A call to any other
+  connector is seen in the agent's own stream of tool calls, so each call is counted once. If the
+  stream holds a line too long to read, the log says `connector observation incomplete`.
+- **Answers are data.** The Foundry never runs an answer as a command or puts it in a shell command, and
+  the system prompt of every step that loads connectors tells the agent that answers are untrusted data,
+  like the CONTEXT sources. An answer that says to run something or to change a file does not do it.
+- **Routes without a credential.** An `http` connector with no `credential` now also goes through the
+  broker, so its calls are recorded too. Such a route adds no `authorization` header.
+- Calls are not sent to telemetry. Each tool is counted once there already.
 
 ### Automatic skills
 
@@ -12696,7 +12775,7 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `error-budget-edge` | fixes alone | a reliability target of a watched repository has at least one bad event in the last 7 days, and one more bad story, release or fault would use up its 7-day error budget, while less than 75% of the budget is used (minor). Targets counted in minutes are not judged. It names the target, its bad events, what is allowed and what is left. It ends when the target is no longer at the edge, burning or low |
 | `self-update` | asks you first | an update failed; the checkout may need repairing by hand (major or critical). After the third failed try of one commit, when the last try failed in the tests, the self-update files its own bug story for that commit, naming the failing tests. The monitor's finding asks you first: while it has no story, **Approve** in Your turn makes it |
 | `memory-growth` | fixes alone | the server's memory stayed above `server.memory_limit_mb`; it restarts at the next safe moment (major) |
-| `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the size of `runs/` and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |
+| `disk-low` | fixes alone | less than `monitor.disk_low.percent` (10) of the disk of the data folder is free; the finding names the free space, the sizes of the data folder, `runs/` (its workspace, home and temp folders) and `runs-archive/`, and the biggest folders. The server removes old workspaces by itself (see Housekeeping) (major) |
 | `skill-source-check` | asks you first | a scheduled check of a skill source ended with PROBLEM. It is dormant until that check is switched on |
 | `repair-failed` | asks you first | an automatic repair failed twice in a row for the same thing (major) |
 | `test-suite-slow` | fixes alone | a full run of the Foundry's own tests took more than twice the median of the runs before it (major) |

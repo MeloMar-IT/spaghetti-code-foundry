@@ -115,6 +115,7 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
 if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
@@ -167,6 +168,26 @@ for (const line of prompt.split("\n")) {
   if (s) result = s[1];
   if (line === "SHOWPROMPT") result = `args=${args.join(" ")}`; // the PROMPT<<…>> part is appended below
   if (line === "SHOWGH") result = `gh_token=${ghSeen}`;
+  // "MCP_CALL <server> <tool>": POSTs a JSON-RPC tools/call to the url the --mcp-config file gives <server>, and shows `mcp=<status> <body>`.
+  // "MCP_DUMP <path>": writes the arguments and the whole environment to <path> (JSON), to prove what the agent was given.
+  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)$/);
+  if (mcpCall) {
+    const file = args[args.indexOf("--mcp-config") + 1];
+    const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
+    const mcpId = `mcp-${mcpCalls++}`;
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
+    const answer = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
+    });
+    const mcpText = await answer.text();
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });
+    shown.push(`mcp=${answer.status} ${mcpText}`);
+  }
+  const mcpDump = line.match(/^MCP_DUMP (.+)$/);
+  if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
   // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
   // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
   const rd = noTools ? null : line.match(/^READ (.*)$/);

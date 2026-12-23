@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { statfsSync } from "node:fs";
+import { existsSync, statfsSync } from "node:fs";
 import { basename } from "node:path";
+import { runsArchiveDir } from "./engine/state.js";
 
 /** Free and total bytes of the disk a folder is on. */
 export interface DiskSpace {
@@ -50,37 +51,125 @@ export interface DiskInput extends DiskSpace {
   runsBytes?: number;
   /** The biggest folders (run folders, and the folders of the data folder), biggest first. Names only, no paths. */
   biggest?: { name: string; bytes: number }[];
+  /** Size of the whole data folder. */
+  dataBytes?: number;
+  /** Used space outside the data folder, estimated when the sizes were read (total - free - data). */
+  otherBytes?: number;
+  /** Size of runs-archive/. */
+  archiveBytes?: number;
+  /** Sizes of the parts of the run folders. */
+  runParts?: RunParts;
+  /** True when a size reading failed. */
+  sizesUnknown?: boolean;
+  /** Why a reading failed. For the log only, never in evidence. */
+  unknownWhy?: string;
 }
 
-export type DiskSizes = (dataDir: string, runsDir: string) => Promise<Pick<DiskInput, "runsBytes" | "biggest">>;
+export interface RunParts {
+  workspaceBytes: number;
+  homeBytes: number;
+  tmpBytes: number;
+  /** Run folders that still have a workspace/ folder. */
+  workspaces: number;
+}
 
-/** `du -k -d 1` of a folder: the size of each folder in it and of the folder itself. Empty when du fails or takes too long. */
-function duDepthOne(dir: string, timeoutMs: number): Promise<{ total?: number; entries: { name: string; bytes: number }[] }> {
+export type DiskSizesValue = Pick<DiskInput, "runsBytes" | "biggest" | "dataBytes" | "archiveBytes" | "runParts" | "sizesUnknown" | "unknownWhy">;
+export type DiskSizes = (dataDir: string, runsDir: string) => Promise<DiskSizesValue>;
+
+export interface DuReading {
+  ok: boolean;
+  total?: number;
+  entries: { rel: string[]; bytes: number }[];
+  why?: string;
+}
+
+/** Reads the output of `du -k` of `dir`. A failure makes the whole reading unknown: no partial numbers. */
+export function parseDu(dir: string, stdout: string, failure?: string): DuReading {
+  const entries: { rel: string[]; bytes: number }[] = [];
+  let total: number | undefined;
+  const prefix = `${dir}/`;
+  for (const line of stdout.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab < 1) continue;
+    const kb = line.slice(0, tab).trim();
+    if (!/^\d+$/.test(kb)) continue;
+    const path = line.slice(tab + 1);
+    const bytes = Number.parseInt(kb, 10) * 1024;
+    if (path === dir) total = bytes;
+    else if (path.startsWith(prefix)) entries.push({ rel: path.slice(prefix.length).split("/"), bytes });
+  }
+  const why = failure ?? (total === undefined ? "du printed no total" : undefined);
+  if (why !== undefined) return { ok: false, entries: [], why };
+  return { ok: true, total, entries };
+}
+
+/** The reason a `du` run failed, or undefined when it did not. */
+export function duFailure(err: (Error & { code?: unknown; killed?: boolean; signal?: unknown }) | null): string | undefined {
+  if (!err) return undefined;
+  if (err.killed || err.signal) return "it took too long";
+  if (err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "its output was too large";
+  if (err.code === "ENOENT") return "du is not installed";
+  return `du exited with code ${String(err.code)}`;
+}
+
+/** `du -k -d N` of a folder. Never rejects; a failure gives an unknown reading. */
+export function duReading(dir: string, depth: 0 | 1 | 2, maxBuffer: number, timeoutMs: number, bin = "du"): Promise<DuReading> {
   return new Promise((resolve) => {
-    // du exits non-zero when it could not read one file, but still prints the sizes it found
-    execFile("du", ["-k", "-d", "1", dir], { timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 }, (_err, stdout) => {
-      const entries: { name: string; bytes: number }[] = [];
-      let total: number | undefined;
-      for (const line of String(stdout ?? "").split("\n")) {
-        const m = /^(\d+)\s+(\S.*)$/.exec(line);
-        if (!m) continue;
-        const bytes = Number(m[1]) * 1024;
-        if (m[2] === dir) total = bytes;
-        else entries.push({ name: basename(m[2]!), bytes });
-      }
-      resolve({ total, entries });
+    execFile(bin, ["-k", "-d", String(depth), dir], { timeout: timeoutMs, maxBuffer }, (err, stdout) => {
+      resolve(parseDu(dir, String(stdout ?? ""), duFailure(err)));
     });
   });
 }
 
-/** The real sizes: the runs folder and the biggest folders of it and of the data folder (at most 5 in all). Never throws. */
+/** Puts the two readings together. A reading that failed adds nothing and marks the sizes unknown. */
+export function sizesOf(runs: DuReading, data: DuReading, runsName: string, archive: DuReading): DiskSizesValue {
+  let runParts: RunParts | undefined;
+  if (runs.ok) {
+    runParts = { workspaceBytes: 0, homeBytes: 0, tmpBytes: 0, workspaces: 0 };
+    for (const e of runs.entries) {
+      if (e.rel.length !== 2) continue;
+      const kind = e.rel[1];
+      if (kind === "workspace") {
+        runParts.workspaceBytes += e.bytes;
+        runParts.workspaces += 1;
+      } else if (kind === "workspace.removing") runParts.workspaceBytes += e.bytes;
+      else if (kind === "home") runParts.homeBytes += e.bytes;
+      else if (kind === "tmp") runParts.tmpBytes += e.bytes;
+    }
+  }
+  const named: { name: string; bytes: number }[] = [];
+  if (runs.ok) for (const e of runs.entries) if (e.rel.length === 1) named.push({ name: `runs/${e.rel[0]}`, bytes: e.bytes });
+  if (data.ok) for (const e of data.entries) if (e.rel.length === 1 && e.rel[0] !== runsName) named.push({ name: e.rel[0]!, bytes: e.bytes });
+  const biggest = named.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+  const runsBytes = runs.ok ? runs.total : data.ok ? data.entries.find((e) => e.rel.length === 1 && e.rel[0] === runsName)?.bytes : undefined;
+  const out: DiskSizesValue = { runsBytes, biggest };
+  if (runParts) out.runParts = runParts;
+  if (data.ok) out.dataBytes = data.total;
+  if (archive.ok) out.archiveBytes = archive.total ?? 0;
+  if (!runs.ok || !data.ok || !archive.ok) {
+    out.sizesUnknown = true;
+    out.unknownWhy = [
+      !runs.ok ? `runs/: ${runs.why}` : "",
+      !data.ok ? `data folder: ${data.why}` : "",
+      !archive.ok ? `runs-archive/: ${archive.why}` : "",
+    ].filter(Boolean).join("; ");
+  }
+  return out;
+}
+
+/** The real sizes: the data folder, the runs folder and its parts, runs-archive/, and the biggest folders. Never throws. */
 export const readDiskSizes: DiskSizes = async (dataDir, runsDir) => {
-  const [runs, data] = await Promise.all([duDepthOne(runsDir, 120_000), duDepthOne(dataDir, 120_000)]);
-  const named = (list: { name: string; bytes: number }[], prefix: string) => list.map((e) => ({ name: prefix + e.name, bytes: e.bytes }));
-  const biggest = [...named(runs.entries, "runs/"), ...named(data.entries.filter((e) => e.name !== basename(runsDir)), "")]
-    .sort((a, b) => b.bytes - a.bytes)
-    .slice(0, 5);
-  return { runsBytes: runs.total ?? data.entries.find((e) => e.name === basename(runsDir))?.bytes, biggest };
+  // runs-archive/ sits beside the runs folder, which may be outside the data folder. A missing archive is empty, not unknown.
+  const archiveDir = runsArchiveDir(runsDir);
+  const archive: Promise<DuReading> = existsSync(archiveDir)
+    ? duReading(archiveDir, 0, 1024 * 1024, 120_000)
+    : Promise.resolve({ ok: true, total: 0, entries: [] });
+  const [runs, data, arch] = await Promise.all([
+    duReading(runsDir, 2, 32 * 1024 * 1024, 120_000),
+    duReading(dataDir, 1, 16 * 1024 * 1024, 120_000),
+    archive,
+  ]);
+  return sizesOf(runs, data, basename(runsDir), arch);
 };
 
 export interface DiskWatchOptions {
@@ -89,6 +178,7 @@ export interface DiskWatchOptions {
   freeSpace?: FreeSpace;
   sizes?: DiskSizes;
   now?: () => number;
+  log?: (line: string) => void;
 }
 
 const SIZES_EVERY_MS = 60 * 60_000;
@@ -101,17 +191,21 @@ export function diskWatch(o: DiskWatchOptions): (percent: number) => Promise<Dis
   const free = o.freeSpace ?? readFreeSpace;
   const sizes = o.sizes ?? readDiskSizes;
   const now = o.now ?? Date.now;
-  let kept: { at: number; value: Pick<DiskInput, "runsBytes" | "biggest"> } | undefined;
+  let kept: { at: number; value: Partial<DiskInput> } | undefined;
   return async (percent) => {
     const space = free(o.dataDir);
     if (!space) return undefined;
     if (!underPercent(space, percent)) return space;
     if (!kept || now() - kept.at >= SIZES_EVERY_MS) {
+      let value: Partial<DiskInput>;
       try {
-        kept = { at: now(), value: await sizes(o.dataDir, o.runsDir) };
+        value = await sizes(o.dataDir, o.runsDir);
       } catch {
-        kept = { at: now(), value: {} };
+        value = { sizesUnknown: true, unknownWhy: "the sizes could not be read" };
       }
+      if (value.dataBytes !== undefined) value = { ...value, otherBytes: Math.max(0, space.totalBytes - space.freeBytes - value.dataBytes) };
+      if (value.sizesUnknown) o.log?.(`the sizes of the data folder are unknown: ${value.unknownWhy ?? "unknown"}`);
+      kept = { at: now(), value };
     }
     return { ...space, ...kept.value };
   };

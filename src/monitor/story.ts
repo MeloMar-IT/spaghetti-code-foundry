@@ -197,11 +197,11 @@ const TEMPLATES: Record<string, Template> = {
   },
   "disk-low": {
     title: "The disk of the data folder is nearly full",
-    happened: "The free space on the disk of the data folder fell under the limit of `monitor.disk_low.percent`. The evidence lists the size of the runs folder and the biggest folders.",
+    happened: "The free space on the disk of the data folder fell under the limit of `monitor.disk_low.percent`. The evidence gives, in MB, the data folder, the space used outside it (an estimate), `runs/` with the workspace, home and temp folders of its runs, and `runs-archive/`; `sizes unknown` means a size could not be read.",
     effect: "Under `limits.min_free_gb` no new run starts. When the disk is full, runs fail and the Foundry cannot write its files.",
     expected: "The Foundry keeps the disk of its data folder from filling up: it removes what it no longer needs, and the biggest folders stay small.",
-    reproduce: ["Look at the sizes in the evidence: the runs folder and the biggest folders of the data folder.", "Look at how many runs ended more than `limits.workspace_keep_days` days ago and still have a `workspace/` folder."],
-    where: ["`src/engine/workspace-cleanup.ts` (the clean-up of old workspaces)", "`src/disk.ts` (the free space and the sizes)", "the folders that the evidence names as the biggest"],
+    reproduce: ["Compare `data mb` with `other used mb`: the Foundry only cleans its data folder.", "Look at `runs workspace mb`, `runs home mb`, `runs tmp mb` and `run workspaces`.", "Look at how many runs ended more than `limits.workspace_keep_days` days ago and still have a `workspace/` folder."],
+    where: ["`src/engine/workspace-cleanup.ts` (the clean-up of old workspaces)", "`src/disk.ts` (the free space and the sizes)", "`src/ops/runs-archive.ts` (archived runs keep their folders; the workspace clean-up does not visit them)", "the folders that the evidence names as the biggest"],
   },
   "ci-main-red": {
     title: "GitHub CI fails on the main branch",

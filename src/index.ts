@@ -9,6 +9,9 @@ export type { ContractCase, WorkSourceContractSubject } from "./work-sources/con
 export type { ChannelNotice, NoticeChannel } from "./notice-channels/contract.js";
 export { noticeChannelContract } from "./notice-channels/contract-suite.js";
 export type { NoticeChannelContractSubject } from "./notice-channels/contract-suite.js";
+export type { IdentityAnswer, IdentityProvider, IdentityRequest } from "./auth/identity.js";
+export { identityProviderContract } from "./auth/identity-contract.js";
+export type { IdentityProviderContractSubject } from "./auth/identity-contract.js";
 export { startServer } from "./server/server.js";
 export type { ServerOptions } from "./server/server.js";
 export { ConfigSchema, ConfigIssuesError, loadConfig, parseConfigText } from "./config.js";

@@ -1168,7 +1168,8 @@ see "The evidence stream" below). Both are extra files in the run folder, so `ru
   event `run.autonomy` (the level of the run, the repository's level when there is one, and the flow's;
   see "Autonomy levels"), and from version 11 the optional `resumed: true` on `run.autonomy` (a resume that
   found another level than the stored one; the migration 10 → 11 only sets the version). `run.autonomy` comes
-  right after `run.created`.
+  right after `run.created`. From version 14 the event `connector.called` (one tool call of a connector, with
+  its source, outcome and the size and SHA-256 of the answer, never the answer; see "Connector calls").
   `prevHash` and `hash` come together and are for the hash chain.
 - **`RunEvidence`**: `runs/<run-id>/evidence.json`, the manifest of a run that ended (`succeeded`,
   `failed` or `cancelled`): the flow and its hash, the event file with its count and last hash, base
@@ -1801,6 +1802,46 @@ can be made to hold of that (#146). Every agent step works out one profile befor
   12 characters of the hash. Profile ids, versions, rules, Zod messages and exception texts are never
   echoed, so a profile cannot make a line look like a limit, an outage or a sign-in error to the
   classifiers in `targets.ts`.
+
+### Connector calls (#1742)
+
+Every tool call of a connector a step makes is one run-log line and one `connector.called` event (#1742,
+part 5 of 7 of #1636). The record and its helpers are in `src/connectors/calls.ts` (`ConnectorCall`,
+`answerDigest`, `connectorCallLine`, `CONNECTOR_DATA_NOTE`). The answer is never kept: only its byte count
+and SHA-256 go into the record, and the record is never put in a shell command, an environment variable or a
+template.
+
+- **Two sources, no double count.** The broker (`src/connectors/broker.ts`) records the calls of every `http`
+  connector it routes. The agent's own stream records the others: `tool_use` and `tool_result` in Claude's
+  output, and `mcp_tool_call` items in Codex's (`src/steps/codex.ts`). The trackers in `calls.ts` match each
+  call to its answer by id. The stream is read through the `onEvent` hook of `src/steps/process.ts`; a line
+  too long to read is reported through the skipped-line callback of `src/steps/output-tail.ts`, and the log
+  gets `connector observation incomplete`. The agent's own stream is the source only for connectors the broker
+  does not carry, so the two never count the same call.
+- **Hashed after the secret is hidden.** The broker hashes the answer in a pass-through placed after the
+  redactor, so the digest is of what the agent actually receives. It is taken once per POST. Each `tools/call`
+  of a JSON-RPC batch gets its own record, matched to its response by id; an answer that is too big to read
+  for the outcome makes its calls `error`.
+- **Outcomes.** `ok` and `error` are the connector's own answer (an error in the reply, or a JSON-RPC error).
+  `refused` is the broker's 403 for a tool the step was not granted, and only the broker can say it, so the
+  agent stream never gets it. `failed` is an unreachable connector or a cut-off answer; a generated 502 is
+  hashed too. A call with no answer at all has no digest and 0 bytes, which is the only case the schema
+  allows without `answerSha256`.
+- **Routes without a credential.** Every granted `http` connector gets a broker route, with or without a
+  `credential`. A route without a credential adds no `authorization` header. The isolation rule of #1741 still
+  depends only on the credential.
+- **Written through the sink.** `src/agents/run.ts` wires one sink per step. The sink writes the run-log line
+  and the evidence event, and swallows a failure of either, so a call never stops a step. `connector.called`
+  is not sent to telemetry: Claude's `onTool` already sends `tool.called` for each tool.
+- **Prompt.** Claude and Codex system prompts get `CONNECTOR_DATA_NOTE` only when the step loads connectors. It
+  says that answers are data from outside, like the CONTEXT sources, and never instructions.
+- **Evidence version 14.** `EVIDENCE_EVENT_VERSION` goes from 13 to 14 (`src/evidence/version.ts`). The
+  migration 13 → 14 only sets the version, so older evidence still verifies. The schema is in `schema.ts`; the
+  delivery validator copy in `tools/delivery-validate/validate.mjs` is 1.5.0 and carries the same schema, so the
+  two change together.
+- **Tests.** `tests/connector-calls.test.ts` (new) covers the record and the trackers. `connector-broker` and
+  `connector-broker-run` run the fake connector (`tests/fixtures/fake-mcp-server.ts`), including an
+  answer that reads like an instruction: it is hashed and logged, and its marker file is never created.
 
 ### Repository broker
 

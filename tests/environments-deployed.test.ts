@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { slimRunOf, type RunSummary } from "../src/engine/state.js";
 import {
-  ANCESTRY_MS, AncestryChecks, DEPLOYED, NOTHING_DEPLOYED, NOT_TOLD, NOT_YET, NO_COMMIT, NO_MIRROR, developCommitOf, gitIsAncestor, isAncestor,
+  ANCESTRY_MS, AncestryChecks, DEPLOYED, NOTHING_DEPLOYED, NOT_TOLD, NOT_YET, NO_COMMIT, NO_MIRROR, OUT_OF_TIME, checkBudget, developCommitOf, gitIsAncestor, isAncestor,
   mirrorGitDir, whereDeployed, type AncestryRunner,
 } from "../src/environments/deployed.js";
 import type { EnvironmentsAnswer, EnvironmentState } from "../src/environments/read.js";
@@ -209,6 +209,41 @@ describe("whereDeployed", () => {
     for (const g of [() => undefined, () => join(dir, "nope")]) {
       expect((await whereDeployed(C1, a, g, checker(true))).environments[0]).toMatchObject({ deployed: null, reason: NO_MIRROR });
     }
+  });
+  it("gives OUT_OF_TIME at once, without asking the checker, when the budget has passed", async () => {
+    const c = checker(true);
+    vi.useFakeTimers();
+    const budget = checkBudget(0);
+    vi.advanceTimersByTime(0);
+    await budget.late;
+    vi.useRealTimers();
+    expect(budget.passed()).toBe(true);
+    const r = await whereDeployed(C1, answer(env("a", { state: "deployed", sha: C3 }), env("b", { state: "none" })), () => dir, c, budget);
+    expect(r.environments.map((e) => [e.deployed, e.reason])).toEqual([[null, OUT_OF_TIME], [false, NOTHING_DEPLOYED]]);
+    expect(c.check).not.toHaveBeenCalled();
+  });
+  it("gives OUT_OF_TIME to a check that is still running when the budget ends, and keeps the other answers", async () => {
+    vi.useFakeTimers();
+    try {
+      let started: () => void = () => {};
+      const hasStarted = new Promise<void>((r) => { started = r; });
+      const hang = { check: vi.fn(() => { started(); return new Promise<boolean | null>(() => {}); }) } as unknown as AncestryChecks;
+      const budget = checkBudget(5);
+      const p = whereDeployed(C1, answer(env("a", { state: "deployed", sha: C3 }), env("same", { state: "deployed", sha: C1 })), () => dir, hang, budget);
+      await hasStarted;
+      await vi.advanceTimersByTimeAsync(5);
+      const r = await p;
+      budget.stop();
+      expect(r.environments.map((e) => [e.deployed, e.reason])).toEqual([[null, OUT_OF_TIME], [true, DEPLOYED]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("answers as before when the check ends inside the budget", async () => {
+    const budget = checkBudget(60_000);
+    const r = await whereDeployed(C1, answer(env("a", { state: "deployed", sha: C3 })), () => dir, checker(false), budget);
+    budget.stop();
+    expect(r.environments[0]).toMatchObject({ deployed: false, reason: NOT_YET });
   });
   it("gives every deployed environment null without a commit", async () => {
     const r = await whereDeployed(undefined, answer(env("a", { state: "deployed", sha: C3 })), () => dir, checker(true));

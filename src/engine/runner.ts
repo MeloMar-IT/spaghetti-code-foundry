@@ -17,6 +17,7 @@ import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
 import { accountAgentsOf, aiAccountBusy, readRunAccounts } from "../agents/ai-account-env.js";
 import type { AiAgent } from "../auth/ai-accounts.js";
+import { closeRunBroker } from "../connectors/broker.js";
 import { containerRepoVisibility, flowAgentTargets, releaseRunCredentials, runCredentials, runTools, type ContainerVisibilityDeps } from "../containers/credentials.js";
 import { runEgressHosts } from "../containers/hosts.js";
 import { containerRepoToken } from "./repo-broker.js";
@@ -975,6 +976,8 @@ async function drive(
       }
     }
     releaseRunCredentials(summary.runId);
+    // the run's connector broker (#1741): its port refuses connections from here on
+    await closeRunBroker(summary.runId);
     forgetRunHeartbeat(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
