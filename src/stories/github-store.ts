@@ -3,7 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
-import type { BranchMergeState, ChangeActivity, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, GhCall, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, ChangeActivity, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, CommitStatusToSet, GhCall, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
 
@@ -469,6 +469,18 @@ export class GitHubStore implements StoryStore {
     const out = await gh(["api", "-X", "POST", `repos/${this.repo}/pulls/${pr}/reviews`, "--input", "-"], undefined, timeoutMs, payload);
     const r = JSON.parse(out) as { id?: unknown; html_url?: unknown } | null;
     return { id: typeof r?.id === "number" ? r.id : 0, url: typeof r?.html_url === "string" ? r.html_url : "" };
+  }
+  async setCommitStatus(sha: string, status: CommitStatusToSet, timeoutMs?: number): Promise<void> {
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error("not a commit");
+    if (!["pending", "success", "failure", "error"].includes(status.state)) throw new Error("not a commit state");
+    if (!/^[\w./-]{1,100}$/.test(status.context)) throw new Error("not a status context");
+    const payload = JSON.stringify({
+      state: status.state,
+      context: status.context,
+      description: status.description.slice(0, 140),
+      ...(status.targetUrl && /^https:\/\/\S+$/.test(status.targetUrl) ? { target_url: status.targetUrl } : {}),
+    });
+    await gh(["api", "-X", "POST", `repos/${this.repo}/statuses/${sha}`, "--input", "-"], undefined, timeoutMs, payload);
   }
 
   async probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
