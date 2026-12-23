@@ -67,6 +67,7 @@ const DELIBERATE_STOPS: Record<string, Record<string, string>> = {
   "refine-brief": { clone: REPO_CHECK, check_brief: "verdict on the brief" },
   "refine-round": { clone: REPO_CHECK, check_round: "verdict on the form of the answer" },
   "repo-review": { clone: REPO_CHECK, checks: "refuses invalid variables", plan_stories: "verdict on the findings of the audit" },
+  "pr-review": { read_pr: "refuses a pull request that is not open, or a bad variable", clone: REPO_CHECK, check_review: "verdict on the form of the review answer" },
   "nightly-slow-tests": { clone: REPO_CHECK, slow_tests: "red slow-test verdict after hours" },
   "skill-write": {
     clone: "refuses a main_branch that is not a plain name",

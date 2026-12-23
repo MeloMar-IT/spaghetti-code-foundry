@@ -235,8 +235,8 @@ steps:
       if printf '%s' "$out" | grep -qi "no checks reported"; then echo "no CI checks configured"; exit 0; fi
       if [ "$code" -ne 0 ]; then
         echo; echo "=== failed job logs (tail) ==="
-        id=$(gh run list --repo "$FACTORY_VAR_GITHUB_REPO" --branch "$branch" --status failure --limit 1 --json databaseId -q '.[0].databaseId')
-        [ -n "$id" ] && gh run view "$id" --repo "$FACTORY_VAR_GITHUB_REPO" --log-failed 2>&1 | tail -150
+        id=$(node "$FACTORY_TOOLS/story" ci-failed-run --branch "$branch")
+        [ -n "$id" ] && node "$FACTORY_TOOLS/story" ci-failed-log "$id" 2>&1 | tail -150
       fi
       exit "$code"
     on_failure: fix_ci

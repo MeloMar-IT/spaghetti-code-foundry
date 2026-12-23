@@ -14,7 +14,7 @@ import { buildStory } from "../src/monitor/story.js";
 import { loadFindings, mergeFindings, type FindingInput } from "../src/monitor/findings.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { BUDGET_READING_MS, errorBudgetResolved, median, p95, SLO_DETECTORS } from "../src/monitor/slo-detectors.js";
-import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
+import { deniedTool, interruptedBeforeEnd, MAX_EVIDENCE_BYTES, SETTLE_MS, shellFreeStep, SloInputCache, stoppedTestRun, sloLookbackHours, type EvidenceState, type MeasuredRun, type StepVisit, type ToolDenial } from "../src/monitor/slo-input.js";
 import { ALL_DETECTORS, detectorInfo } from "../src/monitor/work-detectors.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { emitRunMeasured } from "../src/monitor/measures.js";
@@ -164,6 +164,24 @@ describe("repeated-tool-denial", () => {
     expect(f[0]!.summary).toContain("3 times in 2 runs of acme/app");
     expect(find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial()] }), measured({ toolDenials: [denial()] })] })).toEqual([]);
   });
+  it("names the most refused shell commands, most first, without changing fingerprint or counts", () => {
+    const withCommands = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3, commands: ["rm", "git mv", "rm"] })] }), measured({ toolDenials: [denial({ count: 2, commands: ["git mv", "rm"] })] })] });
+    const without = find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 3 })] }), measured({ toolDenials: [denial({ count: 2 })] })] });
+    expect(withCommands[0]!.evidence.lines).toEqual(["tool Bash", "command rm: 3 refusals", "command git mv: 2 refusals"]);
+    expect(withCommands[0]!.summary).toContain("Most refused: rm (3), git mv (2)");
+    expect(withCommands[0]!.fingerprint).toBe(without[0]!.fingerprint);
+    expect(withCommands[0]!.evidence.counts).toEqual(without[0]!.evidence.counts);
+    expect(without[0]!.evidence.lines).toEqual(["tool Bash"]);
+    expect(without[0]!.summary).not.toContain("Most refused");
+  });
+  it("lists at most 4 commands, ties by name, and not those of expected denials", () => {
+    const names = (list: [string, number][]) => list.flatMap(([n, c]) => Array.from({ length: c }, () => n));
+    const f = find("repeated-tool-denial", { measures: [
+      measured({ toolDenials: [denial({ count: 5, commands: names([["e", 1], ["d", 2], ["c", 2]]) })] }),
+      measured({ toolDenials: [denial({ count: 5, commands: names([["b", 3], ["a", 1]]) }), denial({ count: 2, expected: 2, commands: ["x"] })] }),
+    ] });
+    expect(f[0]!.evidence.lines).toEqual(["tool Bash", "command b: 3 refusals", "command c: 2 refusals", "command d: 2 refusals", "command a: 1 refusal"]);
+  });
   it("does not add different tools or repositories, and leaves out old denials", () => {
     const second = (over: Partial<ToolDenial>) => find("repeated-tool-denial", { measures: [measured({ toolDenials: [denial({ count: 2 })] }), measured({ toolDenials: [denial(over)] })] });
     expect(second({ tool: "Read" })).toEqual([]);
@@ -292,6 +310,41 @@ describe("abnormal-output", () => {
       expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|build"]);
       expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 60000, median_tokens: 10000 });
     }
+  });
+  describe("model turns (#1693)", () => {
+    const small = [7383, 7383, 7383, 7383, 7383];
+    const run = (large: Partial<StepVisit>[], extra: MeasuredRun[] = [], smallOver: Partial<StepVisit> = { turns: 20 }) =>
+      find("abnormal-output", joined(samples(small, smallOver), samples([40286, 40286], large[0]), ...extra));
+    it("still reports large visits that only had more turns, and shows the turns", () => {
+      const f = run([{ turns: 110 }]);
+      expect(f.map((x) => x.fingerprint)).toEqual(["abnormal-output|acme/app|issue-gitflow|build"]);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 40286, median_tokens: 7383, largest_turns: 110, largest_tokens_per_turn: 366, median_tokens_per_turn: 369 });
+      expect(f[0]!.summary).toContain("366 tokens per model turn over 110 turns");
+      expect(f[0]!.summary).toContain("usual 369 per turn");
+    });
+    it("shows a runaway visit: the same turns, far more output per turn", () => {
+      const f = run([{ turns: 20 }]);
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ largest_turns: 20, largest_tokens_per_turn: 2014, median_tokens_per_turn: 369 });
+    });
+    it("gives no per-turn median with fewer than min_samples visits that have turns", () => {
+      const f = run([{ turns: 110 }], [], {});
+      expect(f).toHaveLength(1);
+      const counts = f[0]!.evidence.counts;
+      expect(counts).toMatchObject({ largest_turns: 110, largest_tokens_per_turn: 366 });
+      expect(counts).not.toHaveProperty("median_tokens_per_turn");
+    });
+    it("shows no per-turn numbers when the largest visit has no turns", () => {
+      const f = find("abnormal-output", joined(samples(small, { turns: 20 }), samples([40286], {}), samples([38000], { turns: 110 })));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ visits: 2, largest_tokens: 40286, median_tokens: 7383 });
+      expect(f[0]!.summary).not.toContain("per model turn");
+    });
+    it("keeps the per-turn median within the setup of the largest visit", () => {
+      const f = find("abnormal-output", joined(samples(base, { ...A, turns: 20 }), samples([25000, 25000, 25000, 25000, 25000], { ...high, turns: 10 }), samples([130000, 130000], { ...high, turns: 50 })));
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toMatchObject({ largest_tokens: 130000, median_tokens_per_turn: 2500, largest_tokens_per_turn: 2600 });
+    });
   });
   it("says in its threshold and description that it needs 2 visits in one repository", () => {
     const info = detectorInfo(config).find((d) => d.name === "abnormal-output");
@@ -575,6 +628,15 @@ describe("files", () => {
       for (const effort of ["", "e".repeat(41), 42]) expect(await measure({ effort }), `effort ${effort}`).not.toHaveProperty("effort");
     });
 
+    it("keeps a visit's model turns and drops unusable ones (#1693)", async () => {
+      const tokens = { input: 1, output: 9000 };
+      const time = (turns: unknown) => ({ turns, modelMs: 1, toolMs: 1, calls: 1 });
+      expect(await measure({ type: "claude", tokens, agentTime: time(12) })).toMatchObject({ turns: 12 });
+      for (const turns of [0, -1, 1.5, "12", Number.NaN, Number.POSITIVE_INFINITY]) expect(await measure({ type: "claude", tokens, agentTime: time(turns) }), `turns ${String(turns)}`).not.toHaveProperty("turns");
+      for (const agentTime of [undefined, "x", []]) expect(await measure({ type: "claude", tokens, agentTime }), `agentTime ${JSON.stringify(agentTime)}`).not.toHaveProperty("turns");
+      expect(await measure({ type: "claude", agentTime: { turns: 12 } })).not.toHaveProperty("turns");
+    });
+
     it("measures a visit without its slot wait and pauses, and keeps its real end", async () => {
       const v = await measure({ startedAt: iso(at(130 * MIN)), durationMs: 120 * MIN, slotWaitMs: 50 * MIN, pausedMs: 10 * MIN });
       expect(v.durationMs).toBe(60 * MIN);
@@ -637,7 +699,44 @@ describe("files", () => {
       // an unrecorded count gives no time sample at all; a failed visit keeps its whole time
       const unrecorded = await buildVisits([{ testRuns: { full: 3 }, testRunsMissing: true }]);
       expect(unrecorded[0]!.visits.map((v) => v.durationMs)).toEqual([undefined]);
-      expect(minutesOf(await buildVisits([{ ok: false, testRunsMissing: true }]))).toEqual([120]);
+      const failedMissing = await buildVisits([{ ok: false, testRunsMissing: true }]);
+      expect(failedMissing[0]!.visits.map((v) => v.durationMs)).toEqual([undefined]);
+      expect(minutesOf(await buildVisits([{ ok: false, testRunsMissing: true, exitCode: 124 }]))).toEqual([120]);
+    });
+
+    it("knows when a test run was stopped (#1858)", () => {
+      for (const r of [{ exitCode: 124 }, { error: "timed out" }, { exitCode: 1, testRuns: { full: 2, stopped: 1 } }, { output: "x\ntest-silence: stopped — no output for 20 min, twice\n" }, { output: "test-slot: stopped after 900 s — the time limit is 900 s\n" }, { output: "x\ntest-silence: no output for 20 min — the tests were stopped and run once more\n" }]) {
+        expect(stoppedTestRun(r)).toBe(true);
+      }
+      for (const r of [{ testRuns: { stopped: 0 } }, { testRuns: { stopped: "1" } }, { testRuns: 3 }, { exitCode: 1, output: "result: FAILED (exit 1)" }, { output: "see test-silence: stopped" }, { output: 42 }, { exitCode: "124" }, { envFailed: true, error: "the machine was too busy for the tests" }, {}]) {
+        expect(stoppedTestRun(r)).toBe(false);
+      }
+    });
+
+    it("measures 39 test_develop visits per full run, and counts failed slow ones (#1858)", async () => {
+      const build = async (output: string) => {
+        const specs = Array.from({ length: 39 }, (_, i) => (i < 37 ? { ok: true, durationMs: 20 * MIN, testRuns: { full: 1 } } : { ok: false, exitCode: 1, durationMs: (i === 37 ? 156 : 165) * MIN, testRuns: { full: 3 }, output }));
+        const history = specs.map((s, i) => rec({ id: "test_develop", visit: i + 1, startedAt: iso(at(10 * 60 * MIN - i * MIN)), ...s }));
+        const r = makeRun({ history: history as never }, []);
+        return (await new SloInputCache().build([r], stamps([r]), NOW, config)).measures;
+      };
+      const plain = await build("result: FAILED (exit 1)");
+      expect(minutesOf(plain).slice(37)).toEqual([52, 55]);
+      expect(find("step-latency-p95", { measures: plain })).toEqual([]);
+      const stopped = await build("test-silence: stopped — no output for 20 min, twice\n");
+      expect(minutesOf(stopped).slice(37)).toEqual([156, 165]);
+      const f = find("step-latency-p95", { measures: stopped });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.fingerprint).toBe("step-latency-p95|acme/app|issue-gitflow|test_develop");
+      expect(f[0]!.evidence.counts).toEqual({ visits: 39, slow_visits: 2, p95_minutes: 156, slowest_minutes: 165, failed_slow_visits: 2 });
+    });
+
+    it("keeps the whole time after a watchdog rerun, and divides a load-check stop (#1858)", async () => {
+      const rerun = "test-silence: no output for 20 min — the tests were stopped and run once more\nresult: FAILED (exit 1)";
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 }, output: rerun }]))).toEqual([120]);
+      // the stop is in the test-runs record, the output lines are cut
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2, stopped: 1 }, output: "line 199\nresult: FAILED (exit 1)" }]))).toEqual([120]);
+      expect(minutesOf(await buildVisits([{ ok: false, envFailed: true, error: "the machine was too busy for the tests", testRuns: { full: 2 } }]))).toEqual([60]);
     });
 
     it("leaves out slot waits before it divides, and keeps the real end (#1474)", async () => {
@@ -645,14 +744,18 @@ describe("files", () => {
       expect(minutesOf(m)).toEqual([45]);
     });
 
-    it("keeps the whole working time of a failed visit, such as a hung rerun cut short by its limit (#1474)", async () => {
-      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([120]);
-      // a visit that passed after two full runs is still divided
+    it("divides a failed visit per full run, keeps the whole time of a stopped one (#1858)", async () => {
+      expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 } }]))).toEqual([60]);
+      for (const stop of [{ exitCode: 124 }, { error: "timed out" }, { output: "test-silence: stopped — no output\n" }]) {
+        expect(minutesOf(await buildVisits([{ ok: false, testRuns: { full: 2 }, ...stop }]))).toEqual([120]);
+      }
       expect(minutesOf(await buildVisits([{ ok: true, testRuns: { full: 2 } }]))).toEqual([60]);
-      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      const hung = [1, 2, 3, 4, 5].map(() => ({ ok: false, exitCode: 124, testRuns: { full: 2 } }));
       const f = find("step-latency-p95", { measures: await buildVisits(hung) });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120 });
+      expect(f[0]!.evidence.counts).toEqual({ visits: 5, slow_visits: 5, p95_minutes: 120, slowest_minutes: 120, failed_slow_visits: 5 });
+      const plain = [1, 2, 3, 4, 5].map(() => ({ ok: false, testRuns: { full: 2 } }));
+      expect(find("step-latency-p95", { measures: await buildVisits(plain) })).toEqual([]);
     });
 
     it("takes only a failed run with a reason that starts with the word as interrupted", () => {
@@ -692,6 +795,15 @@ describe("files", () => {
     it("marks only the always-refused commands in a failed step", async () => {
       const out = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Bash: npm test"] })]);
       expect(out.measures[0]!.toolDenials[0]).toMatchObject({ tool: "Bash", count: 2, expected: 1 });
+    });
+
+    it("names the refused commands that count, only for a visit that is not ok", async () => {
+      const failed = await denialsOf([rec({ ok: false, denied: ["Bash: rm -rf x", "Bash: git push origin x", "Bash: rm y"] })]);
+      expect(failed.measures[0]!.toolDenials[0]).toMatchObject({ count: 3, expected: 1, commands: ["rm", "rm"] });
+      const good = await denialsOf([rec({ ok: true, denied: ["Bash: rm -rf x"] })]);
+      expect(good.measures[0]!.toolDenials[0]).not.toHaveProperty("commands");
+      const pushed = await denialsOf([rec({ ok: false, denied: ["Bash: git push origin x", "Read: q"] })]);
+      for (const d of pushed.measures[0]!.toolDenials) expect(d).not.toHaveProperty("commands");
     });
 
     it("does not trust a command with a comment word", async () => {

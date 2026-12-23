@@ -85,7 +85,7 @@ function fakeGh(initial: GhRelease[], hooks: { rename?: boolean; failDelete?: nu
       releases.splice(i, 1);
       return "";
     }
-    if ((m = /releases\/(\d+)$/.exec(path))) {
+    if (method !== "PATCH" && (m = /releases\/(\d+)$/.exec(path))) {
       const r = releases.find((x) => x.id === Number(m![1]));
       if (!r) throw new Error("HTTP 404");
       if (hooks.publishOnRecheck === r.id) r.draft = false;
@@ -93,6 +93,11 @@ function fakeGh(initial: GhRelease[], hooks: { rename?: boolean; failDelete?: nu
       if (hooks.draftOnRecheck === false) out.draft = false;
       if (hooks.tagOnRecheck) out.tag_name = hooks.tagOnRecheck;
       return JSON.stringify(out);
+    }
+    if (method === "PATCH" && /^repos\/[^/]+\/[^/]+\/releases\/\d+$/.test(path)) {
+      const r = releases.find((x) => x.id === Number(path.slice(path.lastIndexOf("/") + 1)))!;
+      r.body = field("-f", "body")!;
+      return JSON.stringify(rest(r));
     }
     throw new Error(`unexpected call: ${args.join(" ")}`);
   };
@@ -161,6 +166,32 @@ describe("uploadRelease", () => {
     expect(del).toBeGreaterThan(-1);
     expect(up).toBeGreaterThan(del);
     expect(g.releases[0]!.assets.map((a) => [a.name, a.size])).toEqual([["other.bin", 5], ["cli-app.tgz", 9], ["notes.txt", 5]]);
+  });
+
+  it("reconciles a reused draft: the signature of an earlier signed build goes when this build is unsigned, and the note follows (#1723)", async () => {
+    writeFileSync(join(out, "provenance.intoto.json"), "{}");
+    const signed = "Build provenance: provenance.intoto.json, signed with the delivery key (namespace scf-release-provenance).";
+    const g = fakeGh([rel(7, TAG, { body: `Built.\n\n${signed}\n\n${MARKER}\n`, assets: [
+      { id: 80, name: "provenance.intoto.json.sig", size: 1 }, { id: 81, name: "sbom.cdx.json", size: 2 }, { id: 82, name: "other.bin", size: 5 },
+    ] })]);
+    await run(g);
+    expect(g.calls).toContain("api -X DELETE repos/acme/app/releases/assets/80");
+    expect(g.calls).toContain("api -X DELETE repos/acme/app/releases/assets/81");
+    expect(g.calls).not.toContain("api -X DELETE repos/acme/app/releases/assets/82");
+    expect(g.releases[0]!.assets.map((a) => a.name)).not.toContain("provenance.intoto.json.sig");
+    expect(g.releases[0]!.body).toContain("Build provenance: provenance.intoto.json is not signed");
+    expect(g.releases[0]!.body).not.toContain("signed with the delivery key");
+    expect(g.releases[0]!.body).toContain(MARKER);
+  });
+
+  it("adds the signature of a signed build to a reused draft and makes its note say so", async () => {
+    writeFileSync(join(out, "provenance.intoto.json"), "{}");
+    writeFileSync(join(out, "provenance.intoto.json.sig"), "sig");
+    const g = fakeGh([rel(7, TAG, { body: `Built.\n\nBuild provenance: provenance.intoto.json is not signed: no delivery signing key was set (delivery.signing_key_path).\n\n${MARKER}\n` })]);
+    await run(g);
+    expect(g.releases[0]!.assets.map((a) => a.name)).toEqual(expect.arrayContaining(["provenance.intoto.json", "provenance.intoto.json.sig"]));
+    expect(g.releases[0]!.body).toContain("signed with the delivery key");
+    expect(g.releases[0]!.body).not.toContain("is not signed");
   });
 
   it("fails on a published release with the tag, with only the list called", async () => {

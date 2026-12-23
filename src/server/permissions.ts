@@ -6,6 +6,8 @@ import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
 import { checkScope } from "./workspace-scope.js";
+import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
+import { checkGrants, permissionOf } from "./role-check.js";
 
 export type { DataClass };
 
@@ -15,6 +17,8 @@ export type { DataClass };
  * A GET call with `?as=<id>` from an admin with a running view is answered with the rules of that user (see view-as.ts); `GET /api/session` ignores it.
  * The routes /api/session, /api/setup and /api/set-password need no session and are not in the table.
  * /api/forgot-password (#1374) needs no session and is in the table.
+ * /api/session/second-factor (#1704), the code step of a sign-in, needs no session and is not in the table.
+ * /api/product-signals/… (#1799) needs no session and is in the table.
  * /api/live and /api/ready need no session either; /api/live is in the table so that the guide lists it.
  */
 export type UserAccess = "yes" | "no" | "own";
@@ -28,6 +32,8 @@ export interface Rule {
   note: string;
   /** How the rule is kept to the caller's workspaces (#817). */
   scope: RuleScope;
+  /** The named permission the call needs (#1702); a role grants it. Set by `r()` from role-check.ts; a test fails for a rule without one. */
+  permission?: Permission;
 }
 
 /**
@@ -40,7 +46,7 @@ export type RuleScope = "admin" | "run" | "repo" | "repo-name" | "session" | "li
 
 /** The scope of every `yes` rule that is not a `repo`, `session` or `none` rule by its path (see scopeOfYes). */
 const LIST_PATHS = new Set(["feed", "changes", "queue", "runs", "run-filters", "outcomes", "test-times", "search", "repos", "refinement", "refinement/backlog", "help/context", "help/conversations/:id/actions", "help/conversations/:id/actions/confirm", "help/conversations/:id/handoffs"]);
-const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
+const NONE_PATHS = new Set(["plugins/ui","flows", "password", "me/view", "account/metrics-sharing", "account/metrics-sharing/preview", "account/mail-notifications", "account/second-factor", "account/second-factor/confirm", "account/second-factor/off", "account/second-factor/recovery-codes", "credentials", "credentials/:id", "repos/methods", "onboarding/progress"]);
 
 function scopeOfYes(path: string): RuleScope | undefined {
   if (path === "repos/methods") return "none";
@@ -56,7 +62,8 @@ function scopeOfYes(path: string): RuleScope | undefined {
 const r = (method: string, path: string, user: UserAccess, note: string, scope?: RuleScope): Rule => {
   const s = scope ?? (user === "no" ? "admin" : user === "own" ? "run" : scopeOfYes(path));
   if (s === undefined) throw new Error(`rule ${method} ${path} needs a scope`);
-  return { method, path, user, note, scope: s };
+  const permission = permissionOf(method, path);
+  return { method, path, user, note, scope: s, ...(permission ? { permission } : {}) };
 };
 
 export const RULES: Rule[] = [
@@ -150,11 +157,13 @@ export const RULES: Rule[] = [
   r("GET", "runs/:id/evidence", "own", "the evidence of a run: its manifest, whether it still verifies, and the hashes of the files it names (never their content; a user: without models, policy rules, pack hashes and account ids; `policyDecisions` holds the grouped policy decisions of the run); `state` is `not_available` for a run without a manifest"),
   r("GET", "runs/:id/context", "own", "the context sources of a run and the ones left out, each with a status and a next action (never source text; a user: no address, id or owners for any entry, and only kind, classification, selection and freshness for confidential and restricted sources); `state` is `absent` for a run without a bundle"),
   r("GET", "runs/:id/test-times", "own", "the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total and, when the files were sized, `sizes`: files, tests and time per size (small, medium, large); badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file"),
+  r("GET", "runs/:id/environments", "own", "whether the run's change is in each environment of its repository: the run's commit (the newest `COMMIT:` of push_develop or `MAIN:` of hotfix_done) and per environment `deployed` true, false or null with a fixed reason; the deployed commit is read as for `GET /api/repos/:id/environments` with the run owner's record, and the check is made in the local copy of that record's credential; an empty list when the run's owner has no record of the repository"),
   r("GET", "runs/:id/transcript/:n", "no", "the transcript of a step"),
   r("GET", "next", "no", "what happens next, for all runs"),
   r("GET", "health", "no", "server health, with the package version (`package`)"),
   r("GET", "live", "yes", "liveness check of a container (`scf live` calls it): needs no session, answers only `{\"ok\":true}`; a service token is refused", "none"),
   r("POST", "forgot-password", "yes", "ask for a one-time set-password link by e-mail (`email`): needs no session, answers the same text for every address, sends only to an active local account with a password; 429 after too many tries; 503 with retry-after when too many reset mails are being sent or the server is stopping; 404 when e-mail or the public address is not set up; a service token is refused", "none"),
+  r("POST", "product-signals/:owner/:name", "yes", "a product's signed alert for the repository `owner/name` (#1799): needs no session; JSON with `title` (and optional `text`, `stack`) and the header `X-Signature: sha256=<hex>`, the HMAC-SHA256 of the body with the token the repository's `product_signals` setting names; 200 `{ ok, id, count, created }`; 400 for a body that is not an object with a `title`; 401 for a bad or missing signature or a repository without the setting (one text for all); 413 over 64 KB; 415 not JSON; 429 over 60 calls a minute; 503 when the secret or the data folder cannot be used; 507 when the fault record is full (a new fault is refused, known faults still count); a service token is refused", "none"),
   r("GET", "board", "no", "the board of all work"),
   r("GET", "search", "yes", "find runs, repositories, refinement sessions and flows by text or id (a user: their own and the flows they can start; an admin: all accounts and the board's issues)"),
   r("GET", "since", "no", "what changed since a time"),
@@ -166,7 +175,7 @@ export const RULES: Rule[] = [
   r("GET", "your-turn/detail", "yes", "the questions, plan or split of an item; a user: only an item of a project they own whose watcher does not use the server's own GitHub login (any other item: 404, as for an unknown one)", "list"),
   r("POST", "your-turn/act", "yes", "answer, approve, reject or retry an item, as a comment on the issue (on a local project: on the story, with no GitHub call); retry of a closed issue is 409, as for resume; a user: only on an item of a project they own, not with the server's own GitHub login (any other item: 404), and the answer is that of `your-turn/mine`", "list"),
   r("POST", "your-turn/change", "yes", "the one-off repository change that a question of an item names (`key`, `stamp`, `digest`): without `shown`, the commands, the branch and the files they change in a fresh clone; with the `shown` of that answer, exactly that is committed, pushed (only the develop branch or a feature branch, never forced) and the question is answered. Only the owner of the repository's watcher may do it (an admin gets no exception; for a watcher of config.yaml, an admin); the repository's autonomy level must allow a push; writes an audit line; any other item: 404", "list"),
-  r("GET", "your-turn/mine", "yes", "the items you may answer, approve or retry: `{ items: [{ key, kind, runId?, acts }] }` with opaque keys (a user: only items of projects they own, not with the server's own GitHub login; an admin: all); no repository name and no comment text", "list"),
+  r("GET", "your-turn/mine", "yes", "the items you may answer, approve or retry: `{ items: [{ key, kind, runId?, campaign?, acts }] }` with opaque keys (a user: only items of projects they own, not with the server's own GitHub login, and the campaigns they own that wait for approval, with `campaign` set and no acts; an admin: all); no repository name and no comment text", "list"),
   r("GET", "clarity", "no", "how long items waited for you, and what Your turn missed"),
   r("POST", "password", "yes", "change your own password (the other sessions of the account end)"),
   r("GET", "me/view", "yes", "your view (Simple, Advanced or Admin) and the views your role may choose; without a choice an admin gets Admin and a user Advanced; also the contact text of the Help page (`helpContact`, empty when not set)"),
@@ -175,6 +184,11 @@ export const RULES: Rule[] = [
   r("PUT", "account/metrics-sharing", "yes", "set your own sharing answer (`answer`: `yes` or `no`) and write an audit line; the same answer again changes nothing; refused with 409 while an admin does not allow sharing, and with 403 for a call with `as=`; there is no way to set the answer of another account"),
   r("GET", "account/mail-notifications", "yes", "your own e-mail switches (#1375): `available` (e-mail is set up and your account has a real address), `needs` (mail when a run of yours needs you) and `done` (mail when a run of yours finishes); only your own account, also for an admin; a call with `as=` is refused with 403"),
   r("PUT", "account/mail-notifications", "yes", "set your own e-mail switches (`needs` and/or `done`, true or false); refused with 409 while e-mail is not set up or your account has no real address, and with 403 for a call with `as=`; there is no way to set the switches of another account"),
+  r("GET", "account/second-factor", "yes", "your own second factor (#1704): `available` (false for an account that signs in through the identity provider), `on`, `recoveryLeft` and `required`; never the key; only your own account, also for an admin; a call with `as=` is refused with 403"),
+  r("POST", "account/second-factor", "yes", "start turning on the one-time code of an authenticator app: the answer has the new key (`secret`) and its `uri`, shown once; a new start gives a new key; refused with 409 when it is on already, and with 403 for a call with `as=`"),
+  r("POST", "account/second-factor/confirm", "yes", "finish the set-up with a code (`code`) from the app: the answer has ten recovery codes, shown once; audited; a wrong code or an old set-up is a 400"),
+  r("POST", "account/second-factor/off", "yes", "turn the second factor off with a right code (`code`); audited; a wrong code counts like a wrong password and is a 403; refused with 409 while an admin requires a second factor"),
+  r("POST", "account/second-factor/recovery-codes", "yes", "replace all recovery codes: the answer has ten new codes, shown once; audited; refused with 409 when the second factor is off"),
   r("GET", "account/metrics-sharing/preview", "yes", "what the shared metrics would send and what was sent last: `next` (the day and the report of the next push) and `last` (time, day and the receiver's answer, or null before any send); a user gets a report of their own runs only and no body of the last report, an admin the install's report and the last report; the install id is always zeros; a call with `as=` is refused with 403"),
   r("GET", "credentials", "yes", "your stored credentials"),
   r("POST", "credentials", "yes", "store a credential"),
@@ -183,6 +197,8 @@ export const RULES: Rule[] = [
   r("GET", "users/limits", "no", "the default limits for all accounts and the overrides per account (all three are enforced)"),
   r("PUT", "users/limits", "no", "set or clear the default limits: runs at the same time, runs per day, daily budget in USD (null clears one)"),
   r("POST", "users", "no", "add an account without a password; the answer has its one-time set-password token; optional `view` (`simple`, `advanced`, `admin`, open to the role): a Simple account opens the Get started guide after its first password"),
+  r("PUT", "users/second-factor-required", "no", "require a second factor (`required`: true or false) for every local account that signs in with a password (#1704); audited as a settings change"),
+  r("DELETE", "users/:id/second-factor", "no", "take the second factor of a person away (a lost phone); audited; the sessions stay; 409 when there is none"),
   r("PUT", "users/:id", "no", "change the name, e-mail or role of an account"),
   r("PUT", "users/:id/limits", "no", "set or clear the limits of one account; a cleared one follows the default again"),
   r("POST", "users/:id/block", "no", "block an account, end its sessions and cancel its queued jobs"),
@@ -194,6 +210,11 @@ export const RULES: Rule[] = [
   r("PUT", "users/:id/app-repos", "no", "set the repositories an account may connect through the GitHub App (`owner/name` or `owner/*`); an empty list allows none"),
   r("PUT", "users/:id/ai-account", "no", "choose the shared AI account of one account for its Claude steps (`claude`) and its Codex steps (`codex`); `null` or an empty text means the owner's setup, a field left out stays; audited"),
   r("DELETE", "users/:id", "no", "delete an account with its sessions, repositories, refinement sessions, Ask Foundry conversations and stored credentials"),
+  r("GET", "roles", "no", "the permissions, the built-in roles (`admin`, `user`) and the custom roles with their permissions, and the grants of each account that has any"),
+  r("POST", "roles", "no", "make a custom role (`name`: lowercase letters, digits and dashes, at most 40; `permissions`: a list of permission names, may be empty); `admin` and `user` are built in (409); an existing name answers 409; answers 201; writes the audit line `role-create`"),
+  r("PUT", "roles/:name", "no", "replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change`"),
+  r("DELETE", "roles/:name", "no", "delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete`"),
+  r("PUT", "users/:id/grants", "no", "set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{\"role\":\"reader\",\"workspace\":\"default\"}` or `{\"role\":\"reader\",\"repo\":\"<repository id>\"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change`"),
   r("GET", "service-accounts", "no", "list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token"),
   r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
   r("PUT", "service-accounts/:id", "no", "change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it)"),
@@ -219,6 +240,10 @@ export const RULES: Rule[] = [
   r("GET", "campaigns/:id", "yes", "one campaign with its text; a campaign that is not yours or not in your workspaces answers 404 like an unknown one (an admin: any campaign)", "list"),
   r("PATCH", "campaigns/:id", "yes", "change the `title`, `text` and/or repositories (`repos` or `search`) of a draft campaign; repositories are checked against the owner's repositories and workspaces; 409 when it is no longer a draft; 404 as for reading it", "list"),
   r("DELETE", "campaigns/:id", "yes", "delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it", "list"),
+  r("POST", "campaigns/:id/start", "yes", "start a draft campaign as a dry run: it becomes `dry_run` and one story is filed in each of its first `dryRun` repositories (1 to 5, default 2), with the owner's GitHub sign-in; a repository with no enabled issues watcher is `not_watched`, a failure marks only that repository `failed`; 409 when it is not a draft; 404 as for reading it", "list"),
+  r("POST", "campaigns/:id/approve", "yes", "approve a campaign whose dry run ended (or raise the cap of one that runs or reached it): `parallel` (a whole number 1 to 20, default 3, or the saved one) stories open at once and `capUsd` (above 0, at most 1,000,000, required); it becomes `running`, with `approvedBy` and `approvedAt`, and a sweep files the rest; any other field or value answers 400; 409 when it is a draft, in its dry run or finished; 404 as for reading it", "list"),
+  r("GET", "product-faults", "yes", "the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, the investigation `verdict` (`bug`, `one-off` or `person`), `forPerson`, the bug `story` made for it and the `problem` that kept one from being made, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo`", "list"),
+  r("GET", "product-faults/:id", "yes", "one fault a product reported, with its redacted text and the investigation; an admin: any; a user: only a repository they own in their workspaces, else 404 (also for an unknown or malformed id)", "list"),
   r("GET", "repos/:id/epics/:issue", "yes", "one epic of your repository: its stories in build order, chains and critical path, the series per day, the pace, the median story time and the forecast per day (an admin: any repository)"),
   r("POST", "repos/:id/safe-points/restore", "yes", "Restore a safe point of your repository (an admin: any repository): { commit, dryRun: true } answers the titles of the changes that would be taken back, what a restore does not undo and a single-use confirmation valid for 10 minutes, and changes nothing; { commit, confirm } opens one normal change (an issue with the build label, made with the owner's own GitHub sign-in) that takes the code back to that commit with new revert commits, with tests and review; nothing is pushed directly; 409 when the confirmation is used up or does not fit, the shown points changed, the commit is not a safe point or the project has no enabled issues watcher; writes one audit line"),
   r("GET", "repos/:id/ci", "yes", "the GitHub CI of your repository as the Foundry last read it: each watched branch with its red workflows, their bug story and when CI was last read; from the stored state, no call to GitHub (an admin: any repository); `botPrs` gives the bot pull request setting, the number of open ones and the last 10 closed by the Foundry"),
@@ -226,13 +251,15 @@ export const RULES: Rule[] = [
   r("PUT", "repos/:id/run-image", "yes", "name the own run image of your repository (an admin: any repository): { image: \"name@sha256:…\" } or null for the Foundry's image; only a digest is accepted; runs use it only with containers.runs on and after an administrator adds it to containers.allowed_images; writes an audit line"),
   r("GET", "repos/:id/safe-points", "yes","the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository)"),
   r("POST", "repos/:id/preview", "yes", "start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202"),
-  r("GET", "repos/:id/preview", "yes", "the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository)"),
+  r("GET", "repos/:id/environments", "yes", "the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told"),
+  r("GET", "repos/:id/preview", "yes","the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository)"),
   r("DELETE", "repos/:id/preview", "yes", "stop the preview of your repository and remove its folder"),
   r("DELETE", "repos/:id", "yes", "remove your repository and its stored token or key"),
   r("DELETE", "repos/:owner/:name", "yes", "remove a GitHub repository by name (old form)"),
   r("GET", "admin/repos", "no", "the repositories of all accounts, with their settings and autonomy level"),
   r("PUT", "admin/repos/:id/settings", "no", "set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work"),
   r("PUT", "admin/repos/:id/run-docker", "no", "allow or forbid Docker for tests in the run containers of one repository (`{ on: boolean }`); on, its run containers get a rootless Docker of their own with a loosened sandbox; the host's Docker is never shared; writes an audit line"),
+  r("PUT", "admin/repos/:id/environments", "no", "set the environments of a repository (`{ environments: [...] }`, or YAML or JSON text of the list; `null`, `[]` or empty text clears it): at most 10, each with `name` and `github_environment`, optional `production` (one at most), `workflow`, `watch_minutes` and `smoke`; covers every record of the same GitHub repository; a bad list gets 400 starting with the field path; writes an audit line"),
   r("PUT", "admin/repos/:id/controller", "no", "turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line"),
   r("GET", "admin/repos/:id/budget","no", "the daily spending cap of a repository, the Simple default, the cap in effect and today's spend"),
   r("PUT", "admin/repos/:id/budget", "no", "set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line"),
@@ -361,7 +388,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  * and the own-account routes (`account`: the sharing answer of a person, #887; a service account has none).
  */
 export const NEVER_GRANTED: readonly string[] = [
-  "credentials", "admin/credentials", "admin/ai-accounts", "users", "service-accounts", "admin/view-as", "password", "account",
+  "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
   "autonomy", "self-update", "plugins", "connectors", "audit/export", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/controller-suggestions",
 ];
@@ -420,7 +447,8 @@ export function findRule(method: string, seg: string[]): Rule | undefined {
 /**
  * Throws 403 when the user may not make the call, and 404 for a run that is not theirs. An admin always passes. Ownership is read from the run (or its
  * queue entry), never from the request. Then the rule's scope is checked (see workspace-scope.ts): an object of the user's that is outside their
- * workspaces answers 404, the same as an unknown one.
+ * workspaces answers 404, the same as an unknown one. Last, the roles granted to the account for the workspace or repository of the
+ * call are checked (role-check.ts, #1702); they can only take a right away, never give one.
  */
 export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]): void {
   if (user.kind === "service") {
@@ -433,6 +461,7 @@ export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]
   // The same answer as for a run that does not exist: a guessed id tells nothing.
   if (rule.user === "own" && ctx.scheduler.ownerOf(seg[1] ?? "") !== user.id) throw new HttpError(404, "run not found");
   checkScope(ctx, user, rule.scope, seg);
+  checkGrants(ctx, user, rule, seg);
 }
 
 /**
@@ -498,6 +527,17 @@ export function checkReleaseRef(flow: Flow, given: Record<string, string>, runVa
     throw new HttpError(403, `you can build only the default branch of ${repo} ("${defaultBranch}"), not "${ref}"; only an admin can build another ref`);
   }
   return { ...runVars, ref };
+}
+
+/** The table of named permissions for the guide, in Markdown: what each allows, the built-in roles that hold it, and the calls that need it. */
+export function permissionNamesTable(): string {
+  const keys = (p: Permission) => RULES.filter((rule) => rule.permission === p).map((rule) => `\`${ruleKey(rule)}\``);
+  const has = (role: "admin" | "user", p: Permission) => (BUILT_IN_ROLES[role].includes(p) ? "yes" : "no");
+  return [
+    "| Permission | What it allows | Admin | User | Number of calls |",
+    "|---|---|---|---|---|",
+    ...PERMISSIONS.map((p) => `| \`${p}\` | ${PERMISSION_NOTES[p]} | ${has("admin", p)} | ${has("user", p)} | ${keys(p).length} |`),
+  ].join("\n");
 }
 
 /** The table for the guide, in Markdown. */

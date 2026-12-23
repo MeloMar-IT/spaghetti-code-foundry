@@ -28,7 +28,7 @@ import { delimiter, dirname, isAbsolute, join, sep } from "node:path";
 import { CONTEXT_ATTEMPT_FILE, CONTEXT_BUNDLE_FILE, CONTEXT_SOURCES_DIR } from "../context/version.js";
 import { EVIDENCE_DIFF_FILE, EVIDENCE_EVENTS_FILE, EVIDENCE_INCOMPLETE_FILE, EVIDENCE_MANIFEST_FILE } from "../evidence/version.js";
 import { REFERENCE_DIR } from "../engine/state.js";
-import { DELIVERY_KEYS_DIR, installDir, RUN_DELIVERY_DIR, type SandboxPaths } from "../engine/os-sandbox.js";
+import { DELIVERY_KEYS_DIR, installDir, RUN_DELIVERY_DIR, RUN_PROVENANCE_DIR, type SandboxPaths } from "../engine/os-sandbox.js";
 import type { Platform } from "./index.js";
 import { NET_DIR, seccompFilter } from "./linux-net.js";
 
@@ -279,7 +279,7 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
     join(runDir, "run.json"), join(runDir, "live.log"), join(runDir, "logs"), join(runDir, "skill-lock.json"),
     join(runDir, EVIDENCE_EVENTS_FILE), join(runDir, EVIDENCE_MANIFEST_FILE), join(runDir, EVIDENCE_DIFF_FILE), join(runDir, EVIDENCE_INCOMPLETE_FILE),
     join(runDir, CONTEXT_BUNDLE_FILE), join(runDir, CONTEXT_ATTEMPT_FILE), join(runDir, CONTEXT_SOURCES_DIR),
-    join(runDir, RUN_DELIVERY_DIR), join(runDir, REFERENCE_DIR), join(runDir, "step-pids"), join(lockDir, ".running"),
+    join(runDir, RUN_DELIVERY_DIR), join(runDir, RUN_PROVENANCE_DIR), join(runDir, REFERENCE_DIR), join(runDir, "step-pids"), join(lockDir, ".running"),
   ];
 
   const mounts: Mount[] = [];
@@ -318,6 +318,16 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
     mounts.push(fs.isDir(p) ? { flag: "--tmpfs", dest: p } : { flag: "--ro-bind", src: "/dev/null", dest: p });
   };
   for (const p of new Set(hidden)) hide(p);
+  // a credentialed connector (#1741): the other steps' config folders are hidden, this step's own stays (read-only)
+  if (paths.connectorFolder) {
+    const all = namedReal(paths.connectorFolder.all, real);
+    // hidden even when it does not exist yet: a sibling step may make it after this profile is built
+    if ([...roots].some((r) => within(all, r))) {
+      mounts.push({ flag: "--tmpfs", dest: all });
+      const own = paths.connectorFolder.own ? namedReal(paths.connectorFolder.own, real) : undefined;
+      if (own && fs.exists(own)) mounts.push({ flag: "--ro-bind", src: own, dest: own });
+    }
+  }
   // the run folder's files that exist only in a read-only workspace are covered by the read-only run folder itself
 
   const out = [...BASE_FLAGS];
@@ -342,6 +352,15 @@ export function linuxProfile(paths: SandboxPaths, real: Real = realpathSync, fs:
       }
     } catch {
       /* the mount is optional; the step then cannot write learnings */
+    }
+  }
+  // The connectors folder (#1741) is hidden by a tmpfs on it, which bwrap cannot make on a read-only run folder when the folder
+  // is missing: the server makes it before the step starts, as it makes the learnings file.
+  if (fs === realFs && paths.connectorFolder) {
+    try {
+      mkdirSync(namedReal(paths.connectorFolder.all, real), { recursive: true, mode: 0o700 });
+    } catch {
+      /* the mount then fails with bwrap's own message */
     }
   }
   const bridge = paths.network?.bridge;

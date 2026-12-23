@@ -224,6 +224,7 @@ const GLOSSARY: Record<NextKind, Words> = {
   },
   import_paused: { status: "waiting for you — confirm the import", help: "A bundle of another computer was imported. Watchers, schedules and queued runs wait until an administrator confirms, so that two Foundries never work on the same repositories." },
   install_retired: { status: "retired — the work moved to another computer", help: "This install was retired: watchers, schedules, queued runs and helpers do not run and the data is read-only. An administrator can make it active again." },
+  campaign: { status: "waiting for you — a campaign", help: "A campaign waits for you: its dry run is finished, or it reached its spending cap. Approve it or raise its cap, and it files the next stories by itself." },
   other_install: { status: "waiting for you — another Foundry is at work", help: "A recent status comment on a watched repository was written by another install. The watchers wait until an administrator has stopped one of the two, so that two Foundries never work on the same repositories." },
   home_changed: { status: "waiting for you — tests changed this computer", help: "Tests of this repository changed the home folder or the Keychain in three runs in a row. Make the tests use a temporary home folder and a fake Keychain; a run that changes nothing removes the item." },
   watcher_stale: { status: "watcher silent", help: "The watcher has not finished a check for a long time, so its issues do not move. Press Check now on the Watchers page." },

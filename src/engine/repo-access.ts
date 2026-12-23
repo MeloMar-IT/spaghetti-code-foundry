@@ -183,6 +183,14 @@ export async function appTokenAccess(access: Extract<RepoAccess, { kind: "app" }
 
 export const signInDir = (runDir: string): string => join(runDir, "sign-in");
 
+/** The folder of the signing key of a step that signs (#1819), inside the sign-in folder. */
+export const signDir = (runDir: string): string => join(signInDir(runDir), "sign");
+
+/** The holder note: which process made the sign-in folder, so the start-up sweep leaves a folder of a live server alone. */
+export function writeHolderNote(dir: string): void {
+  writeFileSync(join(dir, "holder"), `${process.pid}\n${processStart(process.pid)}\n`, { mode: 0o600 });
+}
+
 /** When a process started, as `ps` prints it ("" when that cannot be told). */
 export function processStart(pid: number): string {
   try {
@@ -193,6 +201,21 @@ export function processStart(pid: number): string {
 }
 
 const rmTree = (path: string): void => rmSync(path, { recursive: true, force: true });
+
+/**
+ * Removes `sign-in/sign/key` (#1819) first. A `sign` link is only unlinked: what it points to stays. Call it only when `sign-in`
+ * itself is a real folder (a path through a link would reach outside the run folder). Never throws.
+ */
+export function removeSignKey(runDir: string, rm: (path: string) => void = rmTree): void {
+  const sign = signDir(runDir);
+  try {
+    const st = lstatSync(sign);
+    if (st.isSymbolicLink()) unlinkSync(sign);
+    else if (st.isDirectory()) rm(join(sign, "key"));
+  } catch {
+    // nothing there, or it cannot be removed now: the folder removal that follows decides
+  }
+}
 
 /**
  * Removes the sign-in folder of a run. A link is removed as a link (what it points to stays). The key goes first; when the
@@ -211,6 +234,7 @@ export function removeSignInDir(runDir: string, rm: (path: string) => void = rmT
       throw e;
     }
     const attempt = () => {
+      removeSignKey(runDir, rm);
       try {
         rm(join(dir, "key"));
       } catch {
@@ -243,7 +267,7 @@ export function prepareKeyStep(access: Extract<RepoAccess, { kind: "key" }>, run
   mkdirSync(dir, { mode: 0o700 });
   chmodSync(dir, 0o700);
   const ssh = sshKeyEnv(dir, access.key);
-  writeFileSync(join(dir, "holder"), `${process.pid}\n${processStart(process.pid)}\n`, { mode: 0o600 });
+  writeHolderNote(dir);
   const bin = join(dir, "bin");
   mkdirSync(bin, { mode: 0o700 });
   const marker = join(dir, "gh-called");

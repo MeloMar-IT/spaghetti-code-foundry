@@ -7,6 +7,12 @@ import { GITHUB_HOSTS, PACKAGE_HOSTS, hostsOf, modelHosts } from "../engine/egre
 import { loadFlow } from "../flow/load.js";
 import type { Flow } from "../flow/schema.js";
 import { inheritedEnv } from "../steps/process.js";
+import type { Connector } from "../connectors/schema.js";
+import { declaredToolProfile } from "../tool-profile/session.js";
+import type { ToolProfile } from "../tool-profile/schema.js";
+import { checkedConnectorIds } from "../workspaces/list.js";
+import { workspaceConnectors } from "../workspaces/index.js";
+import { withConnectorHosts, flowConnectors, type ConnectorListing } from "./connector-hosts.js";
 import { flowAgentTargets } from "./credentials.js";
 import { MAX_EGRESS_HOSTS, isEgressHost } from "./requests.js";
 
@@ -30,9 +36,13 @@ export interface HostsDeps {
   env?: NodeJS.ProcessEnv;
   load?: typeof loadFlow;
   readAccount?: Parameters<typeof aiAccountSignIn>[2];
+  /** The watcher's connector list as saved in run.json (untrusted: checked here). */
+  watcherConnectors?: unknown;
+  /** The declared tool profile saved with the run (`null`: it could not be read). */
+  toolProfile?: unknown;
 }
 
-export function runEgressHosts(d: HostsDeps): { hosts: string[]; lines: string[] } {
+export function runEgressHosts(d: HostsDeps): { hosts: string[]; lines: string[]; connectors: ConnectorListing } {
   const lines: string[] = [];
   const raw: string[] = [...GITHUB_HOSTS, ...PACKAGE_HOSTS];
   const own = d.workspace ? hostsOf(d.workspace) : []; // added last: when the list is cut, the model hosts stay
@@ -87,7 +97,39 @@ export function runEgressHosts(d: HostsDeps): { hosts: string[]; lines: string[]
     hosts.push(h);
   }
   if (cut) lines.push(`network: more than ${MAX_EGRESS_HOSTS} hosts; the rest were left out`);
+  // the hosts of the connectors the run's steps are granted (#1743), after everything else so they never push out another host
+  const wanted = d.config.connectors.length > 0 ? connectorsOf(d) : [];
+  const c = withConnectorHosts(hosts, wanted);
+  if (wanted.length > 0) {
+    lines.push(`network: connector hosts: ${c.added.length ? c.added.join(", ") : "none"}`);
+    for (const g of c.gaps) lines.push(`network: connector ${g.id} cannot be reached from the run container: ${g.why}`);
+  }
   const models = [...new Set(modelList.map((h) => h.toLowerCase()))];
-  lines.push(`network: ${hosts.length} hosts through the run's proxy: ${models.length ? models.join(", ") : "no model host"}`);
-  return { hosts, lines };
+  lines.push(`network: ${c.hosts.length} hosts through the run's proxy: ${models.length ? models.join(", ") : "no model host"}`);
+  return { hosts: c.hosts, lines, connectors: { listed: c.listed, gaps: c.gaps } };
+}
+
+/** The connectors the flow's steps are granted. A declared profile that cannot be read grants nothing. Never throws. */
+function connectorsOf(d: HostsDeps): Connector[] {
+  try {
+    let profile: ToolProfile | null | undefined;
+    if (d.toolProfile === undefined) profile = undefined;
+    else {
+      try {
+        profile = declaredToolProfile(d.toolProfile);
+      } catch {
+        profile = null;
+      }
+    }
+    return flowConnectors(d.flow, {
+      approved: d.config.connectors,
+      allowed: workspaceConnectors(d.workspace, d.config),
+      watcherAllowed: checkedConnectorIds(d.watcherConnectors) ?? [],
+      profile,
+      repo: d.repo,
+      load: d.load ?? loadFlow,
+    });
+  } catch {
+    return [];
+  }
 }

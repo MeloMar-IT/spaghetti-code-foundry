@@ -320,7 +320,16 @@ export function createRunHeader({ admin = false, onAction = null, actions = null
 
   function adminActions(s) {
     const nodes = actions ? actions(s) : [];
-    const kinds = nodes.map((n) => KINDS[n.getAttribute("data-focus")]).filter(Boolean);
+    // Four-eyes (#1703): the server says why this account may not approve; the button is greyed out and says why.
+    const refused = s?.approveRefused;
+    if (refused) {
+      for (const n of nodes) {
+        if (n.getAttribute("data-focus") !== "act-approve") continue;
+        n.setAttribute("disabled", "");
+        n.setAttribute("title", refused);
+      }
+    }
+    const kinds = nodes.map((n) => KINDS[n.getAttribute("data-focus")]).filter((k) => k && !(refused && k === "approve"));
     const main = mainAction(kinds);
     const list = nodes.map((n) => {
       const key = n.getAttribute("data-focus");
@@ -336,13 +345,16 @@ export function createRunHeader({ admin = false, onAction = null, actions = null
   function userActions(s, job) {
     if (!onAction) return [];
     const kinds = s ? runActions(s, job !== null) : ["cancel"];
-    const main = s && answerable(s, job) ? null : mainAction(kinds);
+    // Four-eyes (#1703): an approval this account may not give is greyed out, never the main button.
+    const refused = s?.approveRefused ?? "";
+    const main = s && answerable(s, job) ? null : mainAction(refused ? kinds.filter((k) => k !== "approve") : kinds);
     return mainFirst(kinds.map((kind) => {
-      const title = kind === "retry" ? (s?.state?.next ? `Continue at step "${s.state.next}"` : "Continue at the step where it stopped") : "";
+      const off = kind === "approve" && refused !== "";
+      const title = off ? refused : kind === "retry" ? (s?.state?.next ? `Continue at step "${s.state.next}"` : "Continue at the step where it stopped") : "";
       const label = kind === "approve" && s ? approveLabel(s) : TEXT[kind];
       return {
-        key: `act-${kind}`, user: true, cls: kind === main ? "primary" : BASE[kind], sig: `${kind}|${title}|${label}`,
-        node: () => h("button", { type: "button", "data-focus": `act-${kind}`, title: title || null, onClick: () => onAction(kind) }, label),
+        key: `act-${kind}`, user: true, cls: kind === main ? "primary" : BASE[kind], sig: `${kind}|${title}|${label}|${off}`,
+        node: () => h("button", { type: "button", "data-focus": `act-${kind}`, title: title || null, disabled: off || null, onClick: () => onAction(kind) }, label),
       };
     }));
   }
@@ -352,14 +364,15 @@ export function createRunHeader({ admin = false, onAction = null, actions = null
     const step = s?.flowDef?.steps?.find((st) => st.id === s.state?.next);
     const now = nowText(s, job);
     setText(nowLine, now);
-    const key = JSON.stringify([s?.status, next, admin ? s?.reason : null, job?.ahead ?? 0, s?.state?.next, step, s?.flowDef?.publish]);
+    const key = JSON.stringify([s?.status, next, admin ? s?.reason : null, job?.ahead ?? 0, s?.state?.next, step, s?.flowDef?.publish, s?.approveRefused ?? ""]);
     if (key === belowKey) return;
     belowKey = key;
     const idx = s ? failedStepIndex(s) : -1;
     const card = s?.status === "failed" && s.next?.failure
       ? failureCard({ next: s.next, reason: admin ? s.reason : undefined }, idx >= 0 && onFailedStep ? { onStep: () => onFailedStep(idx) } : {})
       : next ? nextBlock(next) : null;
-    const nodes = [card, s ? retiredLine(s) : null, job?.ahead > 0 ? h("p", { class: "muted" }, aheadText(job.ahead)) : null];
+    const refusedLine = s?.approveRefused ? h("p", { class: "muted", "data-part": "approve-refused" }, s.approveRefused) : null;
+    const nodes = [card, refusedLine, s ? retiredLine(s) : null, job?.ahead > 0 ? h("p", { class: "muted" }, aheadText(job.ahead)) : null];
     mount(belowBody, ...nodes);
   }
 

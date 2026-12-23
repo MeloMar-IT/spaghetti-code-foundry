@@ -41,6 +41,13 @@ export const QUESTIONS = {
 
 export const API_KEY_NOTE = "An API key is not entered on this page. The Credentials page lists the credentials the Foundry has stored.";
 export const ASK_ADMIN = "Claude and Codex are set up on the computer that the Foundry lives on. Ask the person who looks after it (an admin) to open this page.";
+// GitHub Copilot is only named, never an answer (#1696): the Simple view cannot say "token" or "Models", so it has its own words.
+export const COPILOT_NOTE = "GitHub Copilot is another option. An admin installs it on the computer the Foundry lives on and stores its token on the Models page. The questions here set up Claude Code and Codex only.";
+export const COPILOT_NOTE_SIMPLE = "GitHub Copilot is another option. An admin installs it on the computer the Foundry lives on and saves its GitHub key in the Admin view. The questions here set up Claude Code and Codex only.";
+/** The note under the first question: `{ text, link }`. Only the Advanced view has a link (to the Models page). */
+export function copilotNote(simple = false) {
+  return simple ? { text: COPILOT_NOTE_SIMPLE, link: null } : { text: COPILOT_NOTE, link: { label: "Open the Models page" } };
+}
 export const CONFLICT = "The settings were changed meanwhile. Here are the answers as they are now. Check them, then change what you still want.";
 
 const KEPT_WORDS = {

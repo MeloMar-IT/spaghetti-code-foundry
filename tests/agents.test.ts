@@ -111,6 +111,12 @@ describe("session shell note", () => {
     expect(sessionShellNote(readOnly, {}, ["Bash(git diff*)"], { sandboxed: false })).toContain("`git diff*`");
   });
 
+  it("names the commands refused earlier in the run, but not in the sandbox", () => {
+    expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: false, refusedBefore: ["rm -rf old"] })).toContain("`rm -rf old`");
+    expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: true, refusedBefore: ["rm -rf old"] })).toBeUndefined();
+    expect(sessionShellNote(readOnly, {}, ["Read"], { sandboxed: false, refusedBefore: ["rm -rf old"] })).not.toContain("Earlier in this run");
+  });
+
   it("lists nothing in Claude's sandbox or when Bash is not one of the tools", () => {
     expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: true })).toBeUndefined();
     expect(sessionShellNote(writing, {}, ["Bash(npm *)"], { sandboxed: false, tools: ["Read"] })).toBeUndefined();

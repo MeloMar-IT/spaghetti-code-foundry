@@ -10,6 +10,7 @@ import { runFlow, resumeRun } from "../src/engine/runner.js";
 import { markRunInterrupted, markRunning, restartInterrupted, RESTART_INTERRUPTED, saveResumedRun, sweepRunning, sweepStaleRunning, unmarkRunning, withRunStateLock } from "../src/engine/running.js";
 import type { RunSummary } from "../src/engine/state.js";
 import { parseFlow } from "../src/flow/load.js";
+import { firstOwnFix } from "../src/monitor/develop-red-tests.js";
 import { lockWaitForRecord } from "../src/steps/slot-waits.js";
 import { claudeBin } from "./helpers/fake-github.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
@@ -84,6 +85,23 @@ describe("markRunInterrupted", () => {
     expect(statSync(join(dir(), "run.json")).mtimeMs).toBe(old.getTime());
     expect(readFileSync(join(dir(), "live.log"), "utf8")).toContain("interrupted: its process was gone");
     expect(readdirSync(dir()).sort()).toEqual(["live.log", "run.json"]);
+  });
+
+  it("keeps a first-fix red of the develop-red check held back through the interruption, until the resume (real recovery)", () => {
+    const HOUR = 3_600_000;
+    const now = Date.now();
+    const redAt = new Date(now - 20 * HOUR).toISOString();
+    const history = [{ id: "test_develop", ok: false, startedAt: redAt, durationMs: 1000 }, { id: "red_develop", ok: true, output: "gave up develop\nfix attempt 1 of 2, on feature/6-x\n" }];
+    const flowDef = { defaults: { timeout_sec: 600 }, steps: [] };
+    const held = () => firstOwnFix(read(), 0, Date.parse(redAt) + 1000, now);
+    make({ flowDef, history });
+    expect(held()).toBe(true); // running: the current step has just started
+    expect(markRunInterrupted(dir())).toBe(true);
+    expect(read()).not.toHaveProperty("stepStartedAt"); // recovery removes it
+    expect(held()).toBe(true); // interrupted, before the resume: counted from the last write of the run
+    // a run that was interrupted long ago and never resumed is counted again
+    writeFileSync(join(dir(), "run.json"), JSON.stringify({ ...read(), finishedAt: new Date(now - 30 * HOUR).toISOString() }));
+    expect(held()).toBe(false);
   });
 
   it("leaves the run of another live process alone, but not one from before the last boot", () => {

@@ -134,6 +134,7 @@ Usage:
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
+  scf credential connector-set <name> | connector-list | connector-remove <name>   The secrets of approved connectors
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
   scf auth set-copilot-token | clear-copilot-token   Keep the GitHub Copilot token in the secret store (the set command takes no option)
   scf monitor off|on|status|steps|changes [days]  Stop or allow the monitor's bug stories; print the state; step measures; setting outcomes
@@ -730,7 +731,7 @@ async function main(argv: string[]): Promise<number> {
         warmUp.ready();
         const go = await warmUp.go();
         if (!go) {
-          started.close(); // the channel closed first: nothing was written
+          void started.close(); // the channel closed first: nothing was written
           return 0;
         }
         url = await started.begin!(go.port, pinSkills);
@@ -1013,6 +1014,11 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "credential": {
+      if (positionals[1]?.startsWith("connector-")) {
+        const { connectorCredentialCommand } = await import("./connectors/credentials.js");
+        const { terminalIo } = await import("./auth/cli.js");
+        return connectorCredentialCommand(positionals.slice(1), terminalIo());
+      }
       const { credentialCommand } = await import("./credentials/cli.js");
       return credentialCommand(positionals.slice(1), (line) => void process.stdout.write(line + "\n"));
     }

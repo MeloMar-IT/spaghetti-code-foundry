@@ -27,6 +27,25 @@ import {
   writeSonarHoldPendingLocked,
   writeSonarOffLocked,
 } from "./sonar-switch.js";
+import {
+  type PendingSigning,
+  type SigningMap,
+  type SigningOutcome,
+  type SigningSettled,
+  clearSigningPendingLocked,
+  hasSigning,
+  readSigning,
+  readSigningPending,
+  sameSigning,
+  setAsideSigningPendingLocked,
+  settlePendingSigning,
+  signingOf,
+  signingPath,
+  signingPendingPath,
+  withoutSigning,
+  writeSigningLocked,
+  writeSigningPendingLocked,
+} from "./signing-settings.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
 import { type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
@@ -174,7 +193,7 @@ function stampOf(path: string): string {
 }
 
 /** How the files the read uses look now. */
-const stampOfFiles = (): string => [reposPath(), sonarHoldPath(), sonarHoldPendingPath(), sonarOffPath()].map(stampOf).join("|");
+const stampOfFiles = (): string => [reposPath(), sonarHoldPath(), sonarHoldPendingPath(), sonarOffPath(), signingPath(), signingPendingPath()].map(stampOf).join("|");
 
 const READ_TRIES = 3;
 
@@ -199,15 +218,17 @@ function stableRead(): RepoFile | undefined {
 function read(): RepoFile {
   if (authLockHeld()) {
     tryRecoverHoldLocked();
+    tryRecoverSigningLocked();
     return readFiles();
   }
-  if (!existsSync(sonarHoldPendingPath())) {
+  if (!existsSync(sonarHoldPendingPath()) && !existsSync(signingPendingPath())) {
     const stable = stableRead();
     if (stable) return stable;
   }
   try {
     return withAuthLock(() => {
       tryRecoverHoldLocked();
+      tryRecoverSigningLocked();
       return readFiles();
     });
   } catch (e) {
@@ -223,19 +244,52 @@ function read(): RepoFile {
 function readFiles(): RepoFile {
   const file = readStored();
   const off = readSonarOff();
-  const hold = holdIds();
-  if (!off.size && !hold.size) return file;
+  const signing = signingNow();
+  const hold = holdIds(signing.hold);
+  // signing fields in `repos.json` are never read: only `repo-signing.json` decides (a hand edit cannot change it)
+  const inline = file.repos.some((r) => hasSigning(r.settings));
+  const entries = Object.keys(signing.map).length > 0;
+  if (!off.size && !hold.size && !entries && !inline) return file;
   return {
     ...file,
     repos: file.repos.map((r) => {
-      if (!off.has(r.id) && !hold.has(r.id)) return r;
-      return { ...r, settings: { ...r.settings, ...(off.has(r.id) ? { sonar: "off" as const } : {}), ...(hold.has(r.id) ? { sonar_draft: "on" as const } : {}) } };
+      const entry = signing.map[r.id];
+      if (!inline && !off.has(r.id) && !hold.has(r.id) && !entry) return r;
+      const settings = {
+        ...withoutSigning(r.settings),
+        ...(off.has(r.id) ? { sonar: "off" as const } : {}),
+        ...(hold.has(r.id) ? { sonar_draft: "on" as const } : {}),
+        ...(entry?.signing_key !== undefined ? { signing_key: entry.signing_key } : {}),
+        ...(entry?.require_signed === true ? { require_signed: true as const } : {}),
+        ...(entry?.signers?.length ? { signers: [...entry.signers] } : {}),
+      };
+      if (Object.keys(settings).length) return { ...r, settings };
+      const { settings: _gone, ...rest } = r;
+      return rest;
     }),
   };
 }
 
+/**
+ * The signing settings: the file, and what an unfinished change of it means (without writing). A broken file is an error;
+ * a broken record is ignored here (the recovery sets it aside).
+ */
+function signingNow(): { map: SigningMap; hold?: Set<string> } {
+  const now = readSigning();
+  let pending: PendingSigning | undefined;
+  try {
+    pending = readSigningPending();
+  } catch {
+    console.error("signing: repo-signing.pending.json unreadable — ignored");
+  }
+  if (!pending) return { map: now };
+  const { map, hold } = settlePendingSigning(pending, now, reposNow());
+  return { map, ...(hold ? { hold } : {}) };
+}
+
 /** The hold switches. An unreadable file counts as "all off": the hold is advisory and must not break the repository pages. */
-function holdIds(): Set<string> {
+function holdIds(fromSigning?: Set<string>): Set<string> {
+  if (fromSigning) return fromSigning;
   const now = tryReadSonarHold();
   if (!now) console.error("sonar: sonar-hold.json unreadable — every hold switch counts as off");
   let pending: PendingHold | undefined;
@@ -306,23 +360,76 @@ export function recoverSonarHold(): HoldRecovery {
   return withAuthLock(recoverHoldLocked);
 }
 
-/** Before an export or a backup of the data folder `home`, so the copy holds no half change. A failure does not stop it. */
-export function settleSonarHoldForCopy(home: string): void {
+export type SigningRecovery = "none" | SigningOutcome;
+
+/**
+ * Finishes or undoes what a stopped save left of the signing settings (#1818). Safe to repeat: the record goes only after
+ * the files are written. A record that the files do not explain is set aside, and the stricter state is written first, so
+ * a half applied "off" is never kept.
+ */
+function recoverSigningLocked(): SigningRecovery {
+  if (!existsSync(signingPendingPath())) return "none";
+  let pending: PendingSigning | undefined;
   try {
-    if (existsSync(sonarHoldPendingPath()) && realpathSync(home) === realpathSync(dataHome())) recoverSonarHold();
+    pending = readSigningPending();
   } catch (e) {
-    // the record is copied too
-    console.error(`sonar: the unfinished change of the release hold could not be put right before the copy (${causeOf(e)})`);
+    if (!(e instanceof StoreError) || e.kind === "unreadable") throw e;
+    const kept = setAsideSigningPendingLocked();
+    console.error(`signing: repo-signing.pending.json was broken and is kept as ${kept}`);
+    return "left";
+  }
+  if (!pending) return "none";
+  const settled: SigningSettled = settlePendingSigning(pending, readSigning(), reposNow());
+  if (settled.outcome === "waiting") return settled.outcome;
+  writeSigningLocked(settled.map);
+  if (settled.outcome === "left") {
+    const kept = setAsideSigningPendingLocked();
+    console.error(`signing: an unfinished change of the signing settings does not match the files; the stricter state is kept, see ${kept}`);
+    return settled.outcome;
+  }
+  if (settled.hold) writeSonarHoldLocked(settled.hold);
+  clearSigningPendingLocked();
+  return settled.outcome;
+}
+
+/** For a read: a recovery that cannot be written now is tried again later, and the read applies its outcome itself. */
+function tryRecoverSigningLocked(): void {
+  try {
+    recoverSigningLocked();
+  } catch (e) {
+    console.error(`signing: the unfinished change of the signing settings could not be put right yet (${causeOf(e)})`);
   }
 }
 
-/** The record as `repos.json` holds it: without the hold switch, which an older version does not know. */
-function withoutHold(r: RepoRecord): RepoRecord {
-  if (r.settings?.sonar_draft === undefined) return r;
-  const { sonar_draft: _hold, ...rest } = r.settings;
+/** Settles a left-over change of the signing settings. Takes the auth lock only when there is one. Throws a StoreError. */
+export function recoverRepoSigning(): SigningRecovery {
+  if (!existsSync(signingPendingPath())) return "none";
+  return withAuthLock(recoverSigningLocked);
+}
+
+/** Before an export or a backup of the data folder `home`, so the copy holds no half change. A failure does not stop it. */
+export function settleSonarHoldForCopy(home: string): void {
+  try {
+    if ((existsSync(sonarHoldPendingPath()) || existsSync(signingPendingPath())) && realpathSync(home) === realpathSync(dataHome())) {
+      withAuthLock(() => {
+        recoverHoldLocked();
+        recoverSigningLocked();
+      });
+    }
+  } catch (e) {
+    // the record is copied too
+    console.error(`sonar: the unfinished change of the release hold or the signing settings could not be put right before the copy (${causeOf(e)})`);
+  }
+}
+
+/** The record as `repos.json` holds it: without the hold switch and the signing settings, which an older version does not know. */
+function storedRecord(r: RepoRecord): RepoRecord {
+  if (r.settings === undefined || (r.settings.sonar_draft === undefined && !hasSigning(r.settings))) return r;
+  const { sonar_draft: _hold, ...kept } = r.settings;
+  const rest = withoutSigning(kept);
   const { settings: _settings, ...record } = r;
   // the stored settings are never empty
-  return Object.keys(rest).length ? { ...record, settings: rest } : record;
+  return rest ? { ...record, settings: rest } : record;
 }
 
 /** Reads `repos.json`. Version 1 (a list of names per account) becomes records with the method "none". */
@@ -362,6 +469,11 @@ export const ReposFileV1Schema = FileV1;
  */
 function save(repos: RepoRecord[]): void {
   recoverHoldLocked();
+  recoverSigningLocked();
+  // a broken signing file stops the save before any write
+  const signingBefore = readSigning();
+  const signingAfter = signingOf(repos);
+  const signingChanged = !sameSigning(signingBefore, signingAfter);
   const off = repos.filter((r) => r.settings?.sonar === "off").map((r) => r.id);
   const before = readSonarOff();
   writeSonarOffLocked([...before, ...off]);
@@ -369,17 +481,20 @@ function save(repos: RepoRecord[]): void {
   const holdBefore = tryReadSonarHold();
   const holdChanged = holdBefore ? holdBefore.size !== hold.size || [...hold].some((id) => !holdBefore.has(id)) : hold.size > 0;
   const union = new Set([...(holdBefore ?? []), ...hold]);
-  const data = { version: 2, repos: repos.map(withoutHold) };
+  const data = { version: 2, repos: repos.map(storedRecord) };
   const was = reposText();
   const next = jsonFileText(data);
-  const holdOnly = holdChanged && was === next;
-  const journal = holdChanged && !holdOnly;
+  const reposChanged = was !== next;
+  // two or more of the three files change: the signing record covers the hold too, so the hold's own is not written
+  const multi = signingChanged && (reposChanged || holdChanged);
+  const holdOnly = holdChanged && !reposChanged && !signingChanged;
+  const journal = holdChanged && reposChanged && !multi;
   const dropJournal = () => {
-    if (!journal) return;
     try {
-      clearSonarHoldPendingLocked();
+      if (journal) clearSonarHoldPendingLocked();
+      if (multi) clearSigningPendingLocked();
     } catch {
-      console.error("sonar: sonar-hold.pending.json not removed");
+      console.error("sonar: the record of an unfinished change was not removed");
     }
   };
   if (!holdOnly) {
@@ -387,20 +502,48 @@ function save(repos: RepoRecord[]): void {
     const record: PendingHold | undefined = journal
       ? { version: 1, before: holdBefore ? ids(holdBefore) : null, union: ids(union), after: ids(hold), reposBefore: sha256(was ?? ""), reposAfter: sha256(next), reposFileBefore: stampOf(reposPath()) }
       : undefined;
+    const signingRecord: PendingSigning | undefined = multi
+      ? {
+          version: 1,
+          before: signingBefore,
+          after: signingAfter,
+          reposBefore: sha256(was ?? ""),
+          reposAfter: sha256(next),
+          reposFileBefore: stampOf(reposPath()),
+          ...(holdChanged ? { holdBefore: holdBefore ? ids(holdBefore) : null, holdAfter: ids(hold) } : {}),
+        }
+      : undefined;
     if (record) writeSonarHoldPendingLocked(record);
+    if (signingRecord) writeSigningPendingLocked(signingRecord);
     try {
       writeSonarHoldLocked(union);
     } catch (e) {
       dropJournal();
       throw e;
     }
-    try {
-      // the record names the new file before that file gets its name
-      writeJsonFile(reposPath(), data, record && ((tmp) => writeSonarHoldPendingLocked({ ...record, reposFileAfter: stampOf(tmp) })));
-    } catch (e) {
-      // without the rollback the record stays, and says the change did not happen
-      if (undoHold(holdBefore)) dropJournal();
-      throw e;
+    if (signingChanged) {
+      try {
+        writeSigningLocked(signingAfter);
+      } catch (e) {
+        if (undoHold(holdBefore)) dropJournal();
+        throw e;
+      }
+    }
+    if (reposChanged) {
+      try {
+        // the record names the new file before that file gets its name
+        const named = record
+          ? (tmp: string) => writeSonarHoldPendingLocked({ ...record, reposFileAfter: stampOf(tmp) })
+          : signingRecord
+            ? (tmp: string) => writeSigningPendingLocked({ ...signingRecord, reposFileAfter: stampOf(tmp) })
+            : undefined;
+        writeJsonFile(reposPath(), data, named);
+      } catch (e) {
+        // without the rollback the record stays, and says the change did not happen
+        const signingBack = !signingChanged || undoSigning(signingBefore);
+        if (undoHold(holdBefore) && signingBack) dropJournal();
+        throw e;
+      }
     }
   }
   try {
@@ -427,6 +570,17 @@ function save(repos: RepoRecord[]): void {
   dropJournal();
 }
 
+/** Puts the signing entries back after the records could not be written. Never throws: the caller throws the first error. */
+function undoSigning(before: SigningMap): boolean {
+  try {
+    writeSigningLocked(before);
+    return true;
+  } catch {
+    console.error("signing: repo-signing.json not rolled back");
+    return false;
+  }
+}
+
 /** Puts the hold ids back after the records could not be written. Never throws: the caller throws the first error. */
 function undoHold(before: Set<string> | undefined): boolean {
   try {
@@ -448,6 +602,7 @@ export function backfillSonarSwitch(): boolean {
   return withAuthLock(() => {
     // before repos.json is rewritten: a left-over record is judged by the text of that file
     recoverHoldLocked();
+    recoverSigningLocked();
     const stored = readStored();
     const off = readSonarOff();
     const needs = (r: RepoRecord) => off.has(r.id) && r.settings?.sonar !== "off";
@@ -864,8 +1019,11 @@ export function setRepoAuth(userId: string, id: string, input: AuthChange, opts:
   });
 }
 
+/** Called with the record to remove, inside the lock and before anything is removed; it throws to stop the removal. */
+export type BeforeRemove = (rec: RepoRecord) => void;
+
 /** Removes the record picked by `pick` from the account's own records, wiping its token first. */
-function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | undefined): { oldKeysLeft: number; removed?: PublicRepo; watchers?: string[] } {
+function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | undefined, before?: BeforeRemove): { oldKeysLeft: number; removed?: PublicRepo; watchers?: string[] } {
   return withAuthLock(() => {
     const file = read();
     const rec = pick(file.repos.filter((r) => r.owner === userId));
@@ -875,6 +1033,7 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
       if (left) return { oldKeysLeft: left };
       throw new RepoError("not-found", "no such repository");
     }
+    before?.(rec);
     // the watchers go first; a failed later write puts them back
     const watchers = removeWatchersOfReposLocked([rec.id]);
     let oldKeysLeft: number;
@@ -890,18 +1049,22 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
 }
 
 /** Removes one of the account's repositories by its id, and its token. */
-export const removeRepo = (userId: string, id: string) => removeWhere(userId, (mine) => mine.find((r) => r.id === id));
+export const removeRepo = (userId: string, id: string, before?: BeforeRemove) => removeWhere(userId, (mine) => mine.find((r) => r.id === id), before);
 
 /**
  * Removes a GitHub repository by its name (the old form of the call). The record written exactly like the name goes first;
  * otherwise the first one that is the same repository.
  */
-export const removeGithubRepo = (userId: string, name: string) =>
-  removeWhere(userId, (mine) => {
-    const key = githubKey(name);
-    const same = mine.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key);
-    return same.find((r) => pathOfRecord(r).toLowerCase() === name.toLowerCase()) ?? same[0];
-  });
+export const removeGithubRepo = (userId: string, name: string, before?: BeforeRemove) =>
+  removeWhere(
+    userId,
+    (mine) => {
+      const key = githubKey(name);
+      const same = mine.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key);
+      return same.find((r) => pathOfRecord(r).toLowerCase() === name.toLowerCase()) ?? same[0];
+    },
+    before,
+  );
 
 /** The audit detail for removed watchers, cut to the audit limit. */
 export const watchersRemovedDetail = (ids: string[]): string => {
@@ -984,6 +1147,15 @@ export const removeUserCredential = (userId: string, credentialId: string): Remo
 
 // ---- admin: settings and transfer ------------------------------------------------------------------
 
+/** The signing key must be an SSH key the owner of the record has stored. Only inside withAuthLock. */
+function checkSigningKey(rec: RepoRecord, settings: { signing_key?: string }): void {
+  const key = settings.signing_key;
+  if (key === undefined) return;
+  if (!listCredentials(rec.owner).some((c) => c.id === key && c.type === "ssh-key")) {
+    throw new RepoError("bad-settings", "signing_key must be one of the SSH keys the owner of the repository has stored");
+  }
+}
+
 /** Sets (or, with {}, clears) the admin settings of any repository. Returns the record with its settings. */
 export function setRepoSettings(id: string, input: unknown): { repo: RepoRecord; changed: string[] } {
   const settings = checkRepoSettings(input);
@@ -994,6 +1166,7 @@ export function setRepoSettings(id: string, input: unknown): { repo: RepoRecord;
     if (settings.pushRemote && rec.method !== "local") throw new RepoError("bad-settings", "pushRemote is only for a local repository");
     // turning the push on is a publication: only allowRemotePush (the owner's Yes, publish) may do it; keeping it on is fine
     if (settings.pushRemote && rec.settings?.pushRemote !== true) throw new RepoError("needs-publish", "Nothing was published: the push to the remote is turned on by the owner of the project with Yes, publish, not here");
+    checkSigningKey(rec, settings);
     const { settings: _old, ...rest } = rec;
     const next: RepoRecord = Object.keys(settings).length ? { ...rest, settings } : rest;
     if (JSON.stringify(next) !== JSON.stringify(rec)) save(file.repos.map((r) => (r === rec ? next : r)));
@@ -1013,6 +1186,7 @@ export function allowRemotePush(id: string, owner: string, input?: unknown): { r
     const rec = file.repos.find((r) => r.id === id);
     if (!rec || rec.owner !== owner || rec.method !== "local") throw new RepoError("not-found", "no such local project");
     const settings = { ...(proposed ?? rec.settings ?? {}), pushRemote: true as const };
+    checkSigningKey(rec, settings);
     const { settings: _old, ...rest } = rec;
     const next: RepoRecord = { ...rest, settings };
     if (JSON.stringify(next) !== JSON.stringify(rec)) save(file.repos.map((r) => (r === rec ? next : r)));
@@ -1072,6 +1246,11 @@ export function transferRepo(id: string, emailInput: unknown, opts: TransferOpti
     if (rec.owner === owner.id) return { repo: { ...rec }, oldKeysLeft: cleanKeys(owner.id), moved: false };
     if (file.repos.some((r) => r.owner === owner.id && keyOfRecord(r) === keyOfRecord(rec))) throw new RepoError("duplicate", "that account has that repository already");
     if (file.repos.filter((r) => r.owner === owner.id).length >= REPO_LIMIT) throw new RepoError("limit", `that account has ${REPO_LIMIT} repositories already`);
+    // the signing key belongs to the old owner's SSH keys: it is not moved, and it is not dropped silently (that would turn
+    // a required signature off). The admin clears it first, then picks a key of the new owner.
+    if (rec.settings?.signing_key !== undefined) {
+      throw new RepoError("bad-settings", "clear the signing key of this repository before the transfer; the new owner then chooses a key of their own");
+    }
     let next: RepoRecord = { ...bare(rec), owner: owner.id };
     // the new owner must say Yes, publish for the push to the remote
     if (next.settings?.pushRemote) {

@@ -4,13 +4,17 @@ import { TERMINAL_RUN_STATUSES } from "./evidence/schema.js";
 import type { MeasureOwner } from "./monitor/measures.js";
 import type { OutcomeFacts } from "./outcome-facts.js";
 import { workKey } from "./stats.js";
+import { ROUND_CAUSES, type RoundCause } from "./send-back-rounds.js";
 
-// The ten outcome measures: what is measured over a window of run history and evidence, who acts on it, which decision
+export { ROUND_CAUSES, ROUND_CAUSE_LABELS } from "./send-back-rounds.js";
+
+// The twelve outcome measures: what is measured over a window of run history and evidence, who acts on it, which decision
 // it informs, and which measures must be read with it. Pure: reads no files. `excluded` always counts runs.
 
 export const OUTCOME_IDS = [
   "issue_to_pr_time", "first_pass_test_success", "merge_rate", "rework", "policy_blocks",
   "evidence_completeness", "resume_count", "approval_latency", "cost_per_successful_run", "returning_users",
+  "rounds_after_first", "finished_without_person",
 ] as const;
 export type OutcomeId = (typeof OUTCOME_IDS)[number];
 export type OutcomeCategory = "speed" | "quality" | "rework" | "policy" | "cost" | "user";
@@ -103,6 +107,20 @@ export const OUTCOME_DEFINITIONS: readonly OutcomeDefinition[] = [
     pairedWith: ["issue_to_pr_time", "cost_per_successful_run"], countOf: "accounts",
     definition: "The number of accounts that started a run that ended in the window and one that ended in the window before it. Only counts are given, never an account.",
     exclusions: "Runs without an owner. Refinement runs.", adminOnly: true,
+  },
+  {
+    id: "rounds_after_first", label: "Rounds after the first", unit: "count", category: "rework", owner: "repository owner",
+    decision: { text: "Whether stories are sent back too often, and for which cause: weak review steps, weak tests or plans that need redoing.", setting: "review and test steps of the flow" },
+    pairedWith: ["first_pass_test_success", "finished_without_person"], countOf: "runs",
+    definition: "The mean number of send-back rounds per story run: fix and address steps after the first build, a replan, a red baseline and a resume after the build. A resume that ends an approval wait is not a round. The details give the rounds per cause.",
+    exclusions: `${NO_EVIDENCE} Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs, such as plan-only flows and runs without an issue. Refinement runs.`, adminOnly: false,
+  },
+  {
+    id: "finished_without_person", label: "Finished without a person", unit: "share", category: "quality", owner: "repository owner",
+    decision: { text: "Whether stories reach a delivery without a person approving, answering or resuming them.", setting: "approval steps of the flow" },
+    pairedWith: ["rounds_after_first", "merge_rate"], countOf: "runs",
+    definition: "The share of story runs delivered with no approval, no answer to a question and no resume by hand. A run delivers when it succeeded and a push policy decision did not deny it.",
+    exclusions: `${NO_EVIDENCE} Runs whose evidence has lines that could not be read or is cut short. Runs that are not story runs, such as plan-only flows and runs without an issue. Refinement runs.`, adminOnly: false,
   },
 ];
 
@@ -202,7 +220,7 @@ export function evidenceCompleteness(ended: readonly RunSummary[], facts: Facts)
 }
 
 /**
- * The ten measures over the window [from, to). Never throws: on an error or a bad window every measure is null.
+ * The twelve measures over the window [from, to). Never throws: on an error or a bad window every measure is null.
  * Runs count by when they ended; work items by the end of their first delivery.
  */
 export function computeOutcomes(runs: readonly RunSummary[], facts: Facts, window: OutcomeWindow): Outcomes {
@@ -312,6 +330,23 @@ function compute(runsIn: readonly RunSummary[], facts: Facts, window: OutcomeWin
     const cur = new Set(inWin.flatMap((r) => owner(r) ?? []));
     const prev = new Set(runs.filter((r) => end(r) >= p && end(r) < f).flatMap((r) => owner(r) ?? []));
     set("returning_users", [...cur].filter((o) => prev.has(o)).length, { previous: prev.size }, cur.size, inWin.filter((r) => !owner(r)).length);
+  }
+
+  // rounds_after_first and finished_without_person: story runs whose evidence was read whole
+  {
+    const counted = inWin.filter((r) => hasEv(r) && !fx(r)!.evidence.incomplete && workKey(r).includes("#issue:") && fx(r)!.rounds !== undefined && fx(r)!.person !== undefined);
+    const sum = ROUND_CAUSES.reduce((a, c) => ({ ...a, [c]: counted.reduce((s, r) => s + fx(r)!.rounds![c], 0) }), {} as Record<RoundCause, number>);
+    const total = ROUND_CAUSES.reduce((a, c) => a + sum[c], 0);
+    set("rounds_after_first", counted.length ? Math.round((total / counted.length) * 100) / 100 : null,
+      { ...sum, runsWithRounds: counted.filter((r) => ROUND_CAUSES.some((c) => fx(r)!.rounds![c] > 0)).length }, counted.length, inWin.length - counted.length);
+
+    // a run with a resume of an older version, whose maker is not known, is not counted: it could have been a person
+    const known = counted.filter((r) => !fx(r)!.person!.unknown);
+    const delivered = known.filter((r) => fx(r)!.delivered);
+    const waited = (key: "approval" | "answer" | "handResume") => delivered.filter((r) => fx(r)!.person![key]).length;
+    const without = delivered.filter((r) => !fx(r)!.person!.approval && !fx(r)!.person!.answer && !fx(r)!.person!.handResume).length;
+    set("finished_without_person", share(without, known.length),
+      { delivered: delivered.length, waitedForApproval: waited("approval"), waitedForAnswer: waited("answer"), resumedByHand: waited("handResume") }, known.length, inWin.length - known.length);
   }
 
   return { from: iso(window.from), to: iso(window.to), previousFrom: iso(window.previousFrom), open, measures: OUTCOME_IDS.map((id) => m.get(id)!) };

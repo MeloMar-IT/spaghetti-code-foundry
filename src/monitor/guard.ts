@@ -433,6 +433,35 @@ export function lookupLogged(event: LogEntry["event"], id: string, files: string
   return unreadable ? "unknown" : "no";
 }
 
+/**
+ * How many `story-made` lines at or after `from` the log has (of one detector when `detector` is given). An unreadable file or line
+ * counts nothing. Never throws. Both writers of bug stories (the Reporter and the product-fault filer) write these lines, so this is
+ * the one shared count of what was made. (#1804)
+ */
+export function countStoriesMade(from: Date, o: { detector?: string; files?: string[] } = {}): number {
+  const since = from.getTime();
+  let n = 0;
+  for (const file of o.files ?? [olderLogFile(), logFile()]) {
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n")) {
+      if (!line.includes('"story-made"')) continue;
+      try {
+        const e = JSON.parse(line) as { at?: unknown; event?: unknown; detector?: unknown } | null;
+        if (e?.event !== "story-made" || typeof e.at !== "string" || Date.parse(e.at) < since) continue;
+        if (o.detector === undefined || e.detector === o.detector) n++;
+      } catch {
+        // a broken line is not an entry
+      }
+    }
+  }
+  return n;
+}
+
 /** True only when a readable line is found (see lookupLogged). Never throws. */
 export function wasLogged(event: LogEntry["event"], id: string, files: string[] = [olderLogFile(), logFile()]): boolean {
   return lookupLogged(event, id, files) === "yes";

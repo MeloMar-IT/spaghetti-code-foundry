@@ -62,6 +62,36 @@ describe("outcomes card", () => {
     expect(other).toEqual(expect.arrayContaining(["Merge rate (pushed work)", "Evidence completeness", "Resumes"]));
   });
 
+  it("lists the top causes, most first, without zeros, at most 5", () => {
+    expect(o.topCauses({ review: 3, tests: 5, replan: 0, baseline: 1, other: 1, odd: 9 }).map((c: any) => c.cause)).toEqual(["tests", "review", "baseline", "other"]);
+    expect(o.topCauses({ review: 3, tests: 5 }, 1)).toEqual([{ cause: "tests", label: "Failing tests", rounds: 5 }]);
+    expect(o.topCauses(null)).toEqual([]);
+  });
+
+  it("keeps the cause labels the same as the server's", async () => {
+    const server = await import("../src/send-back-rounds.js");
+    expect(o.ROUND_CAUSE_LABELS).toEqual(server.ROUND_CAUSE_LABELS);
+    expect(Object.keys(o.ROUND_CAUSE_LABELS)).toEqual([...server.ROUND_CAUSES]);
+  });
+
+  it("shows the top causes under the tables, and tells unavailable from zero", async () => {
+    const withRounds = (m: Record<string, unknown>) => answer({ measures: OUTCOME_DEFINITIONS.map((d) => (d.id === "rounds_after_first" ? { id: d.id, excluded: 0, ...m } : { id: d.id, value: null, detail: {}, counted: 0, excluded: 0 })) });
+    const text = async (a: unknown) => {
+      const { section } = make(ok(a));
+      await section.ready;
+      return section.el as FakeElement;
+    };
+    const full = await text(withRounds({ value: 2, counted: 2, detail: { tests: 4, baseline: 1 } }));
+    expect(full.all("h4").map((x) => x.textContent)).toContain("Top causes");
+    expect(full.all("li").map((x) => x.textContent)).toEqual(["Failing tests: 4 rounds", "Baseline red: 1 round"]);
+    expect((await text(withRounds({ value: 0, counted: 3, detail: { tests: 0 } }))).textContent).toContain("No rounds after the first in this window.");
+    const unavailable = await text(withRounds({ value: null, counted: 0, detail: {} }));
+    expect(unavailable.textContent).toContain("causes are not known");
+    expect(unavailable.textContent).not.toContain("No rounds after the first");
+    const without = await text(answer({ definitions: OUTCOME_DEFINITIONS.filter((d) => d.id !== "rounds_after_first") }));
+    expect(without.all("h4").map((x) => x.textContent)).not.toContain("Top causes");
+  });
+
   it("fills the menus", async () => {
     const { section } = make(ok(answer()));
     await section.ready;

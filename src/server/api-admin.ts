@@ -1,4 +1,4 @@
-import { agentStatuses, providerStatuses, testSpec } from "../agents/health.js";
+import { agentsWithCopilot, agentStatuses, copilotStatus, providerStatuses, testSpec } from "../agents/health.js";
 import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/audit.js";
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError } from "../auth/store.js";
@@ -53,7 +53,7 @@ function fileSnapshot(text: string): Config | undefined {
 }
 
 /** Settings whose change must be in the audit log: without a log that can be written, config.yaml is not changed. */
-const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed"]);
+const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed", "identity.group_roles"]);
 export const AUDIT_REQUIRED_FAILED = "the settings were not saved: the audit log cannot be written; see the server log";
 
 /** How a save of config.yaml is backed up. */
@@ -351,8 +351,8 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
 
   if (seg[0] === "providers" && method === "GET") {
-    const [agents, providers] = await Promise.all([agentStatuses(), providerStatuses(ctx.config())]);
-    return send(res, 200, { agents, providers }), true;
+    const [agents, providers, copilot] = await Promise.all([agentStatuses(), providerStatuses(ctx.config()), copilotStatus()]);
+    return send(res, 200, { agents: agentsWithCopilot(agents, copilot), providers }), true;
   }
 
   if (seg[0] === "setup-check" && seg.length === 1 && method === "GET") {

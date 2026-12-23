@@ -148,6 +148,8 @@ describe("buildStory", () => {
       expect(title).toBe("An agent is refused the same tool again and again");
       expect(body).toContain("allowed_tools");
       expect(body).toContain("src/monitor/slo-detectors.ts");
+      expect(body).toContain("src/agents/shell-note.ts");
+      expect(body).toContain("which tool and which commands were refused");
       expect(body).toContain(`denials: ${counts.denials}`);
       for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
       expect(body.match(/- \[ \]/g)).toHaveLength(2);
@@ -169,7 +171,10 @@ describe("buildStory", () => {
 
   it("has its own text for abnormal-output", () => {
     const fp = "abnormal-output|acme/app|issue-gitflow|address_review_1";
-    const { title, body } = buildStory(finding({ detector: "abnormal-output", fingerprint: fp, about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107 }, steps: ["address_review_1"], flows: ["issue-gitflow"] } }), { lines: [], builtinSteps: { "issue-gitflow": ["address_review_1"] } });
+    const { title, body } = buildStory(finding({ detector: "abnormal-output", fingerprint: fp, about: "project", repo: "acme/app", evidence: { counts: { visits: 2, largest_tokens: 50827, median_tokens: 10107, largest_turns: 110, largest_tokens_per_turn: 366, median_tokens_per_turn: 369 }, steps: ["address_review_1"], flows: ["issue-gitflow"] } }), { lines: [], builtinSteps: { "issue-gitflow": ["address_review_1"] } });
+    expect(body).toContain("largest tokens per turn: 366");
+    expect(body).toContain("median tokens per turn: 369");
+    expect(body).toContain("tokens per model turn");
     expect(title).toBe("A step writes far more output than usual, visit after visit");
     for (const h of HEADINGS) expect(body).toContain(`## ${h}`);
     expect(body.match(/- \[ \]/g)).toHaveLength(2);

@@ -8,13 +8,26 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { HoldSchema, PendingSchema, settlePendingHold, sonarHoldUnresolvedName, type PendingHold } from "../auth/sonar-switch.js";
+import {
+  PendingSigningSchema,
+  SigningFileSchema,
+  settlePendingSigning,
+  signingFileData,
+  signingUnresolvedName,
+  type PendingSigning,
+  type SigningMap,
+} from "../auth/signing-settings.js";
 import { jsonFileText } from "../auth/store.js";
 
 const HOLD = "sonar-hold.json";
 const PENDING = "sonar-hold.pending.json";
+const SIGNING = "repo-signing.json";
+const SIGNING_PENDING = "repo-signing.pending.json";
 
 /** The files of a bundle that are held back until all of them were read. */
 export const HOLD_FILES: ReadonlySet<string> = new Set([HOLD, PENDING]);
+/** The signing settings and their record (#1818), held back the same way. */
+export const SIGNING_FILES: ReadonlySet<string> = new Set([SIGNING, SIGNING_PENDING]);
 
 export interface CopiedFile {
   path: string;
@@ -76,32 +89,107 @@ export interface HashedFile {
   replaced?: Buffer;
 }
 
-/** The export: marks the hashed pending record. A file that changed since is left to the export's own check. */
-export async function markHoldSource(home: string, sources: HashedFile[]): Promise<void> {
-  const record = sources.find((s) => s.path === PENDING);
-  const repos = sources.find((s) => s.path === REPOS);
-  if (!record || !repos) return;
-  const bytes = await readFile(join(home, PENDING)).catch(() => undefined);
-  if (!bytes || sha256(bytes) !== record.sha256) return;
-  const replaced = markCopiedHold(bytes, { sha: repos.sha256, stamp: `${repos.ino}:${repos.fullSize}:${repos.mtimeMs}` });
-  if (replaced) Object.assign(record, { replaced, size: replaced.length, sha256: sha256(replaced) });
+/** The record as a copy takes it, for the signing settings (#1818): the same mark as the hold's. */
+export function markCopiedSigning(bytes: Buffer, repos: { sha: string; stamp: string }): Buffer | undefined {
+  const r = PendingSigningSchema.safeParse(parsed(bytes));
+  if (!r.success) return undefined;
+  const p = r.data;
+  const is = (sha: string, file: string | undefined) => repos.sha === sha && repos.stamp === file;
+  const copyOf = is(p.reposAfter, p.reposFileAfter) ? "after" : is(p.reposBefore, p.reposFileBefore) ? "before" : undefined;
+  return copyOf && Buffer.from(jsonFileText({ ...p, copyOf }));
 }
 
-/** The backup: marks the record in the snapshot `to`. `copied`: the stamp of `repos.json` in `home` when it was copied. */
+/** The two records of an unfinished change that a copy marks, by file name. */
+const MARKERS: readonly (readonly [string, typeof markCopiedHold])[] = [
+  [PENDING, markCopiedHold],
+  [SIGNING_PENDING, markCopiedSigning],
+];
+
+/** The export: marks the hashed pending records. A file that changed since is left to the export's own check. */
+export async function markHoldSource(home: string, sources: HashedFile[]): Promise<void> {
+  const repos = sources.find((s) => s.path === REPOS);
+  if (!repos) return;
+  for (const [name, mark] of MARKERS) {
+    const record = sources.find((s) => s.path === name);
+    if (!record) continue;
+    const bytes = await readFile(join(home, name)).catch(() => undefined);
+    if (!bytes || sha256(bytes) !== record.sha256) continue;
+    const replaced = mark(bytes, { sha: repos.sha256, stamp: `${repos.ino}:${repos.fullSize}:${repos.mtimeMs}` });
+    if (replaced) Object.assign(record, { replaced, size: replaced.length, sha256: sha256(replaced) });
+  }
+}
+
+/** The backup: marks the records in the snapshot `to`. `copied`: the stamp of `repos.json` in `home` when it was copied. */
 export async function markHoldSnapshot(home: string, to: string, copied: string | undefined): Promise<void> {
-  const file = join(to, PENDING);
-  const bytes = await readFile(file).catch(() => undefined);
   const repos = await readFile(join(to, REPOS)).catch(() => undefined);
   const source = await lstat(join(home, REPOS)).catch(() => undefined);
-  if (!bytes || !repos || !source) return;
+  if (!repos || !source) return;
   const stamp = `${source.ino}:${source.size}:${source.mtimeMs}`;
   // the file in the data folder is still the one that was copied
   if (!copied?.startsWith(`${stamp}:`)) return;
-  const marked = markCopiedHold(bytes, { sha: sha256(repos), stamp });
-  if (!marked) return;
-  const st = await lstat(file);
-  await writeFile(file, marked);
-  await utimes(file, st.atime, st.mtime);
+  for (const [name, mark] of MARKERS) {
+    const file = join(to, name);
+    const bytes = await readFile(file).catch(() => undefined);
+    if (!bytes) continue;
+    const marked = mark(bytes, { sha: sha256(repos), stamp });
+    if (!marked) continue;
+    const st = await lstat(file);
+    await writeFile(file, marked);
+    await utimes(file, st.atime, st.mtime);
+  }
+}
+
+/** What an import does with the signing settings of a bundle (#1818). */
+export interface CopiedSigning extends CopiedHold {
+  /** The hold file to use instead of the bundle's, when the record covered the hold; `none`: write no hold file. */
+  hold?: CopiedFile | "none";
+}
+
+/**
+ * Settles an unfinished change of the signing settings in a bundle, like `settleCopiedHold`. The record may cover the hold
+ * file too. A record the files do not explain is kept under its own name, and the stricter state is written (never a
+ * half applied "off").
+ */
+export function settleCopiedSigning(files: ReadonlyMap<string, CopiedFile>, holdFile: CopiedFile | undefined, reposSha: string | undefined, o: { id: string; now: number }): CopiedSigning {
+  const signing = files.get(SIGNING);
+  const pending = files.get(SIGNING_PENDING);
+  const kept = signing ? [signing] : [];
+  if (!pending) return { outcome: "none", files: kept };
+
+  const entries = (): SigningMap | undefined => {
+    if (!signing) return {};
+    const r = SigningFileSchema.safeParse(parsed(signing.bytes));
+    return r.success ? r.data.repos : undefined;
+  };
+  const fileOf = (map: SigningMap): CopiedFile[] => {
+    const data = signingFileData(map);
+    if (!data) return [];
+    return [{ path: SIGNING, bytes: Buffer.from(jsonFileText(data)), mode: signing?.mode ?? 0o600, mtime: Math.trunc(o.now / 1000) }];
+  };
+  const setAside = (outcome: "left" | "broken", map: SigningMap | undefined): CopiedSigning => {
+    const path = signingUnresolvedName(o.id);
+    return {
+      outcome,
+      files: [...(map ? fileOf(map) : kept), { ...pending, path }],
+      check: `an unfinished change of the signing settings in the bundle did not match its files; it is kept as ${path}`,
+    };
+  };
+
+  const record = PendingSigningSchema.safeParse(parsed(pending.bytes));
+  const current = entries();
+  if (!record.success) return setAside("broken", undefined);
+  const p: PendingSigning = record.data;
+  if (!current) return setAside("left", undefined);
+  const named = p.copyOf === "after" ? p.reposFileAfter : p.copyOf === "before" ? p.reposFileBefore : undefined;
+  const s = settlePendingSigning(p, current, { sha: reposSha ?? sha256(""), file: named ?? "not known" });
+  if (s.outcome !== "completed" && s.outcome !== "undone") return setAside("left", s.map);
+
+  const out: CopiedSigning = { outcome: s.outcome, files: fileOf(s.map) };
+  if (s.hold) {
+    const on = [...s.hold].sort((a, b) => (a < b ? -1 : 1));
+    out.hold = !on.length && !holdFile ? "none" : { path: HOLD, bytes: Buffer.from(jsonFileText({ version: 1, on })), mode: holdFile?.mode ?? 0o600, mtime: Math.trunc(o.now / 1000) };
+  }
+  return out;
 }
 
 /** `reposSha`: the SHA-256 of `repos.json` as the bundle has it; undefined when it has none. */
