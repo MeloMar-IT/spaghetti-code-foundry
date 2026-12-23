@@ -122,7 +122,7 @@ describe("renderProductFault", () => {
     it("offers Approve hotfix and Build as a normal bug for a waiting bug, and nothing once decided or when it is not a bug", async () => {
       const waiting = { urgent: { by: "alert" }, hotfix: "waiting" };
       expect(labels((await draw(waiting)).b)).toEqual(["Approve hotfix", "Build as a normal bug"]);
-      expect((await draw(waiting)).b.textContent).toContain("Urgent: the story waits for a decision");
+      expect((await draw(waiting)).b.textContent).toContain("Urgent: the change waits for a decision");
       expect(labels((await draw({ ...waiting, hotfix: "approved", hotfixNote: "The labels are added at the next check of the monitor." })).b)).toEqual([]);
       expect((await draw({ ...waiting, hotfix: "approved", hotfixNote: "The labels are added at the next check of the monitor." })).b.textContent).toContain("The labels are added at the next check");
       expect(labels((await draw({ ...waiting, verdict: "person", forPerson: true })).b)).toEqual([]);

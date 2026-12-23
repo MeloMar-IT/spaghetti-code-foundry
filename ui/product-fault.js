@@ -111,7 +111,7 @@ export async function renderProductFault(box, { id, onName, a = api } = {}) {
 }
 
 const HOTFIX_WORDS = {
-  waiting: "Urgent: the story waits for a decision",
+  waiting: "Urgent: the change waits for a decision",
   approved: "Urgent: hotfix approved",
   declined: "Urgent: built as a normal bug",
   normal: "Urgent: built as a normal bug",
