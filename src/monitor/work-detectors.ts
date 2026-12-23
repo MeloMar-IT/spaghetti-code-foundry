@@ -2,7 +2,7 @@ import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine, outputErrorLines } from "../errors.js";
 import { stepVisits } from "../estimate.js";
-import { failedIndex, baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
+import { baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
 import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
@@ -11,7 +11,8 @@ import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-
 import { deadChains } from "./chains.js";
 import { firstOwnFix, redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
-import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
+import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
+import { DETECTORS, failure, HOUR, rootFailure, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
@@ -30,22 +31,6 @@ const num = (text: string | undefined): number => {
   const t = Date.parse(text ?? "");
   return Number.isFinite(t) ? t : 0;
 };
-
-/** The failed step that started the trouble: a step that only handles another step's failure (`on_failure`) steps back to it. */
-function rootFailure(run: RunSummary): { step: string; error: string; type?: string; output?: string } {
-  const f = failure(run);
-  const history = Array.isArray(run.history) ? run.history : [];
-  let idx = failedIndex(history);
-  let record = f.record;
-  for (let i = 0; i < 8 && record && idx > 0 && !record.parent; i++) {
-    const prev = history[idx - 1];
-    const step = prev && run.flowDef?.steps?.find((s) => s.id === prev.id);
-    if (!prev || prev.ok || prev.parent || !step || step.on_failure !== record.id) break;
-    idx--;
-    record = prev;
-  }
-  return { step: record?.id ?? f.step, error: (record?.error ?? f.error).trim(), type: record?.type, output: record?.output };
-}
 
 /** The step a running run is at, or the first one of a run that has not recorded a step yet. */
 function currentStep(run: RunSummary) {
@@ -119,7 +104,7 @@ const stuckRun: Detector = {
 const sameStepFailing: Detector = {
   name: "same-step-failing",
   repair: "auto",
-  description: "The same step of a flow failed the run for several different issues in a short time, so the cause is probably the step or the project. A run stopped because the base branch is already known to be red is not counted.",
+  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A stop for a known red base or a held merge turn of develop is not counted.",
   run({ now, config, runs }) {
     const { issues, within_hours } = config.same_step_failing;
     const from = now.getTime() - within_hours * HOUR;
@@ -136,6 +121,8 @@ const sameStepFailing: Detector = {
       const { step, error, type, output } = rootFailure(run);
       const verdict = baselineVerdict(run.history);
       if (!step) continue;
+      // waited too long for the merge turn another run held: develop-turn-held reports it
+      if (developTurnTimeout({ step, type, output })) continue;
       const repo = repoOf(run);
       const key = `${repo}|${run.flow}|${step}`;
       const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], line: "", more: [], newest: 0 };
@@ -773,7 +760,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 
