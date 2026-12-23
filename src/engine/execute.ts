@@ -1018,7 +1018,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       const vars = { ...flow.vars, ...ctx.vars };
       for (const [k, v] of Object.entries(step.vars ?? {})) vars[k] = renderTrusted(v, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS);
       // a sub-flow cannot introduce an Enterprise host or repository (#1729): its own variables are checked as the run's are
-      const hostGate = githubHostRefused(vars, engine.summary.owner);
+      const hostGate = githubHostRefused(vars, engine.summary.owner, undefined, engine.summary.source);
       if (hostGate) return { ok: false, output: "", error: hostGate };
       const subScope: Scope = {
         flow,

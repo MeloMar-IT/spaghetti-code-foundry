@@ -212,6 +212,10 @@ describe("githubHostRefused", () => {
   it("fails closed when the records cannot be read, with or without a configured host", () => {
     writeFileSync(reposPath(), "{ not json");
     expect(githubHostRefused({ github_repo: "acme/app" }, ANN)).toBe(TOKEN_UNREADABLE);
+    // a refinement run signs in only through stepRepoAccess, which refuses the unreadable list at its step
+    const refinement = "refinement 6b1c1d52-1111-4111-8111-111111111111";
+    expect(githubHostRefused({ github_repo: "acme/app" }, ANN, undefined, refinement)).toBeUndefined();
+    expect(githubHostRefused({ github_repo: "acme/app", github_host: HOST }, ANN, undefined, refinement)).toBe(ENTERPRISE_RUNS_LATER);
     // no owner or no usable repository name: nothing is looked up
     expect(githubHostRefused({ github_repo: "acme/app" }, undefined)).toBeUndefined();
     expect(githubHostRefused({ github_repo: "owner/repo" }, ANN)).toBeUndefined();

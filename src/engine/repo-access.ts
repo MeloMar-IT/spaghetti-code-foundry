@@ -31,12 +31,15 @@ export const ENTERPRISE_RUNS_LATER = "This repository is on a GitHub Enterprise 
  * Refuses a run that would work on a GitHub Enterprise Server host (#1729), before any step: the variable `github_host` names
  * a host other than github.com, or the owner has "owner/name" only on an Enterprise host. It reads the stored records, not
  * the configured hosts, so removing a host from config.yaml does not lift the refusal for records that still exist. When the
- * records cannot be read, the run is refused too, whatever the config says (fail closed). Undefined: the run may go on.
+ * records cannot be read, the run is refused too, whatever the config says (fail closed). A refinement run is the exception to
+ * that last rule only: it signs in solely through `stepRepoAccess`, which refuses an unreadable list at the step, where the
+ * autonomy check and the log name the cause. Undefined: the run may go on.
  */
 export function githubHostRefused(
   vars: Readonly<Record<string, string | undefined>> | undefined,
   owner: string | undefined,
   find: (userId: string, name: string) => boolean = ownerEnterpriseRecord,
+  source?: string,
 ): string | undefined {
   const given = (vars?.github_host ?? "").trim().toLowerCase();
   if (given !== "" && given !== GITHUB_HOST) return ENTERPRISE_RUNS_LATER;
@@ -46,7 +49,7 @@ export function githubHostRefused(
     if (ownsRepo(owner, name)) return undefined;
     return find(owner, name) ? ENTERPRISE_RUNS_LATER : undefined;
   } catch {
-    return TOKEN_UNREADABLE;
+    return isRefinementRun(source) ? undefined : TOKEN_UNREADABLE;
   }
 }
 
