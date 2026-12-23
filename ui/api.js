@@ -251,7 +251,7 @@ export const api = {
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
   repoCi: (id) => req("GET", `/api/repos/${enc(id)}/ci`),
-  repoEnvironments: (id) => req("GET", `/api/repos/${enc(id)}/environments`),
+  repoEnvironments: (id, issues) => req("GET", `/api/repos/${enc(id)}/environments${Array.isArray(issues) && issues.length ? `?issues=${issues.map((n) => enc(String(n))).join(",")}` : ""}`),
   setRepoEnvironments: (id, environments) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, { environments }),
   repoRunImage: (id) => req("GET", `/api/repos/${enc(id)}/run-image`),
   setRepoRunImage: (id, image) => req("PUT", `/api/repos/${enc(id)}/run-image`, { image }),

@@ -26,6 +26,8 @@ export const NO_COMMIT = "this run pushed no commit to develop or main";
 export const NO_MIRROR = "there is no local copy of this repository to compare with yet; the next run of this repository makes it";
 export const NOT_TOLD = "the local copy of this repository could not tell; it may not have one of the two commits yet, or the check took longer than 10 seconds";
 
+export const OUT_OF_TIME = "the checks of this page took longer than 20 seconds; read again to finish them";
+
 const SHA = /^[0-9a-f]{40}$/;
 
 /** The commit a run pushed: `COMMIT:` of push_develop or `MAIN:` of hotfix_done (the rules of the monitor's fix check). */
@@ -164,6 +166,33 @@ export function isAncestor(gitDir: string, ancestor: string, descendant: string)
   return shared.check(gitDir, ancestor, descendant);
 }
 
+/** The checker the routes share (4 running, 50 waiting, one memo). */
+export function sharedAncestryChecks(): AncestryChecks {
+  return shared;
+}
+
+/** One time limit for a whole request (#1815): `late` settles when it runs out; `stop` clears the timer. */
+export interface CheckBudget {
+  late: Promise<void>;
+  passed(): boolean;
+  stop(): void;
+}
+
+export function checkBudget(ms: number): CheckBudget {
+  let over = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      over = true;
+      resolve();
+    }, Math.max(0, ms));
+    timer.unref();
+  });
+  return { late, passed: () => over, stop: () => clearTimeout(timer) };
+}
+
+const LATE = Symbol("late");
+
 export function clearAncestryChecks(): void {
   shared.clear();
 }
@@ -189,7 +218,8 @@ export async function whereDeployed(
   commit: string | undefined,
   answer: EnvironmentsAnswer,
   gitDir: () => string | undefined,
-  checker: AncestryChecks = shared,
+  checker: Pick<AncestryChecks, "check"> = shared,
+  budget?: CheckBudget,
 ): Promise<RunEnvironmentsAnswer> {
   let dir: string | undefined;
   let asked = false;
@@ -211,7 +241,10 @@ export async function whereDeployed(
       if (d.sha === commit) return { ...base, deployed: true, reason: DEPLOYED, sha: d.sha };
       const m = mirror();
       if (!m) return { ...base, deployed: null, reason: NO_MIRROR, sha: d.sha };
-      const r = await checker.check(m, commit, d.sha);
+      if (budget?.passed()) return { ...base, deployed: null, reason: OUT_OF_TIME, sha: d.sha };
+      // a check that loses the race keeps running in the shared checker, so its answer is remembered for the next read
+      const r = budget ? await Promise.race([checker.check(m, commit, d.sha), budget.late.then(() => LATE)]) : await checker.check(m, commit, d.sha);
+      if (r === LATE) return { ...base, deployed: null, reason: OUT_OF_TIME, sha: d.sha };
       if (r === true) return { ...base, deployed: true, reason: DEPLOYED, sha: d.sha };
       if (r === false) return { ...base, deployed: false, reason: NOT_YET, sha: d.sha };
       return { ...base, deployed: null, reason: NOT_TOLD, sha: d.sha };
