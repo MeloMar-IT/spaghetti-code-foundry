@@ -65,7 +65,7 @@ describe("plugins at server start", () => {
     try {
       const file = join(dir, "needs-new.mjs");
       writeFileSync(file, 'export const apiVersion = "0.9";\nexport function register() { throw new Error("must not run"); }\n');
-      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.9, but this Foundry has plugin API 0\.5/);
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.9, but this Foundry has plugin API 0\.7/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

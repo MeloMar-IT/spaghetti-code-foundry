@@ -290,7 +290,7 @@ describe("the declared plugin API version and kind", () => {
       expect(err).toBeInstanceOf(PluginLoadError);
       expect(err.message).toContain('plugin "/abs/p0.mjs"');
       expect(err.message).toContain(`needs plugin API ${apiVersion}`);
-      expect(err.message).toContain("has plugin API 0.5");
+      expect(err.message).toContain(`has plugin API ${PLUGIN_API_VERSION}`);
       expect(calls).toEqual([]);
     }
   });
@@ -321,7 +321,7 @@ describe("the declared plugin API version and kind", () => {
 
   it("refuses a malformed apiVersion or an invalid kind and names the plugin", async () => {
     const a = await failure(loadMods([{ apiVersion: 0.5, register: noop }]));
-    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.5"/);
+    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.7"/);
     const k = await failure(loadMods([{ kind: "Not Valid", register: noop }]));
     expect(k.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares a kind that is not/);
     expect(k.message).not.toContain("Not Valid");

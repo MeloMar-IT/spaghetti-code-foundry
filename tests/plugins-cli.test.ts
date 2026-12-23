@@ -297,7 +297,7 @@ describe("scf plugins check", () => {
     writeFileSync(s.config, `plugins:\n  - module: ${a}\n  - module: ${b}\n`);
     const t = fakeIo();
     expect(await pluginsCommand(["check"], options(s), t.io)).toBe(1);
-    expect(t.err.join("\n")).toMatch(/b\.mjs" needs plugin API 0\.9, but this Foundry has plugin API 0\.5/);
+    expect(t.err.join("\n")).toMatch(/b\.mjs" needs plugin API 0\.9, but this Foundry has plugin API 0\.7/);
   });
 
   it("says so when there are no plugins, and exits 1 for a config that is not valid", async () => {
