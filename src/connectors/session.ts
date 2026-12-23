@@ -46,7 +46,7 @@ export function claudeServerName(id: string): string {
   return safe(id);
 }
 
-const claudeToolName = (name: string): string => `mcp__${claudeServerName(name.slice(0, name.indexOf("/")))}__${safe(toolPart(name))}`;
+export const claudeToolName = (name: string): string => `mcp__${claudeServerName(name.slice(0, name.indexOf("/")))}__${safe(toolPart(name))}`;
 
 /** `mcp__<server>__<tool>` rules: the granted tools are allowed, the withheld tools of the granted servers are denied. */
 export function claudeConnectorRules(grant: StepConnectorGrant): { allow: string[]; deny: string[] } {

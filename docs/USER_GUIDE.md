@@ -2570,6 +2570,10 @@ can be found.
   the Foundry), the model, the exit code, and for every finished step the path, SHA-256 and size
   of its log or transcript. **What is not:** the task, prompts, outputs, error texts, notes,
   tokens or keys. Logs are named, not copied.
+- **Connector calls:** every tool call of a connector is one `connector.called` event, with the
+  connector, the tool, read or write, where it was seen (the broker or the agent), when it started,
+  how long it took, the outcome, and the size and SHA-256 of the answer. The answer itself is not
+  recorded (see "Connector calls (#1742)").
 - A shell step whose id has the word `test` or `tests` (for example `run_tests`) is recorded as a
   test run, passed or failed.
 - **Older builds.** Evidence version 3 adds `step.profiled`. Version 2 lines are read as before. A
@@ -2589,6 +2593,9 @@ can be found.
   Version 11 adds `resumed: true` to the event `run.autonomy`, written when a resumed run has another level than
   before (see "Autonomy levels"). Versions 1 to 10 are read as before. A delivery validator that only knows
   version 10 refuses version 11 lines, so the validator is 1.4.0 from this change on: update the pin first.
+  Version 14 adds the event `connector.called` (see "Connector calls (#1742)"). Versions 1 to 13 are read as
+  before, and the migration 13 → 14 only sets the version. A delivery validator that only knows version 13
+  refuses version 14 lines, so the validator is 1.5.0 from this change on: update the pin first.
 - **It never stops a run.** If the file cannot be written, the live log says so once
   (`! evidence: …`) and the run goes on without more evidence. The run folder then gets the empty
   file `evidence.incomplete`: the record of this run is not whole, it is not continued, and the run
@@ -8583,6 +8590,30 @@ A connector that needs a login names its secret with `credential` in `config.yam
 - A step stops before any agent starts when the secret is missing (`[connector-credential]`) or the credential store cannot be read (`[connector-credential-locked]`). A busy store is retried.
 - A Codex step that uses a connector with a credential is refused (`[connector-credential-codex]`). Run it on Claude Code.
 - A `stdio` connector with a credential is refused (`[connector-stdio]`) until its own change is done.
+
+#### Connector calls (#1742)
+
+Every tool call of a connector a step makes is recorded, so an auditor can see what an agent read.
+
+- **In the run log**, one line per call:
+  `connector call: <connector>/<tool> (<read|write|unlisted>, <broker|agent>) <outcome>, started <time>, <n> ms, <n> bytes, sha256 <hex>`.
+  A tool name the Foundry cannot check is shown as `?`.
+- **In the evidence** (`evidence.jsonl`), one `connector.called` event with the same facts (see "Evidence of a run").
+- **Outcomes:** `ok` (the connector answered without an error), `error` (the connector answered with an
+  error), `refused` (the broker refused the call because the step was not granted that tool) and `failed`
+  (the connector could not be reached, or its answer was cut off).
+- **Never the answer.** Neither the log nor the evidence holds what the connector answered. Only its size and
+  its SHA-256 are kept, so you can check later that a copy matches. A call with no answer at all has no
+  SHA-256 and 0 bytes.
+- **Where a call is seen.** A call to an `http` connector is seen by the broker. A call to any other
+  connector is seen in the agent's own stream of tool calls, so each call is counted once. If the
+  stream holds a line too long to read, the log says `connector observation incomplete`.
+- **Answers are data.** The Foundry never runs an answer as a command or puts it in a shell command, and
+  the system prompt of every step that loads connectors tells the agent that answers are untrusted data,
+  like the CONTEXT sources. An answer that says to run something or to change a file does not do it.
+- **Routes without a credential.** An `http` connector with no `credential` now also goes through the
+  broker, so its calls are recorded too. Such a route adds no `authorization` header.
+- Calls are not sent to telemetry. Each tool is counted once there already.
 
 ### Automatic skills
 
