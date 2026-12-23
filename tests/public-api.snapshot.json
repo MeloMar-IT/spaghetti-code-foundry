@@ -1,11 +1,14 @@
 {
-  "apiVersion": "0.5",
+  "apiVersion": "0.7",
   "exports": {
     "ApprovalStep": "type",
+    "ChannelNotice": "type",
     "ClaudeStep": "type",
     "Config": "type",
     "ConfigIssuesError": "class",
     "ConfigSchema": "object",
+    "ContractCase": "type",
+    "ContractFailure": "class",
     "Flow": "type",
     "FlowIssue": "type",
     "FlowListing": "type",
@@ -13,6 +16,12 @@
     "FlowSchema": "object",
     "FlowScope": "type",
     "FlowStep": "type",
+    "IdentityAnswer": "type",
+    "IdentityProvider": "type",
+    "IdentityProviderContractSubject": "type",
+    "IdentityRequest": "type",
+    "NoticeChannel": "type",
+    "NoticeChannelContractSubject": "type",
     "PLUGIN_API_VERSION": "string",
     "ParallelStep": "type",
     "PluginApi": "type",
@@ -29,13 +38,17 @@
     "WorkComment": "type",
     "WorkItem": "type",
     "WorkSource": "type",
+    "WorkSourceContractSubject": "type",
+    "identityProviderContract": "function/2",
     "listFlows": "function/1",
     "loadConfig": "function/0",
     "loadFlow": "function/2",
+    "noticeChannelContract": "function/2",
     "parseConfigText": "function/1",
     "parseFlow": "function/1",
     "resumeRun": "function/1",
     "runFlow": "function/2",
-    "startServer": "function/1"
+    "startServer": "function/1",
+    "workSourceContract": "function/2"
   }
 }

@@ -230,6 +230,9 @@ export function connectorTargetRefusal(o: {
   if (stdio.length) return `connectors: ${stdio.slice(0, 10).join(", ")} uses a stdio transport, which cannot be held yet [connector-stdio]`;
   if (o.agent === "copilot") return `connectors: ${AGENT_NAMES.copilot} cannot yet be held to the granted connectors [connector-copilot]`;
   const servers = grantedServers(o.grant, o.approved);
+  // Codex takes its MCP servers on the command line, where the broker address of a step would be visible to other processes (#1741)
+  const credentialed = o.agent === "codex" ? servers.filter((s) => o.approved.find((c) => c.id === s.id)?.credential) : [];
+  if (credentialed.length) return `connectors: ${credentialed.slice(0, 10).map((s) => s.id).join(", ")} has a credential, which Codex cannot use yet; run the step on Claude Code [connector-credential-codex]`;
   if (o.agent === "claude") {
     if (o.permissionMode === "bypassPermissions" || o.permissionMode === "auto") return `connectors: Claude Code in permission mode ${o.permissionMode} would not keep to the granted tools [connector-permission-mode]`;
     // any allow rule that reaches an MCP server (a whole server, a wildcard, or a tool the connector does not list) would widen the grant

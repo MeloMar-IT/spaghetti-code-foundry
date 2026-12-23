@@ -1,23 +1,25 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { isBuiltin, createRequire } from "node:module";
-import { basename, dirname, isAbsolute, join, normalize, resolve as resolvePath, sep } from "node:path";
+import { createRequire } from "node:module";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
+import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
+import { checkSecretName, pluginSecret } from "./secrets.js";
 import { apiVersionProblem, pluginKindProblem } from "./api-version.js";
 import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type CheckPoint, type PluginCheck } from "./checks.js";
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.5";
+export const PLUGIN_API_VERSION = "0.7";
 export const REGISTER_TIMEOUT_MS = 30_000;
-export const MAX_PLUGINS = 20;
+export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
 let ownerSeq = 0;
 
@@ -50,6 +52,7 @@ export interface PluginApi {
    * Supplies the identity provider (#833): `provider.resolve(request, signal)` says who is signing in (sign-in, role and workspace
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
+   * This is the access-system contract; test a provider with `identityProviderContract()`.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**
@@ -59,6 +62,20 @@ export interface PluginApi {
    * `typeof api.workSource === "function"`.
    */
   readonly workSource: (source: WorkSource) => void;
+  /**
+   * Reads one stored `token` credential by name (saved on the Credentials page): the one of the oldest active admin that has it.
+   * Undefined when there is none. Read it again for each use, so a deleted token is not used. Keep the value and anything made
+   * from it (a header) out of logs and errors. Works during and after register(api), not after the plugins are disposed.
+   * Detect it with `typeof api.secret === "function"`.
+   */
+  readonly secret: (name: string) => string | undefined;
+  /**
+   * Supplies a notice channel (#1773): `channel.send(notice, signal)` gets the same notices as Slack (a frozen copy with a title,
+   * a message and an optional http(s) link) and answers true or false. Once per plugin, and only while register(api) runs; an
+   * invalid channel stops the start. A name another plugin holds is reported in the problem list. Detect it with
+   * `typeof api.noticeChannel === "function"`.
+   */
+  readonly noticeChannel: (channel: NoticeChannel) => void;
 }
 export interface Registration {
   point: string;
@@ -96,18 +113,8 @@ export class PluginLoadError extends Error {
   }
 }
 
-const URL_START = /^[a-z][a-z0-9+.-]*:/i;
-const PACKAGE_NAME = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*$/;
-
-/** Why `spec` cannot name a plugin (static checks only); undefined when it can. */
-export function pluginModuleProblem(spec: string): string | undefined {
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(spec)) return "has a control character";
-  if (URL_START.test(spec) && !/^[a-z]:[\\/]/i.test(spec)) return "must not be a URL: use a package name or an absolute path";
-  if (isAbsolute(spec)) return normalize(spec) === spec ? undefined : "must be an absolute path without . or .. parts";
-  if (PACKAGE_NAME.test(spec) && spec.length <= 214) return isBuiltin(spec) ? "names a built-in Node module, not a plugin" : undefined;
-  return "must be a package name or an absolute path, not a relative path";
-}
+import { pluginModuleProblem } from "./rules.js";
+export { pluginModuleProblem };
 
 /** The short name shown for a plugin: the package name, or the file name of an absolute path. */
 export function pluginLabel(spec: string): string {
@@ -132,6 +139,8 @@ export interface LoadDeps {
   log?: (m: string) => void;
   /** The `plugin_settings` of config.yaml as it is now (for `handle.settings()`). */
   pluginSettings?: () => Record<string, unknown> | undefined;
+  /** The lookup behind `api.secret` (a test can replace it). */
+  secret?: (name: string) => string | undefined;
 }
 
 const firstLine = (e: unknown, max = 300) => String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, max);
@@ -206,8 +215,9 @@ function versionOf(mod: Record<string, unknown>, def: Record<string, unknown> | 
 export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDeps): Promise<PluginRegistry> {
   if (!entries.length) return emptyRegistry();
   const owner = `plugins-${++ownerSeq}`;
+  const life = { disposed: false };
   try {
-    return await loadAll(entries, deps, owner, []);
+    return await loadAll(entries, deps, owner, [], life);
   } catch (e) {
     // what the plugins before the failing one subscribed to must not outlive the failed start
     disposeUsage(owner);
@@ -215,11 +225,13 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeChecks(owner);
     disposeIdentity(owner);
     disposeWorkSources(owner);
+    disposeNoticeChannels(owner);
+    life.disposed = true;
     throw e;
   }
 }
 
-async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: string, problems: PluginProblem[]): Promise<PluginRegistry> {
+async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: string, problems: PluginProblem[], life: { disposed: boolean }): Promise<PluginRegistry> {
   const resolveSpec = deps.resolve ?? resolvePluginModule;
   const importModule = deps.importModule ?? ((u: string) => import(u) as Promise<Record<string, unknown>>);
   const timeoutMs = deps.timeoutMs ?? REGISTER_TIMEOUT_MS;
@@ -268,6 +280,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let checkCount = 0;
     let suppliesIdentity = false;
     let suppliesWorkSource = false;
+    let suppliesNoticeChannel = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -387,6 +400,32 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "work-source", name });
       },
+      secret: (name: string): string | undefined => {
+        if (life.disposed) throw new Error("secret(name): the plugin is no longer loaded");
+        return (deps.secret ?? pluginSecret)(checkSecretName(name));
+      },
+      noticeChannel: (channel: NoticeChannel): void => {
+        if (!open) throw new Error("noticeChannel(channel) can only be called while register(api) runs");
+        if (suppliesNoticeChannel) throw new Error("noticeChannel(channel) can only be called once");
+        const read = readNoticeChannel(channel);
+        if ("problem" in read) throw new TypeError(`noticeChannel(channel): ${read.problem}`);
+        suppliesNoticeChannel = true;
+        const name = read.channel.name;
+        const r = supplyNoticeChannel({
+          owner,
+          plugin: label,
+          channel: read.channel,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `noticeChannel(channel): plugin "${r.taken}" supplies the notice channel "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "notice-channel", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -419,11 +458,13 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     problems,
     ui: uiEntries,
     dispose: () => {
+      life.disposed = true;
       disposeUsage(owner);
       disposeWorkspaces(owner);
       disposeChecks(owner);
       disposeIdentity(owner);
       disposeWorkSources(owner);
+      disposeNoticeChannels(owner);
     },
   };
 }

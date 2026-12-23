@@ -36,3 +36,20 @@ export function lastCiOf(raw: unknown): CiLast {
   const partial = typeof total === "number" && total > list.length;
   return { state: !runs.length ? "none" : runs.some((r) => CI_RED.includes(r.conclusion)) ? "red" : "green", runs, ...(partial ? { partial: true as const } : {}) };
 }
+
+/** The id of the first run of a GitHub runs list (the newest failed run of a branch). undefined for an empty list. Throws on any other answer. */
+export function failedRunId(text: string): number | undefined {
+  const bad = new Error("the CI answer could not be read");
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw bad;
+  }
+  const runs = (data as { workflow_runs?: unknown } | null)?.workflow_runs;
+  if (!Array.isArray(runs)) throw bad;
+  if (runs.length === 0) return undefined;
+  const id = (runs[0] as { id?: unknown } | null)?.id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) throw bad;
+  return id;
+}

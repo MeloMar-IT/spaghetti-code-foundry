@@ -59,7 +59,7 @@ import { getConversation } from "../help/store.js";
 import { HttpError, readJson, readOptionalJson, send } from "./http.js";
 import { asParam } from "./view-as.js";
 import { importIssue, removeBuildLabel } from "./api-refinement-import.js";
-import { callerWorkspaces, findScopedProject, inWorkspaces, sessionInScope } from "./workspace-scope.js";
+import { callerWorkspaces, findScopedProject, inWorkspaces, repoReachable, sessionInScope } from "./workspace-scope.js";
 import { guideSession } from "./api-starters.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -134,10 +134,10 @@ export function githubNames(userId: string, ws?: ReadonlySet<string>): string[] 
 }
 
 /** The names a new idea session takes: the GitHub repositories and the local projects of an account, in the order they were added. */
-export function sessionRepoNames(userId: string, ws?: ReadonlySet<string>): string[] {
+export function sessionRepoNames(userId: string, ws?: ReadonlySet<string>, keep: (r: { id: string; workspace?: string }) => boolean = () => true): string[] {
   const out: string[] = [];
   for (const r of listRepos(userId)) {
-    if (!inWorkspaces(ws, r.workspace)) continue;
+    if (!inWorkspaces(ws, r.workspace) || !keep(r)) continue;
     const name = r.method === "local" ? localRepoName(r) : githubNameOf(r.url);
     if (name !== undefined) out.push(name);
   }
@@ -309,7 +309,7 @@ export const refinementRoutes: Route = async (ctx, req, res, seg, method, user) 
         if (!names.has(id)) names.set(id, getUser(id)?.name ?? "a removed account");
         return names.get(id)!;
       };
-      return { sessions: listSessions(admin ? undefined : user.id).filter((s) => sessionInScope(user, s)).map((s) => summary(s, user, ownerName)), repos: sessionRepoNames(user.id, callerWorkspaces(user)) };
+      return { sessions: listSessions(admin ? undefined : user.id).filter((s) => sessionInScope(user, s)).map((s) => summary(s, user, ownerName)), repos: sessionRepoNames(user.id, callerWorkspaces(user), (r) => repoReachable(user, r)) };
     });
     return send(res, 200, body), true;
   }

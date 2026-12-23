@@ -6,6 +6,8 @@ import {
   readWorkSource,
   supplyWorkSource,
   suppliedWorkSource,
+  workCommentProblem,
+  workItemProblem,
   workSourceProblem,
   WorkSourceError,
   type WorkSource,
@@ -70,6 +72,18 @@ describe("parseWorkItem and parseWorkComment", () => {
     expect(parseWorkComment({ ...comment, x: 1 })).toEqual(comment);
     expect(parseWorkComment({ ...comment, mine: "yes" })).toBeUndefined();
     expect(parseWorkComment({ ...comment, id: "" })).toBeUndefined();
+  });
+});
+
+describe("workItemProblem and workCommentProblem", () => {
+  const good = { id: "c1", author: "bob", body: "hi", createdAt: "2026-01-01T00:00:00Z", mine: false };
+  it("answer the first problem as <field>: <reason>, and undefined for valid values", () => {
+    expect(workItemProblem(workItem(1))).toBeUndefined();
+    expect(workItemProblem({ ...workItem(1), title: "" })).toMatch(/^title: /);
+    expect(workItemProblem({ ...workItem(1), title: "a\u0000b" })).toContain("has a control character");
+    expect(workItemProblem(null)).toMatch(/^the value: /);
+    expect(workCommentProblem(good)).toBeUndefined();
+    expect(workCommentProblem({ ...good, createdAt: "x" })).toContain("is not a date");
   });
 });
 

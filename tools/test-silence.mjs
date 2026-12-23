@@ -11,7 +11,7 @@
 // Env: FACTORY_VAR_TEST_SILENCE_MINUTES (0 to 720; default 20; 0 = off), FACTORY_TEST_SILENCE_SEC (seconds instead, for
 //      tests), FACTORY_TEST_SILENCE_GRACE_MS (from SIGTERM to SIGKILL; 10000), FACTORY_TEST_SLOT_TRACK_MS (2000).
 import { spawn } from "node:child_process";
-import { fstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, fstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -280,6 +280,19 @@ export function clearActivity(file) {
   }
 }
 
+/**
+ * A hung attempt was stopped: its word goes into the step's test-runs record (`stopped`), so the monitor knows it even when
+ * the log lines are cut from the step's output. Returns false when it cannot be written: the caller then does not rerun.
+ */
+function noteStopped(waitDir) {
+  try {
+    appendFileSync(join(waitDir, "test-runs"), "stopped\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Runs the command under the watchdog and returns the exit code. */
 export async function silence(cmd, args) {
   const minutes = minutesSet();
@@ -315,6 +328,11 @@ export async function silence(cmd, args) {
       if (!r.hung) {
         if (o.watched) await observe(r, o);
         return o.cancelled ? 128 + constants.signals[o.cancelled] : r.code;
+      }
+      if (!noteStopped(o.waitDir)) {
+        // No durable record of the stop: a noisy rerun could cut its only marker from the output. Exit 124 is a stop sign the monitor knows.
+        say(`test-silence: stopped — no output for ${minutes} min, and the stop could not be recorded, so the tests are not run again`);
+        return 124;
       }
       if (r.stuck) {
         say(`test-silence: stopped — no output for ${minutes} min, and some processes of the tests could not be stopped`);
