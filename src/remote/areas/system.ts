@@ -2,18 +2,19 @@ import { cols, fields, table } from "../render.js";
 import type { Cmd } from "../spec.js";
 
 interface PluginsAnswer {
-  plugins?: { label: string; version: string; module: string; registered?: { point: string; name: string }[] }[];
+  plugins?: { label: string; version: string; kind?: string; needsApi?: string; module: string; registered?: { point: string; name: string }[] }[];
   problems?: { plugin: string; reason: string }[];
 }
 
-function pluginsText(d: unknown): string {
+/** The plugin table `scf plugins` and `scf plugins check` print. */
+export function pluginsText(d: unknown): string {
   const a = (d ?? {}) as PluginsAnswer;
   const rows = (a.plugins ?? []).map((p) => ({
-    plugin: p.label, version: p.version, module: p.module,
+    plugin: p.label, version: p.version, kind: p.kind ?? "not declared", api: p.needsApi ?? "not declared", module: p.module,
     registered: p.registered?.length ? p.registered.map((x) => `${x.point} ${x.name}`).join(", ") : "nothing yet",
   }));
   const problems = (a.problems ?? []).map((p) => `problem: ${p.plugin}: ${p.reason}`);
-  return [table(rows, cols("plugin", "version", "registered", "module"), "no plugins loaded"), ...problems].join("\n");
+  return [table(rows, cols("plugin", "version", "kind", "api", "registered", "module"), "no plugins loaded"), ...problems].join("\n");
 }
 
 interface ServicesAnswer {

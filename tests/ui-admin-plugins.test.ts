@@ -66,6 +66,15 @@ describe("the Settings card", () => {
     expect(el.all("p").some((p) => p.getAttribute("role") === "alert")).toBe(true);
   });
 
+  it("shows the kind and the needed API, or says they are not declared", async () => {
+    answers.push({ body: { plugins: [plugin({ kind: "audit", needsApi: "0.5" }), plugin({ label: "b", module: "/p/b.mjs" })], problems: [] } });
+    const el = await card();
+    const rows = el.all("tr").map((r) => r.textContent);
+    expect(el.textContent).toContain("Kind");
+    expect(rows.some((t) => t.includes("audit") && t.includes("0.5") && !t.includes("Not declared"))).toBe(true);
+    expect(rows.some((t) => t.includes("/p/b.mjs") && t.includes("Not declared"))).toBe(true);
+  });
+
   it("copes with an answer of an unknown shape", async () => {
     answers.push({ body: "nonsense" });
     expect((await card()).textContent).toContain("No plugins.");

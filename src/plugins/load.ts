@@ -12,6 +12,7 @@ import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
 import { checkSecretName, pluginSecret } from "./secrets.js";
+import { apiVersionProblem, pluginKindProblem } from "./api-version.js";
 import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type CheckPoint, type PluginCheck } from "./checks.js";
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
@@ -84,6 +85,10 @@ export interface LoadedPlugin {
   label: string;
   module: string;
   version: string;
+  /** The kind the plugin declared (`export const kind`); missing when it declared none. */
+  kind?: string;
+  /** The plugin API version the plugin declared (`export const apiVersion`); missing when it declared none. */
+  needsApi?: string;
   registered: Registration[];
 }
 export interface PluginProblem {
@@ -140,7 +145,18 @@ export interface LoadDeps {
 
 const firstLine = (e: unknown, max = 300) => String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, max);
 
-function defaultResolve(spec: string): string {
+/** A declaration of a plugin module: the named export first, then the default export's. */
+function declared(mod: Record<string, unknown>, def: Record<string, unknown> | undefined, key: string): unknown {
+  return mod[key] !== undefined ? mod[key] : def?.[key];
+}
+
+/** Folders a plugin may not read: the runs folders and the workspace folders, of the runs folder and of the data folder (#824). */
+export function pluginBlockedDirs(runsDir: string, home: string, repo: string): string[] {
+  return [runsDir, join(home, "runs"), join(dirname(runsDir), "workspaces"), join(home, "workspaces"), repo];
+}
+
+/** The file a plugin module name stands for, found the way the Foundry itself finds modules. Throws when there is none. */
+export function resolvePluginModule(spec: string): string {
   if (isAbsolute(spec)) return spec;
   try {
     return fileURLToPath(import.meta.resolve(spec));
@@ -216,7 +232,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
 }
 
 async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: string, problems: PluginProblem[], life: { disposed: boolean }): Promise<PluginRegistry> {
-  const resolveSpec = deps.resolve ?? defaultResolve;
+  const resolveSpec = deps.resolve ?? resolvePluginModule;
   const importModule = deps.importModule ?? ((u: string) => import(u) as Promise<Record<string, unknown>>);
   const timeoutMs = deps.timeoutMs ?? REGISTER_TIMEOUT_MS;
   const blocked = deps.blockedDirs.map(real);
@@ -252,6 +268,10 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     const def = mod?.default as Record<string, unknown> | undefined;
     const register = typeof mod?.register === "function" ? mod.register : typeof def?.register === "function" ? def.register : undefined;
     if (!register) throw new PluginLoadError(spec, "does not export a function register(api)");
+    const needsApi = declared(mod, def, "apiVersion");
+    const kind = declared(mod, def, "kind");
+    const wrong = apiVersionProblem(needsApi, PLUGIN_API_VERSION) ?? pluginKindProblem(kind);
+    if (wrong) throw new PluginLoadError(spec, wrong);
     const label = pluginLabel(spec);
     let ui: PluginUiEntry | undefined;
     let open = true;
@@ -417,7 +437,14 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     }
     if (fatal) throw new PluginLoadError(fatal.spec, fatal.reason);
     if (failed) throw failed;
-    const loaded: LoadedPlugin = { label, module: spec, version: versionOf(mod, def, path), registered: [...(ui ? registrationsOf(ui) : []), ...usage] };
+    const loaded: LoadedPlugin = {
+      label,
+      module: spec,
+      version: versionOf(mod, def, path),
+      ...(typeof kind === "string" ? { kind } : {}),
+      ...(typeof needsApi === "string" ? { needsApi } : {}),
+      registered: [...(ui ? registrationsOf(ui) : []), ...usage],
+    };
     if (ui) uiEntries.push(ui);
     plugins.push(loaded);
     if (suppliesWorkspaces) suppliedWorkspaces(); // a bad list shows in the problem list at start

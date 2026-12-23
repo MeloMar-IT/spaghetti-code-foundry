@@ -102,6 +102,13 @@ export function register(api) {
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
+- `export const apiVersion = "0.5"` (named, or on the default export) declares the plugin API version
+  the plugin needs, written `x.y`. Before `register` runs, the Foundry refuses a plugin whose major part
+  differs from its own, whose minor part is newer than its own, or whose minor part is older than
+  `PLUGIN_API_OLDEST` (`0.1`). The message names the plugin, the version it needs and the version the
+  Foundry has. A plugin without `apiVersion` loads as before.
+- `export const kind = "…"` (optional) labels the plugin: 1 to 40 lower-case letters, digits or dashes.
+  It is shown in the plugin list; a value that does not fit is refused.
 - A plugin fails the start when it cannot be found or imported, has no `register`, throws, or does
   not finish `register` within 30 seconds. The server then does not start at all.
 - Refused: a relative path, a URL, a built-in Node module, and a module inside a runs folder or a
@@ -109,8 +116,12 @@ export function register(api) {
 - Plugins are set in `config.yaml` only; the web API cannot change them. A change applies after a
   restart.
 
-`scf plugins` and `GET /api/plugins` (admins) list the loaded plugins with their version and what
-each registered. Options are never shown.
+`scf plugins` and `GET /api/plugins` (admins) list the loaded plugins with their version, kind, declared
+plugin API version and what each registered. Options are never shown.
+
+`scf plugins install <module> [--yes]` adds a plugin to `config.yaml`, after a warning that a plugin
+runs with full rights. `scf plugins check [--json]` loads the plugins without a server and reports
+problems; it exits 1 when there is one.
 
 ## The ui point
 

@@ -182,6 +182,18 @@ describe("against a running server", () => {
     expect(text).toContain("nothing yet");
     expect(text).toContain("flow x");
     expect(text).toContain("problem: config.yaml: lists other plugins");
+    expect(text).toContain("not declared");
+    const declared = show({ plugins: [{ label: "c", module: "c", version: "1", kind: "audit", needsApi: "0.5", registered: [] }] }, {});
+    expect(declared).toMatch(/audit/);
+    expect(declared).toMatch(/0\.5/);
+    expect(declared).not.toContain("not declared");
+  });
+
+  it("leaves `scf plugins install` and `scf plugins check` to the file commands", async () => {
+    const io = { isTTY: false, ask: async () => "", askHidden: async () => "", readStdinLine: async () => undefined, out: () => {}, err: () => {} };
+    expect(await remoteCommand(["plugins", "install", "/a.mjs"], { io })).toBeUndefined();
+    expect(await remoteCommand(["plugins", "check"], { io })).toBeUndefined();
+    expect((await w.scf(["plugins", "--help"])).out).toContain("scf plugins install");
   });
 
   it("makes read and write calls with the session, as tables or as JSON", async () => {

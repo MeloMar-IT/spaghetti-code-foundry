@@ -59,6 +59,18 @@ describe("plugins at server start", () => {
     await expect(start(["/nonexistent/plugin.mjs"])).rejects.toThrow(/plugin "\/nonexistent\/plugin\.mjs"/);
   });
 
+  it("stops the start for a plugin that needs a newer plugin API", async () => {
+    // outside `tmp`: that folder is the repository here, and a plugin may not live in it
+    const dir = mkdtempSync(join(tmpdir(), "factory-plugins-new-"));
+    try {
+      const file = join(dir, "needs-new.mjs");
+      writeFileSync(file, 'export const apiVersion = "0.9";\nexport function register() { throw new Error("must not run"); }\n');
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.9, but this Foundry has plugin API 0\.7/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("lists an identity provider, and lets a non-local address start with an empty user store", async () => {
     const { hasIdentityProvider } = await import("../src/auth/identity.js");
     rmSync(join(home, "users.json"), { force: true }); // earlier tests made accounts: the store must be empty here
