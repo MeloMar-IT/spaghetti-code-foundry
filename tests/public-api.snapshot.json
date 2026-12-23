@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.7",
+  "apiVersion": "0.8",
   "exports": {
     "ApprovalStep": "type",
     "ChannelNotice": "type",

@@ -8014,7 +8014,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/info` | yes | no | admin | server settings and today's cost |
 | `GET /api/config` | yes | no | secret | read the settings from `config.yaml`; the `X-Config-Version` header names this version of the file. The Slack webhook is not returned: `notify.slack_webhook_set` says whether one is set. `plugins`, `services` and `connectors` are not returned |
 | `GET /api/connectors` | yes | no | secret | the approved MCP connectors from `config.yaml` (#1738): id, title, transport (`stdio`: the command and the number of arguments, never their values; `http`: the address without its path), hosts, the tools with `read` or `write`, and the name of the stored credential, never a secret; nothing is connected yet |
-| `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered), and plugin problems; never their options |
+| `GET /api/plugins` | yes | no | secret | the plugins loaded at server start, in order (label, module, version, kind, the plugin API version it declared and what each registered, and the settings, secret names and hosts it declared), and plugin problems; never their options or a secret value |
 | `GET /api/plugins/ui` | yes | yes | secret | the pages and menu items that plugins added and your role may see (`pages`: plugin, id, title, module address, roles; `menu`: plugin, page, label); never a folder, a file path or a plugin option. With `?as=` the role of the viewed user |
 | `PUT /api/config` | yes | no | secret | change the settings (not `plugins`, `services` or `connectors`: a body with one of these keys is refused with 400, they are set in `config.yaml` only). With an `X-Config-Version` header from a read, a stale version is refused with 409 (reload first); the answer carries the new version. Without the header nothing is checked. A `notify.slack_webhook` left out keeps the stored webhook; `null` removes it; a string sets it. A broken `config.yaml` answers 400 with the line number. A refused save answers 400 and lists its problems as `issues` (`path`, `message`; at most 50) next to `error`. A save whose folder flush failed answers 200 with `save_warning` (the file is replaced, but may not survive a power cut). A `config.yaml` that is a link to a missing file answers 400 and is left as it is. Optional `?reason=` (at most 200 characters) is kept with the backup of the change |
 | `GET /api/settings` | yes | no | secret | the description of the settings (label, help, kind, range, default, when a change takes effect) and the start-up settings with their values; no secret |
@@ -10834,7 +10834,7 @@ plugins:
   finish `register` within 30 seconds stops the start. The message names the plugin. Nothing runs
   half-started. A change needs a restart.
 - **What `register` gets.** `register(api)` (sync or async) receives `api.version` (the plugin API
-  version, `0.2`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
+  version, `0.8`) and `api.options`. A plugin can also get the usage events with `api.onUsage`. A plugin that does not support this version can throw with a
   message; that stops the start like any other failure. See [PLUGIN_API.md](PLUGIN_API.md).
 - **What is refused.** A relative path, a URL, a built-in Node module, and a module inside a runs
   folder or a repository the Foundry works on. At most 20 plugins; no name twice.
@@ -10845,6 +10845,14 @@ plugins:
   major part differs, or the plugin needs a newer minor version than the Foundry has, the start stops
   before `register` runs and the message names the plugin, the version it needs and the version the
   Foundry has. A plugin that declares neither loads as before.
+- **What it gets (`needs`).** A plugin may declare `export const needs = { settings, secrets, hosts }` (plugin API `0.8`).
+  The Foundry then gives it only the declared setting keys, only the declared stored tokens (`api.secret`), and,
+  for a run whose flow names the plugin with `plugins: [<name>]`, only the declared hosts in the run container's
+  allow list. An undeclared setting or secret is refused and listed as a plugin problem, and the value is never
+  shown. A plugin with no `needs` gets all its settings and no secret. This limits what is handed out; it is
+  **not a sandbox**: the plugin's code still runs in the server with the server's full rights. See
+  [PLUGIN_API.md](PLUGIN_API.md#declared-needs). `scf plugins` and the Plugins card on the Settings page show the
+  declared settings, secret names and hosts.
 - **Installing.** `scf plugins install <module>` adds a plugin to `config.yaml` (a package name or an
   absolute path). It first prints a warning: a plugin runs inside the server with the same rights as the
   Foundry, so install only plugins you trust. Then it asks you to type `yes`; without a terminal, add

@@ -57,6 +57,7 @@ sandbox:                      # optional
 skills:                       # optional: how the run gets its skills; see "Skills" below
   mode: planned               # planned (default) | explicit | off  (recorded is reserved)
   ids: [rest-openapi]         # only with mode: explicit
+plugins: [jira-plugin.js]     # optional: loaded plugins this flow needs, by the name `scf plugins` shows; a run container's proxy lets through their declared hosts (`needs.hosts`)
 vars:                         # optional: variables with defaults; the user can override them per run
   test_cmd: npm test
 var_info: {...}               # optional: describes the variables for forms (label, help, kind, range); a watcher save is checked against it, a run is not

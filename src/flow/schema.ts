@@ -4,6 +4,7 @@ import { RESOLVE_RANGE } from "../skills/resolve-rules.js";
 import { placeholders, varEnvName } from "../engine/template.js";
 import { REPO_OPERATIONS, type RepoOperation } from "../engine/repo-request.js";
 import { ConnectorIdListSchema } from "../workspaces/list.js";
+import { FLOW_PLUGIN_NAME } from "../plugins/rules.js";
 
 /** Reserved transition targets. Anything else must be a step id. */
 /** next: following step · end: succeed · fail: fail · stop: halt as "stopped" (needs a human). */
@@ -415,6 +416,11 @@ export const FlowSchema = z
     sandbox: SandboxSchema.default({}),
     /** How the flow gets its skills. Absent: planned. */
     skills: FlowSkillsSchema.optional(),
+    /**
+     * Plugins this flow needs, by the name `scf plugins` shows. A run container's proxy lets through the hosts those loaded plugins
+     * declared in `needs.hosts`, and no others. Sub-flows are not read. Absent: no plugin host is added.
+     */
+    plugins: z.array(z.string().regex(FLOW_PLUGIN_NAME, "a plugin name as scf plugins shows it")).max(20).optional(),
     vars: varsRecord.default({}),
     /** Optional description of the variables for forms; runs are not checked against it. */
     var_info: z.record(z.string(), VarInfoSchema).optional(),

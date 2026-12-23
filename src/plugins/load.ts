@@ -13,11 +13,12 @@ import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
 import { checkSecretName, pluginSecret } from "./secrets.js";
 import { apiVersionProblem, pluginKindProblem } from "./api-version.js";
+import { disposePluginHosts, pluginHostLookup, readPluginNeeds, supplyPluginHosts, type PluginNeeds } from "./needs.js";
 import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type CheckPoint, type PluginCheck } from "./checks.js";
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.7";
+export const PLUGIN_API_VERSION = "0.8";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -30,6 +31,7 @@ export interface PluginEntry {
 /** What register(api) gets. Later parts of #779 add one method per extension point. */
 export interface PluginApi {
   readonly version: string;
+  /** The options of config.yaml; with `needs.settings` declared, only those keys (the others are listed as problems). */
   readonly options: Readonly<Record<string, unknown>>;
   /** Adds pages, menu items and a settings section to the web interface. Once, and only while register(api) runs. */
   readonly ui: (spec: unknown) => PluginUiHandle;
@@ -64,7 +66,7 @@ export interface PluginApi {
   readonly workSource: (source: WorkSource) => void;
   /**
    * Reads one stored `token` credential by name (saved on the Credentials page): the one of the oldest active admin that has it.
-   * Undefined when there is none. Read it again for each use, so a deleted token is not used. Keep the value and anything made
+   * Only a name declared in `needs.secrets` works; any other name throws and is listed once as a plugin problem. Undefined when there is none. Read it again for each use, so a deleted token is not used. Keep the value and anything made
    * from it (a header) out of logs and errors. Works during and after register(api), not after the plugins are disposed.
    * Detect it with `typeof api.secret === "function"`.
    */
@@ -89,6 +91,8 @@ export interface LoadedPlugin {
   kind?: string;
   /** The plugin API version the plugin declared (`export const apiVersion`); missing when it declared none. */
   needsApi?: string;
+  /** What the plugin declared (`export const needs`); missing when it declared none. Names and hosts only. */
+  needs?: PluginNeeds;
   registered: Registration[];
 }
 export interface PluginProblem {
@@ -226,6 +230,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeIdentity(owner);
     disposeWorkSources(owner);
     disposeNoticeChannels(owner);
+    disposePluginHosts(owner);
     life.disposed = true;
     throw e;
   }
@@ -273,6 +278,19 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     const wrong = apiVersionProblem(needsApi, PLUGIN_API_VERSION) ?? pluginKindProblem(kind);
     if (wrong) throw new PluginLoadError(spec, wrong);
     const label = pluginLabel(spec);
+    const read = readPluginNeeds(declared(mod, def, "needs"), entry.options);
+    if ("problem" in read) throw new PluginLoadError(spec, `has needs that are not valid: ${read.problem}`);
+    const needs = read.needs;
+    // with `needs.settings` the plugin gets only those options; each other key is one problem (the key only, never a value)
+    const given: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(structuredClone(entry.options))) {
+      if (!needs?.settings || needs.settings.includes(k)) given[k] = v;
+      else {
+        const shown = /^[A-Za-z_]{1,40}$/.test(k) ? `"${k}"` : "(invalid name)";
+        problems.push({ plugin: label, reason: `option ${shown} is not declared in needs.settings; it is not given to the plugin` });
+      }
+    }
+    const refused = new Set<string>(); // the refusals of api.secret already listed for this plugin
     let ui: PluginUiEntry | undefined;
     let open = true;
     const usage: Registration[] = [];
@@ -284,7 +302,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
-      options: Object.freeze(structuredClone(entry.options)),
+      options: Object.freeze(given),
       ui: (given: unknown): PluginUiHandle => {
         if (!open) throw new Error("ui(spec) can only be called while register(api) runs");
         if (ui) throw new Error("ui(spec) can only be called once");
@@ -402,7 +420,26 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       },
       secret: (name: string): string | undefined => {
         if (life.disposed) throw new Error("secret(name): the plugin is no longer loaded");
-        return (deps.secret ?? pluginSecret)(checkSecretName(name));
+        // one problem per plugin and kind of refusal, in fixed words: neither the name nor a value is written down, even when
+        // the plugin catches the error it gets
+        const refuse = (reason: string): void => {
+          if (refused.has(reason)) return;
+          refused.add(reason);
+          problems.push({ plugin: label, reason });
+          deps.log?.(`plugin ${label}: ${reason}`);
+        };
+        let checked: string;
+        try {
+          checked = checkSecretName(name);
+        } catch (e) {
+          refuse("secret(name): asked for a name that is not a valid secret name");
+          throw e;
+        }
+        if (!needs?.secrets.includes(checked)) {
+          refuse("secret(name): asked for a secret it did not declare in needs.secrets");
+          throw new Error("secret(name): this secret is not declared in needs.secrets");
+        }
+        return (deps.secret ?? pluginSecret)(checked);
       },
       noticeChannel: (channel: NoticeChannel): void => {
         if (!open) throw new Error("noticeChannel(channel) can only be called while register(api) runs");
@@ -443,14 +480,22 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       version: versionOf(mod, def, path),
       ...(typeof kind === "string" ? { kind } : {}),
       ...(typeof needsApi === "string" ? { needsApi } : {}),
+      ...(needs ? { needs } : {}),
       registered: [...(ui ? registrationsOf(ui) : []), ...usage],
     };
     if (ui) uiEntries.push(ui);
     plugins.push(loaded);
+    supplyPluginHosts(owner, label, needs?.hosts ?? []);
     if (suppliesWorkspaces) suppliedWorkspaces(); // a bad list shows in the problem list at start
     deps.log?.(`plugin ${loaded.label} ${loaded.version} loaded`);
   }
   if (fatal) throw new PluginLoadError(fatal.spec, fatal.reason);
+  // a label is not a unique identity (two folders can hold one file name): flows cannot name a shared label
+  for (const p of plugins) {
+    if (pluginHostLookup(p.label).kind === "shared") {
+      problems.push({ plugin: p.label, reason: `plugin file name "${p.label}" is shared with another plugin; flows cannot name either` });
+    }
+  }
   finished = true;
   return {
     entries: structuredClone(entries),
@@ -465,6 +510,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeIdentity(owner);
       disposeWorkSources(owner);
       disposeNoticeChannels(owner);
+      disposePluginHosts(owner);
     },
   };
 }
@@ -500,5 +546,10 @@ export function pluginProblems(reg: PluginRegistry, inFile: readonly PluginEntry
 
 /** What GET /api/plugins answers. No options. */
 export function pluginsView(reg: PluginRegistry, inFile: readonly PluginEntry[] | undefined): { apiVersion: string; plugins: LoadedPlugin[]; problems: PluginProblem[] } {
-  return { apiVersion: PLUGIN_API_VERSION, plugins: reg.plugins.map((p) => ({ ...p, registered: [...p.registered] })), problems: pluginProblems(reg, inFile) };
+  const copy = (p: LoadedPlugin): LoadedPlugin => ({
+    ...p,
+    registered: [...p.registered],
+    ...(p.needs ? { needs: { ...(p.needs.settings ? { settings: [...p.needs.settings] } : {}), secrets: [...p.needs.secrets], hosts: [...p.needs.hosts] } } : {}),
+  });
+  return { apiVersion: PLUGIN_API_VERSION, plugins: reg.plugins.map(copy), problems: pluginProblems(reg, inFile) };
 }

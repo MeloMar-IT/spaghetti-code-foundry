@@ -8,13 +8,21 @@ import { errorState, explainError } from "./states.js";
 export const registeredText = (p) =>
   Array.isArray(p?.registered) && p.registered.length ? p.registered.map((x) => `${x.point} ${x.name}`).join(", ") : "Nothing yet";
 
-const COLUMNS = ["Plugin", "Version", "Kind", "API", "Module", "Registered"];
+/** One declared list of a plugin (names and hosts only): "Not declared" without `needs` (or without `settings`), "None" when empty. */
+export const needsText = (p, key) => {
+  const list = p?.needs?.[key];
+  if (!Array.isArray(list)) return "Not declared";
+  return list.length ? list.join(", ") : "None";
+};
+
+const COLUMNS = ["Plugin", "Version", "Kind", "API", "Module", "Registered", "Settings", "Secrets", "Hosts"];
 
 const declaredText = (v) => (typeof v === "string" && v ? v : "Not declared");
 
 function rowOf(p) {
   return h("tr", {}, h("td", {}, p.label), h("td", {}, p.version), h("td", {}, declaredText(p.kind)), h("td", {}, declaredText(p.needsApi)),
-    h("td", { class: "mono" }, p.module), h("td", {}, registeredText(p)));
+    h("td", { class: "mono" }, p.module), h("td", {}, registeredText(p)),
+    h("td", {}, needsText(p, "settings")), h("td", {}, needsText(p, "secrets")), h("td", {}, needsText(p, "hosts")));
 }
 
 /** The "Plugins" card. It loads by itself and drops an answer that a newer load has replaced. */
@@ -44,5 +52,5 @@ export function pluginsPanel() {
   };
   void load();
   return h("div", { class: "card mb-14" }, h("h3", {}, "Plugins"),
-    h("p", { class: "muted flush" }, "Code that runs inside the server. Set in config.yaml only; changes apply after a restart."), body);
+    h("p", { class: "muted flush" }, "Code that runs inside the server with full rights. Set in config.yaml only; changes apply after a restart."), body);
 }
