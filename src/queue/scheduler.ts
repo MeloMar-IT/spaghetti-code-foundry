@@ -272,6 +272,8 @@ export class Scheduler {
   /** Stop requests of active runs: the reason they stop with before their next step. Memory only. */
   private stopRequests = new Map<string, string>();
   private lastStartAt = new Date().toISOString();
+  /** When a job that uses a story slot last started, also in a process before (a file beside the queue file); unset until one does (not the creation time). */
+  private lastStoryStartAt: string | undefined;
   private pumpedAt?: string;
   /** Publishes what must not be cut (the restart guard); a reason stops the run before its step. */
   private stepGate?: () => string | undefined;
@@ -303,6 +305,7 @@ export class Scheduler {
 
   constructor(private o: SchedulerOptions) {
     this.readQueue();
+    this.lastStoryStartAt = this.readStoryStart();
     queueMicrotask(() => {
       try {
         this.pump();
@@ -327,6 +330,53 @@ export class Scheduler {
       }
     };
     ready.then(release, release);
+  }
+
+  /** The file beside the queue file that keeps the last story start over a restart. Undefined: no queue file. */
+  private storyStartFile(): string | undefined {
+    return this.o.queueFile ? `${this.o.queueFile}.story-start` : undefined;
+  }
+
+  /** The last story start of the process before, or undefined (no file, unreadable, not a time). Never throws. */
+  private readStoryStart(): string | undefined {
+    const file = this.storyStartFile();
+    try {
+      if (!file || !existsSync(file)) return undefined;
+      const at = readFileSync(file, "utf8").trim();
+      if (!Number.isNaN(Date.parse(at))) return at;
+      this.storyStartProblem("the saved story start is not a time");
+    } catch (e) {
+      this.storyStartProblem(`the saved story start could not be read: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return undefined; // progress is unknown, not none: long-wait then judges a slot wait as it did before
+  }
+
+  /** Tells the operator that the story start could not be kept or read. Never throws. */
+  private storyStartProblem(text: string): void {
+    try {
+      (this.o.onProblem ?? ((l) => console.error(l)))(`! ${text}; the monitor judges a waiting story without it`);
+    } catch {
+      // a report never breaks the queue
+    }
+  }
+
+  /** Keeps the story start for the next process: a temporary file and a rename. A failed write only loses that, never the start of the job. */
+  private saveStoryStart(at: string): void {
+    const file = this.storyStartFile();
+    if (!file) return;
+    const tmp = `${file}.tmp`;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(tmp, at);
+      renameSync(tmp, file);
+    } catch (e) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // the leftover file is overwritten by the next save; the job must start anyway
+      }
+      this.storyStartProblem(`the story start could not be saved: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /** The jobs of the queue file; no file means none. Throws when the file cannot be read or is not a list of jobs. */
@@ -2154,6 +2204,11 @@ export class Scheduler {
     return this.lastStartAt;
   }
 
+  /** When a job of the story lane (no refinement run, no chore) last started since the process began; undefined: none yet. */
+  lastStoryStart(): string | undefined {
+    return this.lastStoryStartAt;
+  }
+
   /**
    * A job never inherits the gh identity of the code that called submit(), setPriority(), answer() or pump():
    * it starts in a host scope (a repository's watcher may be the caller).
@@ -2164,6 +2219,10 @@ export class Scheduler {
 
   private startJob(q: QueuedJob, account: string | undefined, group: string) {
     this.lastStartAt = new Date().toISOString();
+    if (!ownLane(q.source)) {
+      this.lastStoryStartAt = this.lastStartAt;
+      this.saveStoryStart(this.lastStartAt);
+    }
     const a: Active = {
       queued: q,
       controller: new AbortController(),

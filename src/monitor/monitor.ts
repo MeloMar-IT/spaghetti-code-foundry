@@ -45,7 +45,7 @@ import { collectTestTimes, readTestTimesFile, type TestTimeSample } from "./test
 import { unlistedCandidates, UnlistedTracker, type RunState } from "./unlisted.js";
 
 export interface MonitorDeps {
-  scheduler: Pick<Scheduler, "briefs" | "get" | "queue"> & Partial<Pick<Scheduler, "briefsAsync" | "lastStart" | "unreadableRunSince">>;
+  scheduler: Pick<Scheduler, "briefs" | "get" | "queue"> & Partial<Pick<Scheduler, "briefsAsync" | "lastStart" | "lastStoryStart" | "unreadableRunSince">>;
   /** The other watchers with their status. */
   watchers: () => { cfg: WatcherConfig; status: WatcherStatus; issues?: TrackedIssue[] }[];
   /** Set while the server waits to restart. */
@@ -405,7 +405,7 @@ export class Monitor {
       queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,
-      active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
+      active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), storyStart: this.d.scheduler.lastStoryStart?.(), restart: this.d.restart?.(), history,
       update, memory, disk, repairs: readRepairSubjects(), measures: sloIn.measures, evidence: sloIn.evidence, testTimes, selfTests: (this.d.selfTests ?? loadSelfTests)(),
       testRuns: testRunsOf(briefs.filter((b) => !isStoryRun(b, stories))),
       ciWatch: this.d.ciWatch?.(),
@@ -419,7 +419,7 @@ export class Monitor {
     let judged = input; // the inputs the findings come from: what is over is judged from the same ones
     const found = repairBlind(detectAll(detectors, input, blindOpts), {
       detectors, input, blind: blindOpts, now: start, used: (i) => { judged = i; },
-      again: () => ({ ...input, now: this.now(), queue: queueNow(), liveQueue: this.d.scheduler.queue(), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.() }),
+      again: () => ({ ...input, now: this.now(), queue: queueNow(), liveQueue: this.d.scheduler.queue(), lastStart: this.d.scheduler.lastStart?.(), storyStart: this.d.scheduler.lastStoryStart?.(), restart: this.d.restart?.() }),
       log: (l) => this.d.log(`[${this.cfg.id}] ${l}`),
     });
     // Read again: the repair above may have written lines that end or start a repair-failed finding.
