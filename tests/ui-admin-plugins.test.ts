@@ -71,8 +71,26 @@ describe("the Settings card", () => {
     const el = await card();
     const rows = el.all("tr").map((r) => r.textContent);
     expect(el.textContent).toContain("Kind");
-    expect(rows.some((t) => t.includes("audit") && t.includes("0.5") && !t.includes("Not declared"))).toBe(true);
+    expect(rows.some((t) => t.includes("audit") && t.includes("0.5") && t.includes("Not declared"))).toBe(true); // no needs
     expect(rows.some((t) => t.includes("/p/b.mjs") && t.includes("Not declared"))).toBe(true);
+  });
+
+  it("shows the settings, secrets and hosts a plugin declared, and None for an empty list", async () => {
+    const needs = { settings: ["site", "email"], secrets: ["my-token"], hosts: [] };
+    answers.push({ body: { plugins: [plugin({ kind: "audit", needsApi: "0.5", needs })], problems: [] } });
+    const el = await card();
+    for (const c of ["Settings", "Secrets", "Hosts"]) expect(el.textContent).toContain(c);
+    const row = el.all("tr").map((r) => r.textContent).find((t) => t.includes("my-token")) ?? "";
+    expect(row).toContain("site, email");
+    expect(row).toContain("None");
+    expect(row).not.toContain("Not declared");
+  });
+
+  it("words the declared lists the same way as the CLI", () => {
+    expect(ui.needsText({}, "hosts")).toBe("Not declared");
+    expect(ui.needsText({ needs: { secrets: [], hosts: [] } }, "settings")).toBe("Not declared");
+    expect(ui.needsText({ needs: { secrets: [], hosts: ["a.example"] } }, "hosts")).toBe("a.example");
+    expect(ui.needsText({ needs: { secrets: [], hosts: [] } }, "secrets")).toBe("None");
   });
 
   it("copes with an answer of an unknown shape", async () => {
