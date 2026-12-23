@@ -1770,6 +1770,40 @@ Only an owner of the repository and an admin can use the preview routes. `GET` a
 
 **Where you see it.** Simple's **Try it** button uses this preview (see [Simple: My projects and the project page](#simple-my-projects-and-the-project-page)). On the repository page, Advanced and Admin show a **Preview** section: the state, the version (with the run's id when it is a check), the address when the preview is ready, the start time, the reason, and the output as plain text, with **Read again**. The address is shown as a link only when it is `http://127.0.0.1:<port>/`.
 
+### Environments
+
+An environment is a place where your product runs, such as staging or production. An admin names the environments of a repository. The Foundry then answers two questions: which commit each environment runs, and whether the change of each story is in it.
+
+An admin sets the list with `PUT /api/admin/repos/:id/environments`, or in the **Environments** box of the repository page as YAML or JSON. Up to 10 environments, each with these fields:
+
+```yaml
+- name: staging                  # required: 1 to 40 characters; letters, digits, '.', '_' and '-'; starts with a letter or digit
+  github_environment: staging    # required: the GitHub deployment environment with this name (printable ASCII)
+  production: false              # optional: true for the production environment; at most one
+  workflow: deploy.yml           # optional: the workflow file that deploys it, in .github/workflows (no folder)
+  watch_minutes: 30              # optional: a whole number from 1 to 1440
+  smoke:                         # optional: a check of the running app
+    paths: ["/", "/health"]      # 1 to 20 paths, each starting with /
+    workflow: smoke.yml          # optional: the workflow file that runs the check
+```
+
+- `workflow`, `smoke`, `watch_minutes` and `production` are checked and stored; later parts of the Foundry use them. They change nothing on this page yet.
+- A bad list gets 400 with the field that is wrong, for example `environments.0.name: …`. `null`, `[]` or empty text clears the list.
+- The list covers every record of the same GitHub repository, and each save writes an audit line.
+- Only an admin can change it. The owner of the repository and admins can read it, as for the **Environments** section of the repository page.
+
+**Where the answer comes from.** Each environment's commit is the newest successful deployment that GitHub's deployments name, as on the repository page (see below). The story's commit is the commit its newest merged run pushed to `develop` (or to `main` for a hotfix). A story that has a hotfix run counts too. The change is in an environment when the deployed commit contains the story's commit. Git checks this in the local copy of the repository (`git merge-base --is-ancestor`), and a deployed commit that is the story's own commit needs no copy.
+
+**What the answers mean.** Each environment of a story shows one of these:
+
+- **Deployed to staging** — the deployed commit contains the story's change.
+- **Not deployed yet** — the environment has a deployment, but it does not contain the change yet. When nothing is deployed there, the same line appears.
+- **unknown for staging** — the Foundry could not tell. The reason is stored with the answer, and it is one of these: GitHub could not be read; the run pushed no commit to `develop` or `main`; there is no local copy of the repository yet; the check took more than 10 seconds; or the page's 20-second time limit ran out (read again to finish).
+
+**"Deployed to" needs the local copy.** A story whose commit is not the deployed commit is compared in the local copy of the repository. That copy is made by the first run of the repository. Until it exists, such a story shows unknown with the reason that says so. A story that is already the deployed commit shows as deployed without it.
+
+**On the epic page.** Each story of an epic shows a muted line under it, such as "Deployed to staging; unknown for production". A story with no merged run shows no line. The page asks in batches of 50 stories. If a request fails, the epic keeps its stories and shows one muted note, "Could not read where these changes are deployed.". The API answers `storiesComplete: false` when it stopped before every run was read (at most 1,500 runs are read); the page does not show that yet.
+
 ### Environments on the repository page
 
 The repository page has an **Environments** section right after **Preview**. For each environment that an admin named (see the permission table for `PUT /api/admin/repos/:id/environments`), it shows what GitHub's deployments say is live there: the short commit (7 characters), how long ago it was deployed, and its address when it is an `https` address (other text is shown as plain text). An environment with a successful deployment is read from GitHub's newest deployment whose latest status is `success`; a newer deployment that is still in progress is skipped. Each environment shows one of four lines:
@@ -8108,7 +8142,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/repos/:id/run-image` | yes | yes | admin | name the own run image of your repository (an admin: any repository): { image: "name@sha256:…" } or null for the Foundry's image; only a digest is accepted; runs use it only with containers.runs on and after an administrator adds it to containers.allowed_images; writes an audit line |
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
-| `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told |
+| `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told; with `?issues=1,2` (at most 50 numbers, 400 otherwise) also `stories`: per issue the commit of its newest merged run and whether each environment has it, `unknown` when the checks take longer than 20 seconds |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
 | `DELETE /api/repos/:id/preview` | yes | yes | admin | stop the preview of your repository and remove its folder |
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
