@@ -23,6 +23,8 @@ if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
 fi
 echo "gh $*" >> "$FAKE_GH_LOG"
+# $FAKE_GH_LOG.raw: the same lines written with printf, so the backslashes of an argument (a jq program) stay as they are.
+printf 'gh %s\n' "$*" >> "$FAKE_GH_LOG.raw"
 # "--version" prints the two lines of the real tool. $FAKE_GH_SIGNED_OUT=1: every other call fails like gh without a login (exit 4).
 if [ "$1" = "--version" ]; then echo "gh version 2.0.0 (2024-01-01)"; echo "https://github.com/cli/cli/releases/tag/v2.0.0"; exit 0; fi
 if [ -n "$FAKE_GH_SIGNED_OUT" ]; then printf 'To get started with GitHub CLI, please run:  gh auth login\nAlternatively, populate the GH_TOKEN environment variable with a GitHub API authentication token.\n' >&2; exit 4; fi
@@ -246,13 +248,17 @@ esac
 # $FAKE_GH_FAIL_CREATE_AT=<n>: the nth create call (the count is kept in $FAKE_GH_LOG.creates) fails with $FAKE_GH_FAIL_TEXT (default "boom").
 api_fail() { [ "$FAKE_GH_FAIL_API" = "$1" ] && { printf '%s\n' "${FAKE_GH_FAIL_TEXT:-boom}" >&2; exit 1; }; }
 # "api repos/R/actions/runs?branch=…" (story ci-last) answers $FAKE_GH_CI_RUNS (the JSON of the runs list), or no runs when it is unset;
-# $FAKE_GH_FAIL_API=ci makes it fail.
+# $FAKE_GH_FAIL_API=ci makes it fail. A query with status=failure (story ci-failed-run) answers run 123 when $FAKE_GH_CI_RUNS is unset
+# (like "run list" below).
+# "run list" (the old step text) prints $FAKE_GH_RUN_IDS when it is set (also empty), else 123. "run view <id> … --json workflowName,headSha,headBranch,url"
+# prints $FAKE_GH_RUN_SUMMARY (default: four lines, workflow CI); any other "run view" prints $FAKE_GH_FAILED_LOG (default: one FAIL line).
 case "$all" in
   "api repos/"*"/actions/runs?"*)
     api_fail ci
     # $FAKE_GH_ACTION_RUNS (the CI watch, further down) answers per branch: leave the call to it
     if [ -n "$FAKE_GH_ACTION_RUNS" ] && [ -z "$FAKE_GH_CI_RUNS" ]; then :; else
-      if [ -n "$FAKE_GH_CI_RUNS" ]; then printf '%s\n' "$FAKE_GH_CI_RUNS"; else echo '{"total_count":0,"workflow_runs":[]}'; fi
+      if [ -n "$FAKE_GH_CI_RUNS" ]; then printf '%s\n' "$FAKE_GH_CI_RUNS"
+      else case "$all" in *"status=failure"*) echo '{"total_count":1,"workflow_runs":[{"id":123,"conclusion":"failure"}]}' ;; *) echo '{"total_count":0,"workflow_runs":[]}' ;; esac; fi
       exit 0
     fi ;;
   "api repos/"*"/issues -X POST --input -")
@@ -683,8 +689,13 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
     n=$(($(cat "$FAKE_GH_LOG.checks" 2>/dev/null || echo 0) + 1)); echo "$n" > "$FAKE_GH_LOG.checks"
     if [ -n "$FAKE_GH_CI_FAILS" ] && [ "$n" -le "$FAKE_GH_CI_FAILS" ]; then echo "test  fail  1m"; exit "${FAKE_GH_CI_EXIT:-1}"; fi
     echo "test  pass  1m" ;;
-  "run list")    case "$*" in *workflowName*) printf '%s' "${FAKE_GH_RUNS:-[]}" ;; *) echo 123 ;; esac ;;
-  "run view")    echo "FAIL src/app.test.js: expected 2, got 3" ;;
+  "run list")    case "$*" in *workflowName*) printf '%s' "${FAKE_GH_RUNS:-[]}" ;; *) if [ -n "${FAKE_GH_RUN_IDS+x}" ]; then printf '%s' "$FAKE_GH_RUN_IDS"; [ -z "$FAKE_GH_RUN_IDS" ] || echo; else echo 123; fi ;; esac ;;
+  "run view")    case "$*" in
+                   *"--json workflowName,headSha,headBranch,url"*)
+                     if [ -n "${FAKE_GH_RUN_SUMMARY+x}" ]; then printf '%s\n' "$FAKE_GH_RUN_SUMMARY"
+                     else printf 'workflow: CI\ncommit: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbranch: main\nurl: https://github.com/o/r/actions/runs/%s\n' "$3"; fi ;;
+                   *) if [ -n "${FAKE_GH_FAILED_LOG+x}" ]; then printf '%s\n' "$FAKE_GH_FAILED_LOG"; else echo "FAIL src/app.test.js: expected 2, got 3"; fi ;;
+                 esac ;;
   "pr merge")    # $FAKE_GH_CONTRACT: "pr merge <n>" marks that pull request of $FAKE_GH_LOG.prs.json as MERGED
                  if [ -n "$FAKE_GH_CONTRACT" ] && [ -f "$FAKE_GH_LOG.prs.json" ]; then
                    node -e 'const fs=require("fs"),[f,n]=process.argv.slice(1);const l=JSON.parse(fs.readFileSync(f,"utf8"));for(const p of l)if(String(p.number)===n)p.state="MERGED";fs.writeFileSync(f,JSON.stringify(l))' "$FAKE_GH_LOG.prs.json" "$3"
