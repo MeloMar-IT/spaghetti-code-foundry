@@ -32,7 +32,8 @@ const PLAIN_TEXT = String.raw`
     + ([.comments[] | "\n--- comment by \(.author.login):\n\(.body)"] | join("\n"))`;
 const AUTHORS_QUERY = String.raw`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){author{login} editor{login}}}}`;
 const AUTHORS_JQ = String.raw`.data.repository.issue | [(.author.login // ""), (.editor.login // "")] | join(" ")`;
-const CHANGE_TEXT = String.raw`"# PR #\(.number // "") \(.title)\n\(.body)\n"`;
+const CI_RUN_TEXT = String.raw`"workflow: \(.workflowName)\ncommit: \(.headSha)\nbranch: \(.headBranch)\nurl: \(.url)"`;
+const CHANGE_TEXT =String.raw`"# PR #\(.number // "") \(.title)\n\(.body)\n"`;
 const REVIEW_COMMENTS = String.raw`.[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.user.login) on \(.path):\(.line // .original_line):\n\(.body)\n"`;
 const REVIEWS = String.raw`
   (.reviews[] | select(.body != "") | "--- review by \(.author.login) (\(.state)):\n\(.body)\n"),
@@ -330,6 +331,12 @@ export class GitHubStore implements StoryStore {
     const out = await gh(["api", `repos/${this.repo}/actions/runs?branch=${encodeURIComponent(branch)}&status=completed&per_page=100`], undefined, timeoutMs);
     return `${JSON.stringify(lastCiOf(JSON.parse(out)))}\n`;
   }
+  async stepCiRun(runId: number, timeoutMs = 30_000): Promise<number> {
+    return ghInherit(["run", "view", String(number(runId, "a run number")), "--repo", this.repo, "--json", "workflowName,headSha,headBranch,url", "--jq", CI_RUN_TEXT], undefined, timeoutMs);
+  }
+  async stepCiFailedLog(runId: number, timeoutMs = 120_000): Promise<number> {
+    return ghInherit(["run", "view", String(number(runId, "a run number")), "--repo", this.repo, "--log-failed"], undefined, timeoutMs);
+  }
   async stepChecks(branch: string): Promise<number> {
     return ghInherit(["pr", "checks", branchRef(branch), "--repo", this.repo, "--watch", "--fail-fast", "--interval", "20"]);
   }
@@ -486,8 +493,9 @@ export class GitHubStore implements StoryStore {
     return { id: typeof r?.id === "number" ? r.id : 0, url: typeof r?.html_url === "string" ? r.html_url : "" };
   }
 
-  async probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
-    const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", "github.com"], "");
+  /** `host` is github.com unless the repository is on a GitHub Enterprise Server host (#1729). */
+  async probeAccess<R>(run: GhRunner<R>, host: string = "github.com"): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
+    const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", host], "");
     const [stories, changes] = await Promise.allSettled([probe("issues?per_page=1"), probe("pulls?per_page=1&state=all")]);
     return { stories: stories!, changes: changes! };
   }

@@ -1,13 +1,13 @@
 import { YAMLParseError } from "yaml";
 import { ZodError } from "zod";
-import { ConfigIssuesError, type Config, type ConnectorConfig, type PluginConfig, type ServiceConfig } from "../config.js";
+import { ConfigIssuesError, type Config, type ConnectorConfig, type EnterpriseHost, type PluginConfig, type ServiceConfig } from "../config.js";
 
-type View = Omit<Config, "notify" | "plugins" | "services" | "connectors"> & { notify: Omit<Config["notify"], "slack_webhook"> & { slack_webhook_set: boolean } };
+type View = Omit<Config, "notify" | "plugins" | "services" | "connectors" | "github_enterprise"> & { notify: Omit<Config["notify"], "slack_webhook"> & { slack_webhook_set: boolean } };
 
 /** The settings as the API shows them: no Slack webhook, only whether one is set. */
 export function configView(c: Config): View {
   const { slack_webhook, ...notify } = c.notify;
-  const { plugins: _plugins, services: _services, connectors: _connectors, ...rest } = c;
+  const { plugins: _plugins, services: _services, connectors: _connectors, github_enterprise: _enterprise, ...rest } = c;
   return { ...rest, notify: { ...notify, slack_webhook_set: typeof slack_webhook === "string" && slack_webhook !== "" } };
 }
 
@@ -43,6 +43,12 @@ export function withStoredServices(body: unknown, stored: readonly ServiceConfig
 export function withStoredConnectors(body: unknown, stored: readonly ConnectorConfig[]): unknown {
   if (!isObj(body) || !stored.length) return body;
   return { ...body, connectors: stored };
+}
+
+/** The body of a save with the stored GitHub Enterprise Server hosts put back (#1729), so a save from the interface never removes them. Never changes `body`. */
+export function withStoredEnterprise(body: unknown, stored: readonly EnterpriseHost[]): unknown {
+  if (!isObj(body) || !stored.length) return body;
+  return { ...body, github_enterprise: stored };
 }
 
 /** Why the stored file cannot be read, for an API answer. Never the YAML parser's own words: they quote the lines around the error. */

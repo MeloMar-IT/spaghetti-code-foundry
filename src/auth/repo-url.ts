@@ -31,7 +31,13 @@ const stripGit = (path: string) => {
 };
 
 /** The identity of a GitHub repository: the same for any case, a final ".git" and the https or ssh form. */
-export const githubKey = (name: string) => `github.com/${stripGit(name).toLowerCase()}`;
+export const githubKey = (name: string) => githubKeyOn(GITHUB_HOST, name);
+
+/** The host of github.com itself. */
+export const GITHUB_HOST = "github.com";
+
+/** The identity of a repository "owner/name" on a GitHub host (github.com or a GitHub Enterprise Server host, #1729). */
+export const githubKeyOn = (host: string, name: string) => `${host.toLowerCase()}/${stripGit(name).toLowerCase()}`;
 
 export interface ParsedRepoUrl {
   /** The URL as it is stored. It parses to itself. */
@@ -133,4 +139,27 @@ export function tryParseRepoUrl(input: unknown): ParsedRepoUrl | undefined {
 export function githubNameOf(url: string): string | undefined {
   const p = tryParseRepoUrl(url);
   return p?.github !== undefined ? p.key.slice("github.com/".length) : undefined;
+}
+
+/** An explicit non-default port in an https or ssh address: `p.url` drops a default port, so any port left is a different service. */
+const hasPort = (url: string) => /^(?:https|ssh):\/\/[^/]*:\d+\//.test(url);
+
+/**
+ * The host and "owner/name" of an address on github.com or on one of the GitHub Enterprise Server `hosts` the admin listed
+ * (#1729); undefined for any other address, a host that is not listed, an explicit port or a path that is not "owner/name".
+ */
+export function githubRepoOf(url: string, hosts: readonly string[]): { host: string; name: string } | undefined {
+  const p = tryParseRepoUrl(url);
+  if (!p) return undefined;
+  if (p.github !== undefined) return { host: GITHUB_HOST, name: p.key.slice(GITHUB_HOST.length + 1) };
+  if (!hosts.some((h) => h.toLowerCase() === p.host) || hasPort(p.url)) return undefined;
+  const name = p.key.slice(p.host.length + 1);
+  return validGithubName(name) ? { host: p.host, name } : undefined;
+}
+
+/** The entry of `list` for the Enterprise host of an address (never github.com); undefined when there is none. */
+export function enterpriseHostOf<T extends { host: string }>(url: string, list: readonly T[]): T | undefined {
+  const r = githubRepoOf(url, list.map((e) => e.host));
+  if (!r || r.host === GITHUB_HOST) return undefined;
+  return list.find((e) => e.host.toLowerCase() === r.host);
 }

@@ -48,7 +48,8 @@ const detail = (over: any = {}) => ({
 });
 const status = (code: number) => Object.assign(new Error("boom"), { status: code });
 const repoRows = [{ id: "r1", github: "acme/app", owner: "me" }];
-const api = (over: any = {}) => ({ repos: vi.fn(async () => repoRows), allRepos: vi.fn(async () => repoRows), epic: vi.fn(async () => detail()), ...over });
+const api = (over: any = {}) => ({ repos: vi.fn(async () => repoRows), allRepos: vi.fn(async () => repoRows), epic: vi.fn(async () => detail()), repoEnvironments: vi.fn(async () => ({ environments: [], list: [], stories: [] })), ...over });
+const deployedEntry = (issue: number, ...envs: [string, boolean | null][]) => ({ issue, commit: "a".repeat(40), environments: envs.map(([name, deployed]) => ({ name, deployed })) });
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const box = () => dom.h("div", {}) as FakeElement;
 const render = (b: FakeElement, a: any, extra: any = {}) => ep.renderEpic(b, { id: "12", timeZone, now: () => now, a, query: { repo: "acme/app" }, ...extra });
@@ -281,6 +282,61 @@ describe("renderEpic", () => {
     await tick();
     expect(b.textContent).toContain("Could not refresh.");
     expect(b.textContent).toContain("Expected finish");
+  });
+
+  describe("where the stories are deployed", () => {
+    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ issue: 100 + i, title: `S${i}`, state: "done", words: "Done", createdAt: "2026-10-01T00:00:00Z" }));
+    const li = (b: FakeElement, issue: number) => b.all("li").find((x) => x.textContent.includes(`#${issue} `))!;
+
+    it("asks once for a few stories and shows the line inside the story", async () => {
+      const b = box();
+      const repoEnvironments = vi.fn(async () => ({ stories: [deployedEntry(20, ["staging", true], ["prod", null]), { issue: 21, commit: null, environments: [] }] }));
+      await render(b, api({ repoEnvironments }));
+      expect(repoEnvironments).toHaveBeenCalledTimes(1);
+      expect(repoEnvironments).toHaveBeenCalledWith("r1", [20, 21, 22]);
+      expect(li(b, 20).textContent).toContain("Deployed to staging; unknown for prod");
+      expect(li(b, 21).textContent).not.toContain("Deployed");
+    });
+
+    it("sends 51 stories in two calls, one after the other, and shows the lines of both", async () => {
+      const b = box();
+      const repoEnvironments = vi.fn(async (_id: string, issues: number[]) => ({ stories: issues.map((n) => deployedEntry(n, ["staging", n === 100 ? true : false])) }));
+      await render(b, api({ epic: vi.fn(async () => detail({ stories: many(51), chains: { nodes: [], edges: [], outside: [], cycles: [] } })), repoEnvironments }));
+      expect(repoEnvironments.mock.calls.map((c) => (c[1] as number[]).length)).toEqual([50, 1]);
+      expect(li(b, 100).textContent).toContain("Deployed to staging");
+      expect(li(b, 150).textContent).toContain("Not deployed yet");
+    });
+
+    it("shows one muted note when a call fails, and still lists the stories", async () => {
+      const b = box();
+      await render(b, api({ repoEnvironments: vi.fn(async () => { throw status(500); }) }));
+      expect(b.textContent.split("Could not read where these changes are deployed.").length - 1).toBe(1);
+      expect(b.all("li").some((x) => x.textContent.includes("#22 "))).toBe(true);
+    });
+
+    it("makes no call for an epic without stories", async () => {
+      const repoEnvironments = vi.fn(async () => ({ stories: [] }));
+      await render(box(), api({ epic: vi.fn(async () => detail({ stories: [], chains: { nodes: [], edges: [], outside: [], cycles: [] } })), repoEnvironments }));
+      expect(repoEnvironments).not.toHaveBeenCalled();
+    });
+
+    it("drops the lines of the old answer on a refresh, and ignores a late answer after cleanup", async () => {
+      const b = box();
+      let release: (v: any) => void = () => {};
+      const repoEnvironments = vi.fn()
+        .mockResolvedValueOnce({ stories: [deployedEntry(20, ["staging", true])] })
+        .mockImplementation(() => new Promise((r) => { release = r; }));
+      const close = await render(b, api({ repoEnvironments }));
+      expect(li(b, 20).textContent).toContain("Deployed to staging");
+      button(b, "↻ Refresh").click();
+      await tick();
+      expect(li(b, 20).textContent).not.toContain("Deployed to");
+      close();
+      const before = b.textContent;
+      release({ stories: [deployedEntry(21, ["staging", true])] });
+      await tick();
+      expect(b.textContent).toBe(before);
+    });
   });
 
   it("draws nothing after the cleanup, when a refresh answer arrives late", async () => {

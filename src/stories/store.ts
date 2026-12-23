@@ -157,6 +157,10 @@ export interface StoryStore {
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
   /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. GitHub only. */
   openChangesForReview?(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** Prints workflow, commit, branch and address of one CI run, as gh does (live gh: its output and exit status). GitHub only. */
+  stepCiRun?(runId: number, timeoutMs?: number): Promise<number>;
+  /** Prints the log of the failed jobs of one CI run, as `gh run view --log-failed` (live gh). GitHub only. */
+  stepCiFailedLog?(runId: number, timeoutMs?: number): Promise<number>;
   /** The login the store acts as (`gh api user`). */
   stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
@@ -193,7 +197,7 @@ export interface StoryStore {
   // synchronous part
   sync(run: GhCall): SyncStories;
   /** Reads one page of the stories and of the pull requests with the caller's runner; one failing does not stop the other. */
-  probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
+  probeAccess<R>(run: GhRunner<R>, host?: string): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
   // code platform: commits, CI, releases (the platform's text, unchanged; the caller parses it)
   branchHead(branch: string, timeoutMs?: number): Promise<string>;
   fileAt(path: string, commit: string, timeoutMs?: number): Promise<string>;
