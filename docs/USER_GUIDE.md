@@ -6008,6 +6008,20 @@ flowchart LR
   - **When the batch fails,** it is tested in halves until the story that breaks it is found. A result
     that is already known is not tested again. The other stories go on. The story that breaks it
     takes its own turn, is not batched again with the same code, and is fixed as usual.
+  - **Tests of the search run on GitHub (#1864)** when GitHub answers for the commit (see
+    [Tests on GitHub](#tests-on-github)). Every test of the search asks GitHub first, so a red batch
+    of four does not start a full run on this computer. Only a commit that GitHub gives no answer for
+    is tested here. A commit that already failed alone in the search is not tested in full again: it
+    goes to `red_develop` at once.
+  - **Limits on the search.** The search holds `develop` for at most 30 minutes after its first red
+    test run (`FACTORY_BATCH_RED_LIMIT_SEC`), for at most 12 test runs, and for at most 4 hours in all
+    (`FACTORY_BATCH_DEADLINE_SEC`). When a limit is reached before a new test run, the batch is
+    dropped: the other stories go back in line and this story is tested on its own, once. A commit
+    that already has an answer is always used.
+  - **What the log says.** When the search ends, the log of the step and the run say how long
+    `develop` was held and how many test runs that took, for example `develop held for 42 min by the
+    batch search, 6 test runs (5 on GitHub, 1 on this computer)`. The same line is printed before the
+    push.
   - **Never batched:** hotfixes, stories with merge conflicts, local projects, stories that started
     with failing tests, stories whose merge was repaired, and runs with `reuse_test_results: no` or
     another `test_cmd`. A story that conflicts with the batch is left out and merges on its own turn.
@@ -7062,6 +7076,8 @@ How it works, before each test step that would run the full suite (`baseline_tes
 There is no answer, and the tests run here, when: `github_tests` is `no`; the repository is not on github.com; there is no workflow that starts on a push to `ci/…` (a workflow with `on: push` and no branch filter, or with `branches: ['ci/**']`, does); the code has uncommitted changes; the repository's test command already sends the code to GitHub itself (the Foundry's own `scripts/github-tests.mjs`); the step has no sign-in for the repository; GitHub does not start a run within 5 minutes or does not finish within 30 minutes (`GITHUB_TESTS_START_SEC`, `GITHUB_TESTS_WAIT_SEC`); the whole check (clean-up, both tries and the waits) does not fit in 2900 seconds (`GITHUB_TESTS_BUDGET_SEC`, which can only be set lower); or a call to GitHub keeps failing. When the budget runs out before a second try can start, the answer is "no time left to send the commit to GitHub a second time" and the tests run here.
 
 The temporary branch is written down in the run folder (`github-ci-branches/`) before it is sent, and removed from there only after GitHub confirms the deletion. If the step is stopped in between, the next run of the step deletes that branch first. Only branch names of the form `ci/scf-<commit>-<time>` are ever deleted this way. The story's own test steps still run only the quick tests locally when `quick_test_cmd` is set, because that is cheaper; the full suite then runs on GitHub in `baseline_tests` and `test_develop`.
+
+The stories-tested-together search (`merge_batch_size`) asks GitHub for each of its test runs, one commit at a time. A commit that GitHub answers is not tested here; a commit without an answer is tested here, and the next commit is asked again.
 
 A watcher with `test_cmd: auto` uses this path, which runs on Linux, so tests that only run on macOS are skipped; keep a test command of your own for them.
 

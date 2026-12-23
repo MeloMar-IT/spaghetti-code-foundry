@@ -3092,7 +3092,7 @@ const STORY_DEVELOP = {};
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
-      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge"',
+      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked"',
       '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.',
       'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
       'if [ "$code" -ne 0 ]; then',
@@ -3337,8 +3337,37 @@ const STORY_DEVELOP = {};
       '[ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no',
       // Stories tested together: this finds the commit to push. The tests below then find it "already tested"; they are
       // the only ones that record it, so whatever goes wrong in the search, nothing untested is pushed.
+      // The own merge failed alone in the batch search (develop-batch.mjs writes batch-alone-red): it is not tested again. This is
+      // read from its own file, not from batch.json, so a step that runs again after the batch was dropped does the same.
+      'alone_red() {',
+      '  if [ -s "{{run.dir}}/batch-alone-red" ] && [ "$(cat "{{run.dir}}/batch-alone-red")" = "$(git rev-parse HEAD)" ]; then',
+      '    node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null || true',
+      '    echo; echo "=== summary ==="',
+      '    echo "result: FAILED — this merge, with only this story, failed in the batch search; it is not tested again" | tee -a "{{run.dir}}/last-tests.txt"',
+      '    exit 1',
+      '  fi',
+      '}',
+      'alone_red',
+      // Each test of the search runs on GitHub when GitHub answers for this repository (the engine runs the trusted helper before
+      // each visit of this step, for the commit that is checked out; this step holds no sign-in). A commit without an answer ends
+      // the visit with BATCH_GITHUB: the step runs again after the helper. GitHub gave no answer for that commit: it runs here.
+      // Every test of the search asks GitHub: a commit without an answer ends the visit, and the helper answers it. A commit that
+      // GitHub answered "none" for is tested here. The search runs here only when the helper has not been used in this run
+      // (no github-tests.json), when a red baseline needs local names, or when github_tests is off.
+      'gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && [ -f "{{run.dir}}/github-tests.json" ] && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi',
+      // A commit that was already handed to the helper (batch-github-asked) and still has no result file: the helper failed before it
+      // wrote one (no sign-in, a crash). It is tested here, so a failing helper cannot send the step round in circles.
+      'gh_ready() {',
+      '  [ -z "$gh_on" ] && return 0',
+      '  node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" >/dev/null 2>&1; [ $? -le 1 ] && return 0',
+      '  node "$FACTORY_TOOLS/github-ci.mjs" asked "{{run.dir}}" && return 0',
+      '  [ "$(cat "{{run.dir}}/batch-github-asked" 2>/dev/null)" = "$(git rev-parse HEAD)" ] && { echo "batch: GitHub gave no result for this commit — it is tested here"; return 0; }',
+      '  return 1',
+      '}',
+      'to_github() { echo "batch: $1 goes to GitHub — this step runs again when GitHub has answered"; git rev-parse HEAD > "{{run.dir}}/batch-github-asked"; echo "BATCH_GITHUB"; exit 0; }',
       'if [ -f "{{run.dir}}/batch.json" ]; then',
       '  while node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; do',
+      '    gh_ready || to_github "the next test run of the search"',
       '    ( ' + testsRunReuse.split("\n").join("\n      ") + ' ); bcode=$?',
       '    if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi',
       '    outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass',
@@ -3346,16 +3375,21 @@ const STORY_DEVELOP = {};
       '    node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || break',
       '  done',
       '  tested=$(git rev-parse HEAD)',
+      '  alone_red',
+      // The commit that is tested in full next (the search is over, or it was dropped and this story goes alone) has GitHub's
+      // answer, or GitHub is asked for it first.
+      '  gh_ready || to_github "the test of this commit"',
       'fi',
       swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyAfterLoad +
         '\n# Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.' +
         '\nif [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/develop-tested"; fi' +
         '\nexit "$code"'),
     ].join("\n"),
-    max_visits: 10,
+    // A batch search goes to GitHub with one visit for each test of it (BATCH_GITHUB, at most 12 tests, see develop-batch.mjs).
+    max_visits: 25,
     // The guard above cannot use on_failure: that is red_develop, which would treat it as a red test. Routes are read
     // on success only, so the guard prints NOT_ON_DEVELOP, exits 0, and this route fails the run.
-    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }],
+    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }, { if: "^BATCH_GITHUB\\s*$", goto: "test_develop" }],
     // risky_gate_develop first: a repair after the reliability approval is checked again before develop is pushed.
     on_success: "risky_gate_develop",
     on_failure: "red_develop",
