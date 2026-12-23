@@ -13,7 +13,7 @@ import { markedRunning, markRunInterrupted, recoverRunBeforeRead, RESTART_INTERR
 import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
+import { listAllRunIds, listAllRunIdsStrict, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
@@ -1126,6 +1126,28 @@ export class Scheduler {
         const live = this.liveBrief(b);
         return match(live) ? [live] : [];
       });
+  }
+
+  /**
+   * Every run that matches, and how many run folders or listings could not be read (no brief: a run.json that is damaged, being written
+   * or not accessible; a runs folder or workspace listing that failed).
+   * A caller that must not miss a run (a retry that could restart work a person stopped) holds when `unreadable` is not 0.
+   */
+  runsMatching(match: (b: RunBrief) => boolean): { found: RunBrief[]; unreadable: number } {
+    const briefs = new Map(this.rawBriefs().map((b) => [b.dirName, b]));
+    const found: RunBrief[] = [];
+    const listing = listAllRunIdsStrict(this.o.runsDir);
+    let unreadable = listing.incomplete; // a folder or run.json that could not be looked at counts too: it may be the run asked for
+    for (const { id, runsDir } of listing.runs) {
+      const b = briefs.get(id) ?? readIndexSlot(runsDir, id)?.entry?.brief;
+      if (!b) {
+        unreadable += 1;
+        continue;
+      }
+      const live = this.liveBrief(b);
+      if (match(live)) found.push(live);
+    }
+    return { found, unreadable };
   }
 
   list(limit = 100): RunSummary[] {

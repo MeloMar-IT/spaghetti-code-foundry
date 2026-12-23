@@ -10,10 +10,10 @@ import type { Names } from "../src/monitor/clean.js";
 import { countStoriesMade, writeLog, type LogEntry, type Verdict } from "../src/monitor/guard.js";
 import { mergeAlert, type FaultInvestigation, type ProductFault } from "../src/product-faults/model.js";
 import {
-  FAULT_NO_STORY_AUTONOMY, FAULT_NO_WATCHER, FAULT_PROBLEM_CREATE, FAULT_PROBLEM_PENDING, FAULT_PROBLEM_SEARCH, FAULT_PROBLEM_TEXT, faultFullText, faultHeldNote, faultLimitNote, faultMarker,
+  FAULT_HOTFIX_LABEL, FAULT_NO_STORY_AUTONOMY, FAULT_NO_WATCHER, FAULT_PROBLEM_CREATE, FAULT_PROBLEM_PENDING, FAULT_PROBLEM_SEARCH, FAULT_PROBLEM_TEXT, faultFullText, faultHeldNote, faultLimitNote, faultMarker,
   faultHash, faultStory, faultsWantingStory, fileFaultStories, issueWithMarker, type FaultStoryDeps, type FaultStoryInput,
 } from "../src/product-faults/stories.js";
-import { listProductFaults, readFaultStories, saveFaultStory, storiesFile } from "../src/product-faults/store.js";
+import { listProductFaults, readFaultStories, readHotfixFile, readProductFault, recordIntake, saveFaultStory, storiesFile, type FaultStory } from "../src/product-faults/story-files.js";
 import type { RestIssue } from "../src/github.js";
 import { fakeGithub, type FakeIssue } from "./helpers/fake-github.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
@@ -140,6 +140,8 @@ describe("a story for a bug in a private repository", () => {
     const store = () => ({
       listAll: async () => ({ issues: [], cut: true }),
       create: async () => { throw new Error("no create expected"); },
+      setLabels: async () => undefined,
+      stateAndLabels: async () => ({ state: "OPEN", labels: [] }),
     });
     const search = async (_repo: string, needle: string) => {
       asked.push(needle);
@@ -199,6 +201,8 @@ describe("a story for a bug in a private repository", () => {
         return { issues: [], cut: o.pages === 3 };
       },
       create: async () => ({ number: 9, html_url: "https://github.com/acme/shop/issues/9" }) as never,
+      setLabels: async () => undefined,
+      stateAndLabels: async () => ({ state: "OPEN", labels: [] }),
     });
     let calls = 6;
     const r = await run({
@@ -215,7 +219,7 @@ describe("a story for a bug in a private repository", () => {
     const f = fault(1);
     write(f);
     let listedCalls = 0;
-    const store = () => ({ listAll: async () => { listedCalls++; return { issues: [], cut: false }; }, create: async () => ({ number: 9, html_url: "" }) as never });
+    const store = () => ({ listAll: async () => { listedCalls++; return { issues: [], cut: false }; }, create: async () => ({ number: 9, html_url: "" }) as never, setLabels: async () => undefined, stateAndLabels: async () => ({ state: "OPEN", labels: [] }) });
     const r = await run({ store, budget: { left: () => 3, spend: () => undefined } });
     expect(r).toEqual({ made: 0, taken: 0 });
     expect(listedCalls).toBe(0);
@@ -250,7 +254,8 @@ describe("a story for a bug in a private repository", () => {
       record: (e) => writeLog(e, { file: log, now: NOW }),
       lock: (fn) => {
         locks += 1;
-        if (locks === 2) throw new Error("disk full"); // the second write: the story after the create
+        // lock 1 is applyIntake at the start of the check, lock 2 the pending save, lock 3 the story after the create
+        if (locks === 3) throw new Error("disk full");
         return fn();
       },
     });
@@ -549,5 +554,167 @@ describe("the story record", () => {
     expect(r.map.size).toBe(0);
     expect(r.partial).toBe(true);
     expect(readFileSync(file, "utf8")).toContain(f.id); // the fault record is not touched
+  });
+});
+
+describe("the labels of a new story of an urgent fault (#1805)", () => {
+  const at = NOW.toISOString();
+  const mark = (f: ProductFault, extra: Partial<FaultStory>) => saveFaultStory(f.id, () => ({ at, ...extra }), NOW, file);
+
+  it("makes a story without labels for a fault that waits for a decision, and keeps the urgent mark and the held mark", async () => {
+    const f = fault(1);
+    write(f);
+    mark(f, { urgent: { at, by: "alert" } });
+    expect(await run()).toEqual({ made: 1, taken: 0 });
+    expect(gh.createdBodies()[0]).toMatchObject({ title: "Product fault: TypeError 1", labels: [] });
+    expect(bodyOf()).toContain("Cause: The parser drops the last line."); // the story still has the cause and the evidence
+    expect(bodyOf()).toContain("Evidence (observed): The fault names the parser.");
+    expect(stories().get(f.id)).toMatchObject({ issue: 101, urgent: { by: "alert" }, held: true });
+    expect(stories().get(f.id)).not.toHaveProperty("labelled");
+    expect(stories().get(f.id)).not.toHaveProperty("pending");
+  });
+
+  it("makes the story with the hotfix label and the build label when a person approved before the create, and marks it labelled", async () => {
+    const f = fault(1);
+    write(f);
+    mark(f, { urgent: { at, by: "alert" }, hotfix: { decision: "approve", at, by: randomUUID(), label: "bug" } });
+    await run();
+    expect(gh.createdBodies()[0]!.labels).toEqual(["bug", "build"]);
+    expect(stories().get(f.id)?.labelled).toBeDefined();
+  });
+
+  it("gives a declined story only the build label", async () => {
+    const f = fault(1);
+    write(f);
+    mark(f, { urgent: { at, by: "alert" }, hotfix: { decision: "decline", at, by: randomUUID() } });
+    await run();
+    expect(gh.createdBodies()[0]!.labels).toEqual(["build"]);
+    expect(stories().get(f.id)?.labelled).toBeDefined();
+  });
+
+  it("builds an urgent fault as a normal bug when the hotfix path was off at the mark, and a fault that is not urgent as before", async () => {
+    const f = fault(1);
+    const g = fault(2);
+    write(f, g);
+    mark(f, { urgent: { at, by: "alert", normal: "Hotfixes to main are switched off." } });
+    left = 30; // calls for both faults
+    await run();
+    expect(gh.createdBodies().map((b) => b.labels)).toEqual([["build"], ["build"]]);
+    expect(stories().get(f.id)).not.toHaveProperty("held");
+  });
+
+  it("sees an urgent mark that was written after the check read the faults: the labels come from the entry of the pending save", async () => {
+    const f = fault(1);
+    write(f);
+    // the mark is written while the check waits for the visibility, after it read the record and before the create
+    await run({
+      visibility: async () => {
+        mark(f, { urgent: { at, by: "alert" } });
+        return "private";
+      },
+    });
+    expect(gh.createdBodies()[0]!.labels).toEqual([]);
+    expect(stories().get(f.id)).toMatchObject({ held: true });
+  });
+
+  it("keeps a decision that was made after the create, and labels the story at the next check", async () => {
+    const f = fault(1);
+    write(f);
+    mark(f, { urgent: { at, by: "alert" } });
+    await run();
+    saveFaultStory(f.id, (cur) => (cur ? { ...cur, hotfix: { decision: "approve", at: "2026-01-10T12:01:00.000Z", by: randomUUID(), label: "bug" } } : undefined), NOW, file);
+    left = 6;
+    const calls: string[] = [];
+    await run({
+      store: () => ({
+        listAll: () => Promise.reject(new Error("no listing expected")),
+        create: () => Promise.reject(new Error("no create expected")),
+        stateAndLabels: async () => ({ state: "OPEN", labels: [] }),
+        setLabels: (n, add) => {
+          calls.push(`${n}:${add}`);
+          return Promise.resolve();
+        },
+      }),
+    });
+    expect(calls).toEqual(["101:bug", "101:build"]);
+    expect(stories().get(f.id)).toMatchObject({ issue: 101, labelled: expect.any(String), held: true });
+  });
+
+  it("with the real store: labels a story nobody took, and adds no label to a story a run took and a person parked", async () => {
+    const f = fault(1);
+    const g = fault(2);
+    write(f, g);
+    mark(f, { urgent: { at, by: "alert" } });
+    mark(g, { urgent: { at, by: "alert" } });
+    left = 30;
+    await run();
+    expect(gh.createdBodies().map((b) => b.labels)).toEqual([[], []]);
+    const decide = (x: ProductFault) => saveFaultStory(x.id, (cur) => (cur ? { ...cur, hotfix: { decision: "approve", at, by: randomUUID(), label: "bug" } } : undefined), NOW, file);
+    decide(f);
+    decide(g);
+    // the second story was taken by the watcher and parked by a person: it wears a status label, and the build label is gone
+    const [first, second] = gh.bugIssues();
+    gh.setBugIssues([first!, { ...second!, labels: [{ name: "Factory_waiting" }] }]);
+    left = 30;
+    process.env.FAKE_GH_JQ = "1"; // the fake answers "issue view <n> --json state,labels" from the stored issues
+    try {
+      await run({ policy: () => ({ buildLabel: "build", allowed: true, status: ["Factory_working", "Factory_waiting"] }) });
+    } finally {
+      delete process.env.FAKE_GH_JQ;
+    }
+    const labelsOf = (n: number) => gh.bugIssues().find((i) => i.number === n)?.labels.map((l) => (typeof l === "string" ? l : l.name));
+    expect(labelsOf(first!.number)).toEqual(["bug", "build"]);
+    expect(labelsOf(second!.number)).toEqual(["Factory_waiting"]); // not restored to the build label
+    expect(stories().get(f.id)?.labelled).toBeDefined();
+    expect(stories().get(g.id)?.labelled).toBeDefined();
+  });
+});
+
+describe("the urgent state survives a restart and an older writer (#1805)", () => {
+  const at = NOW.toISOString();
+
+  it("applies an intake whose fault is recorded but not marked: a story without labels, and the intake is gone", async () => {
+    const f = fault(1);
+    write(f);
+    // the restart came between the intake and the mark: only the intake is on disk
+    recordIntake(f.id, { at }, NOW, file);
+    expect(await run()).toEqual({ made: 1, taken: 0 });
+    expect(gh.createdBodies()[0]!.labels).toEqual([]);
+    expect(stories().get(f.id)).toMatchObject({ issue: 101, urgent: { by: "alert" }, held: true });
+    expect(readHotfixFile(file).intake.has(f.id)).toBe(false);
+  });
+
+  it("keeps an intake whose fault is not recorded yet: no story is made for it, and the next check makes the held story", async () => {
+    const f = fault(1);
+    write();
+    recordIntake(f.id, { at }, NOW, file);
+    expect(await run()).toEqual({ made: 0, taken: 0 });
+    expect(gh.createdBodies()).toEqual([]);
+    expect(readHotfixFile(file).intake.has(f.id)).toBe(true);
+    write(f);
+    expect(await run()).toEqual({ made: 1, taken: 0 });
+    expect(gh.createdBodies()[0]!.labels).toEqual([]);
+    expect(stories().get(f.id)).toMatchObject({ urgent: { by: "alert" }, held: true });
+  });
+
+  it("an older writer that rewrites the stories file with its own fields keeps the urgent state and the decision", () => {
+    const f = fault(1);
+    write(f);
+    saveFaultStory(f.id, () => ({ at, urgent: { at, by: "alert" }, hotfix: { decision: "approve", at, by: randomUUID(), label: "bug" } }), NOW, file);
+    // an older version reads only the story fields of the stories file and writes them back, with the fields it knows
+    writeFileSync(storiesFile(file), JSON.stringify({ version: 1, stories: { [f.id]: { at, issue: 7 } } }));
+    const r = readFaultStories(file);
+    expect(r.partial).toBe(false);
+    expect(r.map.get(f.id)).toMatchObject({ issue: 7, urgent: { by: "alert" }, hotfix: { decision: "approve", label: "bug" } });
+    expect(readProductFault(f.id, file)!.item).toMatchObject({ urgent: { by: "alert" }, hotfix: "approved" });
+  });
+
+  it("makes no story when the build label is a hotfix label of the flow, in any letter case, and says why", async () => {
+    const f = fault(1);
+    write(f);
+    expect(await run({ policy: () => ({ buildLabel: "build", allowed: true, hotfix: ["BUILD"] }) })).toEqual({ made: 0, taken: 0 });
+    expect(gh.createdBodies()).toEqual([]); // no create, so no label of a story can go on a hotfix path
+    expect(problemOf(f)).toBe(FAULT_HOTFIX_LABEL);
+    expect(stories().get(f.id)?.issue).toBeUndefined();
   });
 });
