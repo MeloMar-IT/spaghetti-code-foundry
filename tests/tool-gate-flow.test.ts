@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -234,7 +234,10 @@ describe("connectors in the session (#1740)", () => {
   it("gives Claude only the granted connector, its tool rules and a strict config in the run folder", async () => {
     const s = await start(named(), { config: withBoth(), connectors: ["jira"] });
     expect(s.status, s.reason).toBe("succeeded");
-    const file = join(mcpDir(s), "a-1-claude.json");
+    // the config lies in the session's own folder under connectors/ (#1741): one folder for this one session
+    const sessions = readdirSync(mcpDir(s));
+    expect(sessions).toHaveLength(1);
+    const file = join(mcpDir(s), sessions[0]!, "a-1-claude.json");
     const o = out(s, "a");
     expect(o).toContain(`--mcp-config ${file}`);
     expect(o.match(/--strict-mcp-config/g)).toHaveLength(1);
