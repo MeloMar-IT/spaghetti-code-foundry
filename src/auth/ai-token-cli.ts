@@ -3,6 +3,7 @@ import { inheritedEnv } from "../steps/process.js";
 import { aiTokenSource, clearAiToken, envAiTokenVar, setAiToken } from "./ai-token.js";
 import type { UserIo } from "./cli.js";
 import { clearCopilotToken, hasCopilotToken, setCopilotToken } from "./copilot-token.js";
+import { clearDeployToken, hasDeployToken, setDeployToken } from "./deploy-token.js";
 
 export const AUTH_USAGE = `usage: scf auth set-token             Store the Claude token in the secret store (the macOS Keychain, or an encrypted file); takes no operand or option.
                                       The token is asked on a terminal, or read from the first line of stdin
@@ -11,9 +12,12 @@ export const AUTH_USAGE = `usage: scf auth set-token             Store the Claud
        scf auth clear-token           Remove the token from the secret store
        scf auth set-copilot-token     Store the GitHub Copilot token (a fine-grained token with only Copilot Requests); takes no operand or option.
                                       The token is asked on a terminal, or read from the first line of stdin
-       scf auth clear-copilot-token   Remove the Copilot token from the secret store`;
+       scf auth clear-copilot-token   Remove the Copilot token from the secret store
+       scf auth set-deploy-token      Store the GitHub deploy token (no step of a flow ever gets it); takes no operand or option.
+                                      The token is asked on a terminal, or read from the first line of stdin
+       scf auth clear-deploy-token    Remove the deploy token from the secret store`;
 
-const SUBCOMMANDS = ["set-token", "status", "clear-token", "set-copilot-token", "clear-copilot-token"];
+const SUBCOMMANDS = ["set-token", "status", "clear-token", "set-copilot-token", "clear-copilot-token", "set-deploy-token", "clear-deploy-token"];
 
 /** A token typed on a terminal, or the first line of stdin. */
 async function askToken(io: UserIo, prompt: string): Promise<string> {
@@ -47,6 +51,15 @@ export async function aiTokenCommand(args: { positionals: string[]; values: Reco
     io.out(clearCopilotToken() ? `the Copilot token was removed from the ${secretStoreName()}` : `there is no Copilot token in the ${secretStoreName()}`);
     return 0;
   }
+  if (sub === "set-deploy-token") {
+    setDeployToken(await askToken(io, "Deploy token: "));
+    io.out(`the deploy token is stored in the ${secretStoreName()}`);
+    return 0;
+  }
+  if (sub === "clear-deploy-token") {
+    io.out(clearDeployToken() ? `the deploy token was removed from the ${secretStoreName()}` : `there is no deploy token in the ${secretStoreName()}`);
+    return 0;
+  }
   return status(io);
 }
 
@@ -60,6 +73,12 @@ function status(io: UserIo): number {
     if (hasCopilotToken()) io.out("copilot token: stored");
   } catch {
     err("Copilot sign-in: the secret store could not be read");
+    return 1;
+  }
+  try {
+    if (hasDeployToken()) io.out("deploy token: stored");
+  } catch {
+    err("Deploy token: the secret store could not be read");
     return 1;
   }
   return s.unreadable ? 1 : 0;

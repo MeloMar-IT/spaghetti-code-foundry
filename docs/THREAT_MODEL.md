@@ -779,6 +779,24 @@ page and in a repository's roles (`src/server/api-agent-roles.ts`, `ui/agent-rol
 - **Model output is untrusted.** The review text is data: it is written to the step's log and kept as the step's output, and no step runs it or passes it to a shell. The model has no shell tool.
 - **Not protected against.** The provider sees everything in the review's context, and the provider's own retention applies. A key that is leaked from the server's environment (for example by an admin's own shell) is not made safer by this choice.
 
+## Deploy token
+
+The GitHub deploy token (#1789) starts the deploy pipeline. It is stored with `scf auth set-deploy-token`, or with `PUT /api/admin/deploy/token` by an admin, in the Keychain (service `spaghetti-code-foundry`, account `deploy-github-token`) or in the encrypted secret file off macOS (see "Encrypted secret file without the Keychain (#1234)").
+
+**Protected against.**
+- **Agent steps and shell steps.** No step of a flow gets the token in its environment: not a Claude, Codex or Copilot step, and not a shell step. Nothing writes it into `process.env`, a plain file or a step's environment. A test runs each kind of step and checks that none of them sees it. Only the server-side deploy call may read it.
+- **Leaks in answers, logs and errors.** The value is registered with the redactor (`hideValueSource`), so it is hidden in step output, the run log and the server log, and in API answers and errors. `GET /api/admin/deploy` returns only `{ tokenSet }`, and the status line of `scf auth status` shows only that a token is stored. A failure is logged in fixed words, never with the error text.
+- **Non-admins.** The three routes are admin-only, and `admin/deploy` is in the list of paths that no role may be granted.
+- **A change that is not recorded.** Each set or clear first writes a pending record (`deploy-token-pending.json`: the action, the actor and the time, never the value). It is removed only after the audit line (`deploy-token-set` or `deploy-token-clear`, without the value) is written. If the process stops in between, the next server start (or the next change) writes one `failed` line that says the outcome is not known. While the lock is held by another process, the server retries after 1, 5, 15 and 60 seconds, then every 5 minutes.
+- **A changed token seen by another process.** A change writes a marker (`deploy-token-rev.json`, a random id) before it touches the secret store. A process that sees a new marker reads the stored value again before it hides anything. When the store cannot be read, everything is hidden (the redactor fails closed).
+
+**Not protected against.**
+- **An account that can read the secret store.** On macOS anyone who runs commands as the Mac account can read the Keychain item. Off macOS, a process that can read both the credential key and `secrets.json` can decrypt it.
+- **The running server.** The server reads the token for the deploy call, so a process that can read the server's memory gets it.
+- **A token that has leaked.** Removing or replacing it here does not revoke it at GitHub. Revoke it there too.
+
+Keep the token for a deploy pipeline you trust, and use a GitHub token that can only start that deploy.
+
 ## Open findings
 
 Issues are filed without the label `Factory_go`. In this build `gh` was not available, so the

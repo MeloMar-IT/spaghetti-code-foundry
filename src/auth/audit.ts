@@ -91,6 +91,8 @@ export const EVENT_ACTIONS = [
   "sonar-token-clear",
   "copilot-token-set",
   "copilot-token-clear",
+  "deploy-token-set",
+  "deploy-token-clear",
   "budget-override",
   "mail-password-set",
   "mail-password-clear",

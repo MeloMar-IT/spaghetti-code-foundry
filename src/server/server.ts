@@ -22,6 +22,7 @@ import { TOKEN_MIN } from "../credentials/store.js";
 import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
+import { deployPurgeKeeperLocked, hideDeployToken, hideStoredDeployToken, startDeployTokenRecovery } from "../auth/deploy-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
@@ -47,6 +48,7 @@ import { adminRoutes } from "./api-admin.js";
 import { connectorRoutes } from "./api-connectors.js";
 import { mailRoutes } from "./api-mail.js";
 import { copilotTokenRoutes } from "./api-copilot-token.js";
+import { deployTokenRoutes } from "./api-deploy-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
@@ -127,7 +129,7 @@ import { settingBackupRoutes } from "./api-setting-backups.js";
 import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
-import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
+import { AUDIT_SWEEP_MS, auditSweeper, type AuditRecord } from "../auth/audit.js";
 import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
 import { replayRoleAudits } from "../auth/roles.js";
@@ -289,7 +291,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -353,6 +355,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       log(`! the key in ${name} is shorter than ${TOKEN_MIN} characters, so it is not hidden in output`);
     }
     hideAiToken();
+    hideDeployToken();
     hideAiAccounts();
     return c;
   };
@@ -673,6 +676,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
   let stopCopilotRecovery: () => void = () => {};
+  let stopDeployRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
   };
@@ -727,10 +731,15 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     kickDependencySweep = () => void dependencySweep.kick();
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
-    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, copilotPurgeKeeperLocked));
+    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
+      const copilot = copilotPurgeKeeperLocked();
+      const deploy = deployPurgeKeeperLocked();
+      return (r: AuditRecord) => copilot(r) || deploy(r);
+    }));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
     stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
+    stopDeployRecovery = startDeployTokenRecovery({ log: ctx.diagLog, off: retired });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
@@ -1142,6 +1151,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // the reads come first: when one fails, nothing is written and the new listener is closed
       await untilReady(runIndex);
       ctx.reloadConfig();
+      // the redactor learns a deploy token that the CLI stored, before any run or job can print output (the redactor never asks the secret store itself)
+      await hideStoredDeployToken(ctx.diagLog);
       await health.waitForContainers(); // with the settings as they are now, before the queue is released
       scheduler.reload();
     } catch (e) {
@@ -1194,6 +1205,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopSignInSweep();
       stopDependencySweep();
       stopCopilotRecovery();
+      stopDeployRecovery();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();

@@ -13,6 +13,8 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
+  "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
