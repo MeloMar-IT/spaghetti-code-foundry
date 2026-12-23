@@ -41,7 +41,12 @@ export const ghActsAsApp = (): boolean => sessions.getStore()?.app === true;
 const GH_AUTH_VARS = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"] as const;
 
 function childEnv(env: NodeJS.ProcessEnv | undefined, session: GhSession | undefined): NodeJS.ProcessEnv {
-  if (env) return { ...process.env, ...env };
+  if (env) {
+    const out: NodeJS.ProcessEnv = { ...process.env, ...env };
+    // a key given as undefined removes the host's value (an Enterprise call must not inherit a github.com token, #1729)
+    for (const [k, v] of Object.entries(env)) if (v === undefined) delete out[k];
+    return out;
+  }
   if (!session?.env) return process.env;
   const out: NodeJS.ProcessEnv = { ...process.env };
   for (const k of GH_AUTH_VARS) delete out[k];
