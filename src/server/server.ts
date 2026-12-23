@@ -24,6 +24,8 @@ import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
+import { startHealthSweep } from "./health-sweep.js";
+import { healthChecksOf, repoChecksPaused } from "../product-faults/health.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
@@ -664,6 +666,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopProjectSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
+  let stopHealthSweep: () => void = () => {};
   let stopCopilotRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
@@ -715,6 +718,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
     stopDependencySweep = dependencySweep.stop;
     kickDependencySweep = () => void dependencySweep.kick();
+    // The Foundry calls the health addresses of products itself; two failed checks in a row open a fault (#1800).
+    stopHealthSweep = startHealthSweep({
+      checks: () => healthChecksOf(ctx.config().product_signals),
+      paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active(),
+      log: sink,
+      // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
+      off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
+    }).stop;
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, copilotPurgeKeeperLocked));
@@ -1179,6 +1190,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopProjectSweep();
       stopSignInSweep();
       stopDependencySweep();
+      stopHealthSweep();
       stopCopilotRecovery();
       clearInterval(helpTimer);
       runWatches?.stop();

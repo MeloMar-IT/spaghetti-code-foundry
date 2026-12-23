@@ -26,8 +26,15 @@ export interface ProductFault {
   count: number;
   firstSeen: string;
   lastSeen: string;
-  state: "open";
+  /** Where it came from: the signed alert webhook (#1799) or a health check the Foundry runs (#1800). */
+  kind: FaultKind;
+  state: FaultState;
+  /** When a passing check closed it (a health fault in state `recovered`). */
+  recoveredAt?: string;
 }
+
+export type FaultKind = "alert" | "health";
+export type FaultState = "open" | "recovered";
 
 export interface ProductFaultFile {
   version: 1;
@@ -107,7 +114,7 @@ export function mergeAlert(
   if (!have && faults.length >= max) throw new FaultsFullError("the fault record is full");
   const fault: ProductFault = {
     id, repo: alert.repo, title, ...(frame !== "" ? { frame } : {}), text,
-    count: (have?.count ?? 0) + 1, firstSeen: have?.firstSeen ?? at, lastSeen: at, state: "open",
+    count: (have?.count ?? 0) + 1, firstSeen: have?.firstSeen ?? at, lastSeen: at, kind: "alert", state: "open",
   };
   const out = have ? faults.map((f) => (f.id === id ? fault : { ...f })) : [...faults.map((f) => ({ ...f })), fault];
   return { faults: out, fault, created: have === undefined };
@@ -116,5 +123,63 @@ export function mergeAlert(
 /** A fault without its text. */
 export const faultSummary = (f: ProductFault): FaultSummary => ({
   id: f.id, repo: f.repo, title: f.title, ...(f.frame !== undefined ? { frame: f.frame } : {}),
-  count: f.count, firstSeen: f.firstSeen, lastSeen: f.lastSeen, state: f.state,
+  count: f.count, firstSeen: f.firstSeen, lastSeen: f.lastSeen, kind: f.kind, state: f.state,
+  ...(f.recoveredAt !== undefined ? { recoveredAt: f.recoveredAt } : {}),
 });
+
+/** A failed health check, as the sweep reports it. `reason` is a fixed sentence. */
+export interface HealthFailure {
+  repo: string;
+  url: string;
+  reason: string;
+  /**
+   * A replay of an outage that was owed since this time (ISO). A fault that is open already but was last seen before it is touched
+   * (its `lastSeen` moves to at least this time), so the record shows that the owed outage was handled even though nothing else changes.
+   */
+  at?: string;
+}
+
+/** True when a replay with `at` must still be acknowledged in the fault: it was last seen before the outage became owed. */
+export const needsAck = (fault: Pick<ProductFault, "lastSeen">, at: string | undefined): boolean => at !== undefined && Date.parse(fault.lastSeen) < Date.parse(at);
+
+/** The key of a health fault: SHA-256 (hex) of the kind, repository and address. Apart from every alert key. */
+export function healthFingerprint(repo: string, url: string): string {
+  return createHash("sha256").update(JSON.stringify(["health", repo, url])).digest("hex");
+}
+
+/**
+ * Opens the health fault of a check. New: count 1. In state `recovered`: open again, count + 1, `lastSeen` now. Already open:
+ * nothing changes (`changed` false). A new fault at `max` records throws FaultsFullError. Never changes its input.
+ */
+export function mergeHealthFailure(
+  faults: readonly ProductFault[],
+  f: HealthFailure,
+  now: Date,
+  redact: (t: string) => string,
+  max: number = MAX_FAULTS,
+): { faults: ProductFault[]; fault: ProductFault; changed: boolean; created: boolean } {
+  const repo = f.repo.toLowerCase();
+  const id = healthFingerprint(repo, f.url);
+  const have = faults.find((x) => x.id === id);
+  if (have?.state === "open") {
+    if (!needsAck(have, f.at)) return { faults: faults.map((x) => ({ ...x })), fault: have, changed: false, created: false };
+    const touched: ProductFault = { ...have, lastSeen: new Date(Math.max(now.getTime(), Date.parse(f.at ?? ""))).toISOString() };
+    return { faults: faults.map((x) => (x.id === id ? touched : { ...x })), fault: touched, changed: true, created: false };
+  }
+  if (!have && faults.length >= max) throw new FaultsFullError("the fault record is full");
+  const at = now.toISOString();
+  const fault: ProductFault = {
+    id, repo, title: safeSentence(redact(`health check failed: ${f.url}`), MAX_STORED_TITLE), text: storedText(f.reason, redact),
+    count: (have?.count ?? 0) + 1, firstSeen: have?.firstSeen ?? at, lastSeen: at, kind: "health", state: "open",
+  };
+  const out = have ? faults.map((x) => (x.id === id ? fault : { ...x })) : [...faults.map((x) => ({ ...x })), fault];
+  return { faults: out, fault, changed: true, created: have === undefined };
+}
+
+/** Marks an open health fault `recovered`. An alert, a missing id or a fault that is not open is left as it is (`changed` false). */
+export function markRecovered(faults: readonly ProductFault[], id: string, now: Date): { faults: ProductFault[]; fault?: ProductFault; changed: boolean } {
+  const have = faults.find((x) => x.id === id);
+  if (have?.kind !== "health" || have.state !== "open") return { faults: faults.map((x) => ({ ...x })), ...(have ? { fault: have } : {}), changed: false };
+  const fault: ProductFault = { ...have, state: "recovered", recoveredAt: now.toISOString() };
+  return { faults: faults.map((x) => (x.id === id ? fault : { ...x })), fault, changed: true };
+}

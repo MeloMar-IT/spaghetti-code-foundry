@@ -8,6 +8,7 @@ import { z } from "zod";
 import { editYamlText, removeYamlKey, setYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
 import { type Connector, ConnectorListSchema, connectorLabel } from "./connectors/schema.js";
+import { HealthCheckListSchema } from "./product-faults/health.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { factoryHome } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
@@ -1260,6 +1261,8 @@ export const ConfigSchema = z
                   })
                   .strict()
                   .optional(),
+                /** Health addresses the Foundry calls itself (#1800): two failed checks in a row open a fault of kind `health`. */
+                health: HealthCheckListSchema.optional(),
               })
               .strict(),
           )
