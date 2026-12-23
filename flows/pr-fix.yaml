@@ -369,5 +369,5 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
-    description: "Reply in the thread: the pushed commit, or no change and the agent's reason; once"
+    description: "Answer in the thread: the pushed commit, or no change and the agent's reason; once"
     run: node "$FACTORY_TOOLS/pr-fix" reply "{{run.dir}}"
