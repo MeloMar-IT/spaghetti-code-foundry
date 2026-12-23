@@ -183,10 +183,17 @@ describe("against a running server", () => {
     expect(text).toContain("flow x");
     expect(text).toContain("problem: config.yaml: lists other plugins");
     expect(text).toContain("not declared");
-    const declared = show({ plugins: [{ label: "c", module: "c", version: "1", kind: "audit", needsApi: "0.5", registered: [] }] }, {});
+    const declared = show({ plugins: [{ label: "c", module: "c", version: "1", kind: "audit", needsApi: "0.5", registered: [], needs: { settings: ["site"], secrets: ["my-token"], hosts: ["a.example", "b.example:8443"] } }] }, {});
     expect(declared).toMatch(/audit/);
     expect(declared).toMatch(/0\.5/);
+    expect(declared).toContain("SETTINGS");
+    expect(declared).toContain("site");
+    expect(declared).toContain("my-token");
+    expect(declared).toContain("a.example, b.example:8443");
     expect(declared).not.toContain("not declared");
+    const empty = show({ plugins: [{ label: "d", module: "d", version: "1", kind: "audit", needsApi: "0.5", registered: [], needs: { secrets: [], hosts: [] } }] }, {});
+    expect(empty).toContain("none");
+    expect(empty).toContain("not declared"); // no `settings`: it gets all its options
   });
 
   it("leaves `scf plugins install` and `scf plugins check` to the file commands", async () => {
