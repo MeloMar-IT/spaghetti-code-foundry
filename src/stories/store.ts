@@ -18,6 +18,8 @@ export interface ChangeForReview { number: number; state: string; title: string;
 export interface ChangeReview { body: string; commitId: string; login: string }
 /** One review to post: a line comment is on a line of the new file (`RIGHT`). */
 export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
+/** What the pr-fix flow reads of a pull request. `fork`: its head is in another repository. */
+export interface ChangeForFix { number: number; state: string; headRefName: string; headRefOid: string; baseRefName: string; fork: boolean; title: string }
 /** A pull request by number, or its https address. */
 export type ChangeId = number | string;
 
@@ -157,6 +159,18 @@ export interface StoryStore {
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
   /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. GitHub only. */
   openChangesForReview?(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** The review comments of the repository created since `since` (ISO time), newest first, up to `pages` pages of 100; entries unchecked. GitHub only (the /fix command). */
+  recentReviewComments?(o: { since: string; pages: number }, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** The review comments of one pull request (replies included), up to `pages` pages of 100; entries unchecked. `more`: the bound stopped the reading. GitHub only. */
+  changeReviewComments?(pr: number, pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** One review comment of the repository, as the REST API gives it (unchecked). GitHub only. */
+  reviewComment?(id: number, timeoutMs?: number): Promise<unknown>;
+  /** One review of a pull request by its id. GitHub only. */
+  changeReviewById?(pr: number, reviewId: number, timeoutMs?: number): Promise<{ body: string; login: string }>;
+  /** Replies in the thread of a review comment. Never retried: a lost answer may still have posted it. GitHub only. */
+  replyToReviewComment?(pr: number, commentId: number, body: string, timeoutMs?: number): Promise<{ id: number; url: string }>;
+  /** The fields the pr-fix flow needs of a pull request. GitHub only. */
+  changeForFix?(pr: number, timeoutMs?: number): Promise<ChangeForFix>;
   /** The login the store acts as (`gh api user`). */
   stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;

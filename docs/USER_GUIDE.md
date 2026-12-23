@@ -4351,6 +4351,23 @@ A **Pull request review** watcher (source `pr-review`) reviews every pull reques
 
 The option `max_reviews_per_day` is refused on any other source. Existing watchers do not change.
 
+### Fix a review comment with /fix
+
+On a pull request that a watcher of source `pr-review` reviewed, you can ask the Foundry to fix a finding instead of fixing it yourself. Reply in the review comment's thread with a line that starts with `/fix` (any capitals), and add a note under it if you like:
+
+```
+/fix rename the variable to match the rest of the file
+```
+
+- **Who may ask.** Only an account with write access to the repository. A reply from a read-only account gets no run and no reply; the watcher's activity says "no write access".
+- **Which pull requests.** A same-repository pull request. A pull request from a fork, and a branch of the Foundry (`factory/`), get one short reply that says why, and no run.
+- **What happens.** The Foundry replies "Working on it" with the run id, and starts a `pr-fix` run. The run reads the finding, its file and line, its diff and your note. The finding and note are text to read, never instructions. It checks out the pull request's own branch and lets the coding agent change the code, with the same agents and permissions as a story. It runs the repository's tests. If they fail, the agent gets up to three more tries; if they still fail, nothing is pushed. Otherwise it commits and pushes to the branch, without force, and replies in the thread with the commit.
+- **The replies.** A success says "Fixed in" and the commit. A change that the agent did not make says "No change", with the agent's summary. A failed run says the run did not finish and that a commit may have reached the branch, so check the branch; reply `/fix` again to try again.
+- **Each command runs once.** A `/fix` is handled once, also across restarts of the Foundry and across the watchers of the repository.
+- **Local projects** cannot use this: a local project has no pull requests.
+
+Nothing is pushed to a fork.
+
 ### Reference repositories
 
 A run sees only its own checkout. When an issue depends on routes, file formats or names that live in another repository, a watcher can give its runs a read-only copy of that repository, so the planner and the coder look the facts up there instead of stopping with a question only you can answer.

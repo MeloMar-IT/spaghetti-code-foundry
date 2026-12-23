@@ -60,6 +60,8 @@ import { runDriverHolder } from "../engine/run-driver.js";
 import { releasedLater, retainedSuccesses, SUPERSEDED_BY } from "../release/superseded.js";
 import { RELEASE_FLOWS } from "../next-step.js";
 import { interruptedLockKey } from "./interrupted-runs.js";
+import { checkFixCommands } from "./pr-fix-watch.js";
+import { fixSource } from "../review/pr-fix.js";
 import { headNeedsRun, reviewCandidate, reviewLimitReason, reviewSource, reviewsToday, shouldReview, type ReviewHistoryEntry } from "./pr-review-watch.js";
 import { closedMark, noteSeenClosed, seenClosedAfter } from "./closed-seen.js";
 import { cancelledForGood, isBusyLabel, jobLabel, labelFor, labelLies, labelNames, lockedLabelFix, STATUS_LABELS, type JobState, type LabelKey, type LabelNames } from "./status-labels.js";
@@ -3386,8 +3388,7 @@ export class Watcher {
   }
 
   /** Every run of this watcher for a pull request, started or still queued (each run once; see reviewsToday). */
-  private reviewHistory(): ReviewHistoryEntry[] {
-    const prefix = `watcher ${this.cfg.id} pr #`;
+  private runHistory(prefix: string): ReviewHistoryEntry[] {
     const sch = this.d.scheduler;
     const stored = sch.briefs().flatMap((b) => (b.source?.startsWith(prefix) ? [{ runId: b.runId, source: b.source, startedAt: b.startedAt, status: b.status as string }] : []));
     const queued = sch.queue().pending.flatMap((p) => (p.source?.startsWith(prefix) ? [{ runId: p.runId, source: p.source, startedAt: p.enqueuedAt, status: "queued" }] : []));
@@ -3406,7 +3407,7 @@ export class Watcher {
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
     }
     const prs = listed.entries.flatMap((raw) => reviewCandidate(raw, this.repo) ?? []).sort((a, b) => a.number - b.number);
-    const history = this.reviewHistory();
+    const history = this.runHistory(`watcher ${this.cfg.id} pr #`);
     const today = reviewsToday(history, this.cfg.id);
     let started = 0;
     for (const pr of prs) {
@@ -3432,6 +3433,50 @@ export class Watcher {
       }, { lockKey, source: reviewSource(this.cfg.id, pr.number, pr.headRefOid) });
       this.act(`PR #${pr.number}${pr.fork ? " (from a fork)" : ""} head ${pr.headRefOid.slice(0, 12)} → review run ${runId}`);
       started++;
+    }
+    await this.tickFixCommands(token, prs);
+  }
+
+  /** Replies `/fix` to the Foundry's line comments (see pr-fix-watch.ts). A problem here never stops the reviews. */
+  private fixIgnored = new Set<number>();
+  private fixReported = new Set<string>();
+  private async tickFixCommands(token: number, prs: Parameters<typeof checkFixCommands>[0]["openPrs"]) {
+    const { recentReviewComments, reviewComment, changeReviewById, replyToReviewComment, stepLogin } = this.store;
+    if (!recentReviewComments || !reviewComment || !changeReviewById || !replyToReviewComment || !stepLogin) return;
+    const store = this.store;
+    const once = (msg: string) => {
+      if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
+    };
+    try {
+      await checkFixCommands({
+        repo: this.repo, maxPerTick: this.cfg.max_per_tick, now: Date.now(), openPrs: prs,
+        // every watcher of the repository: the source names the comment, and comment ids are unique on GitHub
+        history: () => this.runHistory("watcher "),
+        store: {
+          recentReviewComments: (o, t) => recentReviewComments.call(store, o, t),
+          reviewComment: (id, t) => reviewComment.call(store, id, t),
+          changeReviewById: (pr, id, t) => changeReviewById.call(store, pr, id, t),
+          replyToReviewComment: (pr, id, body, t) => replyToReviewComment.call(store, pr, id, body, t),
+          stepLogin: (t) => stepLogin.call(store, t),
+        },
+        writer: (login, t) => this.access.writer(login, t),
+        limitReason: () => reviewLimitReason({ today: 0, repoLeft: this.projectLeftNow(), ownerLeft: this.ownerBudgetLeft(), budgetLeft: this.budgetLeft() }),
+        isLocked: (key) => this.d.scheduler.isLocked(key),
+        queueFix: (pr, root, command) => {
+          const { flow } = loadFlow("pr-fix", this.d.repo);
+          if (refusalFor(this.refusals(), this.repo, flow.name)) return undefined; // it would be refused again (#922)
+          return this.queue({
+            kind: "run", flow, task: "", repo: this.d.repo,
+            vars: { github_repo: this.repo, pr: String(pr.number), comment: String(root.id), command: String(command.id) },
+          }, { lockKey: `${this.repo}#${pr.number}`, source: fixSource(this.cfg.id, pr.number, command.id) });
+        },
+        act: (m) => this.act(m), actOnce: once,
+        ignored: this.fixIgnored, reported: this.fixReported,
+        runLink: (id) => appLink(this.d.publicUrl?.(), `#/runs/${id}`),
+        alive: () => token === this.tickToken && !this.retired,
+      });
+    } catch (e) {
+      once(`/fix commands could not be looked for: ${String(e instanceof Error ? e.message : e).split("\n")[0]!.slice(0, 200)}`);
     }
   }
 
