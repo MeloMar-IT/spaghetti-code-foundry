@@ -574,6 +574,23 @@ const ServiceSchema = z
   .strict();
 export type ServiceConfig = z.infer<typeof ServiceSchema>;
 
+/** A GitHub Enterprise Server host the admin lists (#1729), with the CA certificate file its TLS certificate is checked against. */
+const EnterpriseHostSchema = z
+  .object({
+    host: z
+      .string()
+      .regex(/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/, "a host name in lower case, without scheme or port")
+      .refine((h) => h !== "github.com" && !h.endsWith(".ghe.com"), "github.com and *.ghe.com are not GitHub Enterprise Server hosts"),
+    ca_file: z
+      .string()
+      .max(1024)
+      .refine((p) => isAbsolute(p), "must be an absolute path")
+      .refine((p) => !/[\u0000-\u001f\u007f]/.test(p), "no control characters")
+      .optional(),
+  })
+  .strict();
+export type EnterpriseHost = z.infer<typeof EnterpriseHostSchema>;
+
 /** The id of a starter (the name of its folder). */
 export const STARTER_ID_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
@@ -1253,6 +1270,12 @@ export const ConfigSchema = z
       .default([]),
     /** Approved MCP connectors (#1738). Set in config.yaml only; nothing is connected yet. */
     connectors: ConnectorListSchema.default([]),
+    /** GitHub Enterprise Server hosts and their CA files (#1729). Set in config.yaml only; the API never shows them. */
+    github_enterprise: z
+      .array(EnterpriseHostSchema)
+      .max(20, "at most 20 hosts")
+      .refine((l) => new Set(l.map((h) => h.host)).size === l.length, "names the same host twice")
+      .default([]),
     /**
      * Product alerts (#1799): per repository ("owner/name", lower case), the signed webhook a product calls. `secret` is the
      * name of a stored token credential (never its value); `owner` is the e-mail of the account that holds it (default: the first admin).

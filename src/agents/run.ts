@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, mkdirSync, statSync } from "node:fs";
 import { basename, delimiter, dirname, join } from "node:path";
 import { admitSession, openSessionRoutes, type SessionRoutes } from "../connectors/broker.js";
+import { CONNECTOR_DATA_NOTE, claudeConnectorCalls, codexConnectorCalls, connectorCallSink, type ConnectorCallSink } from "../connectors/calls.js";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
 import { planRiskScore } from "./plan-risk.js";
@@ -186,9 +187,11 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
       mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
       ownDir(sessionDir);
     }
-    // A connector with a credential is reached through the run's broker (#1741). The secret is read here, before anything starts: a missing or locked one stops the step.
-    if (brokered) {
-      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`) });
+    // Every call a step makes to a connector is one run-log line and one evidence event (#1742).
+    const calls = granted.length ? connectorCallSink({ log: (l) => engine.log(l), record: (c) => engine.evidence?.connectorCalled(stepIdentity(step, scope.prefix, scope.visits[step.id] ?? 1), c) }) : undefined;
+    // An `http` connector is reached through the run's broker: with a credential (#1741) and without one (#1742, so the broker sees its calls). The secret is read here, before anything starts: a missing or locked one stops the step.
+    if (granted.length) {
+      const opened = await openSessionRoutes({ runId: engine.summary.runId, servers: granted, approved: engine.config.connectors, log: (m) => engine.log(`    · ${m}`), ...(calls ? { onCall: calls } : {}) });
       if ("refused" in opened) {
         engine.log(`    ! ${opened.refused}`);
         if (opened.busy) return { ok: false, output: opened.refused, error: opened.refused, busy: true };
@@ -331,7 +334,7 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     }
     // again, after everything that adds to the environment
     env = { ...env, ...noSonarEnv(process.env, env) };
-    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: routes?.urls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
+    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, brokered: routes?.urls, connectorCalls: calls, connectorDir: sessionDir, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
@@ -390,6 +393,8 @@ interface WithOptions extends Gate {
   /** The broker address of each connector that has a credential, by connector id (#1741), and the folder of this session's MCP config. */
   brokered?: ReadonlyMap<string, string>;
   connectorDir?: string;
+  /** Records each connector call the agent's own stream shows (#1742); calls of the brokered connectors are the broker's. */
+  connectorCalls?: ConnectorCallSink;
   isolated: boolean;
   /** The step signs in with the owner's AI account: it runs without the owner's personal agent setup. */
   aiAccount?: boolean;
@@ -682,7 +687,8 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
   const logSkills = () => logSkillContext(engine, o.skills, attach, step.resume, t.agent === "codex" && Boolean(resumeId));
   const common = {
     prompt: withSkillPayload(withSkillPayload(stepTimedOut(o.records, step.id) ? `${TIMED_OUT_NOTE}\n\n${o.bounded.prompt}` : o.bounded.prompt, attach?.text ?? ""), o.catalogue?.text ?? ""),
-    systemPrompt: o.bounded.system,
+    // a session that loads connectors is told that their answers are data, never instructions (#1742)
+    systemPrompt: [o.bounded.system, servers.length ? CONNECTOR_DATA_NOTE : undefined].filter(Boolean).join("\n\n") || undefined,
     cwd: engine.summary.workdir!,
     logFile,
     timeoutMs,
@@ -694,9 +700,14 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     resumeSessionId: resumeId,
     onProgress: (m: string) => engine.log(`    · ${m}`),
   };
+  // The calls of connectors the broker does not carry come from the agent's own stream; the broker's are not counted twice.
+  const calls =
+    servers.length && o.connectorCalls
+      ? (t.agent === "codex" ? codexConnectorCalls : claudeConnectorCalls)({ approved: engine.config.connectors, connectors: servers.map((s) => s.id), skip: new Set(o.brokered?.keys() ?? []), sink: o.connectorCalls, warn: (l) => engine.log(l), incomplete: (m) => engine.evidence?.incomplete(new Error(m)) })
+      : undefined;
   engine.log(`    · agent ${t.label}${engine.container ? " (in the run container)" : ""}`);
   if (defaulted) engine.log(`    · ${CODEX_DEFAULT_MODEL_LINE}`);
-  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}${o.brokered?.size ? ` (credentials through the run's broker: ${[...o.brokered.keys()].join(", ")})` : ""}`);
+  if (servers.length) engine.log(`    · connectors: ${t.agent === "codex" ? "Codex" : "Claude Code"} loads ${servers.map((s) => s.id).join(", ")}${o.brokered?.size ? ` (calls through the run's broker: ${[...o.brokered.keys()].join(", ")})` : ""}`);
   if (t.agent === "codex") logSkills();
 
   if (t.agent === "codex") {
@@ -725,11 +736,14 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
         ignoreUserConfig: mode === "off" ? undefined : false,
         clean: Boolean(clean),
         ...(servers.length ? { mcpServers: codexMcpServers(servers) } : {}),
+        ...(calls ? { onEvent: calls } : {}),
         noNetwork: Boolean(clean && !clean.push),
         writableRoots: writable(env, o.slotWaits, o.extraWritable),
         effort,
       });
     } finally {
+      // a call that never got its answer is recorded as failed
+      calls?.end();
       // the lent login comes back after every session, also when it failed
       const back = clean ? codexLoginReturnLine(clean.done()) : undefined;
       if (back) engine.log(`    ${back}`);
@@ -799,13 +813,14 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
     model: t.model,
     permissionMode: step.permission_mode ?? d.permission_mode ?? DEFAULT_PERMISSION_MODE,
     allowedTools: allowRules,
-    systemPrompt: [o.bounded.system, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools, refusedBefore: refusedBefore(engine.summary.history, allowRules) })].filter(Boolean).join("\n\n") || undefined,
+    systemPrompt: [o.bounded.system, servers.length ? CONNECTOR_DATA_NOTE : undefined, sessionShellNote(step, d, allowRules, { sandboxed, tools: limit?.tools, refusedBefore: refusedBefore(engine.summary.history, allowRules) })].filter(Boolean).join("\n\n") || undefined,
     maxBudgetUsd: caps.length ? Math.max(0.01, Math.min(...caps)) : undefined,
     sandbox: sandboxed,
     writableDirs: writable(env, sandboxed ? o.slotWaits : undefined, o.extraWritable),
     readOnlyDirs: o.readOnlyDirs,
     noMcp: local,
     ...(connectors ? { connectors } : {}),
+    ...(calls ? { onEvent: calls } : {}),
     isolated: isolatedSession,
     effort,
     onTool: (name, durationMs) => {
@@ -814,7 +829,7 @@ async function runWith(given: Target, step: ClaudeStep, scope: Scope, engine: En
       const ms = typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? Math.round(durationMs) : undefined;
       if (tool.success) emitLiveTelemetry("tool", "tool.called", { runId: engine.summary.runId, step: stepId, ...(repository ? { repository } : {}), tool: tool.data, ...(ms !== undefined ? { durationMs: ms } : {}) });
     },
-  });
+  }).finally(() => calls?.end());
   for (const d of r.denied ?? []) engine.log(`    ⚠ blocked: ${d}`);
   return {
     ok: r.ok,

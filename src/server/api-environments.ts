@@ -4,23 +4,43 @@ import { projectOfVars } from "../engine/state.js";
 import { checkEnvironmentsInput, environmentsOf, EnvironmentsAuditPending, setRepoEnvironments } from "../environments/config.js";
 import { developCommitOf, mirrorGitDir, NO_COMMIT, whereDeployed, type RunEnvironmentsAnswer } from "../environments/deployed.js";
 import { clearEnvironmentReads, repoEnvironments } from "../environments/read.js";
+import { githubNameOf } from "../auth/repo-url.js";
 import { guardedRepos } from "./api-repos.js";
+import { issuesParam, storyEnvironments } from "./environment-stories.js";
 import { HttpError, readJson, send } from "./http.js";
 import type { Route } from "./server.js";
+import { callerWorkspaces } from "./workspace-scope.js";
 
 const AUDIT_PENDING = "the environments are saved, but their audit line is not written yet; it is written at the next change to them";
 
 /**
  * `PUT /api/admin/repos/:id/environments` (#1812): the environments of a repository, admin only; a save clears the cached reads.
  * `GET /api/repos/:id/environments` (#1813): the list with what GitHub's deployments say is live in each; the owner and admins.
+ *   With `?issues=1,2` (#1815, at most 50) it adds `stories`: per issue the commit of its newest merged run and where it is deployed.
  * `GET /api/runs/:id/environments` (#1814): is the run's commit in each environment; read with the run owner's own record only.
  */
 export const environmentRoutes: Route = async (ctx, req, res, seg, method, user) => {
   if (seg.length === 3 && seg[0] === "repos" && seg[2] === "environments" && method === "GET") {
     const found = guardedRepos(ctx, () => getRepo(seg[1]!));
     if (!found || (found.owner !== user.id && user.role !== "admin")) throw new HttpError(404, "no such repository");
+    // the 404 check comes first: another user learns nothing about `issues`
+    const issues = issuesParam(new URL(req.url ?? "/", "http://x").searchParams);
     const entry = guardedRepos(ctx, () => environmentsOf(found));
-    send(res, 200, await repoEnvironments(found, entry, { config: ctx.config }));
+    if (!issues) {
+      send(res, 200, await repoEnvironments(found, entry, { config: ctx.config }));
+      return true;
+    }
+    const name = found.method === "local" ? undefined : githubNameOf(found.url);
+    const { answer, ...stories } = await storyEnvironments({
+      runs: ctx.scheduler,
+      rec: found,
+      workspaces: callerWorkspaces(user),
+      issues,
+      read: () => repoEnvironments(found, entry, { config: ctx.config }),
+      list: entry && !("error" in entry) ? entry.environments : [],
+      gitDir: () => (name ? mirrorGitDir(found.owner, name) : undefined),
+    });
+    send(res, 200, { ...answer, ...stories });
     return true;
   }
   if (seg.length === 3 && seg[0] === "runs" && seg[2] === "environments" && method === "GET") {

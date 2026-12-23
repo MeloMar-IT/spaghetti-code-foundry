@@ -16,6 +16,7 @@ import { DenialSchema, EVIDENCE_EVENT_TYPES, EvidenceEventSchema } from "../src/
 import { EVIDENCE_EVENT_VERSION } from "../src/evidence/version.js";
 import { CONTEXT_OMISSION_REASONS } from "../src/context/schema.js";
 import { CONTEXT_OUTCOMES, RELIABILITY_RESULTS, RELIABILITY_VERDICTS } from "../src/evidence/schema.js";
+import { CONNECTOR_CALL_ACCESS, CONNECTOR_CALL_OUTCOMES, CONNECTOR_CALL_SOURCES } from "../src/connectors/calls.js";
 import { COMPONENT_KINDS, GOVERNANCE_FAILURES, GOVERNANCE_OUTCOMES, GOVERNANCE_STATUSES, MAX_GOVERNED_COMPONENTS } from "../src/promotion/components.js";
 import { RUN_CONTEXT_CODES } from "../src/engine/run-context.js";
 import { AUTONOMY_LEVELS } from "../src/governance/autonomy.js";
@@ -177,6 +178,7 @@ const BASE: Record<string, Rec> = {
   "context.bundled": CTX_WRITTEN,
   "run.autonomy": { type: "run.autonomy", level: "plan-only", repository: "guarded-write", flow: "plan-only" },
   "governance.decided": { type: "governance.decided", outcome: "refused", components: [{ kind: "flow", id: "deploy", version: "3", status: "retired", refused: true }] },
+  "connector.called": { type: "connector.called", step: agent, connector: "jira", tool: "search", access: "read", source: "broker", durationMs: 42, outcome: "ok", answerBytes: 120, answerSha256: "2".repeat(64) },
 };
 
 // ---- bodies built from the library's lists (the drift guard) ----
@@ -238,6 +240,12 @@ const GEN: Rec[] = [
   ...GOVERNANCE_STATUSES.map((status) => ({ type: "governance.decided", outcome: "allowed", components: [{ kind: "flow", id: "a.b_c-(d)", status, refused: false }] })),
   ...COMPONENT_KINDS.map((kind) => ({ type: "governance.decided", outcome: "allowed", components: [{ kind, id: "x", version: "1.0.0", status: "ok", refused: false }] })),
   { type: "governance.decided", outcome: "allowed", components: [] },
+  ...CONNECTOR_CALL_ACCESS.map((access) => ({ ...BASE["connector.called"], access })),
+  ...CONNECTOR_CALL_SOURCES.map((source) => ({ ...BASE["connector.called"], source })),
+  ...CONNECTOR_CALL_OUTCOMES.filter((outcome) => outcome !== "refused").map((outcome) => ({ ...BASE["connector.called"], outcome })),
+  { ...BASE["connector.called"], outcome: "refused", source: "broker" },
+  // no answer reached the agent: no hash, and a tool that failed the name check
+  { ...BASE["connector.called"], outcome: "failed", answerBytes: 0, answerSha256: undefined, tool: "?" },
   ...AUTONOMY_LEVELS.map((level) => ({ type: "run.autonomy", level, flow: "plan-only" })),
   ...AUTONOMY_LEVELS.map((level) => ({ type: "run.autonomy", level, repository: level, flow: level })),
   { type: "run.autonomy", level: "plan-only", repository: "guarded-write", flow: "plan-only", resumed: true },
@@ -318,6 +326,7 @@ describe("drift guard: the copied lists and the event schema", () => {
       TOOL_KINDS, OPERATIONS, PROFILE_SOURCES, FIT_OUTCOMES, FIT_RESTRICTIONS, HELD_BY, UNREADABLE, EXCESS_FIELDS, REPO_EVIDENCE_OPERATIONS, REPO_OUTCOMES, REPO_REFUSALS,
       CONTEXT_OUTCOMES, CONTEXT_OMISSION_REASONS, RUN_CONTEXT_CODES, RELIABILITY_VERDICTS, RELIABILITY_RESULTS,
       COMPONENT_KINDS, GOVERNANCE_STATUSES, GOVERNANCE_OUTCOMES, GOVERNANCE_FAILURES, MAX_GOVERNED_COMPONENTS,
+      CONNECTOR_CALL_SOURCES, CONNECTOR_CALL_OUTCOMES, CONNECTOR_CALL_ACCESS,
       RETRY_CAUSES: inline().retry, TEST_OUTCOMES: inline().test,
     };
     for (const [name, list] of Object.entries(lists)) expect(fromScript(name), name).toEqual(list);
@@ -498,6 +507,11 @@ describe("parity: events that are hashed and anchored but break the schema", () 
       one("an allowed decision with a refused component", (e) => (e.outcome = "allowed"), "governance.decided"),
       one("an allowed decision with a failure", (e) => ((e.outcome = "allowed"), (e.components[0].refused = false), (e.failure = "check-failed")), "governance.decided"),
       one("a component id with a space", (e) => (e.components[0].id = "a b"), "governance.decided"),
+      one("a connector call with no hash and an answer", (e) => delete e.answerSha256, "connector.called"),
+      one("an ok connector call with no answer and no hash", (e) => ((e.answerBytes = 0), delete e.answerSha256), "connector.called"),
+      one("a refused connector call seen by the agent", (e) => ((e.outcome = "refused"), (e.source = "agent")), "connector.called"),
+      one("a connector tool with a space", (e) => (e.tool = "a b"), "connector.called"),
+      one("an unknown connector access", (e) => (e.access = "admin"), "connector.called"),
       one("a written bundle without its file", (e) => delete e.bundle, "context.bundled"),
       one("a written bundle with a failure", (e) => (e.failure = "internal"), "context.bundled"),
       one("a bundle at another path", (e) => (e.bundle.path = "other.json"), "context.bundled"),

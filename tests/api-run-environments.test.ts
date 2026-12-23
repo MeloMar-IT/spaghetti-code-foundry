@@ -42,12 +42,12 @@ let c3: string;
 
 const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { cwd, encoding: "utf8" }).trim();
 const step = (id: string, output: string) => ({ id, type: "shell", visit: 1, ok: true, output, startedAt: "2026-11-01T10:00:00.000Z", durationMs: 1, logFile: "x" });
-function plant(id: string, owner: string | undefined, history: unknown[], vars: Record<string, string> = { github_repo: "acme/app" }) {
+function plant(id: string, owner: string | undefined, history: unknown[], vars: Record<string, string> = { github_repo: "acme/app" }, at = "2026-11-01T10:00:00.000Z") {
   const runDir = join(runs, id);
   mkdirSync(runDir, { recursive: true });
   saveRun({
     runId: id, flow: "issue-gitflow", task: "t", vars, repo: "/x", status: "succeeded", ...(owner ? { owner } : {}), source: "ui", runDir,
-    startedAt: "2026-11-01T10:00:00.000Z", finishedAt: "2026-11-01T10:00:00.000Z", totalCostUsd: 0, flowDef: { name: "issue-gitflow", steps: [] },
+    startedAt: at, finishedAt: at, totalCostUsd: 0, flowDef: { name: "issue-gitflow", steps: [] },
     state: { next: null, steps: {}, visits: {} }, history,
   } as unknown as RunSummary);
 }
@@ -158,5 +158,49 @@ describe("GET runs/:id/environments", () => {
     expect((await get(bob, "/api/runs/r-feature/environments")).status).toBe(404);
     expect((await get(admin, "/api/runs/nope/environments")).status).toBe(404);
     expect((await get(ann, "/api/runs/nope/environments")).status).toBe(404);
+  });
+});
+
+describe("GET repos/:id/environments?issues=", () => {
+  const vars = (issue: string) => ({ github_repo: "acme/app", issue });
+  type Story = { issue: number; commit: string | null; environments: { name: string; deployed: boolean | null }[] };
+  const story = (list: Story[], n: number): Story => {
+    const s = list.find((x) => x.issue === n);
+    if (!s) throw new Error(`no story ${n}`);
+    return s;
+  };
+
+  it("gives the commit of each story's newest merged run and where it is deployed", async () => {
+    plant("s-old", ann.user.id, [step("push_develop", `COMMIT: ${c1}`)], vars("7"), "2026-11-01T10:00:00.000Z");
+    plant("s-new", ann.user.id, [step("push_develop", `COMMIT: ${c2}`)], vars("7"), "2026-11-02T10:00:00.000Z");
+    plant("s-hot", ann.user.id, [step("hotfix_done", `MAIN: ${c3}`)], vars("8"), "2026-11-01T10:00:00.000Z");
+    const r = await get(ann, `/api/repos/${annRepo.id}/environments?issues=7,8,9`);
+    expect(r.status).toBe(200);
+    const a = r.json();
+    expect(a.storiesComplete).toBe(true);
+    expect(a.environments).toHaveLength(3);
+    expect(a.stories.map((s: { issue: number }) => s.issue)).toEqual([7, 8, 9]);
+    const seven = story(a.stories, 7);
+    expect(seven.commit).toBe(c2);
+    expect(seven.environments.map((e: { name: string; deployed: unknown }) => [e.name, e.deployed])).toEqual([["staging", true], ["prod", false], ["qa", null]]);
+    expect(story(a.stories, 8)).toMatchObject({ commit: c3 });
+    expect(story(a.stories, 8).environments[0]).toMatchObject({ name: "staging", deployed: true });
+    expect(story(a.stories, 9)).toEqual({ issue: 9, commit: null, environments: [] });
+  });
+
+  it("is 400 starting with issues: for a bad list, and 404 for another user before the list is read", async () => {
+    const path = `/api/repos/${annRepo.id}/environments`;
+    for (const q of [Array.from({ length: 51 }, (_, i) => i + 1).join(","), "1,x", "1,,2", "", Array.from({ length: 51 }, () => "1").join(",")]) {
+      const r = await get(ann, `${path}?issues=${q}`);
+      expect(r.status).toBe(400);
+      expect(r.json().error).toMatch(/^issues:/);
+    }
+    expect((await get(bob, `${path}?issues=1,x`)).status).toBe(404);
+  });
+
+  it("has no stories key without issues", async () => {
+    const a = (await get(ann, `/api/repos/${annRepo.id}/environments`)).json();
+    expect("stories" in a).toBe(false);
+    expect("storiesComplete" in a).toBe(false);
   });
 });

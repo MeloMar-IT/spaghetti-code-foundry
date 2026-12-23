@@ -216,6 +216,22 @@ describe("what the engine records", () => {
     expect(existsSync(join(runDir, "evidence.incomplete"))).toBe(true);
   });
 
+  it("records a connector call with the start of the call as its time, and only its size and hash", () => {
+    const r = new RunRecorder(stream(), runDir);
+    const agent = { id: "a", visit: 1, type: "claude" as const };
+    const call = { connector: "jira", tool: "search", access: "read" as const, source: "broker" as const, startedAt: "2026-01-31T12:00:01.000Z", durationMs: 30, outcome: "ok" as const, answerBytes: 4, answerSha256: sha256Hex("done") };
+    r.connectorCalled(agent, call);
+    r.connectorCalled(agent, { ...call, outcome: "failed", answerBytes: 0, answerSha256: undefined });
+    // a call that breaks the rules is left out, and the stream stops instead of throwing
+    r.connectorCalled(agent, { ...call, tool: "a b" });
+    const all = lines();
+    expect(all).toHaveLength(2);
+    expect(all[0]).toMatchObject({ type: "connector.called", time: "2026-01-31T12:00:01.000Z", step: agent, connector: "jira", tool: "search", access: "read", source: "broker", durationMs: 30, outcome: "ok", answerBytes: 4, answerSha256: sha256Hex("done") });
+    expect("startedAt" in all[0]!).toBe(false);
+    expect("answerSha256" in all[1]!).toBe(false);
+    expect(all[1]!.prevHash).toBe(all[0]!.hash);
+  });
+
   it("marks a test step, and hashes only a plain file", () => {
     writeFileSync(join(runDir, "logs", "001-a.log"), "x");
     const r = new RunRecorder(stream(), runDir);
