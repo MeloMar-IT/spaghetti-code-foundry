@@ -3,8 +3,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
-import { githubNameOf, validGithubName } from "../auth/repo-url.js";
-import { NO_RUN_OWNER, type RepoAccess, TOKEN_UNREADABLE, findLocalRepo, listAllRepos, listRepos, ownsProject, repoAccess } from "../auth/repos.js";
+import { GITHUB_HOST, githubNameOf, validGithubName } from "../auth/repo-url.js";
+import { NO_RUN_OWNER, type RepoAccess, TOKEN_UNREADABLE, findLocalRepo, listAllRepos, listRepos, ownerEnterpriseRecord, ownsProject, ownsRepo, repoAccess } from "../auth/repos.js";
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { Config } from "../config.js";
 import type { Step } from "../flow/schema.js";
@@ -24,6 +24,32 @@ export function wantsRepoAccess(step: StepFlags, depth: number, flowName: string
   return (step.type === "shell" && step.repo_access === true) || isRepoReadStep(step, depth, flowName, source);
 }
 
+/** Why a run on a GitHub Enterprise Server host does not start (#1729). */
+export const ENTERPRISE_RUNS_LATER = "This repository is on a GitHub Enterprise Server host. Runs there are not supported yet: you can connect and test it under My repositories.";
+
+/**
+ * Refuses a run that would work on a GitHub Enterprise Server host (#1729), before any step: the variable `github_host` names
+ * a host other than github.com, or the owner has "owner/name" only on an Enterprise host. It reads the stored records, not
+ * the configured hosts, so removing a host from config.yaml does not lift the refusal for records that still exist. When the
+ * records cannot be read, the run is refused too, whatever the config says (fail closed). Undefined: the run may go on.
+ */
+export function githubHostRefused(
+  vars: Readonly<Record<string, string | undefined>> | undefined,
+  owner: string | undefined,
+  find: (userId: string, name: string) => boolean = ownerEnterpriseRecord,
+): string | undefined {
+  const given = (vars?.github_host ?? "").trim().toLowerCase();
+  if (given !== "" && given !== GITHUB_HOST) return ENTERPRISE_RUNS_LATER;
+  const name = vars?.github_repo ?? "";
+  if (!owner || !validGithubName(name)) return undefined;
+  try {
+    if (ownsRepo(owner, name)) return undefined;
+    return find(owner, name) ? ENTERPRISE_RUNS_LATER : undefined;
+  } catch {
+    return TOKEN_UNREADABLE;
+  }
+}
+
 /**
  * What the step may use: undefined when it is not a token step, or when the run has no owner and is no refinement run
  * (as before the owners existed). Looked up now, so a changed token is used by the next step.
@@ -36,6 +62,9 @@ export function stepRepoAccess(
   vars: Record<string, string>,
 ): RepoAccess | undefined {
   if (!wantsRepoAccess(step, depth, flowName, summary.source)) return undefined;
+  // a step never signs in against another host than github.com, whatever the stored records say (#1729)
+  const host = (vars.github_host ?? "").trim().toLowerCase();
+  if (host !== "" && host !== GITHUB_HOST) return { kind: "refused", reason: ENTERPRISE_RUNS_LATER };
   // The open issues are read only for ask=impact: for every other ask the step gets no sign-in (and no app token is made).
   if (flowName === "refine-round" && step.id === "list_issues" && depth === 0 && vars.ask !== "impact") return undefined;
   const refinement = isRefinementRun(summary.source);

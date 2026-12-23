@@ -493,8 +493,9 @@ export class GitHubStore implements StoryStore {
     return { id: typeof r?.id === "number" ? r.id : 0, url: typeof r?.html_url === "string" ? r.html_url : "" };
   }
 
-  async probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
-    const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", "github.com"], "");
+  /** `host` is github.com unless the repository is on a GitHub Enterprise Server host (#1729). */
+  async probeAccess<R>(run: GhRunner<R>, host: string = "github.com"): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
+    const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", host], "");
     const [stories, changes] = await Promise.allSettled([probe("issues?per_page=1"), probe("pulls?per_page=1&state=all")]);
     return { stories: stories!, changes: changes! };
   }

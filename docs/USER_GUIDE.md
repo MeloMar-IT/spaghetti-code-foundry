@@ -8506,6 +8506,34 @@ fails the run, with the work kept on the feature branch (the commit is not made,
 `merge_develop`; `push_back` leaves develop behind when a repair is waiting. A project in which `risky_paths`
 or the config cannot be read fails the check (`cannot-check`) and publishes nothing.
 
+### Connect a GitHub Enterprise Server repository
+
+A repository on your own GitHub Enterprise Server host (not github.com) can be connected, so the code does not have to move to github.com. This is set up in two steps.
+
+**1. An admin lists the host in `config.yaml`.** Only the file can do this; the API and the Settings page never show the list, and a save from the interface keeps it.
+
+```yaml
+github_enterprise:
+  - host: ghe.example.com
+    ca_file: /etc/ssl/certs/company-ca.pem   # optional; an absolute path on the server
+```
+
+The host is a lower-case host name, without `https://`, a path or a port. `github.com` and `*.ghe.com` are refused, and at most 20 hosts can be listed; a host given twice is refused. `ca_file` must be an absolute path without control characters. The path is used for that host only: the connection test passes it to `gh` as `SSL_CERT_FILE` and to git as `http.https://<host>/.sslCAInfo`. Other hosts are not affected. Steps of a run do not get the CA file yet, because runs on these hosts are not supported yet (see below). On macOS `gh` reads the Keychain and not `SSL_CERT_FILE`, so the CA certificate must also be added to the Keychain for `gh` to trust the host.
+
+**2. Connect the repository under My repositories.** Give the address `https://<host>/owner/name`. The sign-in methods are:
+
+- `github-token` with a classic `ghp_` token or a fine-grained `github_pat_` token. The token is stored in the credential store, like any other repository token, and is used as `GH_ENTERPRISE_TOKEN` with `GH_HOST` set to the host. A github.com token is never sent to the host.
+- `none`: the server's own `gh` login for that host.
+- `https-token` and `ssh-deploy-key`: git only. They work for git access, and the connection test runs no `gh` call for them on this host.
+
+`github-app` works on github.com only. A `github-token` record whose host is no longer listed is kept, but its test answers "not listed" and makes no call to the host until the admin lists it again.
+
+**The connection test** checks git access and the host's API, as for github.com. The messages are: "certificate could not be verified" (`bad-cert`; check the CA file and the Keychain on macOS) and "not in the admin's list" (`host-not-listed`). Neither message shows the path of the CA file.
+
+**Runs are not supported yet.** A run whose repository is on an Enterprise host is refused before its first step, with "Runs there are not supported yet: you can connect and test it under My repositories." This is also true when a flow names the host with the variable `github_host`. A repository with the same `owner/name` on github.com keeps working as before. A refused run is not started and has no workspace.
+
+**Before a rollback.** An older version of the Foundry cannot read an Enterprise `github-token` record or a `config.yaml` with `github_enterprise`. Before you go back, remove the hosts from the list and the Enterprise repositories from My repositories.
+
 ### Approved connectors
 
 Connectors are MCP servers that give an agent access to a company system. An admin approves them in one list, so a run can only ever use a connector from that list (#1738, part 1 of #1636). The list is set in `config.yaml` only; the Foundry shows it read-only.
@@ -14605,6 +14633,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `connectors.*.hosts` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `connectors.*.tools` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
 | `connectors.*.credential` | Connectors reach company systems and can start programs: they are approved in config.yaml only, and 'scf connectors' / 'GET /api/connectors' show them read-only (#1738). |
+| `github_enterprise` | GitHub Enterprise Server hosts and their CA certificate files are set in config.yaml only, and the API never shows them (#1729). |
 | `plugins.*.module` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `plugins.*.options` | Plugins are code that runs inside the server: they are set in config.yaml only, and the Settings page shows them read-only (#781). |
 | `services.*.name` | Services start programs with the Foundry's rights: they are set in config.yaml only, and the Health page shows their state read-only (#867). |
