@@ -100,6 +100,13 @@ export const EVENT_ACTIONS = [
   "second-factor-off",
   "second-factor-on",
   "second-factor-reset",
+  "role-create",
+  "role-change",
+  "role-delete",
+  "grant-change",
+  "fault-urgent",
+  "hotfix-approve",
+  "hotfix-decline",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

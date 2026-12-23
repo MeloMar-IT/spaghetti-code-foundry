@@ -192,7 +192,7 @@ describe("api.onUsage", () => {
     });
 
   it("reports version 0.2 and lists the handlers in `registered`", async () => {
-    expect(PLUGIN_API_VERSION).toBe("0.4");
+    expect(PLUGIN_API_VERSION).toBe("0.7");
     const reg = await load([(api) => (api.onUsage(() => {}), api.onUsage(() => {}))]);
     expect(reg.plugins[0]!.registered).toEqual([{ point: "usage", name: "onUsage" }, { point: "usage", name: "onUsage" }]);
     reg.dispose!();
@@ -265,5 +265,65 @@ describe("api.onUsage", () => {
     expect(view.problems).toEqual(reg.problems);
     expect(JSON.stringify(view)).not.toContain("TOP-SECRET");
     reg.dispose!();
+  });
+});
+
+describe("the declared plugin API version and kind", () => {
+  const loadMods = (mods: Record<string, unknown>[], calls: string[] = []) =>
+    loadPlugins(mods.map((_, i) => entry(`/abs/p${i}.mjs`)), {
+      blockedDirs: [],
+      resolve: (s) => s,
+      importModule: async (url) => {
+        const i = Number(/p(\d+)\.mjs/.exec(url)![1]);
+        const m = mods[i]!;
+        const def = m.default as Record<string, unknown> | undefined;
+        const wrap = (f: unknown) => (typeof f === "function" ? () => (calls.push(`p${i}`), (f as () => void)()) : undefined);
+        return { ...m, register: wrap(m.register), ...(def ? { default: { ...def, register: wrap(def.register) } } : {}) };
+      },
+    });
+  const noop = () => {};
+
+  it("refuses a plugin that needs a newer plugin API before register(api) runs, and loads no later plugin", async () => {
+    for (const apiVersion of ["0.9", "1.0"]) {
+      const calls: string[] = [];
+      const err = await failure(loadMods([{ apiVersion, register: noop }, { register: noop }], calls));
+      expect(err).toBeInstanceOf(PluginLoadError);
+      expect(err.message).toContain('plugin "/abs/p0.mjs"');
+      expect(err.message).toContain(`needs plugin API ${apiVersion}`);
+      expect(err.message).toContain(`has plugin API ${PLUGIN_API_VERSION}`);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it("refuses a declaration on the default export too", async () => {
+    const calls: string[] = [];
+    const err = await failure(loadMods([{ default: { apiVersion: "0.9", register: noop } }], calls));
+    expect(err.message).toContain("needs plugin API 0.9");
+    expect(calls).toEqual([]);
+  });
+
+  it("loads a plugin that needs 0.5 or an older supported version, and shows kind and needed API", async () => {
+    const r = await loadMods([{ apiVersion: "0.5", kind: "audit", register: noop }, { default: { apiVersion: "0.3", register: noop } }]);
+    expect(r.plugins[0]).toMatchObject({ kind: "audit", needsApi: "0.5" });
+    expect(r.plugins[1]).toMatchObject({ needsApi: "0.3" });
+    expect(r.plugins[1]).not.toHaveProperty("kind");
+    const view = pluginsView(r, r.entries);
+    expect(view.plugins[0]).toMatchObject({ kind: "audit", needsApi: "0.5" });
+    r.dispose?.();
+  });
+
+  it("loads a plugin without a declaration, with no kind or needsApi key", async () => {
+    const r = await loadPlugins([entry(fx("order-a.mjs"))], { blockedDirs: [] });
+    expect(r.plugins[0]).not.toHaveProperty("kind");
+    expect(r.plugins[0]).not.toHaveProperty("needsApi");
+    expect(JSON.stringify(pluginsView(r, r.entries))).not.toContain("options");
+  });
+
+  it("refuses a malformed apiVersion or an invalid kind and names the plugin", async () => {
+    const a = await failure(loadMods([{ apiVersion: 0.5, register: noop }]));
+    expect(a.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares an apiVersion that is not a version like "0\.7"/);
+    const k = await failure(loadMods([{ kind: "Not Valid", register: noop }]));
+    expect(k.message).toMatch(/^plugin "\/abs\/p0\.mjs" declares a kind that is not/);
+    expect(k.message).not.toContain("Not Valid");
   });
 });

@@ -47,7 +47,7 @@ import {
   writeSigningPendingLocked,
 } from "./signing-settings.js";
 import { checkLocalPath, isLocalRepoName, localPathProblem, localRepoName } from "./local-repo.js";
-import { type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
+import { GITHUB_HOST, type ParsedRepoUrl, RepoError, type RepoErrorCode, githubKey, githubKeyOn, githubRepoOf, parseRepoUrl, tryParseRepoUrl, validGithubName } from "./repo-url.js";
 import { DEFAULT_WORKSPACE, WORKSPACE_ID_RE, validWorkspaceId } from "../workspaces/list.js";
 import { StoreError, authLockHeld, dataHome, jsonFileText, readJsonFile, withAuthLock, writeJsonFile } from "./store.js";
 import { type User, UserError, checkEmail, findUserByEmail, getUser } from "./users.js";
@@ -138,7 +138,8 @@ const RecordSchema = z
       if (r.username !== undefined) issue("username");
       return;
     }
-    if (p && (p.scheme !== "https" || (r.method === "github-token" && p.host !== "github.com"))) issue("method");
+    // a github-token record may sit on an Enterprise host (#1729); the schema cannot read the config, so any host with an "owner/name" path passes
+    if (p && (p.scheme !== "https" || (r.method === "github-token" && p.host !== GITHUB_HOST && githubRepoOf(r.url, [p.host]) === undefined))) issue("method");
     if (r.method === "github-token" ? r.username !== undefined : r.username === undefined || !USERNAME_RE.test(r.username)) issue("username");
   });
 
@@ -422,8 +423,32 @@ export function settleSonarHoldForCopy(home: string): void {
   }
 }
 
+/**
+ * The user name under which `repos.json` holds a GitHub Enterprise Server "github-token" record (#1729). An older version
+ * rejects that method on any host but github.com, and with it the whole file. So the file holds the record as an
+ * "https-token" with this user name, which every version reads (git access with the same token); this version reads it back.
+ */
+export const ENTERPRISE_TOKEN_USER = "scf-ghe-token";
+
+/** The record as `repos.json` holds it for an older version: an Enterprise "github-token" is an "https-token" with the marker user name. */
+function onDisk(r: RepoRecord): RepoRecord {
+  if (r.method !== "github-token") return r;
+  const host = tryParseRepoUrl(r.url)?.host;
+  return host === undefined || host === GITHUB_HOST ? r : { ...r, method: "https-token", username: ENTERPRISE_TOKEN_USER };
+}
+
+/** The record as this version uses it: the marker form of `onDisk` is an Enterprise "github-token" again. */
+function inMemory(r: RepoRecord): RepoRecord {
+  if (r.method !== "https-token" || r.username !== ENTERPRISE_TOKEN_USER) return r;
+  const host = tryParseRepoUrl(r.url)?.host;
+  if (host === undefined || host === GITHUB_HOST || githubRepoOf(r.url, [host]) === undefined) return r;
+  const { username: _marker, ...rest } = r;
+  return { ...rest, method: "github-token" };
+}
+
 /** The record as `repos.json` holds it: without the hold switch and the signing settings, which an older version does not know. */
-function storedRecord(r: RepoRecord): RepoRecord {
+function storedRecord(given: RepoRecord): RepoRecord {
+  const r = onDisk(given);
   if (r.settings === undefined || (r.settings.sonar_draft === undefined && !hasSigning(r.settings))) return r;
   const { sonar_draft: _hold, ...kept } = r.settings;
   const rest = withoutSigning(kept);
@@ -435,7 +460,7 @@ function storedRecord(r: RepoRecord): RepoRecord {
 /** Reads `repos.json`. Version 1 (a list of names per account) becomes records with the method "none". */
 function readStored(): RepoFile {
   const f = readJsonFile(reposPath(), z.union([FileV2, FileV1]), { version: 2, repos: [] } as z.infer<typeof FileV2> | z.infer<typeof FileV1>);
-  if (f.version === 2) return f;
+  if (f.version === 2) return { ...f, repos: f.repos.map(inMemory) };
   let added = new Date(0).toISOString();
   try {
     added = statSync(reposPath()).mtime.toISOString();
@@ -608,7 +633,7 @@ export function backfillSonarSwitch(): boolean {
     const needs = (r: RepoRecord) => off.has(r.id) && r.settings?.sonar !== "off";
     if (!stored.repos.some(needs)) return false;
     const repos = stored.repos.map((r) => (needs(r) ? { ...r, settings: { ...r.settings, sonar: "off" as const } } : r));
-    writeJsonFile(reposPath(), { version: 2, repos });
+    writeJsonFile(reposPath(), { version: 2, repos: repos.map(onDisk) });
     return true;
   });
 }
@@ -631,15 +656,39 @@ export const listRepos = (userId: string): PublicRepo[] => read().repos.filter((
 export const listAllRepos = (): RepoRecord[] => read().repos.map((r) => ({ ...r }));
 
 /** True when the account has this GitHub repository (any case, with or without ".git", https or ssh). */
-export function ownsRepo(userId: string, name: string): boolean {
-  return findOwnedRepo(userId, name) !== undefined;
+export function ownsRepo(userId: string, name: string, host: string = GITHUB_HOST): boolean {
+  return findOwnedRepo(userId, name, host) !== undefined;
 }
 
-/** The account's record of a GitHub repository (any case, with or without ".git", https or ssh), with its admin fields. */
-export function findOwnedRepo(userId: string, name: string): RepoRecord | undefined {
-  const key = githubKey(name);
-  const r = read().repos.find((x) => x.owner === userId && tryParseRepoUrl(x.url)?.github !== undefined && keyOfRecord(x) === key);
+/**
+ * Is this record the "owner/name" repository `key` on `host`? On github.com the address must be a GitHub one; on another host
+ * (#1729) it must be an "owner/name" address on exactly that host. A lookup without a host never matches an Enterprise record.
+ */
+const recordMatches = (r: RepoRecord, host: string, key: string): boolean => {
+  if (keyOfRecord(r) !== key) return false;
+  return host === GITHUB_HOST ? tryParseRepoUrl(r.url)?.github !== undefined : githubRepoOf(r.url, [host]) !== undefined;
+};
+
+/** The account's record of a GitHub repository (any case, with or without ".git", https or ssh), with its admin fields. `host` is github.com unless it is a GitHub Enterprise Server host. */
+export function findOwnedRepo(userId: string, name: string, host: string = GITHUB_HOST): RepoRecord | undefined {
+  const key = githubKeyOn(host, name);
+  const r = read().repos.find((x) => x.owner === userId && recordMatches(x, host.toLowerCase(), key));
   return r ? { ...r } : undefined;
+}
+
+/**
+ * True when the account has a stored record of "owner/name" on a host other than github.com (#1729). It reads the stored records,
+ * not the configured hosts, so removing a host from config.yaml does not hide the record. Throws like read().
+ */
+export function ownerEnterpriseRecord(userId: string, name: string): boolean {
+  if (!validGithubName(name)) return false;
+  const suffix = `/${githubKeyOn(GITHUB_HOST, name).slice(GITHUB_HOST.length + 1)}`;
+  return read().repos.some((r) => {
+    if (r.owner !== userId || r.method === "local") return false;
+    const p = tryParseRepoUrl(r.url);
+    if (!p || p.github !== undefined || !p.key.endsWith(suffix)) return false;
+    return githubRepoOf(r.url, [p.host]) !== undefined;
+  });
 }
 
 /** The account's record of a GitHub repository (as findOwnedRepo) or of a connected local project (`local:<slug>-<id8>`). Throws like read(). */
@@ -655,17 +704,17 @@ export function findOwnedProject(userId: string, name: string): RepoRecord | und
 export const ownsProject = (userId: string, name: string): boolean => findOwnedProject(userId, name) !== undefined;
 
 /** The ids of every record of a GitHub repository, across all accounts (any case, with or without ".git", https or ssh). Throws like read(). */
-export function repoIdsOf(name: string): string[] {
+export function repoIdsOf(name: string, host: string = GITHUB_HOST): string[] {
   if (!validGithubName(name)) return [];
-  const key = githubKey(name);
-  return read().repos.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key).map((r) => r.id);
+  const key = githubKeyOn(host, name);
+  return read().repos.filter((r) => recordMatches(r, host.toLowerCase(), key)).map((r) => r.id);
 }
 
 /** True when the account has this GitHub repository with a method other than "none". Reads no secret, sets no "last used". Throws like read(). */
-export function hasStoredSignIn(userId: string, githubName: string): boolean {
+export function hasStoredSignIn(userId: string, githubName: string, host: string = GITHUB_HOST): boolean {
   if (!validGithubName(githubName)) return false;
-  const key = githubKey(githubName);
-  const rec = read().repos.find((r) => r.owner === userId && keyOfRecord(r) === key);
+  const key = githubKeyOn(host, githubName);
+  const rec = read().repos.find((r) => r.owner === userId && recordMatches(r, host.toLowerCase(), key));
   return rec !== undefined && rec.method !== "none";
 }
 
@@ -763,7 +812,7 @@ interface Checked {
 }
 
 /** Checks a method with its user name and token for a URL. A token is only read when `needToken` is set or one is given. */
-function checkAuth(url: ParsedRepoUrl, a: AuthInput, needToken: boolean): Checked {
+function checkAuth(url: ParsedRepoUrl, a: AuthInput, needToken: boolean, hosts: readonly string[] = []): Checked {
   const method = a.method;
   if (!REPO_METHODS.includes(method as RepoMethod)) throw badAuth(`the method must be one of: ${REPO_METHODS.join(", ")}`);
   if (method === "none") {
@@ -783,7 +832,9 @@ function checkAuth(url: ParsedRepoUrl, a: AuthInput, needToken: boolean): Checke
   if (url.scheme !== "https") throw badAuth(`"${method as string}" works only with an https address`);
   const out: Checked = { method: method as RepoMethod };
   if (method === "github-token") {
-    if (url.host !== "github.com") throw badAuth('"github-token" works only for a repository on github.com');
+    if (url.host !== GITHUB_HOST && githubRepoOf(url.url, hosts) === undefined) {
+      throw badAuth('"github-token" works only for a repository on github.com or on a GitHub Enterprise Server host the admin listed (github_enterprise in config.yaml), with an "owner/name" address');
+    }
     if (a.username !== undefined) throw badAuth('"github-token" has no user name');
   } else {
     if (typeof a.username !== "string" || !USERNAME_RE.test(a.username)) throw badAuth('"https-token" needs a user name (letters, digits and "._@+-", no spaces or ":")');
@@ -791,7 +842,10 @@ function checkAuth(url: ParsedRepoUrl, a: AuthInput, needToken: boolean): Checke
   }
   if (needToken || a.token !== undefined) {
     out.token = checkToken(a.token);
-    if (method === "github-token" && !out.token.startsWith(GITHUB_TOKEN_PREFIX)) throw badAuth(`a GitHub fine-grained token starts with "${GITHUB_TOKEN_PREFIX}"`);
+    if (method === "github-token" && url.host === GITHUB_HOST && !out.token.startsWith(GITHUB_TOKEN_PREFIX)) throw badAuth(`a GitHub fine-grained token starts with "${GITHUB_TOKEN_PREFIX}"`);
+    if (method === "github-token" && url.host !== GITHUB_HOST && !out.token.startsWith(GITHUB_TOKEN_PREFIX) && !out.token.startsWith("ghp_")) {
+      throw badAuth(`a GitHub Enterprise Server token starts with "ghp_" or "${GITHUB_TOKEN_PREFIX}"`);
+    }
   }
   return out;
 }
@@ -836,14 +890,14 @@ export interface NewRepo {
 }
 
 /** The address and the method of a new repository, checked without any file (a local path is checked on disk). */
-function addPlan(input: NewRepo): { url: string; key: string; auth: Checked } {
+function addPlan(input: NewRepo, hosts: readonly string[] = []): { url: string; key: string; auth: Checked } {
   if (input.method === "local") {
     if (input.username !== undefined || input.token !== undefined) throw badAuth('"local" has no user name and no token; it is a folder on this machine');
     const path = checkLocalPath(input.url);
     return { url: path, key: path, auth: { method: "local" } };
   }
   const url = parseRepoUrl(input.url);
-  const auth = checkAuth(url, { method: input.method ?? "none", username: input.username, token: input.token }, input.method !== undefined && input.method !== "none" && input.method !== "github-app");
+  const auth = checkAuth(url, { method: input.method ?? "none", username: input.username, token: input.token }, input.method !== undefined && input.method !== "none" && input.method !== "github-app", hosts);
   return { url: url.url, key: url.key, auth };
 }
 
@@ -865,9 +919,9 @@ function checkInstallationId(id: unknown): asserts id is string {
  * Every check `addRepo` makes before it writes, without writing (and without the installation id, which the caller looks up
  * afterwards). Throws the same RepoError as the write would.
  */
-export function checkNewRepo(userId: string, given: NewRepo | string, opts: { ownerOk?: (userId: string) => boolean } = {}): void {
+export function checkNewRepo(userId: string, given: NewRepo | string, opts: { ownerOk?: (userId: string) => boolean; enterpriseHosts?: readonly string[] } = {}): void {
   const input: NewRepo = typeof given === "string" ? { url: given } : given;
-  const { key } = addPlan(input);
+  const { key } = addPlan(input, opts.enterpriseHosts);
   withAuthLock(() => void addChecks(userId, key, opts));
 }
 
@@ -876,9 +930,9 @@ export function checkNewRepo(userId: string, given: NewRepo | string, opts: { ow
  * so no token exists without a record. `beforeSave` gets the new id under the lock, before anything is written (the API layer
  * stores the starting autonomy level there; auth/ does not import the governance store). `ownerOk` says whether the account exists (default: it is in users.json).
  */
-export function addRepo(userId: string, given: NewRepo | string, opts: { ownerOk?: (userId: string) => boolean; installationId?: string; authorize?: () => void; beforeSave?: (id: string) => void } = {}): PublicRepo {
+export function addRepo(userId: string, given: NewRepo | string, opts: { ownerOk?: (userId: string) => boolean; installationId?: string; authorize?: () => void; beforeSave?: (id: string) => void; enterpriseHosts?: readonly string[] } = {}): PublicRepo {
   const input: NewRepo = typeof given === "string" ? { url: given } : given;
-  const { url, key, auth } = addPlan(input);
+  const { url, key, auth } = addPlan(input, opts.enterpriseHosts);
   return withAuthLock(() => {
     opts.authorize?.(); // asked again under the lock: what was allowed before the lookup may be taken back since
     const file = addChecks(userId, key, opts);
@@ -927,7 +981,7 @@ export interface AuthChange {
   newKey?: unknown;
 }
 
-type AuthOpts = { ownerOk?: (userId: string) => boolean; installationId?: string; authorize?: () => void };
+type AuthOpts = { ownerOk?: (userId: string) => boolean; installationId?: string; authorize?: () => void; enterpriseHosts?: readonly string[] };
 
 /** All checks of a change, and the record it would give. Inside the lock; writes nothing. */
 function authPlan(file: RepoFile, userId: string, id: string, input: AuthChange, opts: AuthOpts, requireId: boolean) {
@@ -948,7 +1002,7 @@ function authPlan(file: RepoFile, userId: string, id: string, input: AuthChange,
   }
   const username = input.username ?? (changed ? undefined : rec.username);
   if (changed && method !== "none" && method !== "ssh-deploy-key" && method !== "github-app" && input.token === undefined) throw badAuth("a new method needs a token");
-  const auth = checkAuth(url, { method, username, token: input.token }, false);
+  const auth = checkAuth(url, { method, username, token: input.token }, false, opts.enterpriseHosts);
   const deploy = auth.method === "ssh-deploy-key";
   const app = auth.method === "github-app";
   const installationId = app ? (opts.installationId ?? (rec.method === "github-app" ? rec.installationId : undefined)) : undefined;
@@ -985,7 +1039,7 @@ function authPlan(file: RepoFile, userId: string, id: string, input: AuthChange,
  * Every check `setRepoAuth` makes before it writes, without writing. The installation id is looked up by the caller
  * afterwards, so a missing one is not an error here. Throws the same RepoError as the write would.
  */
-export function checkRepoAuth(userId: string, id: string, input: AuthChange, opts: { ownerOk?: (userId: string) => boolean } = {}): void {
+export function checkRepoAuth(userId: string, id: string, input: AuthChange, opts: { ownerOk?: (userId: string) => boolean; enterpriseHosts?: readonly string[] } = {}): void {
   if ([input.method, input.username, input.token, input.url, input.newKey].every((v) => v === undefined)) throw badAuth("give a method, a user name, a token, an address or a new key");
   withAuthLock(() => void authPlan(read(), userId, id, input, opts, false));
 }
@@ -1019,8 +1073,11 @@ export function setRepoAuth(userId: string, id: string, input: AuthChange, opts:
   });
 }
 
+/** Called with the record to remove, inside the lock and before anything is removed; it throws to stop the removal. */
+export type BeforeRemove = (rec: RepoRecord) => void;
+
 /** Removes the record picked by `pick` from the account's own records, wiping its token first. */
-function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | undefined): { oldKeysLeft: number; removed?: PublicRepo; watchers?: string[] } {
+function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | undefined, before?: BeforeRemove): { oldKeysLeft: number; removed?: PublicRepo; watchers?: string[] } {
   return withAuthLock(() => {
     const file = read();
     const rec = pick(file.repos.filter((r) => r.owner === userId));
@@ -1030,6 +1087,7 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
       if (left) return { oldKeysLeft: left };
       throw new RepoError("not-found", "no such repository");
     }
+    before?.(rec);
     // the watchers go first; a failed later write puts them back
     const watchers = removeWatchersOfReposLocked([rec.id]);
     let oldKeysLeft: number;
@@ -1045,18 +1103,22 @@ function removeWhere(userId: string, pick: (mine: RepoRecord[]) => RepoRecord | 
 }
 
 /** Removes one of the account's repositories by its id, and its token. */
-export const removeRepo = (userId: string, id: string) => removeWhere(userId, (mine) => mine.find((r) => r.id === id));
+export const removeRepo = (userId: string, id: string, before?: BeforeRemove) => removeWhere(userId, (mine) => mine.find((r) => r.id === id), before);
 
 /**
  * Removes a GitHub repository by its name (the old form of the call). The record written exactly like the name goes first;
  * otherwise the first one that is the same repository.
  */
-export const removeGithubRepo = (userId: string, name: string) =>
-  removeWhere(userId, (mine) => {
-    const key = githubKey(name);
-    const same = mine.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key);
-    return same.find((r) => pathOfRecord(r).toLowerCase() === name.toLowerCase()) ?? same[0];
-  });
+export const removeGithubRepo = (userId: string, name: string, before?: BeforeRemove) =>
+  removeWhere(
+    userId,
+    (mine) => {
+      const key = githubKey(name);
+      const same = mine.filter((r) => tryParseRepoUrl(r.url)?.github !== undefined && keyOfRecord(r) === key);
+      return same.find((r) => pathOfRecord(r).toLowerCase() === name.toLowerCase()) ?? same[0];
+    },
+    before,
+  );
 
 /** The audit detail for removed watchers, cut to the audit limit. */
 export const watchersRemovedDetail = (ids: string[]): string => {

@@ -69,7 +69,7 @@ describe("stories tested together before the develop merge", () => {
   /** What a run does while it waits in merge_develop: its offer, and the waiter file of area-lock. */
   const wait = (run: string, extra: Record<string, string> = {}) => {
     const r = offerNow(run, extra);
-    expect(r.status, r.stderr).toBe(0);
+    expect(r.status, r.stderr + r.stdout).toBe(0);
     const waiting = join(lockDir, "acme_app", ".waiting");
     mkdirSync(waiting, { recursive: true });
     writeFileSync(join(waiting, `${run}.json`), JSON.stringify({ runId: run, runDir: dir(run), areas: ["@develop"], at: new Date().toISOString() }));

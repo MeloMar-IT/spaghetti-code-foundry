@@ -8,10 +8,13 @@ import { errorState, explainError } from "./states.js";
 export const registeredText = (p) =>
   Array.isArray(p?.registered) && p.registered.length ? p.registered.map((x) => `${x.point} ${x.name}`).join(", ") : "Nothing yet";
 
-const COLUMNS = ["Plugin", "Version", "Module", "Registered"];
+const COLUMNS = ["Plugin", "Version", "Kind", "API", "Module", "Registered"];
+
+const declaredText = (v) => (typeof v === "string" && v ? v : "Not declared");
 
 function rowOf(p) {
-  return h("tr", {}, h("td", {}, p.label), h("td", {}, p.version), h("td", { class: "mono" }, p.module), h("td", {}, registeredText(p)));
+  return h("tr", {}, h("td", {}, p.label), h("td", {}, p.version), h("td", {}, declaredText(p.kind)), h("td", {}, declaredText(p.needsApi)),
+    h("td", { class: "mono" }, p.module), h("td", {}, registeredText(p)));
 }
 
 /** The "Plugins" card. It loads by itself and drops an answer that a newer load has replaced. */

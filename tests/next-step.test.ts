@@ -247,6 +247,17 @@ describe("next-step records, one per kind", () => {
     expect(n.why).toBe("The monitor found a problem only a person can fix: A sign-in ended");
   });
 
+  it("words an urgent product fault that waits for a hotfix decision, with a link to the fault page and no monitor button (#1805)", () => {
+    const id = "a".repeat(64);
+    const n = nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { reason: "product fault aaaaaaaaaaaa of acme/shop", fault: { id } });
+    expect(n).toMatchObject({ who: "You", status: "waiting for you — approve a hotfix", action: "Approve hotfix, or build it as a normal bug", where: { label: "Product fault", url: `#/product-faults/${id}` } });
+    expect(n.why).toContain("acme/shop");
+    expect(n.monitor).toBeUndefined();
+    expect(n.help).toContain("hotfix");
+    // the other monitor items keep their words
+    expect(nextStep("monitor_needs_you", base, { reason: "x", monitor: { finding: "0123456789abcdef", act: "gap" } }).status).toBe("waiting for you — a story for a gap");
+  });
+
   it("words the first line for spot checks and odd records", () => {
     expect(firstLine(nextStep("questions", base, { ...data, questions: 3 }))).toMatch(/Answer 3 questions\.$/);
     const failed = firstLine(nextStep("failed", base, data));
@@ -1464,5 +1475,23 @@ describe("the steps that ask the owner a question", () => {
     }
     expect(asksQuestions({ status: "stopped", reason: 'stopped at step "wait_for_area"' })).toBe(false);
     expect(asksQuestions({ status: "stopped", reason: undefined })).toBe(false);
+  });
+});
+
+describe("the campaign record (#1763)", () => {
+  it("asks the owner to approve, or to raise the cap, with no amount, and points at the campaign", () => {
+    const id = "33333333-3333-4333-8333-333333333333";
+    const wait = nextStep("campaign", { title: "Bump Node" }, { campaign: { id } });
+    const cap = nextStep("campaign", { title: "Bump Node" }, { campaign: { id, cap: true } });
+    for (const n of [wait, cap]) {
+      expect(n).toMatchObject({ kind: "campaign", who: "You", status: "waiting for you — a campaign" });
+      expect(n.where).toEqual({ label: "Campaign (API)", url: `/api/campaigns/${id}` });
+      expect(n.text).toContain(`/api/campaigns/${id}/approve`);
+      expect(needsUser(n)).toBe(true);
+      expect(`${n.text}${n.why}${n.action}`).not.toContain("$");
+    }
+    expect(wait.why).toContain("dry run");
+    expect(cap.why).toContain("spending cap");
+    expect(cap.action).toContain("higher cap");
   });
 });

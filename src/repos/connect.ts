@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import type { CheckResult, ConnectionResult } from "../auth/repo-connection.js";
 import type { RepoMethod } from "../auth/repos.js";
 import { dataHome } from "../auth/store.js";
-import { tryParseRepoUrl } from "../auth/repo-url.js";
+import { githubRepoOf, tryParseRepoUrl } from "../auth/repo-url.js";
 import { gh } from "../github.js";
 import { storeFor } from "../stories/store.js";
 
@@ -27,6 +27,7 @@ export const CODES = [
   "ok", "skipped", "deploy-key", "bad-token", "bad-key", "no-sign-in", "not-found", "read-only", "empty", "unreachable",
   "host-key-changed", "host-key-unknown", "timeout", "failed", "no-issues", "no-pulls", "no-issues-pulls", "rate-limit", "no-gh",
   "app-not-set-up", "app-not-installed", "app-broken", "local", "no-folder", "not-git", "not-writable", "detached",
+  "bad-cert", "host-not-listed",
 ] as const;
 export type Code = (typeof CODES)[number];
 export type CheckName = CheckResult["check"];
@@ -119,6 +120,10 @@ export function messageFor(code: Code, method: RepoMethod, check: CheckName = "c
       return "The Foundry cannot write to this folder. Give the account that runs the Foundry write access.";
     case "detached":
       return "No branch is checked out in this folder, so story changes cannot be committed. Check out a branch.";
+    case "bad-cert":
+      return "The host's certificate could not be verified. Ask an admin to check the CA certificate file of this host (github_enterprise in config.yaml), then test again.";
+    case "host-not-listed":
+      return "This host is not in the admin's GitHub Enterprise Server list (github_enterprise in config.yaml), so the GitHub API was not checked. Ask an admin to add it.";
   }
 }
 
@@ -145,6 +150,7 @@ export function blockedResult(code: Code, method: RepoMethod): ConnectionResult 
 export function classifyGit(stage: "clone" | "push", text: string, opts: { method: RepoMethod; timedOut?: boolean }): Code {
   if (opts.timedOut) return "timeout";
   const t = text;
+  if (/SSL certificate problem|server certificate verification failed|error setting certificate|unable to get local issuer certificate/i.test(t)) return "bad-cert";
   const signIn = (): Code => (opts.method === "none" ? "no-sign-in" : opts.method === "ssh-deploy-key" ? "bad-key" : "bad-token");
   if (/Permission denied \(publickey/i.test(t)) return signIn();
   if (/REMOTE HOST IDENTIFICATION HAS CHANGED|host key .*has changed/i.test(t)) return "host-key-changed";
@@ -179,6 +185,7 @@ export function classifyGh(stage: "repo" | "issues" | "pulls", err: unknown, met
   if (/HTTP 401|Bad credentials|gh auth login|not logged in/i.test(t)) return method === "none" ? "no-sign-in" : "bad-token";
   if (/HTTP 404|Not Found/i.test(t)) return "not-found";
   if (/HTTP 403|Resource not accessible/i.test(t)) return stage === "issues" ? "no-issues" : stage === "pulls" ? "no-pulls" : "not-found";
+  if (/x509:|certificate signed by unknown authority|tls: failed to verify certificate/i.test(t)) return "bad-cert";
   if (/error connecting|could not resolve|no such host|dial tcp/i.test(t)) return "unreachable";
   return "failed";
 }
@@ -199,6 +206,8 @@ export interface ConnectOpts {
   git?: string;
   /** SSH host keys are kept here (default: known_hosts in the data folder). */
   knownHosts?: string;
+  /** The GitHub Enterprise Server host of this repository, when the admin listed it, with its CA file (#1729). The path never leaves the server. */
+  enterprise?: { host: string; caFile?: string };
 }
 
 export interface GitAuth {
@@ -291,6 +300,34 @@ export function ghEnv(method: RepoMethod, secret: string | undefined, dir: strin
   const config = join(dir, "gh-config");
   mkdirSync(config, { recursive: true, mode: 0o700 });
   return { GH_PROMPT_DISABLED: "1", LC_ALL: "C", GH_TOKEN: secret, GH_CONFIG_DIR: config };
+}
+
+/**
+ * Extra environment for `gh` on a GitHub Enterprise Server host (#1729), merged over the process environment. `GH_HOST` names the
+ * host. A token goes in GH_ENTERPRISE_TOKEN with an empty configuration folder; "none" leaves the host's own `gh` login. The
+ * github.com token variables (GH_TOKEN, GITHUB_TOKEN) are set to undefined for every call, so the server's own github.com sign-in never
+ * reaches the host. With "none" the host's own GH_ENTERPRISE_TOKEN and GITHUB_ENTERPRISE_TOKEN are inherited unchanged.
+ * A CA file is passed as SSL_CERT_FILE (Go reads it on Linux; on macOS the certificate must be in the Keychain as well).
+ */
+export function enterpriseGhEnv(host: string, method: RepoMethod, secret: string | undefined, dir: string, caFile?: string): NodeJS.ProcessEnv {
+  // the github.com variables never reach an Enterprise call; the host's own Enterprise variables stay for "none"
+  const env: NodeJS.ProcessEnv = { GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_HOST: host, GH_PROMPT_DISABLED: "1", LC_ALL: "C" };
+  if (caFile) env.SSL_CERT_FILE = caFile;
+  if (method === "github-token" && secret) {
+    // the stored token wins over both Enterprise variables of the host
+    const config = join(dir, "gh-config");
+    mkdirSync(config, { recursive: true, mode: 0o700 });
+    env.GH_ENTERPRISE_TOKEN = secret;
+    env.GITHUB_ENTERPRISE_TOKEN = undefined;
+    env.GH_CONFIG_DIR = config;
+  }
+  return env;
+}
+
+/** The git configuration that gives a host its CA file, for that host only (`GIT_CONFIG_*`; gitAuth drops the inherited ones). */
+export function enterpriseGitEnv(host: string, caFile: string | undefined): Record<string, string> {
+  if (!caFile) return {};
+  return { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.https://${host}/.sslCAInfo`, GIT_CONFIG_VALUE_0: caFile };
 }
 
 // ---- running ---------------------------------------------------------------------------------------
@@ -397,18 +434,18 @@ async function gitChecks(url: string, input: ConnectInput, auth: GitAuth, dir: s
   return [result("clone", "ok", input.method), result("push", push, input.method)];
 }
 
-async function apiCheck(github: string, input: ConnectInput, dir: string, left: () => number): Promise<CheckResult> {
+async function apiCheck(github: string, input: ConnectInput, dir: string, left: () => number, host = "github.com", caFile?: string): Promise<CheckResult> {
   const { method } = input;
   if (method === "ssh-deploy-key") return result("github-api", "deploy-key", method, { ok: true, skipped: true });
-  const env = ghEnv(method, input.secret, dir);
-  const call = (path: string) => gh(["api", path, "--hostname", "github.com"], env, left());
+  const env = host === "github.com" ? ghEnv(method, input.secret, dir) : enterpriseGhEnv(host, method, input.secret, dir, caFile);
+  const call = (path: string) => gh(["api", path, "--hostname", host], env, left());
   const base = `repos/${github}`;
   try {
     await call(base);
   } catch (e) {
     return result("github-api", classifyGh("repo", e, method), method);
   }
-  const { stories: issues, changes: pulls } = await storeFor(github).probeAccess((args) => gh(args, env, left()));
+  const { stories: issues, changes: pulls } = await storeFor(github).probeAccess((args) => gh(args, env, left()), host);
   const ci: Code = issues.status === "rejected" ? classifyGh("issues", issues.reason, method) : "ok";
   const cp: Code = pulls.status === "rejected" ? classifyGh("pulls", pulls.reason, method) : "ok";
   const code: Code = ci === "no-issues" && cp === "no-pulls" ? "no-issues-pulls" : ci !== "ok" ? ci : cp;
@@ -454,11 +491,24 @@ export async function testConnection(input: ConnectInput, opts: ConnectOpts = {}
   }
   try {
     const auth = gitAuth(dir, input, opts.knownHosts);
-    const github = tryParseRepoUrl(input.url)?.github;
-    const [g, a] = await Promise.allSettled([
-      gitChecks(input.url, input, auth, dir, opts.git ?? "git", left),
-      github ? apiCheck(github, input, dir, left) : Promise.resolve(undefined),
-    ]);
+    const parsed = tryParseRepoUrl(input.url);
+    const ent = opts.enterprise && parsed?.host === opts.enterprise.host ? opts.enterprise : undefined;
+    if (ent) Object.assign(auth.env, enterpriseGitEnv(ent.host, ent.caFile));
+    let api: Promise<CheckResult | undefined>;
+    if (parsed?.github) {
+      api = apiCheck(parsed.github, input, dir, left);
+    } else if (ent) {
+      const name = githubRepoOf(input.url, [ent.host])?.name;
+      if (name && (input.method === "github-token" || input.method === "none")) api = apiCheck(name, input, dir, left, ent.host, ent.caFile);
+      else if (name && input.method === "ssh-deploy-key") api = Promise.resolve(result("github-api", "deploy-key", input.method, { ok: true, skipped: true }));
+      else api = Promise.resolve(undefined); // a git-only method on an Enterprise host runs no gh process
+    } else if (input.method === "github-token" && parsed) {
+      // a "github-token" record whose host is not (or no longer) listed: no gh call, and the reason is said
+      api = Promise.resolve(result("github-api", "host-not-listed", input.method));
+    } else {
+      api = Promise.resolve(undefined);
+    }
+    const [g, a] = await Promise.allSettled([gitChecks(input.url, input, auth, dir, opts.git ?? "git", left), api]);
     if (g.status === "rejected") throw g.reason instanceof ConnectError ? g.reason : new ConnectError("failed", "the test could not run");
     if (a.status === "rejected") throw a.reason instanceof ConnectError ? a.reason : new ConnectError("failed", "the test could not run");
     const checks = a.value ? [...g.value, a.value] : g.value;

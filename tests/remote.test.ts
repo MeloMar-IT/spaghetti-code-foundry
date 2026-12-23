@@ -62,6 +62,17 @@ describe("the command table", () => {
     expect(Object.keys(API_ONLY).filter((k) => covered.has(k) || !RULES.some((r) => `${r.method} ${r.path}` === k))).toEqual([]);
   });
 
+  it("`scf runs environments` words each environment, and the run without a commit", () => {
+    const show = ALL.find((c) => c.area === "runs" && c.action === "environments")?.show;
+    const sha = "a".repeat(40);
+    const text = show!({ commit: sha, environments: [{ name: "staging", deployed: true, reason: "r1" }, { name: "prod", deployed: false, reason: "r2" }, { name: "qa", deployed: null, reason: "r3" }] }, {});
+    expect(text).toContain(`commit ${sha}`);
+    expect(text).toMatch(/staging\s+yes/);
+    expect(text).toMatch(/prod\s+not yet/);
+    expect(text).toMatch(/qa\s+unknown/);
+    expect(show!({ commit: null, environments: [] }, {})).toContain("this run pushed no commit");
+  });
+
   it("leaves the words of the file commands alone", () => {
     // these file commands take sub-commands of their own; an API command with the same name would hide them
     const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"] };
@@ -171,6 +182,18 @@ describe("against a running server", () => {
     expect(text).toContain("nothing yet");
     expect(text).toContain("flow x");
     expect(text).toContain("problem: config.yaml: lists other plugins");
+    expect(text).toContain("not declared");
+    const declared = show({ plugins: [{ label: "c", module: "c", version: "1", kind: "audit", needsApi: "0.5", registered: [] }] }, {});
+    expect(declared).toMatch(/audit/);
+    expect(declared).toMatch(/0\.5/);
+    expect(declared).not.toContain("not declared");
+  });
+
+  it("leaves `scf plugins install` and `scf plugins check` to the file commands", async () => {
+    const io = { isTTY: false, ask: async () => "", askHidden: async () => "", readStdinLine: async () => undefined, out: () => {}, err: () => {} };
+    expect(await remoteCommand(["plugins", "install", "/a.mjs"], { io })).toBeUndefined();
+    expect(await remoteCommand(["plugins", "check"], { io })).toBeUndefined();
+    expect((await w.scf(["plugins", "--help"])).out).toContain("scf plugins install");
   });
 
   it("makes read and write calls with the session, as tables or as JSON", async () => {
