@@ -89,6 +89,8 @@ vars:
   github_tests: yes
   static_check_cmd: auto
   scan_cmds: ""
+  merge_gate_cmds: ""
+  merge_gate_level: error
   flow_check: yes
   quick_test_cmd: auto
   agent_quick_tests: yes
@@ -219,6 +221,19 @@ var_info:
     help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none."
     kind: list
     separator: line
+  merge_gate_cmds:
+    label: Security gate scanners
+    help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate."
+    kind: list
+    separator: line
+  merge_gate_level:
+    label: Security gate level
+    help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note."
+    kind: choice
+    choices:
+      - error
+      - warning
+      - note
   flow_check:
     label: Flow check
     help: When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.
@@ -421,7 +436,7 @@ steps:
       - if: "^HOTFIX: yes"
         goto: fetch_main
       - if: ^FINISHED_BEFORE\s*$
-        goto: pretest_merge
+        goto: merge_scan_gate
   - id: baseline_tests
     type: shell
     timeout_sec: 7200
@@ -3559,6 +3574,26 @@ steps:
       [ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0
     routes:
       - if: "^HOTFIX: yes\\s*$"
+        goto: merge_scan_gate
+    on_success: merge_scan_gate
+  - id: merge_scan_gate
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: "Security gate: scan the base and the head commit; a new finding at or above the level, or a scanner without a result, blocks the merge"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"; [ -f "{{run.dir}}/hotfix" ] && onto="$FACTORY_VAR_MAIN_BRANCH"
+      deny() { exit 1; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      [ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"
+      exit 0
+    routes:
+      - if: "^HOTFIX: yes\\s*$"
         goto: merge_main
     on_success: pretest_merge
   - id: pretest_merge
@@ -3681,6 +3716,9 @@ steps:
       if [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] && [ -n "$(git status --porcelain)" ]; then
         if [ "$loc" = yes ]; then git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && echo "committed changes left on $f"
         else git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$f" && echo "committed and pushed changes left on $f"; fi
+        # A commit made here is code the security gate did not scan (#1720): give the turn back and scan again.
+        "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed)"; exit 1; }
+        echo "MERGE_CHANGED"; exit 0
       fi
       git fetch -q origin "$dev" || { echo "cannot fetch $dev"; exit 2; }
       git checkout -q -B "$dev" "origin/$dev" || { echo "cannot switch to $dev (see above)"; exit 2; }
@@ -3700,12 +3738,46 @@ steps:
     routes:
       - if: ^WAIT_DEVELOP\s*$
         goto: wait_develop
+      - if: ^MERGE_CHANGED\s*$
+        goto: merge_scan_gate
       - if: ^CONFLICTS\s*$
         goto: resolve_conflicts
       - if: ^BATCH_LANDED\s*$
         goto: push_develop
-    on_success: test_develop
+    on_success: merged_scan_gate
     jump_only: true
+  - id: merged_scan_gate
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: "Security gate on the merge result: scan what the merge adds to develop, including any conflict resolution"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      deny() { exit 1; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      exit 0
+    on_success: test_develop
+  - id: batch_scan_gate
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: Security gate on the batch that test_develop cut down to the commit that passed the tests
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      deny() { exit 1; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      exit 0
+    on_success: risky_gate_develop
   - id: wait_develop
     on_failure: fail
     type: shell
@@ -3768,7 +3840,7 @@ steps:
       [ -z "$markers" ] || { echo "conflict markers left in:$markers"; exit 1; }
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" conflicts || { echo "cannot note the repair for the reliability check"; exit 1; }
       git commit -q --no-edit && echo "merge committed after resolving conflicts" && true > "{{run.dir}}/static-due"
-    on_success: test_develop
+    on_success: merged_scan_gate
     on_failure: resolve_conflicts
   - id: check_merge
     type: shell
@@ -3816,7 +3888,7 @@ steps:
         echo "merge committed after the conflict agent ended without a result"
       fi
       echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"
-    on_success: test_develop
+    on_success: merged_scan_gate
   - id: test_develop
     type: shell
     timeout_sec: 28800
@@ -4032,11 +4104,17 @@ steps:
       if [ -z "$alone_left" ] && [ -f "{{run.dir}}/baseline-red.json" ]; then node "$FACTORY_TOOLS/baseline-tests" verify "$marker" "{{run.dir}}" || code=1; fi
       # Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.
       if [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf '%s\n' "$tested" > "{{run.dir}}/develop-tested"; fi
+      # Isolating a failing batch moved HEAD: a commit the security gate did not scan is scanned (batch_scan_gate) before it is pushed.
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      if [ "$code" -eq 0 ] && [ "$gate_on" = yes ] && [ -s "{{run.dir}}/develop-tested" ] && ! [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ]; then echo "MERGE_RESCAN: the tested commit is not the one the security gate scanned"; fi
       exit "$code"
     max_visits: 10
     routes:
       - if: ^NOT_ON_DEVELOP\s*$
         goto: fail
+      - if: "^MERGE_RESCAN:"
+        goto: batch_scan_gate
     on_success: risky_gate_develop
     on_failure: red_develop
     jump_only: true
@@ -4157,6 +4235,22 @@ steps:
       if [ "$loc" = yes ]; then echo "kept $f in the run's folder"; exit 0; fi
       git push -q origin "$f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }
       echo "pushed $f"; echo "pushed commit $(git rev-parse HEAD)"
+    on_success: fix_scan_gate
+  - id: fix_scan_gate
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: "Security gate again after a fix made during the merge: scan the new head before it is merged"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      deny() { exit 1; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      exit 0
     on_success: merge_develop
   - id: risky_gate_develop
     on_failure: fail
@@ -4215,6 +4309,10 @@ steps:
       [ "$on" = "$dev" ] || refuse "the workspace is on ${on:-no branch}, not on $dev"
       [ -n "$tested" ] || refuse "$dev was not tested in this run (or the tests failed)"
       [ "$tested" = "$(git rev-parse HEAD)" ] || refuse "$dev is not the commit that test_develop tested"
+      # With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_scan_gate writes it to merge-gate/approved).
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || refuse "the security gate did not approve this merge result of $dev (merge_gate_cmds is set)"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"
       tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
       [ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"
@@ -4340,7 +4438,8 @@ steps:
       main="$FACTORY_VAR_MAIN_BRANCH"; h=$(cat "{{run.dir}}/hotfix-branch")
       git merge --abort >/dev/null 2>&1 || true
       if [ "$(git rev-parse --abbrev-ref HEAD)" = "$h" ] && [ -n "$(git status --porcelain)" ]; then
-        git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$h" && echo "committed and pushed changes left on $h"
+        # A commit made here is code the security gate did not scan (#1720): scan again, which comes back here.
+        git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$h" && echo "committed and pushed changes left on $h" && { echo "MERGE_CHANGED"; exit 0; }
       fi
       git fetch -q origin || { echo "cannot fetch from GitHub"; exit 2; }
       git rev-parse "origin/$main" > "{{run.dir}}/main-before"
@@ -4352,6 +4451,25 @@ steps:
       else echo "The fix on $h changed in the same places as $main did meanwhile:"; git diff --name-only --diff-filter=U; fi
       git merge --abort >/dev/null 2>&1
       echo "Nothing was pushed to $main. The branch $h is kept: delete it and start this issue again."; exit 1
+    routes:
+      - if: ^MERGE_CHANGED\s*$
+        goto: merge_scan_gate
+    on_success: merged_main_scan_gate
+  - id: merged_main_scan_gate
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: "Hotfix: security gate on the merge result on main, before its tests"
+    run: |-
+      onto="$FACTORY_VAR_MAIN_BRANCH"
+      deny() { exit 1; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      exit 0
     on_success: test_main
   - id: test_main
     type: shell
@@ -4418,6 +4536,10 @@ steps:
       [ "$(git branch --show-current)" = "$main" ] || { echo "not on $main — nothing was pushed"; exit 1; }
       tested=$(cat "{{run.dir}}/main-tested" 2>/dev/null) || { echo "the merge result on $main did not pass the tests (or was not tested) — nothing was pushed to $main"; exit 1; }
       [ "$tested" = "$(git rev-parse HEAD)" ] || { echo "$main is not the commit that was tested — nothing was pushed to $main"; exit 1; }
+      # With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_main_scan_gate writes it to merge-gate/approved).
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || { echo "the security gate did not approve this merge result of $main (merge_gate_cmds is set) — nothing was pushed to $main"; exit 1; }
       # If main moved meanwhile, merge again (the secret scan of the push could not even look at a main we do not have).
       git fetch -q origin "$main" 2>/dev/null; if ! git merge-base --is-ancestor "origin/$main" HEAD; then echo "$main moved meanwhile — merging again"; echo "MOVED"; exit 0; fi
       out=$(git push origin "$main" 2>&1); code=$?; printf '%s\n' "$out"
@@ -4473,6 +4595,25 @@ steps:
         goto: resolve_back
       - if: "^UP_TO_DATE:"
         goto: hotfix_done
+      - if: "^DEVELOP_BEHIND:"
+        goto: hotfix_done
+    on_success: merged_back_scan_gate
+  - id: merged_back_scan_gate
+    on_failure: fail
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: "Hotfix: security gate on main merged into develop, before its tests (a block leaves develop without the fix)"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      deny() { why="the security gate blocked $FACTORY_VAR_DEVELOP_BRANCH with $FACTORY_VAR_MAIN_BRANCH merged in, so it stays without the fix"; echo "$why" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $why"; exit 0; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      exit 0
+    routes:
       - if: "^DEVELOP_BEHIND:"
         goto: hotfix_done
     on_success: test_back
@@ -4550,7 +4691,7 @@ steps:
     routes:
       - if: "^DEVELOP_BEHIND:"
         goto: hotfix_done
-    on_success: test_back
+    on_success: merged_back_scan_gate
     on_failure: resolve_back
   - id: check_merge_back
     type: shell
@@ -4598,7 +4739,7 @@ steps:
         echo "merge committed after the conflict agent ended without a result"
       fi
       echo "MERGE_CHECKED: no conflicts or conflict markers are left and the merge is committed; the tests decide"
-    on_success: test_back
+    on_success: merged_back_scan_gate
   - id: test_back
     type: shell
     jump_only: true
@@ -4821,7 +4962,7 @@ steps:
       git add -A
       node "$FACTORY_TOOLS/risky-approval.mjs" mark-stale "{{run.dir}}" staged || { echo "cannot note the fix for the reliability check"; exit 1; }
       if git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi
-    on_success: test_back
+    on_success: merged_back_scan_gate
   - id: risky_gate_back
     on_failure: fail
     type: shell
@@ -4945,6 +5086,10 @@ steps:
       [ "$on" = "$dev" ] || behind "the workspace is on ${on:-no branch}, not on $dev, so nothing was pushed"
       [ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"
       [ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"
+      # With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_back_scan_gate writes it to merge-gate/approved).
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || behind "the security gate did not approve this merge result of $dev, so nothing was pushed"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"
       # A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }
