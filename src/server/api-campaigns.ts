@@ -1,8 +1,9 @@
 import { githubKey, RepoError } from "../auth/repo-url.js";
 import { isLocalRepoName } from "../auth/local-name.js";
-import { listRepos } from "../auth/repos.js";
+import { getRepo, listRepos } from "../auth/repos.js";
 import { StoreError } from "../auth/store.js";
-import type { User } from "../auth/users.js";
+import { getUser, type User } from "../auth/users.js";
+import { platformAllows, preparePlatformAccess, type Need, type PlatformTarget } from "./platform-access.js";
 import { stepProgress } from "../board.js";
 import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
 import { reportNoteOf } from "../campaigns/notes.js";
@@ -76,22 +77,36 @@ export function viewWith(c: Campaign, progress?: Map<string, RepoProgress>, mayS
 /** The same answer for an unknown campaign, another account's and one outside the caller's workspaces. */
 export const NO_CAMPAIGN = "no such campaign";
 
-/** An admin sees every campaign; a user the ones they own that are in their workspaces. */
-export function canSeeCampaign(user: Who, c: Campaign): boolean {
-  return user.role === "admin" || (c.owner === user.id && inWorkspaces(callerWorkspaces(user), c.workspace));
+/** True when the GitHub login of the account (platform access, #1711) may `need` every repository of the campaign that has a record. */
+function platformReaches(user: Who, c: Campaign, need: Need): boolean {
+  return c.repos.every((r) => platformAllows(user, targetOfCampaignRepo(r), need));
 }
 
-/** Makes the repository lookup of a body. The store runs it inside its lock. */
+/** The record of a campaign's repository, or its stored name when the record is gone: a GitHub name then fails closed (#1711). */
+function targetOfCampaignRepo(r: { repoId: string; name: string }): PlatformTarget {
+  const rec = getRepo(r.repoId);
+  return rec ? { rec } : { name: r.name };
+}
+
+/**
+ * An admin sees every campaign; a user the ones they own that are in their workspaces, and, with platform access on, whose
+ * repositories their GitHub login may `need`: read to open one, write to change or start it.
+ */
+export function canSeeCampaign(user: Who, c: Campaign, need: Need = "read"): boolean {
+  return user.role === "admin" || (c.owner === user.id && inWorkspaces(callerWorkspaces(user), c.workspace) && platformReaches(user, c, need));
+}
+
+/** Makes the repository lookup of a body. The store runs it inside its lock. The GitHub login of the owner needs write access. */
 function pickResolver(owner: Who, pick: Pick_): () => CampaignRepo[] {
-  if ("repos" in pick) return () => selectByNames(pick.repos, (name) => findScopedProject(owner, name));
-  return () => selectBySearch(pick.search, scopedRepos(owner, listRepos(owner.id)));
+  if ("repos" in pick) return () => selectByNames(pick.repos, (name) => findScopedProject(owner, name, "write"));
+  return () => selectBySearch(pick.search, scopedRepos(owner, listRepos(owner.id)).filter((r) => platformAllows(owner, { rec: r }, "write")));
 }
 
 export const unlockLogger = (log: Log) => (e: StoreError) => log?.(`campaigns: unlock ${e.kind}`);
 
-export function visibleCampaign(user: Who, id: string): Campaign {
+export function visibleCampaign(user: Who, id: string, need: Need = "read"): Campaign {
   const c = readCampaign(id);
-  if (!c || !canSeeCampaign(user, c)) throw new HttpError(404, NO_CAMPAIGN);
+  if (!c || !canSeeCampaign(user, c, need)) throw new HttpError(404, NO_CAMPAIGN);
   return c;
 }
 
@@ -129,20 +144,20 @@ export function createFor(user: Who, body: Record<string, unknown>, log?: Log): 
 }
 
 export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visibleCampaign(user, id);
+  visibleCampaign(user, id, "write");
   const input = parseCampaignBody(body, "edit");
   const pick = input.pick;
   // The repositories are checked against the owner, so a campaign only ever holds repositories its owner owns.
   const resolve = pick ? (c: Campaign) => pickResolver(c.owner === user.id ? user : { id: c.owner, role: "user" }, pick)() : undefined;
   const change = { ...(input.title !== undefined ? { title: input.title } : {}), ...(input.text !== undefined ? { text: input.text } : {}) };
-  const done = updateCampaign(id, change, resolve, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  const done = updateCampaign(id, change, resolve, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "changed");
   return viewWith(done.campaign);
 }
 
 export function deleteFor(user: Who, id: string, log?: Log): { deleted: string } {
-  visibleCampaign(user, id);
-  const done = deleteCampaign(id, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  visibleCampaign(user, id, "write");
+  const done = deleteCampaign(id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "deleted");
   return { deleted: id };
 }
@@ -152,11 +167,11 @@ const refusal = (why: "missing" | "not-draft", verb: string): HttpError =>
 
 /** What a start does, in order: the claim (a draft becomes `dry_run`), then one story per target, each result saved as it is known. */
 export async function startFor(user: Who, id: string, body: Record<string, unknown>, deps: Omit<FilingDeps, "record">, log?: Log): Promise<CampaignView> {
-  const first = visibleCampaign(user, id);
+  const first = visibleCampaign(user, id, "write");
   const input = parseStartBody(body);
   // A marker in the text could be taken for the Foundry's own, in the story and in the lookup.
   if (isBot({ body: first.text })) throw new HttpError(400, "the text of the campaign holds a Foundry marker; remove it before starting");
-  const claim = beginDryRun(id, input.dryRun, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  const claim = beginDryRun(id, input.dryRun, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!claim.ok) throw claim.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "this campaign was started already");
   const c = claim.campaign;
   // A failed save is not caught: the answer is 500 and the campaign stays `dry_run` with the repositories not filed.
@@ -169,9 +184,9 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
  * higher cap lets a campaign that reached its cap go on). The sweep acts on it at its next tick.
  */
 export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visibleCampaign(user, id);
+  visibleCampaign(user, id, "write");
   const input = parseApproveBody(body);
-  const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c), { onUnlockFailed: unlockLogger(log) });
+  const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw done.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "only a campaign that waits for approval, runs or reached its cap can be approved");
   return viewWith(done.campaign);
 }
@@ -232,19 +247,39 @@ export function campaignSweepDeps(ctx: ApiContext, off: () => boolean, log: (m: 
       return run ? reportNoteOf(run, r) : { none: "unreadable" };
     },
     storySpend: () => spentByStory(ctx.opts.runsDir),
-    filing: () => startDeps(ctx),
+    // the sweep checks no platform access, like a watcher: a cold cache would mark repositories as not the owner's for good (#1711)
+    filing: () => startDeps(ctx, false),
     log,
     off,
     ready: () => ctx.scheduler.whenIndexReady(),
   };
 }
 
+/** The role of an account; "user" when it cannot be read (the narrower one). */
+function roleOf(id: string): "admin" | "user" {
+  try {
+    return getUser(id)?.role ?? "user";
+  } catch {
+    return "user";
+  }
+}
+
+/**
+ * Before an admin changes or starts another account's campaign, the owner's GitHub access is read, so the owner's repositories are
+ * checked with the owner's link (#1711). The caller's own campaign needs nothing here: the request already prepared it.
+ */
+async function prepareOwner(user: Who, id: string): Promise<void> {
+  const c = readCampaign(id);
+  if (c && c.owner !== user.id) await preparePlatformAccess({ id: c.owner, role: roleOf(c.owner) });
+}
+
 /** What filing needs from the server: the watchers, the owner's sign-in for each repository and the ownership checks. */
-export function startDeps(ctx: ApiContext): Omit<FilingDeps, "record"> {
+export function startDeps(ctx: ApiContext, platform = true): Omit<FilingDeps, "record"> {
   return {
     watchers: ctx.config().watchers,
     asOwner: (owner, name, fn) => asOwnedProject(ctx, owner, name, () => fn()),
-    stillOwned: (owner, r) => findScopedProject({ id: owner, role: "user" }, r.name)?.id === r.repoId,
+    // the owner's own role and, unless `platform` is false (a display, the background sweep), the write access of their GitHub login (#1711)
+    stillOwned: (owner, r) => findScopedProject({ id: owner, role: roleOf(owner) }, r.name, platform ? "write" : "unchecked")?.id === r.repoId,
     guardFor: (owner, name) => (isLocalRepoName(name) ? () => stillOwnsProject(owner, name) : undefined),
     timeoutMs: ctx.opts.ghTimeoutMs ?? GH_TIMEOUT_MS,
   };
@@ -312,6 +347,7 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
   if (seg.length === 3) {
     const body = await readJson(req);
     if (seg[2] === "approve") return send(res, 200, guardedCampaigns(log, () => approveFor(user, seg[1]!, body, log))), true;
+    await prepareOwner(user, seg[1]!);
     return send(res, 200, await guardedCampaignsAsync(log, () => startFor(user, seg[1]!, body, startDeps(ctx), log))), true;
   }
   if (seg.length === 1) {
@@ -323,10 +359,11 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
   const id = seg[1]!;
   if (method === "GET") {
     await ctx.scheduler.whenIndexReady();
-    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx).stillOwned))), true;
+    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx, false).stillOwned))), true;
   }
   if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
   if (method !== "PATCH") return false;
   const body = await readJson(req);
+  await prepareOwner(user, id);
   return send(res, 200, guardedCampaigns(log, () => editFor(user, id, body, log))), true;
 };

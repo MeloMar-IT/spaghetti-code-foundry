@@ -113,6 +113,7 @@ export const EVENT_ACTIONS = [
   "fault-urgent",
   "hotfix-approve",
   "hotfix-decline",
+  "platform-login-change",
   "deploy-start",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];

@@ -128,6 +128,22 @@ describe("bwrapArgs", () => {
     expect(triples(bwrapArgs(base, same, fs))).not.toContain(`--tmpfs ${all}`);
   });
 
+  it("hides the request folders with a tmpfs and binds only the step's own writable, also for a read-only workspace (#1876)", () => {
+    const all = `${R}/platform-requests`;
+    const own = `${all}/0123456789abcdef`;
+    const fs = fsOf(["/usr", "/etc", `${R}/run.json`, `${R}/live.log`, `${R}/logs`], ["/home/ubuntu/.scf/delivery-keys", all, own], { "/bin": "usr/bin", "/lib": "usr/lib", "/lib64": "usr/lib64" });
+    for (const workspaceReadOnly of [false, true]) {
+      const u = triples(bwrapArgs({ ...base, workspaceReadOnly, platformRequests: { all, own } }, same, fs));
+      expect(u).toContain(`--tmpfs ${all}`);
+      expect(u.indexOf(`--bind ${own} ${own}`)).toBeGreaterThan(u.indexOf(`--tmpfs ${all}`));
+      expect(u.findIndex((m) => m.endsWith(` ${R} ${R}`))).toBeLessThan(u.indexOf(`--tmpfs ${all}`));
+      const none = triples(bwrapArgs({ ...base, workspaceReadOnly, platformRequests: { all } }, same, fs));
+      expect(none).toContain(`--tmpfs ${all}`);
+      expect(none.some((m) => m.includes(own))).toBe(false);
+    }
+    expect(triples(bwrapArgs(base, same, fs))).not.toContain(`--tmpfs ${all}`);
+  });
+
   it("makes the connectors folder before the profile, so the tmpfs has a mount point on a read-only run folder (#1741)", () => {
     const tmp = realpathSync(mkdtempSync(join(tmpdir(), "scf-linux-conn-")));
     try {

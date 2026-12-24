@@ -329,7 +329,7 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
   }
   if (!found) throw new HttpError(404, NO_FAULT);
   const { fault, item } = found;
-  visibleOrThrow(user, fault.repo);
+  visibleOrThrow(user, fault.repo, "read");
   const config = ctx.config();
   // Where an urgent fault waits (#1805): why this account may not approve, and why only "build as a normal bug" is left.
   const waiting = hotfixStage(found.story) === "waiting";
@@ -360,11 +360,11 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
 }
 
 /** An admin sees every fault, a user only one of a repository of theirs; anything else is the same 404 as an unknown fault. */
-function visibleOrThrow(user: Parameters<Route>[5], repo: string): void {
+function visibleOrThrow(user: Parameters<Route>[5], repo: string, need: "read" | "write" = "write"): void {
   if (user.role === "admin") return;
   let mine: unknown;
   try {
-    mine = findScopedRepo(user, repo);
+    mine = findScopedRepo(user, repo, need);
   } catch {
     mine = undefined;
   }
@@ -435,7 +435,7 @@ export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user
   if (user.role !== "admin") {
     let mine: unknown;
     try {
-      mine = findScopedRepo(user, repo);
+      mine = findScopedRepo(user, repo, "read");
     } catch {
       mine = undefined;
     }
