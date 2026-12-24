@@ -54,6 +54,9 @@ const VAR_INFO = {
   scan_cmds: { label: "Fast scanner commands", help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none.", kind: "list", separator: "line" },
   merge_gate_cmds: { label: "Security gate scanners", help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate.", kind: "list", separator: "line" },
   merge_gate_level: { label: "Security gate level", help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note.", kind: "choice", choices: ["error", "warning", "note"] },
+  deps_check: { label: "Dependency check", help: "After each agent change, the dependencies a story adds (npm, Maven, Gradle, pip, Go) are checked for known vulnerabilities with osv-scanner, before the tests. A check that cannot finish fails the step. If osv-scanner is not installed, one line says so and the story goes on. no or off = off.", kind: "yes_no" },
+  deps_licences_allowed: { label: "Allowed licences", help: "SPDX ids (for example MIT, Apache-2.0), separated by commas. When set, a new dependency with any other licence is a finding. Empty: no allow list.", kind: "list", separator: "comma" },
+  deps_licences_refused: { label: "Refused licences", help: "SPDX ids (for example GPL-3.0-only), separated by commas. A new dependency with one of these licences is a finding. Empty: none refused.", kind: "list", separator: "comma" },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
   rehearsal_cmd: { label: "Update rehearsal command", help: "Runs after the full tests pass, before the release pull request, e.g. npm ci && npm run test:large. Takes a test slot, has the check time limit. A failure stops the release: no pull request is opened or made ready; an open one becomes a draft. Empty or off: none.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
@@ -3963,10 +3966,24 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // Static checks (copies: other flows use the same step objects).
   const STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
   const SCAN_NOTE = "Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression.";
+  const DEPS_NOTE = "A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept.";
+  // The dependency check (tools/deps-new.mjs): the packages the story adds. It runs after the static checks and, like them, before the
+  // tests. Exit 3 is a finding or a check that could not finish; any other exit means the tool itself failed, which also blocks.
+  const DEPS_GATE = [
+    'case "$FACTORY_VAR_DEPS_CHECK" in',
+    '  no|off) ;;',
+    '  *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?',
+    '     case "$dcode" in',
+    '       0) ;;',
+    '       3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;',
+    '       *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;',
+    '     esac ;;',
+    'esac',
+  ].join("\n");
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
     if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_security", "run_tests_3", "fixed_tests"].includes(x.id)) {
-      const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate()].join("\n"));
+      const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate(), DEPS_GATE].join("\n"));
       const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
       // Quarantine only eases the story's own test steps: the tests that gate a push (test_develop …) count every test.
       gitflowSteps[i] = { ...x, run: (x.id === "fixed_tests" ? "" : "quarantine_ok=yes\n") + swap(run, QUICK_PICK, pick) };
@@ -3978,9 +3995,10 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       const run = swap(x.run, "\n" + before, "\n" + STATIC_PROBE + "\n" + before);
       gitflowSteps[i] = { ...x, run: x.id === "baseline_tests" ? quarantineBaseline(run) : run };
     }
-    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE) };
+    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
     else if (x.id === "fix_tests_security") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
-    else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
+    else if (x.id === "fix_fixed_tests") gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE + " " + DEPS_NOTE };
+    else if (["fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
   // Fast scanners (#1717): after the tests of a story test step passed. The ids and the limit are fixed text of this generator;
   // the commands are only in $FACTORY_VAR_SCAN_CMDS, never in the script. The subshell catches every exit of the script, so a
@@ -4042,7 +4060,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_gate_level: "error", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_gate_level: "error", flow_check: "yes", deps_check: "yes", deps_licences_allowed: "", deps_licences_refused: "", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",

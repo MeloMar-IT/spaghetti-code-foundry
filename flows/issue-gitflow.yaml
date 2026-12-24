@@ -92,6 +92,9 @@ vars:
   merge_gate_cmds: ""
   merge_gate_level: error
   flow_check: yes
+  deps_check: yes
+  deps_licences_allowed: ""
+  deps_licences_refused: ""
   quick_test_cmd: auto
   agent_quick_tests: yes
   test_slots: "2"
@@ -238,6 +241,20 @@ var_info:
     label: Flow check
     help: When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.
     kind: yes_no
+  deps_check:
+    label: Dependency check
+    help: After each agent change, the dependencies a story adds (npm, Maven, Gradle, pip, Go) are checked for known vulnerabilities with osv-scanner, before the tests. A check that cannot finish fails the step. If osv-scanner is not installed, one line says so and the story goes on. no or off = off.
+    kind: yes_no
+  deps_licences_allowed:
+    label: Allowed licences
+    help: "SPDX ids (for example MIT, Apache-2.0), separated by commas. When set, a new dependency with any other licence is a finding. Empty: no allow list."
+    kind: list
+    separator: comma
+  deps_licences_refused:
+    label: Refused licences
+    help: "SPDX ids (for example GPL-3.0-only), separated by commas. A new dependency with one of these licences is a finding. Empty: none refused."
+    kind: list
+    separator: comma
   quick_test_cmd:
     label: Quick test command
     help: "Tests inside a story. auto: only the tests the change affects (vitest, jest, pytest), all when in doubt. Or a faster command. Empty or off: the full test command. The full tests still run on the merge with develop."
@@ -1670,6 +1687,15 @@ steps:
         esac
       fi
       fi
+      case "$FACTORY_VAR_DEPS_CHECK" in
+        no|off) ;;
+        *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?
+           case "$dcode" in
+             0) ;;
+             3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;
+             *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;
+           esac ;;
+      esac
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
@@ -1813,7 +1839,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -1973,6 +1999,15 @@ steps:
         esac
       fi
       fi
+      case "$FACTORY_VAR_DEPS_CHECK" in
+        no|off) ;;
+        *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?
+           case "$dcode" in
+             0) ;;
+             3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;
+             *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;
+           esac ;;
+      esac
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
@@ -2116,7 +2151,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -2289,6 +2324,15 @@ steps:
         esac
       fi
       fi
+      case "$FACTORY_VAR_DEPS_CHECK" in
+        no|off) ;;
+        *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?
+           case "$dcode" in
+             0) ;;
+             3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;
+             *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;
+           esac ;;
+      esac
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
@@ -2432,7 +2476,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -2609,6 +2653,15 @@ steps:
         esac
       fi
       fi
+      case "$FACTORY_VAR_DEPS_CHECK" in
+        no|off) ;;
+        *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?
+           case "$dcode" in
+             0) ;;
+             3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;
+             *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;
+           esac ;;
+      esac
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
@@ -3064,6 +3117,15 @@ steps:
         esac
       fi
       fi
+      case "$FACTORY_VAR_DEPS_CHECK" in
+        no|off) ;;
+        *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?
+           case "$dcode" in
+             0) ;;
+             3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;
+             *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;
+           esac ;;
+      esac
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
@@ -3210,7 +3272,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -3345,6 +3407,15 @@ steps:
         esac
       fi
       fi
+      case "$FACTORY_VAR_DEPS_CHECK" in
+        no|off) ;;
+        *) node "$FACTORY_TOOLS/deps-new.mjs" check "{{run.dir}}" 2>&1; dcode=$?
+           case "$dcode" in
+             0) ;;
+             3) echo "dependency check FAILED — the tests of this loop did not run"; exit 1 ;;
+             *) echo "dependency check could not run (exit $dcode) — it fails closed; the tests of this loop did not run"; exit 1 ;;
+           esac ;;
+      esac
       cmd="$FACTORY_VAR_TEST_CMD"
       if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
       if [ -z "$cmd" ]; then echo "no test command found (set var test_cmd)"; exit 1; fi
@@ -3509,7 +3580,7 @@ steps:
 
       {{steps.fixed_tests.output}}
 
-      A failed static check (type check, lint) counts as a failing test: fix what it reports.
+      A failed static check (type check, lint) counts as a failing test: fix what it reports. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept.
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
     on_success: final_guard
