@@ -139,6 +139,7 @@ Usage:
   scf credential connector-set <name> | connector-list | connector-remove <name>   The secrets of approved connectors
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
   scf auth set-copilot-token | clear-copilot-token   Keep the GitHub Copilot token in the secret store (the set command takes no option)
+  scf auth set-deploy-token | clear-deploy-token   Keep the GitHub deploy token in the secret store (the set command takes no option; no step of a flow gets it)
   scf monitor off|on|status|steps|changes [days]  Stop or allow the monitor's bug stories; print the state; step measures; setting outcomes
   scf incidents list [--json]                    List the incidents the Foundry recorded by itself
   scf metrics preview [--day YYYY-MM-DD]         Print the numbers-only shared metrics report of a day (default yesterday); nothing is sent
@@ -302,7 +303,7 @@ async function main(argv: string[]): Promise<number> {
     return testStepCommand(argv.slice(1), { out: (s) => void process.stdout.write(s + "\n"), err: (s) => void process.stderr.write(s + "\n") });
   }
   // the `auth` set commands take nothing: refused before anything is parsed, read or asked, also for an unknown option or --help.
-  const takesNothing = (sub: string | undefined) => sub === "set-token" || sub === "set-copilot-token";
+  const takesNothing = (sub: string | undefined) => sub === "set-token" || sub === "set-copilot-token" || sub === "set-deploy-token";
   if (argv[0] === "auth" && takesNothing(argv[1]) && argv.length > 2) throw new Error((await import("./auth/ai-token-cli.js")).AUTH_USAGE);
   const { values, positionals } = parseArgs({
     args: argv,
@@ -816,7 +817,8 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       // accepted password-reset mails get RESET_DRAIN_MS before the exit; a send still running then is cut off (the user asks again)
-      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS)]).finally(() => exitAfterTelemetry(code)); };
+      // the server's close() is awaited too (#1711): the listener is closed, open streams end and the reads of platform access settle before the exit
+      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS), started.close().catch(() => undefined)]).finally(() => exitAfterTelemetry(code)); };
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => {
         if (!stopsInContainer(sig, container)) return quickStop(code);
         if (ctx.stopping) return; // a second SIGTERM: the stop is on its way

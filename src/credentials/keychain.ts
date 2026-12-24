@@ -425,14 +425,24 @@ export async function deleteItemAsync(service: string, account: string, opts: Se
   return checkRemoved(r, NOT_REMOVED);
 }
 
-/** The key (64 hex digits) of an item, or undefined when there is no such item. */
-export function findKey(keyId: string): string | undefined {
-  const problem = "the Keychain did not give the credential key (is the login keychain locked?)";
-  const out = readItem(KEYCHAIN_SERVICE, keyId, problem);
+const KEY_PROBLEM = "the Keychain did not give the credential key (is the login keychain locked?)";
+
+function checkedKey(out: string | undefined): string | undefined {
   if (out === undefined) return undefined;
   const key = out.trim();
-  if (!/^[0-9a-f]{64}$/.test(key)) throw new KeyError("failed", problem);
+  if (!/^[0-9a-f]{64}$/.test(key)) throw new KeyError("failed", KEY_PROBLEM);
   return key;
+}
+
+/** The key (64 hex digits) of an item, or undefined when there is no such item. */
+export function findKey(keyId: string): string | undefined {
+  return checkedKey(readItem(KEYCHAIN_SERVICE, keyId, KEY_PROBLEM));
+}
+
+/** Like `findKey`, but the call to the tool does not block the event loop (the encrypted file is read at once). */
+export async function findKeyAsync(keyId: string, opts: SecurityOptions = {}): Promise<string | undefined> {
+  if (secretBackend() === "file") return checkedKey(readFileItem(KEYCHAIN_SERVICE, keyId));
+  return checkedKey(itemOutput(await securityAsync(findArgs(KEYCHAIN_SERVICE, keyId), opts), KEY_PROBLEM));
 }
 
 /** Stores the key as a new item and reads it back; a wrong write contract is an error here, never a silent leak. */

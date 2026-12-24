@@ -21,6 +21,10 @@ export const AWAITING_APPROVAL = "awaiting_approval";
 export const RUNNING = "running";
 export const CAP_REACHED = "cap_reached";
 export const FINISHED = "finished";
+/** The states of the owner's control (#1766). An older build keeps them (a free word) and its sweep ignores them. */
+export const PAUSED = "paused";
+export const STOPPED = "stopped";
+export const TAKEN_BACK = "taken_back";
 /** What an approval may set (#1763): stories open at once, and the spending cap in USD. */
 export const APPROVE_LIMITS = { parallel: { min: 1, max: 20, default: 3 }, capMaxUsd: 1_000_000 } as const;
 /** The create calls one repository gets before a lookup that proves no story exists saves `failed`. */
@@ -232,6 +236,19 @@ export function parseApproveBody(body: Record<string, unknown>): { parallel?: nu
     throw new CampaignInputError(`give capUsd as a number above 0 and at most ${APPROVE_LIMITS.capMaxUsd}`);
   }
   return { ...(p !== undefined ? { parallel: p } : {}), capUsd: cap };
+}
+
+/** A call that takes no field (pause, resume, stop). */
+export function parseNoFields(body: Record<string, unknown>): void {
+  if (Object.keys(body).length > 0) throw new CampaignInputError("this call takes no fields");
+}
+
+/** The body of a take-back: `{ "dryRun": true }` for the preview, or `{ "confirm": "<token>" }`. Nothing else. */
+export function parseTakeBackBody(body: Record<string, unknown>): { dryRun: true } | { confirm: string } {
+  const keys = Object.keys(body);
+  if (keys.length === 1 && keys[0] === "dryRun" && body.dryRun === true) return { dryRun: true };
+  if (keys.length === 1 && keys[0] === "confirm" && typeof body.confirm === "string") return { confirm: body.confirm };
+  throw new CampaignInputError('send either { "dryRun": true } or { "confirm": "<token>" }');
 }
 
 export function summaryOf(c: Campaign): CampaignSummary {

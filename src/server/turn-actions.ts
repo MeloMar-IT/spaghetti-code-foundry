@@ -17,6 +17,8 @@ import { commentDigest, composeComment, findComment, parseProposal, parseQuestio
 import type { TurnAct, TurnItem } from "../your-turn.js";
 import { approvalRefusal, itemStarter, refuseOwnApproval } from "./four-eyes.js";
 import { HttpError, readJson, send, str } from "./http.js";
+import { getRepo } from "../auth/repos.js";
+import { NO_ACCESS, platformRefusal, type Need } from "./platform-access.js";
 import { mayPush } from "./repo-change.js";
 import type { ApiContext, Route } from "./server.js";
 import { MAX_TEXT, RetryPostError, badText, claimRetry, hintOnStory, retryWrites, signerOf, type RetryResult } from "./story-retry.js";
@@ -79,11 +81,29 @@ export const opaqueKey = (key: string) => "m-" + createHash("sha256").update(key
  */
 export function mayActOn(ctx: ApiContext, item: Pick<TurnItem, "watcher">, user: Pick<User, "id">, admin: boolean): boolean {
   if (admin) return true;
-  return ownsWatcher(ctx, ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, false);
+  return ownsWatcherRaw(ctx, ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, false);
 }
 
-/** The same rule for a watcher's settings (also for one that does not run now). */
+/**
+ * The refusal sentence of platform access (#1711) for a watcher's repository, or undefined: the GitHub login of a user needs `need`
+ * on it. Admins, and a watcher of a repository that is not a stored GitHub repository, pass.
+ */
+function watcherPlatformRefusal(cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean, need: Need): string | undefined {
+  if (admin || !cfg || cfg.repoId === undefined) return undefined;
+  try {
+    const rec = getRepo(cfg.repoId);
+    return platformRefusal({ id: user.id, role: "user" }, rec ? { rec } : { name: cfg.github_repo }, need);
+  } catch {
+    return NO_ACCESS;
+  }
+}
+
+/** The same rule for a watcher's settings (also for one that does not run now); with platform access on, the GitHub login needs write access. */
 export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean): boolean {
+  return ownsWatcherRaw(ctx, cfg, user, admin) && watcherPlatformRefusal(cfg, user, admin, "write") === undefined;
+}
+
+function ownsWatcherRaw(ctx: ApiContext, cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean): boolean {
   if (admin) return true;
   if (!cfg || cfg.repoId === undefined || !cfg.ownerId || cfg.ownerId !== user.id) return false;
   if (isLocalRepoName(cfg.github_repo)) return true;
@@ -95,9 +115,15 @@ export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, use
   }
 }
 
-export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, admin: boolean, now: Date) {
+/**
+ * The item of a key the person may act on: 404 for an unknown one or one that is not theirs. Then, with platform access on (#1711),
+ * 403 when their GitHub login may not `need` the repository (details need read; actions and changes need write).
+ */
+export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, admin: boolean, now: Date, need: Need = "write") {
   const item = turnFor(ctx, now).all.find((i) => i.key === key || opaqueKey(i.key) === key);
   if (!item || !mayActOn(ctx, item, user, admin)) throw new HttpError(404, "no such item");
+  const refusal = watcherPlatformRefusal(ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, admin, need);
+  if (refusal !== undefined) throw new HttpError(403, refusal);
   return item;
 }
 
@@ -105,7 +131,7 @@ export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, a
 export function turnMine(ctx: ApiContext, user: Pick<User, "id">, admin: boolean, now = new Date()): { items: MineItem[] } {
   const all = turnFor(ctx, now).all;
   const items = all
-    .filter((i) => i.acts.length > 0 && !wasActed(ctx, i.key, i.stamp, now) && mayActOn(ctx, i, user, admin))
+    .filter((i) => i.acts.length > 0 && !wasActed(ctx, i.key, i.stamp, now) && mayActOn(ctx, i, user, admin) && watcherPlatformRefusal(ctx.watchers.tracked().find((t) => t.watcher.id === i.watcher)?.watcher, user, admin, "write") === undefined)
     .map((i): MineItem => ({ key: opaqueKey(i.key), kind: i.next.kind, ...(i.next.runId ? { runId: i.next.runId } : {}), acts: i.acts }));
   // A campaign that waits for its owner (#1763): no act here, the answer is POST campaigns/:id/approve.
   const seen = new Set<string>();
@@ -201,7 +227,7 @@ export async function foundryComment(repo: string, issue: number, kind: string, 
 
 /** The questions, plan or split of an item, read from its comment on the issue. */
 export async function turnDetail(ctx: ApiContext, user: Pick<User, "id" | "kind">, admin: boolean, key: string, now = new Date()): Promise<TurnDetail> {
-  const item = findItem(ctx, key, user, admin, now);
+  const item = findItem(ctx, key, user, admin, now, "read");
   if (!item.acts.length) throw new HttpError(409, "there is nothing to show for this item here");
   const base = { stamp: item.stamp, acts: item.acts, kind: item.next.kind };
   const refused = (on: boolean): { approveRefused?: string } => {

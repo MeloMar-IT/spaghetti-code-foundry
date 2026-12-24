@@ -5,7 +5,7 @@ import type { Flow } from "../flow/schema.js";
 import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
-import { checkScope } from "./workspace-scope.js";
+import { checkPlatformScope, checkScope } from "./workspace-scope.js";
 import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
 
@@ -215,6 +215,8 @@ export const RULES: Rule[] = [
   r("PUT", "roles/:name", "no", "replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change`"),
   r("DELETE", "roles/:name", "no", "delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete`"),
   r("PUT", "users/:id/grants", "no", "set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{\"role\":\"reader\",\"workspace\":\"default\"}` or `{\"role\":\"reader\",\"repo\":\"<repository id>\"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change`"),
+  r("GET", "users/platform-logins", "no", "the GitHub login linked to each account that has one (`logins`: id, name, login, and `from`: `admin` or `provider`); used by `platform_access.enabled`; never grantable"),
+  r("PUT", "users/:id/platform-login", "no", "link a GitHub login to an account (`login`: a GitHub login, or `null` to remove the link; no other key); 404 for an unknown account, 409 for a provider account (its login comes from the identity provider) or while an earlier change waits for its audit line, 400 for a bad login; the same value writes nothing; writes the audit line `platform-login-change` with the account id and `set`, `changed` or `removed`, never the login; the login is not in the answer"),
   r("GET", "service-accounts", "no", "list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token"),
   r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
   r("PUT", "service-accounts/:id", "no", "change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it)"),
@@ -244,6 +246,10 @@ export const RULES: Rule[] = [
   r("DELETE", "campaigns/:id", "yes", "delete a draft campaign; 409 when it is no longer a draft; 404 as for reading it", "list"),
   r("POST", "campaigns/:id/start", "yes", "start a draft campaign as a dry run: it becomes `dry_run` and one story is filed in each of its first `dryRun` repositories (1 to 5, default 2), with the owner's GitHub sign-in; a repository with no enabled issues watcher is `not_watched`, a failure marks only that repository `failed`; 409 when it is not a draft; 404 as for reading it", "list"),
   r("POST", "campaigns/:id/approve", "yes", "approve a campaign whose dry run ended (or raise the cap of one that runs or reached it): `parallel` (a whole number 1 to 20, default 3, or the saved one) stories open at once and `capUsd` (above 0, at most 1,000,000, required); it becomes `running`, with `approvedBy` and `approvedAt`, and a sweep files the rest; any other field or value answers 400; 409 when it is a draft, in its dry run or finished; 404 as for reading it", "list"),
+  r("POST", "campaigns/:id/pause", "yes", "pause a campaign that is `running` or reached its cap: it becomes `paused` and files no new story; stories already filed go on; no field is taken (400 otherwise); 409 in any other state; 404 as for reading it; safe to repeat (200, no change); the owner or an admin; written to the audit log as `campaign-pause`", "list"),
+  r("POST", "campaigns/:id/resume", "yes", "resume a `paused` campaign: it becomes `running` and the next sweep files again (it moves back to `cap_reached` when the spend is over the cap); no field is taken (400 otherwise); 409 in any other state; 404 as for reading it; safe to repeat (200, no change when it already runs); the owner or an admin; written to the audit log as `campaign-resume`", "list"),
+  r("POST", "campaigns/:id/stop", "yes", "stop a started campaign for good: it becomes `stopped` and files nothing more; for each filed story that has not started (no run) its queued jobs and waiting runs are cancelled and its trigger label is taken off, stories that started and running runs are left alone; no field is taken (400 otherwise); 409 for a draft, a finished or a taken-back campaign; 404 as for reading it; 503 while the run information is not complete or the audit line cannot be written (nothing is changed); safe to repeat; the owner or an admin; written to the audit log as `campaign-stop`", "list"),
+  r("POST", "campaigns/:id/take-back", "yes", "take back what a campaign filed, in two steps like a safe-point restore: `{ \"dryRun\": true }` lists the stories, their pull requests and the runs, writes nothing, and gives a confirmation token (single use, 10 minutes); `{ \"confirm\": \"<token>\" }` makes the campaign `taken_back`, closes each open story as \"not planned\" and each open pull request of the Foundry with a comment, and cancels waiting runs; merged pull requests are listed, not reverted, and running runs are listed, not stopped; any other body answers 400; 409 for a draft, or when the token is used up, expired, for another campaign, or the campaign filed more since; 404 as for reading it; 503 while the run information is not complete or the audit line cannot be written (nothing is changed); safe to repeat (a closed story or pull request is left alone, the comment is posted once); the owner or an admin; written to the audit log as `campaign-take-back`", "list"),
   r("GET", "product-faults", "yes", "the faults a product reported for one repository (`repo`, `owner/name`): id, title, first frame, count, first and last seen and state, the investigation `verdict` (`bug`, `one-off` or `person`), `forPerson`, the bug `story` made for it and the `problem` that kept one from being made, never the alert text; an admin: any repository; a user: only a repository they own in their workspaces, else 404; 400 without a valid `repo`", "list"),
   r("POST", "product-faults/:id/hotfix", "yes", "act on an urgent product fault (#1805): body `{ action }` with `urgent` (mark it urgent while it has no story), `approve` (its bug story goes the hotfix path) or `decline` (build it as a normal bug); the fault must be a `bug` and waiting for `approve` and `decline`; an admin: any fault; a user: only a fault of a repository they own, else 404 (also for an unknown id); 400 for another field or value; 403 when four-eyes is on and you marked it urgent; 409 when it is not in the right state, or the hotfix path is off", "fault"),
   r("GET", "product-faults/:id", "yes", "one fault a product reported, with its redacted text and the investigation; an admin: any; a user: only a repository they own in their workspaces, else 404 (also for an unknown or malformed id)", "list"),
@@ -309,6 +315,9 @@ export const RULES: Rule[] = [
   r("GET", "admin/copilot", "no", "whether a GitHub Copilot token is stored (`{ tokenSet }`); never the token"),
   r("PUT", "admin/copilot/token", "no", "store or replace the GitHub Copilot token in the Keychain or the secret file (`{ token }`, 8 to 4096 characters, no spaces or control characters); never shown again; audited"),
   r("DELETE", "admin/copilot/token", "no", "remove the GitHub Copilot token: `{ removed }`; audited"),
+  r("GET", "admin/deploy", "no", "whether a deploy token is stored (`{ tokenSet }`); never the token"),
+  r("PUT", "admin/deploy/token", "no", "store or replace the deploy token in the Keychain or the secret file (`{ token }`, 8 to 4096 characters, no spaces or control characters); never shown again, and no step of a flow gets it; audited"),
+  r("DELETE", "admin/deploy/token", "no", "remove the deploy token: `{ removed }`; audited"),
   r("POST", "admin/mail/test", "no","send a test e-mail to your own address: `{ sent: true, to }` or `{ sent: false, error, unconfirmed? }`; 400 without a mail server or sender address, 409 while another test runs; audited"),
   r("POST", "admin/data/import-confirm", "no", "confirm an import: the watchers, schedules and queued runs start; 409 when nothing waits or a required item of the redo list is missing (override: true starts anyway); audited"),
   r("GET", "admin/data/export-hold", "no", "the export hold that drains the Foundry for `scf data export --out`, or null; run ids only"),
@@ -393,7 +402,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
   "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote",
-  "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/controller-suggestions",
+  "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
 ];
 
 /** True when no scope may hold a rule with this path. */
@@ -458,12 +467,17 @@ export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");
     // An admin-only rule that the admin listed by its key answers as it answers an admin; the role of the account stays `user`.
-    if (rule.user === "no") return;
+    if (rule.user === "no") {
+      // an admin-only rule that names a repository, run or session is still kept to the GitHub access of the account it acts as (#1711)
+      checkPlatformScope(ctx, user, rule, seg);
+      return;
+    }
   } else if (user.role === "admin") return;
   if (rule.user === "no") throw new HttpError(403, "not allowed for your role");
   // The same answer as for a run that does not exist: a guessed id tells nothing.
   if (rule.user === "own" && ctx.scheduler.ownerOf(seg[1] ?? "") !== user.id) throw new HttpError(404, "run not found");
   checkScope(ctx, user, rule.scope, seg);
+  checkPlatformScope(ctx, user, rule, seg);
   checkGrants(ctx, user, rule, seg);
 }
 

@@ -54,6 +54,8 @@ vars:
   static_check_cmd: auto
   delete_merged_branches: yes
   github_tests: yes
+  merge_gate_cmds: ""
+  merge_gate_level: error
 var_info:
   github_repo:
     set_by_run: true
@@ -142,6 +144,19 @@ var_info:
     label: Tests on GitHub
     help: "If the repository is on GitHub and its Actions workflows start on a push to a ci/ branch, the full tests run there: the committed code goes to a temporary ci/ branch, the result is read, the branch is removed. Otherwise, or if GitHub cannot answer, they run here. no: always here."
     kind: yes_no
+  merge_gate_cmds:
+    label: Security gate scanners
+    help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate."
+    kind: list
+    separator: line
+  merge_gate_level:
+    label: Security gate level
+    help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note."
+    kind: choice
+    choices:
+      - error
+      - warning
+      - note
 steps:
   - id: clone
     type: shell
@@ -1103,8 +1118,24 @@ steps:
     routes:
       - if: "^RISKY_RECHECK:"
         goto: sonar_deliver_end
-    on_success: sonar_deliver_tests
+    on_success: sonar_deliver_scan
     on_failure: sonar_deliver_end
+  - id: sonar_deliver_scan
+    on_failure: sonar_deliver_end
+    type: shell
+    jump_only: true
+    max_visits: 10
+    timeout_sec: 2400
+    description: "Security gate on the merge of the SonarQube fixes with develop: a new finding at or above the level, or a scanner without a result, stops the delivery"
+    run: |-
+      onto="$FACTORY_VAR_DEVELOP_BRANCH"
+      deny() { exit 1; }
+      if [ -n "$(printf '%s' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d ' \t\r\n')" ]; then
+        node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" 2100; code=$?
+        case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac
+      else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi
+      exit 0
+    on_success: sonar_deliver_tests
   - id: sonar_deliver_tests
     type: shell
     timeout_sec: 28800
@@ -1375,6 +1406,10 @@ steps:
       [ "$on" = "$dev" ] || refuse "the workspace is on ${on:-no branch}, not on $dev"
       [ -n "$tested" ] || refuse "$dev was not tested in this run (or the tests failed)"
       [ "$tested" = "$(git rev-parse HEAD)" ] || refuse "$dev is not the commit that test_develop tested"
+      # With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_scan_gate writes it to merge-gate/approved).
+      gate_on=yes; gate_cmds=$(printf "%s\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \t\r" | grep -v -e "^$" -e "^#" || true)
+      case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
+      [ "$gate_on" = no ] || [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ] || refuse "the security gate did not approve this merge result of $dev (merge_gate_cmds is set)"
       [ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"
       tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")
       [ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"

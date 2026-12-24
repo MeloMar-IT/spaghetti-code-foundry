@@ -37,6 +37,7 @@ import { AUTONOMY_DENIED, AUTONOMY_POLICY, autonomyOfRun, autonomyRefusal, auton
 import { lockRoot, type RestartPauseIntent } from "./running.js";
 import { sonarHoldAfter, sonarHoldBefore, sonarStepEnv } from "./sonar-step.js";
 import { sonarLaunchWanted, startScannerLaunch, type ScannerLaunch } from "./sonar-launch.js";
+import { platformStepEnv, startPlatformChannel, type PlatformChannel, type PlatformEnv } from "./platform-requests.js";
 import { openStepSandbox, ownDir, removedLine, runSandbox, sandboxHomeEnv, stepProfile, stepSandboxPaths, workspaceCacheEnv, workspaceSlotsDir, wrapsStep, type SandboxPaths, type StepSandbox } from "./os-sandbox.js";
 import { clearForNewTry, lockWaitForRecord, lockWaitLine, readLeftovers, readTestRuns, removeLeftovers, removeLockWaits, removeTestRuns, SLOT_WAITS_DIR, slotWaitDirOf, slotWaitLimitMs, TRACK_FILE_NAME, uncheckedLeftoversLine, waitedLine, type SlotWaitWatch } from "../steps/slot-waits.js";
 import { isTimedOut } from "../errors.js";
@@ -717,6 +718,16 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
         isolated: Boolean(iso),
       });
       if (asked?.denied) return refuseByPolicy(engine, identity, asked.denied);
+      // The code platform of the step's repository (#1876): a platform no plugin supplies refuses a step with repo_access before any
+      // channel or gh call; a plugin platform gives the step its code platform's name and, on the host, a request folder of its own.
+      let plat: PlatformEnv;
+      try {
+        plat = platformStepEnv(engine, scope, step, { contained: Boolean(step.sandbox && image) });
+      } catch (e) {
+        return refuse(e instanceof Error ? e.message : "the request folder of the step could not be made");
+      }
+      if (plat.refuse) return refuse(plat.refuse);
+      Object.assign(env, plat.env);
       const pushLog = pushLogFor(engine, scope, step, scope.visits[step.id] ?? 1);
       if (pushLog) env.FACTORY_PUSH_LOG = pushLog;
       if (!iso) Object.assign(env, await engine.botEnv()); // nothing is made yet, so a throw leaves nothing behind
@@ -791,6 +802,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       let egress: Egress | undefined;
       let sandbox: StepSandbox | undefined;
       let launch: ScannerLaunch | undefined;
+      let channel: PlatformChannel | undefined;
+      let platformProblem: string | undefined;
       try {
         // A shell step of a user's or a team's run is held in an OS sandbox (a user's step in a Docker image is held by the container).
         // in a run container the container holds the step: no OS sandbox and none of its refusals
@@ -826,7 +839,7 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
             Object.assign(team, { network: { proxyPort: egress.port, localPorts: [] }, shared: [cache.dir], slots: workspaceSlotsDir(engine.runsDir, ws) });
           }
           sandbox = await openStepSandbox(
-            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
+            stepSandboxPaths({ runDir, learnings: env.FACTORY_LEARNINGS_FILE ?? "", ghDir, claudeBin: engine.claudeBin, codexBin: engine.codexBin, userRead: held ? undefined : engine.config.sandbox.user_read, runsDir: engine.runsDir, lockDir: lockRoot(engine.summary.workspace), mirrorDir: mirror?.dir, platformRequestsOwn: plat.own, ...(launch ? { enginePorts: [launch.port] } : {}), ...team }),
           );
           sandboxProfileText = stepProfile(sandbox.paths);
         }
@@ -868,6 +881,8 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
           meter,
         };
         // a step that signs in does not run beside the AI: it gets the GitHub container of the run (#1522)
+        // a step on a plugin code platform gets its request channel just before it starts (#1876); never in a container
+        if (plat.own) channel = startPlatformChannel({ engine, scope, identity, logFile, own: plat.own });
         if (engine.container && keyAccess) throw new Error("a deploy key cannot be used in a run container; choose a token or the GitHub App for this repository");
         if (engine.container && tokenAccess) {
           safeGitEnv(stepEnvVars);
@@ -876,6 +891,13 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       } catch (e) {
         thrown = e;
       } finally {
+        // the channel first: no request is taken or carried out once the step has ended; a problem is returned after this block
+        try {
+          platformProblem = await channel?.stop();
+        } catch {
+          // stop never throws by its contract; a throw must still leave the cleanup below to run
+          platformProblem = "the request channel of the step could not be stopped";
+        }
         // the signing key goes first: nothing below (closing the sandbox, revoking a grant, other folders) can skip it (#1819)
         if (signs) {
           try {
@@ -923,6 +945,10 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       }
       if (thrown) throw thrown;
       if (!r) return refuse(KEY_NOT_READY);
+      if (platformProblem) {
+        engine.log(`    ! ${step.id}: ${platformProblem}`);
+        return { ok: false, output: r.output, error: platformProblem, exitCode: r.exitCode };
+      }
       // A refusal on stderr fails the step even when the script goes on; on a failed step the output counts too.
       const stopped = r.error === "cancelled"; // a refusal that came before a timeout still counts
       const denied = (tokenAccess || keyAccess) && !stopped && (r.ok ? r.scanned?.stderr : r.scanned?.output) === true;

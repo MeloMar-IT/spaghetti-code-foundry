@@ -285,6 +285,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
   "DELETE roles/:name": no("roles/nope", 404),
   "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
+  "GET users/platform-logins": no("users/platform-logins", 200),
+  "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),
   "POST service-accounts": no("service-accounts", 400, {}),
   "PUT service-accounts/:id": no(`service-accounts/${UNKNOWN}`, 404, {}),
@@ -322,6 +324,10 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
   "POST campaigns/:id/approve": { path: `campaigns/${UNKNOWN}/approve`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/pause": { path: `campaigns/${UNKNOWN}/pause`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/resume": { path: `campaigns/${UNKNOWN}/resume`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/stop": { path: `campaigns/${UNKNOWN}/stop`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/take-back": { path: `campaigns/${UNKNOWN}/take-back`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
@@ -422,6 +428,9 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/copilot": no("admin/copilot", 200),
   "PUT admin/copilot/token": no("admin/copilot/token", 400, { token: "" }),
   "DELETE admin/copilot/token": no("admin/copilot/token", 200),
+  "GET admin/deploy": no("admin/deploy", 200),
+  "PUT admin/deploy/token": no("admin/deploy/token", 400, { token: "" }),
+  "DELETE admin/deploy/token": no("admin/deploy/token", 200),
   "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
@@ -510,6 +519,7 @@ describe("the table", () => {
     expect(hotfix?.path).toBe("product-faults/:id/hotfix");
     expect(hotfix?.permission).toBe("approve");
     expect(hotfix?.scope).toBe("fault");
+    for (const a of ["pause", "resume", "stop", "take-back"]) expect(findRule("POST", ["campaigns", "a", a])?.path).toBe(`campaigns/:id/${a}`);
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");

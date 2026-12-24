@@ -55,6 +55,7 @@ const FAMILIES: Readonly<Record<string, Permission | readonly [Permission, Permi
   "product-faults": "see-work",
   connectors: "manage-install",
   "admin/copilot": "manage-install",
+  "admin/deploy": "manage-install",
   refinement: ["see-work", "start-work"],
   repos: ["see-work", "manage-repos"],
   "your-turn": ["see-work", "approve"],

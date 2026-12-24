@@ -23,11 +23,17 @@
 //   story ci-run <run> | ci-failed-log <run>                   the run's summary or its failed log (live gh, GitHub only)
 //   story permission <login>                                   the login's permission on the repository
 //   story pr-merge <branch> | pr-checks <branch> | pr-checkout <pr>   squash-merge, wait for the checks, check out (live gh)
+// On a repository whose code platform a plugin supplies (FACTORY_CODE_PLATFORM is set, #1876) only pr-open and pr-merge work: they
+// write one request into $FACTORY_PLATFORM_REQUESTS (a shell step with repo_access: true) and wait for the server's answer. Every
+// other pr- and ci- command exits 1 with "story <sub> is not available on code platform <name> yet" and calls no gh.
 // pr-open, pr-close and pr-merge are delivery: below the autonomy level delivery-handoff (FACTORY_NO_PUSH is set) they exit 1 and call no gh.
 // Live gh: gh writes straight to this process's stdout and stderr and the exit status is gh's own (128 + n after signal n).
 // Exit 1 (message on stderr as `story: …`): bad input or environment. When the store fails, its own text is on stderr, exit 1.
 // The store is dist/stories/store.js (build first). Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_ISSUE (only for the issue commands), FACTORY_GH_BIN.
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 
 // The tools treat an empty value as "gh" (src/github.ts takes only an unset one).
 process.env.FACTORY_GH_BIN ||= "gh";
@@ -172,6 +178,79 @@ if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail
 const limitSec = values.get("--timeout-sec");
 if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");
 if (spec.limit && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
+
+// A repository on a code platform a plugin supplies (#1876): only pr-open and pr-merge work, through the server's request folder of
+// this step. Every other pr- and ci- command is refused before the store is loaded, so no gh is called for a repository that is not on GitHub.
+const codePlatform = process.env.FACTORY_CODE_PLATFORM ?? "";
+if (codePlatform !== "" && !/^[a-z][a-z0-9-]{0,39}$/.test(codePlatform)) fail("FACTORY_CODE_PLATFORM is not the name of a code platform");
+if (codePlatform !== "" && (sub.startsWith("pr-") || sub.startsWith("ci-"))) await platformCommand();
+
+async function platformCommand() {
+  if (sub !== "pr-open" && sub !== "pr-merge") fail(`story ${sub} is not available on code platform ${codePlatform} yet`);
+  // delivery: below the autonomy level delivery-handoff the request is not even written
+  let refusal;
+  try {
+    ({ pullRequestRefusal: refusal } = await import(new URL("../dist/governance/autonomy-rules.js", import.meta.url).href));
+  } catch (e) {
+    fail(`could not load the story store: ${String(e?.message || e).split("\n")[0]}`);
+  }
+  const reason = refusal();
+  if (reason) fail(reason);
+  const dir = process.env.FACTORY_PLATFORM_REQUESTS ?? "";
+  if (!isAbsolute(dir)) {
+    fail(`${sub} on code platform ${codePlatform} needs a shell step with repo_access: true that runs outside a Docker image and a run container`);
+  }
+  let request;
+  if (sub === "pr-merge") request = { op: "merge", head: arg };
+  else {
+    let base = values.get("--base") || undefined;
+    if (base === undefined) {
+      try {
+        const out = execFileSync("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+        base = out.startsWith("origin/") ? out.slice("origin/".length) : undefined;
+      } catch {
+        base = undefined;
+      }
+      if (!base || !branchOk(base)) fail("give --base: the default branch of the repository is not known here");
+    }
+    const body = readFileSync(0, "utf8");
+    request = { op: "pull-request", head: values.get("--head"), base, title: values.get("--title"), ...(body.length > 0 ? { body } : {}), ...(switches.has("--draft") ? { draft: true } : {}) };
+  }
+  const waitSec = values.has("--timeout-sec") ? Number(values.get("--timeout-sec")) : 900;
+  const id = randomBytes(8).toString("hex");
+  const tmp = join(dir, `.${id}.tmp`);
+  const answerFile = join(dir, `${id}.res.json`);
+  try {
+    writeFileSync(tmp, JSON.stringify(request), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, join(dir, `${id}.req.json`));
+  } catch {
+    fail("the request could not be written into the request folder of this step");
+  }
+  const until = Date.now() + waitSec * 1000;
+  let answer;
+  while (answer === undefined) {
+    try {
+      answer = JSON.parse(readFileSync(answerFile, "utf8"));
+      unlinkSync(answerFile);
+    } catch (e) {
+      if (e?.code !== "ENOENT" && !(e instanceof SyntaxError)) fail("the answer could not be read from the request folder of this step");
+      answer = undefined;
+    }
+    if (answer === undefined) {
+      if (Date.now() >= until) fail(`no answer from the server after ${waitSec} seconds; the outcome is not known, check the code platform before a rerun`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  if (!answer || typeof answer !== "object" || !["done", "failed", "refused"].includes(answer.outcome) || typeof answer.output !== "string") fail("the answer of the server is not valid");
+  const text = answer.output.endsWith("\n") || answer.output === "" ? answer.output : `${answer.output}\n`;
+  if (answer.outcome === "done") {
+    // exits when the text is written: a pipe may not have taken it yet
+    process.stdout.write(text, () => process.exit(0));
+    await new Promise(() => undefined);
+  }
+  process.stderr.write(`story: ${answer.outcome}${text ? `: ${text}` : "\n"}`);
+  process.exit(1);
+}
 
 let lib;
 let loadProblem = "";
