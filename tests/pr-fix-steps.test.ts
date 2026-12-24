@@ -196,6 +196,11 @@ describe("with the fake gh", () => {
   });
   /** `n` chatter comments by another login, from id `from`. */
   const chatter = (n: number, from: number) => Array.from({ length: n }, (_, i) => comment({ id: from + i, body: "chatter", user: { login: "carol", type: "User" } }));
+  // A long list goes in a file: Linux refuses one environment variable above 128 KB.
+  function manyComments(list: unknown[]) {
+    writeFileSync(join(home, "comments.json"), JSON.stringify(list));
+    process.env.FAKE_GH_REVIEW_COMMENTS = `@${join(home, "comments.json")}`;
+  }
   function plant(o: { view?: Record<string, unknown>; root?: Record<string, unknown>; command?: Record<string, unknown>; review?: Record<string, unknown> } = {}) {
     process.env.FAKE_GH_PR_FIX_VIEW = JSON.stringify({ number: 7, state: "OPEN", headRefName: "feature", headRefOid: HEAD, baseRefName: "main", isCrossRepository: false, title: "t", ...o.view });
     process.env.FAKE_GH_REVIEW_COMMENTS = JSON.stringify([
@@ -294,7 +299,7 @@ describe("with the fake gh", () => {
       const list = JSON.parse(process.env.FAKE_GH_REVIEW_COMMENTS!) as unknown[];
       const mine = comment({ id: 300, in_reply_to_id: 100, body: doneMark(), user: { login: ME, type: "User" } });
       // the reply is the 121st comment of the pull request: on the second page of 100
-      process.env.FAKE_GH_REVIEW_COMMENTS = JSON.stringify([...list, ...chatter(118, 1000), mine, ...chatter(30, 2000)]);
+      manyComments([...list, ...chatter(118, 1000), mine, ...chatter(30, 2000)]);
       const r = await step("reply_fix", { outputs: out });
       expect(r.ok, r.stderr).toBe(true);
       expect(replies()).toHaveLength(0);
@@ -303,7 +308,7 @@ describe("with the fake gh", () => {
     it("posts nothing when the thread cannot be read to its end", async () => {
       planted(true);
       const list = JSON.parse(process.env.FAKE_GH_REVIEW_COMMENTS!) as unknown[];
-      process.env.FAKE_GH_REVIEW_COMMENTS = JSON.stringify([...list, ...chatter(1000, 1000)]);
+      manyComments([...list, ...chatter(1000, 1000)]);
       const r = await step("reply_fix", { outputs: out });
       expect(r.exitCode).toBe(1);
       expect(r.stderr).toContain("nothing was posted");
