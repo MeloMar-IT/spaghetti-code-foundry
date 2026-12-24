@@ -108,14 +108,14 @@ describe("api.workSource", () => {
     expect(err).toBeInstanceOf(PluginLoadError);
     expect(suppliedWorkSource("fake")).toBeUndefined();
   });
-  it("reports the api version 0.9", async () => {
+  it("reports the api version 0.10", async () => {
     let version = "";
     await load([
       (api) => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.9");
+    expect(version).toBe("0.10");
   });
   it("leaves the full allowance of usage handlers, in either order", async () => {
     for (const sourceFirst of [true, false]) {

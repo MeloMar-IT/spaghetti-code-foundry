@@ -293,11 +293,11 @@ describe("scf plugins check", () => {
   it("exits 1 with the message of a refused plugin", async () => {
     const s = setup();
     const a = s.plug("a.mjs", GOOD);
-    const b = s.plug("b.mjs", 'export const apiVersion = "0.10";\nexport function register() {}\n');
+    const b = s.plug("b.mjs", 'export const apiVersion = "0.11";\nexport function register() {}\n');
     writeFileSync(s.config, `plugins:\n  - module: ${a}\n  - module: ${b}\n`);
     const t = fakeIo();
     expect(await pluginsCommand(["check"], options(s), t.io)).toBe(1);
-    expect(t.err.join("\n")).toMatch(/b\.mjs" needs plugin API 0\.10, but this Foundry has plugin API 0\.9/);
+    expect(t.err.join("\n")).toMatch(/b\.mjs" needs plugin API 0\.11, but this Foundry has plugin API 0\.10/);
   });
 
   it("says so when there are no plugins, and exits 1 for a config that is not valid", async () => {
@@ -316,7 +316,7 @@ describe("scf plugins check", () => {
     const handler = 'export function register(api) { api.onUsage(() => { (globalThis.__scfCliUsage ??= []).push("got"); }); }\n';
     const a = s.plug("a.mjs", handler);
     const b = s.plug("b.mjs", handler);
-    const bad = s.plug("c.mjs", 'export const apiVersion = "0.10";\nexport function register() {}\n');
+    const bad = s.plug("c.mjs", 'export const apiVersion = "0.11";\nexport function register() {}\n');
     const event = (id: string) => ({ id, time: "2026-11-04T10:00:00.000Z", runId: "r", workspace: "default", name: "run.started" }) as never;
     for (const [mods, code] of [[[a, b], 0], [[a, bad], 1]] as const) {
       writeFileSync(s.config, `plugins:\n${mods.map((m) => `  - module: ${m}\n`).join("")}`);

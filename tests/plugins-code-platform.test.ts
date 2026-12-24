@@ -1,8 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { suppliedCodePlatform, type CodePlatform } from "../src/code-platforms/contract.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { codePlatformContract } from "../src/code-platforms/contract-suite.js";
+import { disposeCodePlatforms, supplyCodePlatform, suppliedCodePlatform, type CodePlatform } from "../src/code-platforms/contract.js";
+import { ContractFailure } from "../src/work-sources/contract-suite.js";
 import { loadPlugins, PluginLoadError, type PluginApi, type PluginEntry, type PluginRegistry } from "../src/plugins/load.js";
 import { suppliedWorkSource } from "../src/work-sources/contract.js";
 import { fakeCodePlatform } from "./fixtures/fake-code-platform.js";
@@ -22,6 +24,7 @@ const invalid = (platform: unknown): CodePlatform => platform as CodePlatform;
 
 const loaded: PluginRegistry[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const r of loaded.splice(0)) r.dispose?.();
 });
 const load = async (registers: ((api: PluginApi) => unknown)[]): Promise<PluginRegistry> => {
@@ -109,14 +112,14 @@ describe("api.codePlatform", () => {
     expect(suppliedWorkSource("fake")).toBeDefined();
     expect(suppliedCodePlatform("fake")).toBeDefined();
   });
-  it("reports the api version 0.9", async () => {
+  it("reports the api version 0.10", async () => {
     let version = "";
     await load([
       (api) => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.9");
+    expect(version).toBe("0.10");
   });
   it("lets the fake work through a loaded plugin", async () => {
     const f = fakeCodePlatform();
@@ -163,4 +166,204 @@ describe("a plugin file loaded by the real loader", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+// ---- the contract suite (#1874) ----
+type Patch = Partial<Record<keyof CodePlatform, unknown>>;
+const patchOf = (p: Patch): Partial<CodePlatform> => p as Partial<CodePlatform>;
+const subjectOf = (patch: Patch = {}, over: Record<string, unknown> = {}) => {
+  const f = fakeCodePlatform();
+  f.setChecks("o/r", "feature/x", [{ name: "build", state: "success", url: "https://example.invalid/ci/1" }]);
+  return { platform: { ...f.platform, ...patchOf(patch) }, repo: "o/r", head: "feature/x", base: "main", missing: 99, ...over };
+};
+const CASES = codePlatformContract(() => subjectOf()).map((c) => c.name);
+const caseOf = (name: string, patch: Patch, o?: { timeoutMs?: number }) => codePlatformContract(() => subjectOf(patch), o).find((c) => c.name === name)!;
+const rejectionOf = async (name: string, patch: Patch, o?: { timeoutMs?: number }): Promise<Error> => failure(caseOf(name, patch, o).run());
+
+describe("codePlatformContract: the fake passes", () => {
+  for (const name of CASES) {
+    it(`fake: ${name}`, async () => {
+      await expect(caseOf(name, {}).run()).resolves.toBeUndefined();
+    });
+  }
+  it("lists ten unique cases and builds the subject only when a case runs", async () => {
+    let made = 0;
+    const cases = codePlatformContract(() => (made++, subjectOf()));
+    expect(cases).toHaveLength(10);
+    expect(new Set(cases.map((c) => c.name)).size).toBe(10);
+    expect(cases[0]!.name).toBe("has a valid name and all six functions");
+    expect(cases[9]!.name).toBe("fails for a change that is not there");
+    expect(made).toBe(0);
+    await cases[1]!.run();
+    expect(made).toBe(1);
+  });
+  it("throws TypeError for bad arguments", () => {
+    expect(() => codePlatformContract(5 as never)).toThrow(TypeError);
+    for (const timeoutMs of [0, 30001, 1.5]) expect(() => codePlatformContract(() => subjectOf(), { timeoutMs })).toThrow(TypeError);
+  });
+  it("imports no test framework", () => {
+    const text = readFileSync(new URL("../src/code-platforms/contract-suite.ts", import.meta.url), "utf8");
+    expect(text).not.toMatch(/from "vitest"|from "node:test"/);
+  });
+});
+
+describe("codePlatformContract: the subject", () => {
+  it("fails with 'the subject is not valid' for a bad subject", async () => {
+    const run = (over: Record<string, unknown>) => failure(codePlatformContract(() => subjectOf({}, over))[1]!.run());
+    expect((await run({ missing: 0 })).message).toContain("the subject is not valid: missing");
+    expect((await run({ base: "feature/x" })).message).toContain("the subject is not valid: head and base must differ");
+    expect((await run({ repo: "nope" })).message).toContain("the subject is not valid: repo");
+    expect((await run({ platform: undefined })).message).toContain("the subject is not valid: platform is missing");
+  });
+  it("fails with the text of a make() that throws, or that never answers", async () => {
+    const e = await failure(
+      codePlatformContract(() => {
+        throw new Error("boom");
+      })[0]!.run(),
+    );
+    expect(e.message).toBe("the subject could not be made: boom");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const p = failure(codePlatformContract(() => new Promise<never>(() => {}), { timeoutMs: 20 })[0]!.run());
+    await vi.advanceTimersByTimeAsync(20);
+    expect((await p).message).toContain("could not be made");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("codePlatformContract: broken platforms fail the matching case", () => {
+  const review = (id: string, over: Record<string, unknown> = {}) => ({ id, author: "a", state: "approved", body: "", ...over });
+  const merged = () => ({ merged: true, sha: "abc1234" });
+  const cases: [string, number, Patch, string][] = [
+    ["a missing reviews", 0, { reviews: undefined }, "reviews() is missing"],
+    ["a bad name", 0, { name: "Bad" }, "lower-case"],
+    ["open id 0", 1, { openChange: () => ({ id: 0, url: "https://example.invalid/c/1" }) }, "id"],
+    ["open with an ftp url", 1, { openChange: () => ({ id: 1, url: "ftp://example.invalid/c/1" }) }, "url"],
+    [
+      "open that throws",
+      1,
+      {
+        openChange: () => {
+          throw new Error("down");
+        },
+      },
+      'openChange("o/r", "feature/x") threw: down',
+    ],
+    ["update that answers something", 2, { updateChange: () => ({}) }, "not nothing"],
+    ["checks that answers text", 3, { checks: () => "x" }, "not a list"],
+    ["a check with a bad state", 3, { checks: () => [{ name: "b", state: "ok" }] }, "check state"],
+    ["501 checks", 3, { checks: () => Array.from({ length: 501 }, () => ({ name: "b", state: "success" })) }, "more than 500"],
+    ["two reviews with one id", 4, { reviews: () => [review("r"), review("r")] }, "twice"],
+    ["a review with a bad date", 4, { reviews: () => [review("r", { submittedAt: "never" })] }, "submittedAt"],
+    ["a sparse list of checks", 3, { checks: () => new Array(1) }, "not an object at [0]"],
+    ["a sparse list of reviews", 4, { reviews: () => new Array(1) }, "not an object at [0]"],
+    ["a comment without id", 5, { comment: () => ({}) }, "{ id }"],
+    ["a comment with the same id", 5, { comment: () => ({ id: "n1" }) }, "the same id"],
+    ["a merge that is refused", 6, { mergeChange: () => ({ merged: false }) }, "answered merged: false"],
+    ["a merge with a bad sha", 6, { mergeChange: () => ({ merged: true, sha: "XYZ" }) }, "sha"],
+    ["a merge that always merges (twice)", 6, { mergeChange: merged }, "merged already"],
+    ["a merge that always merges (moved head)", 7, { mergeChange: merged }, "answered merged: true for a head that moved"],
+    ["a refusal with a bad sha", 9, { mergeChange: () => ({ merged: false, sha: "invalid" }) }, "sha that is not"],
+    ["a refusal that is not an object", 9, { mergeChange: () => "no" }, "not { merged }"],
+    ["an update that ignores the state", 8, { updateChange: () => undefined, mergeChange: merged }, "closed change"],
+    ["reviews that answer for any id", 9, { reviews: () => [] }, 'reviews("o/r", 99) answered for a change that is not there'],
+    ["an update that does nothing", 9, { updateChange: () => undefined }, "updateChange"],
+  ];
+  it.each(cases)("%s", async (_what, index, patch, text) => {
+    const e = await rejectionOf(CASES[index]!, patch);
+    expect(e).toBeInstanceOf(ContractFailure);
+    expect(e.name).toBe("ContractFailure");
+    expect(e.message).toContain(text);
+  });
+  it("starts the message with the platform name and cleans the error text of the platform", async () => {
+    const e = await rejectionOf(CASES[1]!, {
+      openChange: () => {
+        throw new Error(`bad\u0007${"x".repeat(400)}`);
+      },
+    });
+    expect(e.message.startsWith('code platform "fake": ')).toBe(true);
+    expect(e.message).not.toContain("\u0007");
+    expect(e.message.length).toBeLessThan(400);
+  });
+});
+
+describe("codePlatformContract: deadline", () => {
+  it("fails a call that never answers, aborts its signal and clears the timer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let signal: AbortSignal | undefined;
+    const reviews = (_r: string, _i: number, s: AbortSignal) => {
+      signal = s;
+      return new Promise(() => {});
+    };
+    const p = rejectionOf("reads the reviews of the change it opened", { reviews }, { timeoutMs: 20 });
+    await vi.advanceTimersByTimeAsync(20);
+    const e = await p;
+    expect(e).toBeInstanceOf(ContractFailure);
+    expect(e.message).toContain('reviews("o/r", 1) did not answer within 20 ms');
+    expect(signal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("handles a rejection after the deadline", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let rejectLate: ((e: Error) => void) | undefined;
+    const checks = () => new Promise((_ok, no) => (rejectLate = no));
+    const p = rejectionOf("reads the checks of the head branch", { checks }, { timeoutMs: 30 });
+    await vi.advanceTimersByTimeAsync(30);
+    expect((await p).message).toContain("did not answer within 30 ms");
+    rejectLate!(new Error("late"));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("counts a comment that never answers for a missing change as a failure, not a pass", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const p = rejectionOf("fails for a change that is not there", { comment: () => new Promise(() => {}) }, { timeoutMs: 20 });
+    await vi.advanceTimersByTimeAsync(20);
+    const e = await p;
+    expect(e.message).toContain("comment");
+    expect(e.message).toContain("did not answer within 20 ms");
+  });
+});
+
+describe("codePlatformContract: agrees with the guard", () => {
+  const url = "https://example.invalid/c/1";
+  const rv = (over: Record<string, unknown> = {}) => ({ id: "r", author: "a", state: "approved", body: "", ...over });
+  type Fn = "openChange" | "mergeChange" | "checks" | "reviews" | "comment";
+  const groups: { fn: Fn; caseIndex: number; samples: [string, unknown][] }[] = [
+    { fn: "openChange", caseIndex: 1, samples: [["valid", { id: 1, url }], ["id 0", { id: 0, url }], ["id 1.5", { id: 1.5, url }], ["ftp url", { id: 1, url: "ftp://example.invalid/" }], ["url with space", { id: 1, url: "https://example.invalid/a b" }], ["no url", { id: 1 }], ["null", null], ["text", "x"]] },
+    { fn: "mergeChange", caseIndex: 6, samples: [["merged with sha", { merged: true, sha: "abc1234" }], ["merged without sha", { merged: true }], ["bad sha", { merged: true, sha: "XYZ" }], ["merged as text", { merged: "yes" }], ["null", null]] },
+    { fn: "checks", caseIndex: 3, samples: [["empty", []], ["valid", [{ name: "b", state: "success", url }]], ["bad state", [{ name: "b", state: "ok" }]], ["empty name", [{ name: "", state: "success" }]], ["bad url", [{ name: "b", state: "success", url: "x" }]], ["text", "x"], ["sparse list", new Array(1)]] },
+    { fn: "reviews", caseIndex: 4, samples: [["empty", []], ["valid", [rv({ submittedAt: "2026-11-04T10:00:00Z" })]], ["same id twice", [rv(), rv()]], ["bad state", [rv({ state: "ok" })]], ["bad date", [rv({ submittedAt: "never" })]], ["no body", [{ id: "r", author: "a", state: "approved" }]], ["sparse list", new Array(1)]] },
+    { fn: "comment", caseIndex: 5, samples: [["valid", { id: "c1" }], ["empty id", { id: "" }], ["number id", { id: 5 }], ["no id", {}], ["null", null]] },
+  ];
+  const guardAccepts = async (fn: Fn, platform: CodePlatform): Promise<boolean> => {
+    expect(supplyCodePlatform({ owner: "agree", plugin: "agree", platform, report: () => {} })).toBe("ok");
+    try {
+      const h = suppliedCodePlatform(platform.name)!;
+      if (fn === "openChange") await h.openChange({ repo: "o/r", head: "feature/x", base: "main", title: "T", body: "" });
+      else if (fn === "mergeChange") await h.mergeChange("o/r", 1, { method: "merge" });
+      else if (fn === "checks") await h.checks("o/r", "feature/x");
+      else if (fn === "reviews") await h.reviews("o/r", 1);
+      else await h.comment("o/r", 1, "x");
+      return true;
+    } catch {
+      return false;
+    } finally {
+      disposeCodePlatforms("agree");
+    }
+  };
+  for (const g of groups) {
+    for (const [what, answer] of g.samples) {
+      it(`${g.fn}: ${what}`, async () => {
+        const given = (): unknown => answer;
+        // the sample is the first answer only: a second merge must be refused and a second comment needs its own id
+        let n = 0;
+        const first = (later: unknown) => () => (n++ === 0 ? answer : later);
+        const patch: Patch = g.fn === "mergeChange" ? { mergeChange: first({ merged: false }) } : g.fn === "comment" ? { comment: first({ id: "c2" }) } : { [g.fn]: given };
+        const accepted = await guardAccepts(g.fn, { ...subjectOf().platform, name: "agree", ...patchOf({ [g.fn]: given }) });
+        // a merge that answers merged: false is valid for the guard, but the merge case wants a merge
+        const refusal = g.fn === "mergeChange" && typeof answer === "object" && answer !== null && (answer as { merged?: unknown }).merged === false;
+        const passes = await caseOf(CASES[g.caseIndex]!, { ...patch, name: "agree" }).run().then(() => true, () => false);
+        expect(passes).toBe(accepted && !refusal);
+      });
+    }
+  }
 });
