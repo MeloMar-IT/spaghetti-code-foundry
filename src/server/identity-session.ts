@@ -1,9 +1,13 @@
 import type { IncomingMessage } from "node:http";
-import { REASON_TAKEN, reportIdentityProblem, resolveIdentity, type IdentityRequest, type Resolution } from "../auth/identity.js";
+import { accessFromGroups, type GroupAccess, type GroupRole } from "../auth/group-roles.js";
+import { REASON_GROUPS, REASON_TAKEN, reportIdentityProblem, resolveIdentity, type IdentityRequest, type Resolution } from "../auth/identity.js";
 import { refreshProviderSession, startProviderSession, type ProviderIdentity } from "../auth/provider-users.js";
+import { findOwnedRepo } from "../auth/repos.js";
+import { roleExists } from "../auth/roles.js";
 import { revokeSession, sessionId } from "../auth/sessions.js";
 import type { User } from "../auth/users.js";
 import { DEFAULT_WORKSPACE, knownWorkspace } from "../workspaces/index.js";
+import { validWorkspaceId } from "../workspaces/list.js";
 
 /**
  * The session flow of the identity provider (#833): asks the provider about a request, then signs in or rechecks a session.
@@ -35,13 +39,54 @@ function toIdentity(r: Extract<Resolution, { kind: "user" }>): ProviderIdentity 
   return { id: r.id, name: r.name, role: r.role, workspace: knownWorkspace(ws) ? ws : DEFAULT_WORKSPACE };
 }
 
+type Identified = { kind: "ok"; identity: ProviderIdentity } | { kind: "no-access" } | { kind: "error" };
+
+/**
+ * The identity to store for an answer (#1705). The groups decide only when there are rows and the answer has a `groups` list:
+ * then the role, grants and workspaces come from the matching rows, and no matching row (or nothing that counts) is no access.
+ * Otherwise the answer's own role and workspace apply. A group name never leaves this function.
+ */
+function identityOf(r: Extract<Resolution, { kind: "user" }>, groupRoles: () => readonly GroupRole[]): Identified {
+  const base = toIdentity(r);
+  let access: GroupAccess;
+  try {
+    const rows = groupRoles();
+    if (rows.length === 0 || r.groups === undefined) return { kind: "ok", identity: base };
+    access = accessFromGroups(r.groups, rows, {
+      knownWorkspace,
+      knownRole: roleExists,
+      ownRepo: (name) => {
+        const rec = findOwnedRepo(r.id, name);
+        return rec ? { id: rec.id, workspace: validWorkspaceId(rec.workspace) ? rec.workspace : DEFAULT_WORKSPACE } : undefined;
+      },
+    });
+  } catch {
+    return { kind: "error" };
+  }
+  if (access.kind === "none") return { kind: "no-access" };
+  if (access.kind === "too-many") {
+    reportIdentityProblem(REASON_GROUPS);
+    return { kind: "error" };
+  }
+  return {
+    kind: "ok",
+    identity: { ...base, role: access.role, workspace: access.workspaces[0] ?? DEFAULT_WORKSPACE, groups: { grants: access.grants, workspaces: access.workspaces } },
+  };
+}
+
 export type SessionCheck = { kind: "ok"; user: User } | { kind: "revoked" } | { kind: "refused" } | { kind: "error" };
 
 /**
- * Asks the provider again for a live provider session. A null answer or another id revokes the session. A provider error does
- * not (the caller answers 503). A recheck never creates an account or a session.
+ * Asks the provider again for a live provider session. A null answer or another id revokes the session, and so does an answer
+ * whose groups give no access. A provider error does not (the caller answers 503). A recheck never creates an account or a session.
+ * `groupRoles` is read after the answer arrives, so a change of the mapping applies to the call in flight.
  */
-export async function recheckProviderSession(req: IncomingMessage, cookieName: string, cur: { token: string; user: User }): Promise<SessionCheck> {
+export async function recheckProviderSession(
+  req: IncomingMessage,
+  cookieName: string,
+  cur: { token: string; user: User },
+  groupRoles: () => readonly GroupRole[] = () => [],
+): Promise<SessionCheck> {
   const r = await resolveIdentity(identityRequest(req, cookieName));
   if (r.kind === "error") return { kind: "error" };
   const key = sessionId(cur.token);
@@ -49,17 +94,36 @@ export async function recheckProviderSession(req: IncomingMessage, cookieName: s
     revokeSession(key);
     return { kind: "revoked" };
   }
-  const refreshed = refreshProviderSession(key, toIdentity(r));
+  const who = identityOf(r, groupRoles);
+  if (who.kind === "error") return { kind: "error" };
+  if (who.kind === "no-access") {
+    revokeSession(key);
+    return { kind: "revoked" };
+  }
+  const refreshed = refreshProviderSession(key, who.identity);
   return refreshed.kind === "ok" ? { kind: "ok", user: refreshed.user } : { kind: "refused" };
 }
 
-export type ProviderSignIn = { kind: "ok"; user: User; token: string; auditFailed?: true } | { kind: "none" } | { kind: "error" } | { kind: "blocked"; id: string };
+export type ProviderSignIn =
+  | { kind: "ok"; user: User; token: string; auditFailed?: true }
+  | { kind: "none" }
+  | { kind: "error" }
+  | { kind: "blocked"; id: string }
+  | { kind: "no-access"; id: string };
 
 /** Signs in whoever the provider names (creates or updates their record). `replaces` is the id of the session the request came with. */
-export async function providerSignIn(req: IncomingMessage, cookieName: string, replaces?: string): Promise<ProviderSignIn> {
+export async function providerSignIn(
+  req: IncomingMessage,
+  cookieName: string,
+  replaces?: string,
+  groupRoles: () => readonly GroupRole[] = () => [],
+): Promise<ProviderSignIn> {
   const r = await resolveIdentity(identityRequest(req, cookieName));
   if (r.kind !== "user") return { kind: r.kind };
-  const started = startProviderSession(toIdentity(r), replaces);
+  const who = identityOf(r, groupRoles);
+  if (who.kind === "error") return { kind: "error" };
+  if (who.kind === "no-access") return { kind: "no-access", id: r.id };
+  const started = startProviderSession(who.identity, replaces);
   if (started.kind === "taken") {
     reportIdentityProblem(REASON_TAKEN);
     return { kind: "error" };

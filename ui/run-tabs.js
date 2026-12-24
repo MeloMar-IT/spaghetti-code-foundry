@@ -303,21 +303,115 @@ export function detailsPanel({ steps, evidence, skills, log }) {
   };
 }
 
+export const DEPLOYED_TITLE = "Environments";
+const DEPLOYED_TONES = { true: true, false: true, null: true };
+
+/**
+ * Pure. view: the answer of GET /api/runs/:id/environments. Lines of `{ tone, text }`: "Deployed to a, b", "Not deployed yet: c" and
+ * one "Unknown for x: reason" per environment. Hidden for a run without a commit or without environments.
+ */
+export function deployedModel(view) {
+  const hidden = { show: false };
+  if (typeof view?.commit !== "string" || !Array.isArray(view.environments)) return hidden;
+  const list = view.environments.filter((e) => typeof e?.name === "string" && typeof e.reason === "string" && Object.hasOwn(DEPLOYED_TONES, String(e.deployed)));
+  if (!list.length) return hidden;
+  const names = (v) => list.filter((e) => e.deployed === v).map((e) => e.name).join(", ");
+  const lines = [];
+  if (names(true)) lines.push({ tone: "ok", text: `Deployed to ${names(true)}` });
+  if (names(false)) lines.push({ tone: "sem-neutral", text: `Not deployed yet: ${names(false)}` });
+  for (const e of list) if (e.deployed === null) lines.push({ tone: "muted", text: `Unknown for ${e.name}: ${e.reason}` });
+  const read = timeText(view.readAt);
+  return { show: true, lines, ...(read ? { at: `Read from GitHub ${read}` } : {}) };
+}
+
+let deployedCounter = 0;
+/** How often an open page reads the environments again; the server keeps a read for 5 minutes, so more often changes nothing. */
+export const DEPLOYED_REFRESH_MS = 300_000;
+
+/**
+ * The Environments section placed by evidencePanel({ deployed }). load: () => Promise<view>. It loads when built and when the run
+ * finishes, stays hidden while there is nothing to show (a run without a commit), and shows the error with Retry when loading
+ * fails, as the Changes panel does. Every value goes in as text.
+ */
+export function deployedSection({ load, refreshMs = DEPLOYED_REFRESH_MS }) {
+  const uid = `dp${++deployedCounter}`;
+  const body = h("div");
+  const section = h("section", { class: "mb-16", "aria-labelledby": `${uid}-h` }, h("h3", { id: `${uid}-h` }, DEPLOYED_TITLE), body);
+  section.hidden = true;
+  let seq = 0;
+  let drawn = null;
+
+  function draw(key, node, shown) {
+    section.hidden = !shown;
+    if (key === drawn) return;
+    drawn = key;
+    mount(body, node);
+  }
+
+  async function reload() {
+    const mine = ++seq;
+    let view;
+    try {
+      view = await load();
+    } catch (e) {
+      if (mine !== seq) return;
+      const failed = errorState(explainError(e, { what: "Could not load the environments." }), { onRetry: () => reload().catch(() => {}), focus: "deployed-retry" });
+      draw("error", failed, true);
+      return;
+    }
+    if (mine !== seq) return;
+    const m = deployedModel(view);
+    const node = m.show
+      ? h("div", {},
+        h("ul", { class: "evidence flush" }, m.lines.map((l) => h("li", { class: l.tone === "muted" ? "muted" : "" }, h("span", { class: `pill ${l.tone === "muted" ? "sem-neutral" : l.tone}` }, l.text)))),
+        m.at ? h("p", { class: "muted" }, m.at) : null)
+      : null;
+    draw(JSON.stringify(m), node, m.show);
+  }
+
+  // A deployment can change after the run is done (a rollback, a newer release): an open page reads again from time to time,
+  // not while its tab is hidden, and stops when the section has left the page.
+  let timer;
+  function tick() {
+    if (section.isConnected === false) {
+      clearInterval(timer);
+      timer = undefined;
+      return;
+    }
+    if (globalThis.document?.visibilityState === "hidden") return;
+    reload().catch(() => {});
+  }
+
+  return {
+    build() {
+      reload().catch(() => {});
+      timer ??= setInterval(tick, refreshMs);
+      timer?.unref?.(); // only a Node.js timer (the tests) has unref; a page does not need it
+      return section;
+    },
+    update(s, prev) {
+      if (prev && s?.finishedAt && prev.finishedAt !== s.finishedAt) reload().catch(() => {});
+    },
+  };
+}
+
 /**
  * The Evidence panel: what the run already has (see `evidenceItems`). Redrawn only when the items changed.
  * `record`: the Evidence record section (ui/run-evidence.js), placed above the list and given every update first.
  * `sources`: the Context sources section (ui/run-sources.js), placed after the record and given every update too.
  * `tests`: the Slowest test files section (ui/run-test-times.js), placed after the sources and given every update too.
+ * `deployed`: the Environments section (`deployedSection`), placed after the tests and given every update too.
  */
-export function evidencePanel({ record, sources, tests } = {}) {
+export function evidencePanel({ record, sources, tests, deployed } = {}) {
   const box = h("div");
   let key = null;
   return {
-    build: () => (record || sources || tests ? h("div", {}, record?.build(), sources?.build(), tests?.build(), box) : box),
+    build: () => (record || sources || tests || deployed ? h("div", {}, record?.build(), sources?.build(), tests?.build(), deployed?.build(), box) : box),
     update(s, prev) {
       record?.update(s, prev);
       sources?.update(s, prev);
       tests?.update(s, prev);
+      deployed?.update(s, prev);
       const items = evidenceItems(withQuestions(s));
       const k = JSON.stringify(items);
       if (k === key) return;

@@ -1,17 +1,18 @@
 // The fault record (<data>/product-faults.json), written like the incident record: a missing file is empty, a file that is not
 // version 1 is kept as `.broken`, a bad record is left out (and the damaged original is kept as `.broken` before the next write).
+// The stories and the urgent state of the faults are in story-files.ts.
 import { randomBytes } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { dataHome } from "../auth/store.js";
 import { BLOCKED, liveRedactor } from "../credentials/redact.js";
 import { writeAtomic } from "../engine/policy-store.js";
-import { faultSummary, mergeAlert, type FaultAlert, type FaultInvestigation, type FaultSummary, type ProductFault, type ProductFaultFile } from "./model.js";
+import { mergeAlert, type FaultAlert, type FaultInvestigation, type ProductFault, type ProductFaultFile } from "./model.js";
 
 export const productFaultsFile = (): string => join(dataHome(), "product-faults.json");
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
+export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+export const isTime = (v: unknown): v is string => typeof v === "string" && !Number.isNaN(Date.parse(v));
 
 const SHA = /^[0-9a-f]{40}$/;
 const VERDICTS = ["bug", "one-off", "person", "template"] as const;
@@ -151,7 +152,7 @@ function loadProductFaults(file: string, now: Date): { file: ProductFaultFile; p
 }
 
 /** Before a damaged file is written over: a broken one is moved to a new `.broken-…` name, a partly damaged one is copied to one. Throws when that fails. */
-function keepDamaged(file: string, broken: boolean, partial: boolean, now: Date): void {
+export function keepDamaged(file: string, broken: boolean, partial: boolean, now: Date): void {
   if (broken) renameSync(file, backupName(file, now));
   if (partial) {
     const tmp = join(dirname(file), `.${basename(file)}.${randomBytes(6).toString("hex")}.tmp`);
@@ -199,15 +200,4 @@ export function saveFaultInvestigation(id: string, inv: FaultInvestigation, expe
   const investigations = Object.fromEntries([...all].filter(([k]) => live.has(k)));
   writeAtomic(investigationsFile(file), JSON.stringify({ version: 1, investigations }, null, 2) + "\n");
   return true;
-}
-
-/** The faults of one repository, newest `lastSeen` first (ties by id), without their text. `partial` says that records of the file were lost. */
-export function listProductFaults(repo: string, file: string = productFaultsFile()): { faults: FaultSummary[]; partial: boolean } {
-  const r = readProductFaults(file);
-  const want = repo.toLowerCase();
-  const faults = r.file.faults
-    .filter((f) => f.repo.toLowerCase() === want)
-    .sort((a, b) => (a.lastSeen > b.lastSeen ? -1 : a.lastSeen < b.lastSeen ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(faultSummary);
-  return { faults, partial: r.partial === true || r.broken };
 }

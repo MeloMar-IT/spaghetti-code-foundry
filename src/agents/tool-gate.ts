@@ -10,6 +10,7 @@ import {
   type AdapterFit, type FitGap, type SessionMapping, type ToolSession,
 } from "../tool-profile/session.js";
 import type { Connector } from "../connectors/schema.js";
+import type { ConnectorListing } from "../containers/connector-hosts.js";
 import { resolveStepConnectors, type StepConnectorGrant } from "../tool-profile/resolve.js";
 import { checkedConnectorIds } from "../workspaces/list.js";
 import { claudeConnectorNameCollisions, grantedServers } from "../connectors/session.js";
@@ -209,9 +210,19 @@ export function connectorTargetRefusal(o: {
   approved: readonly Connector[];
   /** The allow rules the session really gets: the step's, or the flow's when the step has none. */
   allowedRules: readonly string[];
+  /** In a run container: which granted connectors' hosts are on the proxy's list (#1743). */
+  hosts?: ConnectorListing;
 }): string | undefined {
   if (o.requested.length === 0) return undefined;
   if (o.via) return "connectors: the API runner cannot load connectors [connector-api]";
+  if (o.container && o.hosts) {
+    const listed = o.hosts.listed;
+    const off = o.grant.connectors.filter((id) => !listed.includes(id));
+    if (off.length) {
+      const shown = off.slice(0, 10).map((id) => `${id} (${o.hosts?.gaps.find((g) => g.id === id)?.why ?? "its hosts are not on the run container's list"})`);
+      return `connectors: ${shown.join(", ")}${off.length > 10 ? ` (+${off.length - 10} more)` : ""} cannot be reached from the run container [connector-host]`;
+    }
+  }
   if (o.container) return "connectors: a run container cannot load connectors yet [connector-container]";
   const none = o.requested.filter((id) => !o.grant.connectors.includes(id));
   if (none.length) return `connectors: ${none.slice(0, 10).join(", ")}${none.length > 10 ? ` (+${none.length - 10} more)` : ""} has no granted tool [connector-none]`;
@@ -219,6 +230,9 @@ export function connectorTargetRefusal(o: {
   if (stdio.length) return `connectors: ${stdio.slice(0, 10).join(", ")} uses a stdio transport, which cannot be held yet [connector-stdio]`;
   if (o.agent === "copilot") return `connectors: ${AGENT_NAMES.copilot} cannot yet be held to the granted connectors [connector-copilot]`;
   const servers = grantedServers(o.grant, o.approved);
+  // Codex takes its MCP servers on the command line, where the broker address of a step would be visible to other processes (#1741)
+  const credentialed = o.agent === "codex" ? servers.filter((s) => o.approved.find((c) => c.id === s.id)?.credential) : [];
+  if (credentialed.length) return `connectors: ${credentialed.slice(0, 10).map((s) => s.id).join(", ")} has a credential, which Codex cannot use yet; run the step on Claude Code [connector-credential-codex]`;
   if (o.agent === "claude") {
     if (o.permissionMode === "bypassPermissions" || o.permissionMode === "auto") return `connectors: Claude Code in permission mode ${o.permissionMode} would not keep to the granted tools [connector-permission-mode]`;
     // any allow rule that reaches an MCP server (a whole server, a wildcard, or a tool the connector does not list) would widen the grant

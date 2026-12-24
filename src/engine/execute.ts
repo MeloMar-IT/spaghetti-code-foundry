@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "no
 import { inGithubContainer, safeGitEnv } from "../containers/github-box.js";
 import { basename, dirname, join } from "node:path";
 import type { Config } from "../config.js";
+import type { ConnectorListing } from "../containers/connector-hosts.js";
 import { failureOf, type HealingProblem } from "../monitor/healing.js";
 import { stepFinishedEvent } from "../usage/events.js";
 import { emitUsage } from "../usage/hub.js";
@@ -27,7 +28,7 @@ import { DEPLOY_KEY_NO_GH, KEY_NOT_READY, KEY_REFUSED_RUN, APP_REFUSED_RUN, APP_
 import { IDENTITY_VARS, heldWorkspace, isolationEnv, stepIsolation } from "./isolation.js";
 import { proxyEnv, shellHosts, sshProxyOption, startEgress, type Egress } from "./egress.js";
 import { stepMirror } from "./repo-mirror.js";
-import { appTokenAccess, ghConfigDir, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
+import { appTokenAccess, ghConfigDir, githubHostRefused, ghStandInCalled, prepareKeyStep, removeGhConfigDir, removeSignInDir, repoTokenEnv, stepRepoAccess, wantsRepoAccess } from "./repo-access.js";
 import { RELEASE_SIGN_IN_VAR, releaseSignInAccess, releaseSignInRefused, wantsReleaseSignIn } from "./release-sign-in.js";
 import { claimRiskyReport, finishRiskyStep, removeRiskyReport, riskyStepRecord } from "./risky-step.js";
 import { raiseCommand } from "../governance/run-autonomy.js";
@@ -168,6 +169,8 @@ export interface Engine {
   deliverySettings?: () => Config["delivery"];
   /** The run container (#1451): set while it runs, and every step then goes through it. The container, not the OS sandbox, holds the steps. */
   container?: StepContainer;
+  /** Set at the start of a run container (#1743): which granted connectors' hosts are on the proxy's list, and why the others are not. */
+  connectorHosts?: ConnectorListing;
   /** #1573: makes a new run container with these folders as volumes, and puts it in `container`. */
   replaceContainer?: (folders: DependencyFolder[]) => Promise<void>;
   /** #1573: how many `parallel` steps run now: the container is never replaced then. */
@@ -1014,6 +1017,9 @@ export async function executeStep(step: Step, scope: Scope, engine: Engine, logF
       }
       const vars = { ...flow.vars, ...ctx.vars };
       for (const [k, v] of Object.entries(step.vars ?? {})) vars[k] = renderTrusted(v, ctx, stepTypesOf(scope.flow), SHELL_TEMPLATE_ROOTS);
+      // a sub-flow cannot introduce an Enterprise host or repository (#1729): its own variables are checked as the run's are
+      const hostGate = githubHostRefused(vars, engine.summary.owner, undefined, engine.summary.source);
+      if (hostGate) return { ok: false, output: "", error: hostGate };
       const subScope: Scope = {
         flow,
         ctx: { ...ctx, vars, steps: {}, run: { ...ctx.run } },

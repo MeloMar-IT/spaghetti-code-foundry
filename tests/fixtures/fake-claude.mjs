@@ -27,6 +27,7 @@
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
+// The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -114,6 +115,7 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
 if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
@@ -166,6 +168,26 @@ for (const line of prompt.split("\n")) {
   if (s) result = s[1];
   if (line === "SHOWPROMPT") result = `args=${args.join(" ")}`; // the PROMPT<<…>> part is appended below
   if (line === "SHOWGH") result = `gh_token=${ghSeen}`;
+  // "MCP_CALL <server> <tool>": POSTs a JSON-RPC tools/call to the url the --mcp-config file gives <server>, and shows `mcp=<status> <body>`.
+  // "MCP_DUMP <path>": writes the arguments and the whole environment to <path> (JSON), to prove what the agent was given.
+  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)$/);
+  if (mcpCall) {
+    const file = args[args.indexOf("--mcp-config") + 1];
+    const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
+    const mcpId = `mcp-${mcpCalls++}`;
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
+    const answer = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
+    });
+    const mcpText = await answer.text();
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });
+    shown.push(`mcp=${answer.status} ${mcpText}`);
+  }
+  const mcpDump = line.match(/^MCP_DUMP (.+)$/);
+  if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
   // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
   // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
   const rd = noTools ? null : line.match(/^READ (.*)$/);
@@ -579,7 +601,9 @@ else if (prompt.includes("CI failed on this branch")) {
   if (!process.env.FAKE_FIX_NOOP) appendFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("The tests fail. Fix the code")) {
-  if (!process.env.FAKE_FIX_NOOP) writeFileSync("feature.txt", "fixed\n");
+  // FAKE_FIX_NEEDS (text): the fix is written only when the prompt holds that text (a scanner finding the coder was given).
+  const needs = process.env.FAKE_FIX_NEEDS;
+  if (!process.env.FAKE_FIX_NOOP && (!needs || prompt.includes(needs))) writeFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("A reviewer (Codex) looked at your changes")) {
   writeFileSync("review-fix.txt", "addressed\n");

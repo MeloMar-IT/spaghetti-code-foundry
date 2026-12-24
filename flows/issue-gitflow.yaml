@@ -88,6 +88,7 @@ vars:
   reuse_test_results: yes
   github_tests: yes
   static_check_cmd: auto
+  scan_cmds: ""
   flow_check: yes
   quick_test_cmd: auto
   agent_quick_tests: yes
@@ -213,6 +214,11 @@ var_info:
     label: Static check command
     help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks."
     kind: text
+  scan_cmds:
+    label: Fast scanner commands
+    help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none."
+    kind: list
+    separator: line
   flow_check:
     label: Flow check
     help: When a story changes flow files (.claude-factory/flows, or flows/ and blocks/ of the Foundry itself), these flows are checked after each agent change and the warnings are listed. Warnings never stop a story. If the check cannot run, the full tests run. no = off.
@@ -1244,7 +1250,7 @@ steps:
         *)
         who=$(node "$FACTORY_TOOLS/story" authors 2>/dev/null) || who=""
         for l in $who; do case "$l" in *[!A-Za-z0-9-]*) continue ;; esac
-          p=$(gh api "repos/$FACTORY_VAR_GITHUB_REPO/collaborators/$l/permission" --jq .permission 2>/dev/null)
+          p=$(node "$FACTORY_TOOLS/story" permission "$l" 2>/dev/null)
           checked="${checked:+$checked, }$l (${p:-could not check})"
           case "$p" in admin|maintain|write) ok=$l; break ;; esac
         done ;;
@@ -1625,7 +1631,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -1774,6 +1782,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests fix_tests 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests
   - id: fix_tests
     type: claude
@@ -1781,7 +1798,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -1917,7 +1934,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -2066,6 +2085,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests_1 fix_tests_1 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests_1
   - id: fix_tests_1
     type: claude
@@ -2073,7 +2101,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -2222,7 +2250,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -2371,6 +2401,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests_2 fix_tests_2 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests_2
   - id: fix_tests_2
     type: claude
@@ -2378,7 +2417,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -2986,7 +3025,9 @@ steps:
     type: shell
     timeout_sec: 7200
     github_tests: unless_quick
-    run: |-
+    run: |
+      scan_t0=$(date +%s)
+      (
       quarantine_ok=yes
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers
@@ -3135,6 +3176,15 @@ steps:
       fi
       node "$FACTORY_TOOLS/test-env" check "$marker" "{{run.dir}}" ${alone_failed:+no-hung} || exit 1
       exit "$code"
+      )
+      code=$?
+      [ "$code" -eq 0 ] || exit "$code"
+      if [ -n "$(printf '%s' "$FACTORY_VAR_SCAN_CMDS" | tr -d ' \t\r\n')" ]; then
+        scan_left=$(( 7200 - 300 - ($(date +%s) - scan_t0) ))
+        node "$FACTORY_TOOLS/fast-scan.mjs" "{{run.dir}}" run_tests_3 fix_tests_3 3 "$scan_left"; scode=$?
+        case "$scode" in 0) ;; 1) exit 1 ;; *) echo "scanners: the check stopped with an error (exit $scode) — skipped" ;; esac
+      fi
+      exit 0
     on_failure: fix_tests_3
     on_success: risky_check
     jump_only: true
@@ -3145,7 +3195,7 @@ steps:
     jump_only: true
     max_visits: 3
     prompt: |-
-      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Never delete, disable or weaken tests to make them pass;
+      The tests fail. Fix the code so they pass. A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. Never delete, disable or weaken tests to make them pass;
       change a test only if the test itself is wrong, and say so.
       You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
@@ -3614,7 +3664,7 @@ steps:
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A new merge is never pushed on the strength of an earlier test.
-      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge"
+      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked"
       # This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.
       out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?
       if [ "$code" -ne 0 ]; then
@@ -3807,8 +3857,27 @@ steps:
       fi
       export FACTORY_VAR_TEST_SLOTS=0
       [ -f "{{run.dir}}/baseline-red.json" ] && export FACTORY_VAR_REUSE_TEST_RESULTS=no
+      alone_red() {
+        if [ -s "{{run.dir}}/batch-alone-red" ] && [ "$(cat "{{run.dir}}/batch-alone-red")" = "$(git rev-parse HEAD)" ]; then
+          node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" 2>/dev/null || true
+          echo; echo "=== summary ==="
+          echo "result: FAILED — this merge, with only this story, failed in the batch search; it is not tested again" | tee -a "{{run.dir}}/last-tests.txt"
+          exit 1
+        fi
+      }
+      alone_red
+      gh_on=""; if [ -f "{{run.dir}}/batch.json" ] && [ ! -f "{{run.dir}}/baseline-red.json" ] && [ -f "{{run.dir}}/github-tests.json" ] && [ "$FACTORY_VAR_GITHUB_TESTS" != no ]; then gh_on=yes; fi
+      gh_ready() {
+        [ -z "$gh_on" ] && return 0
+        node "$FACTORY_TOOLS/github-ci.mjs" verdict "{{run.dir}}" >/dev/null 2>&1; [ $? -le 1 ] && return 0
+        node "$FACTORY_TOOLS/github-ci.mjs" asked "{{run.dir}}" && return 0
+        [ "$(cat "{{run.dir}}/batch-github-asked" 2>/dev/null)" = "$(git rev-parse HEAD)" ] && { echo "batch: GitHub gave no result for this commit — it is tested here"; return 0; }
+        return 1
+      }
+      to_github() { echo "batch: $1 goes to GitHub — this step runs again when GitHub has answered"; git rev-parse HEAD > "{{run.dir}}/batch-github-asked"; echo "BATCH_GITHUB"; exit 0; }
       if [ -f "{{run.dir}}/batch.json" ]; then
         while node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; do
+          gh_ready || to_github "the next test run of the search"
           ( rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
             cmd="$FACTORY_VAR_TEST_CMD"
             if [ -z "$cmd" ] || [ "$cmd" = auto ]; then cmd=$("$FACTORY_TOOLS/detect-commands" test); fi
@@ -3854,6 +3923,8 @@ steps:
           node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || break
         done
         tested=$(git rev-parse HEAD)
+        alone_red
+        gh_ready || to_github "the test of this commit"
       fi
       rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
       cmd="$FACTORY_VAR_TEST_CMD"
@@ -3983,10 +4054,12 @@ steps:
       # Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.
       if [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf '%s\n' "$tested" > "{{run.dir}}/develop-tested"; fi
       exit "$code"
-    max_visits: 10
+    max_visits: 25
     routes:
       - if: ^NOT_ON_DEVELOP\s*$
         goto: fail
+      - if: ^BATCH_GITHUB\s*$
+        goto: test_develop
     on_success: risky_gate_develop
     on_failure: red_develop
     jump_only: true

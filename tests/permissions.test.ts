@@ -225,6 +225,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/evidence": { path: "runs/nope/evidence", user: 404, admin: 404 },
   "GET runs/:id/context": { path: "runs/nope/context", user: 404, admin: 404 },
   "GET runs/:id/test-times": { path: "runs/nope/test-times", user: 404, admin: 404 },
+  "GET runs/:id/environments": { path: "runs/nope/environments", user: 404, admin: 404 },
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
@@ -311,11 +312,14 @@ const EXAMPLES: Record<string, Example> = {
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
   "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
   "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
+  "GET product-faults/:id": { path: `product-faults/${"0".repeat(64)}`, user: 404, admin: 404 },
+  "POST product-faults/:id/hotfix": { path: `product-faults/${"0".repeat(64)}/hotfix`, body: { action: "urgent" }, user: 404, admin: 404 },
   "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
   "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
   "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/approve": { path: `campaigns/${UNKNOWN}/approve`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
@@ -499,6 +503,11 @@ describe("the table", () => {
     expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
     expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
     expect(findRule("POST", ["campaigns", "a", "start"])?.path).toBe("campaigns/:id/start");
+    expect(findRule("POST", ["campaigns", "a", "approve"])?.path).toBe("campaigns/:id/approve");
+    const hotfix = findRule("POST", ["product-faults", "a", "hotfix"]);
+    expect(hotfix?.path).toBe("product-faults/:id/hotfix");
+    expect(hotfix?.permission).toBe("approve");
+    expect(hotfix?.scope).toBe("fault");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
@@ -542,7 +551,7 @@ describe("the table", () => {
   });
 
   it("gives every rule a scope that fits it (#817)", () => {
-    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none"];
+    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none", "fault"];
     for (const r of RULES) {
       expect(scopes, ruleKey(r)).toContain(r.scope);
       expect(r.user === "no", ruleKey(r)).toBe(r.scope === "admin");
@@ -711,6 +720,7 @@ describe("own runs", () => {
     "GET runs/:id/evidence": 200,
     "GET runs/:id/context": 200,
     "GET runs/:id/test-times": 200,
+    "GET runs/:id/environments": 200,
   };
   const own = RULES.filter((r) => r.user === "own");
 

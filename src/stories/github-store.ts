@@ -32,7 +32,8 @@ const PLAIN_TEXT = String.raw`
     + ([.comments[] | "\n--- comment by \(.author.login):\n\(.body)"] | join("\n"))`;
 const AUTHORS_QUERY = String.raw`query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){issue(number:$n){author{login} editor{login}}}}`;
 const AUTHORS_JQ = String.raw`.data.repository.issue | [(.author.login // ""), (.editor.login // "")] | join(" ")`;
-const CHANGE_TEXT = String.raw`"# PR #\(.number // "") \(.title)\n\(.body)\n"`;
+const CI_RUN_TEXT = String.raw`"workflow: \(.workflowName)\ncommit: \(.headSha)\nbranch: \(.headBranch)\nurl: \(.url)"`;
+const CHANGE_TEXT =String.raw`"# PR #\(.number // "") \(.title)\n\(.body)\n"`;
 const REVIEW_COMMENTS = String.raw`.[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.user.login) on \(.path):\(.line // .original_line):\n\(.body)\n"`;
 const REVIEWS = String.raw`
   (.reviews[] | select(.body != "") | "--- review by \(.author.login) (\(.state)):\n\(.body)\n"),
@@ -95,7 +96,7 @@ function toStory(x: unknown): SyncStory | undefined {
   return { number: o.number as number, title: o.title, state: typeof o.state === "string" ? o.state.toUpperCase() : "OPEN", body: typeof o.body === "string" ? o.body : "" };
 }
 
-function isNotFound(e: unknown): boolean {
+export function isNotFound(e: unknown): boolean {
   const o = e as { stderr?: unknown; message?: unknown } | undefined;
   return /Could not resolve to an Issue|Not Found|HTTP 404/i.test(`${typeof o?.stderr === "string" ? o.stderr : ""}\n${typeof o?.message === "string" ? o.message : ""}`);
 }
@@ -149,6 +150,21 @@ export class GitHubStore implements StoryStore {
     number(issue, "an issue number");
     const out = await gh(["issue", "view", String(issue), "--repo", this.repo, "--json", "state", "--jq", ".state"], undefined, timeoutMs);
     return out.trim().toUpperCase() === "CLOSED";
+  }
+  /** The state of an issue as gh prints it, upper case and not interpreted (the work source checks it). */
+  async stateText(issue: number, timeoutMs?: number): Promise<string> {
+    number(issue, "an issue number");
+    return (await gh(["issue", "view", String(issue), "--repo", this.repo, "--json", "state", "--jq", ".state"], undefined, timeoutMs)).trim().toUpperCase();
+  }
+  /** An issue as gh answers it, not checked (the work source checks it). Rejects when the issue is not there. */
+  async viewForSource(issue: number, timeoutMs?: number): Promise<{ number: number; title: string; state?: string; body?: string | null; labels?: { name: string }[]; createdAt?: string; updatedAt?: string }> {
+    number(issue, "an issue number");
+    return ghJson<{ number: number; title: string; state?: string; body?: string | null; labels?: { name: string }[]; createdAt?: string; updatedAt?: string }>(["issue", "view", String(issue), "--repo", this.repo, "--json", "number,title,state,body,labels"], undefined, timeoutMs);
+  }
+  /** Replaces the text of one comment; the comment id is digits only, the text goes through stdin. */
+  async editCommentText(commentId: string, body: string, timeoutMs?: number): Promise<void> {
+    if (typeof commentId !== "string" || !/^\d{1,20}$/.test(commentId)) throw new TypeError("not a GitHub comment id");
+    await gh(["api", `repos/${this.repo}/issues/comments/${commentId}`, "-X", "PATCH", "--input", "-"], undefined, timeoutMs, JSON.stringify({ body }));
   }
   async stateAndLabels(issue: number, timeoutMs?: number): Promise<{ state: string; labels: { name: string }[] }> {
     number(issue, "an issue number");
@@ -314,6 +330,12 @@ export class GitHubStore implements StoryStore {
   async stepLastCi(branch: string, timeoutMs = 30_000): Promise<string> {
     const out = await gh(["api", `repos/${this.repo}/actions/runs?branch=${encodeURIComponent(branch)}&status=completed&per_page=100`], undefined, timeoutMs);
     return `${JSON.stringify(lastCiOf(JSON.parse(out)))}\n`;
+  }
+  async stepCiRun(runId: number, timeoutMs = 30_000): Promise<number> {
+    return ghInherit(["run", "view", String(number(runId, "a run number")), "--repo", this.repo, "--json", "workflowName,headSha,headBranch,url", "--jq", CI_RUN_TEXT], undefined, timeoutMs);
+  }
+  async stepCiFailedLog(runId: number, timeoutMs = 120_000): Promise<number> {
+    return ghInherit(["run", "view", String(number(runId, "a run number")), "--repo", this.repo, "--log-failed"], undefined, timeoutMs);
   }
   async stepChecks(branch: string): Promise<number> {
     return ghInherit(["pr", "checks", branchRef(branch), "--repo", this.repo, "--watch", "--fail-fast", "--interval", "20"]);
@@ -483,8 +505,9 @@ export class GitHubStore implements StoryStore {
     await gh(["api", "-X", "POST", `repos/${this.repo}/statuses/${sha}`, "--input", "-"], undefined, timeoutMs, payload);
   }
 
-  async probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
-    const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", "github.com"], "");
+  /** `host` is github.com unless the repository is on a GitHub Enterprise Server host (#1729). */
+  async probeAccess<R>(run: GhRunner<R>, host: string = "github.com"): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }> {
+    const probe = (path: string) => run(["api", `repos/${this.repo}/${path}`, "--hostname", host], "");
     const [stories, changes] = await Promise.allSettled([probe("issues?per_page=1"), probe("pulls?per_page=1&state=all")]);
     return { stories: stories!, changes: changes! };
   }

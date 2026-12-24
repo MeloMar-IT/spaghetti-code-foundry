@@ -194,6 +194,27 @@ Every shell step and every Claude or Codex step of a user's run starts under `/u
 - Before every Claude coder session the locked skills are checked again against the current `skills.tools` and the real step. A skill that needs a shell is not loaded into a step without one. A skill the policy no longer allows, or a locked version with `network` that the gate never saw, refuses the session (under `degrade` it is left out with its dependants). `allowed-tools` in a SKILL.md is never passed on. The step record has `skills.grant`.
 - The grant is an estimate from the mode, rule names and sandbox. It decides only which skills are loaded. The repository's `.claude/settings.json` can approve more tools than the record lists. Codex sessions and reviewer steps are not checked.
 
+## Connector credentials (#1741)
+
+**Protected by.**
+- The secret of an `http` connector is kept by the engine. It is read from the credential store (`src/connectors/credentials.ts`) under the Foundry's own owner, never a person's, and is not put into the agent's MCP config, arguments or environment.
+- The agent gets only `http://127.0.0.1:<port>/<run token>/<route>`. The broker (`src/connectors/broker.ts`) listens on 127.0.0.1 only, one per run, and closes at run end. The run token is 32 random bytes; the route id is 16 random bytes, one per session.
+- The broker adds `Authorization` to the request it passes on. Only the exact route is served, only POST, GET and DELETE, and only a short list of request headers reaches the connector. A `tools/call` outside the step's granted tools gets 403 and never reaches the connector.
+- Responses are redacted: the secret, the run token and the route id are replaced in what the agent receives. Response headers that echo a secret or token are dropped. Requests over 4 MiB get 413.
+- The secret and the tokens are hidden in logs, step records and API answers (`hideValueSource` in `src/credentials/redact.ts`), also after the secret is removed. The secret store is not read by a step's agent.
+- A missing entry stops the step with `[connector-credential]`, and an unreadable store with `[connector-credential-locked]`, before any agent starts. A Codex step with a credentialed connector is refused (`[connector-credential-codex]`), because Codex's MCP server address would be visible to other processes.
+- The sandboxes deny reads of the connectors folder (`<runDir>/connectors`) except the step's own folder. Without a sandbox, a credentialed connector cannot share a run with another open step (`[connector-isolation]`).
+
+**Limits.**
+- The agent holds the broker address and run token for the whole step. Anything that can reach 127.0.0.1 and read that token can use the connector's granted tools until the run ends. The secret itself is never exposed, but the granted tools are usable through the broker.
+- The run token is reused for every request of the run. It is not single-use.
+- Redaction of a streamed response is line-based. A secret split across two chunks of a long SSE stream is not hidden. This has not been tested with a real long stream.
+- Claude Code's OAuth discovery after a 401 has not been checked against the broker, which answers 404 to paths it does not serve.
+- A `stdio` connector with a `credential` is still refused (`[connector-stdio]`). The Foundry will not start its process with the secret until issue 4b is done.
+
+**Still open.**
+- No real connector has been run through the broker. The tests use a fake MCP server (`tests/fixtures/fake-mcp-server.ts`).
+
 ## Plugins from config
 
 **Trust.** A plugin is code that runs inside the server process with the server's rights, so the
@@ -215,6 +236,11 @@ it. The list is read once at start.
   change on disk. The check is at start only; a change takes effect at the next restart.
 - A plugin can read the server's environment and the data folder, which holds the stored
   credentials. Do not add a plugin you have not reviewed.
+- Declared `needs` (plugin API `0.8`, see [PLUGIN_API.md](PLUGIN_API.md#declared-needs)) limit only what the
+  Foundry hands out: the options it gets, the stored tokens `api.secret` reads, and the hosts a run container
+  may reach. A declared host is added to a run container's allow list only for a flow that names the plugin
+  in `plugins:`. This is not a sandbox: the plugin's code still runs in the server with full rights, so it
+  can read anything the server can read and call any host, whatever it declared.
 - A timed-out `import` or `register` cannot be cancelled; it keeps running until the process exits.
 - The check that the module is outside the runs folders compares real paths of the module file, not
   of its dependencies: a plugin may import code from anywhere.

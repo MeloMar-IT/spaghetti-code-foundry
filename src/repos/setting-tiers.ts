@@ -90,7 +90,7 @@ const tier1Vars: Record<string, [string, (v: unknown) => boolean]> = {
 for (const [name, [why, safe]] of Object.entries(tier1Vars)) rules[`vars.${name}`] = t1(why, safe);
 
 for (const name of [
-  "test_cmd", "quick_test_cmd", "static_check_cmd", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
+  "test_cmd", "quick_test_cmd", "static_check_cmd", "scan_cmds", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
 ]) rules[`vars.${name}`] = t3(COMMAND);
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
 for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate"]) rules[`vars.${name}`] = t3(GATE);
@@ -105,7 +105,7 @@ for (const name of [
   "close_when_merged", "revise_above_risk", "review_twice_above_risk", "reuse_test_results", "github_tests", "flow_check", "agent_quick_tests",
   "merge_batch_size", "test_sizes", "test_activity", "test_size_rules", "test_lanes", "quarantine_max", "test_rules",
   "propose_testing_doc", "branch_prefix", "timezone", "deps_labels", "deps_majors_go", "deps_ignore", "code_label", "ready_label",
-  "sonar_fix", "sonar_fix_size", "sonar_learn_size", "focus", "max_stories", "labels", "summary_issue",
+  "sonar_fix", "sonar_fix_size", "sonar_learn_size", "security_learn_stories", "focus", "max_stories", "labels", "summary_issue",
 ]) rules[`vars.${name}`] = t2(RUNS);
 
 export const SETTING_TIERS: Readonly<Record<string, TierRule>> = Object.freeze(rules);

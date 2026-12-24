@@ -9,6 +9,10 @@
 //   github-ci.mjs verdict <run-dir>  Run by the test step, which holds no sign-in. Reads the file for the commit that is checked out.
 //                                    Exit 0 passed on GitHub, 1 failed on GitHub (the report is on stdout), 2 no answer: run the tests here.
 //
+//   github-ci.mjs asked <run-dir>    Exit 0 when github-tests.json is for the commit that is checked out (any answer, also none).
+//                                    Used by a batch search (tools/develop-batch.mjs): GitHub answers are also kept per commit, in
+//                                    <run-dir>/github-answers/<sha>.json, so a commit that was answered is not sent again in the run.
+//
 // repo-access: remote for run (verdict only reads the file, so a test step needs no sign-in).
 // The engine runs `run` before a test step that has `github_tests: true` (see the engine's githubTestsBefore). The test step itself
 // runs the repository's own code and never gets the token; it reads only the file this tool wrote.
@@ -33,6 +37,8 @@ export const RESULT_FILE = "github-tests.json";
 export const BUDGET_SEC = 2900;
 export const CLEANUP_SEC = 300;
 export const BRANCHES_DIR = "github-ci-branches";
+/** The answers of GitHub, one file per commit (a batch search asks for several commits in one run). */
+export const ANSWERS_DIR = "github-answers";
 /** The longest a helper runs (the engine stops its step at GITHUB_HELPER_TIMEOUT_SEC). An older record cannot belong to a running helper, even when its process id is in use again. */
 export const HELPER_LIFE_SEC = 3500;
 const RECONCILE_SEC = 120;
@@ -239,10 +245,40 @@ function readResult(dir) {
   }
 }
 
+const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const isAnswer = (r) => r?.status === "passed" || r?.status === "failed";
+
+/**
+ * The answer GitHub gave for this commit earlier in this run (passed or failed), kept per commit: github-tests.json holds only the
+ * latest one. The file name is built from a checked commit id, and an entry counts only when its own sha is the same.
+ * Like github-tests.json it saves a test run; it is not a security boundary.
+ */
+export function readAnswer(dir, sha) {
+  if (typeof sha !== "string" || !COMMIT.test(sha)) return undefined;
+  try {
+    const r = JSON.parse(readFileSync(join(dir, ANSWERS_DIR, `${sha}.json`), "utf8"));
+    return r?.sha === sha && isAnswer(r) ? r : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The answer for the commit: the latest file when it is for that commit, else the kept one. */
+export function answerFor(dir, sha) {
+  const r = readResult(dir);
+  return r && r.sha === sha && isAnswer(r) ? r : readAnswer(dir, sha);
+}
+
 function writeResult(dir, result) {
   const file = join(dir, RESULT_FILE);
   writeFileSync(`${file}.tmp`, JSON.stringify(result));
   renameSync(`${file}.tmp`, file);
+  if (isAnswer(result) && COMMIT.test(String(result.sha))) {
+    const kept = join(dir, ANSWERS_DIR, `${result.sha}.json`);
+    mkdirSync(join(dir, ANSWERS_DIR), { recursive: true });
+    writeFileSync(`${kept}.tmp`, JSON.stringify(result));
+    renameSync(`${kept}.tmp`, kept);
+  }
 }
 
 const recordFile = (o, branch) => join(o.dir, BRANCHES_DIR, `${branch.replaceAll("/", "_")}.json`);
@@ -421,7 +457,15 @@ export async function runCommand(input, dir) {
   } catch {
     /* no commit: ask() says so */
   }
-  const known = readResult(dir);
+  let known = readResult(dir);
+  // The kept answer is for a commit the latest file has moved on from; a latest file for this very commit decides itself.
+  if (sha && !(known && known.sha === sha)) {
+    const kept = readAnswer(dir, sha);
+    if (kept && !asksItself(o)) {
+      writeResult(dir, kept);
+      known = kept;
+    }
+  }
   if (known && known.sha === sha && sha && known.status !== "none" && !asksItself(o)) {
     say(`the answer for ${sha.slice(0, 8)} is known: ${known.status}`);
     return known;
@@ -440,13 +484,14 @@ export async function runCommand(input, dir) {
 
 /** `verdict`: the exit code and the text for the test step. */
 export function verdictCommand(o, dir) {
-  const r = readResult(dir);
+  let r = readResult(dir);
   let head = "";
   try {
     head = call(o.run, "git", ["rev-parse", "HEAD"], o.env, o.cwd);
   } catch {
     /* no commit: no answer */
   }
+  if (head && (!r || r.sha !== head)) r = readAnswer(dir, head);
   if (!r || r.sha !== head || !head) return { code: 2, text: "" };
   if (r.status === "passed") return { code: 0, text: `github tests: passed on GitHub for ${head.slice(0, 8)} (${(r.runs ?? []).map((x) => `${x.name}: ${x.conclusion}`).join(", ")}) — not run here` };
   // Every kind of line break becomes "\n": the test step prefixes each line, and no part of the log may start a line of its own.
@@ -454,15 +499,33 @@ export function verdictCommand(o, dir) {
   return { code: 2, text: `github tests: no answer from GitHub (${r.reason ?? "unknown"}) — the tests run here` };
 }
 
+/** The commit that is checked out, or "". */
+function headOf(o) {
+  try {
+    return call(o.run, "git", ["rev-parse", "HEAD"], o.env, o.cwd);
+  } catch {
+    return "";
+  }
+}
+
+/** `asked`: true when github-tests.json is for the commit that is checked out, whatever the answer was (also "none"). */
+export function askedCommand(o, dir) {
+  const r = readResult(dir);
+  const head = headOf(o);
+  return Boolean(head && r && r.sha === head);
+}
+
 const isMain = process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const [mode, dir, flag] = process.argv.slice(2);
-  if (!["run", "verdict"].includes(mode) || !dir || !existsSync(dir)) {
-    console.error("usage: github-ci.mjs run|verdict <run-dir> [--handoff]");
+  if (!["run", "verdict", "asked"].includes(mode) || !dir || !existsSync(dir)) {
+    console.error("usage: github-ci.mjs run|verdict|asked <run-dir> [--handoff]");
     process.exit(2);
   }
   const o = { run: spawnSync, env: process.env, cwd: process.cwd(), now: Date.now, sleep: (ms) => new Promise((r) => setTimeout(r, ms)), handoff: flag === "--handoff" };
-  if (mode === "run") {
+  if (mode === "asked") {
+    process.exitCode = askedCommand(o, dir) ? 0 : 1;
+  } else if (mode === "run") {
     await runCommand(o, dir);
   } else {
     const v = verdictCommand(o, dir);
