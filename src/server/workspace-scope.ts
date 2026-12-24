@@ -77,7 +77,7 @@ export function briefInScope(user: Who, ws: Set_, b: RunBrief): boolean {
     (b.owner === user.id &&
       inWorkspaces(ws, b.workspace) &&
       runReaches(groupGrantsFor(user, ws), user.id, () => ({ name: b.githubRepo, id: b.repoId }), b.workspace) &&
-      platformAllows(user, targetOfRepo(b.owner, b.githubRepo, b.repoId), "read"))
+      (!platformAccessOn() || platformAllows(user, targetOfRepo(b.owner, b.githubRepo, b.repoId), "read")))
   );
 }
 
@@ -116,7 +116,7 @@ export function runInScope(ctx: ApiContext, user: Who, runId: string): boolean {
     ctx.scheduler.ownerOf(runId) === user.id &&
     inWorkspaces(ws, workspace) &&
     runReaches(groupGrantsFor(user, ws), user.id, () => ({ name: ctx.scheduler.repoOf(runId) }), workspace) &&
-    platformAllows(user, runTarget(ctx, runId), "read")
+    (!platformAccessOn() || platformAllows(user, runTarget(ctx, runId), "read")) // the target is looked up only when the setting is on
   );
 }
 
@@ -124,7 +124,9 @@ export function runInScope(ctx: ApiContext, user: Who, runId: string): boolean {
 export function scopedRepos<T extends { id?: string; workspace?: string }>(user: Who, repos: T[]): T[] {
   const ws = callerWorkspaces(user);
   const grants = groupGrantsOf(user);
-  return ws === undefined ? repos : repos.filter((r) => inWorkspaces(ws, r.workspace) && reachesRepo(grants, r) && platformAllows(user, targetOfRecord(r.id), "read"));
+  if (ws === undefined) return repos;
+  const platform = platformAccessOn();
+  return repos.filter((r) => inWorkspaces(ws, r.workspace) && reachesRepo(grants, r) && (!platform || platformAllows(user, targetOfRecord(r.id), "read")));
 }
 
 const repoInScope = (user: Who, rec: RepoRecord | undefined): RepoRecord | undefined =>
