@@ -109,6 +109,7 @@ describe("before the commit: code changed after the approval (fix_fixed_tests)",
       // the review of the recheck finds a problem once
       stub("risky_check", CHECK_OK),
       stub("reliability_review", `if [ ! -f "{{run.dir}}/reviewed" ]; then echo 1 > "{{run.dir}}/reviewed"; ${MEDIUM}; else ${APPROVE}; fi`),
+      keep("reliability_question"),
       keep("risky_collect"),
       keep("risky_round"),
       stub("address_reliability", 'echo "addressed" > src/work.ts; echo addressed'),
@@ -117,7 +118,7 @@ describe("before the commit: code changed after the approval (fix_fixed_tests)",
     expect(s.status).toBe("succeeded");
     expect(ids(s)).toEqual([
       "start", "risky_approve", "docs", "final_guard", "commit",
-      "risky_check", "reliability_review", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "risky_approve",
+      "risky_check", "reliability_review", "reliability_question", "risky_round", "address_reliability", "run_tests_3", "risky_check", "reliability_review", "risky_approve",
       "final_guard", "commit", "done",
     ]);
     expect(st.git("show", "HEAD:src/work.ts")).toBe("addressed");

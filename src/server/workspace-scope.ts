@@ -1,12 +1,14 @@
 import { findOwnedProject, findOwnedRepo, getRepo, type RepoRecord } from "../auth/repos.js";
-import { getUser, type User } from "../auth/users.js";
+import { getUser, type Grant, type User } from "../auth/users.js";
 import type { RunBrief } from "../engine/state.js";
 import type { Session } from "../refinement/store.js";
 import { getSession } from "../refinement/store.js";
 import { DEFAULT_WORKSPACE, knownWorkspace, workspacesOf } from "../workspaces/index.js";
 import { validWorkspaceId } from "../workspaces/list.js";
 import { HttpError } from "./http.js";
-import type { RuleScope } from "./permissions.js";
+import { isLocalRepoName } from "../auth/local-name.js";
+import { NO_ACCESS, platformAccessOn, platformAllows, platformRefusal, type Need, type PlatformTarget } from "./platform-access.js";
+import type { Rule, RuleScope } from "./permissions.js";
 import type { ApiContext } from "./server.js";
 
 /**
@@ -29,6 +31,8 @@ export function userWorkspaces(userId: string): ReadonlySet<string> {
     return new Set();
   }
   if (u?.source === "provider") {
+    // access from identity provider groups (#1705): exactly the workspaces the groups give; none means none
+    if (u.groupAccess) return new Set(u.groupAccess.workspaces.filter((w) => knownWorkspace(w)));
     const ws = u.workspace ?? DEFAULT_WORKSPACE;
     return new Set([knownWorkspace(ws) ? ws : DEFAULT_WORKSPACE]);
   }
@@ -38,6 +42,28 @@ export function userWorkspaces(userId: string): ReadonlySet<string> {
 /** undefined for an admin (no check). */
 export const callerWorkspaces = (user: Who): Set_ => (user.role === "admin" ? undefined : userWorkspaces(user.id));
 
+/**
+ * The grants of an account whose access comes from identity provider groups (#1705); undefined for any other account (no check).
+ * An account that cannot be read gets no grants, so nothing is in its scope.
+ */
+function groupGrantsOf(user: Who): Grant[] | undefined {
+  if (user.role === "admin") return undefined;
+  let u: User | undefined;
+  try {
+    u = getUser(user.id);
+  } catch {
+    return [];
+  }
+  return u?.groupAccess ? (u.grants ?? []) : undefined;
+}
+
+/** True when a grant of the group-managed account reaches the repository: its workspace grant, or its own repository grant. */
+function reachesRepo(grants: readonly Grant[] | undefined, rec: { id?: string; workspace?: string }): boolean {
+  if (grants === undefined) return true;
+  const ws = validWorkspaceId(rec.workspace) ? rec.workspace : DEFAULT_WORKSPACE;
+  return grants.some((g) => ("repo" in g ? rec.id !== undefined && g.repo === rec.id : g.workspace === ws));
+}
+
 /** True when the value is in the set. No set means no check. A missing or invalid value reads as "default". */
 export function inWorkspaces(ws: Set_, value: unknown): boolean {
   if (ws === undefined) return true;
@@ -46,44 +72,103 @@ export function inWorkspaces(ws: Set_, value: unknown): boolean {
 
 /** A run brief the caller may see: an admin all; a user their own runs that are in their workspaces. */
 export function briefInScope(user: Who, ws: Set_, b: RunBrief): boolean {
-  return user.role === "admin" || (b.owner === user.id && inWorkspaces(ws, b.workspace));
+  return (
+    user.role === "admin" ||
+    (b.owner === user.id &&
+      inWorkspaces(ws, b.workspace) &&
+      runReaches(groupGrantsFor(user, ws), user.id, () => ({ name: b.githubRepo, id: b.repoId }), b.workspace) &&
+      (!platformAccessOn() || platformAllows(user, targetOfRepo(b.owner, b.githubRepo, b.repoId), "read")))
+  );
 }
 
-/** The "is it mine" check for a run: an admin all; a user the runs they started that are in their workspaces. */
+// The grants of one caller, read once for the workspace set that callerWorkspaces() made for the call (a list filter asks per item).
+const grantsOfScope = new WeakMap<ReadonlySet<string>, Grant[] | undefined>();
+function groupGrantsFor(user: Who, ws: Set_): Grant[] | undefined {
+  if (ws === undefined) return undefined;
+  if (!grantsOfScope.has(ws)) grantsOfScope.set(ws, groupGrantsOf(user));
+  return grantsOfScope.get(ws);
+}
+
+/**
+ * True when a group-managed account (#1705) may reach a run: through a grant on the run's own repository, or, for a run with no
+ * repository record of the account, a workspace grant. Any other account is not checked here. A lookup that fails does not reach.
+ */
+function runReaches(grants: readonly Grant[] | undefined, userId: string, find: () => { name?: string; id?: string }, workspace: unknown): boolean {
+  if (grants === undefined) return true;
+  let rec: RepoRecord | undefined;
+  try {
+    const { name, id } = find();
+    rec = id !== undefined ? getRepo(id) : name !== undefined ? findOwnedRepo(userId, name) : undefined;
+  } catch {
+    return false;
+  }
+  if (rec && rec.owner === userId) return reachesRepo(grants, rec);
+  const ws = validWorkspaceId(workspace) ? workspace : DEFAULT_WORKSPACE;
+  return grants.some((g) => !("repo" in g) && g.workspace === ws);
+}
+
+/** The "is it mine" check for a run: an admin all; a user the runs they started that are in their workspaces (and, for a group-managed account, that its grants reach). */
 export function runInScope(ctx: ApiContext, user: Who, runId: string): boolean {
   if (user.role === "admin") return true;
-  return ctx.scheduler.ownerOf(runId) === user.id && inWorkspaces(userWorkspaces(user.id), ctx.scheduler.workspaceOf(runId));
+  const ws = userWorkspaces(user.id);
+  const workspace = ctx.scheduler.workspaceOf(runId);
+  return (
+    ctx.scheduler.ownerOf(runId) === user.id &&
+    inWorkspaces(ws, workspace) &&
+    runReaches(groupGrantsFor(user, ws), user.id, () => ({ name: ctx.scheduler.repoOf(runId) }), workspace) &&
+    (!platformAccessOn() || platformAllows(user, runTarget(ctx, runId), "read")) // the target is looked up only when the setting is on
+  );
 }
 
-/** The records in the caller's workspaces (all for an admin). */
-export function scopedRepos<T extends { workspace?: string }>(user: Who, repos: T[]): T[] {
+/** The records in the caller's workspaces (all for an admin); for a group-managed account only those its grants reach (#1705). */
+export function scopedRepos<T extends { id?: string; workspace?: string }>(user: Who, repos: T[]): T[] {
   const ws = callerWorkspaces(user);
-  return ws === undefined ? repos : repos.filter((r) => inWorkspaces(ws, r.workspace));
+  const grants = groupGrantsOf(user);
+  if (ws === undefined) return repos;
+  const platform = platformAccessOn();
+  return repos.filter((r) => inWorkspaces(ws, r.workspace) && reachesRepo(grants, r) && (!platform || platformAllows(user, targetOfRecord(r.id), "read")));
 }
 
 const repoInScope = (user: Who, rec: RepoRecord | undefined): RepoRecord | undefined =>
-  rec && inWorkspaces(callerWorkspaces(user), rec.workspace) ? rec : undefined;
+  rec && inWorkspaces(callerWorkspaces(user), rec.workspace) && reachesRepo(groupGrantsOf(user), rec) ? rec : undefined;
 
-/** findOwnedRepo, but only when the record is in the caller's workspaces. */
-export function findScopedRepo(user: Who, name: string): RepoRecord | undefined {
-  return repoInScope(user, findOwnedRepo(user.id, name));
+/** The record only when the caller's GitHub access (platform access, #1711) reaches `need`. "unchecked" skips that check. */
+const withPlatform = (user: Who, rec: RepoRecord | undefined, need: Need | "unchecked"): RepoRecord | undefined =>
+  rec && (need === "unchecked" || platformAllows(user, { rec }, need)) ? rec : undefined;
+
+/** findOwnedRepo, but only when the record is in the caller's workspaces and the GitHub login may `need` it (default: write). */
+export function findScopedRepo(user: Who, name: string, need: Need | "unchecked" = "write"): RepoRecord | undefined {
+  return withPlatform(user, repoInScope(user, findOwnedRepo(user.id, name)), need);
 }
 
-/** findOwnedProject, but only when the record is in the caller's workspaces. */
-export function findScopedProject(user: Who, name: string): RepoRecord | undefined {
-  return repoInScope(user, findOwnedProject(user.id, name));
+/** findOwnedProject, but only when the record is in the caller's workspaces and the GitHub login may `need` it (default: write). */
+export function findScopedProject(user: Who, name: string, need: Need | "unchecked" = "write"): RepoRecord | undefined {
+  return withPlatform(user, repoInScope(user, findOwnedProject(user.id, name)), need);
 }
 
-/** True when the session's repository is in the caller's workspaces. A session whose repository record is gone stays visible. */
+/**
+ * True when the session's repository is in the caller's workspaces. A session whose repository record is gone stays visible,
+ * except for a group-managed account (#1705), which sees nothing it cannot place and nothing its grants do not reach.
+ */
 export function sessionInScope(user: Who, s: Pick<Session, "owner" | "repo">): boolean {
   if (user.role === "admin") return true;
+  const ws = callerWorkspaces(user);
+  const grants = groupGrantsFor(user, ws);
   let rec: RepoRecord | undefined;
   try {
     rec = findOwnedProject(s.owner, s.repo);
   } catch {
-    rec = undefined;
+    return grants === undefined; // a group-managed account (#1705) cannot see what it cannot place
   }
-  return rec === undefined || inWorkspaces(callerWorkspaces(user), rec.workspace);
+  if (rec === undefined) return grants === undefined; // the record is gone: kept visible for other accounts, never for a group-managed one
+  return inWorkspaces(ws, rec.workspace) && reachesRepo(grants, rec);
+}
+
+/** True when the repository record is in the caller's workspaces and, for a group-managed account (#1705), reached by a grant. */
+export function repoReachable(user: Who, rec: { id?: string; workspace?: string }): boolean {
+  if (user.role === "admin") return true;
+  const ws = callerWorkspaces(user);
+  return inWorkspaces(ws, rec.workspace) && reachesRepo(groupGrantsFor(user, ws), rec);
 }
 
 /**
@@ -99,7 +184,7 @@ export function checkScope(ctx: ApiContext, user: User, scope: RuleScope, seg: s
       return;
     case "repo": {
       const rec = getRepo(seg[1] ?? "");
-      if (rec && rec.owner === user.id && !inWorkspaces(ws, rec.workspace)) throw new HttpError(404, "no such repository");
+      if (rec && rec.owner === user.id && (!inWorkspaces(ws, rec.workspace) || !reachesRepo(groupGrantsOf(user), rec))) throw new HttpError(404, "no such repository");
       return;
     }
     case "repo-name": {
@@ -109,7 +194,7 @@ export function checkScope(ctx: ApiContext, user: User, scope: RuleScope, seg: s
       } catch {
         return; // a bad name: the handler validates it
       }
-      if (rec && !inWorkspaces(ws, rec.workspace)) throw new HttpError(404, "no such repository");
+      if (rec && (!inWorkspaces(ws, rec.workspace) || !reachesRepo(groupGrantsOf(user), rec))) throw new HttpError(404, "no such repository");
       return;
     }
     case "session": {
@@ -124,4 +209,116 @@ export function checkScope(ctx: ApiContext, user: User, scope: RuleScope, seg: s
     default:
       return;
   }
+}
+
+// ---- platform access (#1711) -------------------------------------------------------------------------
+
+/** Calls that clean up after the access is gone: they are never refused for it. */
+export const EXEMPT: ReadonlySet<string> = new Set(["DELETE repos/:id", "DELETE repos/:owner/:name", "PUT repos/:id/auth", "POST runs/:id/cancel", "POST refinement/:id/drop"]);
+
+/** The target of a failed lookup: it fails closed (no access). */
+const UNKNOWN: PlatformTarget = { name: "unknown/unknown" };
+
+/** The record of a repository given by id or by name (of one owner), or its name when there is no record. */
+function targetOfRepo(owner: string | undefined, name: string | undefined, id?: string): PlatformTarget | undefined {
+  try {
+    const rec = id !== undefined ? getRepo(id) : name !== undefined && owner !== undefined ? findOwnedProject(owner, name) : undefined;
+    if (rec) return { rec };
+    return name !== undefined ? { name } : undefined;
+  } catch {
+    return UNKNOWN;
+  }
+}
+
+function targetOfRecord(id: string | undefined): PlatformTarget | undefined {
+  if (id === undefined) return undefined;
+  try {
+    const rec = getRepo(id);
+    return rec ? { rec } : undefined;
+  } catch {
+    return UNKNOWN;
+  }
+}
+
+/** The repository of a run. A run with no known repository is not checked. */
+function runTarget(ctx: ApiContext, runId: string): PlatformTarget | undefined {
+  try {
+    return targetOfRepo(ctx.scheduler.ownerOf(runId), ctx.scheduler.repoOf(runId));
+  } catch {
+    return UNKNOWN;
+  }
+}
+
+/** The repository of a refinement session; one whose record is gone gives its name. */
+const sessionTarget = (s: Pick<Session, "owner" | "repo">): PlatformTarget | undefined => targetOfRepo(s.owner, s.repo);
+
+/**
+ * The repository a call is about, found from the path for every caller (owned or not: the handler still answers 404 for an object
+ * that is not the caller's, and the platform check fails closed on top). Undefined for a call that names none.
+ */
+export function platformTargetOf(ctx: ApiContext, who: Who, rule: Pick<Rule, "path">, seg: string[]): PlatformTarget | undefined {
+  const parts = rule.path.split("/");
+  const [first, second] = parts;
+  if (first === "repos" && second === ":owner" && parts[2] === ":name") {
+    try {
+      const rec = findOwnedRepo(who.id, `${seg[1]}/${seg[2]}`);
+      return rec ? { rec } : undefined;
+    } catch {
+      return undefined; // a bad name: the handler validates it
+    }
+  }
+  if (first === "repos" && second === ":id") return targetOfRecord(seg[1]);
+  if (first === "admin" && second === "repos" && parts[2] === ":id") return targetOfRecord(seg[2]);
+  if (first === "runs" && second === ":id") return runTarget(ctx, seg[1] ?? "");
+  if ((first === "refinement" || first === "changes") && second === ":id") {
+    try {
+      const s = getSession(seg[1] ?? "");
+      return s ? sessionTarget(s) : undefined;
+    } catch {
+      return UNKNOWN;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The platform check of a rule (called by authorize()): 403 when the caller's GitHub login has no access to the repository the call
+ * is about, or only read access for a call that changes something. Admins, the clean-up calls and calls that name no repository pass.
+ */
+export function checkPlatformScope(ctx: ApiContext, user: Who, rule: Rule, seg: string[]): void {
+  if (!platformAccessOn() || user.role === "admin" || EXEMPT.has(`${rule.method} ${rule.path}`)) return;
+  let target: PlatformTarget | undefined;
+  try {
+    target = platformTargetOf(ctx, user, rule, seg);
+  } catch {
+    throw new HttpError(403, NO_ACCESS);
+  }
+  const refusal = platformRefusal(user, target, rule.method === "GET" ? "read" : "write");
+  if (refusal !== undefined) throw new HttpError(403, refusal);
+}
+
+/**
+ * The repository an open stream is about (for its ticks), or undefined when no check applies: a clean-up call, or a call that names
+ * no repository. An admin gets a target too: the role is looked at again on every tick, as it can be taken away while the stream
+ * is open. It does not depend on the setting: the ticks check that.
+ */
+export function platformWatchTarget(ctx: ApiContext, who: Who, rule: Pick<Rule, "method" | "path">, seg: string[]): PlatformTarget | undefined {
+  if (EXEMPT.has(`${rule.method} ${rule.path}`)) return undefined;
+  try {
+    return platformTargetOf(ctx, who, rule, seg);
+  } catch {
+    return UNKNOWN;
+  }
+}
+
+/** The refusal for a refinement session or change request (read access), or undefined. For list filters. */
+export function sessionPlatformRefusal(who: Who, s: Pick<Session, "owner" | "repo">): string | undefined {
+  if (!platformAccessOn()) return undefined;
+  return platformRefusal(who, sessionTarget(s), "read");
+}
+
+/** True when a queued job's repository may be seen (read access). A job with no repository is not checked. */
+export function jobInScope(who: Who, githubRepo?: string): boolean {
+  if (githubRepo === undefined || !platformAccessOn() || isLocalRepoName(githubRepo)) return true;
+  return platformAllows(who, targetOfRepo(who.id, githubRepo), "read");
 }

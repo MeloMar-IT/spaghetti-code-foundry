@@ -13,17 +13,27 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
+  "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
+  "environments-config": ["audit.jsonl"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   // A file where the campaigns folder belongs, to make the store fail.
   "campaigns-store": ["campaigns"],
   "campaigns-api": ["campaigns"],
+  // a folder in the place of the audit log, so the accept line of a stop or take-back cannot be written (#1766)
+  "campaigns-control": ["audit.jsonl"],
   "keychain-doctor": ["credentials.json"],
   "mail-intents": ["audit.jsonl"],
+  // a folder in the place of the audit log, and of the temporary file of second-factors.json, to make a write fail (#1704)
+  "second-factors": ["audit.jsonl", "second-factors.json.tmp"],
+  "second-factor-sign-in": ["second-factors.json.tmp"],
   // The real files moved aside while a folder takes their place.
   "mail-audit-trail": ["audit.jsonl", "mail-intents.json", "audit.jsonl.aside", "mail-intents.json.aside"],
   "metrics-sharing-api": ["audit.jsonl"],
-  monitor: ["monitor-repair-state.json"],
+  // a folder in the place of the audit log, to make its write fail (#1805)
+  "product-fault-hotfix": ["audit.jsonl"],
+  monitor:["monitor-repair-state.json"],
   "monitor-cli": ["step-stats.1.jsonl"],
   "notices-api": ["notices.json"],
   "run-gate": ["issue-states"],
@@ -78,7 +88,7 @@ const scratch: Record<string, string[]> = {
   "starter-create": ["inside"],
   "watcher-move": ["cfg"],
   "workspace-sandbox-run": ["repo", "users-copy.json"],
-  workspaces: ["repo", "queue-frozen.json", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "repo-of"],
+  workspaces: ["repo", "queue-frozen.json", "queue-frozen.json.story-start", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "queue-of.json.story-start", "repo-of"],
   // FACTORY_HOME is also the fake home folder of a test here.
   "home-process": [".claude-factory"],
   // The route test puts an unknown file in its data folder on purpose, to see it listed.

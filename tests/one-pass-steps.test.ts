@@ -140,10 +140,10 @@ describe("risky_collect", () => {
   const approved = "[medium] [changed] src/a.ts:3 a retry has no limit\nVERDICT: APPROVE";
   const blocked = "[high] [changed] src/a.ts:3 a hang\nVERDICT: CHANGES";
 
-  it("a recheck: a blocked or unclear review goes to risky_round, an approval to risky_approve", async () => {
+  it("a recheck: a blocked or unclear review goes to reliability_question (then risky_round), an approval to risky_approve", async () => {
     writeFileSync(join(home, "risky-return"), "final_guard\n");
-    expect((await run("risky_collect", [...checked, ["reliability_review", blocked]])).next).toBe("risky_round");
-    expect((await run("risky_collect", [...checked, ["reliability_review", "no verdict"]])).next).toBe("risky_round");
+    expect((await run("risky_collect", [...checked, ["reliability_review", blocked]])).next).toBe("reliability_question");
+    expect((await run("risky_collect", [...checked, ["reliability_review", "no verdict"]])).next).toBe("reliability_question");
     expect((await run("risky_collect", [...checked, ["reliability_review", approved]])).next).toBe("risky_approve");
   });
 
@@ -262,7 +262,7 @@ describe("the wiring of the generated flow", () => {
     expect(prompt).toContain("{{steps.findings_list.output}}");
     expect(prompt).toContain("DISAGREE F<n>");
     expect(edges(flow, "findings_list").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "fix_findings"]);
-    expect(ids(flow).filter((id) => /^(fix_|address_)/.test(id) && id !== "fix_findings" && !["fix_guard", "fix_chain", "address_reliability", "fix_tests_3", "fix_fixed_tests", "fix_develop", "fix_back"].includes(id))).toEqual([]);
+    expect(ids(flow).filter((id) => /^(fix_|address_)/.test(id) && id !== "fix_findings" && !["fix_guard", "fix_chain", "address_reliability", "fix_tests_3", "fix_fixed_tests", "fix_develop", "fix_back", "fix_scan_gate"].includes(id))).toEqual([]);
   });
 
   it("nothing in the confirm pass leads back to a fix step", () => {

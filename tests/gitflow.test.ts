@@ -29,7 +29,7 @@ beforeAll(() => {
 const TODAY_IDS = [
   "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
   "implement", "guard", "run_tests", "test_budget_1", "review_1", "security_gate", "security_settle", "risky_check", "risky_approve", "findings_list", "docs", "final_guard", "commit", "push_feature",
-  "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "risky_gate_develop", "push_develop", "report",
+  "merge_scan_gate", "pretest_merge", "pretest_tests", "merge_develop", "merged_scan_gate", "test_develop", "risky_gate_develop", "push_develop", "report",
 ];
 
 // test-budget: this file runs the whole story and release pipeline end to end with the fake gh and claude (about 9 s per run,
@@ -102,6 +102,21 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     expect(result.split("\n")[2]).toMatch(/^🤖 \*\*Spaghetti Code Foundry\*\* implemented this on `feature\/5-add-a-feature` and merged it into `develop` /);
     expect(closing(result)).toEqual(["_It goes to `main` with the daily release pull request._", `<!-- claude-factory run=${run.runId} -->`]);
     expect(log).toMatch(/gh issue edit 5 .*--add-label Factory_done/);
+  });
+
+  it("a security gate blocks a story that adds a finding, and develop is not changed (#1720)", async () => {
+    issues(5);
+    await watcher({ merge_gate_cmds: `FAKE_SARIF_MARKER="implemented #5" node ${resolve("tests/fixtures/fake-sarif-scanner.mjs")}` }).tick();
+    await settle();
+    const run = runOf("5")!;
+    expect(run.status).toBe("failed");
+    const ids = run.history.map((h) => h.id);
+    expect(ids.at(-1)).toBe("merge_scan_gate");
+    expect(ids).not.toContain("merge_develop");
+    const said = run.history.find((h) => h.id === "merge_scan_gate")!.output;
+    expect(said).toContain("fixture/unsafe-eval");
+    expect(said).toContain("feature.txt:1");
+    expect(gh.remoteGit("log", "--format=%s", "develop")).not.toContain("Merge #5");
   });
 
   it("codes two issues in parallel on different areas and merges both into develop, resolving conflicts", async () => {

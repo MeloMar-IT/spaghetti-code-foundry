@@ -84,6 +84,13 @@ function showTestTimes(d: unknown): string {
   return blocks([head, obj(x.problem).reason, rows.length > 0 && table(rows, [{ key: "file", max: 100 }, ...cols("tests", "time", "result")])]);
 }
 
+function showRunEnvironments(d: unknown): string {
+  const x = obj(d);
+  const rows = list(x.environments).map((e) => ({ environment: e.name, deployed: e.deployed === true ? "yes" : e.deployed === false ? "not yet" : "unknown", reason: e.reason }));
+  const head = typeof x.commit === "string" ? `commit ${x.commit}` : "this run pushed no commit to develop or main";
+  return blocks([head, x.error, rows.length > 0 ? table(rows, [...cols("environment", "deployed"), { key: "reason", max: 100 }]) : "no environments to compare with"]);
+}
+
 function showTranscript(d: unknown): string {
   const x = obj(d);
   const lines = list(x.events).map((e) => {
@@ -211,6 +218,7 @@ export const WORK: Cmd[] = [
   { area: "runs", action: "evidence", method: "GET", path: "runs/:id/evidence", args: ["id"], show: showEvidence, help: "the evidence of a run: whether it still verifies, and the files it names with their hashes" },
   { area: "runs", action: "context", method: "GET", path: "runs/:id/context", args: ["id"], show: showContext, help: "the context sources of a run, and the ones left out with what to do about each" },
   { area: "runs", action: "test-times", method: "GET", path: "runs/:id/test-times", args: ["id"], show: showTestTimes, help: "the slowest test files of the run's last test step, with the suite total" },
+  { area: "runs", action: "environments", method: "GET", path: "runs/:id/environments", args: ["id"], show: showRunEnvironments, help: "whether the run's change is deployed to each environment of its repository" },
   { area: "runs", action: "issue-limit", method: "GET", path: "runs/:id/issue-limit", args: ["id"], help: "the spending limit of the run's issue: what it, its split parts and retries cost, and the limit in effect (admin only)",
     show: (d) => fields(obj(d), ["issue", "root", "spentUsd", "defaultUsd", "overrideUsd", "limitUsd", "enforced"]) },
   { area: "runs", action: "set-issue-limit", method: "PUT", path: "runs/:id/issue-limit", args: ["id"], help: "raise, set or clear (--limit null) the spending limit of the run's issue and its split parts (admin only)",

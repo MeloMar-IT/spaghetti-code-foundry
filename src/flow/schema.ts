@@ -3,6 +3,8 @@ import { FLOW_SKILL_MODES, SkillIdSchema, STEP_SKILL_MODES, STEP_SKILL_ROLES } f
 import { RESOLVE_RANGE } from "../skills/resolve-rules.js";
 import { placeholders, varEnvName } from "../engine/template.js";
 import { REPO_OPERATIONS, type RepoOperation } from "../engine/repo-request.js";
+import { ConnectorIdListSchema } from "../workspaces/list.js";
+import { FLOW_PLUGIN_NAME } from "../plugins/rules.js";
 
 /** Reserved transition targets. Anything else must be a step id. */
 /** next: following step · end: succeed · fail: fail · stop: halt as "stopped" (needs a human). */
@@ -213,6 +215,10 @@ export const ClaudeStepSchema = z
       .min(1)
       .refine((a) => new Set(a).size === a.length, "must not list an operation twice")
       .optional(),
+    /** Only a shell step can sign (#1819): a claude step never gets the signing key. */
+    sign: z.never({ error: "sign is only for a shell step; a claude step never gets the signing key" }).optional(),
+    /** Approved MCP connectors (#1739) this step may use. Granted only when the workspace or the watcher of the run also allows them. */
+    connectors: ConnectorIdListSchema.optional(),
   })
   .strict();
 
@@ -230,6 +236,8 @@ export const ShellStepSchema = z
     sandbox: z.boolean().optional(),
     /** The step talks to the repository's host (gh, git clone/fetch/pull/push/ls-remote). Only these steps will get the repository's credential. */
     repo_access: z.boolean().optional(),
+    /** The step's commits and tags are signed with the repository's key when signing is on (#1819). Not with sandbox, not in parallel. */
+    sign: z.boolean().optional(),
     /** A test step: before it runs (with "unless_quick": only when no quick test command is set), the engine has the committed code tested by the repository's GitHub Actions (a trusted helper holds the sign-in, not this step) and the step reads the answer. */
     github_tests: z.union([z.boolean(), z.literal("unless_quick")]).optional(),
   })
@@ -367,6 +375,9 @@ export function checkStepRefs(steps: AnyStep[], known: Set<string>, addIssue: (p
     if (s.type === "shell" && s.repo_access && s.sandbox) {
       addIssue(["steps", i, "repo_access"], "a step with repo_access cannot also have sandbox: true");
     }
+    if (s.type === "shell" && s.sign && s.sandbox) {
+      addIssue(["steps", i, "sign"], "a step with sign cannot also have sandbox: true; the signing key never goes into a Docker container");
+    }
     if (s.type === "claude" && s.repo_ops && s.skill_role === "reviewer") addIssue(["steps", i, "repo_ops"], "a reviewer step cannot have repo_ops");
     if (s.type === "claude" && s.resume) {
       const t = byId.get(s.resume);
@@ -380,6 +391,7 @@ export function checkStepRefs(steps: AnyStep[], known: Set<string>, addIssue: (p
         else if (ref === s.id) addIssue(["steps", i, "steps", j], `a parallel step cannot run itself`);
         else if (t.type === "claude" && t.repo_ops) addIssue(["steps", i, "steps", j], `"${ref}" has repo_ops, so it cannot be listed in a parallel step`);
         else if (t.type === "shell" && t.repo_access) addIssue(["steps", i, "steps", j], `"${ref}" has repo_access, so it cannot be listed in a parallel step`);
+        else if (t.type === "shell" && t.sign) addIssue(["steps", i, "steps", j], `"${ref}" has sign, so it cannot be listed in a parallel step`);
       });
     }
   });
@@ -404,6 +416,11 @@ export const FlowSchema = z
     sandbox: SandboxSchema.default({}),
     /** How the flow gets its skills. Absent: planned. */
     skills: FlowSkillsSchema.optional(),
+    /**
+     * Plugins this flow needs, by the name `scf plugins` shows. A run container's proxy lets through the hosts those loaded plugins
+     * declared in `needs.hosts`, and no others. Sub-flows are not read. Absent: no plugin host is added.
+     */
+    plugins: z.array(z.string().regex(FLOW_PLUGIN_NAME, "a plugin name as scf plugins shows it")).max(20).optional(),
     vars: varsRecord.default({}),
     /** Optional description of the variables for forms; runs are not checked against it. */
     var_info: z.record(z.string(), VarInfoSchema).optional(),

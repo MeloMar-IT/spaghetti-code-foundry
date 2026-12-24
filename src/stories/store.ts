@@ -12,6 +12,16 @@ export interface ChangeRef { number: number; url: string; headRefName: string; s
 export interface MergedChange { number?: unknown; title?: unknown; url?: unknown; mergedAt?: unknown; baseRefName?: unknown; body?: unknown }
 /** A line comment of a review. */
 export interface ReviewComment { body: string; created_at: string; user?: { login: string }; path?: string; line?: number | null; original_line?: number | null }
+/** A pull request as the pr-review flow reads it. `headRefOid` is the commit the review is for. */
+export interface ChangeForReview { number: number; state: string; title: string; body: string; baseRefName: string; headRefOid: string }
+/** A review of a pull request: its text, the commit it was made for and its author. */
+export interface ChangeReview { body: string; commitId: string; login: string }
+/** One review to post: a line comment is on a line of the new file (`RIGHT`). */
+export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
+/** A commit status to set (the merge check of the pr-review flow). */
+export interface CommitStatusToSet { state: "pending" | "success" | "failure" | "error"; context: string; description: string; targetUrl?: string }
+/** What the pr-fix flow reads of a pull request. `fork`: its head is in another repository. */
+export interface ChangeForFix { number: number; state: string; headRefName: string; headRefOid: string; baseRefName: string; fork: boolean; title: string }
 /** A pull request by number, or its https address. */
 export type ChangeId = number | string;
 
@@ -149,6 +159,24 @@ export interface StoryStore {
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
+  /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. GitHub only. */
+  openChangesForReview?(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** Prints workflow, commit, branch and address of one CI run, as gh does (live gh: its output and exit status). GitHub only. */
+  stepCiRun?(runId: number, timeoutMs?: number): Promise<number>;
+  /** Prints the log of the failed jobs of one CI run, as `gh run view --log-failed` (live gh). GitHub only. */
+  stepCiFailedLog?(runId: number, timeoutMs?: number): Promise<number>;
+  /** The review comments of the repository created since `since` (ISO time), newest first, up to `pages` pages of 100; entries unchecked. GitHub only (the /fix command). */
+  recentReviewComments?(o: { since: string; pages: number }, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** The review comments of one pull request (replies included), up to `pages` pages of 100; entries unchecked. `more`: the bound stopped the reading. GitHub only. */
+  changeReviewComments?(pr: number, pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** One review comment of the repository, as the REST API gives it (unchecked). GitHub only. */
+  reviewComment?(id: number, timeoutMs?: number): Promise<unknown>;
+  /** One review of a pull request by its id. GitHub only. */
+  changeReviewById?(pr: number, reviewId: number, timeoutMs?: number): Promise<{ body: string; login: string }>;
+  /** Replies in the thread of a review comment. Never retried: a lost answer may still have posted it. GitHub only. */
+  replyToReviewComment?(pr: number, commentId: number, body: string, timeoutMs?: number): Promise<{ id: number; url: string }>;
+  /** The fields the pr-fix flow needs of a pull request. GitHub only. */
+  changeForFix?(pr: number, timeoutMs?: number): Promise<ChangeForFix>;
   /** The login the store acts as (`gh api user`). */
   stepLogin?(timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
@@ -176,10 +204,18 @@ export interface StoryStore {
   reviewComments(pr: number, timeoutMs?: number): Promise<ReviewComment[]>;
   openChanges(limit: number, timeoutMs?: number): Promise<OpenChange[]>;
   changeActivity(pr: number, timeoutMs?: number): Promise<ChangeActivity>;
+  // review of a pull request (the pr-review flow)
+  changeForReview(pr: number, timeoutMs?: number): Promise<ChangeForReview>;
+  /** Every review of the pull request (all pages). */
+  changeReviews(pr: number, timeoutMs?: number): Promise<ChangeReview[]>;
+  /** Posts one review (event COMMENT). Never retried: a lost answer may still have posted it. */
+  postReview(pr: number, review: ReviewToPost, timeoutMs?: number): Promise<{ id: number; url: string }>;
+  /** Sets a commit status. GitHub only. */
+  setCommitStatus?(sha: string, status: CommitStatusToSet, timeoutMs?: number): Promise<void>;
   // synchronous part
   sync(run: GhCall): SyncStories;
   /** Reads one page of the stories and of the pull requests with the caller's runner; one failing does not stop the other. */
-  probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
+  probeAccess<R>(run: GhRunner<R>, host?: string): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
   // code platform: commits, CI, releases (the platform's text, unchanged; the caller parses it)
   branchHead(branch: string, timeoutMs?: number): Promise<string>;
   fileAt(path: string, commit: string, timeoutMs?: number): Promise<string>;

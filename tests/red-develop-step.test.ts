@@ -5,7 +5,8 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { summaryTestKeys } from "../src/monitor/develop-red-tests.js";
+import { firstOwnFix, summaryTestKeys } from "../src/monitor/develop-red-tests.js";
+import type { RunSummary } from "../src/engine/state.js";
 
 // The shell steps of the red-merge loop (red_develop, red_back) and area-lock, run for real against a local bare remote:
 // no server, no agent. The step harness runs the generated flow's own steps.
@@ -184,6 +185,25 @@ describe("red_develop", () => {
     const halfway = junit.output.slice(0, junit.output.indexOf("|   - tests/c.test.ts.second case"));
     expect(halfway).toContain("|   - tests/c.test.ts.first case");
     expect(summaryTestKeys(halfway)).toBeUndefined();
+  });
+
+  it("the monitor leaves out a red the story's own first fix still answers, and counts the next ones", async () => {
+    const NOW = Date.now();
+    const answered = (output: string) => {
+      // a minimal run record: only what firstOwnFix reads
+      const run = { status: "running", flowDef: flow, history: [{ id: "test_develop", ok: false }, { id: "red_develop", output }] } as unknown as RunSummary;
+      return firstOwnFix(run, 0, NOW - 60_000, NOW);
+    };
+    expect(answered((await red(UNFINISHED)).output)).toBe(false);
+    merge(2);
+    expect(answered((await red(FINISHED)).output)).toBe(true);
+    merge(3);
+    expect(answered((await red(FINISHED)).output)).toBe(false); // fix attempt 2 of 2
+    merge(4);
+    expect(answered((await red(FINISHED)).output)).toBe(false); // stopped
+    expect(answered("| a test line\u2028fix attempt 1 of 2, on x\n")).toBe(false);
+    expect(answered("| a test line\u2029fix attempt 1 of 2, on x\n")).toBe(false);
+    expect(answered("fix attempt 1 of 2, on x\n")).toBe(true);
   });
 
   it("red_back prints the failing tests but no route marker of a test log", async () => {

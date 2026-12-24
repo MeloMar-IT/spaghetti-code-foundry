@@ -12,7 +12,7 @@ import { listBlocks } from "../src/flow/blocks.js";
 import { claudeBin, fakeGithub, flowPath } from "./helpers/fake-github.js";
 import { remoteTools, runsTestsOrBuild, scanRepoAccess, scanSteps, usesRepo } from "./helpers/repo-access-scan.js";
 
-const TOOLS = ["contracts-nightly", "create-split", "daily-branch", "decide-questions.mjs", "deps-weekly", "develop-batch.mjs", "git-retry", "github-ci.mjs", "local-branch", "post-questions", "quiet-wait.mjs", "release-upload", "repo-mirror", "repo-mirror-names.mjs", "repo-review", "secret-scan", "sonar-fix", "split-family", "story", "waits-for"];
+const TOOLS = ["contracts-nightly", "create-split", "daily-branch", "decide-questions.mjs", "deps-weekly", "develop-batch.mjs", "git-retry", "github-ci.mjs", "local-branch", "post-questions", "pr-fix", "pr-review", "quiet-wait.mjs", "release-upload", "repo-mirror", "repo-mirror-names.mjs", "repo-review", "secret-scan", "sonar-fix", "split-family", "story", "waits-for"];
 
 describe("repo-access scan helpers", () => {
   it("usesRepo sees gh, the remote and the remote tools", () => {
@@ -75,6 +75,26 @@ describe("the scan catches", () => {
     ]);
     for (const sub of ["baseline", "audit", "check", "plan"]) {
       expect(scan([{ id: "a", type: "shell", run: `node "$FACTORY_TOOLS/repo-review" ${sub} x` }]), sub).toEqual([]);
+    }
+  });
+  it("pr-review is remote only for its info and post subcommands", () => {
+    for (const sub of ["info", "post"]) {
+      expect(scan([{ id: "a", type: "shell", run: `node "$FACTORY_TOOLS/pr-review" ${sub} "{{run.dir}}"` }]), sub).toEqual([
+        { where: "f/a", problem: "calls gh or the remote without repo_access" },
+      ]);
+    }
+    for (const sub of ["validate", "ref", "diff", "check"]) {
+      expect(scan([{ id: "a", type: "shell", run: `node "$FACTORY_TOOLS/pr-review" ${sub} x` }]), sub).toEqual([]);
+    }
+  });
+  it("pr-fix is remote only for its info and reply subcommands", () => {
+    for (const sub of ["info", "reply"]) {
+      expect(scan([{ id: "a", type: "shell", run: `node "$FACTORY_TOOLS/pr-fix" ${sub} "{{run.dir}}"` }]), sub).toEqual([
+        { where: "f/a", problem: "calls gh or the remote without repo_access" },
+      ]);
+    }
+    for (const sub of ["validate", "ref"]) {
+      expect(scan([{ id: "a", type: "shell", run: `node "$FACTORY_TOOLS/pr-fix" ${sub} x` }]), sub).toEqual([]);
     }
   });
   it("deps-weekly is remote only for its actions and file subcommands", () => {

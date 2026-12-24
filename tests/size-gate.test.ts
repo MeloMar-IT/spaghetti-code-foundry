@@ -38,6 +38,7 @@ const exec = async (stepId: string, o: Given) => {
   vi.unstubAllEnvs(); // no setting of an earlier call
   for (const [k, v] of Object.entries({ FAKE_GH_LOG: log, ...o.gh })) vi.stubEnv(k, v);
   const r = await runShellStepAlone({
+    env: { FACTORY_GH_RETRY_MS: "0" }, // a failed permission read is tried once more, at once
     flow: flow(), stepId, workspace: home, runDir: home, runId: "r-1", fakeTools: join(home, "bin"), outputs: o.outputs,
     vars: { max_files: "15", max_code_lines: "800", issue: "5", github_repo: "acme/app", ...o.vars },
   });

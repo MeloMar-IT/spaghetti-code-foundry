@@ -204,6 +204,9 @@ for (const line of prompt.split("\n")) {
   if (sh) shown.push(`hash of ${sh[1]}: ${process.env[sh[1]] === undefined ? "(unset)" : createHash("sha256").update(process.env[sh[1]]).digest("hex")}`);
   if (line === "SHOWALLENV") shown.push(`env: ${Object.keys(process.env).sort().join(" ")}`);
   if (line === "SHOWCODEXHOME") codexHomeLine = showCodexHome();
+  // "ENV_DUMP <path>": writes the whole environment to <path> (JSON), to prove what the agent was given.
+  const envDump = line.match(/^ENV_DUMP (.+)$/);
+  if (envDump) writeFileSync(envDump[1], JSON.stringify(process.env));
   const rf = line.match(/^CODEX_REFRESH (.*)$/);
   if (rf) writeFileSync(`${process.env.CODEX_HOME}/auth.json`, rf[1]);
   if (line === "SHOWGHDIR") {
@@ -220,6 +223,11 @@ const refusedLine = prompt.split("\n").find((l) => /^REFUSED (a push|a pull requ
 if (refusedLine) {
   const what = refusedLine.slice("REFUSED ".length);
   emit({ type: "item.completed", item: { id: `item_${n++}`, type: "command_execution", command: "story pr-open", aggregated_output: `story: autonomy guarded-write does not allow ${what}; next step: promote the repository or flow\n`, exit_code: 1, status: "completed" } });
+}
+// FAIL_TURN: the turn fails with a message of its own, as the CLI reports an execution error (a crash, not a limit).
+if (prompt.includes("FAIL_TURN")) {
+  emit({ type: "turn.failed", error: { message: "the fake Codex turn failed mid-work" } });
+  process.exit(1);
 }
 if (prompt.includes("VERDICT: APPROVE")) answer = process.env.FAKE_CODEX_VERDICT ?? "Fine.\nVERDICT: APPROVE";
 // The reliability review of the story flows (a prompt with "Reliability review. Another AI implemented"): FAKE_CODEX_RELIABILITY is the answer

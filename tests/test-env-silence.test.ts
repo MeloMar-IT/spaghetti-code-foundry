@@ -5,6 +5,8 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 // @ts-expect-error a tool without types
 import { ignoreClosedPipe, watchParent } from "../tools/test-silence.mjs";
+import { stoppedTestRun } from "../src/monitor/slo-input.js";
+import { readTestRuns } from "../src/steps/slot-waits.js";
 import { Watched } from "./helpers/stray-procs.js";
 import { stubbornShell } from "./helpers/stray-tag.js";
 
@@ -111,6 +113,29 @@ describe.concurrent("test-env silence", () => {
     expect(lastLine(r.out)).toBe("done");
     expect(runs(c)).toBe(2);
     expect(readFileSync(activity, "utf8").trim().split("\n")).toHaveLength(1);
+  });
+
+  it("records a stopped attempt in the test-runs record, so a noisy failed rerun still shows it (#1858)", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const waits = join(c.tmp, "waits");
+    mkdirSync(waits);
+    // the first attempt hangs; the rerun prints more than the 150 lines a flow keeps and fails
+    const r = await toFile(c, 'if [ ! -f again ]; then touch again; echo start; sleep 60; fi; i=0; while [ $i -lt 200 ]; do echo "line $i"; i=$((i+1)); done; exit 1', { FACTORY_TEST_SLOT_WAIT_DIR: waits });
+    expect(r.status).toBe(1);
+    const kept = r.out.trimEnd().split("\n").slice(-150).join("\n");
+    expect(kept).not.toContain("run once more"); // the marker line is cut, as in the flow's `tail -150`
+    expect(readTestRuns(waits)?.stopped).toBe(1);
+    expect(stoppedTestRun({ exitCode: 1, output: kept, testRuns: readTestRuns(waits) })).toBe(true);
+  });
+
+  it("does not rerun when the stop cannot be recorded, and ends with exit 124 (#1858)", async ({ onTestFinished }) => {
+    const c = setup(onTestFinished);
+    const waits = join(c.tmp, "waits");
+    mkdirSync(join(waits, "test-runs"), { recursive: true }); // a folder where the record file belongs: no line can be added
+    const r = await toFile(c, "echo x >> runs; sleep 60", { FACTORY_TEST_SLOT_WAIT_DIR: waits });
+    expect(r.status).toBe(124);
+    expect(lastLine(r.out)).toContain("could not be recorded");
+    expect(runs(c)).toBe(1);
   });
 
   it("fails after a second hang, with a last line that says so", async ({ onTestFinished }) => {

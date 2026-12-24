@@ -12,7 +12,9 @@ import { NO_COMMIT_IDENTITY, TOKEN_REFUSED_RUN } from "../src/engine/guards.js";
 import type { Engine, Scope } from "../src/engine/execute.js";
 import { baselineEntry, RunPolicy } from "../src/engine/policy-hooks.js";
 import { FactsSchema } from "../src/policy/schema.js";
-import { APP_PERMISSIONS, brokerRequest, containerRepoToken, NO_CONTAINER_TOKEN, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
+import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform } from "../src/code-platforms/contract.js";
+import { missingPlatformText } from "../src/code-platforms/project.js";
+import { APP_PERMISSIONS, brokerRequest, containerRepoToken, MERGE_PLATFORM_ONLY, NO_CONTAINER_TOKEN, PLATFORM_MAY_EXIST, PLATFORM_NEEDS_MACHINE, PLATFORM_URL_REFUSED, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
 import { otherRepository, REPO_OPERATIONS, RepoRequestSchema, tailBytes, unsafeGitSettings, validBranchName } from "../src/engine/repo-request.js";
 import { BASELINE_PACK, BASELINE_POLICY_ID, NO_BASELINE_CONTROLS } from "../src/policy/baseline.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
@@ -129,7 +131,7 @@ function rig(over: { owner?: string; config?: object; vars?: Record<string, stri
   const ac = new AbortController();
   const evidence = runRecorder({ runDir, runId: id, vars });
   const engine = {
-    summary: { owner: over.owner ?? admin.id, workdir, runDir, vars },
+    summary: { owner: over.owner ?? admin.id, workdir, runDir, vars, runId: id },
     config: ConfigSchema.parse({ protected_branches: [], bot: { name: "Bot", email: "bot@example.com", gh_token_env: "BROKER_BOT_TOKEN" }, ...over.config }),
     baseEnv: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/hooks" },
     signal: ac.signal,
@@ -151,6 +153,19 @@ const repoEvents = (r: Rig) => r.events().filter((e) => e.type === "repo.operati
 const tokenRepo = (owner: { id: string }) => addRepo(owner.id, { url: "acme/app", method: "github-token", token: TOKEN });
 
 describe("the request", () => {
+  it("accepts a merge, a pull request with no body or a long one, and refuses an empty or too long body (#1876)", () => {
+    const pr = { op: "pull-request", head: "feat/x", base: "main", title: "T" };
+    expect(RepoRequestSchema.safeParse({ op: "merge", head: "feat/x" }).success).toBe(true);
+    expect(RepoRequestSchema.safeParse({ op: "merge", head: "feat/x", base: "main" }).success).toBe(false);
+    expect(RepoRequestSchema.safeParse({ op: "merge", head: "-bad" }).success).toBe(false);
+    expect(RepoRequestSchema.safeParse(pr).success).toBe(true);
+    expect(RepoRequestSchema.safeParse({ ...pr, body: "x".repeat(60000) }).success).toBe(true);
+    expect(RepoRequestSchema.safeParse({ ...pr, body: "x".repeat(60001) }).success).toBe(false);
+    expect(RepoRequestSchema.safeParse({ ...pr, body: "" }).success).toBe(false);
+    // merge is not an operation of an agent step's repo_ops
+    expect((REPO_OPERATIONS as readonly string[]).includes("merge")).toBe(false);
+  });
+
   it("accepts a valid request of every operation and refuses a field it does not know", () => {
     const valid = [
       { op: "clone" },
@@ -1045,5 +1060,265 @@ describe("a run container and a private repository (#1508)", () => {
     await denied(); // the server's access
     tokenRepo(admin);
     await denied(); // a personal token
+  });
+});
+
+describe("a plugin code platform (#1875)", () => {
+  const URL_OK = "https://git.example.invalid/acme/app/-/merge_requests/7";
+  const PR = { op: "pull-request", head: "feat/x", base: "main", title: "T", body: "B", draft: true } as const;
+  const onPlatform = { code_platform: { repositories: { "acme/app": "fakeplat" } } };
+  // the plugin signs in with the server's own credential: its grant must allow a machine sign-in
+  const prGrant = (over: Partial<RepoGrant> = {}) => grant({ credential: "machine", ...over }, "github");
+  type Open = (c: unknown, s: AbortSignal) => unknown;
+  const supply = (open: Open): { calls: { change: unknown; signal: AbortSignal }[] } => {
+    const calls: { change: unknown; signal: AbortSignal }[] = [];
+    const noop = () => undefined;
+    const read = readCodePlatform({
+      name: "fakeplat",
+      openChange: (c: unknown, s: AbortSignal) => {
+        calls.push({ change: c, signal: s });
+        return open(c, s);
+      },
+      updateChange: noop,
+      mergeChange: noop,
+      checks: noop,
+      reviews: noop,
+      comment: noop,
+    });
+    if (!("platform" in read)) throw new Error(read.problem);
+    expect(supplyCodePlatform({ owner: "test", plugin: "fake", platform: read.platform, report: () => undefined })).toBe("ok");
+    return { calls };
+  };
+  const hangs: Open = (_c, s) => new Promise((_resolve, reject) => s.addEventListener("abort", () => reject(new Error("aborted"))));
+  afterEach(() => disposeCodePlatforms("test"));
+
+  it("opens the pull request through the platform with no gh call and no token", async () => {
+    tokenRepo(admin);
+    const p = supply(() => ({ id: 7, url: URL_OK }));
+    const f = fakeExec();
+    const r = rig({ exec: f.exec, config: onPlatform });
+    const res = await brokerRequest(r.ctx, PR, prGrant({ timeoutMs: 5000 }));
+    expect(res).toMatchObject({ outcome: "done", pullRequest: { repository: "acme/app", number: 7, url: URL_OK } });
+    expect(p.calls).toHaveLength(1);
+    expect(p.calls[0]!.change).toEqual({ repo: "acme/app", head: "feat/x", base: "main", title: "T", body: "B", draft: true });
+    expect(f.calls.some((c) => c.cmd === "gh")).toBe(false);
+    expect(app.tokens).toHaveLength(0);
+    expect(repoEvents(r)[0]).toMatchObject({ operation: "pull-request", outcome: "done", credential: "machine", pullRequest: { number: 7 } });
+  });
+
+  it("refuses a grant whose ceiling is below a machine sign-in, and never calls the plugin", async () => {
+    const p = supply(() => ({ id: 7, url: URL_OK }));
+    for (const credential of ["none", "repository"] as const) {
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      const res = await brokerRequest(r.ctx, PR, prGrant({ credential }));
+      expect(res, credential).toMatchObject({ outcome: "refused", refusal: "no-credential", output: PLATFORM_NEEDS_MACHINE });
+    }
+    expect(p.calls).toHaveLength(0);
+  });
+
+  it("asks the repository.access policy with the machine credential", async () => {
+    supply(() => ({ id: 7, url: URL_OK }));
+    const at = vi.fn(() => ({ decisions: [], denied: undefined }));
+    const policy = { at } as unknown as RunPolicy;
+    const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform, policy }).ctx, PR, prGrant());
+    expect(res.outcome).toBe("done");
+    expect(at).toHaveBeenCalledWith("repository.access", expect.objectContaining({ credential: "machine", repository: "acme/app" }), expect.anything());
+  });
+
+  it("still refuses a deploy key and does not call the plugin", async () => {
+    addRepo(admin.id, { url: "git@github.com:acme/app.git", method: "ssh-deploy-key", key: "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n" } as never);
+    const p = supply(() => ({ id: 7, url: URL_OK }));
+    const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, PR, prGrant());
+    expect(res).toMatchObject({ outcome: "refused", refusal: "deploy-key" });
+    expect(p.calls).toHaveLength(0);
+  });
+
+  it("calls the plugin once when it throws, and shows none of its words", async () => {
+    const p = supply(() => {
+      throw new Error("detail of the plugin");
+    });
+    const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, PR, prGrant());
+    expect(res.outcome).toBe("failed");
+    expect(res.output).toContain(PLATFORM_MAY_EXIST);
+    expect(res.output).not.toContain("detail of the plugin");
+    expect(p.calls).toHaveLength(1);
+  });
+
+  it("stops at the timeout of the grant and says the pull request may exist", async () => {
+    const p = supply(hangs);
+    const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, PR, prGrant({ timeoutMs: 30 }));
+    expect(res.outcome).toBe("failed");
+    expect(res.output).toContain(PLATFORM_MAY_EXIST);
+    expect(p.calls).toHaveLength(1);
+    expect(p.calls[0]!.signal.aborted).toBe(true);
+  });
+
+  it("does not show an address with user information", async () => {
+    supply(() => ({ id: 7, url: "https://user:pass@git.example.invalid/acme/app/-/merge_requests/7" }));
+    const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, PR, prGrant());
+    expect(res.outcome).toBe("failed");
+    expect(res.output).toContain(PLATFORM_URL_REFUSED);
+    expect(res.output).not.toContain("pass@");
+    expect(res.pullRequest).toBeUndefined();
+  });
+
+  it("removes the query and the fragment of the address", async () => {
+    supply(() => ({ id: 7, url: `${URL_OK}?q=1#frag` }));
+    const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, PR, prGrant());
+    expect(res.output).toBe(URL_OK);
+    expect(res.pullRequest?.url).toBe(URL_OK);
+  });
+
+  it("makes no call when the run is cancelled before, and aborts the plugin's signal when cancelled during", async () => {
+    const p = supply(hangs);
+    const before = rig({ exec: fakeExec().exec, config: onPlatform });
+    before.abort();
+    expect((await brokerRequest(before.ctx, PR, prGrant())).outcome).toBe("failed");
+    expect(p.calls).toHaveLength(0);
+    const during = rig({ exec: fakeExec().exec, config: onPlatform });
+    const pending = brokerRequest(during.ctx, PR, prGrant());
+    await vi.waitFor(() => expect(p.calls).toHaveLength(1));
+    during.abort();
+    expect((await pending).outcome).toBe("failed");
+    expect(p.calls[0]!.signal.aborted).toBe(true);
+  });
+
+  it("refuses a user who may not use the repository, and never calls the plugin", async () => {
+    const p = supply(() => ({ id: 7, url: URL_OK }));
+    const res = await brokerRequest(rig({ owner: user.id, exec: fakeExec().exec, config: onPlatform }).ctx, PR, prGrant());
+    expect(res).toMatchObject({ outcome: "refused", refusal: "no-credential" });
+    expect(p.calls).toHaveLength(0);
+  });
+
+  it("settles a cancel at once when the plugin never answers, and reports no success for a late answer", async () => {
+    const p = supply(() => new Promise(() => undefined));
+    const during = rig({ exec: fakeExec().exec, config: onPlatform });
+    const pending = brokerRequest(during.ctx, PR, prGrant());
+    await vi.waitFor(() => expect(p.calls).toHaveLength(1));
+    during.abort();
+    const res = await pending;
+    expect(res.outcome).toBe("failed");
+    expect(res.output).toContain(PLATFORM_MAY_EXIST);
+  });
+
+  it("does not report done for a plugin that answers after the run was cancelled", async () => {
+    let answer!: (v: unknown) => void;
+    const p = supply(() => new Promise((r) => (answer = r)));
+    const during = rig({ exec: fakeExec().exec, config: onPlatform });
+    const pending = brokerRequest(during.ctx, PR, prGrant());
+    await vi.waitFor(() => expect(p.calls).toHaveLength(1));
+    during.abort();
+    answer({ id: 7, url: URL_OK });
+    const res = await pending;
+    expect(res.outcome).toBe("failed");
+    expect(res.pullRequest).toBeUndefined();
+  });
+
+  it("fails for an unknown platform with the no-fallback text and runs no gh", async () => {
+    tokenRepo(admin);
+    const f = fakeExec();
+    const res = await brokerRequest(rig({ exec: f.exec, config: { code_platform: { repositories: { "acme/app": "nowhere" } } } }).ctx, PR, prGrant());
+    expect(res.outcome).toBe("failed");
+    expect(res.output).toContain(missingPlatformText("nowhere"));
+    expect(f.calls.some((c) => c.cmd === "gh")).toBe(false);
+  });
+
+  it("keeps the order: an unknown platform with a grant that does not allow the operation is not-in-profile", async () => {
+    const r = rig({ exec: fakeExec().exec, config: { code_platform: { repositories: { "acme/app": "nowhere" } } } });
+    const res = await brokerRequest(r.ctx, PR, prGrant({ operations: [] }));
+    expect(res).toMatchObject({ outcome: "refused", refusal: "not-in-profile" });
+  });
+
+  it("leaves a push alone", async () => {
+    tokenRepo(admin);
+    supply(() => ({ id: 7, url: URL_OK }));
+    const f = fakeExec();
+    const res = await brokerRequest(rig({ exec: f.exec, config: onPlatform }).ctx, { op: "push", branch: "feat/x" }, grant());
+    expect(res.outcome).toBe("done");
+    expect(f.ops().some((c) => c.cmd === "git" && c.args[0] === "push")).toBe(true);
+  });
+
+  describe("a merge (#1876)", () => {
+    const MERGE = { op: "merge", head: "feat/x" } as const;
+    const mergeGrant = (over: Partial<RepoGrant> = {}) => prGrant({ operations: ["pull-request.write", "pull-request.merge"] as never, ...over });
+    const supplyMerge = (merge: (id: number) => unknown = () => ({ merged: true, sha: "a".repeat(40) })) => {
+      const merges: number[] = [];
+      const noop = () => undefined;
+      const read = readCodePlatform({ name: "fakeplat", openChange: () => ({ id: 7, url: URL_OK }), updateChange: noop, mergeChange: (_r: string, id: number) => (merges.push(id), merge(id)), checks: noop, reviews: noop, comment: noop });
+      if (!("platform" in read)) throw new Error(read.problem);
+      expect(supplyCodePlatform({ owner: "test", plugin: "fake", platform: read.platform, report: () => undefined })).toBe("ok");
+      return merges;
+    };
+    const pr = (r: Rig) => brokerRequest(r.ctx, { ...PR, draft: undefined }, mergeGrant());
+
+    it("merges the pull request the run opened, as one merge event with the machine credential", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      expect((await pr(r)).outcome).toBe("done");
+      const res = await brokerRequest(r.ctx, MERGE, mergeGrant());
+      expect(res).toMatchObject({ outcome: "done", output: `merged pull request 7 as ${"a".repeat(40)}` });
+      expect(merges).toEqual([7]);
+      expect(repoEvents(r).map((e) => [e.operation, e.outcome, e.credential, e.branch])).toEqual([["pull-request", "done", "machine", "feat/x"], ["merge", "done", "machine", "feat/x"]]);
+    });
+
+    it("refuses a merge on a GitHub repository, and never calls gh", async () => {
+      const f = fakeExec();
+      const res = await brokerRequest(rig({ exec: f.exec }).ctx, MERGE, mergeGrant());
+      expect(res).toMatchObject({ outcome: "failed", output: MERGE_PLATFORM_ONLY });
+      expect(f.calls.some((c) => c.cmd === "gh")).toBe(false);
+    });
+
+    it("refuses a merge when the grant does not allow it, and when the autonomy level is below delivery", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      expect(await brokerRequest(r.ctx, MERGE, prGrant())).toMatchObject({ outcome: "refused", refusal: "not-in-profile" });
+      r.engine.summary.autonomy = { level: "guarded-write", flow: "guarded-write" };
+      expect(await brokerRequest(r.ctx, MERGE, mergeGrant())).toMatchObject({ outcome: "refused", refusal: "policy" });
+      expect(merges).toEqual([]);
+    });
+
+    it("refuses a grant whose credential ceiling is below machine", async () => {
+      const merges = supplyMerge();
+      const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, MERGE, mergeGrant({ credential: "repository" }));
+      expect(res).toMatchObject({ outcome: "refused", refusal: "no-credential", output: PLATFORM_NEEDS_MACHINE });
+      expect(merges).toEqual([]);
+    });
+
+    it("fails for a branch this run did not open, and records a failed merge event", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      const res = await brokerRequest(r.ctx, MERGE, mergeGrant());
+      expect(res).toMatchObject({ outcome: "failed", output: expect.stringContaining("did not open a pull request for feat/x") });
+      expect(merges).toEqual([]);
+      expect(repoEvents(r)[0]).toMatchObject({ operation: "merge", outcome: "failed" });
+    });
+
+    it("makes no call when the channel's signal is aborted, also during the git settings check", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      expect((await pr(r)).outcome).toBe("done");
+      const ac = new AbortController();
+      let aborted = false;
+      const exec: BrokerExec = async (_cmd, _args, o) => {
+        // the check of the workspace's git settings is stopped by the channel's signal
+        expect(o.signal).toBe(ac.signal);
+        ac.abort();
+        aborted = true;
+        return { exitCode: null, stdout: "", stderr: "", aborted: true };
+      };
+      const res = await brokerRequest({ ...r.ctx, exec, signal: ac.signal }, MERGE, mergeGrant());
+      expect(aborted).toBe(true);
+      expect(res.outcome).toBe("failed");
+      expect(res.output).toContain("cancelled");
+      expect(merges).toEqual([]);
+    });
+  });
+
+  it("uses gh for an explicit github", async () => {
+    tokenRepo(admin);
+    const f = fakeExec((c) => (c.cmd === "gh" ? { stdout: "https://github.com/acme/app/pull/12\n" } : undefined));
+    const res = await brokerRequest(rig({ exec: f.exec, config: { code_platform: { repositories: { "acme/app": "github" } } } }).ctx, PR, prGrant());
+    expect(f.calls.find((c) => c.cmd === "gh")!.args.slice(0, 3)).toEqual(["pr", "create", "--repo=acme/app"]);
+    expect(res.pullRequest?.number).toBe(12);
   });
 });

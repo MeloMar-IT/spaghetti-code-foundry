@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { CampaignInputError, checkRepoName, checkSearch, checkText, checkTitle, parseCampaignBody, repoNameOf, selectByNames, selectBySearch, type RepoLike } from "../src/campaigns/model.js";
+import { CampaignInputError, CampaignSchema, checkRepoName, checkSearch, checkText, checkTitle, dryRunTargets, parseCampaignBody, parseStartBody, repoNameOf, STATE_RE, selectByNames, selectBySearch, summaryOf, type RepoLike } from "../src/campaigns/model.js";
 
 const gh = (id: string, name: string): RepoLike => ({ id, url: `https://github.com/${name}`, method: "github-token" });
 const local = (id: string, folder: string): RepoLike => ({ id, url: `/work/${folder}`, method: "local" });
@@ -170,5 +170,63 @@ describe("parseCampaignBody", () => {
   });
   it("parses a title-only edit", () => {
     expect(parseCampaignBody({ title: "N" }, "edit")).toEqual({ title: "N" });
+  });
+});
+
+describe("parseStartBody", () => {
+  it("takes no body, or a dryRun from 1 to 5", () => {
+    expect(parseStartBody({})).toEqual({});
+    expect(parseStartBody({ dryRun: 1 })).toEqual({ dryRun: 1 });
+    expect(parseStartBody({ dryRun: 5 })).toEqual({ dryRun: 5 });
+  });
+  it("refuses 0, 6, a fraction, a string, null and an unknown field", () => {
+    for (const body of [{ dryRun: 0 }, { dryRun: 6 }, { dryRun: 1.5 }, { dryRun: "2" }, { dryRun: null }, { count: 2 }]) {
+      expect(thrown(() => parseStartBody(body))).toBeInstanceOf(CampaignInputError);
+    }
+    expect(messageOf(() => parseStartBody({ count: 2 }))).toMatch(/unknown field: count/);
+  });
+});
+
+describe("the stored campaign", () => {
+  const base = {
+    version: 1, id: "33333333-3333-4333-8333-333333333333", title: "T", text: "X", owner: "o", workspace: "default",
+    created: "2026-01-01T00:00:00.000Z", state: "draft", repos: [{ name: "a/b", repoId: "r1" }],
+  };
+  it("reads a file saved before a start, without the new fields", () => {
+    expect(CampaignSchema.safeParse(base).success).toBe(true);
+  });
+  it("reads a started campaign and its filed repositories", () => {
+    const started = { ...base, state: "dry_run", dryRun: 2, started: "2026-01-02T00:00:00.000Z", repos: [{ name: "a/b", repoId: "r1", filing: "filed", issue: 7, url: "https://github.com/a/b/issues/7" }] };
+    expect(CampaignSchema.safeParse(started).success).toBe(true);
+    expect(STATE_RE.test("dry_run")).toBe(true);
+  });
+  it("refuses a bad dryRun, filing or state", () => {
+    expect(CampaignSchema.safeParse({ ...base, dryRun: 6 }).success).toBe(false);
+    expect(CampaignSchema.safeParse({ ...base, repos: [{ name: "a/b", repoId: "r1", filing: "maybe" }] }).success).toBe(false);
+    expect(CampaignSchema.safeParse({ ...base, state: "Dry Run" }).success).toBe(false);
+  });
+  it("takes the first dryRun repositories as the targets", () => {
+    const c = CampaignSchema.parse({ ...base, dryRun: 2, repos: ["a", "b", "c"].map((n) => ({ name: `x/${n}`, repoId: n })) });
+    expect(dryRunTargets(c).map((r) => r.repoId)).toEqual(["a", "b"]);
+    expect(dryRunTargets({ ...c, dryRun: undefined })).toEqual([]);
+  });
+});
+
+describe("the note of a repository (#1765)", () => {
+  const base = { version: 1, id: "11111111-1111-4111-8111-111111111111", title: "t", text: "x", owner: "o", workspace: "default", created: "2026-01-01T00:00:00.000Z", state: "running" };
+  const withNote = (note: unknown) => ({ ...base, repos: [{ name: "a/b", repoId: "r1", note }] });
+  const at = "2026-01-02T00:00:00.000Z";
+  it("accepts a note, and a file without one", () => {
+    expect(CampaignSchema.safeParse(withNote({ text: "learned", at })).success).toBe(true);
+    expect(CampaignSchema.safeParse({ ...base, repos: [{ name: "a/b", repoId: "r1" }] }).success).toBe(true);
+  });
+  it("refuses an unknown key in a note and a text of 3,001 units", () => {
+    expect(CampaignSchema.safeParse(withNote({ text: "learned", at, extra: 1 })).success).toBe(false);
+    expect(CampaignSchema.safeParse(withNote({ text: "x".repeat(3001), at })).success).toBe(false);
+    expect(CampaignSchema.safeParse(withNote({ text: "x".repeat(3000), at })).success).toBe(true);
+  });
+  it("leaves the notes out of the summary", () => {
+    const c = CampaignSchema.parse(withNote({ text: "learned", at }));
+    expect(summaryOf(c).repos[0]).toEqual({ name: "a/b", repoId: "r1" });
   });
 });

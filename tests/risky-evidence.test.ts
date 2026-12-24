@@ -61,7 +61,7 @@ describe("risky check steps in a run", () => {
     const s = await run([["risky_check", `${copy()}; echo 'RISKY: ok'`], ["tests", copy()]]);
     expect(s.status).toBe("succeeded");
     expect(s.history[0]!.reliability).toMatchObject({ verdict: "ok", report: true, areas: [{ name: "core", paths: ["src/"] }] });
-    expect(ends(s.runDir)[0]).toMatchObject({ type: "step.completed", version: 13, reliability: s.history[0]!.reliability });
+    expect(ends(s.runDir)[0]).toMatchObject({ type: "step.completed", version: 15, reliability: s.history[0]!.reliability });
     for (const file of ["evidence.jsonl", "run.json"]) expect(readFileSync(join(s.runDir, file), "utf8")).not.toContain("SECRET");
     // another step id: no reliability, and its file is left alone
     expect(s.history[1]!.reliability).toBeUndefined();

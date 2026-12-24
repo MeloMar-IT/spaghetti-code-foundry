@@ -4,10 +4,14 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { askPluginChecks, hasPluginChecks, registerPluginCheck, resetPluginChecks, type PluginCheck, type PluginCheckInput } from "../src/plugins/checks.js";
 import { loadPlugins, type PluginApi } from "../src/plugins/load.js";
+import { resetPluginHosts } from "../src/plugins/needs.js";
 
 const temp = mkdtempSync(join(tmpdir(), "factory-plugin-checks-"));
 afterAll(() => rmSync(temp, { recursive: true, force: true }));
-afterEach(() => resetPluginChecks());
+afterEach(() => {
+  resetPluginChecks();
+  resetPluginHosts(); // these tests never dispose their registries, and every plugin here is p0.mjs
+});
 
 const input = (over: Partial<PluginCheckInput> = {}): PluginCheckInput => ({ point: "step.before", runId: "r1", flow: "f", workspace: "default", owner: "admin", step: "a", stepType: "agent", visit: 1, runCostUsd: 0, ...over });
 
