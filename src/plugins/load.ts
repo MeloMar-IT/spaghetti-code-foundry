@@ -68,8 +68,8 @@ export interface PluginApi {
   /**
    * Supplies a code platform (#1873): a named platform with six functions (openChange, updateChange, mergeChange, checks, reviews,
    * comment). Once per plugin, and only while register(api) runs; an invalid platform stops the start, and so does the name
-   * `github` (the built-in platform). A second plugin with the same name is reported in the problem list. No core path uses a plugin
-   * platform yet. Detect it with `typeof api.codePlatform === "function"`.
+   * `github` (the built-in platform). A second plugin with the same name is reported in the problem list. The repository broker opens
+   * pull requests through it for a repository whose `code_platform.repositories` entry names it (#1875). Detect it with `typeof api.codePlatform === "function"`.
    */
   readonly codePlatform: (platform: CodePlatform) => void;
   /**
