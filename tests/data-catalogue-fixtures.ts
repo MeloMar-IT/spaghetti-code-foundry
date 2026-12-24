@@ -29,7 +29,9 @@ const wrongKind: Record<string, string[]> = {
   // The real files moved aside while a folder takes their place.
   "mail-audit-trail": ["audit.jsonl", "mail-intents.json", "audit.jsonl.aside", "mail-intents.json.aside"],
   "metrics-sharing-api": ["audit.jsonl"],
-  monitor: ["monitor-repair-state.json"],
+  // a folder in the place of the audit log, to make its write fail (#1805)
+  "product-fault-hotfix": ["audit.jsonl"],
+  monitor:["monitor-repair-state.json"],
   "monitor-cli": ["step-stats.1.jsonl"],
   "notices-api": ["notices.json"],
   "run-gate": ["issue-states"],

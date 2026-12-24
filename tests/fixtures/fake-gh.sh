@@ -22,6 +22,8 @@ if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   if [ -z "${GH_CONFIG_DIR+x}" ]; then cfg=host; else cfg=$(ls -A "$GH_CONFIG_DIR" 2>/dev/null | wc -l | tr -d ' '); fi
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
 fi
+# $FAKE_GH_HOST_LOG=<file>: every call appends one line, tab separated: GH_HOST, SSL_CERT_FILE (each "-" when unset) and the arguments.
+if [ -n "$FAKE_GH_HOST_LOG" ]; then printf '%s\t%s\t%s\n' "${GH_HOST:--}" "${SSL_CERT_FILE:--}" "$*" >> "$FAKE_GH_HOST_LOG"; fi
 echo "gh $*" >> "$FAKE_GH_LOG"
 # $FAKE_GH_LOG.raw: the same lines written with printf, so the backslashes of an argument (a jq program) stay as they are.
 printf 'gh %s\n' "$*" >> "$FAKE_GH_LOG.raw"
@@ -679,7 +681,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
       *url*)
          # a skill branch is answered by its own name, in any state (those of $FAKE_GH_LOG.prs.json), with the words of the real gh when none
          case "$3" in
-           sonar-skill/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
+           sonar-skill/*|security-rules/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
            *) [ -f "$FAKE_GH_LOG.pr" ] && cat "$FAKE_GH_LOG.pr" || exit 1 ;;
          esac ;;
       *) exit 1 ;;

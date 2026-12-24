@@ -133,6 +133,8 @@ Usage:
   scf user break-glass <e-mail> on|off           Mark the emergency local admin
   scf user block <e-mail> [--stop-work] | unblock <e-mail>   Block or unblock an account
   scf user delete <e-mail>                       Delete an account and wipe its stored credentials
+  scf plugins install <module> [--yes]          Add a plugin to config.yaml (it runs with full rights: you are asked first)
+  scf plugins check [--json]                     Load the plugins without starting the server and report problems
   scf credential rotate-key | check              Re-encrypt stored credentials; check the secret store
   scf credential connector-set <name> | connector-list | connector-remove <name>   The secrets of approved connectors
   scf auth set-token | status | clear-token      Keep the Claude token in the secret store (set-token takes no option)
@@ -380,6 +382,7 @@ async function main(argv: string[]): Promise<number> {
       day: { type: "string" },
       since: { type: "string" },
       delete: { type: "boolean" },
+      yes: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -1005,6 +1008,16 @@ async function main(argv: string[]): Promise<number> {
       const { userCommand, terminalIo } = await import("./auth/cli.js");
       const { help: _h, ...given } = values;
       return userCommand({ positionals: positionals.slice(1), values: given }, terminalIo());
+    }
+
+    case "plugins": {
+      const { pluginsCommand } = await import("./plugins/cli.js");
+      const { terminalIo } = await import("./auth/cli.js");
+      return pluginsCommand(
+        positionals.slice(1),
+        { yes: values.yes, json: values.json, runsDir: resolve(values["runs-dir"] ?? join(factoryHome(), "runs")), repo },
+        terminalIo(),
+      );
     }
 
     case "auth": {

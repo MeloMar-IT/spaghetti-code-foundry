@@ -197,7 +197,7 @@ export interface StoryStore {
   // synchronous part
   sync(run: GhCall): SyncStories;
   /** Reads one page of the stories and of the pull requests with the caller's runner; one failing does not stop the other. */
-  probeAccess<R>(run: GhRunner<R>): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
+  probeAccess<R>(run: GhRunner<R>, host?: string): Promise<{ stories: PromiseSettledResult<R>; changes: PromiseSettledResult<R> }>;
   // code platform: commits, CI, releases (the platform's text, unchanged; the caller parses it)
   branchHead(branch: string, timeoutMs?: number): Promise<string>;
   fileAt(path: string, commit: string, timeoutMs?: number): Promise<string>;

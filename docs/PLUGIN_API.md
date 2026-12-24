@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.7`):
+The public names are (plugin API `0.8`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.7"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.8"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -62,7 +62,8 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 (see [Secrets](#secrets)) and the contract tests for work sources (see
 [Contract tests](#contract-tests)). Version `0.7` added `api.noticeChannel(channel)`
 (see [Notice channels](#notice-channels)) and the contract tests for the identity provider (see
-[Identity provider](#identity-provider)).
+[Identity provider](#identity-provider)). Version `0.8` added the `needs` export (see
+[Declared needs](#declared-needs)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -86,12 +87,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.7") throw new Error("needs plugin API 0.7");
+  if (api.version !== "0.8") throw new Error("needs plugin API 0.8");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.7"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.8"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -102,6 +103,14 @@ export function register(api) {
 - `api.identityProvider({ resolve })` supplies the identity provider: who signs in, with their role and workspace. See [Identity provider](#identity-provider).
 - `api.workSource(source)` supplies a named source of work items. See [Work sources](#work-sources).
 - `api.noticeChannel(channel)` supplies a channel that gets the notices, next to desktop and Slack. See [Notice channels](#notice-channels).
+- `export const needs = { settings, secrets, hosts }` (optional) declares what the plugin gets and what it may reach. The Foundry gives it only that. See [Declared needs](#declared-needs).
+- `export const apiVersion = "0.5"` (named, or on the default export) declares the plugin API version
+  the plugin needs, written `x.y`. Before `register` runs, the Foundry refuses a plugin whose major part
+  differs from its own, whose minor part is newer than its own, or whose minor part is older than
+  `PLUGIN_API_OLDEST` (`0.1`). The message names the plugin, the version it needs and the version the
+  Foundry has. A plugin without `apiVersion` loads as before.
+- `export const kind = "…"` (optional) labels the plugin: 1 to 40 lower-case letters, digits or dashes.
+  It is shown in the plugin list; a value that does not fit is refused.
 - A plugin fails the start when it cannot be found or imported, has no `register`, throws, or does
   not finish `register` within 30 seconds. The server then does not start at all.
 - Refused: a relative path, a URL, a built-in Node module, and a module inside a runs folder or a
@@ -109,8 +118,13 @@ export function register(api) {
 - Plugins are set in `config.yaml` only; the web API cannot change them. A change applies after a
   restart.
 
-`scf plugins` and `GET /api/plugins` (admins) list the loaded plugins with their version and what
-each registered. Options are never shown.
+`scf plugins` and `GET /api/plugins` (admins) list the loaded plugins with their version, kind, declared
+plugin API version, what each registered, and what each declared in `needs` (setting keys, secret names
+and hosts). Option values and secret values are never shown.
+
+`scf plugins install <module> [--yes]` adds a plugin to `config.yaml`, after a warning that a plugin
+runs with full rights. `scf plugins check [--json]` loads the plugins without a server and reports
+problems; it exits 1 when there is one.
 
 ## The ui point
 
@@ -161,7 +175,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.7"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.8"` in this release.
 
 ## Usage events
 
@@ -546,6 +560,43 @@ export function register(api) {
   be read`, with no cause, so no value can reach a log.
 - **Keep it out of output.** The value and anything made from it (a header, a URL) must not reach logs,
   problem messages or responses. The plugin's own errors should use fixed words.
+
+## Declared needs
+
+`export const needs` (plugin API `0.8`) lists what a plugin gets and what it may reach. The Foundry
+checks the list before `register` runs and then hands out only what is listed.
+
+```js
+export const needs = {
+  settings: ["site", "email"],                 // the option keys api.options holds
+  secrets: ["tracker-token"],                  // the stored tokens api.secret may read
+  hosts: [{ option: "site" }, "status.example.com:8443"], // the hosts a run container may reach
+};
+```
+
+- **Settings.** `api.options` holds only the listed keys. Any other key in the plugin's `options` in
+  `config.yaml` is left out and listed once as a plugin problem, with the key name only. Without
+  `settings`, the plugin gets all its options.
+- **Secrets.** `api.secret(name)` works only for a name listed in `secrets`. Any other name throws and is
+  listed once as a plugin problem. A plugin with no `needs` gets no secret at all.
+- **Hosts.** The hosts are added to the egress allow list of a run container only when a flow names the
+  plugin in its `plugins:` key (see [FLOW_AUTHORING.md](FLOW_AUTHORING.md)); a host the plugin did not
+  declare stays blocked there. Each host is `host` or `host:port`, at most 10 per plugin. A wildcard
+  (`*.example.com`), `localhost`, a private or IPv6 address, or an invalid host is refused.
+- **`{ option: "<key>" }` entries** take the value from the plugin's options. For a secret, the value is
+  the name of a stored token; for a host, it is an https address, and its host is used. The key must be in
+  `settings` when that list is given.
+- **Limits.** At most 50 setting keys, 10 secrets and 10 hosts.
+- **Invalid `needs`.** A `needs` that does not fit stops the start with a message that names the plugin,
+  before `register` runs. Problems are fixed words and never hold an option value.
+- **Shared labels.** When two loaded plugins have the same label, neither one's hosts are added; a flow
+  that names that label gets only a `network:` line in its log.
+- **Cleanup.** The hosts of a plugin are removed when the plugins are disposed, and when a start fails.
+
+**This is not a sandbox.** `needs` limits what the Foundry hands out (options, secrets and run-container
+hosts). The plugin's code still runs inside the server process with the server's full rights: it can read
+the environment, the data folder and any file the server can read, and it can make any network call from
+the server. Only add a plugin you trust, as the section "Plugin modules" above says.
 
 ## Notice channels
 

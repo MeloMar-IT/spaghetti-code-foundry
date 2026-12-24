@@ -236,6 +236,11 @@ it. The list is read once at start.
   change on disk. The check is at start only; a change takes effect at the next restart.
 - A plugin can read the server's environment and the data folder, which holds the stored
   credentials. Do not add a plugin you have not reviewed.
+- Declared `needs` (plugin API `0.8`, see [PLUGIN_API.md](PLUGIN_API.md#declared-needs)) limit only what the
+  Foundry hands out: the options it gets, the stored tokens `api.secret` reads, and the hosts a run container
+  may reach. A declared host is added to a run container's allow list only for a flow that names the plugin
+  in `plugins:`. This is not a sandbox: the plugin's code still runs in the server with full rights, so it
+  can read anything the server can read and call any host, whatever it declared.
 - A timed-out `import` or `register` cannot be cancelled; it keeps running until the process exits.
 - The check that the module is outside the runs folders compares real paths of the module file, not
   of its dependencies: a plugin may import code from anywhere.
