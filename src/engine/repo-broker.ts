@@ -1,6 +1,8 @@
 import { mkdirSync, readdirSync } from "node:fs";
 import { repoAccess } from "../auth/repos.js";
-import { isPlainHttpsUrl, RepositorySchema, type PullRequestIdentity, type StepIdentity } from "../evidence/identity.js";
+import { isPlainHttpsUrl, PullRequestIdentitySchema, RepositorySchema, type PullRequestIdentity, type StepIdentity } from "../evidence/identity.js";
+import { CodePlatformError, type CodePlatformHandle, type OpenedChange } from "../code-platforms/contract.js";
+import { projectPlatform } from "../code-platforms/project.js";
 import { validGithubName } from "../auth/repo-url.js";
 import { makeRedactor } from "../credentials/redact.js";
 import { combineDecisions } from "../policy/compose.js";
@@ -92,7 +94,9 @@ type Cred =
   | { level: Credential; source: "token"; token: string; username: string; url: string }
   | { level: Credential; source: "app"; access: Parameters<typeof appTokenAccess>[0] }
   | { level: "machine"; source: "bot-app" }
-  | { level: "machine"; source: "bot-env"; token: string };
+  | { level: "machine"; source: "bot-env"; token: string }
+  /** A code platform of a plugin (#1875): it signs in itself with the server's own credential; the broker issues no token. */
+  | { level: "machine"; source: "plugin" };
 
 interface Target {
   owner: string;
@@ -223,6 +227,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   const target = resolveTarget(vars);
   if (!target) return refuse("no-target");
   st.repository = target.fact;
+  const platform = req.op === "pull-request" ? projectPlatform(engine.config, target.fact) : undefined;
 
   const tool = repoToolOf(req.op);
   const name = toolNameOf(tool.kind, tool.operation);
@@ -257,11 +262,28 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     return refuse(decision.outcome === "require_approval" ? "approval-required" : "not-in-profile");
   }
 
-  // 4. the credential
+  // 3b. a repository whose code platform no loaded plugin supplies: never a fallback to GitHub (#1875)
+  if (platform?.kind === "missing") {
+    engine.log(`    ! repository broker: ${platform.reason}`);
+    return reply("failed", platform.reason);
+  }
+
+  // 4. the credential. A plugin platform signs in itself, so no GitHub sign-in is chosen; the owner's access to the repository
+  // is still checked the same way (a repository the owner may not use, or a deploy key, is refused as today).
   const local = LOCAL_OPERATIONS.includes(req.op);
-  const picked = pickCredential(engine, target, local ? "none" : grant.credential);
-  if ("refusal" in picked) return refuse(picked.refusal);
-  const cred = picked;
+  let cred: Cred;
+  if (platform?.kind === "plugin") {
+    const access = repoAccess(engine.summary.owner, target.fact, { unlisted: "admin-server" });
+    if (access.kind === "key") return refuse("deploy-key");
+    if (access.kind === "refused") return refuse("no-credential");
+    // the plugin signs in with a credential the server holds, not the owner's: that is a machine credential, so the grant must allow one
+    if (grant.credential !== "machine") return refuse("no-credential", PLATFORM_NEEDS_MACHINE);
+    cred = { level: "machine", source: "plugin" };
+  } else {
+    const picked = pickCredential(engine, target, local ? "none" : grant.credential);
+    if ("refusal" in picked) return refuse(picked.refusal);
+    cred = picked;
+  }
   st.credential = cred.level;
 
   // 5. the workspace
@@ -306,13 +328,14 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   // 8. the token and the process
   let username = "x-access-token";
   let expires: number | undefined;
-  if (cred.level !== "none") {
+  if (cred.level !== "none" && cred.source !== "plugin") {
     const t = await issueToken(engine, cred, target.name, req.op);
     if ("fail" in t) return reply("failed", t.fail);
     st.token = t.token;
     username = t.username ?? username;
     expires = t.expires;
   }
+  if (platform?.kind === "plugin" && req.op === "pull-request") return openWithPlatform(platform.handle, req, target, timeoutMs, engine.signal, reply);
   const access = accessOf(cred, st.token, username, target);
   const env = brokerEnv(ctx, gh(), local ? undefined : access, who);
   const exact = plain(env);
@@ -372,6 +395,49 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
       return finish(await net("git", ["commit", "-q", "--no-gpg-sign", "-m", req.message]));
     }
   }
+}
+
+export const PLATFORM_NEEDS_MACHINE = "the tool profile gives this operation no machine sign-in; a code platform of a plugin signs in with the server's own credential";
+export const PLATFORM_URL_REFUSED = "the code platform answered with an address that has user information; it is not shown";
+export const PLATFORM_MAY_EXIST = "the pull request may already exist on the code platform; a person checks it before a rerun";
+
+/**
+ * Opens the pull request through a plugin's code platform (#1875). One call, never retried: a call that failed or timed out may
+ * have created it already. Nothing of the plugin's own error text is shown. The address is shown without user information,
+ * query and fragment.
+ */
+async function openWithPlatform(
+  handle: CodePlatformHandle,
+  req: Extract<RepoRequest, { op: "pull-request" }>,
+  target: Target,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  reply: (outcome: "done" | "failed", text: string, prefix?: string, pullRequest?: PullRequestIdentity) => BrokerResult,
+): Promise<BrokerResult> {
+  if (signal?.aborted) return reply("failed", "", "cancelled");
+  let opened: OpenedChange;
+  try {
+    opened = await handle.openChange({ repo: target.fact, head: req.head, base: req.base, title: req.title, body: req.body ?? "", ...(req.draft !== undefined ? { draft: req.draft } : {}) }, { signal, timeoutMs });
+  } catch (e) {
+    if (signal?.aborted) return reply("failed", PLATFORM_MAY_EXIST, "cancelled");
+    // only the fixed reasons of the contract are passed on, never a plugin's own words
+    const why = e instanceof CodePlatformError ? e.message : "the call failed";
+    return reply("failed", `${why}; ${PLATFORM_MAY_EXIST}`);
+  }
+  // an answer that arrives after the run was cancelled is not reported as done: the pull request may exist, so say so
+  if (signal?.aborted) return reply("failed", PLATFORM_MAY_EXIST, "cancelled");
+  let url: string;
+  try {
+    const u = new URL(opened.url);
+    if (u.username !== "" || u.password !== "") return reply("failed", `${PLATFORM_URL_REFUSED}; ${PLATFORM_MAY_EXIST}`);
+    u.search = "";
+    u.hash = "";
+    url = u.toString();
+  } catch {
+    return reply("failed", `the code platform answered with an address that is not valid; ${PLATFORM_MAY_EXIST}`);
+  }
+  const pr = PullRequestIdentitySchema.safeParse({ repository: target.fact, number: opened.id, url });
+  return reply("done", url, "", pr.success ? pr.data : undefined);
 }
 
 /** The reasons a run container gets no GitHub token (#1452). Fixed sentences: the run log shows them. */
@@ -451,7 +517,7 @@ function pickCredential(engine: { config: Engine["config"]; summary: Pick<Engine
   return token ? { level: "machine", source: "bot-env", token } : { refusal: "no-credential" };
 }
 
-async function issueToken(engine: Engine, cred: Exclude<Cred, { level: "none" }>, repo: string, op: RepoOperation): Promise<{ token: string; username?: string; expires?: number } | { fail: string }> {
+async function issueToken(engine: Engine, cred: Exclude<Cred, { level: "none" } | { source: "plugin" }>, repo: string, op: RepoOperation): Promise<{ token: string; username?: string; expires?: number } | { fail: string }> {
   if (cred.source === "token") return { token: cred.token, username: cred.username };
   if (cred.source === "bot-env") return { token: cred.token };
   const permissions = op in APP_PERMISSIONS ? APP_PERMISSIONS[op as keyof typeof APP_PERMISSIONS] : undefined;

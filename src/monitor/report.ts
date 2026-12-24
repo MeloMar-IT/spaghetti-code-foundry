@@ -12,7 +12,7 @@ import { dayOf, episodeOf, type Finding, type FindingInvestigation, type Severit
 import { cleanAnswer, heldOneOff, MAX_INVESTIGATIONS_PER_CHECK } from "./investigate.js";
 import { buildableParts, checkStoryText, handedToPerson, type BuildableParts } from "./story-shape.js";
 import { cameBack as fixCameBack, fixState, forgetFix, MAX_TRIES, mayFollow, triesOf } from "./fix.js";
-import type { LogEntry, Mute, Verdict } from "./guard.js";
+import { countStoriesMade, type LogEntry, type Mute, type Verdict } from "./guard.js";
 import { muteFor } from "./mutes.js";
 import { bugStoryMade, recordRepair } from "./repair-log.js";
 import { buildStory, explicitlyOwn, fixedComment, hashIn, isFixedComment, markerHash, seenAgainComment, type BuiltinSteps } from "./story.js";
@@ -172,6 +172,8 @@ export interface ReportResult {
   notes: string[];
   /** How many bug stories this check made. */
   made?: number;
+  /** The calls to GitHub this check has spent in all (the ones passed in and its own). */
+  calls?: number;
 }
 
 const same = (a: string | undefined, b: string | undefined) => (a ?? "").toLowerCase() === (b ?? "").toLowerCase();
@@ -365,7 +367,7 @@ export class Reporter {
   private async reportAll(input: Finding[], now: Date, save: (findings: Finding[]) => void, used: number): Promise<ReportResult> {
     const cfg = this.d.config();
     const target = cfg.report_to;
-    if (!target) return { findings: input, actions: [], notes: [], made: 0 };
+    if (!target) return { findings: input, actions: [], notes: [], made: 0, calls: used };
     const { per_day, per_check } = cfg.report_limits;
     const findings = input.map((f) => ({ ...f }));
     const actions: string[] = [];
@@ -374,6 +376,8 @@ export class Reporter {
     const stamp = now.toISOString();
     let touched = false;
     let made = 0;
+    // The calls to GitHub of this check so far (the ones passed in, and the ones this check made): handed to the next steps.
+    let calls = used;
     const commit = () => {
       save(findings);
       touched = false;
@@ -392,7 +396,7 @@ export class Reporter {
         if (!notes.includes(text)) notes.push(text); // once for a shared story
       }
       if (touched) commit();
-      return { findings, actions, notes, made };
+      return { findings, actions, notes, made, calls };
     };
 
     const seenNow = (f: Finding) => !f.gone && f.lastSeen === stamp;
@@ -483,7 +487,9 @@ export class Reporter {
     const handOver = () => findings.filter((f) => wouldOwe(f) && spent(f) && !f.needsYou && !muteOf(f));
     const queueOf = () => findings.filter((f) => f.due && !muted(f) && !open(f) && !muteOf(f)).sort((a, b) => RANK[a.severity] - RANK[b.severity] || Date.parse(a.due!) - Date.parse(b.due!));
     // A shared story is one story.
-    const madeToday = () => new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
+    // The stories of product faults (#1804) share the day limit: they are counted from the monitor log, where each one wrote a line.
+    const faultsToday = countStoriesMade(new Date(now.getFullYear(), now.getMonth(), now.getDate()), { detector: "product-fault" });
+    const madeToday = () => faultsToday + new Set(findings.flatMap((f) => (f.report && dayOf(new Date(f.report.at)) === dayOf(now) ? [storyKey(f.report.repo, f.report.issue)] : []))).size;
     const siblings = (f: Finding) => openSiblings(f, findings, target);
     const allowedNow = () => Math.max(0, Math.min(per_check, per_day - madeToday()));
     let queue = queueOf();
@@ -533,7 +539,6 @@ export class Reporter {
     }
 
     // 9. Ask GitHub, within a budget of calls.
-    let calls = used;
     const spend = (n: number) => (calls + n <= CALL_BUDGET ? ((calls += n), true) : false);
     const unresolved = new Set<Finding>();
     /** Owed stories that wait because not every open story could be searched for their marker. */

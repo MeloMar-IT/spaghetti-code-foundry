@@ -194,6 +194,27 @@ Every shell step and every Claude or Codex step of a user's run starts under `/u
 - Before every Claude coder session the locked skills are checked again against the current `skills.tools` and the real step. A skill that needs a shell is not loaded into a step without one. A skill the policy no longer allows, or a locked version with `network` that the gate never saw, refuses the session (under `degrade` it is left out with its dependants). `allowed-tools` in a SKILL.md is never passed on. The step record has `skills.grant`.
 - The grant is an estimate from the mode, rule names and sandbox. It decides only which skills are loaded. The repository's `.claude/settings.json` can approve more tools than the record lists. Codex sessions and reviewer steps are not checked.
 
+## Connector credentials (#1741)
+
+**Protected by.**
+- The secret of an `http` connector is kept by the engine. It is read from the credential store (`src/connectors/credentials.ts`) under the Foundry's own owner, never a person's, and is not put into the agent's MCP config, arguments or environment.
+- The agent gets only `http://127.0.0.1:<port>/<run token>/<route>`. The broker (`src/connectors/broker.ts`) listens on 127.0.0.1 only, one per run, and closes at run end. The run token is 32 random bytes; the route id is 16 random bytes, one per session.
+- The broker adds `Authorization` to the request it passes on. Only the exact route is served, only POST, GET and DELETE, and only a short list of request headers reaches the connector. A `tools/call` outside the step's granted tools gets 403 and never reaches the connector.
+- Responses are redacted: the secret, the run token and the route id are replaced in what the agent receives. Response headers that echo a secret or token are dropped. Requests over 4 MiB get 413.
+- The secret and the tokens are hidden in logs, step records and API answers (`hideValueSource` in `src/credentials/redact.ts`), also after the secret is removed. The secret store is not read by a step's agent.
+- A missing entry stops the step with `[connector-credential]`, and an unreadable store with `[connector-credential-locked]`, before any agent starts. A Codex step with a credentialed connector is refused (`[connector-credential-codex]`), because Codex's MCP server address would be visible to other processes.
+- The sandboxes deny reads of the connectors folder (`<runDir>/connectors`) except the step's own folder. Without a sandbox, a credentialed connector cannot share a run with another open step (`[connector-isolation]`).
+
+**Limits.**
+- The agent holds the broker address and run token for the whole step. Anything that can reach 127.0.0.1 and read that token can use the connector's granted tools until the run ends. The secret itself is never exposed, but the granted tools are usable through the broker.
+- The run token is reused for every request of the run. It is not single-use.
+- Redaction of a streamed response is line-based. A secret split across two chunks of a long SSE stream is not hidden. This has not been tested with a real long stream.
+- Claude Code's OAuth discovery after a 401 has not been checked against the broker, which answers 404 to paths it does not serve.
+- A `stdio` connector with a `credential` is still refused (`[connector-stdio]`). The Foundry will not start its process with the secret until issue 4b is done.
+
+**Still open.**
+- No real connector has been run through the broker. The tests use a fake MCP server (`tests/fixtures/fake-mcp-server.ts`).
+
 ## Plugins from config
 
 **Trust.** A plugin is code that runs inside the server process with the server's rights, so the
@@ -215,6 +236,11 @@ it. The list is read once at start.
   change on disk. The check is at start only; a change takes effect at the next restart.
 - A plugin can read the server's environment and the data folder, which holds the stored
   credentials. Do not add a plugin you have not reviewed.
+- Declared `needs` (plugin API `0.8`, see [PLUGIN_API.md](PLUGIN_API.md#declared-needs)) limit only what the
+  Foundry hands out: the options it gets, the stored tokens `api.secret` reads, and the hosts a run container
+  may reach. A declared host is added to a run container's allow list only for a flow that names the plugin
+  in `plugins:`. This is not a sandbox: the plugin's code still runs in the server with full rights, so it
+  can read anything the server can read and call any host, whatever it declared.
 - A timed-out `import` or `register` cannot be cancelled; it keeps running until the process exits.
 - The check that the module is outside the runs folders compares real paths of the module file, not
   of its dependencies: a plugin may import code from anywhere.
@@ -757,6 +783,24 @@ page and in a repository's roles (`src/server/api-agent-roles.ts`, `ui/agent-rol
 - **The key is only in the server process.** The key is read from the server's environment (the provider's `api_key_env`, else `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) in `src/agents/api-step.ts`. It is not in `config.yaml`, not in an API answer, not in a log line, and not passed to an agent's environment. A run in a run container, or in a run with an assigned AI account, refuses the API reviewer, so the server's key is never used for a run that a container or a user's account should hold.
 - **Model output is untrusted.** The review text is data: it is written to the step's log and kept as the step's output, and no step runs it or passes it to a shell. The model has no shell tool.
 - **Not protected against.** The provider sees everything in the review's context, and the provider's own retention applies. A key that is leaked from the server's environment (for example by an admin's own shell) is not made safer by this choice.
+
+## Deploy token
+
+The GitHub deploy token (#1789) starts the deploy pipeline. It is stored with `scf auth set-deploy-token`, or with `PUT /api/admin/deploy/token` by an admin, in the Keychain (service `spaghetti-code-foundry`, account `deploy-github-token`) or in the encrypted secret file off macOS (see "Encrypted secret file without the Keychain (#1234)").
+
+**Protected against.**
+- **Agent steps and shell steps.** No step of a flow gets the token in its environment: not a Claude, Codex or Copilot step, and not a shell step. Nothing writes it into `process.env`, a plain file or a step's environment. A test runs each kind of step and checks that none of them sees it. Only the server-side deploy call may read it.
+- **Leaks in answers, logs and errors.** The value is registered with the redactor (`hideValueSource`), so it is hidden in step output, the run log and the server log, and in API answers and errors. `GET /api/admin/deploy` returns only `{ tokenSet }`, and the status line of `scf auth status` shows only that a token is stored. A failure is logged in fixed words, never with the error text.
+- **Non-admins.** The three routes are admin-only, and `admin/deploy` is in the list of paths that no role may be granted.
+- **A change that is not recorded.** Each set or clear first writes a pending record (`deploy-token-pending.json`: the action, the actor and the time, never the value). It is removed only after the audit line (`deploy-token-set` or `deploy-token-clear`, without the value) is written. If the process stops in between, the next server start (or the next change) writes one `failed` line that says the outcome is not known. While the lock is held by another process, the server retries after 1, 5, 15 and 60 seconds, then every 5 minutes.
+- **A changed token seen by another process.** A change writes a marker (`deploy-token-rev.json`, a random id) before it touches the secret store. A process that sees a new marker reads the stored value again before it hides anything. When the store cannot be read, everything is hidden (the redactor fails closed).
+
+**Not protected against.**
+- **An account that can read the secret store.** On macOS anyone who runs commands as the Mac account can read the Keychain item. Off macOS, a process that can read both the credential key and `secrets.json` can decrypt it.
+- **The running server.** The server reads the token for the deploy call, so a process that can read the server's memory gets it.
+- **A token that has leaked.** Removing or replacing it here does not revoke it at GitHub. Revoke it there too.
+
+Keep the token for a deploy pipeline you trust, and use a GitHub token that can only start that deploy.
 
 ## Open findings
 

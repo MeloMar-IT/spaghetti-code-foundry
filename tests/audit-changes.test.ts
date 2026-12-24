@@ -9,7 +9,17 @@ const valid = (detail: string) =>
   AuditEntrySchema.safeParse({ time: new Date().toISOString(), by: "cli", action: "settings-change", result: "ok", target: "config.yaml", detail }).success;
 
 describe("audit changes", () => {
-  it("names the masked keys in one place", () => expect([...MASKED_KEYS]).toEqual(["notify.slack_webhook", "notify.command", "agent_env"]));
+  it("names the masked keys in one place", () => expect([...MASKED_KEYS]).toEqual(["notify.slack_webhook", "notify.command", "agent_env", "identity.group_roles"]));
+
+  it("masks the group mapping: additions, edits and removals name no group", () => {
+    const row = { group: "secret-team", role: "user", workspace: "team-a" };
+    const cases: [unknown[], unknown[]][] = [[[], [row]], [[row], [{ ...row, role: "reader" }]], [[row], []]];
+    for (const [before, after] of cases) {
+      const changes = configChanges({ identity: { group_roles: before } }, { identity: { group_roles: after } });
+      expect(changes).toEqual([{ path: "identity.group_roles" }]);
+      expect(changeDetail(changes[0]!)).toBe("identity.group_roles: changed");
+    }
+  });
 
   it("lists nested changes sorted, and nothing for equal input", () => {
     const a = { monitor: { stuck_run: { extra_minutes: 10 } }, concurrency: 1 };

@@ -86,6 +86,7 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/runs/:id` | both | Run (`run.html`) | yes | |
 | `#/repos` | both | Repositories, scope Mine (`repositories.html`) | yes | |
 | `#/repos/:id` | both | One repository, in sections | yes | Not prototyped |
+| `#/product-faults` | both | Product faults page (reached by address, no nav entry) | yes | Not prototyped |
 | `#/all-repos` | admin | Repositories, scope All | yes | |
 | `#/credentials` | admin | Repositories, Credentials column and settings panel | yes | |
 | `#/ai-accounts` | admin | Administration, AI accounts (title only) | yes | |

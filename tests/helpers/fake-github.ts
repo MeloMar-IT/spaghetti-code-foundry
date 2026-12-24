@@ -161,6 +161,9 @@ export function fakeGithub() {
     /** The review payloads the fake gh was asked to post (as sent on stdin). */
     postedReviews: (): { commit_id: string; body: string; event: string; comments: { path: string; line: number; side: string; body: string }[] }[] =>
       [...readFileSync(ghLog, "utf8").matchAll(/^--- pr review:\n([\s\S]*?)\n--- end pr review$/gm)].map((m) => JSON.parse(m[1]!)),
+    /** The commit statuses the fake gh was asked to set (as sent on stdin), oldest first. */
+    commitStatuses: (): { sha: string; state: string; context: string; description: string; target_url?: string }[] =>
+      [...readFileSync(ghLog, "utf8").matchAll(/^--- commit status ([0-9a-f]+):\n([\s\S]*?)\n--- end commit status$/gm)].map((m) => ({ sha: m[1]!, ...JSON.parse(m[2]!) })),
     /** The releases the fake gh holds (see the header of fake-gh.sh), and a way to plant some before a run. */
     releases: (): FakeRelease[] => (existsSync(releasesFile) ? (JSON.parse(readFileSync(releasesFile, "utf8")) as FakeRelease[]) : []),
     setReleases: (list: FakeRelease[]) => writeFileSync(releasesFile, JSON.stringify(list)),

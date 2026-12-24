@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { reviewMarker } from "../src/review/pull-request.js";
+import { countsMarker, reviewMarker } from "../src/review/pull-request.js";
 import { fakeGithub, flowPath } from "./helpers/fake-github.js";
 import { runsTestsOrBuild } from "./helpers/repo-access-scan.js";
 
@@ -43,11 +43,53 @@ describe("the flow", () => {
       expect((s as { allowed_tools?: string[] }).allowed_tools, id).toEqual(["Read", "Glob", "Grep"]);
       expect(s.repo_access, id).toBeUndefined();
     }
-    expect(f.steps.filter((s) => s.repo_access).map((s) => s.id)).toEqual(["read_pr", "clone", "post_review"]);
+    expect(f.steps.filter((s) => s.repo_access).map((s) => s.id)).toEqual(["read_pr", "clone", "post_review", "status_error"]);
     for (const s of f.steps) if (s.type === "shell") expect(runsTestsOrBuild(s.run), s.id).toBe(false);
     // the only templates in the prompts: the two variables, the review answer, and the problems of the check
     const prompts = f.steps.filter((s) => s.type === "claude").map((s) => (s as { prompt: string }).prompt).join("\n");
     expect(prompts).not.toMatch(/\{\{(?!vars\.(?:pr|github_repo)\}\}|steps\.(?:review|check_verify)\.output\}\})/);
+  });
+});
+
+describe("the merge check in the flow", () => {
+  it("ends in status_error, which every failing step leads to, and gives up a wrong verify answer there", () => {
+    const f = flow();
+    const last = f.steps.at(-1)!;
+    expect(last).toMatchObject({ id: "status_error", type: "shell", jump_only: true, on_success: "fail", on_failure: "fail", repo_access: true });
+    for (const s of f.steps) {
+      if (s.id === "status_error" || s.id === "check_verify") continue;
+      expect(s.on_failure, s.id).toBe("status_error");
+    }
+    const cv = f.steps.find((s) => s.id === "check_verify")!;
+    expect(cv.on_failure).toBe("fix_verify");
+    expect(cv.routes).toEqual([{ if: "^VERIFY_GAVE_UP: yes$", goto: "status_error" }]);
+  });
+  it("has the variable review_status, off by default, as a choice", () => {
+    const f = flow();
+    expect(f.vars.review_status).toBe("off");
+    expect(f.var_info?.review_status).toMatchObject({ kind: "choice", choices: ["off", "critical", "high", "medium", "low"] });
+  });
+});
+
+describe("check_verify gives up", () => {
+  const bad = (dir: string, ran: { verify: string; fix: string }) => {
+    put("review.json", { findings: [finding("F1")] }, dir);
+    return step("check_verify", { dir, outputs: [["verify", "{oops"]], env: { FACTORY_RAN_VERIFY: ran.verify, FACTORY_RAN_FIX_VERIFY: ran.fix } });
+  };
+  it("fails twice, then exits 0 with VERIFY_GAVE_UP on the third bad answer; the same answer is counted once", async () => {
+    expect((await bad(home, { verify: "1", fix: "0" })).exitCode).toBe(1);
+    // the same answer checked again (a restart): not counted again
+    expect((await bad(home, { verify: "1", fix: "0" })).exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(join(home, "verify-checks.json"), "utf8")).bad).toBe(1);
+    expect((await bad(home, { verify: "1", fix: "1" })).exitCode).toBe(1);
+    const last = await bad(home, { verify: "1", fix: "2" });
+    expect(last.exitCode).toBe(0);
+    expect(last.output).toContain("VERIFY_GAVE_UP: yes");
+  });
+  it("does not give up for a good answer", async () => {
+    put("review.json", { findings: [finding("F1")] });
+    const r = await step("check_verify", { outputs: [["verify", JSON.stringify({ confirmed: [{ finding: "F1", reason: "r" }], dropped: [] })]] });
+    expect(r.output).not.toContain("VERIFY_GAVE_UP");
   });
 });
 
@@ -216,8 +258,192 @@ describe("with the fake gh", () => {
       process.env.FAKE_GH_NO_USER = "1";
       expect((await step("read_pr")).output).not.toContain("ALREADY_REVIEWED");
     });
+    it("refuses a head that moved since the run was queued for it, and reads the queued one", async () => {
+      view();
+      const moved = await step("read_pr", { vars: { pr_head: OTHER } });
+      expect(moved.exitCode).toBe(1);
+      expect(moved.stderr).toContain("new head");
+      expect((await step("read_pr", { vars: { pr_head: HEAD } })).ok).toBe(true);
+    });
     it("routes an already reviewed head to the end", () => {
       expect(flow().steps.find((x) => x.id === "read_pr")!.routes).toEqual([{ if: "^ALREADY_REVIEWED: yes$", goto: "end" }]);
+    });
+  });
+
+  describe("the merge check (review_status)", () => {
+    const ON = { review_status: "high" };
+    let sbase = 0;
+    beforeEach(() => {
+      sbase = gh.commitStatuses().length;
+    });
+    const statuses = () => gh.commitStatuses().slice(sbase);
+    const counted = (high: number, low: number, login = "foundry-owner") => ({
+      body: `x\n\n${countsMarker({ critical: 0, high, medium: 0, low })}\n${reviewMarker("r-0", HEAD)}`, commitId: HEAD, login,
+    });
+    const receipt = (dir = home) => JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+
+    it("sets nothing and writes no receipt when the option is off", async () => {
+      view();
+      expect((await step("read_pr")).ok).toBe(true);
+      expect((await step("read_pr", { vars: { review_status: "off" } })).ok).toBe(true);
+      plant();
+      expect((await step("post_review")).ok).toBe(true);
+      expect((await step("status_error")).output).toContain("review_status is off");
+      expect(statuses()).toEqual([]);
+      expect(existsSync(join(home, "status.json"))).toBe(false);
+    });
+    it("read_pr sets pending on the head, and refuses a value that is not valid", async () => {
+      view();
+      const r = await step("read_pr", { vars: ON });
+      expect(r.ok, r.stderr).toBe(true);
+      expect(statuses()).toEqual([{ sha: HEAD, state: "pending", context: "foundry/pr-review", description: "The Foundry review is running" }]);
+      expect(receipt()).toMatchObject({ head: HEAD, state: "pending" });
+      const bad = await step("read_pr", { vars: { review_status: "urgent" } });
+      expect(bad.exitCode).toBe(1);
+      expect(statuses()).toHaveLength(1);
+    });
+    it("read_pr goes on when pending cannot be set", async () => {
+      view();
+      process.env.FAKE_GH_FAIL_API = "status";
+      const r = await step("read_pr", { vars: ON });
+      expect(r.ok).toBe(true);
+      expect(r.output).toContain("the review goes on");
+      expect(statuses()).toEqual([]);
+    });
+    it("read_pr sets the final status of an already reviewed head from the counts of that review, without pending", async () => {
+      view();
+      gh.setPrReviews([counted(1, 0)]);
+      const r = await step("read_pr", { vars: ON });
+      expect(r.output).toContain("ALREADY_REVIEWED: yes");
+      expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+      expect(receipt().counts).toEqual({ critical: 0, high: 1, medium: 0, low: 0 });
+    });
+    it("read_pr sets no status for an older review without counts, and says so", async () => {
+      view();
+      gh.setPrReviews([{ body: reviewMarker("r-0", HEAD), commitId: HEAD, login: "foundry-owner" }]);
+      const r = await step("read_pr", { vars: ON });
+      expect(r.output).toContain("ALREADY_REVIEWED: yes");
+      expect(r.output).toContain("no finding counts");
+      expect(statuses()).toEqual([]);
+    });
+    it("read_pr fails when the final status of an already reviewed head cannot be set", async () => {
+      view();
+      gh.setPrReviews([counted(0, 1)]);
+      process.env.FAKE_GH_FAIL_API = "status";
+      expect((await step("read_pr", { vars: ON })).exitCode).toBe(1);
+    });
+
+    it("post_review posts, then sets failure with the link of the review", async () => {
+      plant();
+      const r = await step("post_review", { vars: ON });
+      expect(r.ok, r.stderr).toBe(true);
+      const [s] = statuses();
+      expect(statuses()).toHaveLength(1);
+      expect(s).toMatchObject({ sha: HEAD, state: "failure", description: "1 open finding of severity high or worse" });
+      expect(s!.target_url).toMatch(/^https:\/\/github\.com\/owner\/repo\/pull\/7#pullrequestreview-/);
+      const log = gh.ghLog();
+      expect(log.lastIndexOf("--- pr review:")).toBeLessThan(log.lastIndexOf("--- commit status"));
+      expect(JSON.parse(readFileSync(join(home, "posted.json"), "utf8")).counts).toEqual({ critical: 0, high: 1, medium: 0, low: 0 });
+    });
+    it("post_review sets success when only a lower finding is confirmed", async () => {
+      put("pr.json", { number: 7, head: HEAD, base: "main" });
+      put("review.json", { findings: [finding("F1", { severity: "low" })] });
+      put("verified.json", { confirmed: [{ finding: "F1", reason: "r" }], dropped: [] });
+      put("changed-lines.json", { "src/a.ts": [3] });
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(statuses()).toMatchObject([{ state: "success", description: "No open findings of severity high or worse; 1 lower" }]);
+    });
+    it("post_review fails when the status cannot be set; the rerun sets it from the stored counts and posts no second review", async () => {
+      plant();
+      process.env.FAKE_GH_FAIL_API = "status";
+      const r = await step("post_review", { vars: ON });
+      expect(r.exitCode).toBe(1);
+      expect(r.stderr).toContain("the review is posted, but the commit status could not be set");
+      expect(posts()).toBe(1);
+      delete process.env.FAKE_GH_FAIL_API;
+      // the unpublished findings are not looked at: the receipt has the counts of the review that was posted
+      put("verified.json", { confirmed: [], dropped: [{ finding: "F1", reason: "r" }, { finding: "F2", reason: "r" }] });
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(posts()).toBe(1);
+      expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+    });
+    it("post_review ignores stored counts that are not sound and reads the review on GitHub", async () => {
+      plant();
+      put("posted.json", { head: HEAD, url: "", counts: { critical: 0, high: "0", medium: 0, low: -1 } });
+      gh.setPrReviews([counted(2, 0)]);
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(statuses().map((s) => s.description)).toEqual(["2 open findings of severity high or worse"]);
+      expect(posts()).toBe(0);
+    });
+    it("post_review sets no success for a receipt whose counts are not sound and cannot be found", async () => {
+      plant();
+      put("posted.json", { head: HEAD, url: "", counts: { high: 0 } });
+      const r = await step("post_review", { vars: ON });
+      expect(r.output).toContain("no finding counts");
+      expect(statuses()).toEqual([]);
+    });
+    it("post_review uses the counts of the review already on GitHub, not its own findings", async () => {
+      plant();
+      gh.setPrReviews([counted(0, 3)]);
+      expect((await step("post_review", { vars: ON })).ok).toBe(true);
+      expect(posts()).toBe(0);
+      expect(statuses().map((s) => s.description)).toEqual(["No open findings of severity high or worse; 3 lower"]);
+    });
+
+    describe("status_error", () => {
+      it("sets error when the receipt says pending or intent, and records it", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        for (const state of ["pending", "intent"]) {
+          put("status.json", { head: HEAD, state, target: "pending" });
+          const r = await step("status_error", { vars: ON });
+          expect(r.ok, r.output).toBe(true);
+          expect(receipt().state).toBe("error");
+        }
+        expect(statuses().map((s) => s.state)).toEqual(["error", "error"]);
+      });
+      it("changes nothing without a receipt, for a final one, or for another head", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        expect((await step("status_error", { vars: ON })).output).toContain("nothing changed");
+        put("status.json", { head: HEAD, state: "success" });
+        expect((await step("status_error", { vars: ON })).ok).toBe(true);
+        put("status.json", { head: OTHER, state: "pending" });
+        expect((await step("status_error", { vars: ON })).ok).toBe(true);
+        expect(statuses()).toEqual([]);
+      });
+      it("sets the final status again, not error, when a completed review exists", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        put("status.json", { head: HEAD, state: "intent", target: "failure" });
+        gh.setPrReviews([counted(1, 0)]);
+        const r = await step("status_error", { vars: ON });
+        expect(r.ok).toBe(true);
+        expect(statuses().map((s) => s.state)).toEqual(["failure"]);
+        expect(posts()).toBe(0);
+      });
+      it("fails when the error status cannot be set", async () => {
+        put("pr.json", { number: 7, head: HEAD, base: "main" });
+        put("status.json", { head: HEAD, state: "pending" });
+        process.env.FAKE_GH_FAIL_API = "status";
+        expect((await step("status_error", { vars: ON })).exitCode).toBe(1);
+      });
+      it("keeps the intent when the receipt write after a status that landed fails, and recovery then sets error", async () => {
+        view();
+        // The status call succeeds; the next receipt write (status.json.tmp) hits a folder and fails. The intent must survive.
+        process.env.FAKE_GH_BREAK_TMP = join(home, "status.json.tmp");
+        try {
+          const r = await step("read_pr", { vars: ON });
+          expect(r.output).toContain("could not set the commit status to pending");
+          expect(statuses().map((s) => s.state)).toEqual(["pending"]);
+          expect(receipt()).toEqual({ head: HEAD, state: "intent", target: "pending" });
+        } finally {
+          delete process.env.FAKE_GH_BREAK_TMP;
+        }
+        // the folder is removed, then recovery reads the intent and sets error
+        rmSync(join(home, "status.json.tmp"), { recursive: true, force: true });
+        const rec = await step("status_error", { vars: ON });
+        expect(rec.ok, rec.output).toBe(true);
+        expect(statuses().map((s) => s.state)).toEqual(["pending", "error"]);
+        expect(receipt().state).toBe("error");
+      });
     });
   });
 

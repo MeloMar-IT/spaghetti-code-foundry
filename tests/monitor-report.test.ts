@@ -7,6 +7,7 @@ import type { Names } from "../src/monitor/clean.js";
 import type { FindingInput } from "../src/monitor/findings.js";
 import type { RateReading } from "../src/github.js";
 import { loadFindings, saveFindings } from "../src/monitor/findings.js";
+import { logFile, writeLog } from "../src/monitor/guard.js";
 import { Monitor } from "../src/monitor/monitor.js";
 import { buildLabelFor, Reporter } from "../src/monitor/report.js";
 import { markerFor } from "../src/monitor/story.js";
@@ -458,6 +459,31 @@ describe("bug stories from the monitor", () => {
       expect(gh.createdBodies()).toHaveLength(0);
       expect(stored().find((f) => f.fingerprint.endsWith("|b"))!.due).toBeDefined();
     });
+  });
+
+  it("counts the bug story of a product fault made today against the day limit, and not one of yesterday (#1804)", async () => {
+    limits = { per_day: 1, per_check: 1 };
+    try {
+      writeLog({ event: "story-made", detector: "product-fault", fingerprint: "f".repeat(64), repo: "acme/shop", issue: 3 }, { now: at(-30) }); // yesterday
+      await check(0);
+      await check(1);
+      expect(gh.createdBodies()).toHaveLength(1); // yesterday's line does not count
+    } finally {
+      rmSync(logFile(), { force: true });
+    }
+  });
+
+  it("makes no story when the fault stories of today used up the day limit (#1804)", async () => {
+    limits = { per_day: 1, per_check: 1 };
+    try {
+      writeLog({ event: "story-made", detector: "product-fault", fingerprint: "f".repeat(64), repo: "acme/shop", issue: 3 }, { now: at(0) }); // today
+      await check(0);
+      await check(1);
+      expect(gh.createdBodies()).toHaveLength(0);
+      expect(stored()[0]!.due).toBeDefined();
+    } finally {
+      rmSync(logFile(), { force: true });
+    }
   });
 
   it("when GitHub is down, loses nothing and shows a note", async () => {

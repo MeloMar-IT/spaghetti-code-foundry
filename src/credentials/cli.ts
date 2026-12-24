@@ -4,7 +4,10 @@ import { rewrapSecretFile } from "./secret-file.js";
 import { checkSecretStore, rotateKey } from "./store.js";
 
 export const CREDENTIAL_USAGE = `usage: scf credential rotate-key   Re-encrypt every stored credential under a new key (and, without the Keychain, the secret file under the current key)
-       scf credential check        Check the secret store: the macOS Keychain, or the credential key and the encrypted file`;
+       scf credential check        Check the secret store: the macOS Keychain, or the credential key and the encrypted file
+       scf credential connector-set <name>     Store the secret of an approved connector (the \`credential\` of a connector in config.yaml); asked on a terminal, or the first line of stdin
+       scf credential connector-list           List the stored connector credentials (name, fingerprint, last use; never the secret)
+       scf credential connector-remove <name>  Remove a connector credential`;
 
 /** `scf credential …`. Prints through `out`; returns the exit code. */
 export function credentialCommand(positionals: string[], out: (line: string) => void): number {

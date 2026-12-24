@@ -89,6 +89,8 @@ export const PROGRESS_TIMEOUT_MS = 15000;
 export const SONAR_TIMEOUT_MS = 45000;
 /** How long a call about the Copilot token may take: a wait for the lock and the secret store calls. */
 export const COPILOT_TOKEN_TIMEOUT_MS = 45000;
+/** How long a call about the deploy token may take: a wait for the lock and the secret store calls. */
+export const DEPLOY_TOKEN_TIMEOUT_MS = 45000;
 /**
  * How long the test e-mail call may take: up to 14 SMTP waits of 30 s (src/mail/smtp.ts SMTP_MAX_WAITS), and room for the
  * lock and the Keychain. After it the panel says "Not confirmed" and the button works again.
@@ -244,10 +246,16 @@ export const api = {
   evidence: (id) => req("GET", `/api/runs/${enc(id)}/evidence`),
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
+  runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
   repos: () => req("GET", "/api/repos"),
+  productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
+  productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),
+  productFaultHotfix: (id, action) => req("POST", `/api/product-faults/${enc(id)}/hotfix`, { action }),
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
   repoCi: (id) => req("GET", `/api/repos/${enc(id)}/ci`),
+  repoEnvironments: (id, issues) => req("GET", `/api/repos/${enc(id)}/environments${Array.isArray(issues) && issues.length ? `?issues=${issues.map((n) => enc(String(n))).join(",")}` : ""}`),
+  setRepoEnvironments: (id, environments) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, { environments }),
   repoRunImage: (id) => req("GET", `/api/repos/${enc(id)}/run-image`),
   setRepoRunImage: (id, image) => req("PUT", `/api/repos/${enc(id)}/run-image`, { image }),
   restoreSafePoint:(id, body) => req("POST", `/api/repos/${enc(id)}/safe-points/restore`, body),
@@ -350,6 +358,9 @@ export const api = {
   copilotToken: () => req("GET", "/api/admin/copilot", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
   setCopilotToken: (token) => req("PUT", "/api/admin/copilot/token", { token }, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
   clearCopilotToken: () => req("DELETE", "/api/admin/copilot/token", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
+  deployToken: () => req("GET", "/api/admin/deploy", undefined, false, false, undefined, AbortSignal.timeout(DEPLOY_TOKEN_TIMEOUT_MS)),
+  setDeployToken: (token) => req("PUT", "/api/admin/deploy/token", { token }, false, false, undefined, AbortSignal.timeout(DEPLOY_TOKEN_TIMEOUT_MS)),
+  clearDeployToken: () => req("DELETE", "/api/admin/deploy/token", undefined, false, false, undefined, AbortSignal.timeout(DEPLOY_TOKEN_TIMEOUT_MS)),
   checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),

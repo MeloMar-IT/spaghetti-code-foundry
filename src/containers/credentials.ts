@@ -89,7 +89,7 @@ export async function containerRepoVisibility(summary: Pick<RunSummary, "vars" |
 }
 
 /** How deep sub-flows are looked into (the engine's own limit). */
-const SUB_FLOW_DEPTH = 5;
+export const SUB_FLOW_DEPTH = 5;
 
 /** Every target an agent step of this flow, or of a sub-flow, can run on: for each visit and plan risk the router tells apart, and the fallbacks. */
 export function flowAgentTargets(flow: Flow, config: Config, repo: string, load: typeof loadFlow, roles?: RoleSpecs, seen: ReadonlySet<string> = new Set(), depth = 0): Target[] {

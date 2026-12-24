@@ -13,8 +13,9 @@
  * 11 adds `resumed` on `run.autonomy` (#905).
  * 12 adds `leftovers` on `step.completed` and `step.failed` (#994).
  * 13 adds `reliability` on `step.completed` and `step.failed` (#1128).
+ * 14 adds the `connector.called` event (#1742).
  */
-export const EVIDENCE_EVENT_VERSION = 13;
+export const EVIDENCE_EVENT_VERSION = 14;
 /** The version of `evidence.json` (the manifest of a finished run) this Foundry writes. */
 export const RUN_EVIDENCE_VERSION = 1;
 

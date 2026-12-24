@@ -1,0 +1,314 @@
+import { closeSync, fsyncSync, openSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve as resolvePath } from "node:path";
+import { z } from "zod";
+import { isDeepStrictEqual } from "node:util";
+import type { UserIo } from "../auth/cli.js";
+import { auditPath, prepareAuditLocked, type PreparedAudit } from "../auth/audit.js";
+import { dataHome, jsonFileText, readJsonFile, withAuthLock } from "../auth/store.js";
+import { YAMLParseError } from "yaml";
+import { CONFIG_NOT_DURABLE, CONFIG_PATH, ConfigIssuesError, loadConfig, parseConfigText, readConfigText, syncFolder, writeConfigFile, type Config } from "../config.js";
+import { appendYamlListItem } from "../config-edit.js";
+import { factoryHome } from "../flow/load.js";
+import { pluginsText } from "../remote/areas/system.js";
+import { storedConfigProblem } from "../server/config-view.js";
+import { MAX_PLUGINS, emptyRegistry, insideFolder, loadPlugins, pluginBlockedDirs, pluginLabel, pluginModuleProblem, pluginsView, resolvePluginModule, type PluginRegistry } from "./load.js";
+
+export interface PluginsCliOptions {
+  yes?: boolean;
+  json?: boolean;
+  /** The runs folder and the repository a plugin must not live in (as `scf serve` takes them). */
+  runsDir: string;
+  repo: string;
+  /** For tests: the config file, how a module is found, the data folder, and the two writes of install. */
+  configPath?: string;
+  resolve?: (spec: string) => string;
+  home?: string;
+  prepareAudit?: (by: string, event: { action: "settings-change"; result: "ok"; target: string; detail: string }) => PreparedAudit;
+  writeConfig?: (path: string, text: string) => boolean;
+}
+
+export const PLUGIN_TRUST_WARNING =
+  "Warning: a plugin runs inside the Foundry server with the same rights as the Foundry: it can read your data, settings and credentials, and act as you. Install only plugins you trust.";
+
+export const PLUGINS_USAGE = `usage: scf plugins install <module> [--yes]   Add a plugin (a package name or an absolute path) to config.yaml
+       scf plugins check [--json]             Load the plugins without starting the server and report problems
+       scf plugins                            List the plugins a running server loaded`;
+
+const UNREADABLE = "config.yaml cannot be read; check the file and its folder";
+
+/** A plain reason for a config file that cannot be used: never the parser's own words, they quote the file. */
+function configProblem(e: unknown): string {
+  return e instanceof ConfigIssuesError || e instanceof YAMLParseError ? storedConfigProblem(e) : UNREADABLE;
+}
+
+/** The reason pluginInstallText gave (already plain), or the plain one for a file that cannot be read. */
+function installProblem(e: unknown): string {
+  return e instanceof Error && !("code" in e) ? e.message : UNREADABLE;
+}
+
+const round = (v: unknown): unknown => JSON.parse(JSON.stringify(v ?? null));
+
+/**
+ * The text of config.yaml with the plugin `module` added to its `plugins` list, no options. Comments and other entries stay.
+ * Throws an Error with a plain reason when the text is not valid, the module is listed, the list is full or the edit would
+ * change anything else.
+ */
+export function pluginInstallText(text: string, module: string, path: string = CONFIG_PATH()): string {
+  let before: Config;
+  try {
+    before = parseConfigText(text, path);
+  } catch (e) {
+    throw new Error(storedConfigProblem(e), { cause: e });
+  }
+  if (before.plugins.some((p) => p.module === module)) throw new Error(`${pluginLabel(module)} is already in config.yaml`);
+  if (before.plugins.length >= MAX_PLUGINS) throw new Error(`config.yaml has ${MAX_PLUGINS} plugins already: that is the most`);
+  const next = appendYamlListItem(text, ["plugins"], { module });
+  const want = { ...before, plugins: [...before.plugins, { module, options: {} }] };
+  let after: Config;
+  try {
+    after = parseConfigText(next, path);
+  } catch (e) {
+    throw new Error("the plugin cannot be added to config.yaml without changing other settings; edit the file by hand", { cause: e });
+  }
+  if (!isDeepStrictEqual(round(after), round(want))) {
+    throw new Error("the plugin cannot be added to config.yaml without changing other settings; edit the file by hand");
+  }
+  return next;
+}
+
+const real = (p: string): string => {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return resolvePath(p);
+  }
+};
+
+function say(io: UserIo): { out: (l: string) => void; err: (l: string) => void } {
+  return { out: (l) => io.out(l), err: (l) => (io.err ? io.err(l) : io.out(l)) };
+}
+
+const PendingSchema = z.object({ module: z.string() }).strict().nullable();
+const pendingPath = (): string => join(dataHome(), "plugin-install-pending.json");
+
+/** Flushes a file that exists to disk (a second handle flushes the whole file). Throws when that fails. */
+function flushFile(path: string): void {
+  const fd = openSync(path, "r");
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Writes the note so that it is on disk, with its folder entry, before the caller goes on. Only inside withAuthLock. */
+function writeNoteDurably(path: string, data: unknown): void {
+  const tmp = `${path}.tmp`;
+  rmSync(tmp, { force: true });
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    writeFileSync(fd, jsonFileText(data));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, path);
+  syncFolder(dirname(path));
+}
+
+/** Removes the note and flushes its folder. A failed flush is left: the worst case is that a later install records the line once more. */
+function dropNote(): void {
+  rmSync(pendingPath(), { force: true });
+  try {
+    syncFolder(dirname(pendingPath()));
+  } catch {
+    /* see above: a repeated audit line is the lesser harm than a lost one */
+  }
+}
+
+/**
+ * Makes good an install that stopped after config.yaml changed and before its audit line was written: when the module of
+ * the note is listed, the line is written now, once; a note of an install that never changed the file is dropped. Only
+ * inside withAuthLock. Throws when the audit line cannot be written, and the note stays. Returns what to tell the owner.
+ */
+function recoverInstallLocked(o: PluginsCliOptions, path: string): string | undefined {
+  const note = readJsonFile(pendingPath(), PendingSchema, null);
+  if (!note) return undefined;
+  let listed: boolean;
+  try {
+    listed = parseConfigText(readConfigText(path), path).plugins.some((p) => p.module === note.module);
+  } catch {
+    return undefined; // the file cannot be read now: the note stays for a later try
+  }
+  if (listed) {
+    const audit = (o.prepareAudit ?? prepareAuditLocked)("cli", { action: "settings-change", result: "ok", target: "config.yaml", detail: `plugins: added ${pluginLabel(note.module)}` });
+    try {
+      audit.write();
+      flushFile(auditPath());
+    } finally {
+      audit.close();
+    }
+  }
+  dropNote();
+  return listed ? `recorded the earlier install of ${pluginLabel(note.module)} in the audit log` : undefined;
+}
+
+async function install(args: string[], o: PluginsCliOptions, io: UserIo): Promise<number> {
+  const { out, err } = say(io);
+  const path = o.configPath ?? CONFIG_PATH();
+  const module = args[0];
+  if (args.length !== 1 || module === undefined) {
+    err(PLUGINS_USAGE);
+    return 1;
+  }
+  const bad = pluginModuleProblem(module);
+  if (bad) {
+    err(`error: plugin "${module}" ${bad}`);
+    return 1;
+  }
+  try {
+    const recorded = withAuthLock(() => recoverInstallLocked(o, path));
+    if (recorded) out(recorded);
+  } catch {
+    err("error: an earlier install could not be recorded in the audit log yet; check the audit log and the disk, then try again");
+    return 1;
+  }
+  try {
+    pluginInstallText(readConfigText(path), module, path);
+  } catch (e) {
+    err(`error: ${installProblem(e)}`);
+    return 1;
+  }
+  const home = o.home ?? process.env.FACTORY_HOME ?? factoryHome();
+  let file: string;
+  try {
+    file = (o.resolve ?? resolvePluginModule)(module);
+    // an absolute path is returned as it is: it must be a file now, or the next start would refuse it
+    if (!statSync(file).isFile()) throw new Error("not a file");
+  } catch {
+    err(`error: plugin "${module}" cannot be found: install the package where the Foundry runs first`);
+    return 1;
+  }
+  const inside = pluginBlockedDirs(o.runsDir, home, o.repo).map(real).some((b) => insideFolder(real(file), b));
+  if (inside) {
+    err(`error: plugin "${module}" is inside a folder where runs write: install it outside`);
+    return 1;
+  }
+  out(PLUGIN_TRUST_WARNING);
+  if (!o.yes) {
+    if (!io.isTTY) {
+      err(`error: nothing was changed: ${pluginLabel(module)} was not added. Add --yes to do it without a question.`);
+      return 1;
+    }
+    let answer: string;
+    try {
+      answer = (await io.ask("Type yes to add it: ")).trim().toLowerCase();
+    } catch {
+      err("nothing was changed");
+      return 1;
+    }
+    if (answer !== "yes" && answer !== "y") {
+      err("nothing was changed");
+      return 1;
+    }
+  }
+  return withAuthLock(() => {
+    // an earlier install that stopped is made good inside this same lock hold, before the next note is written: no other
+    // install can leave a note between the two steps, and none is overwritten here
+    try {
+      const recorded = recoverInstallLocked(o, path);
+      if (recorded) out(recorded);
+    } catch {
+      err("error: an earlier install could not be recorded in the audit log yet; check the audit log and the disk, then try again");
+      return 1;
+    }
+    let next: string;
+    try {
+      next = pluginInstallText(readConfigText(path), module, path);
+    } catch (e) {
+      err(`error: ${installProblem(e)}`);
+      return 1;
+    }
+    let audit: PreparedAudit;
+    try {
+      audit = (o.prepareAudit ?? prepareAuditLocked)("cli", { action: "settings-change", result: "ok", target: "config.yaml", detail: `plugins: added ${pluginLabel(module)}` });
+    } catch {
+      err("error: the audit log cannot be written, so nothing was changed");
+      return 1;
+    }
+    try {
+      // the intent is on disk before config.yaml changes: a stop between the two writes is made good by the next install
+      try {
+        writeNoteDurably(pendingPath(), { module });
+      } catch {
+        dropNote();
+        err("error: the install note cannot be written, so nothing was changed");
+        return 1;
+      }
+      let durable: boolean;
+      try {
+        durable = (o.writeConfig ?? writeConfigFile)(path, next);
+      } catch {
+        dropNote();
+        err("error: config.yaml could not be written; the file is unchanged");
+        return 1;
+      }
+      try {
+        audit.write();
+        flushFile(auditPath()); // on disk before the note goes: the note is the only proof the line is still owed
+      } catch {
+        err(`plugin added, audit write failed: ${pluginLabel(module)} is in config.yaml but the audit log has no line for it; run the same install command again to record it`);
+        if (!durable) err(`warning: ${CONFIG_NOT_DURABLE}`);
+        return 1;
+      }
+      dropNote();
+      out(`added ${pluginLabel(module)} to config.yaml; restart the server to load it (check it first: scf plugins check)`);
+      if (!durable) err(`warning: ${CONFIG_NOT_DURABLE}`);
+      return 0;
+    } finally {
+      audit.close();
+    }
+  });
+}
+
+async function check(o: PluginsCliOptions, io: UserIo): Promise<number> {
+  const { out, err } = say(io);
+  const path = o.configPath ?? CONFIG_PATH();
+  let config: Config;
+  try {
+    config = loadConfig(path);
+  } catch (e) {
+    err(`error: ${configProblem(e)}`);
+    return 1;
+  }
+  if (!config.plugins.length) {
+    out(o.json ? JSON.stringify(pluginsView(emptyRegistry(), []), null, 2) : "no plugins in config.yaml");
+    return 0;
+  }
+  const home = o.home ?? process.env.FACTORY_HOME ?? factoryHome();
+  let reg: PluginRegistry | undefined;
+  try {
+    reg = await loadPlugins(config.plugins, {
+      blockedDirs: pluginBlockedDirs(o.runsDir, home, o.repo),
+      ...(o.resolve ? { resolve: o.resolve } : {}),
+      pluginSettings: () => config.plugin_settings,
+    });
+    const view = pluginsView(reg, reg.entries);
+    out(o.json ? JSON.stringify(view, null, 2) : pluginsText(view));
+    return view.problems.length ? 1 : 0;
+  } catch (e) {
+    err(`error: ${String((e as Error)?.message ?? e).split("\n")[0]}`);
+    return 1;
+  } finally {
+    reg?.dispose?.();
+  }
+}
+
+/** `scf plugins install <module> [--yes]` and `scf plugins check`: they work on the files of this computer. Returns the exit code. */
+export async function pluginsCommand(args: string[], o: PluginsCliOptions, io: UserIo): Promise<number> {
+  const [action, ...rest] = args;
+  if (action === "install") return install(rest, o, io);
+  if (action === "check" && rest.length === 0) return check(o, io);
+  say(io).err(PLUGINS_USAGE);
+  return 1;
+}

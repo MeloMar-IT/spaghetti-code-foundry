@@ -113,7 +113,7 @@ const MIN_SLOW_VISITS = 2;
 const stepLatencyP95: Detector = {
   name: "step-latency-p95",
   repair: "auto",
-  description: "At least 2 visits of a step (1 when least visits is 1) and its p95 are above the limit, not counting waits for a test slot or pauses, and counted per full test run. Something may be slow, such as a tool, a model or the machine.",
+  description: "At least 2 visits of a step and its p95 are above the limit, without slot waits and pauses, per full test run (failed visits too, unless a test run was stopped). Something may be slow, such as a tool, a model or the machine.",
   slo: {
     owner: "admin",
     threshold: (c) => `p95 above ${c.step_latency_p95.minutes} minutes of working time per full test run, from at least ${plural(c.step_latency_p95.min_visits, "visit")}, with at least ${Math.min(MIN_SLOW_VISITS, c.step_latency_p95.min_visits)} above it`,
@@ -132,12 +132,13 @@ const stepLatencyP95: Detector = {
       if (p <= minutes * MIN) continue;
       const slow = times.filter((t) => t > minutes * MIN).length;
       if (slow < Math.min(MIN_SLOW_VISITS, min_visits)) continue;
+      const failedSlow = g.visits.filter((v) => v.failed && v.durationMs! > minutes * MIN).length;
       out.push({
         detector: "step-latency-p95",
         fingerprint: `step-latency-p95|${key}`,
         severity: "minor",
         summary: `Step ${g.step} of flow ${g.flow} has a p95 of ${minutesOf(p)} minutes over ${plural(times.length, "visit")}, above ${minutes}; ${plural(slow, "visit")} above the limit.`,
-        evidence: { counts: { visits: times.length, slow_visits: slow, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        evidence: { counts: { visits: times.length, slow_visits: slow, p95_minutes: Math.round(p / MIN), slowest_minutes: Math.round(Math.max(...times) / MIN), ...(failedSlow ? { failed_slow_visits: failedSlow } : {}) }, times: latest(g.visits.map((v) => v.at)), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
         about: "foundry",
         ...(g.repo ? { repo: g.repo } : {}),
       });
@@ -218,10 +219,13 @@ const abnormalOutput: Detector = {
     const all = groupVisits(input, within_hours, (v) => v.tokensOut !== undefined, false, true);
     const out: FindingInput[] = [];
     // `largest` is the biggest abnormal visit, `median` the one of its setup.
-    const found = new Map<string, { flow: string; step: string; repo: string; visits: StepVisit[]; largest: number; median: number }>();
+    const found = new Map<string, { flow: string; step: string; repo: string; visits: StepVisit[]; largest: number; median: number; perTurn?: { turns: number; largest: number; median?: number } }>();
     for (const g of all.values()) {
       if (g.visits.length < min_samples) continue;
       const mid = median(g.visits.map((v) => v.tokensOut!));
+      // #1693: the output per model turn is evidence only; it never decides whether a visit is abnormal (owner decision).
+      const rated = g.visits.flatMap((v) => (v.turns === undefined ? [] : [v.tokensOut! / v.turns]));
+      const turnMid = rated.length >= min_samples ? median(rated) : undefined;
       for (const v of g.visits) {
         if (v.tokensOut! <= factor * mid || v.tokensOut! <= min_tokens) continue;
         const key = `${v.repo ?? ""}|${g.flow}|${g.step}`;
@@ -230,18 +234,21 @@ const abnormalOutput: Detector = {
         if (v.tokensOut! > f.largest) {
           f.largest = v.tokensOut!;
           f.median = mid;
+          f.perTurn = v.turns === undefined ? undefined : { turns: v.turns, largest: v.tokensOut! / v.turns, ...(turnMid === undefined ? {} : { median: turnMid }) };
         }
         found.set(key, f);
       }
     }
     for (const [key, f] of found) {
       if (f.visits.length < MIN_ABNORMAL_VISITS) continue;
+      const p = f.perTurn;
+      const perTurnText = p ? ` The largest wrote ${Math.round(p.largest)} tokens per model turn over ${plural(p.turns, "turn")}${p.median === undefined ? "" : `; usual ${Math.round(p.median)} per turn`}.` : "";
       out.push({
         detector: "abnormal-output",
         fingerprint: `abnormal-output|${key}`,
         severity: "minor",
-        summary: `Step ${f.step} of flow ${f.flow} had ${plural(f.visits.length, "visit")} with more than ${factor} times its usual output on the same model and effort${f.repo ? ` in ${f.repo}` : ""}.`,
-        evidence: { counts: { visits: f.visits.length, largest_tokens: f.largest, median_tokens: Math.round(f.median) }, times: latest(f.visits.map((v) => v.at)), steps: [f.step], flows: [f.flow], ...(f.repo ? { repos: [f.repo] } : {}) },
+        summary: `Step ${f.step} of flow ${f.flow} had ${plural(f.visits.length, "visit")} with more than ${factor} times its usual output on the same model and effort${f.repo ? ` in ${f.repo}` : ""}.${perTurnText}`,
+        evidence: { counts: { visits: f.visits.length, largest_tokens: f.largest, median_tokens: Math.round(f.median), ...(p ? { largest_turns: p.turns, largest_tokens_per_turn: Math.round(p.largest) } : {}), ...(p?.median === undefined ? {} : { median_tokens_per_turn: Math.round(p.median) }) }, times: latest(f.visits.map((v) => v.at)), steps: [f.step], flows: [f.flow], ...(f.repo ? { repos: [f.repo] } : {}) },
         about: "project",
         ...(f.repo ? { repo: f.repo } : {}),
       });

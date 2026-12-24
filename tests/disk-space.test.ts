@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { diskIsLow, diskWatch, freePercent, GB, readFreeSpace, underGb, underPercent, type DiskSpace } from "../src/disk.js";
+import { diskIsLow, diskWatch, duFailure, duReading, freePercent, GB, parseDu, readDiskSizes, readFreeSpace, sizesOf, underGb, underPercent, type DiskSpace } from "../src/disk.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runDetectors, type DetectorInput } from "../src/monitor/detectors.js";
 import { ALL_DETECTORS } from "../src/monitor/work-detectors.js";
@@ -63,7 +63,153 @@ describe("diskWatch", () => {
   it("gives nothing when the free space cannot be read, and survives sizes that fail", async () => {
     expect(await diskWatch({ dataDir: "/d", runsDir: "/d/runs", freeSpace: () => undefined })(10)).toBeUndefined();
     const r = await diskWatch({ dataDir: "/d", runsDir: "/d/runs", freeSpace: () => space(1), sizes: async () => { throw new Error("du"); } })(10);
-    expect(r).toEqual(space(1));
+    expect(r).toEqual({ ...space(1), sizesUnknown: true, unknownWhy: "the sizes could not be read" });
+  });
+
+  it("logs why the sizes are unknown once, without a path, and keeps the residual from the time of the reading", async () => {
+    const lines: string[] = [];
+    let free = space(5);
+    const clock = { t: 0 };
+    const watch = diskWatch({
+      dataDir: "/d", runsDir: "/d/runs", freeSpace: () => free, now: () => clock.t, log: (l) => lines.push(l),
+      sizes: async () => { throw new Error("du"); },
+    });
+    await watch(10);
+    clock.t += 60_000;
+    await watch(10);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).not.toContain("/d");
+
+    const watch2 = diskWatch({ dataDir: "/d", runsDir: "/d/runs", freeSpace: () => free, now: () => clock.t, sizes: async () => ({ dataBytes: 40 * GB }) });
+    expect((await watch2(10))?.otherBytes).toBe(55 * GB);
+    free = space(1);
+    expect((await watch2(10))?.otherBytes).toBe(55 * GB);
+  });
+});
+
+describe("reading du", () => {
+  const out = "100\t/d/runs/a/workspace\n10\t/d/runs/a/home\n5\t/d/runs/b/tmp\n20\t/d/runs/b\n150\t/d/runs/a\n170\t/d/runs\n9\t/other\n";
+
+  it("parses totals and entries, ignores other paths", () => {
+    const r = parseDu("/d/runs", out);
+    expect(r.ok).toBe(true);
+    expect(r.total).toBe(170 * 1024);
+    expect(r.entries).toContainEqual({ rel: ["a", "workspace"], bytes: 100 * 1024 });
+    expect(r.entries).toHaveLength(5);
+  });
+
+  it("gives an unknown reading on a failure or with no total", () => {
+    expect(parseDu("/d/runs", out, "it took too long")).toEqual({ ok: false, entries: [], why: "it took too long" });
+    expect(parseDu("/d/runs", "5\t/d/runs/a\n").ok).toBe(false);
+  });
+
+  it("names the reason of a du failure", () => {
+    expect(duFailure(null)).toBeUndefined();
+    expect(duFailure(Object.assign(new Error("x"), { killed: true }))).toBe("it took too long");
+    expect(duFailure(Object.assign(new Error("x"), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }))).toBe("its output was too large");
+    expect(duFailure(Object.assign(new Error("x"), { code: "ENOENT" }))).toBe("du is not installed");
+    expect(duFailure(Object.assign(new Error("x"), { code: 1 }))).toBe("du exited with code 1");
+  });
+
+  it("sums the parts of the run folders", () => {
+    const runs = parseDu("/d/runs", "100\t/d/runs/a/workspace\n7\t/d/runs/a/workspace.removing\n10\t/d/runs/b/home\n5\t/d/runs/b/tmp\n122\t/d/runs\n");
+    const data = parseDu("/d", "122\t/d/runs\n2\t/d/locks\n160\t/d\n");
+    const s = sizesOf(runs, data, "runs", parseDu("/d/runs-archive", "30\t/d/runs-archive\n"));
+    expect(s.runParts).toEqual({ workspaceBytes: 107 * 1024, homeBytes: 10 * 1024, tmpBytes: 5 * 1024, workspaces: 1 });
+    expect(s.archiveBytes).toBe(30 * 1024);
+    expect(s.dataBytes).toBe(160 * 1024);
+    expect(s.runsBytes).toBe(122 * 1024);
+    expect(s.sizesUnknown).toBeUndefined();
+    expect(s.biggest?.map((b) => b.name)).not.toContain("runs");
+    expect(s.biggest?.length).toBeLessThanOrEqual(5);
+  });
+
+  it("drops what a failed reading would give", () => {
+    const ok = parseDu("/d", "122\t/d/runs\n160\t/d\n");
+    const arch = parseDu("/d/runs-archive", "30\t/d/runs-archive\n");
+    const bad = parseDu("/d/runs", "", "it took too long");
+    const a = sizesOf(bad, ok, "runs", arch);
+    expect(a.runParts).toBeUndefined();
+    expect(a.runsBytes).toBe(122 * 1024);
+    expect(a.sizesUnknown).toBe(true);
+    expect(a.unknownWhy?.startsWith("runs/")).toBe(true);
+    const b = sizesOf(parseDu("/d/runs", "1\t/d/runs\n"), parseDu("/d", "", "du exited with code 1"), "runs", arch);
+    expect(b.dataBytes).toBeUndefined();
+    expect(b.archiveBytes).toBe(30 * 1024);
+    expect(b.sizesUnknown).toBe(true);
+    const c = sizesOf(bad, parseDu("/d", "", "x"), "runs", arch);
+    expect(c.biggest).toEqual([]);
+    const d = sizesOf(ok, ok, "runs", parseDu("/d/runs-archive", "", "du exited with code 1"));
+    expect(d.archiveBytes).toBeUndefined();
+    expect(d.sizesUnknown).toBe(true);
+    expect(d.unknownWhy).toContain("runs-archive/");
+  });
+
+  it("fails through the real du wrapper: missing program, bad folder", async () => {
+    const missing = await duReading("/d/runs", 1, 1024, 1000, "no-such-du-program");
+    expect(missing).toMatchObject({ ok: false, why: "du is not installed" });
+    const tmp = mkdtempSync(join(tmpdir(), "du-fail-"));
+    try {
+      const gone = await duReading(join(tmp, "nope"), 1, 1024 * 1024, 5000);
+      expect(gone.ok).toBe(false);
+      mkdirSync(join(tmp, "a"));
+      writeFileSync(join(tmp, "a", "f"), "x");
+      const small = await duReading(tmp, 2, 10, 5000);
+      expect(small).toMatchObject({ ok: false, why: "its output was too large" });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reads real sizes of a temporary folder", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "du-real-"));
+    try {
+      mkdirSync(join(tmp, "runs", "r1", "workspace"), { recursive: true });
+      mkdirSync(join(tmp, "runs", "r1", "home"), { recursive: true });
+      mkdirSync(join(tmp, "runs-archive", "x"), { recursive: true });
+      writeFileSync(join(tmp, "runs", "r1", "workspace", "f"), "x".repeat(8192));
+      writeFileSync(join(tmp, "runs", "r1", "home", "g"), "x".repeat(8192));
+      writeFileSync(join(tmp, "runs-archive", "x", "h"), "x".repeat(8192));
+      const s = await readDiskSizes(tmp, join(tmp, "runs"));
+      expect(s.sizesUnknown).toBeUndefined();
+      expect(s.runParts?.workspaces).toBe(1);
+      expect(s.runParts!.workspaceBytes).toBeGreaterThan(0);
+      expect(s.archiveBytes).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("measures runs-archive/ beside the runs folder when the runs folder is outside the data folder", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "du-split-"));
+    try {
+      mkdirSync(join(tmp, "data", "locks"), { recursive: true });
+      mkdirSync(join(tmp, "runs", "r1", "workspace"), { recursive: true });
+      mkdirSync(join(tmp, "runs-archive", "x"), { recursive: true });
+      writeFileSync(join(tmp, "data", "locks", "l"), "x".repeat(4096));
+      writeFileSync(join(tmp, "runs", "r1", "workspace", "f"), "x".repeat(4096));
+      writeFileSync(join(tmp, "runs-archive", "x", "h"), "x".repeat(16384));
+      const s = await readDiskSizes(join(tmp, "data"), join(tmp, "runs"));
+      expect(s.sizesUnknown).toBeUndefined();
+      expect(s.archiveBytes).toBeGreaterThanOrEqual(16 * 1024);
+      expect(s.dataBytes).toBeLessThan(16 * 1024);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("reports no archive as empty, not unknown", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "du-noarch-"));
+    try {
+      mkdirSync(join(tmp, "data"), { recursive: true });
+      const s = await readDiskSizes(join(tmp, "data"), join(tmp, "runs"));
+      expect(s.archiveBytes).toBe(0);
+      expect(s.sizesUnknown).toBe(true);
+      expect(s.unknownWhy).toContain("runs/");
+      expect(s.unknownWhy).not.toContain("runs-archive/");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 
@@ -86,6 +232,19 @@ describe("the disk-low detector", () => {
     expect(f[0]!.summary).toContain("5.0%");
     expect(f[0]!.summary).toContain("5.0 GB");
     expect(f[0]!.evidence.lines).toEqual(["runs/: 51.0 GB", "runs/20261201-120000-abcd: 0.2 GB", "locks: 1.0 GB"]);
+  });
+
+  it("gives the size counts in a fixed order, and marks unknown sizes", () => {
+    const full = run(input({
+      ...space(5), dataBytes: 30 * GB, otherBytes: 65 * GB, runsBytes: 20 * GB, archiveBytes: GB,
+      runParts: { workspaceBytes: 10 * GB, homeBytes: 2 * GB, tmpBytes: GB, workspaces: 4 },
+    }));
+    const counts = full[0]!.evidence.counts as Record<string, number>;
+    expect(Object.keys(counts)).toEqual(["free_mb", "total_mb", "limit_percent", "data_mb", "other_used_mb", "runs_mb", "runs_workspace_mb", "runs_home_mb", "runs_tmp_mb", "run_workspaces", "runs_archive_mb"]);
+    expect(counts.other_used_mb).toBe(65 * 1024);
+    expect(counts.run_workspaces).toBe(4);
+    const unknown = run(input({ ...space(5), runsBytes: GB, sizesUnknown: true }));
+    expect(Object.keys(unknown[0]!.evidence.counts as object)).toEqual(["free_mb", "total_mb", "limit_percent", "runs_mb", "sizes_unknown"]);
   });
 
   it("follows the limit of the setting; 0 turns it off", () => {

@@ -7,9 +7,11 @@
 //   pr-review diff <run-dir>           in the workspace: the lines the pull request adds (changed-lines.json) and pr.diff; runs no code of the pull request
 //   pr-review check review|verify <run-dir>   the form of the review and the verify answers (exit 1 with the problems)
 //   pr-review post <run-dir>           posts one review for the head commit, at most once
-// repo-access: remote for info, post
-// Files in <run-dir>: pr.json, changed-lines.json, review.json, verified.json, posting.json, posted.json.
-// Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_PR, FACTORY_RUN_ID, FACTORY_OUT_* and FACTORY_RAN_* of the steps.
+//   pr-review status error <run-dir>   sets the commit status to error after a failed step (only with review_status on)
+// check verify: after 3 bad answers it prints VERIFY_GAVE_UP: yes and exits 0 (the flow routes to status_error).
+// repo-access: remote for info, post, status
+// Files in <run-dir>: pr.json, changed-lines.json, review.json, verified.json, posting.json, posted.json, status.json, verify-checks.json.
+// Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_PR, FACTORY_VAR_REVIEW_STATUS, FACTORY_RUN_ID, FACTORY_OUT_* and FACTORY_RAN_* of the steps.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -33,8 +35,11 @@ try {
 const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
 const prNumber = Number.parseInt(env.FACTORY_VAR_PR ?? "", 10);
 const runId = env.FACTORY_RUN_ID ?? "";
+// undefined: the merge check is off; a severity: on; null: not valid (validate() stops the run).
+const level = P.reviewStatusLevel(env.FACTORY_VAR_REVIEW_STATUS);
 
 function validate() {
+  if (level === null) fail("review_status must be off, critical, high, medium or low");
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) fail("set the variable github_repo to owner/name (a local repository has no pull requests)");
   if (!/^[1-9][0-9]{0,8}$/.test(env.FACTORY_VAR_PR ?? "")) fail("set the variable pr to the number of the pull request");
   if (!/^[A-Za-z0-9._-]+$/.test(runId)) fail("FACTORY_RUN_ID is not set");
@@ -73,6 +78,19 @@ async function loginOf(store) {
   }
 }
 
+/**
+ * Sets a commit status. The receipt status.json says "intent" before the call and the new state after it, so a stop between the two
+ * still leaves a trace for `status error`. Throws when the status cannot be set.
+ */
+async function setStatus(store, dir, head, status, counts) {
+  if (typeof store.setCommitStatus !== "function") throw new Error("this repository cannot set commit statuses");
+  const extra = counts ? { counts } : {};
+  saveJson(dir, "status.json", { head, state: "intent", target: status.state, ...extra });
+  await store.setCommitStatus(head, status, 60_000);
+  saveJson(dir, "status.json", { head, state: status.state, ...extra });
+  console.log(`Commit status ${status.context}: ${status.state} — ${status.description}`);
+}
+
 async function info() {
   validate();
   const dir = runDirOf(args[0]);
@@ -85,6 +103,9 @@ async function info() {
   }
   if (String(change.state).toUpperCase() !== "OPEN") fail(`pull request #${prNumber} is ${String(change.state).toLowerCase()}: only an open one is reviewed`);
   if (!P.SHA.test(change.headRefOid)) fail("the head commit of the pull request is not a commit id");
+  // A run queued for one head (pr_head, set by the pr-review watcher) must not review a newer one: that head gets its own run.
+  const queuedHead = env.FACTORY_VAR_PR_HEAD ?? "";
+  if (queuedHead && queuedHead !== change.headRefOid) fail(`pull request #${prNumber} has a new head (${change.headRefOid.slice(0, 12)}) since this run was queued for ${queuedHead.slice(0, 12)}: the new head gets its own review run`);
   if (!P.plainBranch(change.baseRefName)) fail("the base branch of the pull request has an unusual name");
   saveJson(dir, "pr.json", { number: prNumber, head: change.headRefOid, base: change.baseRefName });
   writeFileSync("pr.md.tmp", P.prText(change.title, change.body, prNumber));
@@ -92,19 +113,47 @@ async function info() {
   console.log(`HEAD: ${change.headRefOid}`);
   console.log(`BASE: ${change.baseRefName}`);
   // Only saves the cost of the agents: the check that counts is the one in `post`.
+  const head = change.headRefOid;
+  const pending = async () => {
+    if (level === undefined) return;
+    try {
+      await setStatus(store, dir, head, P.PENDING_STATUS);
+    } catch (e) {
+      console.log(`could not set the commit status to pending (${firstLine(e)}): the review goes on`);
+    }
+  };
   const login = await loginOf(store);
   if (!login) {
     console.log("The account gh acts as is not known: earlier reviews are not looked for.");
+    await pending();
     return;
   }
+  let reviews;
   try {
-    if (P.alreadyReviewed(await store.changeReviews(prNumber, 60_000), change.headRefOid, login)) {
-      console.log("ALREADY_REVIEWED: yes");
-      console.log(`The commit ${change.headRefOid.slice(0, 12)} of pull request #${prNumber} has a review of the Foundry already: nothing to do.`);
-    }
+    reviews = await store.changeReviews(prNumber, 60_000);
   } catch (e) {
     console.log(`The earlier reviews could not be read (${firstLine(e)}): the check is made again before posting.`);
+    await pending();
+    return;
   }
+  if (!P.alreadyReviewed(reviews, head, login)) {
+    await pending();
+    return;
+  }
+  if (level !== undefined) {
+    const counts = P.reviewedCounts(reviews, head, login);
+    if (!counts) {
+      console.log("the earlier review has no finding counts: no commit status is set");
+    } else {
+      try {
+        await setStatus(store, dir, head, P.outcomeStatus(counts, level), counts);
+      } catch (e) {
+        fail(`could not set the commit status of the earlier review: ${firstLine(e)}`);
+      }
+    }
+  }
+  console.log("ALREADY_REVIEWED: yes");
+  console.log(`The commit ${head.slice(0, 12)} of pull request #${prNumber} has a review of the Foundry already: nothing to do.`);
 }
 
 function ref() {
@@ -151,6 +200,9 @@ function diff() {
   console.log(`${files} changed files, ${Object.keys(changed).length} with lines to comment on${files > MAX_FILES ? ` (only the first ${MAX_FILES} are looked at)` : ""}`);
 }
 
+/** The first verify answer plus two fixes. */
+const VERIFY_TRIES = 3;
+
 function check() {
   const [kind, dirArg] = args;
   const dir = runDirOf(dirArg);
@@ -168,6 +220,22 @@ function check() {
     const { answer, problems } = P.checkConfirm((fixed ? env.FACTORY_OUT_FIX_VERIFY : env.FACTORY_OUT_VERIFY) ?? "", new Set(findings.map((f) => f.id)));
     if (!answer) {
       console.log(["The verify answer has these problems:", ...problems.map((p) => `- ${String(p).slice(0, 300)}`)].join("\n"));
+      // Counts bad answers, not runs of this check: the same answer (same visit numbers) is counted once, also after a restart.
+      const key = `${env.FACTORY_RAN_VERIFY ?? 0}-${env.FACTORY_RAN_FIX_VERIFY ?? 0}`;
+      let seen = { bad: 0, key: "" };
+      try {
+        const s = JSON.parse(readFileSync(join(dir, "verify-checks.json"), "utf8"));
+        if (Number.isInteger(s?.bad) && s.bad >= 0 && s.bad < 1000) seen = { bad: s.bad, key: String(s.key ?? "") };
+      } catch {
+        // no earlier bad answer
+      }
+      const bad = seen.key === key ? seen.bad : seen.bad + 1;
+      saveJson(dir, "verify-checks.json", { bad, key });
+      if (bad >= VERIFY_TRIES) {
+        console.log(`the verify answer is still wrong after ${VERIFY_TRIES - 1} fixes`);
+        console.log("VERIFY_GAVE_UP: yes");
+        process.exit(0);
+      }
       process.exit(1);
     }
     saveJson(dir, "verified.json", answer);
@@ -187,6 +255,20 @@ function receiptOf(dir, name, head) {
   }
 }
 
+/** The final commit status of the posted review, from the counts of that review. Fails the step when it cannot be set. */
+async function finalStatus(store, dir, pr, counts, url) {
+  if (level === undefined) return;
+  if (!counts) {
+    console.log("no finding counts: no commit status is set");
+    return;
+  }
+  try {
+    await setStatus(store, dir, pr.head, P.outcomeStatus(counts, level, url || undefined), counts);
+  } catch (e) {
+    fail(`the review is posted, but the commit status could not be set: ${firstLine(e)}`);
+  }
+}
+
 async function post() {
   validate();
   const dir = runDirOf(args[0]);
@@ -194,6 +276,19 @@ async function post() {
   const done = receiptOf(dir, "posted.json", pr.head);
   if (done) {
     console.log(`Already posted for commit ${pr.head.slice(0, 12)}${done.url ? `: ${done.url}` : ""}. Nothing was posted again.`);
+    if (level === undefined) return;
+    const store = await storeOf();
+    // Counts of the receipt only when all four are sound; else those of the review on GitHub. Never findings that were not posted.
+    let counts = P.validCounts(done.counts);
+    if (!counts) {
+      const login = await loginOf(store);
+      try {
+        counts = P.reviewedCounts(await store.changeReviews(pr.number, 60_000), pr.head, login);
+      } catch (e) {
+        fail(`the review is posted, but its counts could not be read to set the commit status: ${firstLine(e)}`);
+      }
+    }
+    await finalStatus(store, dir, pr, counts, done.url);
     return;
   }
   const store = await storeOf();
@@ -206,19 +301,23 @@ async function post() {
     return fail(`could not read the reviews of pull request #${pr.number}: ${firstLine(e)}; nothing was posted`);
   }
   if (P.alreadyReviewed(reviews, pr.head, login)) {
+    const counts = P.reviewedCounts(reviews, pr.head, login);
     try {
-      saveJson(dir, "posted.json", { head: pr.head, url: "", found: true });
+      saveJson(dir, "posted.json", { head: pr.head, url: "", found: true, ...(counts ? { counts } : {}) });
     } catch {
       // the review on GitHub is the proof; the receipt is only a convenience
     }
     console.log(`The commit ${pr.head.slice(0, 12)} has a review of the Foundry already. Nothing was posted.`);
+    await finalStatus(store, dir, pr, counts, "");
     return;
   }
   if (receiptOf(dir, "posting.json", pr.head)) {
     fail(`the last post may or may not have arrived: check pull request #${pr.number}, then start the run again. Nothing was posted.`);
   }
   const { findings } = readJson(dir, "review.json");
-  const planned = P.planReview({ findings, answer: readJson(dir, "verified.json"), changed: readJson(dir, "changed-lines.json"), head: pr.head, runId, pr: pr.number });
+  const verified = readJson(dir, "verified.json");
+  const planned = P.planReview({ findings, answer: verified, changed: readJson(dir, "changed-lines.json"), head: pr.head, runId, pr: pr.number });
+  const counts = P.confirmedCounts(findings, verified);
   saveJson(dir, "posting.json", { head: pr.head, at: new Date().toISOString() });
   let made;
   try {
@@ -227,12 +326,49 @@ async function post() {
     return fail(`could not post the review (it may or may not have arrived): ${firstLine(e)}`);
   }
   try {
-    saveJson(dir, "posted.json", { head: pr.head, id: made.id, url: made.url });
+    saveJson(dir, "posted.json", { head: pr.head, id: made.id, url: made.url, counts });
   } catch (e) {
     return fail(`the review was posted but its receipt could not be written (${firstLine(e)}); a rerun finds the review on GitHub`);
   }
   console.log(`Posted one review for commit ${pr.head.slice(0, 12)}${made.url ? `: ${made.url}` : ""}`);
   console.log(`${planned.comments.length} line comments; ${planned.body.includes("no confirmed findings") ? "no confirmed findings" : "the other findings are in the review text"}.`);
+  await finalStatus(store, dir, pr, counts, made.url);
+}
+
+/** Sets the status to error after a failed step, unless the run has no pending status or a completed review stands. */
+async function statusError() {
+  validate();
+  const dir = runDirOf(args[1]);
+  if (level === undefined) {
+    console.log("review_status is off: no commit status");
+    return;
+  }
+  const pr = readJson(dir, "pr.json");
+  const receipt = receiptOf(dir, "status.json", pr.head);
+  if (!receipt || (receipt.state !== "intent" && receipt.state !== "pending")) {
+    console.log("no pending commit status of this run: nothing changed");
+    return;
+  }
+  const store = await storeOf();
+  const login = await loginOf(store);
+  let counts;
+  try {
+    counts = P.reviewedCounts(await store.changeReviews(pr.number, 60_000), pr.head, login);
+  } catch (e) {
+    console.log(`The earlier reviews could not be read (${firstLine(e)}): the status is set to error`);
+  }
+  try {
+    if (counts) {
+      // A completed review has the final say: the status is set from its counts again (the write after the post may have failed).
+      console.log("the review is complete: its final status is set again, not error");
+      await setStatus(store, dir, pr.head, P.outcomeStatus(counts, level), counts);
+      return;
+    }
+    await setStatus(store, dir, pr.head, P.ERROR_STATUS);
+  } catch (e) {
+    fail(`could not set the commit status to error: ${firstLine(e)}`);
+  }
+  console.log("the run failed at an earlier step (see its output)");
 }
 
 if (cmd === "validate") {
@@ -243,4 +379,5 @@ else if (cmd === "ref") ref();
 else if (cmd === "diff") diff();
 else if (cmd === "check") check();
 else if (cmd === "post") await post();
-else fail("usage: pr-review validate|info|ref|diff|check|post");
+else if (cmd === "status" && args[0] === "error") await statusError();
+else fail("usage: pr-review validate|info|ref|diff|check|post|status error");
