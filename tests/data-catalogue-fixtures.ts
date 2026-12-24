@@ -88,7 +88,7 @@ const scratch: Record<string, string[]> = {
   "starter-create": ["inside"],
   "watcher-move": ["cfg"],
   "workspace-sandbox-run": ["repo", "users-copy.json"],
-  workspaces: ["repo", "queue-frozen.json", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "repo-of"],
+  workspaces: ["repo", "queue-frozen.json", "queue-frozen.json.story-start", "repo-frozen", "repo-ro", "repo-ro2", "queue-of.json", "queue-of.json.story-start", "repo-of"],
   // FACTORY_HOME is also the fake home folder of a test here.
   "home-process": [".claude-factory"],
   // The route test puts an unknown file in its data folder on purpose, to see it listed.
