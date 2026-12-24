@@ -438,6 +438,17 @@ const CODING_TOOLS = [
   "Bash(ls*)", "Bash(find *)", "Bash(grep *)", "Bash(cat *)", "Bash(head *)", "Bash(tail *)", "Bash(wc *)",
 ];
 
+// issue-gitflow's coder also runs `factory-check` (tools/agent-bin, tools/gate-checks.mjs): the checks of the gates as commands (#1754).
+const GATE_CHECK_RULES = ["Bash(factory-check)", "Bash(factory-check *)"];
+// The list of the gate_checks step goes into the prompts of the coder. A run resumed without its output renders an empty section.
+const GATE_CHECKS_AGAIN = [
+  "After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over",
+  "(test runs wait for a test slot; don't run them after every edit). A check that says \"not run\" is run by the gate after you: go on.",
+  "Fix what a check reports; never weaken a check or a test.",
+  "",
+  "{{steps.gate_checks.output}}",
+].join("\n");
+
 // ── What the coding agents may run: one block for every step that writes a plan, a split, story text or criteria ──
 // Commands that only read (the other Bash rules of CODING_TOOLS are build and test tools).
 const READ_ONLY_CHECKS = ["git status", "git diff", "git log", "git show", "ls", "find", "grep", "cat", "head", "tail", "wc"];
@@ -1798,28 +1809,9 @@ const STORY_DEVELOP = {};
   ];
 
   // Checks after coding (and, with checkDocs, after the docs step).
+  // The rules live in tools/change-guard.sh: `factory-check guard` (tools/gate-checks.mjs) runs the same script.
   const guardRun = (checkDocs) => [
-        "git add -A -N >/dev/null 2>&1 || true",
-        "changed=$(git diff HEAD --name-only)",
-        '[ -n "$changed" ] || { echo "no changes were made"; exit 1; }',
-        "bad=0",
-        "for p in $FACTORY_VAR_FORBIDDEN_PATHS; do",
-        '  hits=$(printf \'%s\\n\' "$changed" | grep "^$p" || true)',
-        '  [ -n "$hits" ] && { echo "changes in forbidden path $p:"; printf \'%s\\n\' "$hits"; bad=1; }',
-        "done",
-        "added=$(git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true)",
-        "removed=$(git diff HEAD -U0 | grep '^-' | grep -v '^---' || true)",
-        "skips=$(printf '%s\\n' \"$added\" | grep -E '@Disabled|@Ignore\\b|\\.skip\\(|\\bxit\\(|\\bxdescribe\\(|@pytest\\.mark\\.skip|t\\.Skip\\(' || true)",
-        '[ -n "$skips" ] && { echo "tests were disabled or skipped:"; printf \'%s\\n\' "$skips"; bad=1; }',
-        "pat='@Test\\b|@ParameterizedTest|\\bit\\(|\\btest\\(|def test_'",
-        "rt=$(printf '%s\\n' \"$removed\" | grep -Ec \"$pat\" || true); at=$(printf '%s\\n' \"$added\" | grep -Ec \"$pat\" || true)",
-        '[ "$rt" -gt "$at" ] && { echo "tests were removed ($rt removed, $at added)"; bad=1; }',
-        ...(checkDocs ? [
-          "for f in $FACTORY_VAR_DOCS_REQUIRED; do",
-          '  printf \'%s\\n\' "$changed" | grep -qx "$f" || { echo "documentation not updated: $f"; bad=1; }',
-          "done",
-        ] : []),
-        '[ "$bad" = 0 ] && echo "guard ok: $(printf \'%s\\n\' "$changed" | wc -l | tr -d " ") files changed"',
+        'sh "$FACTORY_TOOLS/change-guard.sh"' + (checkDocs ? " docs" : "") + "; bad=$?",
         ...(checkDocs ? ['[ "$bad" = 0 ] && [ -f "{{run.dir}}/baseline-red.json" ] && echo "BASELINE: red — next: check the tests this issue fixes"'] : []),
         'exit "$bad"',
       ].join("\n");
@@ -2978,6 +2970,19 @@ const STORY_DEVELOP = {};
     routes: [{ if: "^WAIT_AREA\\s*$", goto: "wait_for_area" }],
     on_success: "implement",
   };
+  // The checks of the gates as a list for the coder (#1754): tools/gate-checks.mjs writes gate-checks.json (no gate reads it) and
+  // prints the list. It never fails a story. A container step has no `factory-check` on its fixed PATH: the gates run the checks.
+  const gateChecks = {
+    id: "gate_checks",
+    type: "shell",
+    description: "Lists every gate check of the story for the coder, with a command each (factory-check); never fails",
+    run: [
+      'if [ -n "$FACTORY_RUN_DOCKER" ]; then echo "Gate checks: not available in this session (a container step); the gate runs every check after you."; exit 0; fi',
+      'node "$FACTORY_TOOLS/gate-checks.mjs" list "{{run.dir}}" || echo "gate checks: could not be listed — run the test command before you hand over"',
+      "exit 0",
+    ].join("\n"),
+    on_success: "implement",
+  };
   const waitForArea = {
     id: "wait_for_area",
     type: "shell",
@@ -3740,8 +3745,9 @@ const STORY_DEVELOP = {};
     planRewrite,
     approvePlan,
     closeParts,
-    claimAreas,
+    { ...claimAreas, on_success: "gate_checks" },
     waitForArea,
+    gateChecks,
     implement,
     ...s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "commit")).map((x) => structuredClone(x)),
     byId("commit"),
@@ -3803,6 +3809,14 @@ const STORY_DEVELOP = {};
     else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_security", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
     else if (["fix_fixed_tests", "fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
+  // The gate checks (#1754): the coder gets the list before it hands over, and again when a gate sends the work back (copies).
+  const AGAIN_STEPS = ["fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_security", "fix_tests_3", "address_review_1", "address_review_2", "address_security", "fix_chain", "address_reliability", "fix_fixed_tests"];
+  for (const [i, x] of gitflowSteps.entries()) {
+    if (x.id === "implement") {
+      const closing = "Finish with a short summary of what you changed (files and why).";
+      gitflowSteps[i] = { ...x, prompt: swap(x.prompt, closing, GATE_CHECKS_AGAIN + "\n\n" + closing) };
+    } else if (AGAIN_STEPS.includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + GATE_CHECKS_AGAIN };
+  }
   write("issue-gitflow", {
     title: "Plan and code an issue on a feature branch, merged into develop (gitflow)",
     lines: [
@@ -3816,7 +3830,7 @@ const STORY_DEVELOP = {};
       "  → risk > 75 or Factory_review_plan → wait for /approve",
       "  → a split parent built as one change: close its open parts, their dependants wait for it",
       "  → lock the plan's code areas (runs on other areas code at the same time)",
-      "  → Sonnet codes → tests ⟲ fix → 2 × review",
+      "  → the gate checks are listed → Sonnet codes and runs them (factory-check) → tests ⟲ fix → 2 × review",
       "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
       "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most)",
       "  → docs → commit → push the feature branch",
@@ -3827,7 +3841,7 @@ const STORY_DEVELOP = {};
   }, {
     description: "Gitflow: plan (size limit, risk gate, auto-split) and code an issue on its own feature branch, merge it into develop; parallel runs on different code areas",
     workspace: "empty",
-    defaults: { agent_role: "coder", model: "claude-sonnet-5-5", timeout_sec: 2400, max_budget_usd: 6, allowed_tools: CODING_TOOLS },
+    defaults: { agent_role: "coder", model: "claude-sonnet-5-5", timeout_sec: 2400, max_budget_usd: 6, allowed_tools: [...CODING_TOOLS, ...GATE_CHECK_RULES] },
     limits: { max_cost_usd: 40 },
     vars: {
       github_repo: "owner/repo", issue: "", test_cmd: "auto",

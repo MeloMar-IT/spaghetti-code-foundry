@@ -597,7 +597,9 @@ describe("what the writers are told the agents may run", () => {
   }
 
   it("the commands follow the permission rules, in the shipped flow and in the generator", () => {
-    const expected = (flowOf("flows/issue-gitflow.yaml").defaults?.allowed_tools ?? []).map(strip);
+    // issue-gitflow's coder also gets `factory-check` (#1754); the writers' block lists the other commands only.
+    const gateCheck = (r: string) => r.startsWith("factory-check");
+    const expected = (flowOf("flows/issue-gitflow.yaml").defaults?.allowed_tools ?? []).map(strip).filter((r) => !gateCheck(r));
     expect(expected.length).toBeGreaterThan(5);
     expect(generatorTools().map(strip)).toEqual(expected);
     const found = [...cells(reference, "Tools"), ...cells(reference, "Build and test tools"), ...cells(reference, "Read-only checks")];

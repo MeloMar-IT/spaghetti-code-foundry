@@ -1,4 +1,4 @@
-import { accessSync, constants, mkdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
@@ -292,7 +292,8 @@ async function runOn(t: Target, step: ClaudeStep, scope: Scope, engine: Engine, 
     }
     // again, after everything that adds to the environment
     env = { ...env, ...noSonarEnv(process.env, env) };
-    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, extraAllowed: commands?.rules, extraWritable: commands?.logDir ? [commands.logDir] : undefined, ...gate });
+    const extraWritable = [...(commands?.logDir ? [commands.logDir] : []), ...gateChecksScratch(engine.summary.runDir)];
+    const ran = await runWith(t, step, scope, engine, logFile, timeoutMs, env, { isolated: Boolean(iso), aiAccount: Boolean(account), short, boxed, profile, bin, skills, again, draft, catalogue, toolCheck, meter, slotWaits, records, extraAllowed: commands?.rules, extraWritable: extraWritable.length ? extraWritable : undefined, ...gate });
     // what the image gate refused in this try counts as denied (it is a refusal like a permission denial)
     const refused = readGateRefusals(commands?.refusalLog);
     if (!refused.length) return ran;
@@ -362,6 +363,22 @@ interface WithOptions extends Gate {
   catalogue?: RunCatalogue;
   /** A Claude coder session: what the step gives and how the locked skills were checked against it. */
   toolCheck?: { tools: SessionTools; check: ToolCheck };
+}
+
+/**
+ * The scratch folder of `factory-check` (<runDir>/gate-checks: the copy of the index, the logs, the budget runs). A sandboxed
+ * session may write it only when it is granted, so it is made here and returned once the `gate_checks` step has written its
+ * settings; before that, and when it cannot be made, there is none (the command then says "not run").
+ */
+export function gateChecksScratch(runDir: string): string[] {
+  if (!existsSync(join(runDir, "gate-checks.json"))) return [];
+  const dir = join(runDir, "gate-checks");
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return [dir];
+  } catch {
+    return [];
+  }
 }
 
 /** The folders outside the workspace a session may write: the request folder of a repo_ops step, the folder of slot waits and the push-log folder (a refused push must always be recorded). Undefined when there are none. */
@@ -1249,11 +1266,13 @@ export function keychainGuardProblem(bin: string = join(TOOLS_DIR, "agent-bin"))
  * The environment of the test gate of agent steps: tools/agent-bin first on the PATH and the machine's slots folder
  * (next to `runs/`, where the test steps of a flow take theirs). The gate sends test commands through tools/test-slot.
  * `quick` says whether the gate may run the quick tests instead of a full run (see quick-tests.ts).
+ * FACTORY_GATE_CHECKS_FILE names the settings of `factory-check` (tools/gate-checks.mjs), which the `gate_checks` step of
+ * issue-gitflow writes into the run folder; the command says so itself when the file is not there.
  */
 export function testGateEnv(path: string | undefined, runDir: string, javaHome?: string, standInDir?: string, quick?: AgentQuickTests): Record<string, string> {
   const bin = join(TOOLS_DIR, "agent-bin");
   const rest = (path ?? "").split(delimiter).filter((p) => p && p !== bin);
-  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), ...quickTestEnv(quick) };
+  const env: Record<string, string> = { PATH: [bin, ...rest].join(delimiter), FACTORY_TEST_SLOTS_DIR: join(runDir, "..", "..", "test-slots"), FACTORY_GATE_CHECKS_FILE: join(runDir, "gate-checks.json"), ...quickTestEnv(quick) };
   // A wrapper started by its path (./gradlew, ./mvnw) ends in $JAVA_HOME/bin/java: JAVA_HOME becomes a stand-in JDK whose
   // java goes through the gate (the JDK the wrapper would find itself, when JAVA_HOME is not set). Without one: the PATH only.
   const home = javaHome || discoverJavaHome(path);

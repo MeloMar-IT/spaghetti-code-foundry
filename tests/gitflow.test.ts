@@ -28,7 +28,7 @@ beforeAll(() => {
 // The steps of a plain story: the test tiers add none; the time budget of the test files is measured before the review.
 const TODAY_IDS = [
   "pull_ticket", "feature_branch", "baseline_tests", "plan", "plan_review", "size_gate", "risk_gate", "close_parts", "claim_areas",
-  "implement", "guard", "run_tests", "test_budget_1", "review_1", "security_gate", "security_settle", "risky_check", "risky_approve", "docs", "final_guard", "commit", "push_feature",
+  "gate_checks", "implement", "guard", "run_tests", "test_budget_1", "review_1", "security_gate", "security_settle", "risky_check", "risky_approve", "docs", "final_guard", "commit", "push_feature",
   "pretest_merge", "pretest_tests", "merge_develop", "test_develop", "risky_gate_develop", "push_develop", "report",
 ];
 
