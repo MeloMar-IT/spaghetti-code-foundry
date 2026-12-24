@@ -22,22 +22,39 @@ if (cmd !== "check" || !runDir) {
   process.exit(2);
 }
 
+// The compiled logic is loaded only when a dependency file changed: every test step of every story runs this tool, and most
+// of them change none (loading it pulls in the redaction code, which is slow on a busy machine).
 let A, N, O, E;
-try {
-  A = await import(new URL("../dist/deps/added.js", import.meta.url).href);
-  N = await import(new URL("../dist/deps/new-check.js", import.meta.url).href);
-  O = await import(new URL("../dist/deps/osv.js", import.meta.url).href);
-  E = await import(new URL("../dist/deps/ecosystems.js", import.meta.url).href);
-} catch (e) {
-  process.stderr.write(`deps-new: could not load the check logic: ${String(e?.message || e).split("\n")[0]}\n`);
-  process.exit(1);
+let OSV_TIMEOUT = 0;
+let MANIFEST_MAX = 0;
+const positive = (v, dflt) => (/^\d{1,12}$/.test(String(v ?? "")) && Number(v) > 0 ? Number(v) : dflt);
+async function load() {
+  try {
+    A = await import(new URL("../dist/deps/added.js", import.meta.url).href);
+    N = await import(new URL("../dist/deps/new-check.js", import.meta.url).href);
+    O = await import(new URL("../dist/deps/osv.js", import.meta.url).href);
+    E = await import(new URL("../dist/deps/ecosystems.js", import.meta.url).href);
+  } catch (e) {
+    process.stderr.write(`deps-new: could not load the check logic: ${String(e?.message || e).split("\n")[0]}\n`);
+    process.exit(1);
+  }
+  OSV_TIMEOUT = positive(env.FACTORY_DEPS_OSV_TIMEOUT_MS, O.OSV_TIMEOUT_MS);
+  MANIFEST_MAX = positive(env.FACTORY_DEPS_MANIFEST_MAX_BYTES, A.MANIFEST_MAX_BYTES);
 }
 
-const positive = (v, dflt) => (/^\d{1,12}$/.test(String(v ?? "")) && Number(v) > 0 ? Number(v) : dflt);
+// The names A.manifestKind (src/deps/added.ts) reads, for the quick look before the logic is loaded. Keep them in step.
+const MANIFEST_NAMES = new Set([
+  "package.json", "package-lock.json", "pom.xml", "gradle.lockfile", "build.gradle", "build.gradle.kts", "poetry.lock", "Pipfile.lock",
+  "go.mod", "yarn.lock", "pnpm-lock.yaml",
+]);
+const maybeManifest = (path) => {
+  const parts = path.split("/");
+  const base = parts[parts.length - 1];
+  return (MANIFEST_NAMES.has(base) || /^requirements[A-Za-z0-9_.-]{0,60}\.txt$/.test(base)) && !parts.slice(0, -1).some((s) => s === "node_modules" || s === "vendor");
+};
+
 const GIT_MAX = positive(env.FACTORY_DEPS_GIT_MAX_BYTES, 64 * 1024 * 1024);
-const OSV_TIMEOUT = positive(env.FACTORY_DEPS_OSV_TIMEOUT_MS, O.OSV_TIMEOUT_MS);
 const STATE_MAX = 4 * 1024 * 1024;
-const MANIFEST_MAX = positive(env.FACTORY_DEPS_MANIFEST_MAX_BYTES, A.MANIFEST_MAX_BYTES);
 
 // The scanner sees no credential and none of the agents' answers (FACTORY_OUT_*, and their SCF_OUT_* copies).
 const scannerEnv = () => {
@@ -139,7 +156,7 @@ function finish(code, lines) {
   process.exitCode = code;
 }
 
-function main() {
+async function main() {
   let found;
   let discoveryFailure = "";
   try {
@@ -147,7 +164,8 @@ function main() {
   } catch (e) {
     discoveryFailure = e instanceof Failure ? e.message : "git could not be run";
   }
-  if (found && ![...found.files.entries()].some(([p, s]) => s !== "D" && A.manifestKind(p))) return; // nothing to check: silent
+  if (found && ![...found.files.entries()].some(([p, s]) => s !== "D" && maybeManifest(p))) return; // nothing to check: silent
+  await load();
 
   // The scanner probe comes first: a missing scanner wins over every reason to block.
   const bin = env.FACTORY_OSV_BIN || "osv-scanner";
@@ -191,7 +209,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (e) {
   process.stderr.write(`deps-new: ${String(e?.message || e).split("\n")[0]}\n`);
   process.exitCode = 1;
