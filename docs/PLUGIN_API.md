@@ -547,8 +547,9 @@ requests), checks, reviews and comments the Foundry works with (#1873, part 1 of
 called once per plugin, and only while `register(api)` runs. Detect it with
 `typeof api.codePlatform === "function"`. The server opens pull requests through a plugin platform for a
 repository that names it in `code_platform.repositories` (#1875); the built-in GitHub platform keeps its own
-path, and an install without plugins behaves as before. Checks, merges and the other calls do not use a plugin
-platform yet.
+path, and an install without plugins behaves as before. A shell step on such a repository that runs
+`story pr-open` or `story pr-merge` goes through `openChange` or `mergeChange` (#1876). `mergeChange` is called
+only for a pull request that the same run opened. Checks, reviews and comments do not use a plugin platform yet.
 
 ```js
 // plugin.mjs
