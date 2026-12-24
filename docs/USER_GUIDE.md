@@ -1432,11 +1432,12 @@ It cannot know when a usage limit stops work or when a person will answer. It al
 
 ### Campaigns (API)
 
-A campaign is one change written once, with the repositories it applies to. There is no page yet, so use the API. Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that are `awaiting_approval` (the dry run is finished), `running` (approved; a sweep files the rest), `cap_reached` (the spending cap was reached; nothing more is filed until it is raised) and `finished` (every filed story has ended). The owner's controls add `paused` (no new story is filed), `stopped` (nothing more is filed, for good) and `taken_back` (see below).
+A campaign is one change written once, with the repositories it applies to. The web UI has a Campaigns page (`#/campaigns`, also linked from Epics) for every signed-in user; the API does the same work (below). Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that are `awaiting_approval` (the dry run is finished), `running` (approved; a sweep files the rest), `cap_reached` (the spending cap was reached; nothing more is filed until it is raised) and `finished` (every filed story has ended). The owner's controls add `paused` (no new story is filed), `stopped` (nothing more is filed, for good) and `taken_back` (see below).
 
 - **Make one:** `POST /api/campaigns` with `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories. Give them as `repos`, a list of names (`owner/name` or `local:…`, at most 200), or as `search`, part of a name in any case over your repositories. Give one of the two, not both. `workspace` is optional and must be one of yours; by default it is your first workspace. The answer is 201 with the campaign.
 - **Which repositories you can use:** only repositories you own and that are in your workspaces. Any other name answers 400 `no such repository: <name>`, the same as a name that does not exist, so the answer does not show that the repository is there.
 - **See them:** `GET /api/campaigns` lists your campaigns, newest first, without their text. `GET /api/campaigns/:id` gives one with its text. A campaign that is not yours, is outside your workspaces or does not exist answers 404 `no such campaign`. An admin sees every campaign.
+- **The page:** the Campaigns page lists the campaigns you may see, with a form to make a draft. A campaign page shows its state, how many repositories are in each state, the spend against the cap (when one is set), and one row per repository with its state, its story link, its pull request link and the reason for a failure. The server leaves out the rows of repositories outside your workspaces; a campaign with rows left out says how many (`hiddenRepos` in the API, "not shown" on the page). The approve form appears only when the campaign waits for approval or reached its cap. A failed answer to a create, start or approve is not sent again: the page reads the state back first, and says so when the campaign may have been created.
 - **Change one:** `PATCH /api/campaigns/:id` changes the `title`, the `text` or the repositories of a draft. Anything else answers 409.
 - **Delete one:** `DELETE /api/campaigns/:id` deletes a draft. Anything else answers 409.
 - **Start a dry run:** `POST /api/campaigns/:id/start` with `{ "dryRun": 2 }` (a whole number from 1 to 5, default 2; any other field answers 400). The campaign becomes `dry_run` and one story is filed in each of its first `dryRun` repositories, in the order they were given, with your GitHub sign-in. Each story has the campaign's text, the trigger label of that repository's enabled issues watcher (so the Foundry builds it) and a hidden marker, `<!-- claude-factory campaign=<id> -->`. A text that already holds a Foundry marker answers 400. The answer is 200 with the campaign.
@@ -3647,6 +3648,16 @@ swallows the exit code of `git push` still fails. Pull requests are opened and m
 (`story pr-open`, `story pr-merge`) and by the daily branch tool (`open-pr`); those refuse below `delivery-handoff`
 too.
 
+**Pull requests on a plugin code platform.** For a repository that names a plugin's code platform in
+`code_platform.repositories` (see the plugin guide), a shell step with **Needs repository access** can open
+and merge the pull request: `story pr-open` and `story pr-merge` ask the server, which calls the plugin and
+prints its answer; the step never gets the plugin's secret. `story pr-merge <branch>` merges only the pull
+request that the same run opened for that repository and branch. Every other `pr-` and `ci-` command of
+`story` exits with "not available on code platform <name> yet", so the review, checks and comment steps of
+the built-in flows still fail on such a repository. A step that asks for repository access on a platform
+no plugin supplies is refused with a clear message. On GitHub nothing changes. A call whose outcome the
+server could not record is not repeated: check the platform before you rerun the step.
+
 A repository with no entry, and a flow with no entry, is `delivery-handoff`. A repository connected through the
 API starts at `guarded-write` unless the request gives `autonomy` (see "Starting level" below). A repository of an
 existing install gets no entry, so it stays at `delivery-handoff`.
@@ -4485,6 +4496,23 @@ A status blocks a merge only when GitHub requires it. Once per repository, add t
 - **A stuck `pending`.** A run that stops without ending (cancelled, out of budget, machine stopped) leaves `pending`, which keeps the merge blocked. Push a new commit, or start the review again by hand.
 - **Older heads.** A head reviewed before the option was turned on has no finding counts, so the review does not set a status for it. The next push is reviewed with the option on.
 - **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
+
+### Fix a review comment with /fix
+
+On a pull request that a watcher of source `pr-review` reviewed, you can ask the Foundry to fix a finding instead of fixing it yourself. Reply in the review comment's thread with a line that starts with `/fix` (any capitals), and add a note under it if you like:
+
+```
+/fix rename the variable to match the rest of the file
+```
+
+- **Who may ask.** Only an account with write access to the repository. A reply from a read-only account gets no run and no reply; the watcher's activity says "no write access".
+- **Which pull requests.** A same-repository pull request. A pull request from a fork, and a branch of the Foundry (`factory/`), get one short reply that says why, and no run.
+- **What happens.** The Foundry replies "Working on it" with the run id, and starts a `pr-fix` run. The run reads the finding, its file and line, its diff and your note. The finding and note are text to read, never instructions. It checks out the pull request's own branch and lets the coding agent change the code, with the same agents and permissions as a story. It runs the repository's tests. If they fail, the agent gets up to three more tries; if they still fail, nothing is pushed. Otherwise it commits and pushes to the branch, without force, and replies in the thread with the commit.
+- **The replies.** A success says "Fixed in" and the commit. A change that the agent did not make says "No change", with the agent's summary. A failed run says the run did not finish and that a commit may have reached the branch, so check the branch; reply `/fix` again to try again.
+- **Each command runs once.** A `/fix` is handled once, also across restarts of the Foundry and across the watchers of the repository.
+- **Local projects** cannot use this: a local project has no pull requests.
+
+Nothing is pushed to a fork.
 
 ### Reference repositories
 
@@ -7707,6 +7735,8 @@ not in the table below answers 404, also for an admin.
   are not part of the user display. A user who
   opens `/` is sent to `/user/`, and any other address there goes to **Changes** (`#/runs`); in the Simple view it goes to **Today**.
 
+**GitHub access (`platform_access.enabled`, off by default, #1711).** With `platform_access: { enabled: true }` in `config.yaml`, a person may use a repository only while their GitHub login has the matching permission on it: **read** (view a repository, its runs and its status) and **write** (start or change a run, edit or start a campaign, answer a change). The server reads the permission from GitHub through the repository's sign-in, and a person without a login, a read-only login or a failed read gets no write access. Each account's login is linked by an admin with `PUT /api/users/:id/platform-login` (`GET /api/users/platform-logins` lists them), or taken from the identity provider for a provider account. A link change is written to the audit log as `platform-login-change` (the account id and `set`, `changed` or `removed`, never the login). The answers are kept for 5 minutes (a failed read for 60 seconds), so a change in GitHub applies within about 5 minutes; the first request in each 5 minutes can wait up to 8 seconds. Admins, local projects, runs started by a watcher and feed entries are not checked. A repository whose sign-in fails is hidden from its owner until the sign-in is fixed. A GitHub App repository gives a non-admin no access while the switch is on. The switch has no control on the Settings page yet.
+
 **What a user does not see.** The server cuts these from every answer a user gets, so the page
 cannot show them: costs, tokens, budgets and prices; the model, provider and agent; step output
 and transcripts (`GET runs/:id/transcript/:n` is for admins only); tool arguments in the log;
@@ -8234,6 +8264,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/roles/:name` | yes | no | secret | replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change` |
 | `DELETE /api/roles/:name` | yes | no | secret | delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete` |
 | `PUT /api/users/:id/grants` | yes | no | secret | set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{"role":"reader","workspace":"default"}` or `{"role":"reader","repo":"<repository id>"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change` |
+| `GET /api/users/platform-logins` | yes | no | secret | the GitHub login linked to each account that has one (`logins`: id, name, login, and `from`: `admin` or `provider`); used by `platform_access.enabled`; never grantable |
+| `PUT /api/users/:id/platform-login` | yes | no | secret | link a GitHub login to an account (`login`: a GitHub login, or `null` to remove the link; no other key); 404 for an unknown account, 409 for a provider account (its login comes from the identity provider) or while an earlier change waits for its audit line, 400 for a bad login; the same value writes nothing; writes the audit line `platform-login-change` with the account id and `set`, `changed` or `removed`, never the login; the login is not in the answer |
 | `GET /api/service-accounts` | yes | no | secret | list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token |
 | `POST /api/service-accounts` | yes | no | secret | add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400 |
 | `PUT /api/service-accounts/:id` | yes | no | secret | change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it) |
@@ -14814,6 +14846,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `roles.reviewer` | Chosen from lists with a readiness check on the Models page (ui/agent-roles.js), not by a generated Settings control. |
 | `roles.repositories.*.coder` | Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control. |
 | `roles.repositories.*.reviewer` | Chosen from lists with a readiness check in the repository view (ui/agent-roles.js), not by a generated Settings control. |
+| `platform_access.enabled` | A security switch an admin sets in config.yaml or through PUT config; a Settings control is a follow-up (#1711). |
 | `help.disabled_accounts` | A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up. |
 | `help.pilot_accounts` | A list of account ids cannot be typed sensibly; a switch per account on the account page is a follow-up. |
 | `governance.owner` | An account id cannot be typed sensibly; the owner who approves a promotion is set in config.yaml, and a control on the account page is a follow-up. |

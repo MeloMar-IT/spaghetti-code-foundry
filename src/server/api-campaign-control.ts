@@ -40,7 +40,7 @@ const NO_AUDIT = "the audit log cannot be written, so nothing was done; try agai
 const busy = new Set<string>();
 
 const wrongState = (text: string): HttpError => new HttpError(409, text);
-const mayOf = (user: Who) => (c: Campaign) => canSeeCampaign(user, c);
+const mayOf = (user: Who) => (c: Campaign) => canSeeCampaign(user, c, "write");
 const lines = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
 
 /**
@@ -48,7 +48,7 @@ const lines = (n: number, one: string, many: string): string => `${n} ${n === 1 
  * change. A line that says `no change` is written for a repeat. A 409 is answered before any line, so a refused call leaves none.
  */
 function gated(user: Who, id: string, o: { from: readonly string[]; to: string; already: readonly string[] }, action: "campaign-pause" | "campaign-resume", text: string, log: Log): Campaign {
-  const first = visibleCampaign(user, id);
+  const first = visibleCampaign(user, id, "write");
   if (!o.already.includes(first.state) && !o.from.includes(first.state)) throw wrongState(text);
   accept(user, action, id, o.already.includes(first.state) ? "no change" : "accepted");
   return move(user, id, o, text, log).campaign;
@@ -61,13 +61,13 @@ function move(user: Who, id: string, o: { from: readonly string[]; to: string; a
 }
 
 export function pauseFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visibleCampaign(user, id);
+  visibleCampaign(user, id, "write");
   parseNoFields(body);
   return viewWith(gated(user, id, { from: [RUNNING, CAP_REACHED], to: PAUSED, already: [PAUSED] }, "campaign-pause", "only a running campaign, or one that reached its cap, can be paused", log));
 }
 
 export function resumeFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visibleCampaign(user, id);
+  visibleCampaign(user, id, "write");
   parseNoFields(body);
   return viewWith(gated(user, id, { from: [PAUSED], to: RUNNING, already: [RUNNING, CAP_REACHED] }, "campaign-resume", "only a paused campaign can be resumed", log));
 }
@@ -106,7 +106,7 @@ async function exclusive<T>(id: string, fn: () => Promise<T>): Promise<T> {
 }
 
 export async function stopFor(user: Who, id: string, body: Record<string, unknown>, deps: ControlDeps, log?: Log): Promise<{ campaign: CampaignView; stories: LabelResult[]; unknown: string[] }> {
-  const first = visibleCampaign(user, id);
+  const first = visibleCampaign(user, id, "write");
   parseNoFields(body);
   const stopText = "only a started campaign that is not finished or taken back can be stopped";
   if (first.state !== STOPPED && !(STARTED as readonly string[]).includes(first.state)) throw wrongState(stopText);
@@ -139,7 +139,7 @@ export interface TakeBackDone { campaign: CampaignView; stories: StoryOutcome[];
 export const NOT_REVERTED = "Merged pull requests are listed, not reverted.";
 
 export async function takeBackFor(user: Who, id: string, body: Record<string, unknown>, deps: ControlDeps, grants: PublishGrants, log?: Log): Promise<TakeBackPreview | TakeBackDone> {
-  const first = visibleCampaign(user, id);
+  const first = visibleCampaign(user, id, "write");
   const input = parseTakeBackBody(body);
   if (first.state === DRAFT) throw wrongState(NOT_STARTED);
   const bind: PublishBinding = { owner: user.id, repoId: id, kind: "take-back", request: id };

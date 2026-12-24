@@ -1,7 +1,6 @@
 import { mkdirSync, readdirSync } from "node:fs";
 import { repoAccess } from "../auth/repos.js";
 import { isPlainHttpsUrl, PullRequestIdentitySchema, RepositorySchema, type PullRequestIdentity, type StepIdentity } from "../evidence/identity.js";
-import { CodePlatformError, type CodePlatformHandle, type OpenedChange } from "../code-platforms/contract.js";
 import { projectPlatform } from "../code-platforms/project.js";
 import { validGithubName } from "../auth/repo-url.js";
 import { makeRedactor } from "../credentials/redact.js";
@@ -18,7 +17,8 @@ import { autonomyStop, refuseByPolicy, stepEnv, type Engine, type Scope } from "
 import { heldWorkspace, stepIsolated, stepIsolation, noMachineSignIn } from "./isolation.js";
 import { repositoryFact } from "./policy-hooks.js";
 import { appTokenAccess, ghConfigDir, removeGhConfigDir, repoNoCredentialEnv, repoTokenEnv } from "./repo-access.js";
-import { LOCAL_OPERATIONS, otherRepository, REPO_OPERATIONS, RepoRequestSchema, repoToolOf, tailBytes, unsafeGitSettings, type RepoEvidenceOperation, type RepoOperation, type RepoRefusal, type RepoRequest } from "./repo-request.js";
+import { BROKER_OPERATIONS, LOCAL_OPERATIONS, otherRepository, REPO_OPERATIONS, RepoRequestSchema, repoToolOf, tailBytes, unsafeGitSettings, type BrokerOperation, type RepoEvidenceOperation, type RepoRefusal, type RepoRequest } from "./repo-request.js";
+import { MERGE_PLATFORM_ONLY, mergeWithPlatform, openWithPlatform, PLATFORM_NEEDS_MACHINE } from "./repo-broker-platform.js";
 import { CONTAINER_NO_CLONE_FETCH, containerLocalOp, containerPush, pullRequestInScratch, pullRequestOf, type ContainerBroker, type ContainerTest } from "./repo-broker-container.js";
 import { storeFor } from "../stories/store.js";
 import { shortEnv, shortEnvRun } from "./short-env.js";
@@ -64,6 +64,8 @@ export interface BrokerContext {
   exec?: BrokerExec;
   /** Tests only: replaces parts of the run container's broker. */
   containerTest?: ContainerTest;
+  /** The channel of a shell step (#1876): stops every process and platform call of the operation. Default `engine.signal`. */
+  signal?: AbortSignal;
 }
 export interface BrokerResult {
   outcome: "done" | "failed" | "refused";
@@ -122,7 +124,7 @@ interface State {
   token?: string;
 }
 
-const branchOf = (r: RepoRequest): string | undefined => (r.op === "push" ? r.branch : r.op === "branch" ? r.name : r.op === "fetch" ? r.branch : r.op === "pull-request" ? r.head : undefined);
+const branchOf = (r: RepoRequest): string | undefined => (r.op === "push" ? r.branch : r.op === "branch" ? r.name : r.op === "fetch" ? r.branch : r.op === "pull-request" || r.op === "merge" ? r.head : undefined);
 
 export const defaultExec = (logFile: string, priority?: RunPriority): BrokerExec => (cmd, args, o) =>
   runProcess(cmd, args, { cwd: o.cwd, env: o.env, stdin: o.stdin, timeoutMs: o.timeoutMs, signal: o.signal, logFile, cleanEnv: o.cleanEnv, pinnedSecrets: o.pinnedSecrets, ownGroup: true, priority });
@@ -139,7 +141,7 @@ export async function brokerRequest(ctx: BrokerContext, request: unknown, grant:
   if (!parsed.success) {
     const given = (request as { op?: unknown } | null)?.op;
     // an operation that is not a known one is recorded as "unknown": nothing of the request itself is kept
-    op = (REPO_OPERATIONS as readonly unknown[]).includes(given) ? (given as RepoOperation) : "unknown";
+    op = (BROKER_OPERATIONS as readonly unknown[]).includes(given) ? (given as BrokerOperation) : "unknown";
     result = { outcome: "refused", refusal: "invalid-request", output: REFUSAL_TEXT["invalid-request"] };
     if (op === "unknown") engine.log("    ! repository broker: a request with no known operation was refused");
   } else {
@@ -186,19 +188,22 @@ const clean = (text: string, token: string | undefined): string => {
 };
 
 /** What each operation needs from the autonomy level (`status` reads nothing that matters). */
-const AUTONOMY_ACTION: Partial<Record<RepoOperation, AutonomyAction>> = {
+const AUTONOMY_ACTION: Partial<Record<BrokerOperation, AutonomyAction>> = {
   clone: "repo-access",
   fetch: "repo-access",
   branch: "agent-write",
   commit: "agent-write",
   push: "push",
   "pull-request": "pull-request",
+  merge: "pull-request",
 };
 
 async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | undefined, st: State, gh: () => string): Promise<BrokerResult> {
   const { engine, scope, step } = ctx;
   const cap = grant?.outputCapBytes ?? DEFAULT_CAP_BYTES;
   const timeoutMs = grant?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  /** The channel's signal of a shell step when there is one: it also stops the `git config` check and the platform call. */
+  const signal = ctx.signal ?? engine.signal;
   const exec = ctx.exec ?? defaultExec(ctx.logFile, engine.config.governor.priority);
   const vars = scope.ctx.vars;
   const owner = engine.summary.owner;
@@ -227,7 +232,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   const target = resolveTarget(vars);
   if (!target) return refuse("no-target");
   st.repository = target.fact;
-  const platform = req.op === "pull-request" ? projectPlatform(engine.config, target.fact) : undefined;
+  const platform = req.op === "pull-request" || req.op === "merge" ? projectPlatform(engine.config, target.fact) : undefined;
 
   const tool = repoToolOf(req.op);
   const name = toolNameOf(tool.kind, tool.operation);
@@ -268,9 +273,12 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     return reply("failed", platform.reason);
   }
 
+  // 3c. a merge exists only through a plugin platform (#1876)
+  if (req.op === "merge" && platform?.kind !== "plugin") return reply("failed", MERGE_PLATFORM_ONLY);
+
   // 4. the credential. A plugin platform signs in itself, so no GitHub sign-in is chosen; the owner's access to the repository
   // is still checked the same way (a repository the owner may not use, or a deploy key, is refused as today).
-  const local = LOCAL_OPERATIONS.includes(req.op);
+  const local = (LOCAL_OPERATIONS as readonly string[]).includes(req.op);
   let cred: Cred;
   if (platform?.kind === "plugin") {
     const access = repoAccess(engine.summary.owner, target.fact, { unlisted: "admin-server" });
@@ -292,13 +300,15 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   const short = shortEnvRun(owner);
   const plain = (o: Record<string, string | undefined>) => (short ? shortEnv(o, engine.config) : o);
   const run = (cmd: "git" | "gh", args: string[], env: Record<string, string | undefined>, stdin?: string, dir = cwd) =>
-    exec(cmd, args, { cwd: dir, env, ...(stdin !== undefined ? { stdin } : {}), cleanEnv: short, ...(st.token ? { pinnedSecrets: [st.token] } : {}), timeoutMs, signal: engine.signal, ownGroup: true });
+    exec(cmd, args, { cwd: dir, env, ...(stdin !== undefined ? { stdin } : {}), cleanEnv: short, ...(st.token ? { pinnedSecrets: [st.token] } : {}), timeoutMs, signal, ownGroup: true });
   if (req.op === "clone") {
     mkdirSync(cwd, { recursive: true });
     if (readdirSync(cwd).length > 0) return refuse("not-empty");
   } else if (!engine.container) {
     // on a run container the server never opens the workspace's git settings
     const listing = await run("git", ["config", "--list", "--null", "--no-includes"], plain({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_CONFIG_PARAMETERS: "", GIT_DIR: undefined, GIT_WORK_TREE: undefined, GIT_COMMON_DIR: undefined, GIT_INDEX_FILE: undefined, LC_ALL: "C" }));
+    // the channel of a shell step stopped while the check ran: no operation follows (#1876)
+    if (ctx.signal?.aborted) return reply("failed", "", "cancelled");
     if (listing.exitCode !== 0 || listing.timedOut || listing.aborted || unsafeGitSettings(listing.stdout).length > 0) return refuse("unsafe-git-settings");
   }
 
@@ -335,7 +345,10 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     username = t.username ?? username;
     expires = t.expires;
   }
-  if (platform?.kind === "plugin" && req.op === "pull-request") return openWithPlatform(platform.handle, req, target, timeoutMs, engine.signal, reply);
+  if (platform?.kind === "plugin" && (req.op === "pull-request" || req.op === "merge")) {
+    const call = { handle: platform.handle, platform: platform.name, repository: target.fact, runId: engine.summary.runId, timeoutMs, signal, reply };
+    return req.op === "merge" ? mergeWithPlatform(call, req) : openWithPlatform(call, req);
+  }
   const access = accessOf(cred, st.token, username, target);
   const env = brokerEnv(ctx, gh(), local ? undefined : access, who);
   const exact = plain(env);
@@ -384,6 +397,9 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
     }
     case "branch":
       return finish(await net("git", ["checkout", "-q", "-B", req.name, ...(req.from ? [`origin/${req.from}`] : [])]));
+    case "merge":
+      // a merge on GitHub is refused above; the case keeps the switch whole
+      return reply("failed", MERGE_PLATFORM_ONLY);
     case "status":
       return finish(await net("git", ["status", "--porcelain=v1", "--branch"]));
     case "commit": {
@@ -397,48 +413,7 @@ async function attempt(ctx: BrokerContext, req: RepoRequest, grant: RepoGrant | 
   }
 }
 
-export const PLATFORM_NEEDS_MACHINE = "the tool profile gives this operation no machine sign-in; a code platform of a plugin signs in with the server's own credential";
-export const PLATFORM_URL_REFUSED = "the code platform answered with an address that has user information; it is not shown";
-export const PLATFORM_MAY_EXIST = "the pull request may already exist on the code platform; a person checks it before a rerun";
-
-/**
- * Opens the pull request through a plugin's code platform (#1875). One call, never retried: a call that failed or timed out may
- * have created it already. Nothing of the plugin's own error text is shown. The address is shown without user information,
- * query and fragment.
- */
-async function openWithPlatform(
-  handle: CodePlatformHandle,
-  req: Extract<RepoRequest, { op: "pull-request" }>,
-  target: Target,
-  timeoutMs: number,
-  signal: AbortSignal | undefined,
-  reply: (outcome: "done" | "failed", text: string, prefix?: string, pullRequest?: PullRequestIdentity) => BrokerResult,
-): Promise<BrokerResult> {
-  if (signal?.aborted) return reply("failed", "", "cancelled");
-  let opened: OpenedChange;
-  try {
-    opened = await handle.openChange({ repo: target.fact, head: req.head, base: req.base, title: req.title, body: req.body ?? "", ...(req.draft !== undefined ? { draft: req.draft } : {}) }, { signal, timeoutMs });
-  } catch (e) {
-    if (signal?.aborted) return reply("failed", PLATFORM_MAY_EXIST, "cancelled");
-    // only the fixed reasons of the contract are passed on, never a plugin's own words
-    const why = e instanceof CodePlatformError ? e.message : "the call failed";
-    return reply("failed", `${why}; ${PLATFORM_MAY_EXIST}`);
-  }
-  // an answer that arrives after the run was cancelled is not reported as done: the pull request may exist, so say so
-  if (signal?.aborted) return reply("failed", PLATFORM_MAY_EXIST, "cancelled");
-  let url: string;
-  try {
-    const u = new URL(opened.url);
-    if (u.username !== "" || u.password !== "") return reply("failed", `${PLATFORM_URL_REFUSED}; ${PLATFORM_MAY_EXIST}`);
-    u.search = "";
-    u.hash = "";
-    url = u.toString();
-  } catch {
-    return reply("failed", `the code platform answered with an address that is not valid; ${PLATFORM_MAY_EXIST}`);
-  }
-  const pr = PullRequestIdentitySchema.safeParse({ repository: target.fact, number: opened.id, url });
-  return reply("done", url, "", pr.success ? pr.data : undefined);
-}
+export { MERGE_PLATFORM_ONLY, PLATFORM_MAY_EXIST, PLATFORM_MAY_MERGE, PLATFORM_NEEDS_MACHINE, PLATFORM_RECORD_NOT_SAVED, PLATFORM_RECORDS_UNREADABLE, PLATFORM_URL_REFUSED } from "./repo-broker-platform.js";
 
 /** The reasons a run container gets no GitHub token (#1452). Fixed sentences: the run log shows them. */
 export const NO_CONTAINER_TOKEN = {
@@ -517,7 +492,7 @@ function pickCredential(engine: { config: Engine["config"]; summary: Pick<Engine
   return token ? { level: "machine", source: "bot-env", token } : { refusal: "no-credential" };
 }
 
-async function issueToken(engine: Engine, cred: Exclude<Cred, { level: "none" } | { source: "plugin" }>, repo: string, op: RepoOperation): Promise<{ token: string; username?: string; expires?: number } | { fail: string }> {
+async function issueToken(engine: Engine, cred: Exclude<Cred, { level: "none" } | { source: "plugin" }>, repo: string, op: BrokerOperation): Promise<{ token: string; username?: string; expires?: number } | { fail: string }> {
   if (cred.source === "token") return { token: cred.token, username: cred.username };
   if (cred.source === "bot-env") return { token: cred.token };
   const permissions = op in APP_PERMISSIONS ? APP_PERMISSIONS[op as keyof typeof APP_PERMISSIONS] : undefined;

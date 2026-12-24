@@ -247,6 +247,11 @@ export function prText(title: string, body: string, pr: number): string {
   ].join("\n");
 }
 
+/** Does this review body hold the pr-review marker (any run, any head)? */
+export function hasPrReviewMarker(body: string): boolean {
+  return new RegExp(MARKER.source).test(String(body ?? ""));
+}
+
 // ---- the review rules (#1733) ----
 
 /** The agent-rule files read from the root of the base branch, in this order. */
