@@ -160,6 +160,33 @@ export function shellRetryLine(step: string, error: string | undefined, output: 
   return `    ↻ ${step}: ${why} — trying again in ${Math.round(a.waitMs / 1000)}s (retry ${a.attempt} of ${a.of})`;
 }
 
+export interface AgentOutageAsk {
+  error?: string;
+  output: string;
+  /** outage retries already used (blips - blipsBefore) */
+  used: number;
+  /** waits before each retry, from transientWaits(); its length is the limit */
+  waits: number[];
+}
+
+/** Whether an agent try that could not reach its AI service is tried again in the same step, and after how long. */
+export function agentOutageRetry(o: AgentOutageAsk): ShellRetry | undefined {
+  if (!isTransientError(o.error, o.output) || isAuthError(o.error, o.output)) return undefined;
+  const of = o.waits.length;
+  if (o.used >= of) return undefined;
+  return { attempt: o.used + 1, of, waitMs: o.waits[o.used] ?? 0, cause: "outage" };
+}
+
+/** True when the outage retries of an agent step were used and the try still could not reach the service. */
+export function agentOutageSpent(o: AgentOutageAsk): boolean {
+  return o.used > 0 && o.used >= o.waits.length && isTransientError(o.error, o.output) && !isAuthError(o.error, o.output);
+}
+
+/** The last line of an agent step whose outage retries are used up (no count: a fallback model shares the budget). */
+export function agentOutageStopLine(label: string): string {
+  return `    ! ${label}: still unavailable — no retry left, the run pauses`;
+}
+
 export function noRetryLeftLine(step: string, tries: number): string {
   return `    ! ${step}: still failing after ${tries + 1} tries — no retry left`;
 }

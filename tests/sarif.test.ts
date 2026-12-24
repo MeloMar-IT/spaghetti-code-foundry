@@ -102,3 +102,58 @@ describe("readSarif", () => {
     expect(readSarif(`{"version":"2.1.0","runs":${deep}}`)).toBeDefined();
   });
 });
+
+describe("the identity fields of the merge gate (#1720)", () => {
+  const where = (region: Record<string, unknown>) => [{ physicalLocation: { artifactLocation: { uri: "src/a.ts" }, region } }];
+  const first = (text: string) => {
+    const r = readSarif(text);
+    if (!r.ok) throw new Error(r.error);
+    return r;
+  };
+
+  it("reads the snippet text and the string partial fingerprints as sorted lines", () => {
+    const r = first(doc([run([result({ locations: where({ startLine: 2, snippet: { text: " eval(x) " } }), partialFingerprints: { b: "2", a: "1", n: 3 } })])]));
+    expect(r.findings[0]).toMatchObject({ snippet: " eval(x) ", partial: "a=1\nb=2" });
+    expect(r.findings[0]?.identityCut).toBeUndefined();
+  });
+
+  it("leaves the keys out when the result has none of them", () => {
+    expect(Object.keys(first(doc([run([result()])])).findings[0] ?? {}).sort()).toEqual(["file", "level", "line", "message", "rule", "tool"]);
+  });
+
+  it("marks a text longer than the limit as cut", () => {
+    const long = "x".repeat(SARIF_LIMITS.maxText * 4 + 1);
+    const r = first(doc([run([result({ locations: where({ startLine: 1, snippet: { text: long } }) })])]));
+    expect(r.findings[0]?.identityCut).toBe(true);
+    expect(r.findings[0]?.snippet?.length).toBe(SARIF_LIMITS.maxText * 4);
+  });
+
+  it("marks a run without a tool name, and a result without a rule or a message, as malformed", () => {
+    const bare = readSarif('{"version":"2.1.0","runs":[{"results":[{}]}]}');
+    expect(bare).toMatchObject({ ok: true, malformed: true });
+    expect(readSarif(doc([run([result({ ruleId: undefined })])]))).toMatchObject({ malformed: true });
+    expect(readSarif(doc([run([result({ message: undefined })])]))).toMatchObject({ malformed: true });
+    expect(readSarif(doc([run([result()], {})]))).toMatchObject({ malformed: true });
+  });
+
+  it("checks every result before it filters or gives a default: a kind, level or baseline state outside the schema is malformed", () => {
+    // each of these was read as "no finding" or as a warning, with no flag
+    const bad = [{ kind: "invalid", level: "error" }, { level: "invalid" }, { baselineState: "invalid" }, { kind: 7 }];
+    for (const extra of bad) expect(readSarif(doc([run([result(extra)])])), JSON.stringify(extra)).toMatchObject({ ok: true, malformed: true });
+    // a result the reader leaves out (a pass, a suppressed one) is checked too
+    expect(readSarif(doc([run([result({ kind: "pass", ruleId: undefined })])]))).toMatchObject({ malformed: true });
+    expect(readSarif(doc([run([result({ kind: "pass", message: undefined })])]))).toMatchObject({ malformed: true });
+    // values the schema allows are not malformed
+    for (const extra of [{ kind: "pass" }, { kind: "informational" }, { level: "none" }, { baselineState: "unchanged" }]) {
+      expect(readSarif(doc([run([result(extra)])])), JSON.stringify(extra)).not.toHaveProperty("malformed");
+    }
+  });
+
+  it("has no malformed key for a well formed document", () => {
+    expect(Object.keys(first(doc([run([result()])])))).not.toContain("malformed");
+  });
+
+  it("calls a document without runs incomplete", () => {
+    expect(readSarif(doc([]))).toEqual({ ok: true, findings: [], truncated: false, incomplete: true });
+  });
+});

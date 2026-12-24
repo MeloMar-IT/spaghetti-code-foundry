@@ -52,6 +52,8 @@ const VAR_INFO = {
   agent_quick_tests: { label: "Agents run the quick tests", help: "When an agent starts the full tests during a story, before the merge with develop, the quick tests (quick_test_cmd) run instead, without waiting for a test slot. The full tests still run once on the merge with develop. No: an agent's full test run waits for a test slot as before.", kind: "yes_no" },
   static_check_cmd: { label: "Static check command", help: "Type check, lint or schema checks that run after every agent change, before the tests. auto: found from the project files (lint or typecheck script, go vet, cargo clippy, Gradle check, Maven verify, ruff). Empty or off: no static checks.", kind: "text" },
   scan_cmds: { label: "Fast scanner commands", help: "One command per line. After the tests of a story pass, each command runs and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or to its output. Findings in the files the story changed go to the fix step, within its rounds. Advisory: findings left over never stop the story. Empty: none.", kind: "list", separator: "line" },
+  merge_gate_cmds: { label: "Security gate scanners", help: "One command per line, at most 10. Before a story is merged, each runs on the base and the head commit and writes SARIF 2.1.0 to $FACTORY_SARIF_FILE or its output. A finding the change adds at or above the gate level blocks the merge, and so does a scanner without a usable result. Empty: no gate.", kind: "list", separator: "line" },
+  merge_gate_level: { label: "Security gate level", help: "The lowest SARIF level of a new finding that blocks the merge: error, warning or note.", kind: "choice", choices: ["error", "warning", "note"] },
   slow_test_cmd: { label: "Slow test command", help: "Large and slow tests (T4) that run in the daily release check after the full tests, and in the nightly slow-tests run. They never run in stories. Empty or off: none. auto: only a slow_test_cmd pinned in .claude-factory/config.yaml.", kind: "text" },
   rehearsal_cmd: { label: "Update rehearsal command", help: "Runs after the full tests pass, before the release pull request, e.g. npm ci && npm run test:large. Takes a test slot, has the check time limit. A failure stops the release: no pull request is opened or made ready; an open one becomes a draft. Empty or off: none.", kind: "text" },
   build_cmd: { label: "Build command", help: "The command that builds the project. Empty: no build.", kind: "text" },
@@ -1069,6 +1071,57 @@ write("issue-plan", {
 // The steps of a story that put a change into develop, for the delivery of the SonarQube fixes of release-daily (#1406).
 // Filled inside the block below; release-daily takes copies and changes only their wiring and one message.
 const STORY_DEVELOP = {};
+
+// The security gate before the merge (#1720). Is merge_gate_cmds set? The same reading as tools/merge-scan-gate.mjs (gateCommands):
+// blank and `#` lines do not count, and `off`, `no` or `none` alone is off.
+const GATE_ON = 'gate_on=yes; gate_cmds=$(printf "%s\\n" "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d " \\t\\r" | grep -v -e "^$" -e "^#" || true)\n' +
+  'case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac';
+// The commit the gate approved is the commit the step is about to push (`$tested`).
+const GATE_APPROVED = '[ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ]';
+// push_develop, and its copy in the SonarQube delivery of release-daily (approved by sonar_deliver_scan).
+const GATE_PUSH_DEVELOP = [
+  '# With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_scan_gate writes it to merge-gate/approved).',
+  GATE_ON,
+  `[ "$gate_on" = no ] || ${GATE_APPROVED} || refuse "the security gate did not approve this merge result of $dev (merge_gate_cmds is set)"`,
+].join("\n");
+// test_develop only. Isolating a failing batch moves HEAD: the commit that passed the tests is then scanned by batch_scan_gate.
+const GATE_RESCAN = [
+  '# Isolating a failing batch moved HEAD: a commit the security gate did not scan is scanned (batch_scan_gate) before it is pushed.',
+  GATE_ON,
+  `if [ "$code" -eq 0 ] && [ "$gate_on" = yes ] && [ -s "{{run.dir}}/develop-tested" ] && ! ${GATE_APPROVED}; then echo "MERGE_RESCAN: the tested commit is not the one the security gate scanned"; fi`,
+].join("\n");
+
+// The security gate before the merge (#1720): the scanners of merge_gate_cmds run on the base and the head commit; a new finding at or
+// above merge_gate_level, or a scanner without a usable result, fails the run. No repo_access: the scanners never get the repository's
+// sign-in. The commands reach the tool only through $FACTORY_VAR_MERGE_GATE_CMDS, never through the template. With no commands it only
+// prints a line. The story gates run before the merge turn of develop, so a long scan never holds other stories' merges.
+const GATE_STEP_SEC = 2400;
+// `target`: the branch the merge result is judged against. `back`: the hotfix back-merge into develop, where main already holds the
+// fix: a block does not fail the run, it ends as DEVELOP_BEHIND (hotfix_done says develop stays without the fix).
+// `onBlock`: where a block goes (the step's on_failure): the story flows fail the run, the SonarQube delivery of release-daily ends the delivery.
+const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, onBlock) => ({
+  id, on_failure: onBlock,
+  type: "shell",
+  jump_only: true,
+  max_visits: 10,
+  timeout_sec: GATE_STEP_SEC,
+  description,
+  run: [
+    hotfixRoute ? 'onto="$FACTORY_VAR_DEVELOP_BRANCH"; [ -f "{{run.dir}}/hotfix" ] && onto="$FACTORY_VAR_MAIN_BRANCH"'
+      : target === "main" ? 'onto="$FACTORY_VAR_MAIN_BRANCH"' : 'onto="$FACTORY_VAR_DEVELOP_BRANCH"',
+    back
+      ? 'deny() { why="the security gate blocked $FACTORY_VAR_DEVELOP_BRANCH with $FACTORY_VAR_MAIN_BRANCH merged in, so it stays without the fix"; echo "$why" > "{{run.dir}}/develop-behind"; echo "DEVELOP_BEHIND: $why"; exit 0; }'
+      : 'deny() { exit 1; }',
+    'if [ -n "$(printf \'%s\' "$FACTORY_VAR_MERGE_GATE_CMDS" | tr -d \' \\t\\r\\n\')" ]; then',
+    `  node "$FACTORY_TOOLS/merge-scan-gate.mjs" "{{run.dir}}" "$onto" ${GATE_STEP_SEC - 300}; code=$?`,
+    '  case "$code" in 0) ;; 1) deny ;; *) echo "security gate: the check stopped with an error (exit $code) — the merge is blocked"; deny ;; esac',
+    'else echo "security gate: off — no scanners are set (merge_gate_cmds)"; fi',
+    ...(hotfixRoute ? ['[ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"'] : []),
+    'exit 0',
+  ].join("\n"),
+  ...(hotfixRoute ? { routes: [{ if: "^HOTFIX: yes\\s*$", goto: "merge_main" }] } : back ? { routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }] } : {}),
+  on_success: onSuccess,
+});
 
 {
   const ADD_NEW = 'git add -A -N >/dev/null 2>&1 || true   # new files show up in git diff for reviewers';
@@ -2599,7 +2652,7 @@ const STORY_DEVELOP = {};
       'note_off',
       'git log --oneline -1',
     ].join("\n"),
-    routes: [{ if: "^HOTFIX: yes", goto: "fetch_main" }, { if: "^FINISHED_BEFORE\\s*$", goto: "pretest_merge" }],
+    routes: [{ if: "^HOTFIX: yes", goto: "fetch_main" }, { if: "^FINISHED_BEFORE\\s*$", goto: "merge_scan_gate" }],
   };
   // ── Hotfix path: a hotfix/<issue>-<title> branch from main, merged into main and then into develop ──
   // Every hotfix step first checks that this run is a hotfix and that the engine allows it (FACTORY_HOTFIX=on).
@@ -2666,7 +2719,8 @@ const STORY_DEVELOP = {};
       'main="$FACTORY_VAR_MAIN_BRANCH"; h=$(cat "{{run.dir}}/hotfix-branch")',
       'git merge --abort >/dev/null 2>&1 || true',
       'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$h" ] && [ -n "$(git status --porcelain)" ]; then',
-      '  git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$h" && echo "committed and pushed changes left on $h"',
+      '  # A commit made here is code the security gate did not scan (#1720): scan again, which comes back here.',
+      '  git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$h" && echo "committed and pushed changes left on $h" && { echo "MERGE_CHANGED"; exit 0; }',
       'fi',
       'git fetch -q origin || { echo "cannot fetch from GitHub"; exit 2; }',
       'git rev-parse "origin/$main" > "{{run.dir}}/main-before"',
@@ -2679,7 +2733,8 @@ const STORY_DEVELOP = {};
       'git merge --abort >/dev/null 2>&1',
       'echo "Nothing was pushed to $main. The branch $h is kept: delete it and start this issue again."; exit 1',
     ].join("\n"),
-    on_success: "test_main",
+    routes: [{ if: "^MERGE_CHANGED\\s*$", goto: "merge_scan_gate" }],
+    on_success: "merged_main_scan_gate",
   };
   const testMain = {
     id: "test_main",
@@ -2718,6 +2773,9 @@ const STORY_DEVELOP = {};
       '[ "$(git branch --show-current)" = "$main" ] || { echo "not on $main — nothing was pushed"; exit 1; }',
       'tested=$(cat "{{run.dir}}/main-tested" 2>/dev/null) || { echo "the merge result on $main did not pass the tests (or was not tested) — nothing was pushed to $main"; exit 1; }',
       '[ "$tested" = "$(git rev-parse HEAD)" ] || { echo "$main is not the commit that was tested — nothing was pushed to $main"; exit 1; }',
+      '# With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_main_scan_gate writes it to merge-gate/approved).',
+      GATE_ON,
+      `[ "$gate_on" = no ] || ${GATE_APPROVED} || { echo "the security gate did not approve this merge result of $main (merge_gate_cmds is set) — nothing was pushed to $main"; exit 1; }`,
       '# If main moved meanwhile, merge again (the secret scan of the push could not even look at a main we do not have).',
       'git fetch -q origin "$main" 2>/dev/null; if ! git merge-base --is-ancestor "origin/$main" HEAD; then echo "$main moved meanwhile — merging again"; echo "MOVED"; exit 0; fi',
       'out=$(git push origin "$main" 2>&1); code=$?; printf \'%s\\n\' "$out"',
@@ -2775,7 +2833,7 @@ const STORY_DEVELOP = {};
       { if: "^UP_TO_DATE:", goto: "hotfix_done" },
       { if: "^DEVELOP_BEHIND:", goto: "hotfix_done" },
     ],
-    on_success: "test_back",
+    on_success: "merged_back_scan_gate",
   };
   // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
   const waitBack = {
@@ -2814,7 +2872,7 @@ const STORY_DEVELOP = {};
       'if git commit -q --no-edit; then ' + SET_STATIC_DUE + '; echo "merge committed after resolving conflicts"; else fail "the merge could not be committed"; fi',
     ].join("\n"),
     routes: [{ if: "^DEVELOP_BEHIND:", goto: "hotfix_done" }],
-    on_success: "test_back",
+    on_success: "merged_back_scan_gate",
     on_failure: "resolve_back",
   };
   const testBack = {
@@ -2872,6 +2930,9 @@ const STORY_DEVELOP = {};
       '[ "$on" = "$dev" ] || behind "the workspace is on ${on:-no branch}, not on $dev, so nothing was pushed"',
       '[ -n "$tested" ] || behind "$dev was not tested after main was merged in, so nothing was pushed"',
       '[ "$tested" = "$(git rev-parse HEAD)" ] || behind "$dev is not the commit the tests passed on, so nothing was pushed"',
+      '# With merge_gate_cmds set, only the merge result the security gate approved is pushed (merged_back_scan_gate writes it to merge-gate/approved).',
+      GATE_ON,
+      `[ "$gate_on" = no ] || ${GATE_APPROVED} || behind "the security gate did not approve this merge result of $dev, so nothing was pushed"`,
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || behind "$dev has changes that are not committed, so it is not the tested commit; nothing was pushed"',
       '# A repair of the merge after the reliability approval is checked again (risky_gate_back sends it back; this is for a resumed run).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" stale); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; behind "the reliability approval is out of date after a repair of the merge, so nothing was pushed"; }',
@@ -3079,9 +3140,20 @@ const STORY_DEVELOP = {};
       'fi',
       '[ -f "{{run.dir}}/hotfix" ] && echo "HOTFIX: yes"; exit 0',
     ].join("\n"),
-    // A hotfix goes on to main; a feature (no HOTFIX line) to develop.
-    routes: [{ if: "^HOTFIX: yes\\s*$", goto: "merge_main" }],
+    // A hotfix goes on to main; a feature (no HOTFIX line) to develop. Both pass the security gate first (#1720).
+    routes: [{ if: "^HOTFIX: yes\\s*$", goto: "merge_scan_gate" }],
   };
+  const mergeGate = (id, description, onSuccess, hotfixRoute, target, back) => mergeGateStep(id, description, onSuccess, hotfixRoute, target, back, "fail");
+  const mergeScanGate = mergeGate("merge_scan_gate", "Security gate: scan the base and the head commit; a new finding at or above the level, or a scanner without a result, blocks the merge", "pretest_merge", true, "develop", false);
+  const fixScanGate = mergeGate("fix_scan_gate", "Security gate again after a fix made during the merge: scan the new head before it is merged", "merge_develop", false, "develop", false);
+  // The merge result on develop (feature, develop and any conflict resolution) is scanned against develop as it was fetched (#1720).
+  // push_develop pushes only the commit this gate approved (merge-gate/approved), so a repair made after the scan cannot reach develop.
+  const mergedScanGate = mergeGate("merged_scan_gate", "Security gate on the merge result: scan what the merge adds to develop, including any conflict resolution", "test_develop", false, "develop", false);
+  // The same for the other places where HEAD changes after a scan: the batch that test_develop cut down, the hotfix merge into main
+  // (push_main checks the approval) and the merge of main into develop with its repairs (push_back checks the approval).
+  const batchScanGate = mergeGate("batch_scan_gate", "Security gate on the batch that test_develop cut down to the commit that passed the tests", "risky_gate_develop", false, "develop", false);
+  const mergedMainScanGate = mergeGate("merged_main_scan_gate", "Hotfix: security gate on the merge result on main, before its tests", "test_main", false, "main", false);
+  const mergedBackScanGate = mergeGate("merged_back_scan_gate", "Hotfix: security gate on main merged into develop, before its tests (a block leaves develop without the fix)", "test_back", false, "develop", true);
   const mergeDevelop = {
     id: "merge_develop", on_failure: "fail",
     type: "shell",
@@ -3110,6 +3182,9 @@ const STORY_DEVELOP = {};
       'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$f" ] && [ -n "$(git status --porcelain)" ]; then',
       '  if [ "$loc" = yes ]; then git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && echo "committed changes left on $f"',
       '  else git add -A && git commit -q -m "Resolve #$FACTORY_VAR_ISSUE: remaining changes" && git push -q origin "$f" && echo "committed and pushed changes left on $f"; fi',
+      '  # A commit made here is code the security gate did not scan (#1720): give the turn back and scan again.',
+      '  "$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" @develop >/dev/null 2>&1 || { echo "could not give up develop (the area-lock release failed)"; exit 1; }',
+      '  echo "MERGE_CHANGED"; exit 0',
       'fi',
       'git fetch -q origin "$dev" || { echo "cannot fetch $dev"; exit 2; }',
       'git checkout -q -B "$dev" "origin/$dev" || { echo "cannot switch to $dev (see above)"; exit 2; }',
@@ -3128,8 +3203,8 @@ const STORY_DEVELOP = {};
       'echo "CONFLICTS merging $f into $dev:"; git diff --name-only --diff-filter=U; echo "CONFLICTS"; exit 0',
     ].join("\n"),
     // Conflicts go to the agent; any other problem stops the run with the real message.
-    routes: [{ if: "^WAIT_DEVELOP\\s*$", goto: "wait_develop" }, { if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
-    on_success: "test_develop",
+    routes: [{ if: "^WAIT_DEVELOP\\s*$", goto: "wait_develop" }, { if: "^MERGE_CHANGED\\s*$", goto: "merge_scan_gate" }, { if: "^CONFLICTS\\s*$", goto: "resolve_conflicts" }, { if: "^BATCH_LANDED\\s*$", goto: "push_develop" }],
+    on_success: "merged_scan_gate",
   };
   // The wait for the merge turn: no repository access (so no token), and a restart may cut it (not in UNCUTTABLE_STEPS).
   // The batch offer of merge_develop stays until merge_develop has the turn, so a cut here loses nothing.
@@ -3189,7 +3264,7 @@ const STORY_DEVELOP = {};
       RISKY_STALE("conflicts", '{ echo "cannot note the repair for the reliability check"; exit 1; }'),
       'git commit -q --no-edit && echo "merge committed after resolving conflicts" && ' + SET_STATIC_DUE,
     ].join("\n"),
-    on_success: "test_develop",
+    on_success: "merged_scan_gate",
     on_failure: "resolve_conflicts",
   };
   // The conflict agent ended without a result (no result event, or out of time; on_no_result): look at the work tree itself.
@@ -3250,13 +3325,13 @@ const STORY_DEVELOP = {};
   const checkMerge = checkTree(
     "check_merge",
     'f=$(cat "$d/feature-branch" 2>/dev/null); m="refs/heads/$f"',
-    "test_develop",
+    "merged_scan_gate",
     "The conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
   );
   const checkMergeBack = checkTree(
     "check_merge_back",
     'm="origin/$FACTORY_VAR_MAIN_BRANCH"',
-    "test_back",
+    "merged_back_scan_gate",
     "Hotfix: the conflict agent ended without a result: check the work tree itself (no unmerged paths, no conflict markers, the merge committed)",
   );
   // The full tests run on the merge result BEFORE the run takes its turn at develop, so several stories
@@ -3384,13 +3459,14 @@ const STORY_DEVELOP = {};
       swap(withPurge(withFailedFirst(testsRunReuse)), '\nexit "$code"', "\n" + verifyAfterLoad +
         '\n# Recorded only when the tests passed on exactly this commit: HEAD did not move and no tracked file changed meanwhile.' +
         '\nif [ "$code" -eq 0 ] && [ "$(git rev-parse HEAD)" = "$tested" ] && [ -z "$(git status --porcelain --untracked-files=no)" ]; then printf \'%s\\n\' "$tested" > "{{run.dir}}/develop-tested"; fi' +
+        '\n' + GATE_RESCAN +
         '\nexit "$code"'),
     ].join("\n"),
     // A batch search goes to GitHub with one visit for each test of it (BATCH_GITHUB, at most 12 tests, see develop-batch.mjs).
     max_visits: 25,
     // The guard above cannot use on_failure: that is red_develop, which would treat it as a red test. Routes are read
     // on success only, so the guard prints NOT_ON_DEVELOP, exits 0, and this route fails the run.
-    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }, { if: "^BATCH_GITHUB\\s*$", goto: "test_develop" }],
+    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }, { if: "^BATCH_GITHUB\\s*$", goto: "test_develop" }, { if: "^MERGE_RESCAN:", goto: "batch_scan_gate" }],
     // risky_gate_develop first: a repair after the reliability approval is checked again before develop is pushed.
     on_success: "risky_gate_develop",
     on_failure: "red_develop",
@@ -3499,7 +3575,8 @@ const STORY_DEVELOP = {};
       'git push -q origin "$f" || { echo "the fix is committed on $f but could not be pushed (see above)"; exit 1; }',
       'echo "pushed $f"; echo "pushed commit $(git rev-parse HEAD)"',
     ].join("\n"),
-    on_success: "merge_develop",
+    // the fix is code the security gate did not scan (#1720)
+    on_success: "fix_scan_gate",
   };
   // The hotfix path's copies of the develop merge steps (same prompts, wired to merge_back / test_back).
   const resolveBack = structuredClone(resolveConflicts);
@@ -3536,7 +3613,8 @@ const STORY_DEVELOP = {};
     // The fix is code the reliability approval did not see: noted before the commit; risky_gate_back stops it before develop is pushed.
     run: SET_STATIC_DUE + '\ngit add -A\n' + RISKY_STALE("staged", '{ echo "cannot note the fix for the reliability check"; exit 1; }') +
       '\nif git diff --cached --quiet; then echo "the fix changed nothing — testing again"; else git commit -q -m "Fix #$FACTORY_VAR_ISSUE after merging main into develop" && git log --oneline -1; fi',
-    on_success: "test_back",
+    // the repair is code the security gate did not scan (#1720)
+    on_success: "merged_back_scan_gate",
   };
   // After a stop (see wait_quiet_develop), landing the work says so.
   const LANDED = 'grep -qs "^stopped=yes" "{{run.dir}}/develop-moves" && echo "DEVELOP_LANDED: after $dev kept moving"';
@@ -3565,6 +3643,7 @@ const STORY_DEVELOP = {};
       '[ "$on" = "$dev" ] || refuse "the workspace is on ${on:-no branch}, not on $dev"',
       '[ -n "$tested" ] || refuse "$dev was not tested in this run (or the tests failed)"',
       '[ "$tested" = "$(git rev-parse HEAD)" ] || refuse "$dev is not the commit that test_develop tested"',
+      GATE_PUSH_DEVELOP,
       '[ -z "$(git status --porcelain --untracked-files=no)" ] || refuse "$dev has changes that are not committed, so it is not the tested commit (they are kept)"',
       'tip=""; [ -n "$f" ] && tip=$(git rev-parse -q --verify "refs/heads/$f")',
       '[ -z "$tip" ] || git merge-base --is-ancestor "$tip" "$tested" || refuse "$f has commits that are not in $dev"',
@@ -3837,9 +3916,12 @@ const STORY_DEVELOP = {};
     ...s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "commit")).map((x) => structuredClone(x)),
     byId("commit"),
     pushFeature,
+    mergeScanGate,
     pretestMerge,
     pretestTests,
     mergeDevelop,
+    mergedScanGate,
+    batchScanGate,
     waitDevelop,
     resolveConflicts,
     finishMerge,
@@ -3848,12 +3930,13 @@ const STORY_DEVELOP = {};
     redDevelop,
     fixDevelop,
     commitDevelopFix,
+    fixScanGate,
     riskyGateDevelop,
     pushDevelop,
     waitLocalTree,
     waitQuietDevelop,
-    mergeMain, testMain, redMain, pushMain,
-    mergeBack, waitBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
+    mergeMain, mergedMainScanGate, testMain, redMain, pushMain,
+    mergeBack, mergedBackScanGate, waitBack, resolveBack, finishBack, checkMergeBack, testBack, redBack, fixBack, commitBackFix, riskyGateBack, riskyCheckBack, reliabilityReviewBack, riskyBackStop, pushBack, hotfixDone, tagHotfix,
     gitflowReport,
     byId("baseline_failed"),
   ];
@@ -3872,7 +3955,7 @@ const STORY_DEVELOP = {};
       "If the repository name below starts with `local:` (here: {{vars.github_repo}}), it is a local project, and the feature branch may also hold earlier\n" +
       "commits of this change: read them with `git diff origin/{{vars.develop_branch}}...HEAD` too.");
   }
-  gitflowSteps.find((x) => x.id === "push_feature").on_success = "pretest_merge";
+  gitflowSteps.find((x) => x.id === "push_feature").on_success = "merge_scan_gate";
   gitflowSteps.find((x) => x.id === "push_develop").on_success = "report";
   // risky_approve goes back to where a recheck came from (the story's flows have only final_guard).
   gitflowSteps.find((x) => x.id === "risky_approve").routes.push({ if: "^NEXT: merge_develop\\s*$", goto: "merge_develop" }, { if: "^NEXT: push_back\\s*$", goto: "push_back" });
@@ -3958,7 +4041,7 @@ const STORY_DEVELOP = {};
       forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
       risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
       max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
+      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_gate_level: "error", flow_check: "yes", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
       test_sizes: "yes", test_activity: "yes", test_size_rules: "",
       test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
       hotfix_labels: "bug", hotfix_prefix: "hotfix/",
@@ -4600,7 +4683,8 @@ const SONAR_DELIVER_STEPS = (() => {
     jump_only: true,
     max_visits: 3,
     description: "The merge of the SonarQube fixes with the newest develop must pass the story's tests before it is pushed",
-    run: swap(tests.run, UNTESTED, DELIVER_NOT),
+    // a delivery is not cut down to another commit (no batch): no rescan line; the push checks the approval of sonar_deliver_scan (#1720)
+    run: swap(swap(tests.run, UNTESTED, DELIVER_NOT), "\n" + GATE_RESCAN, ""),
     routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: DELIVER_END }],
     on_success: "sonar_deliver_push",
     on_failure: DELIVER_END,
@@ -4611,6 +4695,7 @@ const SONAR_DELIVER_STEPS = (() => {
     max_visits: 3,
     description: "Push the tested merge of the SonarQube fixes to develop (the story's push, with its rules)",
     // The fix branch is local: there is no remote branch to delete.
+    // Only the merge result that sonar_deliver_scan approved (#1720) is pushed: the approval line of push_develop stays in this copy.
     run: "FACTORY_VAR_DELETE_MERGED_BRANCHES=no\n" + swap(push.run, UNTESTED, DELIVER_NOT),
     routes: [{ if: "^MOVED\\s*$", goto: "sonar_deliver_merge" }, { if: "^LOCAL_BUSY\\s*$", goto: DELIVER_END }, { if: "^BATCH_CHANGED\\s*$", goto: DELIVER_END }],
     on_success: DELIVER_END,
@@ -4654,9 +4739,11 @@ const SONAR_DELIVER_STEPS = (() => {
       description: "A fix that touches a risky area is not pushed: it needs a reliability approval a release cannot give",
       run: RISKY_GATE("sonar_deliver_push", "events").join("\n"),
       routes: [{ if: "^RISKY_RECHECK:", goto: DELIVER_END }],
-      on_success: "sonar_deliver_tests",
+      on_success: "sonar_deliver_scan",
       on_failure: DELIVER_END,
     },
+    // The security gate (#1720) on the merge of the fixes into develop, as for a story: a block ends the delivery, the release goes on.
+    mergeGateStep("sonar_deliver_scan", "Security gate on the merge of the SonarQube fixes with develop: a new finding at or above the level, or a scanner without a result, stops the delivery", "sonar_deliver_tests", false, "develop", false, DELIVER_END),
     tests,
     push,
     {
@@ -4933,7 +5020,7 @@ write("release-daily", {
   description: "Once a day: full tests and build on develop, then one pull request develop → main that closes the merged issues",
   workspace: "empty",
   defaults: { timeout_sec: 3600 },
-  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", security_learn_stories: "3", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes" },
+  vars: { github_repo: "owner/repo", test_cmd: "auto", build_cmd: "", slow_test_cmd: "", rehearsal_cmd: "", develop_branch: "develop", main_branch: "main", verify_timeout_min: "180", reuse_test_results: "yes", test_slots: "2", trigger_label: "", release_pr_waits: "120 180", release_pr_sign_in: "", sonar_fix: "yes", sonar_fix_size: "10", sonar_learn_size: "30", security_learn_stories: "3", static_check_cmd: "auto", delete_merged_branches: "yes", github_tests: "yes", merge_gate_cmds: "", merge_gate_level: "error" },
   steps: [
     clone,
     SONAR_SKILL_PENDING,

@@ -5,7 +5,7 @@ import { stepVisits } from "../estimate.js";
 import { baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
-import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
+import { bugStoryLive, honestHold, judgedWait, LONG_WAIT_KINDS } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
 import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-red.js";
 import { deadChains } from "./chains.js";
@@ -694,33 +694,31 @@ const testLeftovers: Detector = {
   },
 };
 
-/** The kinds of wait that count as "queued without starting" for long-wait. */
-export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "budget_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
+export { LONG_WAIT_KINDS };
 
 const longWait: Detector = {
   name: "long-wait",
   repair: "auto",
-  description: "A story waited for hours without starting. The finding names what it waits for.",
-  run({ now, asleep, config, watchers, queue, liveQueue, wokeAt }) {
+  description: "A story waited for hours without starting; a story waiting for a free slot only while no job starts. The finding names what it waits for.",
+  run({ now, asleep, config, watchers, queue, liveQueue, wokeAt, storyStart }) {
     if (asleep) return [];
     const t = now.getTime();
     const limit = config.wait_hours * HOUR;
-    type Wait = { repo: string; issue: number; since: number; status: string; watcher?: string };
+    type Wait = { repo: string; issue: number; since: number; status: string; kind: NextKind; watcher?: string };
     const found = new Map<string, Wait>();
     const add = (w: Wait) => {
       const id = `${w.repo.toLowerCase()}#${w.issue}`;
-      if (w.since > 0 && t - Math.max(w.since, num(wokeAt)) > limit && !found.has(id)) found.set(id, w);
+      // a slot wait: while story jobs start, the queue moves — a backlog, not a stop (a refinement run or a chore does not count, nor does a restart)
+      const moved = w.kind === "queued" || w.kind === "starting" ? num(storyStart) : 0;
+      if (w.since > 0 && t - Math.max(w.since, num(wokeAt), moved) > limit && !found.has(id)) found.set(id, w);
     };
     for (const { cfg, status } of watchers) {
       if (!cfg.enabled || status.lastError) continue;
       for (const held of status.holds ?? []) {
         // the reason as it holds now: a bug story may have finished, or started, since the check
         const h = honestHold(held, liveQueue ?? queue);
-        const { kind, who, blockers } = h.next;
-        if (h.issue === undefined || !LONG_WAIT_KINDS.has(kind) || who === "You") continue;
-        // a chain within one repository is normal work (dead-chain looks at those that never move)
-        if (kind === "dependency" && !blockers?.some((b) => b.repo)) continue;
-        add({ repo: h.next.repo || cfg.github_repo, issue: h.issue, since: num(h.waiting ?? h.seen), status: h.next.status, watcher: cfg.id });
+        if (h.issue === undefined || !judgedWait(h.next)) continue;
+        add({ repo: h.next.repo || cfg.github_repo, issue: h.issue, since: num(h.waiting ?? h.seen), status: h.next.status, kind: h.next.kind, watcher: cfg.id });
       }
     }
     for (const p of queue.pending) {
@@ -731,9 +729,9 @@ const longWait: Detector = {
       if (!LONG_WAIT_KINDS.has(kind)) continue;
       // the wait before the job was queued counts too
       const before = watchers.filter((w) => w.cfg.github_repo.toLowerCase() === repo.toLowerCase())
-        .flatMap((w) => w.issues ?? []).filter((i) => i.issue === issue).map((i) => num(i.waiting));
+        .flatMap((w) => w.issues ?? []).filter((i) => i.issue === issue && i.waitingJudged !== false).map((i) => num(i.waiting));
       const since = Math.min(...[num(p.enqueuedAt), ...before].filter((x) => x > 0));
-      add({ repo, issue, since, status: nextStep(kind, { repo, issue, title: "" }, { watched: true, ...data }).status });
+      add({ repo, issue, since, status: nextStep(kind, { repo, issue, title: "" }, { watched: true, ...data }).status, kind });
     }
     const byRepo = new Map<string, Wait[]>();
     for (const w of found.values()) byRepo.set(w.repo.toLowerCase(), [...(byRepo.get(w.repo.toLowerCase()) ?? []), w]);

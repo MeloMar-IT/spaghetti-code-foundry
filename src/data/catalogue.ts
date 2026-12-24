@@ -156,6 +156,7 @@ const CONTENT: CatalogueItem[] = [
 
 const SERVER: CatalogueItem[] = [
   item("state", "queue.json", "the run queue", PERSONAL),
+  item("state", "queue.json.story-start", "when a story job last started (a time), for the monitor after a restart"),
   item("state", "your-turn.json", "what waits for a person", PERSONAL),
   item("state", "status-comments.json", "status comments on issues"),
   item("state", "notices.json", "notices for the Mac", VERSIONED),
