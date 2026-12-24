@@ -247,5 +247,10 @@ export function prText(title: string, body: string, pr: number): string {
   ].join("\n");
 }
 
+/** Does this review body hold the pr-review marker (any run, any head)? */
+export function hasPrReviewMarker(body: string): boolean {
+  return new RegExp(MARKER.source).test(String(body ?? ""));
+}
+
 /** A branch name that is safe as an argument and in a path. */
 export const plainBranch = (s: string): boolean => /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(s) && !s.includes("..") && s.length <= 200;

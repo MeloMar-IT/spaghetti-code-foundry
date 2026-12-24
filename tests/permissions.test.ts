@@ -293,6 +293,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
   "DELETE roles/:name": no("roles/nope", 404),
   "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
+  "GET users/platform-logins": no("users/platform-logins", 200),
+  "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),
   "POST service-accounts": no("service-accounts", 400, {}),
   "PUT service-accounts/:id": no(`service-accounts/${UNKNOWN}`, 404, {}),

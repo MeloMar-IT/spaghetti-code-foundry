@@ -14,7 +14,7 @@ import { baselineEntry, RunPolicy } from "../src/engine/policy-hooks.js";
 import { FactsSchema } from "../src/policy/schema.js";
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform } from "../src/code-platforms/contract.js";
 import { missingPlatformText } from "../src/code-platforms/project.js";
-import { APP_PERMISSIONS, brokerRequest, containerRepoToken, NO_CONTAINER_TOKEN, PLATFORM_MAY_EXIST, PLATFORM_NEEDS_MACHINE, PLATFORM_URL_REFUSED, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
+import { APP_PERMISSIONS, brokerRequest, containerRepoToken, MERGE_PLATFORM_ONLY, NO_CONTAINER_TOKEN, PLATFORM_MAY_EXIST, PLATFORM_NEEDS_MACHINE, PLATFORM_URL_REFUSED, type BrokerContext, type BrokerExec, type ExecResult, type RepoGrant } from "../src/engine/repo-broker.js";
 import { otherRepository, REPO_OPERATIONS, RepoRequestSchema, tailBytes, unsafeGitSettings, validBranchName } from "../src/engine/repo-request.js";
 import { BASELINE_PACK, BASELINE_POLICY_ID, NO_BASELINE_CONTROLS } from "../src/policy/baseline.js";
 import { parseEvidenceEventLine } from "../src/evidence/parse.js";
@@ -131,7 +131,7 @@ function rig(over: { owner?: string; config?: object; vars?: Record<string, stri
   const ac = new AbortController();
   const evidence = runRecorder({ runDir, runId: id, vars });
   const engine = {
-    summary: { owner: over.owner ?? admin.id, workdir, runDir, vars },
+    summary: { owner: over.owner ?? admin.id, workdir, runDir, vars, runId: id },
     config: ConfigSchema.parse({ protected_branches: [], bot: { name: "Bot", email: "bot@example.com", gh_token_env: "BROKER_BOT_TOKEN" }, ...over.config }),
     baseEnv: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: "/hooks" },
     signal: ac.signal,
@@ -153,6 +153,19 @@ const repoEvents = (r: Rig) => r.events().filter((e) => e.type === "repo.operati
 const tokenRepo = (owner: { id: string }) => addRepo(owner.id, { url: "acme/app", method: "github-token", token: TOKEN });
 
 describe("the request", () => {
+  it("accepts a merge, a pull request with no body or a long one, and refuses an empty or too long body (#1876)", () => {
+    const pr = { op: "pull-request", head: "feat/x", base: "main", title: "T" };
+    expect(RepoRequestSchema.safeParse({ op: "merge", head: "feat/x" }).success).toBe(true);
+    expect(RepoRequestSchema.safeParse({ op: "merge", head: "feat/x", base: "main" }).success).toBe(false);
+    expect(RepoRequestSchema.safeParse({ op: "merge", head: "-bad" }).success).toBe(false);
+    expect(RepoRequestSchema.safeParse(pr).success).toBe(true);
+    expect(RepoRequestSchema.safeParse({ ...pr, body: "x".repeat(60000) }).success).toBe(true);
+    expect(RepoRequestSchema.safeParse({ ...pr, body: "x".repeat(60001) }).success).toBe(false);
+    expect(RepoRequestSchema.safeParse({ ...pr, body: "" }).success).toBe(false);
+    // merge is not an operation of an agent step's repo_ops
+    expect((REPO_OPERATIONS as readonly string[]).includes("merge")).toBe(false);
+  });
+
   it("accepts a valid request of every operation and refuses a field it does not know", () => {
     const valid = [
       { op: "clone" },
@@ -1223,6 +1236,82 @@ describe("a plugin code platform (#1875)", () => {
     const res = await brokerRequest(rig({ exec: f.exec, config: onPlatform }).ctx, { op: "push", branch: "feat/x" }, grant());
     expect(res.outcome).toBe("done");
     expect(f.ops().some((c) => c.cmd === "git" && c.args[0] === "push")).toBe(true);
+  });
+
+  describe("a merge (#1876)", () => {
+    const MERGE = { op: "merge", head: "feat/x" } as const;
+    const mergeGrant = (over: Partial<RepoGrant> = {}) => prGrant({ operations: ["pull-request.write", "pull-request.merge"] as never, ...over });
+    const supplyMerge = (merge: (id: number) => unknown = () => ({ merged: true, sha: "a".repeat(40) })) => {
+      const merges: number[] = [];
+      const noop = () => undefined;
+      const read = readCodePlatform({ name: "fakeplat", openChange: () => ({ id: 7, url: URL_OK }), updateChange: noop, mergeChange: (_r: string, id: number) => (merges.push(id), merge(id)), checks: noop, reviews: noop, comment: noop });
+      if (!("platform" in read)) throw new Error(read.problem);
+      expect(supplyCodePlatform({ owner: "test", plugin: "fake", platform: read.platform, report: () => undefined })).toBe("ok");
+      return merges;
+    };
+    const pr = (r: Rig) => brokerRequest(r.ctx, { ...PR, draft: undefined }, mergeGrant());
+
+    it("merges the pull request the run opened, as one merge event with the machine credential", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      expect((await pr(r)).outcome).toBe("done");
+      const res = await brokerRequest(r.ctx, MERGE, mergeGrant());
+      expect(res).toMatchObject({ outcome: "done", output: `merged pull request 7 as ${"a".repeat(40)}` });
+      expect(merges).toEqual([7]);
+      expect(repoEvents(r).map((e) => [e.operation, e.outcome, e.credential, e.branch])).toEqual([["pull-request", "done", "machine", "feat/x"], ["merge", "done", "machine", "feat/x"]]);
+    });
+
+    it("refuses a merge on a GitHub repository, and never calls gh", async () => {
+      const f = fakeExec();
+      const res = await brokerRequest(rig({ exec: f.exec }).ctx, MERGE, mergeGrant());
+      expect(res).toMatchObject({ outcome: "failed", output: MERGE_PLATFORM_ONLY });
+      expect(f.calls.some((c) => c.cmd === "gh")).toBe(false);
+    });
+
+    it("refuses a merge when the grant does not allow it, and when the autonomy level is below delivery", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      expect(await brokerRequest(r.ctx, MERGE, prGrant())).toMatchObject({ outcome: "refused", refusal: "not-in-profile" });
+      r.engine.summary.autonomy = { level: "guarded-write", flow: "guarded-write" };
+      expect(await brokerRequest(r.ctx, MERGE, mergeGrant())).toMatchObject({ outcome: "refused", refusal: "policy" });
+      expect(merges).toEqual([]);
+    });
+
+    it("refuses a grant whose credential ceiling is below machine", async () => {
+      const merges = supplyMerge();
+      const res = await brokerRequest(rig({ exec: fakeExec().exec, config: onPlatform }).ctx, MERGE, mergeGrant({ credential: "repository" }));
+      expect(res).toMatchObject({ outcome: "refused", refusal: "no-credential", output: PLATFORM_NEEDS_MACHINE });
+      expect(merges).toEqual([]);
+    });
+
+    it("fails for a branch this run did not open, and records a failed merge event", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      const res = await brokerRequest(r.ctx, MERGE, mergeGrant());
+      expect(res).toMatchObject({ outcome: "failed", output: expect.stringContaining("did not open a pull request for feat/x") });
+      expect(merges).toEqual([]);
+      expect(repoEvents(r)[0]).toMatchObject({ operation: "merge", outcome: "failed" });
+    });
+
+    it("makes no call when the channel's signal is aborted, also during the git settings check", async () => {
+      const merges = supplyMerge();
+      const r = rig({ exec: fakeExec().exec, config: onPlatform });
+      expect((await pr(r)).outcome).toBe("done");
+      const ac = new AbortController();
+      let aborted = false;
+      const exec: BrokerExec = async (_cmd, _args, o) => {
+        // the check of the workspace's git settings is stopped by the channel's signal
+        expect(o.signal).toBe(ac.signal);
+        ac.abort();
+        aborted = true;
+        return { exitCode: null, stdout: "", stderr: "", aborted: true };
+      };
+      const res = await brokerRequest({ ...r.ctx, exec, signal: ac.signal }, MERGE, mergeGrant());
+      expect(aborted).toBe(true);
+      expect(res.outcome).toBe("failed");
+      expect(res.output).toContain("cancelled");
+      expect(merges).toEqual([]);
+    });
   });
 
   it("uses gh for an explicit github", async () => {

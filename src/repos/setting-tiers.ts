@@ -98,7 +98,8 @@ for (const name of ["develop_branch", "main_branch", "ref", "hotfix_labels", "ho
 rules["vars.review_status"] = t3("a check that can block the merge of pull requests");
 rules["vars.release_pr_sign_in"] = t3("names a stored token that opens the release pull request");
 rules["vars.forbidden_paths"] = t3("a protection: which paths the agent may not change");
-rules["vars.quarantine_protected"] = t3("a protection: which tests may not be quarantined");
+for (const name of ["deps_check", "deps_licences_allowed", "deps_licences_refused"]) rules[`vars.${name}`] = t3("a protection: which dependencies a story may add");
+rules["vars.quarantine_protected"] =t3("a protection: which tests may not be quarantined");
 
 for (const name of [
   "feature_prefix", "docs_required", "union_merge_files", "trigger_label", "max_files", "max_code_lines", "delete_merged_branches",

@@ -1,4 +1,4 @@
-import { nextStep } from "../next-step.js";
+import { nextStep, type NextKind, type NextStep } from "../next-step.js";
 import type { Hold, TrackedIssue } from "./watcher.js";
 
 /** The part of Scheduler.queue() that tells whether a bug story is live. */
@@ -36,9 +36,20 @@ export function honestHold(h: Hold, q: LiveJobs): Hold {
 
 const holdKey = (h: Hold) => `${h.issue ?? ""}|${h.next.kind}|${h.next.runId ?? ""}`;
 
+/** The kinds of wait that count as "queued without starting" for long-wait. */
+export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "budget_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
+
+/** Does long-wait judge this wait? Not a wait for a person, a kind it knows, and not a chain within one repository. */
+export function judgedWait(next: Pick<NextStep, "kind" | "who" | "blockers">): boolean {
+  if (next.who === "You" || !LONG_WAIT_KINDS.has(next.kind)) return false;
+  // a chain within one repository is normal work (dead-chain looks at those that never move)
+  if (next.kind === "dependency") return !!next.blockers?.some((b) => b.repo);
+  return true;
+}
+
 /**
- * Since when each issue waits (`long-wait`): the earliest time of its holds and of its queued job in the last check,
- * whatever the kind. A hold that waited for a person does not count: that wait ended with the answer.
+ * Since when each issue waits (`long-wait`): the earliest time of its holds and of its queued job in the last check.
+ * A wait that long-wait does not judge (a person, a limit, a release, an epic, a chain within the repository) does not count.
  */
 export function waitStarts(holds: readonly Hold[], tracked: readonly TrackedIssue[] = []): Map<number, string> {
   const out = new Map<number, string>();
@@ -46,17 +57,20 @@ export function waitStarts(holds: readonly Hold[], tracked: readonly TrackedIssu
     const have = out.get(issue);
     if (at && (!have || at < have)) out.set(issue, at);
   };
-  for (const t of tracked) add(t.issue, t.waiting);
-  for (const h of holds) if (h.issue !== undefined && h.next.who !== "You") add(h.issue, h.waiting ?? h.seen);
+  for (const t of tracked) if (t.waitingJudged !== false) add(t.issue, t.waiting);
+  for (const h of holds) if (h.issue !== undefined && judgedWait(h.next)) add(h.issue, h.waiting ?? h.seen);
   return out;
 }
 
 /** Sets `seen` (per issue, kind and run) and `waiting` (per issue, from `starts` of the last check) on the holds of this check. */
 export function stampHolds(before: readonly Hold[], holds: Hold[], now: string, starts: ReadonlyMap<number, string> = waitStarts(before)): void {
-  const seen = new Map(before.map((h) => [holdKey(h), h.seen]));
+  const prev = new Map(before.map((h) => [holdKey(h), h]));
   for (const h of holds) {
-    h.seen = seen.get(holdKey(h)) ?? now;
-    if (h.issue !== undefined) h.waiting = starts.get(h.issue) ?? h.seen;
+    const old = prev.get(holdKey(h));
+    h.seen = old?.seen ?? now;
+    // a wait that long-wait ignored before and judges now starts its clock now, not at the old `seen`
+    const judgedNow = !!old && !judgedWait(old.next) && judgedWait(h.next);
+    if (h.issue !== undefined) h.waiting = starts.get(h.issue) ?? (judgedNow ? now : h.seen);
   }
 }
 
