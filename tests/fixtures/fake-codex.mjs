@@ -204,6 +204,9 @@ for (const line of prompt.split("\n")) {
   if (sh) shown.push(`hash of ${sh[1]}: ${process.env[sh[1]] === undefined ? "(unset)" : createHash("sha256").update(process.env[sh[1]]).digest("hex")}`);
   if (line === "SHOWALLENV") shown.push(`env: ${Object.keys(process.env).sort().join(" ")}`);
   if (line === "SHOWCODEXHOME") codexHomeLine = showCodexHome();
+  // "ENV_DUMP <path>": writes the whole environment to <path> (JSON), to prove what the agent was given.
+  const envDump = line.match(/^ENV_DUMP (.+)$/);
+  if (envDump) writeFileSync(envDump[1], JSON.stringify(process.env));
   const rf = line.match(/^CODEX_REFRESH (.*)$/);
   if (rf) writeFileSync(`${process.env.CODEX_HOME}/auth.json`, rf[1]);
   if (line === "SHOWGHDIR") {

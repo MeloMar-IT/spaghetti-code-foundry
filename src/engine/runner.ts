@@ -24,6 +24,7 @@ import { containerRepoToken } from "./repo-broker.js";
 import { CANNOT_READ, hideKeyVars, redactText, requireRedaction } from "../credentials/redact.js";
 import { aiAccountIdsOf, hideAiAccounts } from "../auth/ai-accounts.js";
 import { hideAiToken } from "../auth/ai-token.js";
+import { hideDeployToken, hideStoredDeployToken } from "../auth/deploy-token.js";
 import { stepRepoOps, type Flow, type Step } from "../flow/schema.js";
 import { notifyRun } from "../notify.js";
 import {
@@ -666,6 +667,9 @@ async function drive(
   hideKeyVars(providerKeyVars(config));
   hideAiToken();
   hideAiAccounts();
+  // the deploy token is never given to a step, but a stored one is hidden in every output, also in a fresh process (the command line)
+  hideDeployToken();
+  await hideStoredDeployToken(log);
   // A credential read that fails before a kept step is picked up interrupts the run again: the next resume finds the step (#1618).
   const startRefused = (e: unknown): Promise<RunSummary> => {
     let reason = (e as Error).message;

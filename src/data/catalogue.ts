@@ -107,6 +107,8 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "ai-accounts-pending.set-aside.*.json", "such a record that was not replayed, because the log shows another removal (ids and kinds only, never a secret)", { ...PERSONAL, ...VERSIONED }),
   item("state", "plugin-install-pending.json", "a plugin install whose audit line may not be written yet (the module name only, never options)", { ...PERSONAL, ...VERSIONED }),
   item("state", "environments-pending.json", "an environments change whose audit line may not be written yet (names and actor only)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "deploy-token-pending.json", "a deploy token change whose audit line may not be written yet (action and actor only, never the token)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "deploy-token-rev.json", "a random id that changes with every deploy token change, so a running server notices a change made by the command line (never the token)", { ...PERSONAL, ...VERSIONED }),
   item("state", "copilot-token-pending.json", "a Copilot token change whose audit line may not be written yet (action and actor only, never the token)", { ...PERSONAL, ...VERSIONED }),
   item("essential", "app-repos.json","repositories of the GitHub App", { ...PERSONAL, ...VERSIONED }),
   item("essential", "limits.json", "limits per account", { ...PERSONAL, ...VERSIONED }),
