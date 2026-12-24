@@ -105,7 +105,8 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
       writeFileSync(reviewRulesPath(), "{ not json");
       const failed = await run();
       expect(failed.status).toBe("failed");
-      expect(ids(failed)).toEqual(["read_pr", "clone"]);
+      // the failing clone step leads to status_error (the commit status), which ends the run as failed; nothing is reviewed or posted
+      expect(ids(failed)).toEqual(["read_pr", "clone", "status_error"]);
       expect(posted()).toHaveLength(0);
       expect(existsSync(join(failed.workdir!, "rules.md"))).toBe(false);
       writeFileSync(reviewRulesPath(), JSON.stringify({ version: 1, repos: {} }));
