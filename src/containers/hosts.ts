@@ -12,6 +12,7 @@ import { declaredToolProfile } from "../tool-profile/session.js";
 import type { ToolProfile } from "../tool-profile/schema.js";
 import { checkedConnectorIds } from "../workspaces/list.js";
 import { workspaceConnectors } from "../workspaces/index.js";
+import { pluginHostLookup, type PluginHostLookup } from "../plugins/needs.js";
 import { withConnectorHosts, flowConnectors, type ConnectorListing } from "./connector-hosts.js";
 import { flowAgentTargets } from "./credentials.js";
 import { MAX_EGRESS_HOSTS, isEgressHost } from "./requests.js";
@@ -40,6 +41,8 @@ export interface HostsDeps {
   watcherConnectors?: unknown;
   /** The declared tool profile saved with the run (`null`: it could not be read). */
   toolProfile?: unknown;
+  /** The declared hosts of a loaded plugin by its label (default: the registry the plugin loader fills). */
+  pluginHosts?: (plugin: string) => PluginHostLookup;
 }
 
 export function runEgressHosts(d: HostsDeps): { hosts: string[]; lines: string[]; connectors: ConnectorListing } {
@@ -104,9 +107,35 @@ export function runEgressHosts(d: HostsDeps): { hosts: string[]; lines: string[]
     lines.push(`network: connector hosts: ${c.added.length ? c.added.join(", ") : "none"}`);
     for (const g of c.gaps) lines.push(`network: connector ${g.id} cannot be reached from the run container: ${g.why}`);
   }
+  // the declared hosts of the plugins the flow names, after everything else (#1771)
+  const all = [...c.hosts];
+  const names = [...new Set(d.flow.plugins ?? [])];
+  if (names.length > 0) {
+    const lookup = d.pluginHosts ?? pluginHostLookup;
+    const added: string[] = [];
+    for (const name of names) {
+      const r = lookup(name);
+      if (r.kind === "missing") lines.push(`network: plugin ${name} is not loaded, so its hosts are not added`);
+      else if (r.kind === "shared") lines.push(`network: plugin ${name} is shared by two loaded plugins, so its hosts are not added`);
+      else {
+        let full = false;
+        for (const h of r.hosts) {
+          if (all.includes(h)) continue;
+          if (all.length >= MAX_EGRESS_HOSTS) {
+            full = true;
+            continue;
+          }
+          all.push(h);
+          added.push(h);
+        }
+        if (full) lines.push(`network: plugin ${name}: the run's list of hosts is full; some of its hosts were left out`);
+      }
+    }
+    lines.push(`network: plugin hosts: ${added.length ? added.join(", ") : "none"}`);
+  }
   const models = [...new Set(modelList.map((h) => h.toLowerCase()))];
-  lines.push(`network: ${c.hosts.length} hosts through the run's proxy: ${models.length ? models.join(", ") : "no model host"}`);
-  return { hosts: c.hosts, lines, connectors: { listed: c.listed, gaps: c.gaps } };
+  lines.push(`network: ${all.length} hosts through the run's proxy: ${models.length ? models.join(", ") : "no model host"}`);
+  return { hosts: all, lines, connectors: { listed: c.listed, gaps: c.gaps } };
 }
 
 /** The connectors the flow's steps are granted. A declared profile that cannot be read grants nothing. Never throws. */

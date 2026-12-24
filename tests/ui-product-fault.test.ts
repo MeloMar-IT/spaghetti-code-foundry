@@ -103,6 +103,63 @@ describe("renderProductFault", () => {
     expect(t).toContain("None: a person has to fix it");
   });
 
+  describe("the urgent part (#1805)", () => {
+    const labels = (b: FakeElement) => b.all("button").map((x) => x.textContent);
+    const press = (b: FakeElement, text: string) => b.all("button").find((x) => x.textContent === text)!;
+    const draw = async (over: any = {}, a: any = {}) => {
+      const b = box();
+      const api = { productFault: vi.fn(async () => ({ fault: fault(over) })), productFaultHotfix: vi.fn(async () => ({})), ...a };
+      await pf.renderProductFault(b, { id: ID, a: api });
+      return { b, api };
+    };
+
+    it("offers Mark urgent only while there is no story, and no urgent button for a story that is made", async () => {
+      expect(labels((await draw({ story: undefined })).b)).toEqual(["Mark urgent"]);
+      expect(labels((await draw()).b)).toEqual([]);
+      expect(labels((await draw({ story: undefined, urgent: { by: "person" }, hotfix: "waiting" })).b)).toEqual(["Approve hotfix", "Build as a normal bug"]);
+    });
+
+    it("offers Approve hotfix and Build as a normal bug for a waiting bug, and nothing once decided or when it is not a bug", async () => {
+      const waiting = { urgent: { by: "alert" }, hotfix: "waiting" };
+      expect(labels((await draw(waiting)).b)).toEqual(["Approve hotfix", "Build as a normal bug"]);
+      expect((await draw(waiting)).b.textContent).toContain("Urgent: the change waits for a decision");
+      expect(labels((await draw({ ...waiting, hotfix: "approved", hotfixNote: "The labels are added at the next check of the monitor." })).b)).toEqual([]);
+      expect((await draw({ ...waiting, hotfix: "approved", hotfixNote: "The labels are added at the next check of the monitor." })).b.textContent).toContain("The labels are added at the next check");
+      expect(labels((await draw({ ...waiting, verdict: "person", forPerson: true })).b)).toEqual([]);
+    });
+
+    it("shows why only Build as a normal bug is left, and disables Approve when this account may not approve", async () => {
+      const waiting = { urgent: { by: "alert" }, hotfix: "waiting" };
+      const off = await draw({ ...waiting, hotfixOff: "Hotfixes to main are switched off." });
+      expect(labels(off.b)).toEqual(["Build as a normal bug"]);
+      expect(off.b.textContent).toContain("Hotfixes to main are switched off.");
+      const refused = await draw({ ...waiting, approveRefused: "You started this change, and here a second person must approve it." });
+      expect(press(refused.b, "Approve hotfix").disabled).toBe(true);
+      expect(press(refused.b, "Build as a normal bug").disabled).toBe(false);
+      expect(refused.b.textContent).toContain("a second person must approve it");
+    });
+
+    it("calls the server with the action and draws the page again", async () => {
+      const { b, api } = await draw({ urgent: { by: "alert" }, hotfix: "waiting" });
+      press(b, "Approve hotfix").click();
+      await vi.waitFor(() => expect(api.productFault).toHaveBeenCalledTimes(2));
+      expect(api.productFaultHotfix).toHaveBeenCalledWith(ID, "approve");
+      const { b: c, api: apiC } = await draw({ story: undefined });
+      press(c, "Mark urgent").click();
+      await vi.waitFor(() => expect(apiC.productFault).toHaveBeenCalledTimes(2));
+      expect(apiC.productFaultHotfix).toHaveBeenCalledWith(ID, "urgent");
+    });
+
+    it("enables the button again and shows the error when the call fails", async () => {
+      const { b, api } = await draw({ urgent: { by: "alert" }, hotfix: "waiting" }, { productFaultHotfix: vi.fn(async () => { throw status(409); }) });
+      const decline = press(b, "Build as a normal bug");
+      decline.click();
+      await vi.waitFor(() => expect(api.productFaultHotfix).toHaveBeenCalledWith(ID, "decline"));
+      await vi.waitFor(() => expect(decline.disabled).toBe(false));
+      expect(api.productFault).toHaveBeenCalledTimes(1); // no redraw after a failure
+    });
+  });
+
   it("shows one note for a fault that is not there or not yours, and an error with retry otherwise", async () => {
     for (const s of [404, 403]) {
       const b = box();

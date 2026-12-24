@@ -130,6 +130,27 @@ describe("same step failing", () => {
   const failedAt = (step: string, issue: string, over: Partial<RunSummary> = {}) =>
     run({ reason: `step "${step}" failed: boom`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: step, ok: false, error: "boom" })], ...over });
 
+  describe("a wait for the merge turn of develop (#1878)", () => {
+    const wait = (issue: string, output: string, step = "wait_develop") =>
+      run({ reason: `step "${step}" failed: exit 1`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef([{ id: step, type: "shell", run: "x" }]), history: [rec({ id: step, ok: false, error: "exit 1", output })] });
+    const timeout = "TIMEOUT: waiting for run 20261001-110000-aaaa (@develop)\ndevelop stayed locked for 8 hours";
+
+    it("does not count a TIMEOUT of the develop lock", () => {
+      expect(find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, timeout)) })).toEqual([]);
+    });
+
+    it("still counts a failure of wait_develop without a TIMEOUT line, and the same output at another step", () => {
+      const plain = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, "could not take the merge turn of develop")) });
+      expect(plain.map((x) => x.fingerprint)).toEqual(["same-step-failing|acme/app|issue-gitflow|wait_develop"]);
+      const other = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, timeout, "build")) });
+      expect(other).toHaveLength(1);
+    });
+
+    it("counts only the issues that are not timeouts", () => {
+      expect(find("same-step-failing", { runs: [wait("1", timeout), wait("2", timeout), wait("3", "boom")] })).toEqual([]);
+    });
+  });
+
   describe("error lines of the step's output", () => {
     const withOutput = (type: string, output: string, issue: string) =>
       run({ reason: 'step "build" failed: exit code 1', vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: "build", type: type as never, ok: false, error: "exit code 1", output })] });
@@ -952,7 +973,7 @@ describe("slow step", () => {
       const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
       expect(f).toHaveLength(1);
       expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
-      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100, slow_by_whole_time: 3 });
     });
   });
 
@@ -976,7 +997,7 @@ describe("slow step", () => {
     it("reports the same visits without the timing figures, as before", () => {
       const f = find("slow-step", { runs: runsOf(window, false), history: buildHistory(runsOf(baseline, false)) });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14 });
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14, slow_by_whole_time: 8 });
     });
 
     it.each([
@@ -1030,13 +1051,55 @@ describe("slow step", () => {
       const f = find("slow-step", { runs: visitsOf(false), history: baseline });
       expect(f).toHaveLength(1);
       expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
-      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40 });
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40, slow_by_whole_time: 5 });
     });
 
     it("reports visits with model turns much slower than the other agent visits", () => {
       const f = find("slow-step", { runs: visitsOf(true, 5), history: baseline });
       expect(f).toHaveLength(1);
       expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
+    });
+  });
+
+  describe("an agent step that runs the tests itself (address_reliability, #1880)", () => {
+    // Made-up figures built from the report (5 of 15 slow, usual 0%, usual 2 minutes, slowest 18): the run records were not available.
+    const reliabilityFlow = flowDef([{ id: "implement", type: "claude", prompt: "p" }, { id: "address_reliability", type: "claude", prompt: "p" }]);
+    /** A visit of `min` minutes at the usual 7.5 s per model turn; the rest is tool time. */
+    const usualSpeed = { turns: 12, modelMs: 1.5 * MIN, toolMs: 0.5 * MIN, calls: 11 };
+    const longSpeed = (min: number, full: number) => ({ turns: 24, modelMs: 3 * MIN, toolMs: (min - 3) * MIN, calls: 22 + 2 * full });
+    /** The same minutes with model turns four to eight times slower than usual. */
+    const slowTurns = (min: number) => ({ turns: 12, modelMs: (min - 1) * MIN, toolMs: MIN, calls: 12 });
+    const runOf = (min: number, endedMinAgo: number, extra: Partial<StepRecord> = {}) =>
+      done(2, { flowDef: reliabilityFlow, history: [rec({ id: "address_reliability", type: "claude", durationMs: min * MIN, startedAt: ago((endedMinAgo + min) * MIN), ...extra })] });
+    const baseline = buildHistory(Array.from({ length: 12 }, () => runOf(2, 500, { agentTime: usualSpeed })));
+    const window = (long: (min: number) => Partial<StepRecord>) => [
+      ...Array.from({ length: 10 }, (_, i) => runOf(2, 10 + 10 * i, { agentTime: usualSpeed })),
+      ...[7, 9, 12, 15, 18].map((min, i) => runOf(min, 10 + 10 * i, long(min))),
+    ];
+    const withTests = (min: number) => ({ testRuns: { full: 2 }, agentTime: longSpeed(min, 2) });
+
+    it("does not report visits whose long tool time is their own test runs", () => {
+      expect(find("slow-step", { runs: window(withTests), history: baseline })).toEqual([]);
+    });
+
+    it("reports the same visits without test runs, as the report shows", () => {
+      const f = find("slow-step", { runs: window((min) => ({ agentTime: longSpeed(min, 0) })), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|address_reliability");
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 15, usual_slow_percent: 0, usual_minutes: 2, slowest_minutes: 18 });
+    });
+
+    it("counts the slow visits that were judged on their whole time", () => {
+      const f = find("slow-step", { runs: window(() => ({})), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.evidence.counts).toMatchObject({ slow_visits: 5, visits: 15, slow_by_whole_time: 5 });
+    });
+
+    it("still reports visits with test runs whose model turns are much slower", () => {
+      const f = find("slow-step", { runs: window((min) => ({ testRuns: { full: 1 }, agentTime: slowTurns(min) })), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.evidence.counts).toMatchObject({ slow_visits: 5, visits: 15 });
+      expect(f[0]?.evidence.counts).not.toHaveProperty("slow_by_whole_time");
     });
   });
 
@@ -1493,7 +1556,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1525,8 +1588,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(42); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(42);
+    expect(info).toHaveLength(43); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(43);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

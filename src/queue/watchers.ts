@@ -36,7 +36,29 @@ import type { DiskInput } from "../disk.js";
 import { Watcher, type LabelCorrection, type WatcherStatus } from "./watcher.js";
 import { investigateFinding } from "../monitor/investigate.js";
 import { investigateOpenFaults } from "../product-faults/investigate.js";
+import { faultHotfixPolicy } from "../product-faults/hotfix.js";
+import { labelNames } from "./status-labels.js";
 import { fileFaultStories } from "../product-faults/stories.js";
+
+/**
+ * Is there a run on record for this story: a finished or parked one, one waiting in the queue or one running? A parked story has lost its
+ * build label and every status label, so the runs are what show that a watcher took it.
+ */
+export function storyHasRun(sched: Pick<Scheduler, "runsMatching" | "queue" | "get">, repo: string, issue: number): boolean {
+  const key = String(issue);
+  const same = (r: string | undefined): boolean => r?.toLowerCase() === repo.toLowerCase();
+  // All runs are searched (a limit would cut the list before the filter). A run folder that cannot be read may be the story's run: the
+  // answer is then "unknown", and the caller holds instead of treating the story as untaken.
+  const { found, unreadable } = sched.runsMatching((b) => same(b.githubRepo) && b.issue === key);
+  if (found.length > 0) return true;
+  if (unreadable > 0) throw new Error(`${unreadable} run records cannot be read`);
+  const q = sched.queue();
+  if (q.pending.some((p) => same(p.githubRepo) && p.issue === key)) return true;
+  return q.active.some((a) => {
+    const v = sched.get(a.runId)?.vars;
+    return same(v?.github_repo) && v?.issue === key;
+  });
+}
 
 /** The monitor waits at most this long for the budget of one repository. */
 const BUDGET_REFRESH_MS = 30_000;
@@ -347,6 +369,7 @@ export class WatcherManager {
             names: (t) => collectNames(t, this.o.config()),
             guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
             policy: (t) => this.gapPolicy(t),
+            tookRun: (t, n) => storyHasRun(this.o.scheduler, t, n),
             signIn: async (t, fn) => {
               const w = this.o.config().watchers.find((x) => x.enabled && x.source === "issues" && x.github_repo.toLowerCase() === t.toLowerCase());
               const id = w ? this.identityOf(w) : undefined;
@@ -370,9 +393,16 @@ export class WatcherManager {
   /** The build label of the repository, and whether its autonomy level lets a story be built (the level of the watcher's flow). */
   private gapPolicy(repo: string): GapPolicy {
     const watchers = this.o.config().watchers;
-    const flow = watchers.find((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase())?.flow ?? "default";
+    const watcher = watchers.find((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase());
+    const flow = watcher?.flow ?? "default";
     const level = runAutonomyAtStart({ githubRepo: repo, flow }).autonomy.level;
-    return gapPolicyFor(level, buildLabelFor(watchers, repo));
+    // The hotfix labels of the flow when its hotfix path is on: a story whose build label is one of them is not made (#1805).
+    // The status labels show that a run started on a story, so a late label call never restores the build label of a story a run has taken.
+    return {
+      ...gapPolicyFor(level, buildLabelFor(watchers, repo)),
+      hotfix: faultHotfixPolicy(this.o.config(), this.o.repo, repo).labels ?? [],
+      status: watcher ? Object.values(labelNames(watcher)) : [],
+    };
   }
 
   /** The repositories with an enabled issues watcher, in lower case. */
