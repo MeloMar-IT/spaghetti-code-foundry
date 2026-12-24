@@ -323,7 +323,7 @@ export async function ensureSignedIn(a = api, reload = () => location.reload(), 
 /** True for an account with the role admin. */
 export const isAdmin = (user) => user?.role === "admin";
 
-const USER_HASH = /^#\/(home|setup|agents|help|change\/[\w-]+|start-guide|start|epics(\/[\w-]+)?|runs(\/[\w-]+)?|refinement(\/[\w-]+)?|repos(\/[\w-]+)?|plugins\/[a-z0-9-]+\/[a-z0-9-]+)$/;
+const USER_HASH = /^#\/(home|setup|agents|help|change\/[\w-]+|start-guide|start|epics(\/[\w-]+)?|campaigns(\/[\w-]+)?|runs(\/[\w-]+)?|refinement(\/[\w-]+)?|repos(\/[\w-]+)?|plugins\/[a-z0-9-]+\/[a-z0-9-]+)$/;
 // One run opened on its "What changed" tab: the same page as the run, so it is not a route of its own.
 const USER_RUN_TAB = /^#\/runs\/[\w-]+\/changes$/;
 // Only these pages take a query (filters, or the tools Setup check is asked about) in their address.
