@@ -548,16 +548,17 @@ const slowStep: Detector = {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number; whole: number }>();
     for (const run of runs) {
       for (const v of stepVisits(run, history, factor, SLOW_STEP_MIN_SAMPLES)) {
         if (v.endedAt < from || v.endedAt > now.getTime()) continue;
         const key = `${repoOf(run)}|${run.flow}|${v.id}`;
-        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity };
+        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity, whole: 0 };
         groups.set(key, g);
         g.visits += 1;
         g.expected += v.usualSlowShare;
         if (!v.slow) continue;
+        if (v.speed === "whole") g.whole += 1;
         g.ends.push(v.endedAt);
         g.slowest = Math.max(g.slowest, v.perRunMs);
         g.usual = Math.min(g.usual, v.usualMs);
@@ -572,7 +573,7 @@ const slowStep: Detector = {
         fingerprint: `slow-step|${key}`,
         severity: "minor" as const,
         summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} of ${g.visits} times in ${within_hours} hours (usually ${percent}% of its visits).`,
-        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN), ...(g.whole ? { slow_by_whole_time: g.whole } : {}) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
         about: "foundry" as const,
         ...(g.repo ? { repo: g.repo } : {}),
       };

@@ -571,6 +571,75 @@ describe("texts", () => {
   });
 });
 
+describe("an agent visit that ran its own tests (#1880)", () => {
+  const agentFlow = { name: "f", steps: [{ id: "b", type: "claude", prompt: "p" }] };
+  const speed = { turns: 10, modelMs: 90_000, toolMs: 30_000, calls: 10 };
+  const agent = (min: number, extra: object = {}) => run({ flowDef: agentFlow, history: [rec("b", min, { type: "claude", agentTime: speed, ...extra })] });
+  const many = (n: number, min: number, extra: object = {}) => Array.from({ length: n }, () => agent(min, extra));
+  const judge = (usual: RunSummary[], visit: RunSummary) => stepVisits(visit, buildHistory(usual), 3, 10)[0]!;
+  /** 30 turns of 9 s and 30 calls of 27 s: the tool time holds test runs. */
+  const longTools = { turns: 30, modelMs: 270_000, toolMs: 810_000, calls: 30 };
+
+  it("is not slow when only its own test runs made the calls long", () => {
+    const usual = many(10, 2);
+    expect(judge(usual, agent(18, { testRuns: { full: 2 }, agentTime: longTools })).slow).toBe(false);
+    expect(judge(usual, agent(18, { testRuns: { below: 1 }, agentTime: longTools })).slow).toBe(false);
+    expect(judge(usual, agent(18, { testRunsMissing: true, agentTime: longTools })).slow).toBe(false);
+    expect(judge(usual, agent(18, { agentTime: longTools })).slow).toBe(true);
+  });
+
+  it("compares the usual visits only on the turns when its own tool time is not compared", () => {
+    // 8 usual visits of 14 minutes that were slow only in their tool time, and 12 normal visits
+    // 1.5 minutes of model time and 11.5 of tool time: 69 s per call against the usual 3 s
+    const toolSlow = { turns: 10, modelMs: 90_000, toolMs: 690_000, calls: 10 };
+    const usual = [...many(12, 2), ...Array.from({ length: 8 }, () => agent(14, { agentTime: toolSlow }))];
+    const visit = judge(usual, agent(15, { testRuns: { full: 1 }, agentTime: { turns: 10, modelMs: 90_000, toolMs: 750_000, calls: 10 } }));
+    expect(visit).toMatchObject({ slow: false, usualSlowShare: 0 });
+    // an untested visit with the same tool time is compared with the tool time of the usual visits
+    expect(judge(usual, agent(15, { agentTime: { turns: 10, modelMs: 90_000, toolMs: 750_000, calls: 10 } })).usualSlowShare).toBeCloseTo(8 / 20);
+  });
+
+  it("counts the usual visits on the turns too when no tool-call baseline is left", () => {
+    // 12 usual visits with test runs (no tool-call figures): 4 of them long at the usual speed, so slow on whole time only
+    const tested = { testRuns: { full: 1 } };
+    const longTested = { ...tested, agentTime: { turns: 10, modelMs: 90_000, toolMs: 750_000, calls: 10 } };
+    const usual = [...many(8, 2, tested), ...Array.from({ length: 4 }, () => agent(14, longTested))];
+    const visit = judge(usual, agent(15, { agentTime: { turns: 10, modelMs: 90_000, toolMs: 750_000, calls: 10 } }));
+    expect(visit).toMatchObject({ slow: false, speed: "compared", usualSlowShare: 0 });
+  });
+
+  it("is still slow when its model turns are slower", () => {
+    const visit = agent(18, { testRuns: { full: 1 }, agentTime: { turns: 10, modelMs: 810_000, toolMs: 270_000, calls: 10 } });
+    expect(judge(many(10, 2), visit).slow).toBe(true);
+  });
+
+  it("keeps usual visits with test runs out of the tool-call baseline", () => {
+    const tested = { testRuns: { full: 1 }, agentTime: { turns: 4, modelMs: 36_000, toolMs: 84_000, calls: 2 } };
+    const usual = [...many(10, 2), ...many(10, 2, tested)];
+    expect(judge(usual, agent(14, { agentTime: { turns: 10, modelMs: 90_000, toolMs: 750_000, calls: 50 } })).slow).toBe(true);
+    const h = [...buildHistory([agent(2, tested)]).values()][0]!;
+    expect(h.rates["b#1"]).toEqual([{ total: 2 * MIN, turn: 9000, call: 0 }]);
+  });
+
+  it("judges an untested visit on its turns when the tested usual visits left too few tool-call figures", () => {
+    const tested = { testRuns: { full: 1 } };
+    const visit = agent(14, { agentTime: { turns: 70, modelMs: 630_000, toolMs: 210_000, calls: 70 } });
+    expect(judge(many(10, 2, tested), visit)).toMatchObject({ slow: false, speed: "compared" });
+    // too few of the pooled speeds as well
+    expect(judge([...many(5, 2, tested), ...many(5, 2, { agentTime: undefined })], visit).slow).toBe(true);
+  });
+
+  it("tells whether the speeds were compared", () => {
+    const usual = many(10, 2);
+    expect(judge(usual, agent(2)).speed).toBe("compared");
+    expect(judge(usual, agent(2, { agentTime: undefined })).speed).toBe("whole");
+    expect(judge(usual, agent(2, { netLostMs: 1000 })).speed).toBe("whole");
+    const shell = run({ flowDef: agentFlow, history: [rec("b", 2)] });
+    const shellUsual = Array.from({ length: 10 }, () => run({ flowDef: agentFlow, history: [rec("b", 2)] }));
+    expect(judge(shellUsual, shell).speed).toBeUndefined();
+  });
+});
+
 describe("agent visits with timing figures (#1681)", () => {
   const agentFlow = { name: "f", steps: [{ id: "b", type: "claude", prompt: "p" }] };
   /** 10 turns of 9 s each and 10 calls of 3 s each, whatever the visit took. */
@@ -624,11 +693,11 @@ describe("agent visits with timing figures (#1681)", () => {
     expect(judge(usual, agent(2)).usualSlowShare).toBeCloseTo(0.1);
   });
 
-  it("uses the whole visit when its tool calls have too few usual ones to compare with", () => {
+  it("does not compare the tool time when its tool calls have too few usual ones, the turns decide (#1880)", () => {
     const usual = [...many(5, 2, { agentTime: noCalls }), ...many(5, 2)];
-    // 10 calls of 60 s, twenty times slower than the 3 s of the few usual visits with calls
+    // 10 calls of 60 s, twenty times slower than the 3 s of the few usual visits with calls: too few to say
     const visit = agent(11.5, { agentTime: { turns: 10, modelMs: 90_000, toolMs: 600_000, calls: 10 } });
-    expect(judge(usual, visit)).toMatchObject({ slow: true, usualSlowShare: 0 });
+    expect(judge(usual, visit)).toMatchObject({ slow: false, speed: "compared" });
     // a visit without calls needs no tool baseline
     expect(judge(usual, agent(14, { agentTime: { ...more, toolMs: 0, calls: 0, turns: 93, modelMs: 837_000 } })).slow).toBe(false);
   });
