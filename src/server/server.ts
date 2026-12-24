@@ -25,6 +25,8 @@ import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
 import { deployPurgeKeeperLocked, hideDeployToken, hideStoredDeployToken, startDeployTokenRecovery } from "../auth/deploy-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
+import { startHealthSweep } from "./health-sweep.js";
+import { healthChecksOf, repoChecksPaused } from "../product-faults/health.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
@@ -101,6 +103,7 @@ import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
 import { startCampaignSweep } from "../campaigns/sweep.js";
 import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
+import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
 import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
@@ -292,7 +295,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -673,6 +676,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let stopCampaignSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
+  let stopHealthSweep: () => void = () => {};
   let stopCopilotRecovery: () => void = () => {};
   let stopDeployRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
@@ -717,7 +721,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
     stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink, off: retired }, opts.projectBudgetSweepMs);
     // Approved campaigns file their next stories within their limits (#1763); nothing runs on a retired or import-paused install.
-    stopCampaignSweep = startCampaignSweep(campaignSweepDeps(ctx, () => retired() || importWaits(), sink), opts.campaignSweepMs).stop;
+    stopCampaignSweep = startCampaignSweep({ ...campaignSweepDeps(ctx, () => retired() || importWaits(), sink), cleanup: (c) => endedCampaignCleanup(ctx, c, sink) }, opts.campaignSweepMs).stop;
     // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
     stopSignInSweep = startSignInSweep(
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
@@ -727,6 +731,14 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
     stopDependencySweep = dependencySweep.stop;
     kickDependencySweep = () => void dependencySweep.kick();
+    // The Foundry calls the health addresses of products itself; two failed checks in a row open a fault (#1800).
+    stopHealthSweep = startHealthSweep({
+      checks: () => healthChecksOf(ctx.config().product_signals),
+      paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active(),
+      log: sink,
+      // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
+      off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
+    }).stop;
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
     auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
@@ -1204,6 +1216,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopCampaignSweep();
       stopSignInSweep();
       stopDependencySweep();
+      stopHealthSweep();
       stopCopilotRecovery();
       stopDeployRecovery();
       deploysOf(ctx).stop();

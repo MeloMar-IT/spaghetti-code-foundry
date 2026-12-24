@@ -157,6 +157,7 @@ const CONTENT: CatalogueItem[] = [
 
 const SERVER: CatalogueItem[] = [
   item("state", "queue.json", "the run queue", PERSONAL),
+  item("state", "queue.json.story-start", "when a story job last started (a time), for the monitor after a restart"),
   item("state", "your-turn.json", "what waits for a person", PERSONAL),
   item("state", "status-comments.json", "status comments on issues"),
   item("state", "notices.json", "notices for the Mac", VERSIONED),
@@ -261,6 +262,9 @@ const JOBS: CatalogueItem[] = [
   item("state", "product-faults.stories.broken-*.json", "copies of a fault story file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.investigations.broken-*.json", "copies of an investigation file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.broken-*.json", "copies of a fault file that could not be read or was partly damaged, one per recovery", PERSONAL),
+  item("state", "product-health.json", "health faults the Foundry found in the products of watched repositories (a check's address and a fixed reason)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-health-pending.json", "health faults that must open but are not written yet (an address and a fixed reason)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-health.broken-*.json", "copies of a health fault file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "monitor-unsent.json", "failed fixes not yet written to the monitor's logs", VERSIONED),
   item("state", "monitor-unsent.json.broken", "a file of unsent failed fixes that could not be read"),
   item("state", "monitor-guard.json","the monitor's switch and circuit breaker", PERSONAL),
