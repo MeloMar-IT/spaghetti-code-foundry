@@ -3,6 +3,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { z } from "zod";
 import type { PolicyDecision } from "../policy/schema.js";
+import type { ConnectorCall } from "../connectors/calls.js";
 import { ranInContainer, recordedHead } from "../containers/workspace-record-read.js";
 import { contextBundleRef, contextTotalBytes, hashContextSources } from "../context/bundle.js";
 import { CONTEXT_OMISSION_REASONS, type ContextBundle, type ContextOmissionReason } from "../context/schema.js";
@@ -158,8 +159,8 @@ export class RunRecorder {
     });
   }
 
-  resumed(from: string, by: Actor): void {
-    this.put(() => ({ type: "run.resumed", from, by }));
+  resumed(from: string, by: Actor, healer?: "rule" | "owner"): void {
+    this.put(() => ({ type: "run.resumed", from, by, ...(healer ? { healer } : {}) }));
   }
 
   /** The end of one start of the run: its last event until it is started again. */
@@ -263,6 +264,25 @@ export class RunRecorder {
   /** The governance check of a production run (#665): only kinds, ids, versions and fixed words. */
   governanceDecided(fields: Omit<Extract<EvidenceEventBody, { type: "governance.decided" }>, "type">): void {
     this.put(() => ({ type: "governance.decided", ...fields }));
+  }
+
+  /** One connector tool call of a step (#1742); `time` of the event is the start of the call. Never the answer, only its size and hash. */
+  connectorCalled(step: StepIdentity, c: ConnectorCall): void {
+    this.put(
+      () => ({
+        type: "connector.called",
+        step,
+        connector: c.connector,
+        tool: c.tool,
+        access: c.access,
+        source: c.source,
+        durationMs: c.durationMs,
+        outcome: c.outcome,
+        answerBytes: c.answerBytes,
+        ...(c.answerSha256 ? { answerSha256: c.answerSha256 } : {}),
+      }),
+      c.startedAt,
+    );
   }
 
   /** The end of one visit: a `step.denied` for every tool the agent was refused, then `step.completed` or `step.failed`. */

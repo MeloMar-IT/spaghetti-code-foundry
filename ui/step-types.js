@@ -32,7 +32,7 @@ export function stepMain(flow, step, i, { onChange, rerender, vars = [], earlier
       return [
         field("Prompt", prompt),
         chips(prompt, ["{{task}}", "{{learnings}}", "{{run.history}}", ...vars.map((v) => `{{vars.${v}}}`), ...earlier.map((id) => `{{steps.${id}.output}}`)]),
-        field("Model", text(step, "model", onChange, { list: "models", mono: true, placeholder: d.model ?? "(router / default)" }), "sonnet · codex · ollama:qwen3-coder"),
+        field("Model", text(step, "model", onChange, { list: "models", mono: true, placeholder: d.model ?? "(router / default)" }), "sonnet · codex · copilot · ollama:qwen3-coder"),
       ];
     }
     case "shell": {
@@ -165,7 +165,7 @@ export function stepGroups(flow, step, i, ctx) {
         open: has(step.agent) || has(step.provider) || has(step.permission_mode) || !!step.allowed_tools?.length || has(step.system_prompt) || has(step.resume) || has(step.effort) || has(step.skill_role),
         nodes: [
           h("div", { class: "grid" },
-            field("Agent", select(step, "agent", [["claude", "Claude Code"], ["codex", "Codex (ChatGPT)"]], onChange, { emptyLabel: d.agent ? `${d.agent} (flow default)` : "from model" })),
+            field("Agent", select(step, "agent", [["claude", "Claude Code"], ["codex", "Codex (ChatGPT)"], ["copilot", "GitHub Copilot"]], onChange, { emptyLabel: d.agent ? `${d.agent} (flow default)` : "from model" })),
             field("Provider", text(step, "provider", onChange, { list: "provider-names", mono: true, placeholder: d.provider ?? "from model" }), "anthropic, openai, ollama, lmstudio or your own"),
             field("Permissions", select(step, "permission_mode", PERMISSION_MODES.map((m) => [m, m]), onChange, { emptyLabel: `${d.permission_mode ?? "acceptEdits"} (default)` })),
             field("Effort", select(step, "effort", EFFORTS.map((m) => [m, m]), onChange, { emptyLabel: d.effort ? `${d.effort} (flow default)` : "(default)" })),

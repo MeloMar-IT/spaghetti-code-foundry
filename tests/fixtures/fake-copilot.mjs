@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 
-const COMMANDS = new Set(["SAY", "WRITE", "SHELL", "NAMELESS", "LIMIT", "ERROR", "SLEEP", "SLEEP_ONCE", "MALFORMED", "MALFORMED_ONLY", "ECHO_TOKEN", "TOKEN_HASH", "SHOWENV", "ARGS", "LEAK_TOKEN", "FAILWRITE"]);
+const COMMANDS = new Set(["SAY", "WRITE", "SHELL", "NAMELESS", "LIMIT", "ERROR", "SLEEP", "SLEEP_ONCE", "MALFORMED", "MALFORMED_ONLY", "ECHO_TOKEN", "TOKEN_HASH", "SHOWENV", "ARGS", "LEAK_TOKEN", "FAILWRITE", "ENV_DUMP"]);
 
 const argv = process.argv.slice(2);
 let prompt = "";
@@ -88,6 +88,8 @@ function run() {
     answer = `echo ${token}`;
     if (first === "FAIL") exitCode = 1;
   }
+  // "ENV_DUMP <path>": writes the whole environment to <path> (JSON), to prove what the agent was given
+  if (word === "ENV_DUMP") writeFileSync(first, JSON.stringify(process.env));
   if (word === "TOKEN_HASH") answer = createHash("sha256").update(token).digest("hex");
   if (word === "SHOWENV") answer = JSON.stringify({ home: process.env.COPILOT_HOME, update: process.env.COPILOT_AUTO_UPDATE, pathHead: (process.env.PATH ?? "").split(delimiter)[0], slots: process.env.FACTORY_TEST_SLOTS_DIR, names: Object.keys(process.env).sort((a, b) => a.localeCompare(b)) });
   // as the real CLI might: what it saw goes into its own session file

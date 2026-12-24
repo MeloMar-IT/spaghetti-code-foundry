@@ -4,7 +4,7 @@ import { DETAIL_MAX } from "./audit.js";
 import { compareCodeUnits } from "../code-unit-order.js";
 
 /** Settings whose value never goes into the audit log: `agent_env` matches any path segment, the others the whole path. */
-export const MASKED_KEYS = ["notify.slack_webhook", "notify.command", "agent_env"] as const;
+export const MASKED_KEYS = ["notify.slack_webhook", "notify.command", "agent_env", "identity.group_roles"] as const;
 /** Options of a watcher (whole path inside the watcher) that say only "changed": an account e-mail and free task text. */
 export const MASKED_WATCHER_OPTIONS = ["owner", "task"] as const;
 /** A value in a detail is cut to this many characters (plus `…`). */

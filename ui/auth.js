@@ -2,6 +2,7 @@ import { api, setCsrf } from "./api.js";
 import { h, modal, mount, showError, toast } from "./dom.js";
 import { mountAccountSettings } from "./metrics-sharing.js";
 import { mountMailNotify } from "./mail-notify.js";
+import { mountSecondFactor, renderCodeStep } from "./second-factor.js";
 import { appearanceButton, initPrefs } from "./prefs.js";
 import { splitHash } from "./ia.js";
 import { displayOf, displayPath, mountBusySwitch, mountViewSwitch, viewOf } from "./view-mode.js";
@@ -139,7 +140,7 @@ export async function submitForm(a, kind, v, out = {}) {
     if (kind === "password") out.reply = await a.setPassword(v.token, v.password);
     else if (kind === "change") await a.changePassword(v.current, v.password);
     else if (kind === "setup") await a.setup(v.name.trim(), v.email.trim(), v.password);
-    else await a.signIn(v.email.trim(), v.password);
+    else out.reply = await a.signIn(v.email.trim(), v.password);
     return "";
   } catch (e) {
     return errorText(e);
@@ -235,6 +236,10 @@ function renderForm(a, kind, reload, { state, page, token, note, session } = {})
       page.clearHash();
       return renderForm(a, "signin", reload, { state, page, session: s, note: own ? "Your password is set. Sign in with it." : "" });
     }
+    // the password was right and the account has a second factor (or must set one up): no session yet, the code comes next
+    if (!problem && kind === "signin" && out.reply?.secondFactor) {
+      return renderCodeStep(a, out.reply, { reload, back: () => renderForm(a, "signin", reload, { state, page, session }) });
+    }
     if (!problem) return reload();
     showError(error, problem, { fields: fields.map((f) => f.el), field: fields.find((f) => f.name === errorField(kind, values, problem))?.el });
     button.disabled = false;
@@ -318,7 +323,7 @@ export async function ensureSignedIn(a = api, reload = () => location.reload(), 
 /** True for an account with the role admin. */
 export const isAdmin = (user) => user?.role === "admin";
 
-const USER_HASH = /^#\/(home|setup|agents|help|change\/[\w-]+|start-guide|start|epics(\/[\w-]+)?|runs(\/[\w-]+)?|refinement(\/[\w-]+)?|repos(\/[\w-]+)?|plugins\/[a-z0-9-]+\/[a-z0-9-]+)$/;
+const USER_HASH = /^#\/(home|setup|agents|help|change\/[\w-]+|start-guide|start|epics(\/[\w-]+)?|campaigns(\/[\w-]+)?|runs(\/[\w-]+)?|refinement(\/[\w-]+)?|repos(\/[\w-]+)?|plugins\/[a-z0-9-]+\/[a-z0-9-]+)$/;
 // One run opened on its "What changed" tab: the same page as the run, so it is not a route of its own.
 const USER_RUN_TAB = /^#\/runs\/[\w-]+\/changes$/;
 // Only these pages take a query (filters, or the tools Setup check is asked about) in their address.
@@ -376,6 +381,7 @@ export async function enterDisplay(display, { signIn = ensureSignedIn, go = (to)
     // Account settings (#887): only for the own account, never in a preview of another one
     mountAccountSettings(document.getElementById("user"), { a });
     mountMailNotify(document.getElementById("user"), { a });
+    if (user?.provider !== true) mountSecondFactor(document.getElementById("user"), { a }); // an account of the identity provider has no second factor here
   }
   if (isAdmin(user) && !viewAs) mountBusySwitch(user);
   return user;

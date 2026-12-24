@@ -144,7 +144,7 @@ export function isCovered(key: string): boolean {
   // No generated control can edit these safely: src/settings/exceptions.ts says why.
   if (key === "help.disabled_accounts" || key === "help.pilot_accounts" || key === "help.sensitive_patterns" || key === "governance.owner" || key === "metrics_sharing.endpoint" || key === "metrics_sharing.timeout_ms" || key.startsWith("skills.releases.auto_key.")) return false;
   if (["ui.redesign", "runs_archive_days", "default_model", "router.fallback", "router.fallback_on", "isolate_agents", "cost_limits", "daily_budget_usd", "simple_project_daily_budget_usd", "concurrency", "bug_slots_percent", "protected_branches", "hotfix_to_main", "secret_scan", "delivery.signing_key_path", "delivery.required_checks", "delivery.artifacts", "delivery.provenance", "policy.enforce", "promotion.enforce"].includes(key)) return true;
-  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models."].some((p) => key.startsWith(p));
+  return ["limits.", "monitor.", "step_env.", "skills.", "sandbox.", "server.", "audit.", "notify.", "bot.", "github_app.", "self_update.", "failure_summary.", "help.", "governor.", "governance.", "auto_retry.", "restarts.", "contracts.", "simple.", "metrics_sharing.", "watchdog.", "reliability.", "backup.", "sonar.", "mail.", "controller.", "containers.", "local_models.", "identity.", "approvals."].some((p) => key.startsWith(p));
 }
 
 type Text = { label: string; help: string; effect: SettingEffect; control?: string };
@@ -158,11 +158,13 @@ const A = (label: string, help: string, effect: SettingEffect, control = "admin.
 const G = (label: string, help: string): Text => ({ label, help, effect: "now" });
 
 export const SETTING_TEXTS: Record<string, Text> = {
+  "identity.group_roles": G("Identity provider groups", "Rows of group, role (admin, user or a custom role) and a workspace id or a repository owner/name (admin takes neither); with rows here, a person whose groups match no row gets no access; an empty list keeps the roles the provider gives."),
   "ui.redesign": A("Redesigned pages", "Show the redesigned pages, which are still being built.", "now"),
   default_model: A("Default model", "The model of agent steps that name none in the step, the flow or a routing rule.", "new-runs", "models.js"),
   "router.fallback": A("Fallback models", "Models tried in order when an agent step hits a rate or usage limit, or a budget for free targets.", "new-runs", "models.js"),
   "router.fallback_on": A("Fall back on", "Whether a rate limit, a used-up budget or both make an agent step try the fallback models.", "new-runs", "models.js"),
   runs_archive_days: A("Move old runs to the archive after (days)", "Housekeeping moves runs that ended this many days ago (failed and stopped ones after at least 90) to runs-archive once a night; they still open by their address but are in no list.", "now"),
+  "approvals.four_eyes": G("A second person approves", "On, nobody may approve a change they started (a run or a story) and service accounts may not approve at all; off, approvals work as before."),
   "backup.folder": G("Backup folder", "The full path of an existing folder outside the data folder for scheduled backups of what is chosen under Move or back up; empty means no backups."),
   "backup.every_hours": G("Back up every (hours)", "How often a backup is made (24 is daily); a failed backup is tried again after an hour."),
   "local_models.places": N("Steps at once per local model", "How many agent steps run at once on each local provider (Ollama, LM Studio); the others wait their turn, and the wait does not count against their time limit; 0 means no limit."),
@@ -266,7 +268,7 @@ export const SETTING_TEXTS: Record<string, Text> = {
   "monitor.queue_stalled.minutes": M("Queue stalled (minutes)", "Queued jobs with free slots and nothing started for this long are reported."),
   "monitor.monitor_blind.minutes": M("Blind monitor (minutes)", "A measure that should move (runs started, watcher checks, log lines) that stands still this long, with no detector reporting it, is reported."),
   "monitor.restart_overdue.hours": M("Restart overdue (hours)", "A new version is installed and the server waited longer than this to restart."),
-  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named)."),
+  "monitor.develop_red.failures": M("Develop red: failures", "The tests after a merge into develop failed for this many different stories in a row, with the same failing tests (or tests that could not be named); a failure that the story's own first fix is still working on does not count."),
   "monitor.develop_red.within_hours": M("Develop red window (hours)", "How far back the failed tests after merges are looked at."),
   "monitor.slow_step.factor": M("Slow step: factor", "A step that took more than this many times its usual time counts as slow."),
   "monitor.slow_step.times": M("Slow step: times", "A report is made when a step was slow at least this many times more than its usual times show, and more than twice as often, within the window below."),
@@ -405,7 +407,7 @@ export const ITEM_SETTINGS: Record<string, ItemSettingText> = {
     help: "What each watcher follows and how it starts runs, with the variables of its flow.",
     effect: "now",
     fields: {
-      ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "at", "timezone", "owner", "release_build"]),
+      ...on("watcher-form.js", ["id", "enabled", "source", "flow", "github_repo", "label", "every", "max_per_tick", "vars", "task", "branch", "exclude_labels", "max_reviews_per_day", "at", "timezone", "owner", "release_build"]),
       ...on("watcher-options.js", [
         "priority_labels", "status_labels.working", "status_labels.done", "status_labels.needs_info", "status_labels.waiting", "status_labels.failed", "status_labels.queued",
         "wait_for_dependencies", "dependency_done_labels", "precheck_flow", "auto_defaults", "remove_on_done", "comment_on_failure", "restart_on_environment_failure", "status_comment",

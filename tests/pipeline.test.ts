@@ -27,6 +27,8 @@ beforeAll(() => {
 });
 
 // Full pipeline runs: about 40 s alone, past the 60 s default on a busy machine.
+// test-budget: this file runs the issue pipeline end to end with the fake gh and claude (several seconds per run). Splitting it
+// would not make the runs shorter, so it keeps its one file.
 describe("label-driven issue pipeline", { timeout: 180_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scheduler: Scheduler;
@@ -275,7 +277,7 @@ describe("label-driven issue pipeline", { timeout: 180_000 }, () => {
     expect(run.status).toBe("succeeded");
     const ids = run.history.map((h) => h.id);
     expect(ids).toEqual(["pull_ticket", "daily_branch", "plan_check", "baseline_tests", "implement", "guard", "run_tests", "test_budget_1", "review_1", "address_review_1",
-      "run_tests_1", "test_budget_2", "review_2", "address_review_2", "run_tests_2", "risky_check", "risky_approve", "docs", "final_guard", "commit", "push", "report"]);
+      "run_tests_1", "test_budget_2", "review_2", "address_review_2", "run_tests_2", "security_gate", "security_settle", "risky_check", "risky_approve", "docs", "final_guard", "commit", "push", "report"]);
     // An issue planned before skills existed: no plan record, so no skills, as before.
     expect(run.planCheck).toMatchObject({ outcome: "none", stopped: false });
     expect(run.skillLock).toBeUndefined();

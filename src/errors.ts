@@ -59,6 +59,9 @@ const LOG = "Look at the log of the step on the run page";
 export const isTimedOut = (e?: string): boolean => /^timed out\b/.test(e ?? "");
 /** The Claude CLI ended without printing a result event (the message of steps/claude.ts). */
 export const isNoResult = (e?: string): boolean => /^claude exited with code \S+ and no result\b/.test(e ?? "");
+/** An agent step crashed: no result, a Codex or Copilot exit with a code, or `error_during_execution`. Not a limit or a time-out. */
+export const isAgentCrash = (e?: string): boolean =>
+  isNoResult(e) || /^(?:codex|copilot) exited with code \S+/.test(e ?? "") || /^claude result: error_during_execution\b/.test(e ?? "");
 /** An agent ended without a result: no result event, or out of time. Other failures are something else. */
 export const endedWithoutResult = (e?: string): boolean => isNoResult(e) || isTimedOut(e);
 
@@ -218,7 +221,9 @@ export function outputErrorLines(output: string | undefined, max = 4): string[] 
   const lines = output.split("\n").slice(-OUTPUT_TAIL_LINES).map((l) => l.slice(0, OUTPUT_LINE_CHARS).trim()).filter(Boolean);
   const hits = lines.filter((l) => ERROR_HINT.test(l));
   // Clean and drop repeats first, so that a repeated line does not use up the places of the distinct causes.
-  const out = [...new Set((hits.length ? hits : lines.slice(-2)).map((l) => cleanLine(l).slice(0, 160)).filter(Boolean))];
+  // A repeated line counts at its last place: the end of an output is what says why it failed.
+  const cleaned = (hits.length ? hits : lines.slice(-2)).map((l) => cleanLine(l).slice(0, 160)).filter(Boolean);
+  const out = cleaned.filter((l, i) => cleaned.lastIndexOf(l) === i);
   const n = Math.max(0, Math.trunc(max));
   return n ? out.slice(-n) : [];
 }

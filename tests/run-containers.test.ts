@@ -488,6 +488,24 @@ describe("the credentials of a run container (#1452)", () => {
     expect(mem.boxes.size).toBe(0);
   });
 
+  it("adds the hosts of the granted connectors to the proxy's list, and refuses a step whose connector is not on it (#1743)", async () => {
+    resetSandboxCache(false);
+    withToken();
+    const client = startService();
+    const conn = (id: string, hosts: string[]) => ({ id, title: id, transport: { type: "http", url: `https://${id}.example.invalid/mcp` }, hosts, tools: [{ name: `${id}/search`, access: "read" }] });
+    const config = conf("on", { connectors: [conn("jira", ["jira.example.invalid"]), conn("wiki", ["*.wiki.example.invalid"])] });
+    const s = await go(`name: s\nworkspace: empty\nsteps:\n  - {id: a, type: claude, prompt: "SAY hi", connectors: [jira, wiki]}\n`, client, { config, connectors: ["jira", "wiki"] });
+    expect(s.status).not.toBe("succeeded");
+    const start = requests.find((r) => r.op === "start") as { hosts?: string[] } | undefined;
+    expect(start?.hosts).toContain("jira.example.invalid");
+    expect(start?.hosts?.some((h) => h.includes("wiki"))).toBe(false);
+    const log = readFileSync(join(runsDir, "rc1", "live.log"), "utf8");
+    expect(log).toContain("network: connector hosts: jira.example.invalid");
+    expect(log).toMatch(/connectors: wiki \(.*wildcard.*\) cannot be reached from the run container \[connector-host\]/);
+    expect(JSON.stringify(s.history)).toContain("[connector-host]");
+    expect(mem.boxes.size).toBe(0);
+  });
+
   it("pauses a fresh run before any container when the store stays busy for the run's AI account (#1428)", async () => {
     resetSandboxCache(false);
     const lock = join(dataHome(), "auth.lock");

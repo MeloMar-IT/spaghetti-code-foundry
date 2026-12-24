@@ -13,7 +13,7 @@ import { markedRunning, markRunInterrupted, recoverRunBeforeRead, RESTART_INTERR
 import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
+import { listAllRunIds, listAllRunIdsStrict, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
@@ -45,7 +45,7 @@ const MAX_LOG_LINES = 5000;
 const CAP_RECHECK_MS = 30_000;
 
 export type Job =
-  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
+  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** The connector ids the watcher allows (#1739); checked again by runFlow. */ connectors?: string[];/** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
   | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner"; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
 
 /** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
@@ -272,6 +272,8 @@ export class Scheduler {
   /** Stop requests of active runs: the reason they stop with before their next step. Memory only. */
   private stopRequests = new Map<string, string>();
   private lastStartAt = new Date().toISOString();
+  /** When a job that uses a story slot last started, also in a process before (a file beside the queue file); unset until one does (not the creation time). */
+  private lastStoryStartAt: string | undefined;
   private pumpedAt?: string;
   /** Publishes what must not be cut (the restart guard); a reason stops the run before its step. */
   private stepGate?: () => string | undefined;
@@ -303,6 +305,7 @@ export class Scheduler {
 
   constructor(private o: SchedulerOptions) {
     this.readQueue();
+    this.lastStoryStartAt = this.readStoryStart();
     queueMicrotask(() => {
       try {
         this.pump();
@@ -327,6 +330,53 @@ export class Scheduler {
       }
     };
     ready.then(release, release);
+  }
+
+  /** The file beside the queue file that keeps the last story start over a restart. Undefined: no queue file. */
+  private storyStartFile(): string | undefined {
+    return this.o.queueFile ? `${this.o.queueFile}.story-start` : undefined;
+  }
+
+  /** The last story start of the process before, or undefined (no file, unreadable, not a time). Never throws. */
+  private readStoryStart(): string | undefined {
+    const file = this.storyStartFile();
+    try {
+      if (!file || !existsSync(file)) return undefined;
+      const at = readFileSync(file, "utf8").trim();
+      if (!Number.isNaN(Date.parse(at))) return at;
+      this.storyStartProblem("the saved story start is not a time");
+    } catch (e) {
+      this.storyStartProblem(`the saved story start could not be read: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    return undefined; // progress is unknown, not none: long-wait then judges a slot wait as it did before
+  }
+
+  /** Tells the operator that the story start could not be kept or read. Never throws. */
+  private storyStartProblem(text: string): void {
+    try {
+      (this.o.onProblem ?? ((l) => console.error(l)))(`! ${text}; the monitor judges a waiting story without it`);
+    } catch {
+      // a report never breaks the queue
+    }
+  }
+
+  /** Keeps the story start for the next process: a temporary file and a rename. A failed write only loses that, never the start of the job. */
+  private saveStoryStart(at: string): void {
+    const file = this.storyStartFile();
+    if (!file) return;
+    const tmp = `${file}.tmp`;
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(tmp, at);
+      renameSync(tmp, file);
+    } catch (e) {
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // the leftover file is overwritten by the next save; the job must start anyway
+      }
+      this.storyStartProblem(`the story start could not be saved: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   /** The jobs of the queue file; no file means none. Throws when the file cannot be read or is not a list of jobs. */
@@ -1128,6 +1178,28 @@ export class Scheduler {
       });
   }
 
+  /**
+   * Every run that matches, and how many run folders or listings could not be read (no brief: a run.json that is damaged, being written
+   * or not accessible; a runs folder or workspace listing that failed).
+   * A caller that must not miss a run (a retry that could restart work a person stopped) holds when `unreadable` is not 0.
+   */
+  runsMatching(match: (b: RunBrief) => boolean): { found: RunBrief[]; unreadable: number } {
+    const briefs = new Map(this.rawBriefs().map((b) => [b.dirName, b]));
+    const found: RunBrief[] = [];
+    const listing = listAllRunIdsStrict(this.o.runsDir);
+    let unreadable = listing.incomplete; // a folder or run.json that could not be looked at counts too: it may be the run asked for
+    for (const { id, runsDir } of listing.runs) {
+      const b = briefs.get(id) ?? readIndexSlot(runsDir, id)?.entry?.brief;
+      if (!b) {
+        unreadable += 1;
+        continue;
+      }
+      const live = this.liveBrief(b);
+      if (match(live)) found.push(live);
+    }
+    return { found, unreadable };
+  }
+
   list(limit = 100): RunSummary[] {
     return listAllRunIds(this.o.runsDir)
       .slice(0, limit)
@@ -1165,6 +1237,12 @@ export class Scheduler {
   /** False while the run index is still being built (only a live index builds). */
   runIndexReady(): boolean {
     return this.idx().ready;
+  }
+
+  /** True when the run index is built, its last pass read every run, and no run file was unreadable (#1766): only then does "no run" mean no run. */
+  runIndexComplete(): boolean {
+    const i = this.idx();
+    return i.ready && i.readAll && i.unreadRuns.length === 0;
   }
 
   /** The newest `limit` runs as slim runs, from the run index. Never reads a run file once the index is ready. */
@@ -2154,6 +2232,11 @@ export class Scheduler {
     return this.lastStartAt;
   }
 
+  /** When a job of the story lane (no refinement run, no chore) last started since the process began; undefined: none yet. */
+  lastStoryStart(): string | undefined {
+    return this.lastStoryStartAt;
+  }
+
   /**
    * A job never inherits the gh identity of the code that called submit(), setPriority(), answer() or pump():
    * it starts in a host scope (a repository's watcher may be the caller).
@@ -2164,6 +2247,10 @@ export class Scheduler {
 
   private startJob(q: QueuedJob, account: string | undefined, group: string) {
     this.lastStartAt = new Date().toISOString();
+    if (!ownLane(q.source)) {
+      this.lastStoryStartAt = this.lastStartAt;
+      this.saveStoryStart(this.lastStartAt);
+    }
     const a: Active = {
       queued: q,
       controller: new AbortController(),
@@ -2240,6 +2327,7 @@ export class Scheduler {
             ...(j.files ? { files: j.files } : {}),
             ...(j.envRestarts ? { envRestarts: j.envRestarts } : {}),
             ...(j.references ? { references: j.references } : {}),
+            ...(j.connectors ? { connectors: j.connectors } : {}),
             workspace: queuedWorkspace(q),
             source: q.source,
             owner: q.owner,

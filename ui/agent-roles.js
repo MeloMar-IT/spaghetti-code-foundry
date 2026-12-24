@@ -17,8 +17,10 @@ export const STATE_TEXT = {
   invalid: "not valid",
 };
 
-/** The warning for one agent ("claude" or "codex") in both roles; the same words as the server's. */
-export const sameAgentText = (agent) => `Coder and reviewer are both ${agent === "claude" ? "Claude" : "Codex"}: the review is less independent.`;
+const SAME_AGENT_NAMES = { claude: "Claude", codex: "Codex", copilot: "GitHub Copilot" };
+
+/** The warning for one agent ("claude", "codex" or "copilot") in both roles; the same words as the server's. */
+export const sameAgentText = (agent) => `Coder and reviewer are both ${SAME_AGENT_NAMES[agent] ?? agent}: the review is less independent.`;
 
 const ROLES = [["coder", "Main coder"], ["reviewer", "Reviewer"]];
 const stateOf = (c) => (c.via === "api" && c.state === "signed-out" ? "no API key" : STATE_TEXT[c.state] ?? c.state);

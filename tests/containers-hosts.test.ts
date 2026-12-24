@@ -6,6 +6,7 @@ import { type HostsDeps, runEgressHosts } from "../src/containers/hosts.js";
 import { MAX_EGRESS_HOSTS, isEgressHost } from "../src/containers/requests.js";
 import { GITHUB_HOSTS, PACKAGE_HOSTS } from "../src/engine/egress.js";
 import { parseFlow } from "../src/flow/load.js";
+import type { PluginHostLookup } from "../src/plugins/needs.js";
 
 const workspaces: { id: string; hosts: string[] }[] = [];
 vi.mock("../src/workspaces/index.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../src/workspaces/index.js")>()), currentWorkspaces: () => workspaces }));
@@ -90,5 +91,101 @@ describe("runEgressHosts", () => {
     const { hosts, lines } = run({ flow: flow('  - {id: a, type: shell, run: "true"}') });
     expect(hosts).toEqual([...GITHUB_HOSTS, ...PACKAGE_HOSTS]);
     expect(lines.at(-1)).toContain("no model host");
+  });
+});
+
+describe("runEgressHosts with connectors (#1743)", () => {
+  const conn = (id: string, hosts: string[]) => ({ id, title: id, transport: { type: "http", url: `https://${id}.example.invalid/mcp` }, hosts, tools: [{ name: `${id}/search`, access: "read" }] });
+  const withConnectors = cfg({ connectors: [conn("jira", ["jira.example.invalid"]), conn("wiki", ["*.wiki.example.invalid"])] });
+  const JIRA_FLOW = flow("  - {id: a, type: claude, prompt: x, connectors: [jira]}");
+
+  it("gives exactly today's hosts and lines for a flow without connector steps", () => {
+    expect(run({ config: withConnectors, watcherConnectors: ["jira", "wiki"] })).toEqual({ ...run(), connectors: { listed: [], gaps: [] } });
+  });
+
+  it("adds the hosts of a granted connector, after today's list", () => {
+    const base = run();
+    const r = run({ config: withConnectors, flow: JIRA_FLOW, watcherConnectors: ["jira"] });
+    expect(r.hosts).toEqual([...base.hosts, "jira.example.invalid"]);
+    expect(r.lines).toContain("network: connector hosts: jira.example.invalid");
+    expect(r.lines.at(-1)).toContain(`${base.hosts.length + 1} hosts`);
+    expect(r.connectors.listed).toEqual(["jira"]);
+  });
+
+  it("adds nothing when the run does not allow the connector", () => {
+    const base = run();
+    for (const watcherConnectors of [undefined, ["Bad id"], []]) {
+      const r = run({ config: withConnectors, flow: JIRA_FLOW, ...(watcherConnectors ? { watcherConnectors } : {}) });
+      expect(r.hosts).toEqual(base.hosts);
+      expect(r.lines.some((l) => l.includes("connector"))).toBe(false);
+    }
+  });
+
+  it("refuses a wildcard host, with a line, and does not list the connector", () => {
+    const r = run({ config: withConnectors, flow: flow("  - {id: a, type: claude, prompt: x, connectors: [wiki]}"), watcherConnectors: ["wiki"] });
+    expect(r.hosts).toEqual(run().hosts);
+    expect(r.lines.join("\n")).toMatch(/network: connector wiki cannot be reached from the run container: .*wildcard/);
+    expect(r.connectors.listed).toEqual([]);
+    expect(r.connectors.gaps.map((g) => g.id)).toEqual(["wiki"]);
+  });
+
+  it("lists the hosts of a connector granted to one step for the whole container, also for a step that has no connector (the container is started once per run)", () => {
+    const twoSteps = flow("  - {id: a, type: claude, prompt: x, connectors: [jira]}\n  - {id: b, type: claude, prompt: y}");
+    const r = run({ config: withConnectors, flow: twoSteps, watcherConnectors: ["jira"] });
+    expect(r.hosts).toContain("jira.example.invalid");
+    expect(r.connectors.listed).toEqual(["jira"]);
+  });
+
+  it("grants nothing under a declared profile that cannot be read", () => {
+    const r = run({ config: withConnectors, flow: JIRA_FLOW, watcherConnectors: ["jira"], toolProfile: null });
+    expect(r.hosts).toEqual(run().hosts);
+  });
+});
+
+describe("runEgressHosts with plugins (#1771)", () => {
+  const withPlugins = (names: string[]) => parseFlow(`name: t\nplugins: ${JSON.stringify(names)}\nsteps:\n  - {id: a, type: claude, prompt: x}`);
+  const known = (plugin: string): PluginHostLookup =>
+    plugin === "p.mjs" ? { kind: "ok", hosts: ["p.example.invalid", "p2.example.invalid:8443"] } : plugin === "dup.mjs" ? { kind: "shared" } : { kind: "missing" };
+
+  it("adds the hosts of a named plugin after the other hosts, with a line", () => {
+    const base = run();
+    const r = run({ flow: withPlugins(["p.mjs"]), pluginHosts: known });
+    expect(r.hosts).toEqual([...base.hosts, "p.example.invalid", "p2.example.invalid:8443"]);
+    expect(r.lines).toContain("network: plugin hosts: p.example.invalid, p2.example.invalid:8443");
+    expect(r.lines.at(-1)).toContain(`${r.hosts.length} hosts`);
+  });
+
+  it("gives exactly the old list and lines for a flow without `plugins`, whatever is loaded", () => {
+    expect(run({ pluginHosts: known })).toEqual(run());
+  });
+
+  it("adds a host once and leaves out a host the plugin did not declare", () => {
+    const r = run({ flow: withPlugins(["p.mjs", "p.mjs"]), pluginHosts: known });
+    expect(r.hosts.filter((h) => h === "p.example.invalid")).toHaveLength(1);
+    expect(r.hosts).not.toContain("other.example.invalid");
+  });
+
+  it("says so for a name that is not loaded or is shared, and adds no hosts", () => {
+    const r = run({ flow: withPlugins(["gone.mjs", "dup.mjs"]), pluginHosts: known });
+    expect(r.hosts).toEqual(run().hosts);
+    expect(r.lines).toContain("network: plugin gone.mjs is not loaded, so its hosts are not added");
+    expect(r.lines).toContain("network: plugin dup.mjs is shared by two loaded plugins, so its hosts are not added");
+    expect(r.lines).toContain("network: plugin hosts: none");
+  });
+
+  it("leaves out the plugin hosts that do not fit, keeps the other hosts, and says so", () => {
+    const many = Array.from({ length: MAX_EGRESS_HOSTS }, (_, i) => `h${i}.example.invalid`);
+    const r = run({ flow: withPlugins(["big.mjs"]), pluginHosts: () => ({ kind: "ok", hosts: many }) });
+    expect(r.hosts).toHaveLength(MAX_EGRESS_HOSTS);
+    expect(r.hosts.slice(0, run().hosts.length)).toEqual(run().hosts);
+    expect(r.lines).toContain("network: plugin big.mjs: the run's list of hosts is full; some of its hosts were left out");
+  });
+
+  it("reads the flow key: refuses a control character and more than 20 names, accepts a name with a space", () => {
+    const parse = (names: unknown) => () => parseFlow(`name: t\nplugins: ${JSON.stringify(names)}\nsteps:\n  - {id: a, type: shell, run: "true"}`);
+    expect(parse(["a\u0001b"])).toThrow();
+    expect(parse(Array.from({ length: 21 }, (_, i) => `p${i}.mjs`))).toThrow();
+    expect(parse([""])).toThrow();
+    expect(parse(["my plugin.mjs", "@acme/x"])).not.toThrow();
   });
 });

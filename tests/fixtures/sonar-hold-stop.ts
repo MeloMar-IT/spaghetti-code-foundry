@@ -1,4 +1,4 @@
-// Child process of tests/sonar-hold-recovery.test.ts (#1620): changes the settings of one repository and stops itself with
+// Child process of tests/sonar-hold-recovery.test.ts (#1620) and tests/signing-recovery.test.ts (#1818): changes the settings of one repository and stops itself with
 // SIGKILL right after the nth rename onto the named data file. Arguments: id, file name, nth, settings (JSON).
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";

@@ -1,4 +1,4 @@
-import { agentStatuses, providerStatuses, testSpec } from "../agents/health.js";
+import { agentsWithCopilot, agentStatuses, copilotStatus, providerStatuses, testSpec } from "../agents/health.js";
 import { auditActions, prepareAuditLocked, type PreparedAudit } from "../auth/audit.js";
 import { changeDetail, configChanges, type SettingChange } from "../auth/audit-changes.js";
 import { StoreError } from "../auth/store.js";
@@ -7,8 +7,9 @@ import type { IncomingMessage } from "node:http";
 import { CONFIG_BACKUP_FAILED, ConfigMovedError, isConfigBackupError, writeSettingsFile, type ConfigBackup } from "../settings/config-backups.js";
 import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
+import { codePlatformProblems } from "../code-platforms/project.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
-import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
+import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredEnterprise, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
 import { hasIdentityProvider } from "../auth/identity.js";
 import { hasAdmin } from "../auth/users.js";
 import { KeyError } from "../credentials/keychain.js";
@@ -53,7 +54,7 @@ function fileSnapshot(text: string): Config | undefined {
 }
 
 /** Settings whose change must be in the audit log: without a log that can be written, config.yaml is not changed. */
-const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed"]);
+const AUDIT_REQUIRED = new Set(["metrics_sharing.allowed", "identity.group_roles"]);
 export const AUDIT_REQUIRED_FAILED = "the settings were not saved: the audit log cannot be written; see the server log";
 
 /** How a save of config.yaml is backed up. */
@@ -166,7 +167,10 @@ export function saveConfigBody(ctx: Parameters<Route>[0], req: IncomingMessage, 
   if (typeof body === "object" && body !== null && Object.hasOwn(body, "connectors")) {
     throw new HttpError(400, "connectors are set in config.yaml only: edit the file");
   }
-  const merged = withStoredConnectors(withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services), before.connectors);
+  if (typeof body === "object" && body !== null && Object.hasOwn(body, "github_enterprise")) {
+    throw new HttpError(400, "github_enterprise is set in config.yaml only: edit the file");
+  }
+  const merged = withStoredEnterprise(withStoredConnectors(withStoredServices(withStoredPlugins(withStoredWebhook(body, before.notify.slack_webhook), before.plugins), before.services), before.connectors), before.github_enterprise);
   try {
     // Do not let a change shut out the browser that sends it (or the proxy it comes through).
     // The monitor goes through the one watcher validator first: plain messages, and only what changed is checked.
@@ -299,7 +303,8 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
 
   if (seg[0] === "plugins" && !seg[1] && method === "GET") {
-    return send(res, 200, pluginsView(ctx.plugins ?? emptyRegistry(), readFilePlugins())), true;
+    const view = pluginsView(ctx.plugins ?? emptyRegistry(), readFilePlugins());
+    return send(res, 200, { ...view, problems: [...view.problems, ...codePlatformProblems(ctx.config())] }), true;
   }
 
   if (seg[0] === "config") {
@@ -351,8 +356,8 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
 
   if (seg[0] === "providers" && method === "GET") {
-    const [agents, providers] = await Promise.all([agentStatuses(), providerStatuses(ctx.config())]);
-    return send(res, 200, { agents, providers }), true;
+    const [agents, providers, copilot] = await Promise.all([agentStatuses(), providerStatuses(ctx.config()), copilotStatus()]);
+    return send(res, 200, { agents: agentsWithCopilot(agents, copilot), providers }), true;
   }
 
   if (seg[0] === "setup-check" && seg.length === 1 && method === "GET") {

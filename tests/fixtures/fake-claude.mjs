@@ -10,6 +10,8 @@
 // The coding turn can hang: FAKE_HANG_IMPLEMENT leaves half-done.txt in the folder and waits to be killed. The forced split (prompt "This issue has to be split.") has a canned answer, FAKE_FORCED_SPLIT; FAKE_FORCED_SPLIT_CAPTURE (a file path) gets its CLI arguments and prompt.
 // repo-review: FAKE_REPO_REVIEW is the answer of a prompt that starts "Repository review: find the problems", FAKE_REPO_VERIFY of one that starts
 // "Repository review: verify the findings", FAKE_REPO_VERIFY_FIX of "Repository review: fix the verify answer" (default: FAKE_REPO_VERIFY).
+// pr-review likewise: FAKE_PR_REVIEW ("Pull request review: find the problems"; FAKE_PR_REVIEW_CAPTURE gets "gh_token=…" and the prompt), FAKE_PR_VERIFY
+// ("Pull request review: confirm the findings") and FAKE_PR_VERIFY_FIX ("Pull request review: fix the verify answer"; default FAKE_PR_VERIFY).
 // The question round of refine-round likewise: FAKE_ROUND replaces its JSON answer, FAKE_ROUND=ECHO adds an `echo` field.
 // For "What is asked of you now: suggest" it reads the field from the line "The field, when it is `suggest`: <field>" and
 // answers { field, suggestions }: criteria (R1, E1), dependsOn (issue 12, draft D1) or one text for any other field.
@@ -21,8 +23,11 @@
 // FAKE_UNDERSTAND replaces only the answer of "understand", FAKE_SIMPLE_ROUND only the answer of a round with "The words: simple"; both win over FAKE_ROUND.
 // For "What is asked of you now: impact" it answers a small draft: the README area, and (as `found`) an overlap with the first issue of issues.md.
 // "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
+// "NO_RESULT_ONCE <path>" ends with no result the first time (creates <path>), and answers normally when <path> exists.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
+// The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
+// The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -110,6 +115,7 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
 if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
@@ -162,6 +168,26 @@ for (const line of prompt.split("\n")) {
   if (s) result = s[1];
   if (line === "SHOWPROMPT") result = `args=${args.join(" ")}`; // the PROMPT<<…>> part is appended below
   if (line === "SHOWGH") result = `gh_token=${ghSeen}`;
+  // "MCP_CALL <server> <tool>": POSTs a JSON-RPC tools/call to the url the --mcp-config file gives <server>, and shows `mcp=<status> <body>`.
+  // "MCP_DUMP <path>": writes the arguments and the whole environment to <path> (JSON), to prove what the agent was given.
+  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)$/);
+  if (mcpCall) {
+    const file = args[args.indexOf("--mcp-config") + 1];
+    const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
+    const mcpId = `mcp-${mcpCalls++}`;
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
+    const answer = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
+    });
+    const mcpText = await answer.text();
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });
+    shown.push(`mcp=${answer.status} ${mcpText}`);
+  }
+  const mcpDump = line.match(/^MCP_DUMP (.+)$/);
+  if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
   // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
   // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
   const rd = noTools ? null : line.match(/^READ (.*)$/);
@@ -288,6 +314,30 @@ if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
   await new Promise((resolve) => process.stdout.write("", resolve));
   process.exit(fail ? 1 : 0);
 }
+// The investigation of a product fault ("Investigate one fault of a product"): FAKE_FAULT_INVESTIGATE replaces the JSON answer (default: a bug at the first
+// commit of commits.txt), FAKE_FAULT_INVESTIGATE_COST the cost, FAKE_FAULT_INVESTIGATE_FAIL=error|noresult makes it fail. FAKE_FAULT_INVESTIGATE_CAPTURE
+// (a file path) gets one JSON line per call: the arguments, the working folder, its files and the whole environment.
+if (prompt.startsWith("Investigate one fault of a product")) {
+  const capture = process.env.FAKE_FAULT_INVESTIGATE_CAPTURE;
+  const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+  if (capture) appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, env: process.env })}\n`);
+  const fail = process.env.FAKE_FAULT_INVESTIGATE_FAIL;
+  if (fail !== "noresult") {
+    const first = (files["commits.txt"] ?? "").split("\n")[0]?.split(" ")[0] ?? "";
+    const bug = { verdict: "bug", commit: first, cause: "The parser drops the last line.", evidence: [{ kind: "observed", text: "The fault names the parser." }], files: ["src/app.js"] };
+    emit({
+      type: "result",
+      subtype: "success",
+      is_error: Boolean(fail),
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_FAULT_INVESTIGATE ?? JSON.stringify(bug),
+      session_id: "s",
+      total_cost_usd: Number(process.env.FAKE_FAULT_INVESTIGATE_COST ?? 0.02),
+      num_turns: 1,
+    });
+  }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
 // The setup agent's watcher proposal ("Setup agent: propose a watcher"): FAKE_SETUP_PROPOSAL replaces the answer (default: the JSON after the line "Draft: ");
 // FAKE_SETUP_PROPOSAL_FAIL=error gives an error result. FAKE_SETUP_PROPOSAL_CAPTURE (a file path) gets one JSON line per call: args, cwd, files, tokens, prompt.
 if (prompt.startsWith("Setup agent: propose a watcher")) {
@@ -370,6 +420,16 @@ if (prompt.includes("You are Ask Foundry, the help assistant")) {
 } else if (prompt.startsWith("Repository review: fix the verify answer")) {
   // The retry after a wrong verify answer. FAKE_REPO_VERIFY_FIX replaces the answer (default: FAKE_REPO_VERIFY).
   canned = process.env.FAKE_REPO_VERIFY_FIX ?? process.env.FAKE_REPO_VERIFY ?? '{"stories":[],"dropped":[]}';
+} else if (prompt.startsWith("Pull request review: find the problems")) {
+  // The review of pr-review. FAKE_PR_REVIEW replaces the answer (default: no findings). FAKE_PR_REVIEW_CAPTURE (a file path) gets the prompt.
+  if (process.env.FAKE_PR_REVIEW_CAPTURE) writeFileSync(process.env.FAKE_PR_REVIEW_CAPTURE, `gh_token=${ghSeen}\n${prompt}`);
+  canned = process.env.FAKE_PR_REVIEW ?? '{"findings":[]}';
+} else if (prompt.startsWith("Pull request review: confirm the findings")) {
+  // The verify turn of pr-review. FAKE_PR_VERIFY replaces the answer (default: nothing confirmed, nothing dropped).
+  canned = process.env.FAKE_PR_VERIFY ?? '{"confirmed":[],"dropped":[]}';
+} else if (prompt.startsWith("Pull request review: fix the verify answer")) {
+  // The retry after a wrong verify answer. FAKE_PR_VERIFY_FIX replaces the answer (default: FAKE_PR_VERIFY).
+  canned = process.env.FAKE_PR_VERIFY_FIX ?? process.env.FAKE_PR_VERIFY ?? '{"confirmed":[],"dropped":[]}';
 } else if (prompt.includes("This is a question round of a refinement session.")) {
   // The architect's question round (refine-round). FAKE_ROUND replaces the answer; FAKE_ROUND=ECHO adds the CLI arguments, the working folder and the prompt.
   const found = `The README is ${existsSync("repo/README.md") ? "found" : "missing"} (README.md).`;
@@ -472,7 +532,13 @@ else if (prompt.includes("Write the whole plan again")) { // plan_rewrite: FAKE_
   if (process.env.FAKE_FORCED_SPLIT_CAPTURE) appendFileSync(process.env.FAKE_FORCED_SPLIT_CAPTURE, `${JSON.stringify({ args, prompt })}\n`);
   canned = process.env.FAKE_FORCED_SPLIT ?? "## Split\n### ISSUE 1: Small part one\nDEPENDS_ON: none\nDo one.\n### ISSUE 2: Small part two\nDEPENDS_ON: 1\nDo two.\nSPLIT_RISK: 20\nPLAN_STATUS: TOO_BIG";
 } else if (prompt.includes("PLAN_STATUS: NEEDS_INFO")) canned = process.env.FAKE_PLAN ?? "1. change feature.txt\nPLAN_STATUS: READY";
-else if (prompt.includes("VERDICT: APPROVE")) canned = "Looks good.\nVERDICT: APPROVE";
+else if (prompt.includes("A reliability review of your change found the problems below")) {
+  // the fix round of the reliability review (address_reliability): one line per call in reliability-fix.txt;
+  // FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets one JSON line {"prompt": …} per call
+  if (process.env.FAKE_RELIABILITY_FIX_CAPTURE) appendFileSync(process.env.FAKE_RELIABILITY_FIX_CAPTURE, `${JSON.stringify({ prompt })}\n`);
+  appendFileSync("reliability-fix.txt", "fixed\n");
+  canned = "- fixed the [high] finding of the reliability review";
+} else if (prompt.includes("VERDICT: APPROVE")) canned = "Looks good.\nVERDICT: APPROVE";
 else if (prompt.includes("CI failed on this branch")) {
   writeFileSync("ci-fix.txt", "fixed\n");
   canned = "fixed the failing assertion";
@@ -535,7 +601,9 @@ else if (prompt.includes("CI failed on this branch")) {
   if (!process.env.FAKE_FIX_NOOP) appendFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("The tests fail. Fix the code")) {
-  if (!process.env.FAKE_FIX_NOOP) writeFileSync("feature.txt", "fixed\n");
+  // FAKE_FIX_NEEDS (text): the fix is written only when the prompt holds that text (a scanner finding the coder was given).
+  const needs = process.env.FAKE_FIX_NEEDS;
+  if (!process.env.FAKE_FIX_NOOP && (!needs || prompt.includes(needs))) writeFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("A reviewer (Codex) looked at your changes")) {
   writeFileSync("review-fix.txt", "addressed\n");
@@ -579,7 +647,14 @@ if (canned && prompt.includes('SKILL_REQUEST: {"version":1') && /PLAN_STATUS: RE
 const resumed = args[args.indexOf("--resume") + 1];
 const isError = prompt.includes("ERROR");
 // NO_RESULT: the work is done, then the CLI ends with an exit code and no result event.
-if (prompt.includes("NO_RESULT")) noResult = true;
+// NO_RESULT_ONCE <path>: ends with no result when <path> does not exist yet (and creates it), else answers normally.
+const once = /\bNO_RESULT_ONCE (\S+)/.exec(prompt);
+if (once) {
+  if (!existsSync(once[1])) {
+    writeFileSync(once[1], "x");
+    noResult = true;
+  }
+} else if (/\bNO_RESULT\b/.test(prompt)) noResult = true;
 if (noResult) {
   process.stderr.write("fake claude: ended without a result\n");
   process.exitCode = 1;

@@ -41,7 +41,10 @@ const SAMPLES: Record<EvidenceEventType, unknown> = {
   "context.bundled": { type: "context.bundled", outcome: "failed", failure: "internal" },
   "run.autonomy": { type: "run.autonomy", level: "observe", repository: "observe", flow: "delivery-handoff" },
   "governance.decided": { type: "governance.decided", outcome: "refused", components: [{ kind: "flow", id: "deploy", version: "3", status: "retired", refused: true }] },
+  "connector.called": { type: "connector.called", step, connector: "jira", tool: "search", access: "read", source: "broker", durationMs: 42, outcome: "ok", answerBytes: 120, answerSha256: "2".repeat(64) },
 };
+/** Types that send no telemetry: Claude's live `tool.called` already covers a connector call. */
+const NO_TELEMETRY: readonly EvidenceEventType[] = ["connector.called"];
 const NAME_OF: Partial<Record<EvidenceEventType, string>> = { "step.routed": "model.routed", "repo.operation": "tool.called" };
 const made = (type: EvidenceEventType, written?: Pick<EvidenceEvent, "id" | "seq">, repo?: string) =>
   telemetryFromEvidence("r1", SAMPLES[type] as EvidenceEventBody, written as EvidenceEvent | undefined, TIME, repo);
@@ -106,6 +109,10 @@ describe("telemetry envelope", () => {
     for (const type of EVIDENCE_EVENT_TYPES) {
       expect(SAMPLES[type], `a sample for ${type}`).toBeDefined();
       const out = made(type, { id: "ev-000003", seq: 3 });
+      if (NO_TELEMETRY.includes(type)) {
+        expect(out, type).toEqual([]);
+        continue;
+      }
       expect(out.length, type).toBeGreaterThan(0);
       for (const e of out) TelemetryEventSchema.parse(e);
       expect(out[0]!.name).toBe(NAME_OF[type] ?? type);

@@ -16,6 +16,10 @@ export interface GapPolicy {
   buildLabel?: string;
   /** Does the autonomy level let a story be built? Without it the story gets no build label and no epic line. */
   allowed: boolean;
+  /** The hotfix labels of the repository's flow while its hotfix path is on (none otherwise). */
+  hotfix?: string[];
+  /** The status labels of the repository's issues watcher: one of them on a story means a run started on it (#1805). */
+  status?: string[];
 }
 
 /** A story is built only where a story may push (`autonomy-rules.ts`): the same rule that holds back the fix story of a red base. */

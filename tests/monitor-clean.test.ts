@@ -61,6 +61,13 @@ describe("safeWords", () => {
     expect(safeWords("cannot push to zeta/hidden-app")).toBe("cannot push to …");
     expect(safeWords("branch factory/feature-x not found")).toBe("branch … not found");
   });
+  it("keeps the reason of a long-wait line", () => {
+    const hours = (n: number) => `for ${n} hours`;
+    expect(safeWords(`#12: queued, ${hours(8)}`)).toBe(`… queued, ${hours(8)}`);
+    expect(safeWords(`#12: starting soon, ${hours(7)}`)).toBe(`… starting soon, ${hours(7)}`);
+    expect(safeWords(`#3: held, reason unknown, ${hours(6)}`)).toContain("held, reason unknown");
+    expect(safeWords("queued", new Set(["queued"]))).toBeUndefined();
+  });
 
   it("gives nothing for a line of unknown words", () => {
     expect(safeWords("zeta qwerty plugh")).toBeUndefined();
@@ -69,6 +76,13 @@ describe("safeWords", () => {
 
 describe("cleanLines", () => {
   const ok = { redactor: () => makeRedactor([]), scan };
+
+  it("keeps the command lines of a repeated tool denial, but not private names or paths", async () => {
+    const lines = ["tool Bash", "command rm: 3 refusals", "command git mv: 2 refusals", "command VAR=… npm test + cd: 1 refusal"];
+    expect((await cleanLines(lines, names, ok))?.lines).toEqual(lines);
+    const bad = await cleanLines(["command jane: 3 refusals", "command acme + rm: 1 refusals", "command /Users/x: 1 refusals", "command rm -rf dist: 1 refusals"], names, ok);
+    expect(bad?.lines.join("\n")).not.toMatch(/jane|acme|Users|dist/);
+  });
 
   it("cleans lines", async () => {
     const out = await cleanLines([`step "x" failed: cannot read /Users/jane/a.txt of acme/secret-app ${TOKEN}`], names, ok);

@@ -14,6 +14,8 @@ import { CONTEXT_BUNDLE_FILE } from "../context/version.js";
 import { RUN_CONTEXT_CODES } from "../engine/run-context.js";
 import { COMPONENT_KINDS, GOVERNANCE_FAILURES, GOVERNANCE_OUTCOMES, GOVERNANCE_STATUSES, MAX_GOVERNED_COMPONENTS } from "../promotion/components.js";
 import { AutonomyLevelSchema } from "../governance/autonomy.js";
+import { CONNECTOR_CALL_ACCESS, CONNECTOR_CALL_OUTCOMES, CONNECTOR_CALL_SOURCES, CONNECTOR_TOOL_RE } from "../connectors/calls.js";
+import { CONNECTOR_ID_RE } from "../connectors/schema.js";
 import { EVIDENCE_EVENT_VERSION, EVIDENCE_EVENTS_FILE, RUN_EVIDENCE_VERSION } from "./version.js";
 
 /**
@@ -126,8 +128,8 @@ const EventUnion = z.discriminatedUnion("type", [
   event("run.started", { base: GitIdentitySchema.optional() }),
   /** The run was paused and can go on later. `at` is the step it will go on with, when one is left. */
   event("run.stopped", { at: StepIdSchema.optional() }),
-  /** A paused, waiting or failed run goes on. `from` is the step it restarts at. */
-  event("run.resumed", { from: StepIdSchema, by: ActorSchema }),
+  /** A paused, waiting or failed run goes on. `from` is the step it restarts at. `healer` is who started it again: "owner" (a person) or "rule"; absent on older evidence (#1753). */
+  event("run.resumed", { from: StepIdSchema, by: ActorSchema, healer: z.enum(["rule", "owner"]).optional() }),
   /** The run was ended on request and will not go on. */
   event("run.cancelled", { by: ActorSchema }),
   /** The run ended without success. `step` is the step that failed, when one did. */
@@ -209,6 +211,23 @@ const EventUnion = z.discriminatedUnion("type", [
     failure: z.enum(GOVERNANCE_FAILURES).optional(),
     components: z.array(GovernedComponentSchema).max(MAX_GOVERNED_COMPONENTS),
   }),
+
+  /**
+   * One connector tool call of a step (#1742). `time` is when the call started. `source` is where it was seen: the connector
+   * broker, or the agent's own event stream. Only ids, fixed words and numbers: `answerBytes` and `answerSha256` describe the
+   * answer, which is never kept. `answerSha256` is absent only when no answer reached the agent.
+   */
+  event("connector.called", {
+    step,
+    connector: z.string().regex(CONNECTOR_ID_RE, "must be a connector id"),
+    tool: z.string().regex(CONNECTOR_TOOL_RE, "must be a tool name, or ?"),
+    access: z.enum(CONNECTOR_CALL_ACCESS),
+    source: z.enum(CONNECTOR_CALL_SOURCES),
+    durationMs: z.number().int().min(0),
+    outcome: z.enum(CONNECTOR_CALL_OUTCOMES),
+    answerBytes: z.number().int().min(0),
+    answerSha256: Sha256Schema.optional(),
+  }),
 ]);
 
 const uniquePaths = (refs: { path: string }[], ctx: z.RefinementCtx, at: PropertyKey[]) => {
@@ -266,6 +285,10 @@ export const EvidenceEventSchema = EventUnion.superRefine((e, ctx) => {
     const refusing = e.failure !== undefined || e.components.some((c) => c.refused);
     if ((e.outcome === "refused") !== refusing) ctx.addIssue({ code: "custom", path: ["outcome"], message: 'is "refused" exactly when the check failed or a component is refused' });
   }
+  if (e.type === "connector.called") {
+    if (e.answerSha256 === undefined && (e.answerBytes !== 0 || e.outcome !== "failed")) ctx.addIssue({ code: "custom", path: ["answerSha256"], message: 'is missing: it is absent only for a "failed" call with no answer (answerBytes 0)' });
+    if (e.outcome === "refused" && e.source !== "broker") ctx.addIssue({ code: "custom", path: ["outcome"], message: '"refused" is only for a call the broker saw' });
+  }
   if (e.type === "step.approved" && e.step.type !== "approval") ctx.addIssue({ code: "custom", path: ["step", "type"], message: "only an approval step can be approved" });
   if (e.type === "step.denied") {
     if (!e.step && e.denial.kind !== "policy") ctx.addIssue({ code: "custom", path: ["step"], message: "is missing: only a policy denial can be about the whole run" });
@@ -281,7 +304,8 @@ export const POLICY_EVENT_TYPES = ["policy.decided"] as const satisfies readonly
 export const REPO_EVENT_TYPES = ["repo.operation"] as const satisfies readonly EvidenceEventType[];
 export const CONTEXT_EVENT_TYPES = ["context.bundled"] as const satisfies readonly EvidenceEventType[];
 export const GOVERNANCE_EVENT_TYPES = ["governance.decided"] as const satisfies readonly EvidenceEventType[];
-export const EVIDENCE_EVENT_TYPES: readonly EvidenceEventType[] = [...RUN_EVENT_TYPES, ...STEP_EVENT_TYPES, ...POLICY_EVENT_TYPES, ...REPO_EVENT_TYPES, ...CONTEXT_EVENT_TYPES, ...GOVERNANCE_EVENT_TYPES];
+export const CONNECTOR_EVENT_TYPES = ["connector.called"] as const satisfies readonly EvidenceEventType[];
+export const EVIDENCE_EVENT_TYPES: readonly EvidenceEventType[] = [...RUN_EVENT_TYPES, ...STEP_EVENT_TYPES, ...POLICY_EVENT_TYPES, ...REPO_EVENT_TYPES, ...CONTEXT_EVENT_TYPES, ...GOVERNANCE_EVENT_TYPES, ...CONNECTOR_EVENT_TYPES];
 /** The events after which a run is over; exactly one of them ends a finished stream. */
 export const TERMINAL_EVENT_TYPES = ["run.cancelled", "run.failed", "run.completed"] as const satisfies readonly EvidenceEventType[];
 
