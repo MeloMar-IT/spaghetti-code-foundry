@@ -140,6 +140,11 @@ export function deployTokenRefreshDone(): Promise<void> {
  */
 function refreshFromStore(): void {
   const now = storeSignature();
+  // no change was ever made, so no token was ever stored: nothing to read (and nothing to hide)
+  if (now.sig === NEVER_CHANGED) {
+    baseline = now.sig;
+    return;
+  }
   if (!now.pending && now.sig === baseline) return;
   refreshing ??= refreshOnce()
     .catch(() => {
