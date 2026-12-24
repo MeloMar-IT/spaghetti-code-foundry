@@ -248,7 +248,8 @@ export async function main(o) {
   const given = givenAnswer(o);
   if (given?.status === "failed") {
     say("failed on GitHub");
-    console.log(String(given.report ?? "").split("\n").slice(0, 150).join("\n"));
+    // tools/github-ci.mjs already bounds the report: the end of it names the failing tests.
+    console.log(String(given.report ?? ""));
     return 1;
   }
   let failed = [];
