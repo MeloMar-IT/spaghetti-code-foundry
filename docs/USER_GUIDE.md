@@ -1017,6 +1017,8 @@ The review event is `COMMENT`: it never approves and never requests changes. One
 
 The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there.
 
+**Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
+
 ### Review a whole repository
 
 `repo-review` reviews a whole repository and files what it confirms as stories the Foundry can build. You write no issues yourself.
@@ -4426,9 +4428,26 @@ A **Pull request review** watcher (source `pr-review`) reviews every pull reques
 - **Off switch.** A disabled watcher (`enabled: false`) starts nothing. A label in `exclude_labels` skips one pull request.
 - **Spending limit.** The repository's daily budget and the owner's daily budget apply, as for any run. **Reviews per day (at most)** (`max_reviews_per_day`, a whole number from 1 to 1,000; empty means no limit) caps the reviews this watcher starts on one calendar day, counting queued reviews too. When a limit is reached, the watcher starts no new review and its activity says why, once: for example "no new reviews: the limit of 20 reviews a day (max_reviews_per_day) is reached".
 - **Per check.** No more than **Max new runs per check** reviews start at one check.
+- **Merge check (optional).** Off by default. Set `review_status` (`critical`, `high`, `medium` or `low`) under the watcher's `vars` in `config.yaml`, and each review also sets the commit status `foundry/pr-review` on its head commit:
+  - **pending** when the review starts;
+  - **failure** when the posted review has a confirmed finding of that severity or worse; the status links to the review;
+  - **success** when it has no such finding;
+  - **error** when the run fails.
+
+  `off`, or no value, sets no status.
 - **Local projects** cannot have this source: a local project has no pull requests.
 
 The option `max_reviews_per_day` is refused on any other source. Existing watchers do not change.
+
+#### Make the review a required check
+
+A status blocks a merge only when GitHub requires it. Once per repository, add the check to the branch protection rule (Settings → Branches) or to a ruleset (Settings → Rules → Rulesets, "Require status checks to pass"), and add `foundry/pr-review` to the list. GitHub lists a check only after it was reported on a commit in the last week, so let one review run first.
+
+- **Permission.** The token must be able to write commit statuses: a classic token with `repo`, or a fine-grained token or GitHub App with "Commit statuses: Read and write". Without it the review is still posted, the run fails, and the next check tries again from the stored counts.
+- **Choose the source.** Anyone with write access can set a status with any name. With a GitHub App, choose the app as the source of the required check, so a status of the same name set by someone else does not count.
+- **A stuck `pending`.** A run that stops without ending (cancelled, out of budget, machine stopped) leaves `pending`, which keeps the merge blocked. Push a new commit, or start the review again by hand.
+- **Older heads.** A head reviewed before the option was turned on has no finding counts, so the review does not set a status for it. The next push is reviewed with the option on.
+- **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
 
 ### Reference repositories
 
