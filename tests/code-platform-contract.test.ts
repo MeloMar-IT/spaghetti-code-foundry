@@ -171,6 +171,29 @@ describe("the registry", () => {
   });
 });
 
+describe("the options of mergeChange (#1876)", () => {
+  it("does not call the plugin when the passed signal is already aborted", async () => {
+    const merge = vi.fn(() => ({ merged: true, sha: "a".repeat(40) }));
+    supply({ ...fakeCodePlatform().platform, mergeChange: merge });
+    const ac = new AbortController();
+    ac.abort();
+    expect((await rejection(suppliedCodePlatform("fake")!.mergeChange("acme/app", 1, { method: "squash" }, { signal: ac.signal }))).message).toContain("cancelled");
+    expect(merge).not.toHaveBeenCalled();
+  });
+  it("aborts the plugin's signal on cancel, and shortens the deadline with timeoutMs", async () => {
+    let seen: AbortSignal | undefined;
+    supply({ ...fakeCodePlatform().platform, mergeChange: (_r, _i, _o, s) => { seen = s; return new Promise(() => undefined); } });
+    const ac = new AbortController();
+    const p = rejection(suppliedCodePlatform("fake")!.mergeChange("acme/app", 1, { method: "squash" }, { signal: ac.signal }));
+    await vi.waitFor(() => expect(seen).toBeDefined());
+    ac.abort();
+    expect(seen!.aborted).toBe(true);
+    expect((await p).message).toContain("was cancelled");
+    const slow = rejection(suppliedCodePlatform("fake")!.mergeChange("acme/app", 1, { method: "squash" }, { timeoutMs: 20 }));
+    expect((await slow).message).toContain("did not answer");
+  });
+});
+
 describe("the options of openChange (#1875)", () => {
   const ok = { id: 1, url: "https://code.example/c" };
   it("does not call the plugin when the passed signal is already aborted", async () => {

@@ -96,6 +96,7 @@ fi
 # $FAKE_GH_COMMENTS_FROM_LOG=1: the same answer is built from the comments logged in $FAKE_GH_LOG when none of the above is set; its labels are those of the issue in $FAKE_GH_LOG.issues.json.
 # $FAKE_GH_COMMENTS_PLUS_LOG=1: the answer is the comments of $FAKE_GH_COMMENTS followed by the comments logged in $FAKE_GH_LOG (comments_from_log), merged.
 # $FAKE_GH_PERMISSION=fail: the permission lookup ("api repos/…/collaborators/<login>/permission") prints "gh: Bad Gateway (HTTP 502)" to stderr and fails.
+# $FAKE_GH_NOACCESS (logins separated by spaces): the permission lookup answers "none" for these logins; $FAKE_GH_READONLY answers "read".
 # A comment edit is logged as "--- comment edit <id>:", the body, then "--- end comment edit"; comments_from_log shows the latest edit of each comment.
 # With $FAKE_GH_STORIES, the "api graphql" issue state of a number not in the lists comes from the issues of $FAKE_GH_LOG.issues.json.
 # comments_from_log <number> <1 with labels | 0 without>: that answer.
@@ -744,6 +745,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
   "api "*)       if [ "$FAKE_GH_PERMISSION" = fail ]; then case "$2" in *permission*) echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1 ;; esac; fi
                  case "$2" in user) echo "${FAKE_GH_LOGIN:-foundry-owner}" ;; *permission*) l=${2#*collaborators/}; l=${l%/permission}
                        # $FAKE_GH_READONLY: logins that only have read access
-                       case " $FAKE_GH_READONLY " in *" $l "*) echo read ;; *) echo "${FAKE_GH_PERMISSION:-write}" ;; esac ;; *) printf '%s' "${FAKE_GH_API:-[]}" ;; esac ;;
+                       # $FAKE_GH_NOACCESS: logins that have no access at all (the answer is "none")
+                       case " $FAKE_GH_NOACCESS " in *" $l "*) echo none ;; *) case " $FAKE_GH_READONLY " in *" $l "*) echo read ;; *) echo "${FAKE_GH_PERMISSION:-write}" ;; esac ;; esac ;; *) printf '%s' "${FAKE_GH_API:-[]}" ;; esac ;;
   *) echo "fake gh: unsupported: $*" >&2; exit 1 ;;
 esac

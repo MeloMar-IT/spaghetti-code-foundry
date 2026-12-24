@@ -247,6 +247,8 @@ export interface TrackedIssue {
   extra?: true;
   /** Its job is queued: since when the story was held before that (long-wait). */
   waiting?: string;
+  /** `waiting` came from a wait that long-wait judges. `false`: it is not carried on. Unset (older state): carried on. */
+  waitingJudged?: boolean;
   /** A line for the status comment: why the story started although a dependency could not be read. */
   note?: string;
 }
@@ -3063,7 +3065,10 @@ export class Watcher {
     const queuedIssues = new Set(this.d.scheduler.queue().pending.filter((p) => p.githubRepo === this.repo).map((p) => p.issue));
     for (const t of tracked) {
       const since = starts.get(t.issue);
-      if (since && queuedIssues.has(String(t.issue))) t.waiting = since;
+      if (since && queuedIssues.has(String(t.issue))) {
+        t.waiting = since;
+        t.waitingJudged = true; // `starts` only holds the time of judged waits
+      }
       const note = t.done ? undefined : this.unreadNotes.get(t.issue);
       if (note) t.note = note;
     }

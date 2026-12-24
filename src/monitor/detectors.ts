@@ -73,6 +73,8 @@ export interface DetectorInput {
   areaLocks?: AreaLock[];
   /** When a job last started (or the scheduler was created). */
   lastStart?: string;
+  /** When a story-lane job last started since the process began (not refinement runs or chores); undefined: none yet. */
+  storyStart?: string;
   /** Open issues with a waiting label that Needs you does not list; undefined: not known (then nothing is judged). */
   unlisted?: WaitingUnlisted[];
   /** Saved issue lists of watched repositories; undefined: not known (then nothing is judged). */
