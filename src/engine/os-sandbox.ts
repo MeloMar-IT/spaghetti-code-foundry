@@ -131,6 +131,8 @@ export interface SandboxPaths {
   network?: { proxyPort?: number; localPorts: number[]; bridge?: Pick<NetBridge, "dir" | "ports" | "filter"> };
   /** Localhost TCP ports of the engine's own services for this step (the scanner launch, #1352): allowed whatever the network rules say. */
   enginePorts?: number[];
+  /** Every sandboxed step (#1741): `<runDir>/connectors` is closed to reads and writes, except `own`, the folder of this step's own MCP config, which it reads. */
+  connectorFolder?: { all: string; own?: string };
   /** The one mirror folder of this step (`<data>/mirrors/<owner>/<name>/<id>`): read and write. No other mirror is named (#1325). */
   mirrorDir?: string;
   /** Folders the step may read and write (the workspace cache); read-only for a read-only workspace. */
@@ -260,6 +262,11 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   } catch {
     /* not made yet */
   }
+  // a sibling step's connector config holds its broker address: after every allow, only this step's own folder stays readable
+  if (paths.connectorFolder) {
+    out.push(`(deny file-read* (subpath ${quote(namedReal(paths.connectorFolder.all, real))}))`);
+    if (paths.connectorFolder.own) out.push(`(allow file-read* (subpath ${quote(namedReal(paths.connectorFolder.own, real))}))`);
+  }
   // writes
   out.push("(deny file-write*)");
   const writable = paths.workspaceReadOnly ? [join(runDir, "home"), runTmp, ...(paths.requestsDir ? [paths.requestsDir] : []), ...(paths.pushLogDir ? [namedReal(paths.pushLogDir, real)] : [])] : [runDir, runTmp, lockDir, ...(mirror ? [mirror] : []), ...(ghDir ? [ghDir] : [])];
@@ -289,6 +296,7 @@ export function sandboxProfile(paths: SandboxPaths, real: Real = realpathSync): 
   // the read-only copies of the reference repositories (#878): no write and no chmod
   out.push(`(deny file-write* (subpath ${quote(join(runDir, REFERENCE_DIR))}))`);
   out.push(`(deny file-write* (subpath ${quote(join(runDir, "step-pids"))}))`);
+  if (paths.connectorFolder) out.push(`(deny file-write* (subpath ${quote(namedReal(paths.connectorFolder.all, real))}))`);
   out.push(`(deny file-write* (subpath ${quote(join(lockDir, ".running"))}))`);
   // the run folder and the lock folder themselves cannot be moved or removed
   out.push(`(deny file-write* (literal ${quote(runDir)}) (literal ${quote(lockDir)}))`);
@@ -376,7 +384,7 @@ function onPath(name: string, path = process.env.PATH ?? ""): string | undefined
 }
 
 /** The profile paths of one step of a run (see the notes in `sandboxProfile`). */
-export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; enginePorts?: number[]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
+export function stepSandboxPaths(o: { connectorFolder?: SandboxPaths["connectorFolder"]; runDir: string; learnings: string; ghDir?: string; claudeBin?: string; codexBin?: string; userRead?: string[]; agentBin?: string; workspaceReadOnly?: boolean; requestsDir?: string; pushLogDir?: string; runsDir?: string; lockDir?: string; mirrorDir?: string; network?: SandboxPaths["network"]; enginePorts?: number[]; shared?: string[]; readOnly?: string[]; slots?: SandboxPaths["slots"] }): SandboxPaths {
   const data = process.env.FACTORY_HOME ?? factoryHome();
   const programs = [process.execPath, onPath("git"), o.claudeBin ? (isAbsolute(o.claudeBin) ? o.claudeBin : onPath(o.claudeBin)) : onPath("claude"), o.codexBin ? (isAbsolute(o.codexBin) ? o.codexBin : onPath(o.codexBin)) : onPath("codex")];
   const limit = evaluationLimits();
@@ -402,6 +410,7 @@ export function stepSandboxPaths(o: { runDir: string; learnings: string; ghDir?:
     ...(o.pushLogDir ? { pushLogDir: o.pushLogDir } : {}),
     ...(o.network ? { network: o.network } : {}),
     ...(o.enginePorts && o.enginePorts.length > 0 ? { enginePorts: o.enginePorts } : {}),
+    ...(o.connectorFolder ? { connectorFolder: o.connectorFolder } : {}),
     ...(o.shared ? { shared: o.shared } : {}),
     ...(o.readOnly ? { readOnly: o.readOnly } : {}),
     ...(o.slots ? { slots: o.slots } : {}),

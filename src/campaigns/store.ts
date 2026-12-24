@@ -3,7 +3,21 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs
 import { join } from "node:path";
 import { dataHome, StoreError, withAuthLock } from "../auth/store.js";
 import { writeAtomic } from "../engine/policy-store.js";
-import { CAMPAIGN_ID_RE, CampaignSchema, DRAFT, type Campaign, type CampaignRepo } from "./model.js";
+import {
+  APPROVE_LIMITS,
+  AWAITING_APPROVAL,
+  CAMPAIGN_ID_RE,
+  CAP_REACHED,
+  CampaignSchema,
+  DRAFT,
+  DRY_RUN,
+  DRY_RUN_LIMITS,
+  MAX_TRIES,
+  RUNNING,
+  type Campaign,
+  type CampaignNote,
+  type CampaignRepo,
+} from "./model.js";
 
 /**
  * The campaign files (#1761): `<data folder>/campaigns/<id>.json`, one each. A read takes no lock (every write is one atomic
@@ -98,9 +112,30 @@ export type NewCampaign = Pick<Campaign, "title" | "text" | "owner" | "workspace
 export type CampaignChange = Partial<Pick<Campaign, "title" | "text">>;
 export type Refused = { ok: false; why: "missing" | "not-draft" };
 
+const jsonOf = (c: Campaign): string => JSON.stringify(c, null, 2) + "\n";
+
+/** Drops the oldest notes (the first stored on equal times) until the file fits `MAX_CAMPAIGN_BYTES`, or none is left (#1765). */
+function fitNotes(c: Campaign): Campaign {
+  let cur = c;
+  while (Buffer.byteLength(jsonOf(cur)) > MAX_CAMPAIGN_BYTES) {
+    let oldest = -1;
+    cur.repos.forEach((r, i) => {
+      if (r.note !== undefined && (oldest < 0 || r.note.at < (cur.repos[oldest]?.note?.at ?? ""))) oldest = i;
+    });
+    if (oldest < 0) break;
+    const drop = oldest;
+    cur = { ...cur, repos: cur.repos.map((r, i) => (i === drop ? (({ note: _n, ...rest }) => rest)(r) : r)) };
+  }
+  return cur;
+}
+
+/** Every write goes here: a file that would pass `MAX_CAMPAIGN_BYTES` (and then `readCampaign` would drop it) loses notes, else it is not written. */
 function write(c: Campaign): void {
+  const fitted = fitNotes(c);
+  const text = jsonOf(fitted);
+  if (Buffer.byteLength(text) > MAX_CAMPAIGN_BYTES) throw new StoreError("cannot-write", FOLDER, "failed (too large)");
   try {
-    writeAtomic(fileOf(c.id), JSON.stringify(c, null, 2) + "\n");
+    writeAtomic(fileOf(c.id), text);
   } catch (e) {
     throw fail("cannot-write", e);
   }
@@ -148,6 +183,206 @@ export function updateCampaign(
     undefined,
     o.onUnlockFailed,
   );
+}
+
+export type StartClaim = { ok: true; campaign: Campaign } | Refused;
+
+/**
+ * The claim of a start (#1762): a draft becomes `dry_run`, with `dryRun` and `started` saved, under the account lock. It is the only guard
+ * against two starts, also across processes: after it the state is no longer `draft`, so a second start is refused.
+ */
+export function beginDryRun(id: string, dryRun: number | undefined, may: (c: Campaign) => boolean, o: Options & { now?: Date } = {}): StartClaim {
+  return withAuthLock(
+    () => {
+      const c = readCampaign(id);
+      if (!c || !may(c)) return { ok: false as const, why: "missing" as const };
+      if (c.state !== DRAFT) return { ok: false as const, why: "not-draft" as const };
+      const next: Campaign = { ...c, state: DRY_RUN, dryRun: dryRun ?? DRY_RUN_LIMITS.default, started: (o.now ?? new Date()).toISOString() };
+      ensureDir();
+      write(next);
+      return { ok: true as const, campaign: next };
+    },
+    undefined,
+    o.onUnlockFailed,
+  );
+}
+
+/** How the filing of one repository ended: the story's number (and link), or why there is none. */
+export type FilingRecord = { filing: "filed"; issue: number; url?: string } | { filing: "not_watched" | "failed"; reason: string };
+
+/**
+ * Saves the filing of one repository, under the lock, from a fresh read. undefined when the campaign or the repository is gone, or
+ * when a `filed` repository would get a `failed` or `not_watched` record (a known story is never downgraded). A `filed` record is
+ * always saved, also after a lost lease (#1763).
+ */
+export function recordFiling(id: string, repoId: string, rec: FilingRecord, o: Options = {}): Campaign | undefined {
+  return mutate(id, o, (c) => {
+    const have = c.repos.find((r) => r.repoId === repoId);
+    if (!have || (have.filing === "filed" && rec.filing !== "filed")) return undefined;
+    return setRepo(c, repoId, (r) => {
+      const { reason: _reason, issue: _issue, url: _url, attemptAt: _at, tries: _tries, checked: _checked, ...rest } = r;
+      if (rec.filing === "filed") return { ...rest, filing: "filed", issue: rec.issue, ...(rec.url !== undefined ? { url: rec.url } : {}) };
+      return { ...rest, filing: rec.filing, reason: rec.reason };
+    });
+  });
+}
+
+// ---- The sweep of an approved campaign (#1763) ----------------------------------------------------------------------------------
+
+/** How long a sweep's lease lasts; every attempt write renews it. After a restart a new process waits for it to run out. */
+export const CAMPAIGN_LEASE_MS = 5 * 60_000;
+
+type Clock = { now?: Date };
+const stamp = (d: Date): string => d.toISOString();
+
+/** Runs `fn` on a fresh read under the lock; the campaign it returns is saved and returned. undefined: the campaign is gone or `fn` refused. */
+function mutate(id: string, o: Options, fn: (c: Campaign) => Campaign | undefined): Campaign | undefined {
+  return withAuthLock(
+    () => {
+      const c = readCampaign(id);
+      const next = c && fn(c);
+      if (!next) return undefined;
+      ensureDir();
+      write(next);
+      return next;
+    },
+    undefined,
+    o.onUnlockFailed,
+  );
+}
+
+function setRepo(c: Campaign, repoId: string, fn: (r: CampaignRepo) => CampaignRepo): Campaign {
+  return { ...c, repos: c.repos.map((r) => (r.repoId === repoId ? fn(r) : r)) };
+}
+
+const leased = (c: Campaign, token: string, now: Date): boolean => c.sweep?.by === token && Date.parse(c.sweep.until) > now.getTime();
+const renewed = (c: Campaign, token: string, now: Date): Campaign => ({ ...c, sweep: { by: token, until: stamp(new Date(now.getTime() + CAMPAIGN_LEASE_MS)) } });
+const sweepable = (c: Campaign): boolean => c.state === RUNNING || c.state === CAP_REACHED;
+
+/**
+ * Approves a campaign (#1763): it becomes `running` with `parallel` (kept from before when not given, else 3), `capUsd`, and who and when.
+ * Allowed from `awaiting_approval`, `running` and `cap_reached`; `may` says whether the caller sees it.
+ */
+export function approveCampaign(
+  id: string,
+  input: { parallel?: number; capUsd: number },
+  by: string,
+  may: (c: Campaign) => boolean,
+  o: Options & Clock = {},
+): { ok: true; campaign: Campaign } | { ok: false; why: "missing" | "not-waiting" } {
+  let why: "missing" | "not-waiting" = "missing";
+  const done = mutate(id, o, (c) => {
+    if (!may(c)) return undefined;
+    if (c.state !== AWAITING_APPROVAL && c.state !== RUNNING && c.state !== CAP_REACHED) {
+      why = "not-waiting";
+      return undefined;
+    }
+    const at = stamp(o.now ?? new Date());
+    const changed = c.state !== RUNNING;
+    return { ...c, state: RUNNING, parallel: input.parallel ?? c.parallel ?? APPROVE_LIMITS.parallel.default, capUsd: input.capUsd, approvedBy: by, approvedAt: at, ...(changed || c.stateSince === undefined ? { stateSince: at } : {}) };
+  });
+  return done ? { ok: true, campaign: done } : { ok: false, why };
+}
+
+/** Moves a campaign from one state to another, only when it is in `from` now. undefined when it is not. */
+export function moveCampaign(id: string, from: string, to: string, o: Options & Clock = {}): Campaign | undefined {
+  return mutate(id, o, (c) => (c.state === from ? { ...c, state: to, stateSince: stamp(o.now ?? new Date()) } : undefined));
+}
+
+/** Saves how a filed story ended, once: a saved outcome is never changed. A `note` (#1765) is saved in the same write. */
+export function recordOutcome(id: string, repoId: string, outcome: "done" | "failed", o: Options & { note?: CampaignNote } = {}): void {
+  mutate(id, o, (c) => {
+    const have = c.repos.find((r) => r.repoId === repoId);
+    return have && have.filing === "filed" && have.outcome === undefined ? setRepo(c, repoId, (r) => ({ ...r, outcome, ...(o.note ? { note: o.note } : {}) })) : undefined;
+  });
+}
+
+/** Takes or renews the lease of the sweep (a campaign that is `running` or `cap_reached` only). false: another sweep holds it. */
+export function claimLease(id: string, token: string, now: Date, o: Options = {}): boolean {
+  return (
+    mutate(id, o, (c) => {
+      if (!sweepable(c)) return undefined;
+      if (c.sweep && c.sweep.by !== token && Date.parse(c.sweep.until) > now.getTime()) return undefined;
+      return renewed(c, token, now);
+    }) !== undefined
+  );
+}
+
+/** Saves an attempt before any call to GitHub: an unfiled repository becomes `pending`. The lease must be held and the state `running`. */
+export function beginAttempt(id: string, repoId: string, token: string, now: Date, o: Options = {}): boolean {
+  return (
+    mutate(id, o, (c) => {
+      const have = c.repos.find((r) => r.repoId === repoId);
+      if (!have || have.filing !== undefined || c.state !== RUNNING || !leased(c, token, now)) return undefined;
+      const { reason: _reason, ...rest } = have;
+      return renewed(setRepo(c, repoId, () => ({ ...rest, filing: "pending", attemptAt: stamp(now) })), token, now);
+    }) !== undefined
+  );
+}
+
+/** The lease check right before a create call: counts the try and returns its number. undefined: no create may follow. */
+export function markCreating(id: string, repoId: string, token: string, now: Date, o: Options = {}): number | undefined {
+  let n: number | undefined;
+  mutate(id, o, (c) => {
+    const have = c.repos.find((r) => r.repoId === repoId);
+    if (!have || have.filing !== "pending" || c.state !== RUNNING || !leased(c, token, now) || (have.tries ?? 0) >= MAX_TRIES) return undefined;
+    const tries = (have.tries ?? 0) + 1;
+    n = tries;
+    return renewed(setRepo(c, repoId, (r) => ({ ...r, tries })), token, now);
+  });
+  return n;
+}
+
+/** Keeps a `pending` attempt and saves the last reason only. It never changes `filing`. */
+export function keepAttempt(id: string, repoId: string, reason: string, o: Options = {}): void {
+  mutate(id, o, (c) => {
+    const have = c.repos.find((r) => r.repoId === repoId);
+    return have && have.filing === "pending" ? setRepo(c, repoId, (r) => ({ ...r, reason })) : undefined;
+  });
+}
+
+/** A lookup proved there is no story: a `pending` repository is unfiled again (its tries are kept). Lease and `pending` are checked. */
+export function releaseAttempt(id: string, repoId: string, token: string, now: Date, o: Options = {}): boolean {
+  return (
+    mutate(id, o, (c) => {
+      const have = c.repos.find((r) => r.repoId === repoId);
+      if (!have || have.filing !== "pending" || !leased(c, token, now)) return undefined;
+      const { filing: _f, reason: _r, attemptAt: _a, ...rest } = have;
+      return renewed(setRepo(c, repoId, () => rest), token, now);
+    }) !== undefined
+  );
+}
+
+/**
+ * A verdict of the sweep: `from` says what the repository is now (`pending` for an attempt, `unfiled` before any attempt). The lease and
+ * that state are checked in the same write, so a stale holder cannot write it and a `filed` repository is never replaced.
+ */
+export function endFiling(
+  id: string,
+  repoId: string,
+  token: string,
+  now: Date,
+  from: "pending" | "unfiled",
+  rec: { filing: "failed" | "not_watched"; reason: string },
+  o: Options = {},
+): boolean {
+  return (
+    mutate(id, o, (c) => {
+      const have = c.repos.find((r) => r.repoId === repoId);
+      if (!have || !leased(c, token, now) || (from === "pending" ? have.filing !== "pending" : have.filing !== undefined)) return undefined;
+      const { attemptAt: _a, tries: _t, ...rest } = have;
+      // a verdict the sweep reached itself (before any call, or by proof) is final
+      return setRepo(c, repoId, () => ({ ...rest, filing: rec.filing, reason: rec.reason, ...(rec.filing === "failed" ? { checked: true as const } : {}) }));
+    }) !== undefined
+  );
+}
+
+/** A marker lookup found no story for a `failed` filing: its verdict is final. Never changes a repository that is not `failed`. */
+export function markChecked(id: string, repoId: string, o: Options = {}): void {
+  mutate(id, o, (c) => {
+    const have = c.repos.find((r) => r.repoId === repoId);
+    return have && have.filing === "failed" && have.checked !== true ? setRepo(c, repoId, (r) => ({ ...r, checked: true as const })) : undefined;
+  });
 }
 
 /** Deletes a draft. */

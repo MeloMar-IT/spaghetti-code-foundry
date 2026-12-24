@@ -223,3 +223,36 @@ describe("forecastView", () => {
     expect(m.forecastView({ finished: true, forecast: { kind: "finished", leavesOut: ["x"] } }, { timeZone, now }).leavesOut).toBe("");
   });
 });
+
+describe("issueBatches", () => {
+  const stories = (n: number) => Array.from({ length: n }, (_, i) => ({ issue: i + 1 }));
+  it("cuts 51 stories into 50 and 1", () => {
+    expect(m.issueBatches(stories(51)).map((b: number[]) => b.length)).toEqual([50, 1]);
+    expect(m.issueBatches(stories(50)).map((b: number[]) => b.length)).toEqual([50]);
+  });
+  it("drops duplicates and anything that is not an issue number, and gives nothing for no stories", () => {
+    expect(m.issueBatches([{ issue: 3 }, { issue: 3 }, { issue: "x" }, null, { issue: 0 }, { issue: 4 }])).toEqual([[3, 4]]);
+    expect(m.issueBatches([])).toEqual([]);
+    expect(m.issueBatches(undefined)).toEqual([]);
+  });
+});
+
+describe("deployedLine", () => {
+  const entry = (...envs: [string, boolean | null][]) => ({ commit: "a".repeat(40), environments: envs.map(([name, deployed]) => ({ name, deployed })) });
+  it("names where it is deployed, and where it is unknown", () => {
+    expect(m.deployedLine(entry(["staging", true], ["prod", false]))).toBe("Deployed to staging");
+    expect(m.deployedLine(entry(["a", true], ["b", true], ["c", null]))).toBe("Deployed to a, b; unknown for c");
+  });
+  it("says not deployed yet, with what is unknown", () => {
+    expect(m.deployedLine(entry(["staging", false]))).toBe("Not deployed yet");
+    expect(m.deployedLine(entry(["staging", false], ["prod", null]))).toBe("Not deployed yet; unknown for prod");
+  });
+  it("says it is unknown when nothing else is known", () => {
+    expect(m.deployedLine(entry(["prod", null]))).toBe("Deployed to: unknown for prod");
+  });
+  it("has no line without a commit, without environments or without an entry", () => {
+    expect(m.deployedLine({ commit: null, environments: [] })).toBeNull();
+    expect(m.deployedLine(entry())).toBeNull();
+    expect(m.deployedLine(undefined)).toBeNull();
+  });
+});

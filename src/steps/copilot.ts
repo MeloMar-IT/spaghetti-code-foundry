@@ -86,6 +86,8 @@ export interface CopilotRunResult {
   error?: string;
   /** The session failed without any answer of the agent. */
   noResult?: boolean;
+  /** The session reported an error of its own (a `session.error` event): a crash unless it is a limit or sign-in error. Absent otherwise. */
+  crashed?: true;
   /** The tools the Foundry denied that Copilot tried. Absent when none. */
   denied?: string[];
   /** Other tool calls without success: the events do not tell a failure from a refusal. Absent when none. */
@@ -333,5 +335,6 @@ async function callCopilot(o: CopilotRunOptions, env: NodeJS.ProcessEnv, token: 
   };
   const error = failureOf(o, res, state, output);
   if (error === undefined) return { ...base, ok: true };
-  return { ...base, ok: false, error, ...(output ? {} : { noResult: true as const }) };
+  const crashed = state.sessionError !== undefined && error === state.sessionError;
+  return { ...base, ok: false, error, ...(output ? {} : { noResult: true as const }), ...(crashed ? { crashed: true as const } : {}) };
 }

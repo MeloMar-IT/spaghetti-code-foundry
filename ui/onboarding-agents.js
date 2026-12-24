@@ -2,7 +2,7 @@ import { api } from "./api.js";
 import { confirmDialog, h, mount, showUnexpected, table, toast } from "./dom.js";
 import {
   API_KEY_NOTE, ASK_ADMIN, BUSY_OPTIONS, CONFLICT, HAVE_OPTIONS, PLAN_OPTIONS, QUESTIONS, SHARE_OPTIONS, TOOL_NAMES,
-  changeSteps, draftFrom, explainAnswer, keptText, requestOf, settingRows, stepsFor, summaryRows, toolsOf,
+  changeSteps, copilotNote, draftFrom, explainAnswer, keptText, requestOf, settingRows, stepsFor, summaryRows, toolsOf,
 } from "./onboarding-agents-model.js";
 import { pageClipboard, setupRowNode, setupRows } from "./setup-check.js";
 import { forbiddenIn } from "./simple-words.js";
@@ -24,7 +24,7 @@ const call = (what, simple, e) => {
 //   the questions again at the first one, with the answers on the server chosen and nothing cleared.
 // - `onDraft`: `{ draft, step }` on every question, `{ draft, step: null, done: true }` on the summary.
 // - `again: false` leaves out the summary's own "Start again" button.
-export async function renderOnboardingAgents(box, { a = api, admin = false, readOnly = false, simple = false, credentialsHref = "#/credentials", clipboard = pageClipboard(), notify = toast, ask = confirmDialog, resume = null, onDraft = null, again = true } = {}) {
+export async function renderOnboardingAgents(box, { a = api, admin = false, readOnly = false, simple = false, credentialsHref = "#/credentials", modelsHref = "#/models", clipboard = pageClipboard(), notify = toast, ask = confirmDialog, resume = null, onDraft = null, again = true } = {}) {
   if (!admin || readOnly) {
     mount(box, h("div", { class: "card" }, h("h1", {}, "Claude and Codex"), h("p", {}, ASK_ADMIN)));
     return () => {};
@@ -88,13 +88,14 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
     }
   };
 
-  const question = (step, options, current, onPick, extraFor) => {
+  const question = (step, options, current, onPick, extraFor, after = []) => {
     const n = `Question ${at + 1} of ${chain.length}`;
     show(
       h("h1", {}, "Claude and Codex"),
       h("p", { class: "muted" }, n),
       h("h2", {}, QUESTIONS[step]),
       h("ul", { class: "setup-rows" }, options.map((o) => choice(o, o.value === current, onPick, extraFor?.(o)))),
+      after,
       h("p", {}, backButton()));
   };
 
@@ -289,7 +290,11 @@ export async function renderOnboardingAgents(box, { a = api, admin = false, read
       else draft[key] = v;
       next();
     };
-    if (step === "have") return question(step, HAVE_OPTIONS, draft.have, pickHave);
+    if (step === "have") {
+      const note = copilotNote(simple);
+      const para = h("p", { class: "muted" }, note.text, note.link ? [" ", h("a", { href: modelsHref }, note.link.label)] : []);
+      return question(step, HAVE_OPTIONS, draft.have, pickHave, undefined, [para]);
+    }
     if (step.startsWith("plans:")) {
       const tool = step.slice(6);
       return question(step, PLAN_OPTIONS[tool], draft.plans?.[tool], pick("plans"), (o) => (o.value === "api-key" ? [h("p", { class: "muted" }, API_KEY_NOTE, " ", h("a", { href: credentialsHref }, "Credentials"))] : []));

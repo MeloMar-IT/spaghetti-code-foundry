@@ -13,6 +13,7 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  "environments-config": ["audit.jsonl"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
   // A file where the campaigns folder belongs, to make the store fail.
@@ -20,10 +21,15 @@ const wrongKind: Record<string, string[]> = {
   "campaigns-api": ["campaigns"],
   "keychain-doctor": ["credentials.json"],
   "mail-intents": ["audit.jsonl"],
+  // a folder in the place of the audit log, and of the temporary file of second-factors.json, to make a write fail (#1704)
+  "second-factors": ["audit.jsonl", "second-factors.json.tmp"],
+  "second-factor-sign-in": ["second-factors.json.tmp"],
   // The real files moved aside while a folder takes their place.
   "mail-audit-trail": ["audit.jsonl", "mail-intents.json", "audit.jsonl.aside", "mail-intents.json.aside"],
   "metrics-sharing-api": ["audit.jsonl"],
-  monitor: ["monitor-repair-state.json"],
+  // a folder in the place of the audit log, to make its write fail (#1805)
+  "product-fault-hotfix": ["audit.jsonl"],
+  monitor:["monitor-repair-state.json"],
   "monitor-cli": ["step-stats.1.jsonl"],
   "notices-api": ["notices.json"],
   "run-gate": ["issue-states"],

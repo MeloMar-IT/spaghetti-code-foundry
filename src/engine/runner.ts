@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
-import { noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine } from "./transient-retry.js";
+import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
 import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } from "./risky-step.js";
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
@@ -17,6 +17,7 @@ import { claimRunStart, workspaceHome } from "../home.js";
 import { providerKeyVars, roleSpecs, runRoles } from "../agents/targets.js";
 import { accountAgentsOf, aiAccountBusy, readRunAccounts } from "../agents/ai-account-env.js";
 import type { AiAgent } from "../auth/ai-accounts.js";
+import { closeRunBroker } from "../connectors/broker.js";
 import { containerRepoVisibility, flowAgentTargets, releaseRunCredentials, runCredentials, runTools, type ContainerVisibilityDeps } from "../containers/credentials.js";
 import { runEgressHosts } from "../containers/hosts.js";
 import { containerRepoToken } from "./repo-broker.js";
@@ -45,7 +46,9 @@ import { codexLoginReturnLine } from "../agents/codex-home.js";
 import { explainFailure } from "../failure-explain.js";
 import { containerServiceFailed, dependencyResumePoint, dependencyRetryDue } from "../failure.js";
 import { testedDir } from "../self-update-tests.js";
-import { releaseProvenanceAfterStep } from "./release-provenance.js";
+import { clearPublishingMarker, releaseProvenanceAfterStep } from "./release-provenance.js";
+import { containerReleaseTransport } from "../containers/release-copy.js";
+import { RELEASE_BUILD_FLOW } from "../release/auto-build.js";
 import { finalReleaseState, hotfixState, identityEnv, SKILL_WRITE_FLOW, skillPublishState, protectedBranchEnv, selfEnv, SIGN_IN_NOT_REMOVED, TOOLS_DIR } from "./guards.js";
 import { heldWorkspace, stepIsolated, userAccount, workspaceRefused } from "./isolation.js";
 import { containerTarget, containersSocket, type ContainerTarget } from "../containers/requests.js";
@@ -67,8 +70,9 @@ function waitForDockerBeforeRetry(box: StepContainer, engine: { log: (line: stri
   return holdShellRetry({ client: box.client, runId: box.runId, resultsDir: box.resultsDir, log: engine.log, step: prefix + stepId, retry: { attempt: engine.summary.shellRetry?.tries ?? 1, of: shellFailureRetries() }, signal: engine.signal, waitMs, everyMs: box.pollMs?.every });
 }
 import { sweepHeldRun } from "./held-run.js";
+import { codePlatformLine, codePlatformRefused } from "../code-platforms/project.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
-import { githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
+import { githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
 import { failureOf, healerOfResume, healingAtEnd, healingOf, noteFailure, noteStart, storyKeyOf, type HealedBy, type RunHealing } from "../monitor/healing.js";
 import { healingBeforeResume, healingForNewRun } from "../monitor/healing-history.js";
@@ -108,7 +112,8 @@ import { runEndEvents, runStartedEvent } from "../usage/events.js";
 import { contractsEnv } from "../contracts/config.js";
 import { emitUsage } from "../usage/hub.js";
 import { knownWorkspace, workspaceForJob, workspaceSlotEnv } from "../workspaces/index.js";
-import { DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
+import { checkedConnectorIds, DEFAULT_WORKSPACE, validWorkspaceId } from "../workspaces/list.js";
+import { unknownConnectorsText, unknownFlowConnectors } from "../tool-profile/resolve.js";
 
 export type { RunSummary, StepRecord } from "./state.js";
 
@@ -183,6 +188,8 @@ export interface RunOptions extends CommonOptions {
   flowId?: string;
   /** The reference repositories of the watcher that started the run (#878); checked, then saved in run.json. */
   references?: unknown;
+  /** The connector ids the watcher that started the run allows (#1739); checked, then saved in run.json. */
+  connectors?: unknown;
   /** A watcher's new run that replaces one whose workspace was never made: how many restarts were used, so the limit holds. */
   envRestarts?: number;
   /** A local test (#740): never checked against `promotion.enforce`, and it never counts as a promoted delivery. Governance (#665) still applies to a connected repository, unless `evalRun` is set. Set by `scf run --local-test` and by the Scheduler option for evals; never read from a job. */
@@ -267,6 +274,8 @@ export function effectiveVars(flow: Flow, repo: string, given: Record<string, st
 export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary> {
   const config = opts.config ?? loadConfig();
   configureTelemetry(config);
+  const unknownConnectors = unknownFlowConnectors(flow.steps, config.connectors);
+  if (unknownConnectors.length > 0) throw new Error(unknownConnectorsText(unknownConnectors));
   const runId = opts.runId ?? newRunId();
   if (!RUN_ID_RE.test(runId)) throw new Error("invalid run id");
 
@@ -281,9 +290,10 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
   // a workspace that is not in the list is read-only: nothing is written for a new run
   if (!knownWorkspace(workspace)) throw new Error(WORKSPACE_REMOVED);
   // a team's run (also one whose workspace came from the repository) never works in the server's folder or a branch of it
-  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace);
+  const refused = earlyRefused ?? workspaceRefused(flow.workspace, owner, workspace) ?? githubHostRefused(vars, owner, undefined, opts.source);
   const runDir = join(workspaceRunsDir(opts.runsDir, workspace), runId);
   const referenceRepos = checkedReferences(opts.references);
+  const watcherConnectors = checkedConnectorIds(opts.connectors);
   const aiAccounts = aiAccountIdsOf(owner);
   const startedAt = new Date().toISOString();
   // a new run of a story goes on with the open failure of an earlier one (#1568). The history is read once the run is saved:
@@ -314,6 +324,7 @@ export async function runFlow(flow: Flow, opts: RunOptions): Promise<RunSummary>
     ...(owner ? { owner } : {}),
     ...(aiAccounts ? { aiAccounts } : {}),
     ...(referenceRepos ? { referenceRepos } : {}),
+    ...(watcherConnectors ? { watcherConnectors } : {}),
     // never the raw value: JSON would drop a function and the run would quietly get the generated profile
     ...(opts.toolProfile !== undefined ? { toolProfile: snapshotToolProfile(opts.toolProfile) } : {}),
     ...(opts.localTest ? { localTest: true as const } : {}),
@@ -358,6 +369,8 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
   const queued = AutonomyLevelSchema.safeParse(opts.queuedAutonomy);
   recordRunAutonomy(autonomy, log, evidence, queued.success ? { queued: queued.data } : {});
   if (opts.localTest) log(LOCAL_TEST_LINE);
+  const platformLine = codePlatformLine(config, summary.vars.github_repo);
+  if (platformLine) log(platformLine);
   // the packs are read once: the run and the promotion check below use the same list
   const packs = loadRunPacks(summary, config);
   const policy = runPolicy(summary, config, log, evidence, undefined, packs);
@@ -624,7 +637,7 @@ async function drive(
   // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
   sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
-  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner);
+  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source) ?? codePlatformRefused(config, summary.vars.github_repo);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
   // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
@@ -893,9 +906,10 @@ async function drive(
         if (docker) log("· run container: Docker for tests is on for this repository (a rootless Docker of its own, removed with the run)");
         // the hosts the run's proxy lets through: GitHub, the package registries, the workspace's hosts and the model hosts (#1468)
         const egress = summary.flowDef
-          ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts, readAccount })
+          ? runEgressHosts({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary), workspace: summary.workspace, vars: scope.ctx.vars, aiAccounts: summary.aiAccounts, readAccount, watcherConnectors: summary.watcherConnectors, toolProfile: summary.toolProfile })
           : undefined;
         for (const line of egress?.lines ?? []) log(`· run container: ${line}`);
+        if (egress) engine.connectorHosts = egress.connectors;
         // the tools the run needs: the service checks the run image for them before the first step (#1465)
         const tools = summary.flowDef ? runTools({ config, flow: summary.flowDef, repo: summary.repo, roles: runRoles(summary) }) : undefined;
         const keeper = runStepKeeper(summary, { current: () => engine.keptStepId, place: () => engine.heldPlace, save, restartReason: RESTART_INTERRUPT, log });
@@ -965,6 +979,8 @@ async function drive(
       }
     }
     releaseRunCredentials(summary.runId);
+    // the run's connector broker (#1741): its port refuses connections from here on
+    await closeRunBroker(summary.runId);
     forgetRunHeartbeat(summary.runId);
     unmarkRunning(summary.runId, marker, summary.workspace);
   }
@@ -1387,7 +1403,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     if (top && res.ok) {
       const prov = await releaseProvenanceAfterStep({
         flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
-        vars: scope.ctx.vars, container: Boolean(engine.container), delivery: engine.deliverySettings?.() ?? config.delivery,
+        vars: scope.ctx.vars, ...(engine.container ? { container: containerReleaseTransport(engine.container) } : {}), delivery: engine.deliverySettings?.() ?? config.delivery,
         dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
       });
       if (prov.line) engine.log(prov.line);
@@ -1397,13 +1413,19 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     const retryKey = scope.prefix + step.id;
     const tries = summary.shellRetry?.step === retryKey ? summary.shellRetry.tries : 0;
     const failureRetries = shellFailureRetries();
+    // only the top level keeps a resume position, so only there a crashed agent step can be tried again safely
+    const agentRetries = top ? agentFailureRetries() : 0;
+    const ownFailurePath = step.on_failure !== undefined || (step.type === "claude" && step.on_no_result !== undefined);
+    const externalEffects = step.type === "claude" && stepRepoOps(step) !== undefined;
     const shellRetryBefore = summary.shellRetry;
     const notRun = !res.ok && ownTestRunNotStarted(res.output, logFile);
     // set before the record is saved: the failed record and the retry used are written together
-    if (!res.ok && shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries })) {
+    if (!res.ok && stepRetryAction({ stepType: step.type, ownFailurePath, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects })) {
       summary.shellRetry = { step: retryKey, tries: tries + 1 };
     }
     const rec = recordStep(step, scope, engine, res, startedAt, logFile, visit, meter, paths);
+    // the statement written into a run container counts as published only now (#1787); a crash before this line is recovered by the next build
+    if (top && rec.ok && res.ok && engine.container && step.id === "build" && summary.flow === RELEASE_BUILD_FLOW) clearPublishingMarker(summary.runDir);
     if (engine.container) collectDeps(engine);
     // the delivery contract of a run in a container reads its git facts through the container, after the step is recorded (#1469)
     if (!scope.prefix && engine.container) {
@@ -1471,7 +1493,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
     }
 
     if (!res.ok) {
-      const again = shellRetryAction({ stepType: step.type, ownFailurePath: step.on_failure !== undefined, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries });
+      const again = stepRetryAction({ stepType: step.type, ownFailurePath, notRun, error: res.error, output: res.output, accessFailed: engine.accessFailed, envFailed: res.envFailed, ranAndFailed, tries, failureRetries, agentRetries, crashed: res.crashed, externalEffects });
       if (again) {
         // Docker's file sharing stopped (#1572): the retry waits for Docker, not for a set time
         const box = res.dockerSharing ? engine.container : undefined;
@@ -1493,7 +1515,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
           continue;
         }
         // a step with a failure path that now fails for another reason was not out of retries: no such line
-      } else if (tries > 0 && step.type === "shell" && ranAndFailed && (step.on_failure === undefined || notRun)) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
+      } else if (noRetryLeft({ stepType: step.type, ownFailurePath, notRun, error: res.error, ranAndFailed, tries, crashed: res.crashed, externalEffects })) engine.log(noRetryLeftLine(scope.prefix + step.id, tries));
     }
     if (summary.shellRetry?.step === retryKey) summary.shellRetry = undefined; // no try again is pending for this step
 

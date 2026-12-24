@@ -13,7 +13,7 @@ import { markedRunning, markRunInterrupted, recoverRunBeforeRead, RESTART_INTERR
 import { steppedAsideFor } from "./waiting-issues.js";
 import { runDriverHolder, RunHeldError, withRunStateLock, type DriverHolder } from "../engine/run-driver.js";
 import { RunIndex } from "../engine/run-index.js";
-import { listAllRunIds, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
+import { listAllRunIds, listAllRunIdsStrict, listRunBriefs, listRunBriefsAsync, loadRun, loadRunAsync, noteRunWritten, projectOfVars, readIndexSlot, slimRunOf, spentToday, type SlimRun, type RunIndexEntry, readLiveLog, runDirOf, runIdTaken, runUpdatedAt, WORKSPACE_REMOVED, RUN_IN_ARCHIVE, isInRunsArchive, setRunArchived, setRunParked, clearRunParked, spentThisMonth, spentThisMonthByWorkspace, spentTodayBy, spentTodayByProject, type ProjectRef, type RunBrief, type RunReferences, type RunSummary, allRunsDirs, indexSlots, isPausedForUpdate } from "../engine/state.js";
 import type { Flow } from "../flow/schema.js";
 import { redactText } from "../credentials/redact.js";
 import { withGhEnv } from "../github.js";
@@ -45,7 +45,7 @@ const MAX_LOG_LINES = 5000;
 const CAP_RECHECK_MS = 30_000;
 
 export type Job =
-  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
+  | { kind: "run"; flow: Flow; task: string; repo: string; vars: Record<string, string>; /** `vars` is final: the folder's settings were applied when it was queued. */ frozenVars?: boolean; /** Files copied into the workspace (server code only). */ files?: RunInputFile[]; /** The watcher's reference repositories (#878); checked again by runFlow. */ references?: RunReferences; /** The connector ids the watcher allows (#1739); checked again by runFlow. */ connectors?: string[];/** Restarts used by the run this one replaces (a watcher, when its workspace was never made). */ envRestarts?: number }
   | { kind: "resume"; runId: string; from?: string; decision?: ApprovalDecision; /** A watcher restarts a run that failed because of its environment: the run counts it. */ envRestart?: true; /** The one retry after the container service came back (#1600): the run records it when it starts. */ dependencyRetry?: true; /** A person caused this resume (#1568). */ healer?: "owner"; /** The pause of a waiting restart this resume was queued with (#1588). */ pause?: RestartPauseIntent | undefined };
 
 /** Who started a queued resume, for the run's healing record; nothing when the actor says it. */
@@ -1126,6 +1126,28 @@ export class Scheduler {
         const live = this.liveBrief(b);
         return match(live) ? [live] : [];
       });
+  }
+
+  /**
+   * Every run that matches, and how many run folders or listings could not be read (no brief: a run.json that is damaged, being written
+   * or not accessible; a runs folder or workspace listing that failed).
+   * A caller that must not miss a run (a retry that could restart work a person stopped) holds when `unreadable` is not 0.
+   */
+  runsMatching(match: (b: RunBrief) => boolean): { found: RunBrief[]; unreadable: number } {
+    const briefs = new Map(this.rawBriefs().map((b) => [b.dirName, b]));
+    const found: RunBrief[] = [];
+    const listing = listAllRunIdsStrict(this.o.runsDir);
+    let unreadable = listing.incomplete; // a folder or run.json that could not be looked at counts too: it may be the run asked for
+    for (const { id, runsDir } of listing.runs) {
+      const b = briefs.get(id) ?? readIndexSlot(runsDir, id)?.entry?.brief;
+      if (!b) {
+        unreadable += 1;
+        continue;
+      }
+      const live = this.liveBrief(b);
+      if (match(live)) found.push(live);
+    }
+    return { found, unreadable };
   }
 
   list(limit = 100): RunSummary[] {
@@ -2240,6 +2262,7 @@ export class Scheduler {
             ...(j.files ? { files: j.files } : {}),
             ...(j.envRestarts ? { envRestarts: j.envRestarts } : {}),
             ...(j.references ? { references: j.references } : {}),
+            ...(j.connectors ? { connectors: j.connectors } : {}),
             workspace: queuedWorkspace(q),
             source: q.source,
             owner: q.owner,

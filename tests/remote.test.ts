@@ -62,6 +62,17 @@ describe("the command table", () => {
     expect(Object.keys(API_ONLY).filter((k) => covered.has(k) || !RULES.some((r) => `${r.method} ${r.path}` === k))).toEqual([]);
   });
 
+  it("`scf runs environments` words each environment, and the run without a commit", () => {
+    const show = ALL.find((c) => c.area === "runs" && c.action === "environments")?.show;
+    const sha = "a".repeat(40);
+    const text = show!({ commit: sha, environments: [{ name: "staging", deployed: true, reason: "r1" }, { name: "prod", deployed: false, reason: "r2" }, { name: "qa", deployed: null, reason: "r3" }] }, {});
+    expect(text).toContain(`commit ${sha}`);
+    expect(text).toMatch(/staging\s+yes/);
+    expect(text).toMatch(/prod\s+not yet/);
+    expect(text).toMatch(/qa\s+unknown/);
+    expect(show!({ commit: null, environments: [] }, {})).toContain("this run pushed no commit");
+  });
+
   it("leaves the words of the file commands alone", () => {
     // these file commands take sub-commands of their own; an API command with the same name would hide them
     const taken: Record<string, string[]> = { monitor: ["on", "off", "status"], user: ["create", "list", "password", "role", "block", "unblock", "delete"], credential: ["rotate-key", "check"], skills: ["pin", "unpin"], service: ["install", "uninstall", "status"] };
@@ -171,6 +182,25 @@ describe("against a running server", () => {
     expect(text).toContain("nothing yet");
     expect(text).toContain("flow x");
     expect(text).toContain("problem: config.yaml: lists other plugins");
+    expect(text).toContain("not declared");
+    const declared = show({ plugins: [{ label: "c", module: "c", version: "1", kind: "audit", needsApi: "0.5", registered: [], needs: { settings: ["site"], secrets: ["my-token"], hosts: ["a.example", "b.example:8443"] } }] }, {});
+    expect(declared).toMatch(/audit/);
+    expect(declared).toMatch(/0\.5/);
+    expect(declared).toContain("SETTINGS");
+    expect(declared).toContain("site");
+    expect(declared).toContain("my-token");
+    expect(declared).toContain("a.example, b.example:8443");
+    expect(declared).not.toContain("not declared");
+    const empty = show({ plugins: [{ label: "d", module: "d", version: "1", kind: "audit", needsApi: "0.5", registered: [], needs: { secrets: [], hosts: [] } }] }, {});
+    expect(empty).toContain("none");
+    expect(empty).toContain("not declared"); // no `settings`: it gets all its options
+  });
+
+  it("leaves `scf plugins install` and `scf plugins check` to the file commands", async () => {
+    const io = { isTTY: false, ask: async () => "", askHidden: async () => "", readStdinLine: async () => undefined, out: () => {}, err: () => {} };
+    expect(await remoteCommand(["plugins", "install", "/a.mjs"], { io })).toBeUndefined();
+    expect(await remoteCommand(["plugins", "check"], { io })).toBeUndefined();
+    expect((await w.scf(["plugins", "--help"])).out).toContain("scf plugins install");
   });
 
   it("makes read and write calls with the session, as tables or as JSON", async () => {
@@ -518,6 +548,73 @@ describe("what the security review found", () => {
       spy.mockRestore();
     }
     expect(limits).toEqual([120_000, 30_000]);
+  });
+
+  describe("17: the second factor (#1704)", () => {
+    const COOKIE = ["scf_session_443=fake-session-token; HttpOnly"];
+    const session = (as: string) => join(w.tmp, `cli-${as}.json`);
+    /** A login against a fake server: `answers` are the replies in order; returns what was sent, to which path. */
+    const login = async (as: string, replies: Awaited<ReturnType<Fetch>>[], lines: string[]) => {
+      const sent: { path: string; body: unknown }[] = [];
+      const fetcher: Fetch = async (url, init) => (sent.push({ path: new URL(url).pathname, body: init.body ? JSON.parse(init.body) : undefined }), replies.shift()!);
+      const r = await w.scf(["login", "--server", FAR, "--email", "a@example.com"], { as, answers: lines, fetcher });
+      return { ...r, sent };
+    };
+
+    it("sends the code (third stdin line) to session/second-factor and saves the session of that answer", async () => {
+      const r = await login("sf1", [reply(200, { secondFactor: "code", challenge: "fake-challenge" }), reply(200, { user: {} }, "application/json", COOKIE)], ["fake-password-000", "123456"]);
+      expect(r.code).toBe(0);
+      expect(r.sent).toEqual([
+        { path: "/api/session", body: { email: "a@example.com", password: "fake-password-000" } },
+        { path: "/api/session/second-factor", body: { challenge: "fake-challenge", code: "123456" } },
+      ]);
+      expect(JSON.parse(readFileSync(session("sf1"), "utf8"))).toMatchObject({ token: "fake-session-token" });
+    });
+
+    it("says to use the web interface for a set-up, with no second request and nothing saved", async () => {
+      const sent: string[] = [];
+      const fetcher: Fetch = async (url) => (sent.push(url), reply(200, { secondFactor: "enroll", challenge: "fake-challenge", secret: "FAKE", uri: "otpauth://x" }, "application/json", COOKIE));
+      await expect(w.scf(["login", "--server", FAR, "--email", "a@example.com"], { as: "sf2", answers: ["fake-password-000"], fetcher })).rejects.toThrow("set it up once by signing in in the web interface");
+      expect(sent).toHaveLength(1);
+      expect(existsSync(session("sf2"))).toBe(false);
+    });
+
+    it("refuses an answer that is not a JSON object, even with a cookie: no second request, nothing saved", async () => {
+      // JSON that is not an object is our error; text and an empty body the client already refuses (exit code 1)
+      for (const [i, body] of [null, 5, [1], true, undefined].entries()) {
+        const r = login(`sf3${i}`, [reply(200, body as unknown, "application/json", COOKIE)], ["fake-password-000"]);
+        await expect(r).rejects.toThrow("the server sent an answer scf does not understand");
+        expect(existsSync(session(`sf3${i}`))).toBe(false);
+      }
+      for (const [i, body] of ["text"].entries()) {
+        const r = await login(`sf3t${i}`, [reply(200, body as unknown, "application/json", COOKIE)], ["fake-password-000"]);
+        expect(r.code).toBe(1);
+        expect(r.sent).toHaveLength(1);
+        expect(existsSync(session(`sf3t${i}`))).toBe(false);
+      }
+    });
+
+    it("refuses an unknown mode and a missing or empty challenge, with no second request", async () => {
+      for (const [i, body] of [{ secondFactor: "sms", challenge: "c" }, { secondFactor: "code" }, { secondFactor: "code", challenge: "" }, { secondFactor: "code", challenge: 5 }, { secondFactor: null, challenge: "c" }].entries()) {
+        const sent: string[] = [];
+        const fetcher: Fetch = async (url) => (sent.push(url), reply(200, body, "application/json", COOKIE));
+        await expect(w.scf(["login", "--server", FAR, "--email", "a@example.com"], { as: `sf4${i}`, answers: ["fake-password-000", "123456"], fetcher })).rejects.toThrow("does not understand");
+        expect(sent).toHaveLength(1);
+        expect(existsSync(session(`sf4${i}`))).toBe(false);
+      }
+    });
+
+    it("prints a note when the last recovery code was used", async () => {
+      const r = await login("sf5", [reply(200, { secondFactor: "code", challenge: "fake-challenge" }), reply(200, { user: {}, recoveryLeft: 0 }, "application/json", COOKIE)], ["fake-password-000", "ABCDE-FGHIJ"]);
+      expect(r.out).toContain("you used your last recovery code; make new ones in the web interface");
+    });
+
+    it("does not save a session when the code is wrong", async () => {
+      const bad = await login("sf6", [reply(200, { secondFactor: "code", challenge: "fake-challenge" }), reply(401, { error: "wrong code" })], ["fake-password-000", "000000"]);
+      expect(bad.code).toBe(4);
+      expect(bad.err).toContain("wrong code");
+      expect(existsSync(session("sf6"))).toBe(false);
+    });
   });
 
   it("16: a file that is not JSON is not quoted in the error", () => {

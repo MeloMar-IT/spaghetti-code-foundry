@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { AI_ACCOUNTS_OWNER } from "../auth/ai-accounts.js";
 import { auditAction } from "../auth/audit.js";
+import { CONNECTORS_OWNER, CONNECTORS_OWNER_NAME } from "../connectors/credentials.js";
 import { StoreError } from "../auth/store.js";
 import { KeyError } from "../credentials/keychain.js";
 import { removeUserCredential } from "../auth/repos.js";
@@ -37,8 +38,9 @@ function guarded<T>(log: ((m: string) => void) | undefined, fn: () => T): T {
 }
 
 /** A row of the admin list: the public fields and the owner. Built field by field, so nothing else can get in. */
-function adminList() {
+export function adminCredentialList() {
   const names = ownerNames();
+  names.set(CONNECTORS_OWNER, CONNECTORS_OWNER_NAME);
   return listAllCredentials()
     .filter((c) => c.userId !== AI_ACCOUNTS_OWNER) // the shared AI accounts have their own list
     .map((c) => ({ id: c.id, type: c.type, name: c.name, created: c.created, lastUsed: c.lastUsed, fingerprint: c.fingerprint,
@@ -51,7 +53,7 @@ export const credentialRoutes: Route = async (ctx, req, res, seg, method, user) 
   if (seg[0] === "admin" && seg[1] === "credentials") {
     // the permission table lets only an admin through
     if (seg.length !== 2 || method !== "GET") return false;
-    send(res, 200, guarded(ctx.diagLog, adminList));
+    send(res, 200, guarded(ctx.diagLog, adminCredentialList));
     return true;
   }
   if (seg[0] !== "credentials" || seg.length > 2) return false;

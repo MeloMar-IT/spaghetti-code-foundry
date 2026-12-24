@@ -50,7 +50,7 @@ describe("every fault is found within its limit, with the right class", () => {
 
   it("the classes of the table: bot-prs, branch-red, ci-main-red, dead-chain, red-fix-blocked, red-fix-failed, red-fix-waiting, self-update and test-leftovers ask, the others fix alone", () => {
     const info = detectorInfo();
-    for (const f of FAULTS) expect(info.find((d) => d.name === f.detector)!.repair, f.id).toBe(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "self-update", "test-leftovers"].includes(f.detector) ? "ask" : "auto");
+    for (const f of FAULTS) expect(info.find((d) => d.name === f.detector)!.repair, f.id).toBe(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "self-update", "test-leftovers"].includes(f.detector) ? "ask" : "auto");
   });
 
   it("a detector of the work that has no replay fails this guard", () => {
@@ -75,6 +75,19 @@ describe("the 2026-11-22 stall", () => {
   it("is still found by monitor-blind at 60 minutes without restart-overdue", () => {
     const rest = REAL.filter((d) => d.name !== "restart-overdue");
     expect(detectAll(rest, input(stall, 60), opts(stall)).blind.map((b) => b.measure)).toEqual(["runs-started"]);
+  });
+});
+
+describe("the 2026-12-21 drain that freed a slot", () => {
+  const f = FAULTS.find((x) => x.id === "2026-12-21 a slot frees during a drain")!;
+
+  it("counts the stand-still from the start of the drain", () => {
+    const at55 = detectAll(REAL, input(f, 55), opts(f));
+    expect(at55.found.map((x) => x.detector)).not.toContain("restart-overdue");
+    expect(at55.blind).toEqual([]);
+    const at60 = detectAll(REAL, input(f, 60), opts(f));
+    expect(at60.found.find((x) => x.detector === "restart-overdue")!.evidence.counts).toMatchObject({ stalled_minutes: 60, waited_minutes: 60, free_slots: 1 });
+    expect(at60.blind).toEqual([]);
   });
 });
 

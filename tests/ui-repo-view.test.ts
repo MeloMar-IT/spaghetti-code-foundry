@@ -26,6 +26,10 @@ let previewAnswer: any; // the GET of /preview; "fail" answers 500
 let ciAnswer: any; // the GET of /ci; "fail" answers 500
 let runImageAnswer: any; // the answer to GET and PUT of /run-image (#1464); "fail" answers 500
 let runImageSent: string[]; // the bodies of the PUTs of /run-image
+let envAnswer: any; // the GET of /environments (#1813); "fail" answers 500
+let envPutAnswer: string; // "fail" makes the PUT answer 400
+let envSent: string[]; // the bodies of the PUTs of /environments
+let envGets: number; // how many GETs of /environments were made
 const realFetch = globalThis.fetch;
 const APP_URL = "https://github.com/apps/foundry-app/installations/new";
 const SSH = "git@github.com:o/a.git";
@@ -57,6 +61,10 @@ beforeEach(() => {
   ciAnswer = { watched: false, branches: [] };
   runImageAnswer = { image: null, allowed: false, base: null, foundry: "1.3.0", containers: "on" };
   runImageSent = [];
+  envAnswer = { environments: [], list: [] };
+  envPutAnswer = "ok";
+  envSent = [];
+  envGets = 0;
   methodsAnswer = { methods: ["github-token", "https-token", "ssh-deploy-key", "none"], githubApp: { available: false } };
   delete (globalThis as any).location;
   (document as any).getElementById("modal-root").replaceChildren();
@@ -70,6 +78,14 @@ beforeEach(() => {
       return reply(runsAnswer.filter((r) => !status || r.status === status));
     }
     if (init.method === "GET" && url.endsWith("/safe-points")) return reply({ branch: "develop", gitflow: true, complete: true, points: [{ commit: "a".repeat(40), short: "aaaaaaa", branch: "develop", at: "2026-11-01T10:00:00.000Z", release: false, changes: [{ issue: 1, title: "One" }], by: { kind: "you" } }] });
+    if (url.endsWith("/environments")) {
+      if (init.method === "PUT") {
+        envSent.push(init.body ?? "");
+        return envPutAnswer === "fail" ? reply({ error: "environments.0.name: 1 to 40 characters" }, 400) : reply({ environments: [] });
+      }
+      envGets++;
+      return envAnswer === "fail" ? reply({ error: "down" }, 500) : reply(envAnswer);
+    }
     if (url.endsWith("/run-image")) {
       if (init.method === "PUT") runImageSent.push(init.body ?? "");
       return runImageAnswer === "fail" ? reply({ error: "down" }, 500) : reply(runImageAnswer);
@@ -160,7 +176,7 @@ describe("a source that returns foreign and back", () => {
 describe("the sections", () => {
   it("draws Overview, Connection and Dangerous actions in that order, the last one as a fail card", async () => {
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
     expect(section("danger").attrs.class).toContain("scf-card--fail");
     expect(section("overview").attrs.class).toContain("scf-card--neutral");
     expect(button(section("danger"), "Generate a new key")).toBeUndefined();
@@ -321,7 +337,7 @@ describe("the sections", () => {
       ...view.SECTIONS,
     ];
     await show(rec(), { sections });
-    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
     expect(view.SECTIONS.at(-1).id).toBe("danger");
   });
 });
@@ -360,7 +376,7 @@ describe("unknown repository, name and loading", () => {
   it("tolerates a failed methods call", async () => {
     methodsAnswer = undefined;
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
   });
 });
 
@@ -369,7 +385,7 @@ describe("read-only", () => {
     methodsAnswer = { methods: ["github-app"], githubApp: { available: true, installUrl: APP_URL } };
     const c = { ...badConn(), checks: [{ check: "github-api", ok: false, code: "app-not-installed", message: "The app is not installed." }] };
     await show(rec({ method: "github-app", connection: c }), { readOnly: true });
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
     expect(buttons()).toEqual([]);
     expect(walk(main()).some((e) => e.attrs.href === APP_URL)).toBe(false);
     expect(section("danger").textContent).toContain("Remove is not available in a read-only view.");
@@ -749,6 +765,103 @@ describe("the Run image section (#1464)", () => {
   it("has no input in the read-only preview", () => {
     const part = view.runImagePart("r1", { readOnly: true });
     expect(walk(part.el).some((e) => e.tag === "input")).toBe(false);
+  });
+});
+
+describe("the Environments section (#1813)", () => {
+  const settle = async () => { for (let i = 0; i < 5; i++) await flush(); };
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+  const env = (name: string, deployed: object, production = false) => ({ name, github_environment: name, production, deployed });
+  const text = () => section("environments").textContent;
+  const area = () => walk(section("environments")).find((e) => e.tag === "textarea");
+
+  it("says what is deployed, nothing deployed, and why it is unknown", async () => {
+    envAnswer = {
+      environments: [
+        env("prod", { state: "deployed", sha: SHA, at: new Date().toISOString(), url: "https://app.example.invalid" }, true),
+        env("qa", { state: "none" }),
+        env("dev", { state: "unknown", reason: "the deployments could not be read from GitHub" }),
+      ],
+      list: [],
+      readAt: new Date().toISOString(),
+    };
+    await show(rec());
+    await settle();
+    expect(text()).toContain("prod (production)");
+    expect(text()).toContain("Commit 0123456 · deployed just now");
+    expect(text()).toContain("Nothing deployed yet");
+    expect(text()).toContain("Unknown: the deployments could not be read from GitHub");
+    expect(text()).toContain("Read from GitHub just now");
+    expect(text()).not.toContain("no production environment set");
+  });
+
+  it("links an https address only, and shows another as text", async () => {
+    envAnswer = { environments: [env("a", { state: "deployed", sha: SHA, url: "https://a.example.invalid" }, true), env("b", { state: "deployed", sha: SHA, url: "http://b.example.invalid" })], list: [] };
+    await show(rec());
+    await settle();
+    const links = walk(section("environments")).filter((e) => e.tag === "a");
+    expect(links.map((l) => [l.attrs.href, l.attrs.rel])).toEqual([["https://a.example.invalid", "noopener noreferrer"]]);
+    expect(text()).toContain("http://b.example.invalid");
+  });
+
+  it("says when no environment is the production one", async () => {
+    envAnswer = { environments: [env("a", { state: "none" })], list: [] };
+    await show(rec());
+    await settle();
+    expect(text()).toContain("no production environment set");
+  });
+
+  it("reads again, and offers Retry after a failed load", async () => {
+    await show(rec());
+    await settle();
+    expect(text()).toContain("No environments are named for this repository.");
+    const before = envGets;
+    press(button(section("environments"), "Read again"));
+    await settle();
+    expect(envGets).toBe(before + 1);
+    envAnswer = "fail";
+    press(button(section("environments"), "Read again"));
+    await settle();
+    expect(text()).toContain("Could not load the environments.");
+    envAnswer = { environments: [], list: [] };
+    press(button(section("environments"), "Retry"));
+    await settle();
+    expect(text()).toContain("No environments are named for this repository.");
+  });
+
+  it("has no editor for a user", async () => {
+    await show(rec());
+    await settle();
+    expect(area()).toBeUndefined();
+    expect(button(section("environments"), "Save")).toBeUndefined();
+  });
+
+  it("has a labelled editor for an admin that saves the text and reads again", async () => {
+    const list = [{ name: "prod", github_environment: "production", production: true }];
+    envAnswer = { environments: [env("prod", { state: "none" }, true)], list };
+    await show(rec(), { admin: true });
+    await settle();
+    const ta = area()!;
+    expect(ta.value).toBe(JSON.stringify(list, null, 2));
+    const label = walk(section("environments")).find((e) => e.tag === "label");
+    expect([label?.attrs.for, label?.textContent]).toEqual([ta.attrs.id, "Environments (YAML or JSON)"]);
+    ta.value = "- name: x\n  github_environment: x";
+    const before = envGets;
+    press(button(section("environments"), "Save"));
+    await settle();
+    expect(envSent.map((b) => JSON.parse(b))).toEqual([{ environments: "- name: x\n  github_environment: x" }]);
+    expect(envGets).toBe(before + 1);
+  });
+
+  it("shows the message of a refused save and keeps the typed text", async () => {
+    await show(rec(), { admin: true });
+    await settle();
+    area()!.value = "bad";
+    envPutAnswer = "fail";
+    press(button(section("environments"), "Save"));
+    await settle();
+    expect(text()).toContain("Could not save the environments. environments.0.name: 1 to 40 characters");
+    expect(area()!.value).toBe("bad");
   });
 });
 

@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import type { ContainersConfig } from "../config.js";
+import { sameHostList } from "./connector-hosts.js";
+import { readProxyHosts, writeProxyHosts } from "./proxy-hosts.js";
 import { runDirCandidates, runIsDriven } from "../engine/run-driver.js";
 import { runAwaitsResume } from "../engine/running.js";
 import { pidAlive, runDirOf } from "../engine/state.js";
@@ -398,6 +400,14 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
     const proxy = have.status === "running" ? await proxyState(o, st, existing.proxy) : "down";
     if (proxy === "unknown") return refuse("the state of the run's proxy could not be read; the run container is left as it is");
     if (proxy === "running") {
+      // #1743: a retained proxy keeps the list it was started with (the record in the run's folder, so a restart of this service
+      // does not lose it). A different list is refused and the kept step is left as it is. A record that cannot be read is refused
+      // too: the list cannot be verified. No record: a run started before #1743, not compared.
+      const recorded = readProxyHosts(runDir);
+      if (recorded === "invalid" || (recorded !== undefined && !sameHostList(recorded, hosts ?? []))) {
+        o.log(`run ${runId}: the list of hosts of its running proxy cannot be verified or changed; the start is refused`);
+        return refuse("the run's network list changed or cannot be read while its proxy runs; stop the run to apply it; the retained step's result is kept");
+      }
       if (runState(st, runId).armedId !== have.id) arm(o, st, runId, have.id, have.deadline ?? now(), 1);
       // a running container is checked again: nothing proves that an earlier check of these tools passed
       const failed = (await giveCredentials(o, st, runId, have.id, credentials, undefined)) ?? (await checkRunTools(o, st, runId, have.id, requiredTools, undefined));
@@ -428,6 +438,12 @@ async function start(o: ServiceOptions, st: ServiceState, runId: string, credent
   // the run's own network and its proxy, ready before the run container starts; a failure has removed what it made
   // the names are made from the run's own record; Docker may say that one is taken (another run or install with the same ending),
   // and then the next ending is tried. What a failed attempt made is removed; the object that holds the name is never touched
+  // #1743: the list the proxy is started with, saved first (a full disk refuses the start before anything is made)
+  try {
+    writeProxyHosts(runDir, hosts ?? []);
+  } catch {
+    return refuse("the run's network list could not be saved; the run container is not started");
+  }
   const parts = runNameParts(runDir);
   let made: { id: string; undo: { network: string; created: boolean } } | undefined;
   let refusal: ContainerResponse | undefined;

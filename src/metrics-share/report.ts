@@ -24,7 +24,7 @@ export const PARTS_EDGES = [2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
 /** The flows the Foundry ships (the `name` of each flows/*.yaml). */
 export const SHIPPED_FLOWS = [
-  "contracts-nightly", "daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "nightly-slow-tests", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write",
+  "contracts-nightly", "daily-pr", "deps-weekly", "epic-questions", "issue-code-daily", "issue-gitflow", "issue-plan", "nightly-slow-tests", "pr-review", "refine-brief", "refine-round", "release-build", "release-daily", "repo-review", "skill-write",
 ] as const;
 
 /** The step ids of the shipped flows. */
@@ -37,10 +37,11 @@ export const SHIPPED_STEPS = [
   "merge_develop", "wait_develop", "wait_back", "merge_main", "pick", "plan", "plan_rewrite", "plan_check", "plan_review", "plan_stories", "post", "post_plan", "pretest_merge", "pretest_tests", "publish", "pull_ticket", "push",
   "push_back", "push_develop", "push_feature", "push_main", "read_issue", "read_issues", "red_back", "red_develop", "red_main", "rehearsal", "rehearsal_failed", "release_gate", "release_held", "release_pr", "report", "resolve",
   "resolve_back", "resolve_conflicts", "review", "review_1", "review_2", "review_gate", "revise_gate", "revise_plan", "risk_gate", "round", "run_tests", "run_tests_1",
-  "run_tests_2", "screen", "send_back", "size_gate", "slow_tests", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_learn", "sonar_learn_write", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_skill_decide", "sonar_skill_check", "sonar_skill_pr", "sonar_skill_pending", "sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "split_check", "split_gate", "split_rewrite", "tag_hotfix", "test_back", "test_budget_1", "test_budget_2", "test_develop", "test_main", "upload", "verify", "wait_for_area", "wait_for_merge",
+  "run_tests_2", "screen", "send_back", "size_gate", "security_learn", "security_learn_check", "security_learn_pr", "security_learn_reconcile", "security_learn_write", "slow_tests", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_learn", "sonar_learn_write", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_skill_decide", "sonar_skill_check", "sonar_skill_pr", "sonar_skill_pending", "sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "split_check", "split_gate", "split_rewrite", "status_error", "tag_hotfix", "test_back", "test_budget_1", "test_budget_2", "test_develop", "test_main", "upload", "verify", "wait_for_area", "wait_for_merge",
   "wait_for_story", "wait_local_tree", "wait_quiet_develop", "write",
-  "risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3",
+  "risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3",
   "security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle",
+  "read_pr", "check_review", "post_review",
   "risky_approve", "risky_gate_develop", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_back_stop",
 ] as const;
 
@@ -53,7 +54,7 @@ export const KNOWN_MODELS = [
 ] as const;
 
 /** Where runs come from: the watcher sources, `manual` (not started by a watcher) and `unknown` (a watcher that is gone). */
-export const SHARE_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "manual", "unknown"] as const;
+export const SHARE_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review", "manual", "unknown"] as const;
 
 export type FlowKey = (typeof SHIPPED_FLOWS)[number] | typeof CUSTOM;
 export type StepKey = (typeof SHIPPED_STEPS)[number] | typeof CUSTOM;

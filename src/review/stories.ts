@@ -74,8 +74,11 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const str = (v: unknown, min: number, max: number): v is string => typeof v === "string" && v.trim().length >= min && v.length <= max;
 const refOk = (v: unknown): v is string => typeof v === "string" && v.length <= 300 && REF.test(v);
 
-/** The findings of the review. Single bad entries are listed as invalid; an answer without a findings list throws. */
-export function parseReview(text: string): { findings: Finding[]; invalid: { index: number; reason: string }[] } {
+/**
+ * The findings of the review. Single bad entries are listed as invalid; an answer without a findings list throws.
+ * `isRef` decides what a ref is (the default: a path without spaces or colons, then a line or a range).
+ */
+export function parseReview(text: string, isRef: (v: unknown) => v is string = refOk): { findings: Finding[]; invalid: { index: number; reason: string }[] } {
   const o = extractJson(text);
   if (!isObj(o) || !Array.isArray(o.findings)) throw new Error('the review answer is not {"findings": [...]}');
   const findings: Finding[] = [];
@@ -87,7 +90,7 @@ export function parseReview(text: string): { findings: Finding[]; invalid: { ind
     if (!str(f.id, 1, 20) || seen.has(f.id)) return bad("no id, or the id is used twice");
     if (!SEVERITIES.includes(f.severity as Severity)) return bad("unknown severity");
     if (!str(f.title, 1, 200) || !str(f.category, 1, 80) || !str(f.detail, 1, 4000)) return bad("title, category or detail is missing or too long");
-    if (!Array.isArray(f.refs) || f.refs.length > 20 || !f.refs.every(refOk)) return bad("refs must be path:line");
+    if (!Array.isArray(f.refs) || f.refs.length > 20 || !f.refs.every((r) => isRef(r))) return bad("refs must be path:line");
     seen.add(f.id);
     findings.push({ id: f.id, category: f.category, severity: f.severity as Severity, title: f.title, detail: f.detail, refs: f.refs as string[] });
   });
@@ -190,7 +193,7 @@ export const marker = (runId: string, key: string): string => `<!-- claude-facto
 const line = (t: string, max = 240) => safeSentence(redactTokens(t), max);
 
 /** Text of several lines that cannot plant a marker, a heading, a mention or a "Depends on" line. */
-function safeBlock(text: string, max = 2000): string {
+export function safeBlock(text: string, max = 2000): string {
   return redactTokens(String(text ?? "").slice(0, max))
     .replace(/\r\n?/g, "\n")
     .replace(/<!--/g, "<! --")
