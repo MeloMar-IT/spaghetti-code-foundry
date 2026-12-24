@@ -129,6 +129,27 @@ describe("same step failing", () => {
   const failedAt = (step: string, issue: string, over: Partial<RunSummary> = {}) =>
     run({ reason: `step "${step}" failed: boom`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: step, ok: false, error: "boom" })], ...over });
 
+  describe("a wait for the merge turn of develop (#1878)", () => {
+    const wait = (issue: string, output: string, step = "wait_develop") =>
+      run({ reason: `step "${step}" failed: exit 1`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef([{ id: step, type: "shell", run: "x" }]), history: [rec({ id: step, ok: false, error: "exit 1", output })] });
+    const timeout = "TIMEOUT: waiting for run 20261001-110000-aaaa (@develop)\ndevelop stayed locked for 8 hours";
+
+    it("does not count a TIMEOUT of the develop lock", () => {
+      expect(find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, timeout)) })).toEqual([]);
+    });
+
+    it("still counts a failure of wait_develop without a TIMEOUT line, and the same output at another step", () => {
+      const plain = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, "could not take the merge turn of develop")) });
+      expect(plain.map((x) => x.fingerprint)).toEqual(["same-step-failing|acme/app|issue-gitflow|wait_develop"]);
+      const other = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, timeout, "build")) });
+      expect(other).toHaveLength(1);
+    });
+
+    it("counts only the issues that are not timeouts", () => {
+      expect(find("same-step-failing", { runs: [wait("1", timeout), wait("2", timeout), wait("3", "boom")] })).toEqual([]);
+    });
+  });
+
   describe("error lines of the step's output", () => {
     const withOutput = (type: string, output: string, issue: string) =>
       run({ reason: 'step "build" failed: exit code 1', vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: "build", type: type as never, ok: false, error: "exit code 1", output })] });
@@ -1456,7 +1477,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1488,8 +1509,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(42); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(42);
+    expect(info).toHaveLength(43); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(43);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

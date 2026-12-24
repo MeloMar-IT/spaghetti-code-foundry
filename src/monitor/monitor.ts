@@ -402,7 +402,7 @@ export class Monitor {
     const fixRuns = redStoryRuns({ baseReds, ciReds }, briefs, queue, (dir) => this.d.scheduler.get(dir), (since) => this.d.scheduler.unreadableRunSince?.(since) === true);
     const input: DetectorInput = {
       now: start, asleep, config, runs: seen.runs, watchers: seen.watchers, log: this.d.serverLog?.() ?? [], rate: this.d.rateLimit?.(),
-      queue: noStories(queue), liveQueue: queue, monitorId: this.cfg.id,
+      queue: noStories(queue), liveQueue: queue, holders: { runs: allRuns, active: allActive }, monitorId: this.cfg.id,
       ...(this.wokeAt ? { wokeAt: this.wokeAt } : {}),
       unreadableRunSince: (since) => this.d.scheduler.unreadableRunSince?.(since) === true,
       active: seen.active, areaLocks: this.areaLocks(start, activeIds, seen.locks), unlisted: this.waitingUnlisted(start, briefs, seen.watchers, stories), issueLists: this.issueLists(briefs, seen.watchers, stories), lastStart: this.d.scheduler.lastStart?.(), restart: this.d.restart?.(), history,
