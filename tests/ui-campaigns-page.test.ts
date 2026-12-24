@@ -178,7 +178,7 @@ describe("one campaign", () => {
     const approveCampaign = fn();
     const a = api({ approveCampaign, campaign: fn(async () => view({ state: "awaiting_approval" })) });
     await cp.renderCampaign(b, { id: "c1", a });
-    expect(labels(b)).toEqual(["Stories at once", "Spending cap in dollars"]);
+    expect(labels(b)).toEqual(["Changes at once", "Spending cap in dollars"]);
     submit(b);
     expect(approveCampaign).not.toHaveBeenCalled();
     type(b, "Spending cap", "10");

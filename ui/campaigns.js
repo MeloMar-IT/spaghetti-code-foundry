@@ -152,15 +152,15 @@ export async function renderCampaign(box, opts) {
   const start = { values: { dryRun: "" }, errors: {}, error: null, busy: false };
 
   const approveSection = () => section("approve", "Approve",
-    h("p", { class: "muted" }, "The dry run is done. Set how many stories run at once and the most to spend. You can approve again later to change them."),
+    h("p", { class: "muted" }, "The dry run is done. Set how many changes run at once and the most to spend. You can approve again later to change them."),
     approve.error,
     h("form", { novalidate: "", onSubmit: (e) => { e.preventDefault(); void act(approve, parseApproveForm, a.approveCampaign, "Could not approve the campaign."); } },
-      textField(approve, "parallel", "Stories at once", { hint: "1 to 20. Leave empty for the default." }),
+      textField(approve, "parallel", "Changes at once", { hint: "1 to 20. Leave empty for the default." }),
       textField(approve, "cap", "Spending cap in dollars", { hint: "Required. Dry-run costs count toward it." }),
       h("button", { type: "submit", class: "primary", "data-focus": "approve-campaign", disabled: approve.busy }, approve.busy ? "Approving…" : "Approve")));
 
   const startSection = () => section("start", "Start the dry run",
-    h("p", { class: "muted" }, "A dry run files a story in a few of the repositories first."),
+    h("p", { class: "muted" }, "A dry run files a change in a few of the repositories first."),
     start.error,
     h("form", { novalidate: "", onSubmit: (e) => { e.preventDefault(); void act(start, parseStartForm, a.startCampaign, "Could not start the dry run."); } },
       textField(start, "dryRun", "Repositories in the dry run", { hint: "1 to 5. Leave empty for the default." }),
@@ -173,7 +173,7 @@ export async function renderCampaign(box, opts) {
       !readOnly && approveFormShown(view.state) ? approveSection() : null,
       !readOnly && startShown(view.state) ? startSection() : null,
       section("repos", "Repositories",
-        rows.length ? table(["Repository", "State", "Story", "Pull request", "Reason"], rows.map(repoRow), { cards: true, caption: "Repositories of this campaign" })
+        rows.length ? table(["Repository", "State", "Change", "Pull request", "Reason"], rows.map(repoRow), { cards: true, caption: "Repositories of this campaign" })
           : h("p", { class: "muted" }, "No repositories to show.")),
     ];
   };
