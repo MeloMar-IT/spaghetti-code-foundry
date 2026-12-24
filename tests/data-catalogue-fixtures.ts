@@ -21,6 +21,8 @@ const wrongKind: Record<string, string[]> = {
   // A file where the campaigns folder belongs, to make the store fail.
   "campaigns-store": ["campaigns"],
   "campaigns-api": ["campaigns"],
+  // a folder in the place of the audit log, so the accept line of a stop or take-back cannot be written (#1766)
+  "campaigns-control": ["audit.jsonl"],
   "keychain-doctor": ["credentials.json"],
   "mail-intents": ["audit.jsonl"],
   // a folder in the place of the audit log, and of the temporary file of second-factors.json, to make a write fail (#1704)

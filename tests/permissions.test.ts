@@ -322,6 +322,10 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
   "POST campaigns/:id/approve": { path: `campaigns/${UNKNOWN}/approve`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/pause": { path: `campaigns/${UNKNOWN}/pause`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/resume": { path: `campaigns/${UNKNOWN}/resume`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/stop": { path: `campaigns/${UNKNOWN}/stop`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/take-back": { path: `campaigns/${UNKNOWN}/take-back`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
@@ -513,6 +517,7 @@ describe("the table", () => {
     expect(hotfix?.path).toBe("product-faults/:id/hotfix");
     expect(hotfix?.permission).toBe("approve");
     expect(hotfix?.scope).toBe("fault");
+    for (const a of ["pause", "resume", "stop", "take-back"]) expect(findRule("POST", ["campaigns", "a", a])?.path).toBe(`campaigns/:id/${a}`);
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");

@@ -15,6 +15,7 @@ import { envRestart, restartCause } from "../queue/env-restart.js";
 import { dependencyRetryDue } from "../failure.js";
 import {
   CampaignInputError,
+  DRY_RUN,
   dryRunTargets,
   parseApproveBody,
   parseCampaignBody,
@@ -101,9 +102,9 @@ function pickResolver(owner: Who, pick: Pick_): () => CampaignRepo[] {
   return () => selectBySearch(pick.search, scopedRepos(owner, listRepos(owner.id)).filter((r) => platformAllows(owner, { rec: r }, "write")));
 }
 
-const unlockLogger = (log: Log) => (e: StoreError) => log?.(`campaigns: unlock ${e.kind}`);
+export const unlockLogger = (log: Log) => (e: StoreError) => log?.(`campaigns: unlock ${e.kind}`);
 
-function visible(user: Who, id: string, need: Need = "read"): Campaign {
+export function visibleCampaign(user: Who, id: string, need: Need = "read"): Campaign {
   const c = readCampaign(id);
   if (!c || !canSeeCampaign(user, c, need)) throw new HttpError(404, NO_CAMPAIGN);
   return c;
@@ -114,7 +115,7 @@ export function listFor(user: Who): { campaigns: CampaignSummary[] } {
 }
 
 export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"]): CampaignView {
-  const c = visible(user, id);
+  const c = visibleCampaign(user, id);
   return viewWith(c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, stillOwned && ((r) => stillOwned(c.owner, r)));
 }
 
@@ -143,7 +144,7 @@ export function createFor(user: Who, body: Record<string, unknown>, log?: Log): 
 }
 
 export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visible(user, id, "write");
+  visibleCampaign(user, id, "write");
   const input = parseCampaignBody(body, "edit");
   const pick = input.pick;
   // The repositories are checked against the owner, so a campaign only ever holds repositories its owner owns.
@@ -155,7 +156,7 @@ export function editFor(user: Who, id: string, body: Record<string, unknown>, lo
 }
 
 export function deleteFor(user: Who, id: string, log?: Log): { deleted: string } {
-  visible(user, id, "write");
+  visibleCampaign(user, id, "write");
   const done = deleteCampaign(id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "deleted");
   return { deleted: id };
@@ -166,7 +167,7 @@ const refusal = (why: "missing" | "not-draft", verb: string): HttpError =>
 
 /** What a start does, in order: the claim (a draft becomes `dry_run`), then one story per target, each result saved as it is known. */
 export async function startFor(user: Who, id: string, body: Record<string, unknown>, deps: Omit<FilingDeps, "record">, log?: Log): Promise<CampaignView> {
-  const first = visible(user, id, "write");
+  const first = visibleCampaign(user, id, "write");
   const input = parseStartBody(body);
   // A marker in the text could be taken for the Foundry's own, in the story and in the lookup.
   if (isBot({ body: first.text })) throw new HttpError(400, "the text of the campaign holds a Foundry marker; remove it before starting");
@@ -174,7 +175,7 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
   if (!claim.ok) throw claim.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "this campaign was started already");
   const c = claim.campaign;
   // A failed save is not caught: the answer is 500 and the campaign stays `dry_run` with the repositories not filed.
-  await fileDryRun(c, dryRunTargets(c), { ...deps, record: (repoId, rec) => void recordFiling(id, repoId, rec, { onUnlockFailed: unlockLogger(log) }) });
+  await fileDryRun(c, dryRunTargets(c), { ...deps, stillFiling: () => readCampaign(id)?.state === DRY_RUN, record: (repoId, rec) => void recordFiling(id, repoId, rec, { onUnlockFailed: unlockLogger(log) }) });
   return viewWith(readCampaign(id) ?? c);
 }
 
@@ -183,7 +184,7 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
  * higher cap lets a campaign that reached its cap go on). The sweep acts on it at its next tick.
  */
 export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
-  visible(user, id, "write");
+  visibleCampaign(user, id, "write");
   const input = parseApproveBody(body);
   const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw done.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "only a campaign that waits for approval, runs or reached its cap can be approved");

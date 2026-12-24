@@ -11,6 +11,8 @@ import {
   FINISHED,
   MAX_TRIES,
   RUNNING,
+  STOPPED,
+  TAKEN_BACK,
   dryRunTargets,
   type Campaign,
   type CampaignNote,
@@ -49,6 +51,14 @@ export function repoEnd(r: CampaignRepo, progress: SweepProgress): RepoEnd {
   const s = progress.get(r.repoId)?.state;
   return s === "done" || s === "failed" ? "ended" : "open";
 }
+
+/**
+ * A filed story of a `stopped` or `taken_back` campaign whose cleanup (#1766) has not gone through: its repository is not `checked`. A
+ * late create saves `filed` without it, and a cleanup that failed leaves it off, so the sweep goes on until it is set. A stopped
+ * campaign leaves a story with a saved outcome alone.
+ */
+export const needsCleanup = (c: Campaign, r: CampaignRepo): boolean =>
+  (c.state === STOPPED || c.state === TAKEN_BACK) && r.filing === "filed" && r.checked !== true && (c.state === TAKEN_BACK || r.outcome === undefined);
 
 export interface CampaignDecision {
   /** The state the campaign should be in. */
@@ -117,6 +127,8 @@ export interface CampaignSweepDeps {
   off?: () => boolean;
   /** The lease token of this sweep: random per instance when not given. */
   token?: string;
+  /** Cleans up a `stopped` or `taken_back` campaign that still has a filing not settled, or a filed story whose cleanup has not gone through (#1766). Called every pass until none is left. */
+  cleanup?: (c: Campaign) => Promise<void>;
 }
 
 /** What one attempt gave. Only `filed` and `terminal` (a verdict reached before an attempt, or by proof) and `released` change a record. */
@@ -343,6 +355,10 @@ async function sweepOne(c0: Campaign, x: Pass): Promise<{ moved: number; filed: 
     const c = saveOutcomes(fresh, progress, x);
     const d = decideCampaign(c, progress, undefined);
     if (d.state !== c.state && moveCampaign(c.id, c.state, d.state, { now: x.now() })) out.moved++;
+    return out;
+  }
+  if ((c0.state === STOPPED || c0.state === TAKEN_BACK) && x.d.cleanup && c0.repos.some((r) => unsettled(r) || needsCleanup(c0, r))) {
+    await x.d.cleanup(c0);
     return out;
   }
   if (c0.state !== RUNNING && c0.state !== CAP_REACHED) return out;

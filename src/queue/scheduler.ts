@@ -1189,6 +1189,12 @@ export class Scheduler {
     return this.idx().ready;
   }
 
+  /** True when the run index is built, its last pass read every run, and no run file was unreadable (#1766): only then does "no run" mean no run. */
+  runIndexComplete(): boolean {
+    const i = this.idx();
+    return i.ready && i.readAll && i.unreadRuns.length === 0;
+  }
+
   /** The newest `limit` runs as slim runs, from the run index. Never reads a run file once the index is ready. */
   slimRuns(limit = 100): SlimRun[] {
     const i = this.idx();
