@@ -14,6 +14,8 @@ import {
   DRY_RUN_LIMITS,
   MAX_TRIES,
   RUNNING,
+  STOPPED,
+  TAKEN_BACK,
   type Campaign,
   type CampaignNote,
   type CampaignRepo,
@@ -289,6 +291,35 @@ export function moveCampaign(id: string, from: string, to: string, o: Options & 
   return mutate(id, o, (c) => (c.state === from ? { ...c, state: to, stateSince: stamp(o.now ?? new Date()) } : undefined));
 }
 
+/**
+ * Moves a campaign to `to` (#1766), under the lock, from a fresh read. A state in `from` moves; a state in `already` (default: `to`) is
+ * kept and nothing is written. `may` says whether the caller sees it.
+ */
+export function setCampaignState(
+  id: string,
+  o: { from: readonly string[]; to: string; already?: readonly string[] },
+  may: (c: Campaign) => boolean,
+  opts: Options & Clock = {},
+): { ok: true; campaign: Campaign; changed: boolean } | { ok: false; why: "missing" | "wrong-state" } {
+  return withAuthLock(
+    () => {
+      const c = readCampaign(id);
+      if (!c || !may(c)) return { ok: false as const, why: "missing" as const };
+      if ((o.already ?? [o.to]).includes(c.state)) return { ok: true as const, campaign: c, changed: false };
+      if (!o.from.includes(c.state)) return { ok: false as const, why: "wrong-state" as const };
+      // The marks of a stop (its stories were taken off the build label) say nothing about a take-back: they are cleared in the same
+      // write, so a take-back that fails or is cut halfway leaves every story to the sweep.
+      const repos = o.to === TAKEN_BACK ? c.repos.map((r) => (r.filing === "filed" && r.checked === true ? (({ checked: _k, ...rest }) => rest)(r) : r)) : c.repos;
+      const next: Campaign = { ...c, repos, state: o.to, stateSince: stamp(opts.now ?? new Date()) };
+      ensureDir();
+      write(next);
+      return { ok: true as const, campaign: next, changed: true };
+    },
+    undefined,
+    opts.onUnlockFailed,
+  );
+}
+
 /** Saves how a filed story ended, once: a saved outcome is never changed. A `note` (#1765) is saved in the same write. */
 export function recordOutcome(id: string, repoId: string, outcome: "done" | "failed", o: Options & { note?: CampaignNote } = {}): void {
   mutate(id, o, (c) => {
@@ -383,6 +414,40 @@ export function markChecked(id: string, repoId: string, o: Options = {}): void {
     const have = c.repos.find((r) => r.repoId === repoId);
     return have && have.filing === "failed" && have.checked !== true ? setRepo(c, repoId, (r) => ({ ...r, checked: true as const })) : undefined;
   });
+}
+
+/**
+ * An ended campaign (`stopped` or `taken_back`, #1766): a `pending` attempt, or a `failed` filing that no lookup has checked, that no
+ * create can be running for any more is over. It becomes a checked `failed` filing. The caller proves that no story exists and that the
+ * lease has run out. false: nothing changed.
+ */
+export function abandonAttempt(id: string, repoId: string, o: Options = {}): boolean {
+  return (
+    mutate(id, o, (c) => {
+      const have = c.repos.find((r) => r.repoId === repoId);
+      const open = have?.filing === "pending" || (have?.filing === "failed" && have.checked !== true);
+      if (!have || !open || (c.state !== STOPPED && c.state !== TAKEN_BACK)) return undefined;
+      const { attemptAt: _a, tries: _t, ...rest } = have;
+      return setRepo(c, repoId, () => ({ ...rest, filing: "failed", reason: "no story was made before the campaign ended", checked: true as const }));
+    }) !== undefined
+  );
+}
+
+/**
+ * The cleanup of a filed story of an ended campaign (`stopped` or `taken_back`, #1766) went through: `checked` is saved on it, and the
+ * sweep stops looking at it. `checked` is an existing field (an older build reads it and ignores it on a `filed` repository). A story is
+ * never marked while its cleanup failed, so the sweep retries it. false: nothing changed.
+ */
+export function markCleaned(id: string, repoId: string, done: { state: typeof STOPPED | typeof TAKEN_BACK; issue: number }, o: Options = {}): boolean {
+  return (
+    mutate(id, o, (c) => {
+      const have = c.repos.find((r) => r.repoId === repoId);
+      // `done` is what the cleanup did: a stop's cleanup never marks a campaign that was taken back meanwhile (its own cleanup is still due),
+      // and a mark is for the story that was cleaned up, not for another one saved in its place
+      if (!have || have.filing !== "filed" || have.checked === true || c.state !== done.state || have.issue !== done.issue) return undefined;
+      return setRepo(c, repoId, (r) => ({ ...r, checked: true as const }));
+    }) !== undefined
+  );
 }
 
 /** Deletes a draft. */

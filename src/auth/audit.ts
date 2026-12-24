@@ -74,6 +74,10 @@ export const EVENT_ACTIONS = [
   "skill-auto-approve",
   "skill-auto-update",
   "safe-point-restore",
+  "campaign-pause",
+  "campaign-resume",
+  "campaign-stop",
+  "campaign-take-back",
   "service-request",
   "service-line",
   "service-line-dropped",
@@ -253,6 +257,11 @@ export function auditAction(log: ((msg: string) => void) | undefined, by: string
   } catch (e) {
     auditProblem(log, action, e);
   }
+}
+
+/** Like `auditAction`, but a line that cannot be written throws (#1766): the caller refuses the action. */
+export function auditRequired(by: string, action: EventAction, target: string, detail?: string): void {
+  writeAudit(by, { action, result: "ok", target, ...(detail !== undefined ? { detail } : {}) });
 }
 
 function auditProblem(log: ((msg: string) => void) | undefined, action: EventAction, e: unknown): void {
