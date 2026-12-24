@@ -7,7 +7,7 @@ import { isTimedOut, SIGN_IN_REASON } from "../errors.js";
 import { noteSignInError } from "../auth/ai-sign-in.js";
 import { planRiskScore } from "./plan-risk.js";
 import type { StepRecord } from "../engine/state.js";
-import { pause, transientWaits } from "../engine/transient-retry.js";
+import { agentOutageRetry, agentOutageSpent, agentOutageStopLine, pause, shellRetryLine, transientWaits } from "../engine/transient-retry.js";
 import { copilotCostNoter } from "../engine/budget-fallback.js";
 import { readOnlyStep, reviewerStepProblem, stepRepoOps, type ClaudeStep, type Flow } from "../flow/schema.js";
 import { MAX_REFUSALS, resolveClaudeBinAsync, runClaude } from "../steps/claude.js";
@@ -1273,10 +1273,12 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     }
     // The service was briefly unavailable (overloaded, "at capacity", a network blip): wait and try
     // the same step again a few times before treating it as a limit.
-    if (isTransientError(r.error, r.output) && !isAuthError(r.error, r.output) && blips - blipsBefore < waits.length) {
-      const wait = waits[blips - blipsBefore]!;
+    const outageAsk = { error: r.error, output: r.output, used: blips - blipsBefore, waits };
+    const outage = agentOutageRetry(outageAsk);
+    if (outage) {
+      const wait = outage.waitMs;
       blips++;
-      engine.log(`    ↻ ${target.label}: ${(r.error || r.output).trim().split("\n")[0]!.slice(0, 120)} — trying again in ${Math.round(wait / 1000)}s`);
+      engine.log(shellRetryLine(target.label, r.error, r.output, outage));
       // cancelled during the wait: the failed try is the step's own result, and recordStep adds its cost
       const waitStarted = Date.now();
       const waited = await pause(wait, engine.signal);
@@ -1287,7 +1289,10 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
       continue;
     }
     // Still busy after the retries: pause. No other model, which could sign in with other credentials.
-    if (busy) return { ...r, ...tries(), limited: true, unreachable: true, error: `usage limit reached: ${r.output}` };
+    if (busy) {
+      if (agentOutageSpent(outageAsk)) engine.log(agentOutageStopLine(target.label));
+      return { ...r, ...tries(), limited: true, unreachable: true, error: `usage limit reached: ${r.output}` };
+    }
     // The rule's model cannot do this step: one try on the rule's `else` model (#1583).
     const why = canSwitch() ? failedWhy({ error: r.error, output: r.output, noResult }) : undefined;
     if (why) {
@@ -1338,6 +1343,7 @@ async function agentTries(step: ClaudeStep, scope: Scope, engine: Engine, logFil
     if (!isLimitError(r.error, r.output) && !isTransientError(r.error, r.output)) return refusedCommandStop(step, engine, { ...r, ...tries() }, target.agent, () => storyOfRun(engine.summary.runDir));
     const next = fallbacks.find((t) => !tried.has(t.label));
     // No model left to try: the loop pauses the run until the limit resets.
+    if (!next && agentOutageSpent(outageAsk)) engine.log(agentOutageStopLine(target.label));
     if (!next) return { ...r, ...tries(), limited: true, ...(isTransientError(r.error, r.output) && !isQuotaError(r.error, r.output) ? { unreachable: true } : {}), error: `usage limit reached: ${r.output.trim().split("\n")[0] || r.error}` };
     engine.log(`    ↪ ${target.label} hit a limit — retrying on ${next.label}`);
     paid(r);
