@@ -972,7 +972,7 @@ describe("slow step", () => {
       const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
       expect(f).toHaveLength(1);
       expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
-      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100, slow_by_whole_time: 3 });
     });
   });
 
@@ -996,7 +996,7 @@ describe("slow step", () => {
     it("reports the same visits without the timing figures, as before", () => {
       const f = find("slow-step", { runs: runsOf(window, false), history: buildHistory(runsOf(baseline, false)) });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14 });
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14, slow_by_whole_time: 8 });
     });
 
     it.each([
@@ -1050,13 +1050,55 @@ describe("slow step", () => {
       const f = find("slow-step", { runs: visitsOf(false), history: baseline });
       expect(f).toHaveLength(1);
       expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
-      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40 });
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40, slow_by_whole_time: 5 });
     });
 
     it("reports visits with model turns much slower than the other agent visits", () => {
       const f = find("slow-step", { runs: visitsOf(true, 5), history: baseline });
       expect(f).toHaveLength(1);
       expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
+    });
+  });
+
+  describe("an agent step that runs the tests itself (address_reliability, #1880)", () => {
+    // Made-up figures built from the report (5 of 15 slow, usual 0%, usual 2 minutes, slowest 18): the run records were not available.
+    const reliabilityFlow = flowDef([{ id: "implement", type: "claude", prompt: "p" }, { id: "address_reliability", type: "claude", prompt: "p" }]);
+    /** A visit of `min` minutes at the usual 7.5 s per model turn; the rest is tool time. */
+    const usualSpeed = { turns: 12, modelMs: 1.5 * MIN, toolMs: 0.5 * MIN, calls: 11 };
+    const longSpeed = (min: number, full: number) => ({ turns: 24, modelMs: 3 * MIN, toolMs: (min - 3) * MIN, calls: 22 + 2 * full });
+    /** The same minutes with model turns four to eight times slower than usual. */
+    const slowTurns = (min: number) => ({ turns: 12, modelMs: (min - 1) * MIN, toolMs: MIN, calls: 12 });
+    const runOf = (min: number, endedMinAgo: number, extra: Partial<StepRecord> = {}) =>
+      done(2, { flowDef: reliabilityFlow, history: [rec({ id: "address_reliability", type: "claude", durationMs: min * MIN, startedAt: ago((endedMinAgo + min) * MIN), ...extra })] });
+    const baseline = buildHistory(Array.from({ length: 12 }, () => runOf(2, 500, { agentTime: usualSpeed })));
+    const window = (long: (min: number) => Partial<StepRecord>) => [
+      ...Array.from({ length: 10 }, (_, i) => runOf(2, 10 + 10 * i, { agentTime: usualSpeed })),
+      ...[7, 9, 12, 15, 18].map((min, i) => runOf(min, 10 + 10 * i, long(min))),
+    ];
+    const withTests = (min: number) => ({ testRuns: { full: 2 }, agentTime: longSpeed(min, 2) });
+
+    it("does not report visits whose long tool time is their own test runs", () => {
+      expect(find("slow-step", { runs: window(withTests), history: baseline })).toEqual([]);
+    });
+
+    it("reports the same visits without test runs, as the report shows", () => {
+      const f = find("slow-step", { runs: window((min) => ({ agentTime: longSpeed(min, 0) })), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|address_reliability");
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 15, usual_slow_percent: 0, usual_minutes: 2, slowest_minutes: 18 });
+    });
+
+    it("counts the slow visits that were judged on their whole time", () => {
+      const f = find("slow-step", { runs: window(() => ({})), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.evidence.counts).toMatchObject({ slow_visits: 5, visits: 15, slow_by_whole_time: 5 });
+    });
+
+    it("still reports visits with test runs whose model turns are much slower", () => {
+      const f = find("slow-step", { runs: window((min) => ({ testRuns: { full: 1 }, agentTime: slowTurns(min) })), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.evidence.counts).toMatchObject({ slow_visits: 5, visits: 15 });
+      expect(f[0]?.evidence.counts).not.toHaveProperty("slow_by_whole_time");
     });
   });
 

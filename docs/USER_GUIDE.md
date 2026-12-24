@@ -4696,14 +4696,15 @@ Notes:
   network, a lock wait or with figures that do not add up, the rule is the same as before: the whole
   working time decides. When the step itself has fewer than 10 usual visits with figures, the usual
   figures of all agent visits of the same flow in the same repository are used instead (#1692); the
-  step's own figures are used again once it has 10. If that pool is too small too (or a visit made tool
-  calls and too few visits did), the whole working time decides. Visits recorded before the figures
+  step's own figures are used again once it has 10. If that pool is too small too, the whole working time decides.
+  When too few visits have tool-call figures for a visit that made tool calls, only the turns decide (#1880). Visits recorded before the figures
   existed (#1681) have none and are judged by whole time. Older runs and shell steps are judged as before.
   Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
   A visit whose pauses and waits together are longer than the visit counts as 0 work time.
   A short visit that only reused an earlier test pass (no test run of its own, at most 2 minutes of work) is left out of both sides, so it is never a usual time and never reported as slow.
+  An agent visit whose tool time holds its own test runs, or whose test counts are unknown, is not compared on time per tool call (its tool time is mostly test runs, #1880): only its turns are compared, and the usual visits are judged on the same terms. Such visits do not count in the tool-call figures either. Each agent visit records `speed`: `compared` when its turns (and, where it has them, its tool calls) were compared, or `whole` when only its whole working time was. The `slow-step` finding adds `slow_by_whole_time` to its counts when some of its slow visits were decided by whole time alone.
 - The monitor keeps running while a new version waits for the server to restart.
 - The five service-level detectors (policy service failed, evidence not finalized, step latency
   p95, repeated tool denial, abnormal output) read only local files: `run.json` and the evidence
