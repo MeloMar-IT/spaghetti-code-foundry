@@ -292,7 +292,7 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
   if (user.role !== "admin") {
     let mine: unknown;
     try {
-      mine = findScopedRepo(user, fault.repo);
+      mine = findScopedRepo(user, fault.repo, "read");
     } catch {
       mine = undefined;
     }
@@ -338,7 +338,7 @@ export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user
   if (user.role !== "admin") {
     let mine: unknown;
     try {
-      mine = findScopedRepo(user, repo);
+      mine = findScopedRepo(user, repo, "read");
     } catch {
       mine = undefined;
     }

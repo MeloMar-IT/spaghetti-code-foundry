@@ -14,7 +14,7 @@ import { boardFor } from "./board.js";
 import { HttpError, NAME_RE, send } from "./http.js";
 import { indexReady, nextFor, ownRecord, queuedJobNext } from "./next.js";
 import { hidePaths, userRecord } from "./user-view.js";
-import { briefInScope, callerWorkspaces, runInScope, scopedRepos, sessionInScope } from "./workspace-scope.js";
+import { briefInScope, callerWorkspaces, runInScope, scopedRepos, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
 import type { ApiContext, Route } from "./server.js";
 
 export type SearchType = "run" | "issue" | "refinement" | "repo" | "flow";
@@ -285,7 +285,7 @@ function issueGroup(env: Env, sel: Sel): Out {
 }
 
 function sessionGroup(env: Env, sel: Sel): Out {
-  const cands = listSessions(env.admin ? undefined : env.user.id).filter((s) => sessionInScope(env.user, s)).map((s) => {
+  const cands = listSessions(env.admin ? undefined : env.user.id).filter((s) => sessionInScope(env.user, s) && sessionPlatformRefusal(env.user, s) === undefined).map((s) => {
     const title = env.clean(s.title);
     const hit = hitOf("refinement", { id: s.id, title, href: `#/refinement/${s.id}`, status: s.state, repo: s.repo, owner: env.admin ? env.ownerName(s.owner) : undefined, at: s.updated });
     return cand(sel, hit, { text: [title, s.repo, s.id] });

@@ -5,7 +5,7 @@ import type { Flow } from "../flow/schema.js";
 import { HttpError, NAME_RE } from "./http.js";
 import type { ApiContext } from "./server.js";
 import { CLASS_KEYS, GRANTABLE_CLASSES, INBOX_FAMILIES, type DataClass, type GrantableClass } from "./data-classes.js";
-import { checkScope } from "./workspace-scope.js";
+import { checkPlatformScope, checkScope } from "./workspace-scope.js";
 import { PERMISSIONS, BUILT_IN_ROLES, PERMISSION_NOTES, type Permission } from "../auth/roles.js";
 import { checkGrants, permissionOf } from "./role-check.js";
 
@@ -215,6 +215,8 @@ export const RULES: Rule[] = [
   r("PUT", "roles/:name", "no", "replace the permissions of a custom role (`permissions`); a built-in role answers 409, an unknown name 404; a change that changes nothing writes nothing; writes the audit line `role-change`"),
   r("DELETE", "roles/:name", "no", "delete a custom role; 409 for a built-in role and for a role that is still granted to an account (take the grants away first); writes the audit line `role-delete`"),
   r("PUT", "users/:id/grants", "no", "set the roles of one person for a workspace or a repository (`grants`: a list of at most 20 like `{\"role\":\"reader\",\"workspace\":\"default\"}` or `{\"role\":\"reader\",\"repo\":\"<repository id>\"}`; `[]` takes them all away); a grant only narrows what the account's role gives; 409 for an admin or a service account; a change that changes nothing writes nothing; writes the audit line `grant-change`"),
+  r("GET", "users/platform-logins", "no", "the GitHub login linked to each account that has one (`logins`: id, name, login, and `from`: `admin` or `provider`); used by `platform_access.enabled`; never grantable"),
+  r("PUT", "users/:id/platform-login", "no", "link a GitHub login to an account (`login`: a GitHub login, or `null` to remove the link; no other key); 404 for an unknown account, 409 for a provider account (its login comes from the identity provider) or while an earlier change waits for its audit line, 400 for a bad login; the same value writes nothing; writes the audit line `platform-login-change` with the account id and `set`, `changed` or `removed`, never the login; the login is not in the answer"),
   r("GET", "service-accounts", "no", "list the service accounts (accounts for programs) with their scope, token state and last use, the person each acts for (`actsFor`, `actsForName`, `actsForProblem`), the routes a scope may hold (`grantable`) and the person accounts it may act for (`people`); never a token"),
   r("POST", "service-accounts", "no", "add a service account (`name`, `scope`: rule keys such as `GET runs`, `actsFor`: the id of a person whose work it sees and answers); no password, no browser session; the answer has the token, shown once; a scope with a route that can never be granted (credentials, AI accounts, users, settings, autonomy, self-update, plugins, the audit export) is refused with 400"),
   r("PUT", "service-accounts/:id", "no", "change the name, scope or `actsFor` of a service account (same checks as when it is added; `actsFor: null` clears it)"),
@@ -455,12 +457,17 @@ export function authorize(ctx: ApiContext, user: User, rule: Rule, seg: string[]
     // A service account (#866) passes only a rule listed in its scope, and never one that can not be granted (also not when the file was edited by hand).
     if (!serviceAllows(user, rule)) throw new HttpError(403, "outside the scope of this service account");
     // An admin-only rule that the admin listed by its key answers as it answers an admin; the role of the account stays `user`.
-    if (rule.user === "no") return;
+    if (rule.user === "no") {
+      // an admin-only rule that names a repository, run or session is still kept to the GitHub access of the account it acts as (#1711)
+      checkPlatformScope(ctx, user, rule, seg);
+      return;
+    }
   } else if (user.role === "admin") return;
   if (rule.user === "no") throw new HttpError(403, "not allowed for your role");
   // The same answer as for a run that does not exist: a guessed id tells nothing.
   if (rule.user === "own" && ctx.scheduler.ownerOf(seg[1] ?? "") !== user.id) throw new HttpError(404, "run not found");
   checkScope(ctx, user, rule.scope, seg);
+  checkPlatformScope(ctx, user, rule, seg);
   checkGrants(ctx, user, rule, seg);
 }
 

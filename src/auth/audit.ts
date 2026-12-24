@@ -104,6 +104,7 @@ export const EVENT_ACTIONS = [
   "role-change",
   "role-delete",
   "grant-change",
+  "platform-login-change",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

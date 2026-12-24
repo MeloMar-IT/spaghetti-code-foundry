@@ -813,7 +813,8 @@ async function main(argv: string[]): Promise<number> {
       // a step of the updater runs in its own process group: it must not outlive the server
       // (the groups of shell steps are killed by the exit hook in steps/process.ts)
       // accepted password-reset mails get RESET_DRAIN_MS before the exit; a send still running then is cut off (the user asks again)
-      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS)]).finally(() => exitAfterTelemetry(code)); };
+      // the server's close() is awaited too (#1711): the listener is closed, open streams end and the reads of platform access settle before the exit
+      const quickStop = (code: number) => { updater.stop(); void Promise.all([previewsOf(ctx).stopAll(), ctx.services?.stop(), closeResets(ctx, RESET_DRAIN_MS), started.close().catch(() => undefined)]).finally(() => exitAfterTelemetry(code)); };
       for (const [sig, code] of [["SIGTERM", 143], ["SIGINT", 130]] as const) process.on(sig, () => {
         if (!stopsInContainer(sig, container)) return quickStop(code);
         if (ctx.stopping) return; // a second SIGTERM: the stop is on its way
