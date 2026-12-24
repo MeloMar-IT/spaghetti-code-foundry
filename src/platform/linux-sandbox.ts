@@ -328,6 +328,16 @@ export function bwrapArgs(paths: SandboxPaths, real: Real = realpathSync, fs: Li
       if (own && fs.exists(own)) mounts.push({ flag: "--ro-bind", src: own, dest: own });
     }
   }
+  // the request folders of the shell channels (#1876): the other steps' folders are hidden, this step's own stays writable
+  if (paths.platformRequests) {
+    const all = namedReal(paths.platformRequests.all, real);
+    if ([...roots].some((r) => within(all, r))) {
+      mounts.push({ flag: "--tmpfs", dest: all });
+      const own = paths.platformRequests.own ? namedReal(paths.platformRequests.own, real) : undefined;
+      // a mount point inside the sandbox: the step cannot rename or replace it
+      if (own && fs.exists(own)) mounts.push({ flag: "--bind", src: own, dest: own });
+    }
+  }
   // the run folder's files that exist only in a read-only workspace are covered by the read-only run folder itself
 
   const out = [...BASE_FLAGS];
@@ -359,6 +369,14 @@ export function linuxProfile(paths: SandboxPaths, real: Real = realpathSync, fs:
   if (fs === realFs && paths.connectorFolder) {
     try {
       mkdirSync(namedReal(paths.connectorFolder.all, real), { recursive: true, mode: 0o700 });
+    } catch {
+      /* the mount then fails with bwrap's own message */
+    }
+  }
+  // the same for the request folders (#1876): a tmpfs hides them, so the folder is there before the step starts
+  if (fs === realFs && paths.platformRequests) {
+    try {
+      mkdirSync(namedReal(paths.platformRequests.all, real), { recursive: true, mode: 0o700 });
     } catch {
       /* the mount then fails with bwrap's own message */
     }

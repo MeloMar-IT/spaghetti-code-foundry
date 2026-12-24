@@ -313,6 +313,7 @@ const RUN_DATA: CatalogueItem[] = [
   tree("cache", "agent-java", "the Java stand-in for agents", { scope: "workspace" }),
   tree("cache", "cache", "package caches of sandboxed steps", { scope: "workspace" }),
   tree("cache", "mirrors", "local copies of GitHub repositories that runs clone from"),
+  tree("state", "repo-broker", "the pull requests a run opened or merged through a code platform of a plugin (one file per run)"),
   tree("cache", "ws-fix", "throwaway copies of workspaces for the dry check of a workspace fix"),
 ];
 

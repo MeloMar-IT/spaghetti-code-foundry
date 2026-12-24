@@ -32,7 +32,7 @@ const execFileAsync = promisify(execFile);
 const NAMESPACE = "scf-delivery-contract";
 // Raise this when a verdict, an option or the output changes. The release files are named after it
 // (scf-delivery-validate-<version>.mjs). It is not the `version` of the --json output.
-const VALIDATOR_VERSION = "1.5.0";
+const VALIDATOR_VERSION = "1.6.0";
 const STOP_CONDITIONS = ["commit-changed", "lock-changed", "workflow-changed", "required-check-failed", "evidence-unverified", "signature-unverified", "superseded"];
 const WORKFLOWS_DIR = ".github/workflows/";
 const EVIDENCE_EVENTS_FILE = "evidence.jsonl";
@@ -368,7 +368,7 @@ function checkContract(text, sigText, key) {
 // same commit. tests/delivery-validate-events.test.ts builds a valid event for every type and enum value and fails if not.
 
 /** The newest event version this script reads. A higher version is refused, so a validator that falls behind stops delivery. */
-const EVIDENCE_EVENT_VERSION = 14;
+const EVIDENCE_EVENT_VERSION = 15;
 const EVENTS_MAX = 256 * 1024 * 1024;
 const ARTIFACT_KINDS = ["log", "transcript", "diff", "flow", "skill-lock", "test-report", "other"];
 const STEP_TYPES = ["claude", "shell", "approval", "parallel", "flow"];
@@ -405,7 +405,7 @@ const FIT_RESTRICTIONS = ["deny-kind", "limit-operations", "limit-targets", "req
 const HELD_BY = ["codex-sandbox"];
 const UNREADABLE = ["not-an-object", "no-version", "unsupported-version", "invalid", "error"];
 const EXCESS_FIELDS = ["operation", "targets", "dataClassification", "credential", "timeoutMs", "maxConcurrent", "outputCapBytes", "approval", "sandbox.filesystem", "sandbox.network"];
-const REPO_EVIDENCE_OPERATIONS = ["clone", "fetch", "branch", "commit", "push", "pull-request", "status", "unknown"];
+const REPO_EVIDENCE_OPERATIONS = ["clone", "fetch", "branch", "commit", "push", "pull-request", "status", "merge", "unknown"];
 const REPO_OUTCOMES = ["done", "failed", "refused"];
 const CONTEXT_OUTCOMES = ["written", "failed"];
 const COMPONENT_KINDS = ["flow", "policy-pack", "tool-profile", "model-routes", "context-selector"];
@@ -619,7 +619,7 @@ function eventRules(e) {
 }
 const isEvent = both(union("type", EVENT_TYPES), eventRules);
 
-/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→14 only set the version), then the schema holds. */
+/** parseEvidenceEvent: the version is read and upgraded (EVENT_MIGRATIONS 1→2→…→15 only set the version), then the schema holds. */
 function readEvent(raw) {
   const v = raw.version;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > EVIDENCE_EVENT_VERSION) return false;

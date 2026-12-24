@@ -3635,6 +3635,16 @@ swallows the exit code of `git push` still fails. Pull requests are opened and m
 (`story pr-open`, `story pr-merge`) and by the daily branch tool (`open-pr`); those refuse below `delivery-handoff`
 too.
 
+**Pull requests on a plugin code platform.** For a repository that names a plugin's code platform in
+`code_platform.repositories` (see the plugin guide), a shell step with **Needs repository access** can open
+and merge the pull request: `story pr-open` and `story pr-merge` ask the server, which calls the plugin and
+prints its answer; the step never gets the plugin's secret. `story pr-merge <branch>` merges only the pull
+request that the same run opened for that repository and branch. Every other `pr-` and `ci-` command of
+`story` exits with "not available on code platform <name> yet", so the review, checks and comment steps of
+the built-in flows still fail on such a repository. A step that asks for repository access on a platform
+no plugin supplies is refused with a clear message. On GitHub nothing changes. A call whose outcome the
+server could not record is not repeated: check the platform before you rerun the step.
+
 A repository with no entry, and a flow with no entry, is `delivery-handoff`. A repository connected through the
 API starts at `guarded-write` unless the request gives `autonomy` (see "Starting level" below). A repository of an
 existing install gets no entry, so it stays at `delivery-handoff`.

@@ -94,7 +94,8 @@ export interface CodePlatformHandle {
   /** `options.signal` (the caller's cancel) and `options.timeoutMs` (shorter than the contract's deadline) only shorten the call. */
   openChange(change: NewChange, options?: CallOptions): Promise<OpenedChange>;
   updateChange(repo: string, id: number, edit: ChangeEdit): Promise<void>;
-  mergeChange(repo: string, id: number, options: MergeOptions): Promise<MergeOutcome>;
+  /** `call.signal` and `call.timeoutMs` only shorten the call, as for `openChange`. */
+  mergeChange(repo: string, id: number, options: MergeOptions, call?: CallOptions): Promise<MergeOutcome>;
   checks(repo: string, ref: string): Promise<ChangeCheck[]>;
   reviews(repo: string, id: number): Promise<PlatformReview[]>;
   /** Answers the id of the new comment. */
@@ -440,14 +441,16 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
       const e = readEdit(reg, edit);
       await call(reg, "updateChange", t, (sig) => f.updateChange(a.repo, a.id, e, sig), (v) => (v === undefined ? { done: true } : undefined));
     },
-    async mergeChange(repo: string, id: number, options: MergeOptions): Promise<MergeOutcome> {
+    async mergeChange(repo: string, id: number, options: MergeOptions, opts?: CallOptions): Promise<MergeOutcome> {
       const a = checkRepoId(reg, "mergeChange", repo, id);
       const m = readMerge(reg, options);
-      return call(reg, "mergeChange", t, (sig) => f.mergeChange(a.repo, a.id, m, sig), (v) => {
+      const asked = opts?.timeoutMs;
+      const limit = typeof asked === "number" && Number.isFinite(asked) && asked > 0 ? Math.min(asked, t) : t;
+      return call(reg, "mergeChange", limit, (sig) => f.mergeChange(a.repo, a.id, m, sig), (v) => {
         const p = MergeSchema.safeParse(v);
         if (!p.success) return undefined;
         return p.data.merged && p.data.sha !== undefined ? { merged: true, sha: p.data.sha } : { merged: p.data.merged };
-      });
+      }, opts?.signal);
     },
     async checks(repo: string, ref: string): Promise<ChangeCheck[]> {
       if (!validRepo(repo)) throw reject(reg, "checks", "a repository");
