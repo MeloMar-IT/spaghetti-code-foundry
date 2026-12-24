@@ -6,6 +6,8 @@ export type { UsageEvent, UsageHandler } from "./usage/events.js";
 export type { WorkComment, WorkItem, WorkSource } from "./work-sources/contract.js";
 export { ContractFailure, workSourceContract } from "./work-sources/contract-suite.js";
 export type { ContractCase, WorkSourceContractSubject } from "./work-sources/contract-suite.js";
+export { codePlatformContract } from "./code-platforms/contract-suite.js";
+export type { CodePlatformContractSubject } from "./code-platforms/contract-suite.js";
 export type { ChangeCheck, ChangeEdit, CodePlatform, MergeOptions, MergeOutcome, NewChange, OpenedChange, PlatformReview } from "./code-platforms/contract.js";
 export type { ChannelNotice, NoticeChannel } from "./notice-channels/contract.js";
 export { noticeChannelContract } from "./notice-channels/contract-suite.js";

@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.9",
+  "apiVersion": "0.10",
   "exports": {
     "ApprovalStep": "type",
     "ChangeCheck": "type",
@@ -7,6 +7,7 @@
     "ChannelNotice": "type",
     "ClaudeStep": "type",
     "CodePlatform": "type",
+    "CodePlatformContractSubject": "type",
     "Config": "type",
     "ConfigIssuesError": "class",
     "ConfigSchema": "object",
@@ -47,6 +48,7 @@
     "WorkItem": "type",
     "WorkSource": "type",
     "WorkSourceContractSubject": "type",
+    "codePlatformContract": "function/2",
     "identityProviderContract": "function/2",
     "listFlows": "function/1",
     "loadConfig": "function/0",

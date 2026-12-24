@@ -17,11 +17,11 @@ The package has one entry point, `@melomar-it/scf-core`. Nothing else is importa
 `exports` map in `package.json` lists only that entry. A deep import such as
 `@melomar-it/scf-core/dist/config.js` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`.
 
-The public names are (plugin API `0.9`):
+The public names are (plugin API `0.10`):
 
 | Name | Kind | What it is |
 |---|---|---|
-| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.9"`) |
+| `PLUGIN_API_VERSION` | string | The plugin API version of this release (`"0.10"`) |
 | `startServer(options)` | function | Starts the Foundry HTTP server; resolves to its URL, port, `close()` and context |
 | `ServerOptions` | type | Options of `startServer` |
 | `ConfigSchema` | object | The zod schema of the configuration |
@@ -53,6 +53,8 @@ The public names are (plugin API `0.9`):
 | `IdentityProvider`, `IdentityRequest`, `IdentityAnswer` | types | The `resolve` a plugin supplies, the request it gets and the answer it returns |
 | `IdentityProviderContractSubject` | type | What `make()` returns for the identity contract tests |
 | `CodePlatform`, `NewChange`, `OpenedChange`, `ChangeEdit`, `MergeOptions`, `MergeOutcome`, `ChangeCheck`, `PlatformReview` | types | The code platform a plugin supplies, and the values its functions take and return (see [Code platforms](#code-platforms)) |
+| `codePlatformContract(make, options?)` | function | The contract tests of a code platform, as cases for your test runner (see [Contract tests](#code-platform-contract-tests)) |
+| `CodePlatformContractSubject` | type | What `make()` returns for the code platform contract tests |
 
 Plugin points are added to this list and this file when they ship, and the plugin API version rises
 with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events)). Version `0.3` added
@@ -65,7 +67,8 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 (see [Notice channels](#notice-channels)) and the contract tests for the identity provider (see
 [Identity provider](#identity-provider)). Version `0.8` added the `needs` export (see
 [Declared needs](#declared-needs)). Version `0.9` added `api.codePlatform(platform)` (see
-[Code platforms](#code-platforms)).
+[Code platforms](#code-platforms)). Version `0.10` added the contract tests for code platforms (see
+[Contract tests](#code-platform-contract-tests)).
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when
@@ -89,12 +92,12 @@ before the queue and the watchers start.
 ```js
 // plugin.mjs
 export function register(api) {
-  if (api.version !== "0.9") throw new Error("needs plugin API 0.9");
+  if (api.version !== "0.10") throw new Error("needs plugin API 0.10");
   console.log("audit plugin", api.options.level);
 }
 ```
 
-- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.9"` in this release). A
+- `api.version` is the plugin API version (`PLUGIN_API_VERSION`, `"0.10"` in this release). A
   plugin that cannot work with it throws; the start stops with a message that names the plugin.
 - `api.options` is a frozen copy of the `options` map of the entry.
 - `api.ui(spec)` adds pages, menu items and a settings section to the web interface. See
@@ -178,7 +181,7 @@ the defaults filled in. The settings page shows one card per section; a save goe
 `PUT /api/config`, which checks each key against the fields of the loaded plugin.
 
 The public package names do not change with this point: `ui` is a member of the plugin `api` object, and
-its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.9"` in this release.
+its types are not exported from `@melomar-it/scf-core`. `PLUGIN_API_VERSION` is `"0.10"` in this release.
 
 ## Usage events
 
@@ -589,6 +592,54 @@ The platform has six functions. Each takes an `AbortSignal` last and may return 
   first one stays.
 - **Removal.** When the plugin is disposed, or the start fails after this plugin, its platform is removed,
   and any handle kept from before refuses every call.
+
+### Code platform contract tests
+
+`codePlatformContract(make, options?)` turns the rules above into test cases. It is exported from
+`@melomar-it/scf-core` and imports no test framework. It returns ten cases `{ name, run() }`; give each
+one to your runner. The cases open, edit, comment on, close and merge changes, so run them only against
+a disposable repository, never a real one.
+
+```js
+// gitlab.contract.test.ts (vitest)
+import { describe, it } from "vitest";
+import { codePlatformContract } from "@melomar-it/scf-core";
+
+describe("gitlab code platform", () => {
+  for (const c of codePlatformContract(async () => {
+    const project = await createProject({ fixture: "contract" }); // a disposable test project, never a real one
+    return {
+      platform: gitlabPlatform(project.token),  // your platform object, from the same module as register()
+      repo: project.repo,                       // owner/name of the disposable repository
+      head: project.head,                       // a branch with a commit that base does not have
+      base: project.base,                       // the branch the changes go into; not head
+      missing: 999999,                          // an id with no change in repo
+    };
+  })) {
+    it(c.name, () => c.run());
+  }
+});
+```
+
+- **Subject.** `make()` runs once for each case and must answer a fresh object with `platform`, `repo`,
+  `head`, `base` and `missing`. Each case opens at most one change from `head`.
+- **Cases.** The platform has a valid name and six functions; a change opens and its id and address
+  are checked; it is updated; the checks of `head` and the reviews of the change are read in their shape;
+  two comments get two ids; a change merges once, and the second merge answers `merged: false`; a merge
+  is refused when `expectedHead` does not match; a closed change does not merge; and a missing change is
+  refused by `updateChange`, `reviews`, `comment` and `mergeChange` (the last answers `merged: false`).
+- **Options.** `timeoutMs` is the deadline of a whole case, the making of the subject included: a whole
+  number from 1 to 30000, default 4000. A bad option throws a `TypeError` at once.
+- **Failures.** A broken rule rejects with `ContractFailure`. Its message starts with the platform's name
+  and names the call and the rule, for example `code platform "gitlab": comment("owner/name", 7) answered
+  something that is not { id } with an id of 1 to 100 characters`. Text from your platform is cut to
+  300 characters, and control characters are shown as spaces. A call that does not answer within the
+  case deadline fails with `did not answer within 4 s`, and its signal is aborted.
+- **Passing answers.** The checks are the rules of this section: the answer shapes, the states, `merged`
+  as true or false, and the `sha` of a merge when one is given.
+
+The Foundry's own tests run the same ten cases against a test fake. The built-in `github` code platform
+is not built on this contract yet.
 
 ## Secrets
 
