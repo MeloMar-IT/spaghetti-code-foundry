@@ -1760,10 +1760,10 @@ const STORY_DEVELOP = {};
           "A reliability review of your change found the problems below. Work only on the findings of the newest round (the last",
           "`Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]",
           "points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]",
-          "and [untouched] points alone. Make the smallest change that fixes each blocking point. If you do not fix one, write",
+          "and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write",
           "`DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.",
-          "For a blocking point you fix that has no real-chain test, add one (extend a chain test if one fits).",
-          "Add no tests for other points. Keep tests passing; no docs yet.",
+          "For a fixed blocking point with no real-chain test, add one (or extend one).",
+          "No tests for other points. Keep tests passing; no docs yet.",
           RISKY_RULE,
           "",
           TEST_RULES,
@@ -1774,8 +1774,8 @@ const STORY_DEVELOP = {};
           "The review:",
           "{{steps.reliability_review.output}}",
           "",
-          "The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a",
-          "DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.",
+          "The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, no new DISAGREE line.",
+          "`B — keep it`: leave that code.",
           "{{steps.reliability_reread.output}}",
         ].join("\n"),
         on_success: "run_tests_3",
@@ -3938,6 +3938,9 @@ const STORY_DEVELOP = {};
     if (x.id === "implement") {
       const closing = "Finish with a short summary of what you changed (files and why).";
       gitflowSteps[i] = { ...x, prompt: swap(x.prompt, closing, GATE_CHECKS_AGAIN + "\n\n" + closing) };
+    } else if (x.id === "address_reliability") {
+      // This prompt is near its size limit, and it resumes the session of `implement`, which has the list.
+      gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\nGate checks to run (`factory-check`), weaken none:\n{{steps.gate_checks.output}}" };
     } else if (AGAIN_STEPS.includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + GATE_CHECKS_AGAIN };
   }
   write("issue-gitflow", {

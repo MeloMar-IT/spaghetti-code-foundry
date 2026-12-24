@@ -3034,10 +3034,10 @@ steps:
       A reliability review of your change found the problems below. Work only on the findings of the newest round (the last
       `Round N:` block) marked `<- blocks`. If the list is empty or has no such block, use the [high]
       points of the review. A point the newest round does not repeat is settled: do not work on it again. Leave [medium], [low]
-      and [untouched] points alone. Make the smallest change that fixes each blocking point. If you do not fix one, write
+      and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write
       `DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.
-      For a blocking point you fix that has no real-chain test, add one (extend a chain test if one fits).
-      Add no tests for other points. Keep tests passing; no docs yet.
+      For a fixed blocking point with no real-chain test, add one (or extend one).
+      No tests for other points. Keep tests passing; no docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
       Rules for tests (for every test runner):
@@ -3066,14 +3066,11 @@ steps:
       The review:
       {{steps.reliability_review.output}}
 
-      The owner's answers on findings you disputed (empty if none). `A — fix it` or `/defaults`: fix the finding, and do not write a
-      DISAGREE line for it again. `B — keep it`: the code stays; leave it alone.
+      The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, no new DISAGREE line.
+      `B — keep it`: leave that code.
       {{steps.reliability_reread.output}}
 
-      After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over
-      (test runs wait for a test slot; don't run them after every edit). A check that says "not run" is run by the gate after you: go on.
-      Fix what a check reports; never weaken a check or a test.
-
+      Gate checks to run (`factory-check`), weaken none:
       {{steps.gate_checks.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.

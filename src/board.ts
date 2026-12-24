@@ -76,7 +76,7 @@ starts("planning", [
   "wait_for_merge", "triage", "split_ticket", "plan", "plan_review", "revise_plan", "send_back", "ask_for_info", "push_plan",
   "split_gate", "approve_split", "create_split", "size_gate", "force_split", "risk_gate", "approve_plan", "claim_areas", "post_plan",
 ]);
-starts("coding", ["implement"]);
+starts("coding", ["gate_checks", "implement"]);
 starts("reviewing", ["test_budget_1", "review", "review_1", "review_2"]);
 starts("merging", ["commit", "push", "push_feature", "push_result", "merge_develop", "open_pr", "wait_ci", "report"]);
 
