@@ -96,8 +96,78 @@ export interface ReviewOfChange { body: string; commitId: string; login: string 
  * holds the marker of that head counts. No known login: nothing counts.
  */
 export function alreadyReviewed(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): boolean {
-  if (!login || !SHA.test(head)) return false;
-  return reviews.some((r) => r.login === login && r.commitId === head && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === head));
+  return trustedReviews(reviews, head, login).length > 0;
+}
+
+function trustedReviews(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): ReviewOfChange[] {
+  if (!login || !SHA.test(head)) return [];
+  return reviews.filter((r) => r.login === login && r.commitId === head && [...String(r.body ?? "").matchAll(MARKER)].some((m) => m[1] === head));
+}
+
+/** The commit status the merge check sets. */
+export const REVIEW_STATUS_CONTEXT = "foundry/pr-review";
+
+/** The `review_status` variable: undefined = off, a severity = fail at that severity or worse, null = not valid. */
+export function reviewStatusLevel(v: string | undefined): Severity | undefined | null {
+  if (v === undefined || v === "" || v === "off") return undefined;
+  return v === "critical" || v === "high" || v === "medium" || v === "low" ? v : null;
+}
+
+export interface SeverityCounts { critical: number; high: number; medium: number; low: number }
+
+/** The confirmed findings of an answer, by severity. */
+export function confirmedCounts(findings: readonly Finding[], answer: ConfirmAnswer): SeverityCounts {
+  const confirmed = new Set(answer.confirmed.map((c) => c.finding));
+  const c: SeverityCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+  for (const f of findings) if (confirmed.has(f.id)) c[f.severity]++;
+  return c;
+}
+
+/** Counts that can be trusted: all four are whole numbers from 0 to 99,999. */
+export function validCounts(v: unknown): SeverityCounts | undefined {
+  if (!isObj(v)) return undefined;
+  const out: number[] = [];
+  for (const k of ["critical", "high", "medium", "low"]) {
+    const n = v[k];
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0 || n > 99_999) return undefined;
+    out.push(n);
+  }
+  return { critical: out[0]!, high: out[1]!, medium: out[2]!, low: out[3]! };
+}
+
+export const countsMarker = (c: SeverityCounts): string => `<!-- claude-factory pr-review counts critical=${c.critical} high=${c.high} medium=${c.medium} low=${c.low} -->`;
+const COUNTS = /<!-- claude-factory pr-review counts critical=(\d{1,5}) high=(\d{1,5}) medium=(\d{1,5}) low=(\d{1,5}) -->/;
+
+/** The counts of the last trusted review that has a counts comment. */
+export function reviewedCounts(reviews: readonly ReviewOfChange[], head: string, login: string | undefined): SeverityCounts | undefined {
+  const list = trustedReviews(reviews, head, login);
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = COUNTS.exec(String(list[i]!.body ?? ""));
+    if (m) return { critical: Number.parseInt(m[1]!, 10), high: Number.parseInt(m[2]!, 10), medium: Number.parseInt(m[3]!, 10), low: Number.parseInt(m[4]!, 10) };
+  }
+  return undefined;
+}
+
+export type CommitState = "pending" | "success" | "failure" | "error";
+export interface CommitStatus { state: CommitState; context: string; description: string; targetUrl?: string }
+
+export const PENDING_STATUS: CommitStatus = { state: "pending", context: REVIEW_STATUS_CONTEXT, description: "The Foundry review is running" };
+export const ERROR_STATUS: CommitStatus = { state: "error", context: REVIEW_STATUS_CONTEXT, description: "The Foundry review did not finish: start it again or push a new commit" };
+
+/** The final status: failure when a finding of `failAt` or worse is confirmed. The text comes only from counts and the severity. */
+export function outcomeStatus(c: SeverityCounts, failAt: Severity, url?: string): CommitStatus {
+  let n = 0;
+  let lower = 0;
+  for (const s of Object.keys(RANK) as Severity[]) {
+    if (RANK[s] <= RANK[failAt]) n += c[s];
+    else lower += c[s];
+  }
+  const description = (n > 0
+    ? `${n} open finding${n === 1 ? "" : "s"} of severity ${failAt} or worse`
+    : `No open findings of severity ${failAt} or worse${lower > 0 ? `; ${lower} lower` : ""}`).slice(0, 140);
+  const status: CommitStatus = { state: n > 0 ? "failure" : "success", context: REVIEW_STATUS_CONTEXT, description };
+  if (url && /^https:\/\/\S+$/.test(url)) status.targetUrl = url;
+  return status;
 }
 
 export interface LineComment { path: string; line: number; side: "RIGHT"; body: string }
@@ -152,7 +222,7 @@ export function planReview(i: PlanInput): PlannedReview {
       }
     }
   }
-  const tail = `\n\n${reviewMarker(i.runId, i.head)}`;
+  const tail = `\n\n${countsMarker(confirmedCounts(i.findings, i.answer))}\n${reviewMarker(i.runId, i.head)}`;
   let body = lines.join("\n");
   if (body.length > MAX_BODY - tail.length) body = `${body.slice(0, MAX_BODY - tail.length - 100)}\n\n(The rest of the findings was cut: the review is too long.)`;
   return { commitId: i.head, body: body + tail, comments, event: "COMMENT" };

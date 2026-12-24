@@ -55,13 +55,15 @@ const rules: Record<string, TierRule> = {
   release_build: t3("builds release files"),
   reference_repos: t3("gives the agent access to other repositories"),
   reference_private_ok: t3("gives the agent access to private repositories"),
+  connectors: t3("gives the agent access to company systems"),
   enabled: t2("turns the watcher on or off"),
   label: t2("which issues the watcher picks"),
   every: t2("how often the watcher checks"),
   priority_labels: t2("the order of the work"),
   task: t2("the task text of a schedule watcher"),
   branch: t2("the branch of a schedule watcher"),
-  exclude_labels: t2("which issues are skipped"),
+  exclude_labels: t2("which issues or pull requests are skipped"),
+  max_reviews_per_day: t2("how many pull requests a pr-review watcher reviews a day (a spending limit)"),
   status_labels: t2("the labels the watcher sets"),
   wait_for_dependencies: t2("whether a story waits for its dependencies"),
   dependency_done_labels: t2("when a dependency counts as done"),
@@ -88,11 +90,12 @@ const tier1Vars: Record<string, [string, (v: unknown) => boolean]> = {
 for (const [name, [why, safe]] of Object.entries(tier1Vars)) rules[`vars.${name}`] = t1(why, safe);
 
 for (const name of [
-  "test_cmd", "quick_test_cmd", "static_check_cmd", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
+  "test_cmd", "quick_test_cmd", "static_check_cmd", "scan_cmds", "merge_gate_cmds", "build_cmd", "slow_test_cmd", "rehearsal_cmd",
 ]) rules[`vars.${name}`] = t3(COMMAND);
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
-for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate"]) rules[`vars.${name}`] = t3(GATE);
+for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate", "merge_gate_level"]) rules[`vars.${name}`] = t3(GATE);
 for (const name of ["develop_branch", "main_branch", "ref", "hotfix_labels", "hotfix_prefix"]) rules[`vars.${name}`] = t3(MERGE);
+rules["vars.review_status"] = t3("a check that can block the merge of pull requests");
 rules["vars.release_pr_sign_in"] = t3("names a stored token that opens the release pull request");
 rules["vars.forbidden_paths"] = t3("a protection: which paths the agent may not change");
 rules["vars.quarantine_protected"] = t3("a protection: which tests may not be quarantined");
@@ -102,7 +105,7 @@ for (const name of [
   "close_when_merged", "revise_above_risk", "review_twice_above_risk", "reuse_test_results", "github_tests", "flow_check", "agent_quick_tests",
   "merge_batch_size", "test_sizes", "test_activity", "test_size_rules", "test_lanes", "quarantine_max", "test_rules",
   "propose_testing_doc", "branch_prefix", "timezone", "deps_labels", "deps_majors_go", "deps_ignore", "code_label", "ready_label",
-  "sonar_fix", "sonar_fix_size", "sonar_learn_size", "focus", "max_stories", "labels", "summary_issue",
+  "sonar_fix", "sonar_fix_size", "sonar_learn_size", "security_learn_stories", "focus", "max_stories", "labels", "summary_issue",
 ]) rules[`vars.${name}`] = t2(RUNS);
 
 export const SETTING_TIERS: Readonly<Record<string, TierRule>> = Object.freeze(rules);

@@ -9,6 +9,9 @@ import { loadRun, loadRunAsync, rewriteRunMark, runDirOf, runFile, type RunBrief
 export const WORKSPACE_KEEP_DAYS = 3;
 /** While the disk of the data folder is nearly full, an ended run keeps its workspace at most this many days. */
 export const LOW_DISK_KEEP_DAYS = 1;
+/** A run waiting for an answer to a reliability question keeps its workspace at least this many days, also while the disk is nearly full. */
+export const QUESTION_KEEP_DAYS = 14;
+const WAITS_FOR_ANSWER = "waits for an answer to a reliability question";
 /** A workspace is renamed to this folder of its run first and then deleted, so `workspace/` is never half deleted. */
 export const WORKSPACE_REMOVING_DIR = "workspace.removing";
 const GIT_TIMEOUT_MS = 30_000;
@@ -121,6 +124,20 @@ export function keepDays(configured: number, diskLow: boolean): number {
   return configured > 0 && diskLow ? Math.min(configured, LOW_DISK_KEEP_DAYS) : configured;
 }
 
+/** The days a run that waits for an answer to a reliability question keeps its workspace: at least `QUESTION_KEEP_DAYS`. */
+export function questionKeepDays(configured: number): number {
+  return Math.max(configured, QUESTION_KEEP_DAYS);
+}
+
+/**
+ * True for a run stopped at `reliability_question` (a sub-flow prefix is allowed) that the owner has not answered: an
+ * answer resumes the run and changes its status. Mirrors `stoppedStep` and `QUESTION_STEPS` in src/next-step.ts, which
+ * the engine does not import.
+ */
+export function waitsForReliabilityAnswer(s: Pick<RunSummary, "status" | "reason">): boolean {
+  return s.status === "stopped" && /stopped at step "(?:[\w-]+\/)*reliability_question"/.test(s.reason ?? "");
+}
+
 function readDiskLow(o: WorkspaceCleanupOptions): boolean {
   try {
     return o.diskLow?.() ?? false;
@@ -172,7 +189,7 @@ type Moved = { trash: string } | { why: string };
  * waiting in between: a resume sees the workspace either whole or gone, and a held lock keeps the workspace. The lock
  * stays held while git prunes the worktree (the server goes on meanwhile) and until the record is updated.
  */
-async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cutoff: number): Promise<Moved> {
+async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief, cutoff: number, questionCutoff: number): Promise<Moved> {
   let driver: RunDriver;
   try {
     driver = takeRunDriver(runDir, 0);
@@ -186,7 +203,9 @@ async function moveAside(o: WorkspaceCleanupOptions, runDir: string, b: RunBrief
     const s = loadRun(o.runsDir, b.dirName);
     if (!s || !ENDED.has(s.status)) return { why: "not ended" };
     // a time that cannot be read is NaN, which is never old enough
-    if (!(endedAt(runDir, s) <= cutoff)) return { why: "ended again since it was listed" };
+    const ended = endedAt(runDir, s);
+    if (!(ended <= cutoff)) return { why: "ended again since it was listed" };
+    if (waitsForReliabilityAnswer(s) && !(ended <= questionCutoff)) return { why: WAITS_FOR_ANSWER };
     const ws = ownWorkspace(runDir);
     // The run works in its own folder only: a run in place, or a workdir somewhere else, is somebody's own folder.
     if (!ws || !s.workdir || resolve(s.workdir) !== resolve(ws)) return { why: "the workspace is not the run's own folder" };
@@ -252,7 +271,8 @@ export async function removeLeftoverWorkspaces(o: WorkspaceCleanupOptions, only?
  * Removes the `workspace/` folder of runs that ended more than `days` days ago (at most `LOW_DISK_KEEP_DAYS` while the
  * disk is nearly full). The record, logs and evidence stay, and run.json says when the workspace was removed. Runs past
  * the configured days go first; then, while the disk stays low, the younger ones, oldest first. Never touched: a run
- * that is running, queued, waiting, driven by a process or holds a code area; a run whose workspace is not its own
+ * that waits for an answer to a reliability question is kept `QUESTION_KEEP_DAYS` days (or `days` if longer), also while
+ * the disk is nearly full. Never touched: a run that is running, queued, waiting, driven by a process or holds a code area; a run whose workspace is not its own
  * `workspace/` folder (a run in place works in the folder of a project, or of a local project). Never throws; a run that
  * cannot be handled is skipped.
  */
@@ -264,6 +284,8 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
   const now = (o.now ?? Date.now)();
   const cutoff = now - days * DAY_MS;
   const dueCutoff = now - configured * DAY_MS;
+  // A run that waits for an answer to a reliability question: disk state is ignored, so the low-disk rule never applies.
+  const questionCutoff = now - questionKeepDays(configured) * DAY_MS;
   const briefEnd = (b: RunBrief): number => Date.parse(b.finishedAt ?? b.updatedAt);
   let list: RunBrief[];
   try {
@@ -315,8 +337,12 @@ export async function cleanWorkspaces(o: WorkspaceCleanupOptions): Promise<Works
         keep("the workspace is not the run's own folder");
         continue;
       }
+      if (waitsForReliabilityAnswer(s) && !(endedAt(runDir, s) <= questionCutoff)) {
+        keep(WAITS_FOR_ANSWER);
+        continue;
+      }
       if (o.isBusy(b.runId) || o.isBusy(b.dirName)) continue; // a resume was queued while we read
-      const moved = await moveAside(o, runDir, b, isEarly ? cutoff : dueCutoff);
+      const moved = await moveAside(o, runDir, b, isEarly ? cutoff : dueCutoff, questionCutoff);
       if ("why" in moved) {
         keep(moved.why);
         continue;

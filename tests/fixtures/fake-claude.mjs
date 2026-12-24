@@ -23,9 +23,11 @@
 // FAKE_UNDERSTAND replaces only the answer of "understand", FAKE_SIMPLE_ROUND only the answer of a round with "The words: simple"; both win over FAKE_ROUND.
 // For "What is asked of you now: impact" it answers a small draft: the README area, and (as `found`) an overlap with the first issue of issues.md.
 // "NO_RESULT" does the WRITE/RUN work, then ends with exit code 1 and no result event; FAKE_RESOLVE_NO_RESULT=clean|markers does that for the conflict resolver.
+// "NO_RESULT_ONCE <path>" ends with no result the first time (creates <path>), and answers normally when <path> exists.
 // "RUN <command>" runs the command (at most 10 s) when an --allowedTools rule allows it (Bash(<p>) or Bash(<p> *)) and no --disallowedTools rule matches, else adds a Bash permission denial.
 // "REQUEST <json>" appends the line to $FACTORY_REPO_REQUESTS (a repository request for the broker; nothing when the variable is unset).
 // The fix round of the reliability review (a prompt with "A reliability review of your change found the problems below"): adds a line to reliability-fix.txt; FAKE_RELIABILITY_FIX_CAPTURE (a file path) gets its prompt.
+// The fix of a failing test step ("The tests fail. Fix the code") writes feature.txt; FAKE_FIX_NOOP=1 does nothing, FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text.
 // Probes for the OS sandbox tests: "READ <path>", "CHILD READ <path>", "CHILD WRITE <path> <text>" (see the lines above).
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -113,6 +115,7 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
 if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
@@ -165,6 +168,26 @@ for (const line of prompt.split("\n")) {
   if (s) result = s[1];
   if (line === "SHOWPROMPT") result = `args=${args.join(" ")}`; // the PROMPT<<…>> part is appended below
   if (line === "SHOWGH") result = `gh_token=${ghSeen}`;
+  // "MCP_CALL <server> <tool>": POSTs a JSON-RPC tools/call to the url the --mcp-config file gives <server>, and shows `mcp=<status> <body>`.
+  // "MCP_DUMP <path>": writes the arguments and the whole environment to <path> (JSON), to prove what the agent was given.
+  const mcpCall = line.match(/^MCP_CALL (\S+) (\S+)$/);
+  if (mcpCall) {
+    const file = args[args.indexOf("--mcp-config") + 1];
+    const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
+    const mcpId = `mcp-${mcpCalls++}`;
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
+    const answer = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
+    });
+    const mcpText = await answer.text();
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });
+    shown.push(`mcp=${answer.status} ${mcpText}`);
+  }
+  const mcpDump = line.match(/^MCP_DUMP (.+)$/);
+  if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
   // "READ <path>" lists a folder or reads a file and answers "read ok <path> <count>" (never the content); an error is not caught.
   // "CHILD READ <path>" and "CHILD WRITE <path> <text>" do the same in a child `node -e` process; a failing child fails this fake with its stderr.
   const rd = noTools ? null : line.match(/^READ (.*)$/);
@@ -285,6 +308,30 @@ if (prompt.startsWith("Investigate one finding of the Foundry's monitor")) {
       result: fail ? "API Error: 500 internal error" : process.env.FAKE_INVESTIGATE ?? '{"verdict":"bug","title":"The timer of the watcher check is never cleared","cause":"The timer of the check is not cleared.","facts":[{"kind":"observed","text":"The server log shows the check running twice."},{"kind":"unknown","text":"Whether a restart clears it."}],"where":["src/queue/watcher.ts"],"out_of_scope":["The scheduler."],"reproduce":["Start a watcher and wait."],"criteria":["The timer is cleared when the watcher stops."],"verify":"npm test -- tests/watcher-move.test.ts","unknowns":["Whether other watchers are affected."]}',
       session_id: "s",
       total_cost_usd: Number(process.env.FAKE_INVESTIGATE_COST ?? 0.02),
+      num_turns: 1,
+    });
+  }
+  await new Promise((resolve) => process.stdout.write("", resolve));
+  process.exit(fail ? 1 : 0);
+}
+// The investigation of a product fault ("Investigate one fault of a product"): FAKE_FAULT_INVESTIGATE replaces the JSON answer (default: a bug at the first
+// commit of commits.txt), FAKE_FAULT_INVESTIGATE_COST the cost, FAKE_FAULT_INVESTIGATE_FAIL=error|noresult makes it fail. FAKE_FAULT_INVESTIGATE_CAPTURE
+// (a file path) gets one JSON line per call: the arguments, the working folder, its files and the whole environment.
+if (prompt.startsWith("Investigate one fault of a product")) {
+  const capture = process.env.FAKE_FAULT_INVESTIGATE_CAPTURE;
+  const files = Object.fromEntries(readdirSync(".").sort().map((n) => [n, readFileSync(n, "utf8")]));
+  if (capture) appendFileSync(capture, `${JSON.stringify({ args, cwd: process.cwd(), files, env: process.env })}\n`);
+  const fail = process.env.FAKE_FAULT_INVESTIGATE_FAIL;
+  if (fail !== "noresult") {
+    const first = (files["commits.txt"] ?? "").split("\n")[0]?.split(" ")[0] ?? "";
+    const bug = { verdict: "bug", commit: first, cause: "The parser drops the last line.", evidence: [{ kind: "observed", text: "The fault names the parser." }], files: ["src/app.js"] };
+    emit({
+      type: "result",
+      subtype: "success",
+      is_error: Boolean(fail),
+      result: fail ? "API Error: 500 internal error" : process.env.FAKE_FAULT_INVESTIGATE ?? JSON.stringify(bug),
+      session_id: "s",
+      total_cost_usd: Number(process.env.FAKE_FAULT_INVESTIGATE_COST ?? 0.02),
       num_turns: 1,
     });
   }
@@ -554,7 +601,9 @@ else if (prompt.includes("CI failed on this branch")) {
   if (!process.env.FAKE_FIX_NOOP) appendFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("The tests fail. Fix the code")) {
-  if (!process.env.FAKE_FIX_NOOP) writeFileSync("feature.txt", "fixed\n");
+  // FAKE_FIX_NEEDS (text): the fix is written only when the prompt holds that text (a scanner finding the coder was given).
+  const needs = process.env.FAKE_FIX_NEEDS;
+  if (!process.env.FAKE_FIX_NOOP && (!needs || prompt.includes(needs))) writeFileSync("feature.txt", "fixed\n");
   canned = "fixed feature.txt";
 } else if (prompt.includes("A reviewer (Codex) looked at your changes")) {
   writeFileSync("review-fix.txt", "addressed\n");
@@ -598,7 +647,14 @@ if (canned && prompt.includes('SKILL_REQUEST: {"version":1') && /PLAN_STATUS: RE
 const resumed = args[args.indexOf("--resume") + 1];
 const isError = prompt.includes("ERROR");
 // NO_RESULT: the work is done, then the CLI ends with an exit code and no result event.
-if (prompt.includes("NO_RESULT")) noResult = true;
+// NO_RESULT_ONCE <path>: ends with no result when <path> does not exist yet (and creates it), else answers normally.
+const once = /\bNO_RESULT_ONCE (\S+)/.exec(prompt);
+if (once) {
+  if (!existsSync(once[1])) {
+    writeFileSync(once[1], "x");
+    noResult = true;
+  }
+} else if (/\bNO_RESULT\b/.test(prompt)) noResult = true;
 if (noResult) {
   process.stderr.write("fake claude: ended without a result\n");
   process.exitCode = 1;

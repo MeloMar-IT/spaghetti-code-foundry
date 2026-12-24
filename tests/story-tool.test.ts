@@ -159,6 +159,88 @@ describe("tools/story ci-last", () => {
   });
 });
 
+describe("tools/story CI runs and permission", () => {
+  const failed = (runs: string, args = ["ci-failed-run", "--branch", "feat"]) => run(args, { env: { FAKE_GH_CI_RUNS: runs } });
+
+  it("ci-failed-run prints the id of the first run, or nothing", () => {
+    const r = failed('{"workflow_runs":[{"id":4242}]}');
+    expect([r.status, r.stdout]).toEqual([0, "4242\n"]);
+    const none = failed('{"workflow_runs":[]}');
+    expect([none.status, none.stdout]).toEqual([0, ""]);
+    expect(run(["ci-failed-run", "--branch", "feat"]).stdout).toBe("123\n");
+  });
+
+  it("ci-failed-run refuses an answer that is not a runs list, with no output", () => {
+    const r = failed("not json");
+    expect([r.status, r.stdout]).toEqual([1, ""]);
+    expect(r.stderr).toBe("story: the CI answer could not be read\n");
+  });
+
+  it("ci-failed-run fails when gh fails, and needs a good --branch before any call", () => {
+    const bad = run(["ci-failed-run", "--branch", "feat"], { env: { FAKE_GH_FAIL_API: "ci" } });
+    expect([bad.status, bad.stdout]).toEqual([1, ""]);
+    for (const args of [["ci-failed-run"], ["ci-failed-run", "--branch", "-x"], ["ci-failed-run", "--branch", ""]]) {
+      expect(run(args).status).toBe(1);
+    }
+    expect(ghLog()).toContain("status=failure");
+    expect(ghLog().match(/gh /g)).toHaveLength(1);
+  });
+
+  it("ci-run and ci-failed-log pass gh's text and exit status through", () => {
+    const summary = "workflow: CI\ncommit: abc\nbranch: feat\nurl: https://example.invalid/r/31";
+    expect(run(["ci-run", "31"], { env: { FAKE_GH_RUN_SUMMARY: summary } }).stdout).toBe(`${summary}\n`);
+    const text = "line 1\nline 2\nline 3";
+    expect(run(["ci-failed-log", "31"], { env: { FAKE_GH_FAILED_LOG: text } }).stdout).toBe(`${text}\n`);
+    const bad = run(["ci-failed-log", "31"], { env: { FAKE_GH_FAIL: "run view" } });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain("boom");
+  });
+
+  it.each([["0"], ["abc"], ["1".repeat(16)], [undefined]])("refuses the run number %s before any gh call", (n) => {
+    for (const sub of ["ci-run", "ci-failed-log"]) {
+      const r = run(n === undefined ? [sub] : [sub, n]);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("give the CI run number");
+    }
+    expect(ghLog()).toBe("");
+  });
+
+  it("refuses a run number that looks like a flag with the usage text", () => {
+    const r = run(["ci-run", "-1"]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("usage: story");
+    expect(ghLog()).toBe("");
+  });
+
+  it("refuses every ci command for a local project before any gh call", () => {
+    for (const args of [["ci-failed-run", "--branch", "feat"], ["ci-run", "31"], ["ci-failed-log", "31"], ["ci-last", "--branch", "feat"]]) {
+      const r = run(args, { env: { FACTORY_VAR_GITHUB_REPO: "local:app-0123abcd" } });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("CI is not available for a local project");
+    }
+    expect(ghLog()).toBe("");
+  });
+
+  it("permission prints the permission of a login, and fails when the lookup fails", () => {
+    expect(run(["permission", "alice"]).stdout).toBe("write\n");
+    expect(run(["permission", "alice"], { env: { FAKE_GH_READONLY: "alice" } }).stdout).toBe("read\n");
+    const bad = run(["permission", "alice"], { env: { FAKE_GH_PERMISSION: "fail" } });
+    expect(bad.status).toBe(1);
+    expect(bad.stderr).toContain("502");
+  });
+
+  it("permission refuses a bad login before any gh call", () => {
+    for (const l of ["a/b", "a b", "a".repeat(40), "a$(x)"]) {
+      const r = run(["permission", l]);
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("give a login");
+    }
+    expect(run(["permission", "-x"]).stderr).toContain("usage: story");
+    expect(run(["permission"]).stderr).toContain("give a login");
+    expect(ghLog()).toBe("");
+  });
+});
+
 describe("tools/story environment", () => {
   it("an empty FACTORY_GH_BIN means gh on the PATH", () => {
     const bin = join(tmp, "bin");

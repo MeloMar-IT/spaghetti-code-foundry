@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DECIDED_HEADING } from "../src/next-step.js";
 import { FakeElement, installFakeDom } from "./helpers/fake-dom.js";
 
@@ -558,6 +558,125 @@ describe("createLog restore in a tab set", () => {
     const t = mod.createTabs([{ id: "a", label: "A", build: () => el() }, { id: "log", label: "Logs", build: () => log.el, onShow: () => log.restore() }], { initial: "a" });
     t.show("log");
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("deployedModel", () => {
+  const item = (name: string, deployed: boolean | null | string, reason = "r") => ({ name, deployed, reason });
+  it("groups the lines: deployed, not yet, and one unknown line each", () => {
+    const m = mod.deployedModel({ commit: "a".repeat(40), environments: [item("staging", true), item("prod", false), item("qa", null, "no sign-in"), item("dev", true), item("eu", null, "late")] });
+    expect(m.lines).toEqual([
+      { tone: "ok", text: "Deployed to staging, dev" },
+      { tone: "sem-neutral", text: "Not deployed yet: prod" },
+      { tone: "muted", text: "Unknown for qa: no sign-in" },
+      { tone: "muted", text: "Unknown for eu: late" },
+    ]);
+  });
+  it("is hidden without a commit, without environments or for a bad shape; a bad item is skipped", () => {
+    for (const v of [undefined, {}, { commit: null, environments: [item("a", true)] }, { commit: "a", environments: [] }, { commit: "a", environments: [{ name: 1, deployed: true, reason: "" }] }]) {
+      expect(mod.deployedModel(v).show).toBe(false);
+    }
+    expect(mod.deployedModel({ commit: "a", environments: [item("a", true), item("b", "yes")] }).lines).toHaveLength(1);
+  });
+});
+
+describe("deployedSection", () => {
+  const built = async (load: () => Promise<unknown>) => {
+    const section = mod.deployedSection({ load });
+    const node = section.build();
+    await flush();
+    return { section, node };
+  };
+  it("shows a hotfix run as deployed to prod, with the title", async () => {
+    const { node } = await built(async () => ({ commit: "a".repeat(40), environments: [{ name: "prod", deployed: true, reason: "r" }] }));
+    expect(node.hidden).toBe(false);
+    expect(node.all("h3")[0].textContent).toBe("Environments");
+    expect(node.textContent).toContain("Deployed to prod");
+  });
+  it("shows Unknown for an environment it could not tell", async () => {
+    const { node } = await built(async () => ({ commit: "a".repeat(40), environments: [{ name: "qa", deployed: null, reason: "the check failed" }] }));
+    expect(node.textContent).toContain("Unknown for qa: the check failed");
+  });
+  it("shows the error with a Retry on a load error, and Retry loads again", async () => {
+    let fail = true;
+    const load = vi.fn(async () => {
+      if (fail) throw new Error("GitHub is down");
+      return { commit: "a".repeat(40), environments: [{ name: "prod", deployed: true, reason: "r" }] };
+    });
+    const { node } = await built(load);
+    expect(node.hidden).toBe(false);
+    expect(node.textContent).toContain("Could not load the environments.");
+    const retry = node.all("button").find((b: any) => b.textContent === "Retry");
+    expect(retry).toBeDefined();
+    fail = false;
+    retry.click();
+    await flush();
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(node.hidden).toBe(false);
+    expect(node.textContent).toContain("Deployed to prod");
+    expect(node.textContent).not.toContain("Could not load the environments.");
+  });
+  it("stays hidden for a run without a commit", async () => {
+    expect((await built(async () => ({ commit: null, environments: [{ name: "a", deployed: null, reason: "r" }] }))).node.hidden).toBe(true);
+  });
+  describe("refresh of an open page", () => {
+    const view = (deployed: boolean, readAt: string) => ({ commit: "a".repeat(40), readAt, environments: [{ name: "prod", deployed, reason: "r" }] });
+    const REFRESH = 1000;
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+    it("shows a rollback after the run finished, and when the answer was read", async () => {
+      const answers = [view(true, "2026-01-01T10:00:00Z"), view(false, "2026-01-01T10:05:00Z")];
+      const load = vi.fn(async () => answers[Math.min(load.mock.calls.length - 1, 1)]);
+      const section = mod.deployedSection({ load, refreshMs: REFRESH });
+      const node = section.build();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(node.textContent).toContain("Deployed to prod");
+      expect(node.textContent).toContain("Read from GitHub");
+      await vi.advanceTimersByTimeAsync(REFRESH);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(node.textContent).toContain("Not deployed yet: prod");
+      expect(node.textContent).not.toContain("Deployed to prod");
+    });
+    it("does not read while the tab is hidden, and stops when the section left the page", async () => {
+      const load = vi.fn(async () => view(true, "2026-01-01T10:00:00Z"));
+      const node = mod.deployedSection({ load, refreshMs: REFRESH }).build();
+      await vi.advanceTimersByTimeAsync(0);
+      vi.stubGlobal("document", { ...document, visibilityState: "hidden" });
+      await vi.advanceTimersByTimeAsync(REFRESH * 3);
+      expect(load).toHaveBeenCalledTimes(1);
+      vi.stubGlobal("document", { ...document, visibilityState: "visible" });
+      await vi.advanceTimersByTimeAsync(REFRESH);
+      expect(load).toHaveBeenCalledTimes(2);
+      node.isConnected = false;
+      await vi.advanceTimersByTimeAsync(REFRESH * 3);
+      expect(load).toHaveBeenCalledTimes(2);
+    });
+  });
+  it("reloads when the run finishes, and not on other updates", async () => {
+    const load = vi.fn(async () => ({ commit: null, environments: [] }));
+    const { section } = await built(load);
+    section.update({ status: "running" }, { status: "running" });
+    await flush();
+    expect(load).toHaveBeenCalledTimes(1);
+    section.update({ finishedAt: "t" }, {});
+    await flush();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("evidencePanel: deployed", () => {
+  it("places the section after the tests and gives it every update", () => {
+    const testsNode = el();
+    const deployedNode = el("section");
+    const tests = { build: () => testsNode, update: vi.fn() };
+    const deployed = { build: () => deployedNode, update: vi.fn() };
+    const p = mod.evidencePanel({ tests, deployed });
+    const kids = p.build().children;
+    expect(kids.indexOf(deployedNode)).toBe(kids.indexOf(testsNode) + 1);
+    const s = { history: [] };
+    p.update(s);
+    expect(deployed.update).toHaveBeenCalledWith(s, undefined);
   });
 });
 

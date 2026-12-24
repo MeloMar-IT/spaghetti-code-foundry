@@ -35,7 +35,7 @@ const NAMES = TELEMETRY_EVENT_NAMES as [string, ...string[]];
 
 export const TELEMETRY_OUTCOMES = ["ok", "failed", "denied", "cancelled", "stopped"] as const;
 export const TELEMETRY_CAUSES = ["outage", "limit", "approval", "tool", "policy"] as const;
-export const WATCHER_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor"] as const;
+export const WATCHER_SOURCES = ["issues", "pr-feedback", "ci-failures", "schedule", "monitor", "pr-review"] as const;
 // Fails the build when a watcher gets a source this list does not have.
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 const watcherSourcesMatchTheConfig: Same<(typeof WATCHER_SOURCES)[number], WatcherConfig["source"]> = true;
@@ -223,6 +223,9 @@ function parts(body: EvidenceEventBody): { kind: TelemetryKind; name: string; fi
       return { kind: "run", name: type, fields: { outcome: body.outcome === "written" ? "ok" : "failed" } };
     case "governance.decided":
       return { kind: "run", name: type, fields: { outcome: body.outcome === "allowed" ? "ok" : "denied" } };
+    // No telemetry: Claude's `onTool` already sends a live `tool.called` for every tool, and an answer's size or hash is not a telemetry field.
+    case "connector.called":
+      return { kind: "run", name: "", fields: {} };
     default: {
       const never: never = body;
       void never;

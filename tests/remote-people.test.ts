@@ -34,7 +34,7 @@ describe("accounts and administration", () => {
     // every call that blocks, deletes, resets, transfers or changes a role asks first
     const asks = PEOPLE.filter((c) => c.confirm).map((c) => `${c.area} ${c.action}`).sort();
     expect(cmd("admin", "ai-account-add").prompts).toEqual([{ field: "secret", label: "Secret", hidden: true }]);
-    expect(asks).toEqual(["admin ai-account-remove", "admin repo-ready", "admin repo-settings", "admin repo-transfer", "admin settings-undo", "admin watcher-remove", "secrets remove", "service-accounts revoke", "service-accounts rotate", "service-accounts set", "users add", "users block", "users remove", "users reset", "users role", "users set-app-repos"]);
+    expect(asks).toEqual(["admin ai-account-remove", "admin repo-ready", "admin repo-settings", "admin repo-transfer", "admin settings-undo", "admin watcher-remove", "roles remove", "roles set", "secrets remove", "service-accounts revoke", "service-accounts rotate", "service-accounts set", "users add", "users block", "users grants", "users remove", "users reset", "users role", "users set-app-repos"]);
   });
 
   it("adds an account and hands its set-password token over once", async () => {

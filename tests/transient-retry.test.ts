@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { liveLogFile, runFile } from "../src/engine/state.js";
-import { noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine, transientWaits } from "../src/engine/transient-retry.js";
+import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryAction, shellRetryLine, stepRetryAction, transientWaits } from "../src/engine/transient-retry.js";
 import { parseFlow } from "../src/flow/load.js";
 
 let saved: string | undefined;
@@ -126,6 +126,51 @@ describe("a test run that did not start", () => {
     expect(shellRetryLine("x", "exit code 75", own, a)).toBe(
       "    ↻ x: the tests did not start (test-slot could not record the test run) — trying again in 60s (retry 1 of 2)",
     );
+  });
+});
+
+describe("a run that failed in a row (#1871): the default retry", () => {
+  let savedAgent: string | undefined;
+  beforeEach(() => {
+    savedAgent = process.env.FACTORY_AGENT_FAILURE_RETRIES;
+    delete process.env.FACTORY_AGENT_FAILURE_RETRIES;
+    delete process.env.FACTORY_SHELL_FAILURE_RETRIES;
+    delete process.env.FACTORY_TRANSIENT_RETRY_MS;
+  });
+  afterEach(() => {
+    if (savedAgent === undefined) delete process.env.FACTORY_AGENT_FAILURE_RETRIES;
+    else process.env.FACTORY_AGENT_FAILURE_RETRIES = savedAgent;
+  });
+
+  const shell = { stepType: "shell" as const, ownFailurePath: false, error: "exit code 1", output: "boom", accessFailed: false, ranAndFailed: true };
+  const agent = { stepType: "claude" as const, ownFailurePath: false, error: "claude result: error_during_execution", output: "", accessFailed: false, ranAndFailed: true };
+  const decide = (base: typeof shell | typeof agent, tries: number, ownFailurePath = false) =>
+    stepRetryAction({ ...base, ownFailurePath, tries, failureRetries: shellFailureRetries(), agentRetries: agentFailureRetries() });
+
+  it("retries a plain shell failure with the default limit, logs each try, and stops at the limit", () => {
+    expect(shellFailureRetries()).toBe(2);
+    const first = decide(shell, 0);
+    const second = decide(shell, 1);
+    expect(first).toEqual({ attempt: 1, of: 2, waitMs: 60000, cause: "failure" });
+    expect(second).toEqual({ attempt: 2, of: 2, waitMs: 180000, cause: "failure" });
+    expect(decide(shell, 2)).toBeUndefined();
+    expect(first && shellRetryLine("x", shell.error, shell.output, first)).toBe("    ↻ x: exit code 1 — trying again in 60s (retry 1 of 2)");
+    expect(second && shellRetryLine("x", shell.error, shell.output, second)).toBe("    ↻ x: exit code 1 — trying again in 180s (retry 2 of 2)");
+    expect(noRetryLeft({ ...shell, tries: 2 })).toBe(true);
+    expect(noRetryLeftLine("x", 2)).toBe("    ! x: still failing after 3 tries — no retry left");
+  });
+
+  it("retries a crashed top-level agent step with the default limit, and stops at the limit", () => {
+    expect(agentFailureRetries()).toBe(2);
+    expect(decide(agent, 0)).toMatchObject({ attempt: 1, of: 2, cause: "agent" });
+    expect(decide(agent, 1)).toMatchObject({ attempt: 2, of: 2, cause: "agent" });
+    expect(decide(agent, 2)).toBeUndefined();
+    expect(noRetryLeft({ ...agent, tries: 2 })).toBe(true);
+  });
+
+  it("does not retry a plain failure that has its own failure path", () => {
+    expect(decide(shell, 0, true)).toBeUndefined();
+    expect(noRetryLeft({ ...shell, ownFailurePath: true, tries: 0 })).toBe(false);
   });
 });
 

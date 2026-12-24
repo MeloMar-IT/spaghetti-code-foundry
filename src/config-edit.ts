@@ -208,6 +208,27 @@ export function setYamlKey(text: string, path: string[], value: unknown): string
   return doc.toString({ lineWidth: 0 });
 }
 
+/**
+ * The text with `value` added at the end of the list at `path` (keys from the top). A missing or empty key gets a new list.
+ * Comments and the other entries stay. Throws when the text is not YAML, or the key holds something else than a list.
+ * The messages never quote the file.
+ */
+export function appendYamlListItem(text: string, path: string[], value: unknown): string {
+  const doc = parseDocument(text);
+  if (doc.errors.length) throw new Error("config.yaml cannot be read; fix the file by hand");
+  if (!isMap(doc.contents)) doc.contents = doc.createNode({}) as never;
+  const at = doc.getIn(path, true);
+  const item = doc.createNode(clean(value));
+  if (isSeq(at)) {
+    at.items.push(item);
+  } else if (at === undefined || at === null || (isScalar(at) && at.value === null)) {
+    doc.setIn(path, doc.createNode([clean(value)]));
+  } else {
+    throw new Error(`config.yaml: ${path.join(".")} is not a list`);
+  }
+  return doc.toString({ lineWidth: 0 });
+}
+
 const joinText =(...parts: (string | null | undefined)[]) => parts.filter((p): p is string => !!p).join("\n") || null;
 const keyComment = (p: Pair) => (isNode(p.key) ? (p.key as Node).commentBefore : undefined);
 

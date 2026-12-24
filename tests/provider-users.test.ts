@@ -150,3 +150,72 @@ describe("local admins", () => {
     }
   });
 });
+
+describe("access from groups (#1705)", () => {
+  const WS_GRANT = { role: "user", workspace: "team-a" } as const;
+  const HAND = { role: "reader", workspace: "team-b" } as const;
+  type Groups = NonNullable<ProviderIdentity["groups"]>;
+  const groups = (grants: Groups["grants"], workspaces: string[]): Groups => ({ grants, workspaces });
+  const auditLines = () =>
+    readFileSync(join(home, "audit.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as { action: string; by: string; detail?: string });
+
+  it("writes the group grants and groupAccess on sign-in, and a grant-change line without a group name", () => {
+    const i = who({ role: "user", groups: groups([WS_GRANT], ["team-a"]) });
+    const r = started(i);
+    expect(r.user.grants).toEqual([WS_GRANT]);
+    expect(r.user.groupAccess).toEqual({ workspaces: ["team-a"] });
+    const line = auditLines().find((e) => e.action === "grant-change");
+    expect(line).toMatchObject({ by: i.id, detail: "from groups: user@workspace:team-a" });
+  });
+
+  it("moves the hand-set grants aside, and gives them back when the groups stop deciding", () => {
+    const i = who({ role: "user" });
+    started(i);
+    const file = JSON.parse(readFileSync(usersPath(), "utf8"));
+    file.users[0].grants = [HAND];
+    writeFileSync(usersPath(), JSON.stringify(file));
+
+    const grouped = started({ ...i, groups: groups([WS_GRANT], ["team-a"]) });
+    expect(grouped.user.grants).toEqual([WS_GRANT]);
+    expect(grouped.user.handGrants).toEqual([HAND]);
+
+    expect(refreshProviderSession(sessionId(grouped.token), i).kind).toBe("ok");
+    const rec = getUser(i.id)!;
+    expect(rec.grants).toEqual([HAND]);
+    expect(rec.groupAccess).toBeUndefined();
+    expect(rec.handGrants).toBeUndefined();
+  });
+
+  it("removes a grant when its group is gone, and writes nothing for the same groups", () => {
+    const i = who({ role: "user", groups: groups([WS_GRANT, { role: "reader", workspace: "team-b" }], ["team-a", "team-b"]) });
+    const r = started(i);
+    const key = sessionId(r.token);
+    const before = readFileSync(usersPath());
+    const mtime = statSync(usersPath()).mtimeMs;
+    expect(refreshProviderSession(key, i).kind).toBe("ok");
+    expect(readFileSync(usersPath()).equals(before)).toBe(true);
+    expect(statSync(usersPath()).mtimeMs).toBe(mtime);
+
+    expect(refreshProviderSession(key, { ...i, groups: groups([WS_GRANT], ["team-a"]) }).kind).toBe("ok");
+    expect(getUser(i.id)).toMatchObject({ grants: [WS_GRANT], groupAccess: { workspaces: ["team-a"] } });
+    expect(auditLines().filter((e) => e.action === "grant-change")).toHaveLength(2);
+  });
+
+  it("keeps an admin of groups without grants (empty groupAccess)", () => {
+    const r = started(who({ role: "admin", groups: groups([], []) }));
+    expect(r.user).toMatchObject({ role: "admin", groupAccess: { workspaces: [] } });
+    expect(r.user.grants).toBeUndefined();
+  });
+
+  it("refuses groupAccess on a local account, and handGrants without groupAccess", () => {
+    const i = who({ role: "user", groups: groups([WS_GRANT], ["team-a"]) });
+    started(i);
+    const file = JSON.parse(readFileSync(usersPath(), "utf8"));
+    const user = file.users[0];
+    const { source: _s, workspace: _w, ...local } = user;
+    for (const bad of [local, { ...user, groupAccess: undefined, handGrants: [HAND] }]) {
+      writeFileSync(usersPath(), JSON.stringify({ ...file, users: [bad] }));
+      expect(() => listUsers()).toThrow(StoreError);
+    }
+  });
+});
