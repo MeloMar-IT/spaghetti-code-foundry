@@ -100,6 +100,7 @@ import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
 import { startCampaignSweep } from "../campaigns/sweep.js";
 import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
+import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
 import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
@@ -291,7 +292,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -716,7 +717,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
     stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink, off: retired }, opts.projectBudgetSweepMs);
     // Approved campaigns file their next stories within their limits (#1763); nothing runs on a retired or import-paused install.
-    stopCampaignSweep = startCampaignSweep(campaignSweepDeps(ctx, () => retired() || importWaits(), sink), opts.campaignSweepMs).stop;
+    stopCampaignSweep = startCampaignSweep({ ...campaignSweepDeps(ctx, () => retired() || importWaits(), sink), cleanup: (c) => endedCampaignCleanup(ctx, c, sink) }, opts.campaignSweepMs).stop;
     // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
     stopSignInSweep = startSignInSweep(
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },

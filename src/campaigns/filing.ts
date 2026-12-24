@@ -51,6 +51,8 @@ export interface FilingDeps {
   /** Saves the result of one repository. An error is not caught. */
   record: (repoId: string, rec: FilingRecord) => void;
   store?: (name: string) => Pick<StoryStore, "listAll" | "create" | "commitCreated">;
+  /** Asked before each target of `fileDryRun`: false stops the loop (a stop or pause came in, #1766). */
+  stillFiling?: () => boolean;
 }
 
 /** The label that starts a build in a repository: its enabled `issues` watcher's (`go` for a local project); undefined when none follows it. */
@@ -120,6 +122,7 @@ export async function fileOne(c: Campaign, r: CampaignRepo, d: FilingDeps): Prom
 export async function fileDryRun(c: Campaign, targets: readonly CampaignRepo[], d: FilingDeps): Promise<Map<string, FilingRecord>> {
   const out = new Map<string, FilingRecord>();
   for (const r of targets) {
+    if (d.stillFiling && !d.stillFiling()) break;
     const rec = await fileOne(c, r, d);
     out.set(r.repoId, rec);
     d.record(r.repoId, rec);
