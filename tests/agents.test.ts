@@ -506,6 +506,9 @@ steps:
     expect(s.status).toBe("succeeded");
     expect(s.history[0]!.output).toContain("looks fine");
     expect(s.history[0]!.retried).toEqual({ blips: 1, models: 0 });
+    const log = readFileSync(liveLogFile(s.runDir), "utf8");
+    expect(log).toContain("retry 1 of 2");
+    expect(log).not.toContain("no retry left");
   });
 
   it("pauses as unreachable when the AI service cannot be reached, after two brief retries", async () => {
@@ -520,6 +523,10 @@ steps:
     expect(s.reason).toMatch(/^usage limit reached:/);
     expect(s.history[0]).toMatchObject({ limited: true, unreachable: true, retried: { blips: 2, models: 0 } });
     expect(s.history[0]!.netLostMs).toBeGreaterThan(0);
+    const log = readFileSync(liveLogFile(s.runDir), "utf8");
+    expect(log).toContain("retry 1 of 2");
+    expect(log).toContain("retry 2 of 2");
+    expect(log).toContain("no retry left");
     expect(readStepStats().find((l) => l.runId === s.runId)).toMatchObject({ ok: false, failure: "network" });
   });
 
