@@ -8,6 +8,7 @@ import { z } from "zod";
 import { editYamlText, removeYamlKey, setYamlKey } from "./config-edit.js";
 import { validGithubName } from "./auth/repo-url.js";
 import { type Connector, ConnectorListSchema, connectorLabel } from "./connectors/schema.js";
+import { HealthCheckListSchema } from "./product-faults/health.js";
 import { DEFAULT_NIGHTLY_TOOLS, DEFAULT_RELEASE_TOOLS, TOOL_NAME } from "./contracts/config.js";
 import { factoryHome } from "./flow/load.js";
 import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
@@ -1257,6 +1258,11 @@ export const ConfigSchema = z
      * the groups decide the role, grants and workspaces; a person with no matching row gets no access. Empty: the answer's `roles` and `workspace` apply.
      */
     identity: z.object({ group_roles: GroupRoleListSchema.default([]) }).strict().prefault({}),
+    /**
+     * Platform access (#1711): when on, a person who is not an admin gets no more in the Foundry than their linked GitHub login has
+     * on GitHub (read to see a repository and its runs, write to start or change things). Off: nothing is checked.
+     */
+    platform_access: z.object({ enabled: z.boolean().default(false) }).strict().prefault({}),
     /** Plugins: code loaded once when the server starts, in this order. Set in config.yaml only; applies after a restart. */
     plugins: z
       .array(PluginEntrySchema)
@@ -1302,6 +1308,8 @@ export const ConfigSchema = z
                   })
                   .strict()
                   .optional(),
+                /** Health addresses the Foundry calls itself (#1800): two failed checks in a row open a fault of kind `health`. */
+                health: HealthCheckListSchema.optional(),
               })
               .strict(),
           )

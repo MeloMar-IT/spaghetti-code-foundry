@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import { loadFlow } from "../flow/load.js";
 import { buildLimitsOf, type BuildLimits, type LoadFlowVars } from "../refinement/build-limits.js";
-import { findOwnedProject, listRepos, ownsProject } from "../auth/repos.js";
+import { findOwnedProject, getRepo, listRepos, ownsProject } from "../auth/repos.js";
 import { localRepoName } from "../auth/local-name.js";
 import { githubNameOf } from "../auth/repo-url.js";
 import { StoreError } from "../auth/store.js";
@@ -59,7 +59,8 @@ import { getConversation } from "../help/store.js";
 import { HttpError, readJson, readOptionalJson, send } from "./http.js";
 import { asParam } from "./view-as.js";
 import { importIssue, removeBuildLabel } from "./api-refinement-import.js";
-import { callerWorkspaces, findScopedProject, inWorkspaces, repoReachable, sessionInScope } from "./workspace-scope.js";
+import { callerWorkspaces, findScopedProject, inWorkspaces, repoReachable, sessionInScope, sessionPlatformRefusal } from "./workspace-scope.js";
+import { platformAllows } from "./platform-access.js";
 import { guideSession } from "./api-starters.js";
 import type { ApiContext, Route } from "./server.js";
 
@@ -309,7 +310,14 @@ export const refinementRoutes: Route = async (ctx, req, res, seg, method, user) 
         if (!names.has(id)) names.set(id, getUser(id)?.name ?? "a removed account");
         return names.get(id)!;
       };
-      return { sessions: listSessions(admin ? undefined : user.id).filter((s) => sessionInScope(user, s)).map((s) => summary(s, user, ownerName)), repos: sessionRepoNames(user.id, callerWorkspaces(user), (r) => repoReachable(user, r)) };
+      // platform access (#1711): sessions of a repository the GitHub login may not read are left out; a new idea needs write access
+      return {
+        sessions: listSessions(admin ? undefined : user.id).filter((s) => sessionInScope(user, s) && sessionPlatformRefusal(user, s) === undefined).map((s) => summary(s, user, ownerName)),
+        repos: sessionRepoNames(user.id, callerWorkspaces(user), (r) => {
+          const rec = getRepo(r.id);
+          return rec !== undefined && repoReachable(user, r) && platformAllows(user, { rec }, "write");
+        }),
+      };
     });
     return send(res, 200, body), true;
   }

@@ -12,7 +12,7 @@ import {
   usersPath, writeUsersFileLocked, type User,
 } from "../src/auth/users.js";
 import {
-  REASON_BAD, REASON_BUSY, REASON_THREW, REASON_TIMEOUT, disposeIdentity, hasIdentityProvider, readIdentityAnswer, resolveIdentity, supplyIdentity,
+  REASON_BAD, REASON_BUSY, REASON_THREW, REASON_TIMEOUT, disposeIdentity, hasIdentityProvider, identityAnswerProblem, providerPlatformLogin, readIdentityAnswer, resolveIdentity, supplyIdentity,
   type IdentityProvider, type IdentityRequest,
 } from "../src/auth/identity.js";
 import { identityRequest } from "../src/server/identity-session.js";
@@ -183,5 +183,44 @@ describe("identityRequest", () => {
   });
   it("drops the header when nothing is left", () => {
     expect(identityRequest(fake({ cookie: "scf_session_80=SECRET" }), "scf_session_80").headers).not.toHaveProperty("cookie");
+  });
+});
+
+describe("platformLogin (#1711)", () => {
+  const answer = (extra: Record<string, unknown> = {}) => ({ id: ID, name: "Ann", roles: ["user"], ...extra });
+
+  it("remembers a valid login for the account, and an answer without one removes it", async () => {
+    let next: unknown = answer({ platformLogin: "ann-gh" });
+    supply({ resolve: () => next as never });
+    expect(readIdentityAnswer(next)).toMatchObject({ kind: "user", platformLogin: "ann-gh" });
+    expect(await resolveIdentity(req)).toMatchObject({ kind: "user", platformLogin: "ann-gh" });
+    expect(providerPlatformLogin(ID)).toBe("ann-gh");
+    next = answer();
+    await resolveIdentity(req);
+    expect(providerPlatformLogin(ID)).toBeUndefined();
+  });
+
+  it("makes an answer with a bad login invalid, and names the field", async () => {
+    supply({ resolve: () => answer({ platformLogin: "-bad" }) as never });
+    expect(await resolveIdentity(req)).toEqual({ kind: "error" });
+    expect(identityAnswerProblem(answer({ platformLogin: "a--b" }))).toMatch(/^platformLogin: /);
+    expect(providerPlatformLogin(ID)).toBeUndefined();
+  });
+
+  it("forgets the logins when the supplier is disposed", async () => {
+    supply({ resolve: () => answer({ platformLogin: "ann-gh" }) as never });
+    await resolveIdentity(req);
+    disposeIdentity("t");
+    expect(providerPlatformLogin(ID)).toBeUndefined();
+  });
+
+  it("stores nothing for an answer that arrives after the supplier was disposed", async () => {
+    let release: (v: unknown) => void = () => undefined;
+    supply({ resolve: () => new Promise((r) => { release = r; }) as never });
+    const pending = resolveIdentity(req);
+    disposeIdentity("t");
+    release(answer({ platformLogin: "late-one" }));
+    await pending;
+    expect(providerPlatformLogin(ID)).toBeUndefined();
   });
 });

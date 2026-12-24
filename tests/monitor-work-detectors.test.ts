@@ -21,6 +21,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { labelFor, lockedLabelFix } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
+import { stampHolds, waitStarts } from "../src/queue/wait-reason.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
@@ -1280,6 +1281,42 @@ describe("a story that waits too long (long-wait)", () => {
     // held for five hours, then queued for two
     expect(run([job({ enqueuedAt: ago(2 * HOUR) })], [watcher([], {}, [{ issue: 12, title: "t", waiting: ago(7 * HOUR) }])])).toHaveLength(1);
     expect(run([job()], [watcher([holdOf("starting", long)])])[0]!.evidence.counts).toMatchObject({ stories: 1 });
+  });
+
+  it("counts a slot wait only while no job starts (a backlog is not a stop)", () => {
+    const run = (pending: object[], over: Partial<DetectorInput> = {}) => find("long-wait", { queue: queueOf(pending), ...over });
+    const old = job({ enqueuedAt: ago(8 * HOUR + 35 * MIN) });
+    expect(run([old], { storyStart: ago(20 * MIN) })).toEqual([]);
+    // a scheduler start time that is no story start (a refinement run, a chore, a restart) does not clear the wait
+    expect(run([old], { lastStart: ago(20 * MIN) })).toHaveLength(1);
+    const out = run([old], { storyStart: ago(7 * HOUR) });
+    expect(out).toHaveLength(1);
+    expect(out[0]!.evidence.counts).toEqual({ stories: 1, hours: 8 });
+    expect(out[0]!.evidence.lines![0]).toContain("queued");
+    expect(out[0]!.evidence.lines![0]).toMatch(/for 8 hours$/);
+    expect(run([old])).toHaveLength(1);
+    for (const kind of ["queued", "starting"] as const) {
+      expect(go([holdOf(kind, long)], { storyStart: ago(HOUR) })).toEqual([]);
+      expect(go([holdOf(kind, long)], { storyStart: ago(7 * HOUR) })).toHaveLength(1);
+    }
+    expect(go([holdOf("queued", long)], { storyStart: ago(7 * HOUR), wokeAt: ago(HOUR) })).toEqual([]);
+  });
+
+  it("keeps judging the other kinds while jobs start", () => {
+    for (const kind of ["one_at_a_time", "capped"] as const) expect(go([holdOf(kind, long)], { storyStart: ago(MIN) })).toHaveLength(1);
+  });
+
+  it("does not count the time of an ignored wait (real stampHolds and waitStarts chain)", () => {
+    const issue = 12;
+    const first = (kind: "dependency" | "one_at_a_time") => ({ ...holdOf(kind, 0, kind === "dependency" ? { blockers: [{ issue: 3 }] } : {}), seen: ago(8 * HOUR), waiting: ago(8 * HOUR) });
+    const chain = (kind: "dependency" | "one_at_a_time") => {
+      const before = [first(kind)];
+      const next = [{ ...holdOf("one_at_a_time", 0), seen: ago(0), waiting: undefined }];
+      stampHolds(before, next, new Date().toISOString(), waitStarts(before));
+      return go(next, { watchers: [watcher(next, {}, [{ issue, title: "t", waiting: next[0]!.waiting, waitingJudged: kind !== "dependency" }])] });
+    };
+    expect(chain("dependency")).toEqual([]);
+    expect(chain("one_at_a_time")).toHaveLength(1);
   });
 
   it("gives one finding per repository", () => {

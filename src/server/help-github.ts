@@ -15,6 +15,7 @@ import { stateId } from "./help-evidence.js";
 import { storyAboutOf } from "./help-story-actions.js";
 import type { StatusOptions } from "./help-github-status.js";
 import { authorize, findRule } from "./permissions.js";
+import { platformAllows } from "./platform-access.js";
 import type { ApiContext } from "./server.js";
 
 /**
@@ -99,7 +100,8 @@ async function readAs(ctx: ApiContext, asker: Asker, repo: string, fn: () => Pro
     return (admin ? findLocalRepo(repo) : findOwnedProject(user.id, repo)) ? fn() : nothing(NO_REPO);
   }
   const own = findOwnedRepo(user.id, repo);
-  if (!admin) return own ? asRecord(ctx, own, false, fn) : nothing(NO_REPO);
+  // with platform access on (#1711), the GitHub login of the asker needs read access to the repository
+  if (!admin) return own && platformAllows(user, { rec: own }, "read") ? asRecord(ctx, own, false, fn) : nothing(NO_REPO);
   if (own) return asRecord(ctx, own, true, fn);
   const cfg = ctx.watchers.tracked().find((t) => t.watcher.github_repo.toLowerCase() === repo.toLowerCase())?.watcher;
   if (!cfg) return withGhEnv(undefined, fn);
