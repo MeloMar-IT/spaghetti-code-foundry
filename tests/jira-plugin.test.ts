@@ -308,11 +308,25 @@ describe("through the real loader and the real credential store", () => {
     expect(everything).not.toContain(TOKEN);
     expect(everything).not.toContain(basic());
   });
-  it("stops the start on bad options and when the API is too old", async () => {
-    const e = await reasonOf(start({ ...OPTS, token: "leak-me-value" }));
+  it("declares its needs: seven settings, the token named in token_secret and the host of the site", async () => {
+    const r = await start();
+    expect(r.plugins[0]!.needs).toEqual({
+      settings: ["site", "email", "token_secret", "project", "jql", "status_in_progress", "status_done"],
+      secrets: ["jira-api-token"],
+      hosts: ["example.invalid"],
+    });
+    expect(JSON.stringify(r.plugins) + JSON.stringify(r.problems)).not.toContain(TOKEN);
+  });
+  it("does not give an option it did not declare; the start goes on and the problem names the key only", async () => {
+    const r = await start({ ...OPTS, token: "leak-me-value" });
+    expect(r.problems).toEqual([{ plugin: "jira-plugin.js", reason: expect.stringContaining('option "token" is not declared') }]);
+    expect(JSON.stringify(r.problems) + logs.join("\n")).not.toContain("leak-me-value");
+  });
+  it("stops the start for a site that is not https, and when the API is too old", async () => {
+    const e = await reasonOf(start({ ...OPTS, site: "http://example.invalid" }));
     expect(e).toBeInstanceOf(PluginLoadError);
     expect(e.message).toContain("jira-plugin.js");
-    expect(e.message).not.toContain("leak-me-value");
+    expect(e.message).not.toContain("http://example.invalid");
     const old = await reasonOf(
       loadPlugins([{ module: "/abs/old.mjs", options: OPTS }], { blockedDirs: [], resolve: (s) => s, importModule: async () => ({ register: (api: Record<string, unknown>) => register({ ...api, secret: undefined } as never) }) }),
     );

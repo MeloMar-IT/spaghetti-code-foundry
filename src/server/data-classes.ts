@@ -15,7 +15,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   diff: ["GET runs/:id/diff"],
   log: ["GET runs/:id/events", "GET runs/:id/transcript/:n", "GET audit", "GET repos/:id/preview", "GET product-faults/:id"],
   inbox: [
-    "POST runs/:id/not-now", "POST runs/:id/answer", "POST runs/:id/approve", "POST runs/:id/reject", "POST runs/:id/checks/add", "POST runs/:id/checks",
+    "POST product-faults/:id/hotfix", "POST runs/:id/not-now", "POST runs/:id/answer", "POST runs/:id/approve", "POST runs/:id/reject", "POST runs/:id/checks/add", "POST runs/:id/checks",
     "GET your-turn", "POST your-turn/dismiss", "POST your-turn/restore", "GET your-turn/detail", "POST your-turn/act", "POST your-turn/change", "GET your-turn/mine", "GET clarity", "GET notices",
   ],
   summary: [

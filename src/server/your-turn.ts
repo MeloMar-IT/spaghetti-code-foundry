@@ -15,6 +15,7 @@ import { evidenceLines, readFindings } from "../monitor/findings.js";
 import { asksPerson, waitsForPerson } from "../monitor/fix.js";
 import { attemptLine } from "../monitor/attempts.js";
 import { heldGaps } from "../monitor/gap-stories.js";
+import { faultHotfixTurns } from "../product-faults/hotfix.js";
 import { gapHash, gapTitle } from "../monitor/gaps.js";
 import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
@@ -325,7 +326,7 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     sources.push({ key: "monitor|silent", next, since: alarm.since, stamp: `${alarm.off ? "off" : "silent"}|${alarm.since}`, dismissable: !!alarm.off, ...(mon ? { watcher: mon.id } : {}) });
   }
 
-  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id));
+  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id), ...faultHotfixTurns(cfg, ctx.opts?.repo ?? "", mon.id));
   // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
   const stuck = ctx.queueWatch?.notice();
   if (stuck) {

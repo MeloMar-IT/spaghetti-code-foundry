@@ -60,6 +60,8 @@ export interface CodexRunOptions {
   /** Where test-slot records its waits: the time limit does not count them. */
   slotWaits?: SlotWaitWatch;
   onProgress?: (msg: string) => void;
+  /** Each event of the agent's stream, parsed, and each stdout line too long to be read (#1742). A failing callback does not stop the session. */
+  onEvent?: { line(ev: unknown): void; skipped(): void };
   /** Read-only reviewer: switch off MCP servers and hooks. It also passes `--ignore-user-config`, unless `ignoreUserConfig` says otherwise (the login is kept). */
   reviewer?: boolean;
   /** Put the agent note in `<instructions>` (an isolated session). */
@@ -281,12 +283,24 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
       signal: o.signal,
       logFile: o.logFile,
       keep: { stdout: 0, stderr: AGENT_STDERR_KEEP },
+      onSkippedLine: () => {
+        try {
+          o.onEvent?.skipped();
+        } catch {
+          // a broken observer does not stop the session
+        }
+      },
       onLine: (line) => {
         let ev: CodexEvent;
         try {
           ev = JSON.parse(line) as CodexEvent;
         } catch {
           return;
+        }
+        try {
+          o.onEvent?.line(ev);
+        } catch {
+          // a broken observer does not stop the session
         }
         if (ev.type === "thread.started") sessionId = ev.thread_id;
         else if (ev.type === "turn.completed") {
