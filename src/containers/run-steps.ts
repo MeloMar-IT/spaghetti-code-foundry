@@ -13,6 +13,7 @@ import { KNOWN_KEY_VARS } from "../agents/targets.js";
 import { proxyEnv } from "../engine/egress.js";
 import { EGRESS_ALIAS, EGRESS_PORT, HOME_IN_CONTAINER, MOUNTS, GITHUB_BOX } from "./args.js";
 import { containerRequest } from "./client.js";
+import { ACCEPTED_ENV, ACCEPTED_IN_CONTAINER, giveAcceptedFindings, takeGateFiles } from "./accepted-files.js";
 import { CONTEXT_IN_CONTAINER } from "./context-files.js";
 import type { DependencyFolder } from "./deps-volume.js";
 import { HEARTBEAT_STALE_MS, forgetRunHeartbeat, readHeartbeat, readSmall, sharingStopped, watchRunHeartbeat } from "./heartbeats.js";
@@ -545,6 +546,9 @@ export function stepRequest(c: StepContainer, id: string, o: StepRequestInput): 
   Object.assign(env, packageCacheEnv(MOUNTS.runCache.target, env.MAVEN_OPTS, posix.join));
   // set after the step's own variables: a flow cannot turn Docker on, or point at another one
   delete env.DOCKER_HOST;
+  // the security gate reads the accepted findings only from here (#1721): the server's copy in the read-only request folder,
+  // never from the run folder of the container, which every step can write; a flow cannot name another file
+  env[ACCEPTED_ENV] = ACCEPTED_IN_CONTAINER;
   env.FACTORY_RUN_DOCKER = c.docker ? "on" : "off";
   if (c.docker) {
     env.DOCKER_HOST = `unix://${RUN_DOCKER_SOCKET}`;
@@ -569,11 +573,13 @@ export const giveStepFiles = (c: StepContainer): void => {
 };
 export const takeStepFiles = (c: StepContainer): void => {
   if (c.files) takeRunFiles(c.runDir, c.files);
+  takeGateFiles(c.runDir);
 };
 
 /** Writes the request (mode 0600, temp file then rename) and returns its id. The relay removes it when the step has started. */
 export function writeStepRequest(c: StepContainer, o: StepRequestInput): string {
   const id = randomBytes(16).toString("hex");
+  giveAcceptedFindings(c);
   const text = JSON.stringify(stepRequest(c, id, o));
   if (text.length > MAX_STEP_REQUEST_BYTES) throw new Error("the request of the step is too large for the run container");
   const file = join(c.requestsDir, `${id}.json`);

@@ -25,6 +25,8 @@ const fast = await import(new URL("../dist/fast-scan.js", import.meta.url).href)
 const sarif = await import(new URL("../dist/sarif.js", import.meta.url).href);
 const sonar = await import(new URL("../dist/sonar-scan.js", import.meta.url).href);
 const gate = await import(new URL("../dist/merge-scan-gate.js", import.meta.url).href);
+// every pass starts with no list of blocking findings: a block of another kind (a scanner problem) leaves none to accept
+rmSync(join(resolve(dirArg), gate.GATE_DIR, gate.BLOCKING_FILE), { force: true });
 const line = (s, max = 300) => sonar.safeText(fast.hideTokens(String(s)), undefined, max);
 const blocked = (reason, code = 1) => {
   say(reason);
@@ -84,8 +86,39 @@ try {
     blocked(`security gate: the base commit cannot be found (origin/${line(targetArg, 100)} is not known here, or has no commit in common with HEAD) — the merge is blocked`);
   }
 
-  const dir = join(resolve(dirArg), "merge-gate");
+  const dir = join(resolve(dirArg), gate.GATE_DIR);
   const approved = join(dir, "approved");
+  const blockingPath = join(dir, gate.BLOCKING_FILE);
+  // The acceptances of a person (#1721) are written by the server only. A file that cannot be read means that none counts.
+  const readAccepted = () => {
+    // In a run container the step's environment names the server's read-only copy: then that path is the only one used, because the
+    // run folder of a container (files) can be written by every step. Without the variable (a run on this computer) it is the
+    // server's own file in the run folder, which the agent sandbox cannot write. An empty value is a path that is not there: none counts.
+    const path = env.FACTORY_SECURITY_ACCEPTED_FILE !== undefined ? env.FACTORY_SECURITY_ACCEPTED_FILE : join(resolve(dirArg), gate.ACCEPTED_PATH);
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch (e) {
+      if (e?.code === "ENOENT") return [];
+    }
+    let list;
+    try {
+      if (st?.isFile() && st.size <= gate.GATE_FILE_MAX) list = gate.parseAcceptedFile(readFileSync(path, "utf8"));
+    } catch {
+      list = undefined;
+    }
+    if (list === undefined) say("security gate: the accepted findings of this run cannot be read; none counts");
+    return list ?? [];
+  };
+  const writeFileAtomic = (path, text) => {
+    const tmp = `${path}.${process.pid}.tmp`;
+    try {
+      writeFileSync(tmp, text, { mode: 0o600 });
+      renameSync(tmp, path);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  };
   const trees = [join(dir, "head"), join(dir, "base")];
   const removeTrees = () => {
     for (const t of trees) {
@@ -198,8 +231,15 @@ try {
     removeTrees();
   }
 
-  const d = gate.gateDecision({ level, base: sides.base, head: sides.head, baseCommit: base, headCommit: head });
+  const d = gate.gateDecision({ level, base: sides.base, head: sides.head, baseCommit: base, headCommit: head, accepted: readAccepted() });
   for (const l of d.lines) say(l);
+  // the list for the run's page: only when findings block (a scanner problem writes none, so it can never be accepted)
+  if (d.block && d.blocking.length > 0) writeFileAtomic(blockingPath, gate.blockingFileContent(d, { base, head, level }));
+  // the record of the acceptances this pass applied: named by its content, never written again
+  if (!d.block && d.accepted.length > 0) {
+    const rec = gate.acceptanceRecord({ base, head, level, accepted: d.accepted });
+    if (!existsSync(join(dir, rec.name))) writeFileAtomic(join(dir, rec.name), rec.text);
+  }
   say(`MERGE_GATE: ${d.block ? "blocked" : "passed"}`);
   if (!d.block) writeApproved();
   process.exit(d.block ? 1 : 0);
