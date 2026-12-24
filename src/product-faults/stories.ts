@@ -11,9 +11,11 @@ import type { GapPolicy } from "../monitor/gap-stories.js";
 import { countStoriesMade, wasLogged, type LogEntry, type Verdict } from "../monitor/guard.js";
 import { withStoryLock } from "../monitor/story-lock.js";
 import { storeFor, type StoryStore } from "../stories/store.js";
+import { storyLabels } from "./hotfix.js";
 import type { LockFn } from "./investigate.js";
 import type { ProductFault } from "./model.js";
-import { productFaultsFile, readFaultStories, readProductFaults, saveFaultStory, type FaultStory } from "./store.js";
+import { productFaultsFile, readProductFaults } from "./store.js";
+import { applyIntake, readFaultStories, readHotfixFile, saveFaultStory, type FaultStory } from "./story-files.js";
 
 /**
  * One bug story for each product fault the read-only investigation judged a `bug` (#1804), in the product's own repository.
@@ -22,7 +24,13 @@ import { productFaultsFile, readFaultStories, readProductFaults, saveFaultStory,
  */
 
 export const FAULT_NO_STORY_AUTONOMY = "The autonomy level of this flow does not let a story push, so no bug story is made for this product fault. Fix it by hand, or raise the level.";
-export const FAULT_NO_WATCHER = "No issues watcher follows this repository, so nothing would build a bug story for this product fault. Add one, or fix the fault by hand.";
+export const FAULT_HOTFIX_LABEL = "The build label of this repository is also a hotfix label of its flow, so a story would go the hotfix path without a person's approval. No story is made: change the build label or the hotfix labels of the flow.";
+/** The build label is one of the hotfix labels while the hotfix path is on: a story with it would be a hotfix without approval (#1805). */
+export const hotfixLabelClash = (p: GapPolicy): boolean => {
+  const build = p.buildLabel;
+  return build !== undefined && (p.hotfix ?? []).some((l) => l.toLowerCase() === build.toLowerCase());
+};
+export const FAULT_NO_WATCHER ="No issues watcher follows this repository, so nothing would build a bug story for this product fault. Add one, or fix the fault by hand.";
 export const FAULT_PROBLEM_SEARCH = "GitHub could not be searched for an earlier story of this fault now. The Foundry tries again at the next check.";
 export const FAULT_PROBLEM_CREATE = "The bug story of this fault could not be made on GitHub now. The Foundry tries again at the next check.";
 export const FAULT_PROBLEM_TEXT = "The text of the story could not be checked now. The Foundry tries again at the next check.";
@@ -60,6 +68,17 @@ export function faultsWantingStory(faults: readonly ProductFault[], stories: Rea
   const at = (f: ProductFault): number => Date.parse(f.investigation?.at ?? f.firstSeen);
   return faults
     .filter((f) => f.investigation?.verdict === "bug" && repos.has(f.repo.toLowerCase()) && stories.get(f.id)?.issue === undefined)
+    .sort((a, b) => (at(a) !== at(b) ? at(a) - at(b) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** Faults whose story exists and whose hotfix decision is not on it yet (#1805), in a configured repository. Oldest decision first (ties by id). */
+export function faultsWantingLabels(faults: readonly ProductFault[], stories: ReadonlyMap<string, FaultStory>, repos: ReadonlySet<string>): ProductFault[] {
+  const at = (f: ProductFault): number => Date.parse(stories.get(f.id)?.hotfix?.at ?? f.firstSeen);
+  return faults
+    .filter((f) => {
+      const s = stories.get(f.id);
+      return s?.issue !== undefined && s.hotfix !== undefined && s.labelled === undefined && repos.has(f.repo.toLowerCase());
+    })
     .sort((a, b) => (at(a) !== at(b) ? at(a) - at(b) : a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
@@ -164,7 +183,9 @@ export interface FaultStoryDeps {
   lock?: LockFn;
   clean?: CleanDeps;
   guardOptions?: GuardOptions;
-  store?: (repo: string) => Pick<StoryStore, "listAll" | "create">;
+  store?: (repo: string) => Pick<StoryStore, "listAll" | "create" | "setLabels" | "stateAndLabels">;
+  /** Is there a run on record (queued, active or finished) for this story? A parked story has no labels left, so only a run shows that it was taken. */
+  tookRun?: (repo: string, issue: number) => boolean;
   /** The marker search of a repository whose listing was cut short (default: GitHub's search). */
   search?: (repo: string, needle: string, timeoutMs?: number) => Promise<RestIssue[]>;
   /** The monitor log files that hold `story-made` lines (default: the monitor's own). */
@@ -199,14 +220,20 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   const lock: LockFn = d.lock ?? ((fn, wait) => withAuthLock(fn, wait));
   const timeoutMs = d.timeoutMs ?? CALL_MS;
   let wanting: ProductFault[];
+  let toLabel: ProductFault[];
   try {
-    const faults = readProductFaults(file).file.faults;
-    wanting = faultsWantingStory(faults, readFaultStories(file).map, new Set(Object.keys(config.product_signals.repositories).map((r) => r.toLowerCase())));
+    // The urgent alerts recorded but not applied yet are applied first; their faults get no story until they are (#1805).
+    const waiting = lock(() => applyIntake(now, file)).waiting;
+    const faults = readProductFaults(file).file.faults.filter((f) => !waiting.has(f.id));
+    const stories = readFaultStories(file).map;
+    const repos = new Set(Object.keys(config.product_signals.repositories).map((r) => r.toLowerCase()));
+    wanting = faultsWantingStory(faults, stories, repos);
+    toLabel = faultsWantingLabels(faults, stories, repos);
   } catch (e) {
     d.log(prefixed(`the fault record could not be read: ${(e as Error).message}`));
     return;
   }
-  if (!wanting.length) return;
+  if (!wanting.length && !toLabel.length) return;
 
   /** Keeps the reason a story is not made; written only when it changes. A failed write is logged. */
   const problem = (f: ProductFault, text: string): boolean => {
@@ -231,10 +258,23 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
   const base = config.server.public_url?.replace(/\/+$/, "");
   let tried = 0;
 
+  // The decisions of people first (#1805): the labels of an approved or declined story are added, the hotfix label before the build label.
+  let labelling = 0;
+  for (const f of toLabel) {
+    if (labelling >= MAX_CANDIDATES || d.budget.left() < LABEL_CALLS) break;
+    labelling++;
+    try {
+      await withStoryLock(f.repo, () => d.signIn(f.repo, () => labelFaultStory(f, now, d, { file, lock, timeoutMs })));
+    } catch (e) {
+      d.log(prefixed(`${f.repo}: ${(e as Error).message}`));
+    }
+  }
+
   for (const f of wanting) {
     if (tried >= MAX_CANDIDATES || d.budget.left() < MIN_CALLS) break;
     const policy = d.policy(f.repo);
     if (!policy.buildLabel) { problem(f, FAULT_NO_WATCHER); continue; }
+    if (hotfixLabelClash(policy)) { problem(f, FAULT_HOTFIX_LABEL); continue; }
     if (!policy.allowed) { problem(f, FAULT_NO_STORY_AUTONOMY); continue; }
     const hasPending = readFaultStories(file).map.get(f.id)?.pending !== undefined;
     // A story that may already exist (a create whose answer got lost) is looked for even when the limit is used up: finding it makes none.
@@ -246,6 +286,67 @@ async function run(now: Date, d: FaultStoryDeps, out: { made: number; taken: num
       d.log(prefixed(`${f.repo}: ${(e as Error).message}`));
     }
   }
+}
+
+/** The calls a decision needs at most: the read of the story, the hotfix label and the build label. */
+const LABEL_CALLS = 3; // the read of the story, the hotfix label, the build label
+
+/**
+ * Puts the labels of a person's decision on the story, the hotfix label (approve only) before the build label, so the watcher never starts
+ * a story that has the build label and misses its hotfix label. Adding a label twice does no harm, so a failed or timed-out call is
+ * simply tried again at the next check. `labelled` is saved only while the decision is still the one that was labelled.
+ */
+async function labelFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: { file: string; lock: LockFn; timeoutMs: number }): Promise<void> {
+  const cur = readFaultStories(c.file).map.get(f.id);
+  const dec = cur?.hotfix;
+  if (!cur || cur.issue === undefined || !dec || cur.labelled !== undefined) return;
+  const policy = d.policy(f.repo);
+  if (!policy.buildLabel || !policy.allowed || hotfixLabelClash(policy)) {
+    d.log(prefixed(`${f.repo}: the labels of the decision on story #${cur.issue} wait: no build label, a build label that is a hotfix label, or an autonomy level that does not let it be built`));
+    return;
+  }
+  const store = (d.store ?? storeFor)(f.repo);
+  const same = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+  let started = false;
+  // A run on record (queued, active or finished) for this story proves that the dispatch worked, also when a person parked it afterwards:
+  // /park removes the build label and every status label, so the labels alone cannot show it. Nothing is added then. When the runs
+  // cannot be read, nothing is added either: the next check asks again.
+  try {
+    started = d.tookRun?.(f.repo, cur.issue) === true;
+  } catch (e) {
+    d.log(prefixed(`${f.repo}: the runs of story #${cur.issue} could not be read now; its labels wait (${(e as Error).message})`));
+    return;
+  }
+  try {
+    if (!started) {
+      // A call whose answer got lost may have worked: the watcher may have taken the story, and a person may have stopped it since. The story
+      // is read, and a retry never adds a label to a story that is closed, has a status label of the watcher (a run started) or has the build label.
+      d.budget.spend(1);
+      const seen = await store.stateAndLabels(cur.issue, c.timeoutMs);
+      const names = seen.labels.map((l) => l.name);
+      const has = (label: string): boolean => names.some((n) => same(n, label));
+      started = seen.state.toUpperCase() !== "OPEN" || (policy.status ?? []).some(has) || has(policy.buildLabel);
+      if (!started) {
+        if (dec.decision === "approve" && dec.label && !has(dec.label)) {
+          d.budget.spend(1);
+          await store.setLabels(cur.issue, dec.label, [], c.timeoutMs);
+        }
+        d.budget.spend(1);
+        await store.setLabels(cur.issue, policy.buildLabel, [], c.timeoutMs);
+      }
+    }
+  } catch (e) {
+    d.log(prefixed(`${f.repo}: the labels of story #${cur.issue} could not be added now; the next check tries again (${(e as Error).message})`));
+    return;
+  }
+  if (started) d.log(prefixed(`${f.repo}: story #${cur.issue} is closed, has the build label, has a run or was taken by one; no label is added again`));
+  try {
+    c.lock(() => saveFaultStory(f.id, (now2) => (now2?.hotfix?.at === dec.at ? { ...now2, labelled: now.toISOString() } : undefined), now, c.file));
+  } catch (e) {
+    d.log(prefixed(`the labels of story #${cur.issue} were added but not saved; the next check adds them again: ${(e as Error).message}`));
+    return;
+  }
+  d.act(`product fault story #${cur.issue} of ${f.repo}: ${dec.decision === "approve" ? "hotfix approved" : "built as a normal bug"}`);
 }
 
 interface Ctx {
@@ -274,8 +375,17 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
   const store = (d.store ?? storeFor)(f.repo);
   const marker = faultMarker(f.repo, f.id);
   const url = (n: number): string => `https://github.com/${f.repo}/issues/${n}`;
-  const keep = (n: number): void => {
-    c.lock(() => saveFaultStory(f.id, () => ({ at: now.toISOString(), issue: n, url: url(n) }), now, c.file));
+  /** The decision made before the create, whose labels the create carried (its `at`), if any. */
+  let carried: string | undefined;
+  const keep = (n: number, fresh = false): void => {
+    c.lock(() => saveFaultStory(f.id, (cur) => ({
+      at: now.toISOString(), issue: n, url: url(n),
+      // The urgent mark, the decision and the held mark stay (a decision made while the create ran is labelled at the next check).
+      ...(cur?.urgent ? { urgent: cur.urgent } : {}),
+      ...(cur?.hotfix ? { hotfix: cur.hotfix } : {}),
+      ...(cur?.held ? { held: true as const } : {}),
+      ...(fresh && carried !== undefined && cur?.hotfix?.at === carried ? { labelled: now.toISOString() } : cur?.labelled !== undefined ? { labelled: cur.labelled } : {}),
+    }), now, c.file));
   };
   // The pages are paid for before the call; the calls kept back are for the visibility, the marker search and the create.
   const pages = Math.min(LIST_PAGES, d.budget.left() - RESERVED_CALLS);
@@ -356,12 +466,25 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
   if (!v.go) return void c.problem(f, faultHeldNote(v.note));
   const policy = d.policy(f.repo);
   if (!policy.buildLabel) return void c.problem(f, FAULT_NO_WATCHER);
+  if (hotfixLabelClash(policy)) return void c.problem(f, FAULT_HOTFIX_LABEL);
   if (!policy.allowed) return void c.problem(f, FAULT_NO_STORY_AUTONOMY);
 
   const story = faultStory(f, { visibility, texts, ...(fullText ? { fullText } : {}), ...(c.link ? { link: c.link } : {}) });
   // The create is only made once its record is on disk, so a lost answer is found again by the marker.
+  // The labels are decided in the same write that saves `pending`, so an urgent mark and this create never miss each other (#1805).
+  const buildLabel = policy.buildLabel;
+  let chosen = storyLabels(undefined, buildLabel);
   try {
-    if (!c.lock(() => saveFaultStory(f.id, (cur) => ({ ...(cur ?? { at: now.toISOString() }), pending: { at: now.toISOString() } }), now, c.file))) return;
+    if (!c.lock(() => saveFaultStory(f.id, (cur0) => {
+      // An urgent alert recorded but not applied yet counts as urgent here, so its story is made without labels.
+      const intake = readHotfixFile(c.file).intake.get(f.id);
+      const cur = intake && cur0?.urgent === undefined
+        ? { ...(cur0 ?? { at: intake.at }), urgent: { at: intake.at, by: "alert", ...(intake.normal !== undefined ? { normal: intake.normal } : {}) } }
+        : cur0;
+      chosen = storyLabels(cur, buildLabel);
+      carried = chosen.decided ? cur?.hotfix?.at : undefined;
+      return { ...(cur ?? { at: now.toISOString() }), pending: { at: now.toISOString() }, ...(chosen.held ? { held: true as const } : {}) };
+    }, now, c.file))) return;
   } catch (e) {
     d.log(prefixed(`the fault could not be marked before the create: ${(e as Error).message}`));
     return;
@@ -369,7 +492,7 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
   d.budget.spend(1);
   let made: RestIssue;
   try {
-    made = await store.create({ title: story.title, body: story.body, labels: [policy.buildLabel] }, c.timeoutMs);
+    made = await store.create({ title: story.title, body: story.body, labels: chosen.labels }, c.timeoutMs);
   } catch {
     c.problem(f, FAULT_PROBLEM_CREATE);
     return;
@@ -379,7 +502,7 @@ async function makeFaultStory(f: ProductFault, now: Date, d: FaultStoryDeps, c: 
   c.out.made++;
   d.act(`product fault story #${made.number} made in ${f.repo}`);
   try {
-    keep(made.number);
+    keep(made.number, true);
   } catch (e) {
     d.log(prefixed(`story #${made.number} was made but not saved; the next check takes it up: ${(e as Error).message}`));
   }

@@ -221,7 +221,9 @@ export function outputErrorLines(output: string | undefined, max = 4): string[] 
   const lines = output.split("\n").slice(-OUTPUT_TAIL_LINES).map((l) => l.slice(0, OUTPUT_LINE_CHARS).trim()).filter(Boolean);
   const hits = lines.filter((l) => ERROR_HINT.test(l));
   // Clean and drop repeats first, so that a repeated line does not use up the places of the distinct causes.
-  const out = [...new Set((hits.length ? hits : lines.slice(-2)).map((l) => cleanLine(l).slice(0, 160)).filter(Boolean))];
+  // A repeated line counts at its last place: the end of an output is what says why it failed.
+  const cleaned = (hits.length ? hits : lines.slice(-2)).map((l) => cleanLine(l).slice(0, 160)).filter(Boolean);
+  const out = cleaned.filter((l, i) => cleaned.lastIndexOf(l) === i);
   const n = Math.max(0, Math.trunc(max));
   return n ? out.slice(-n) : [];
 }

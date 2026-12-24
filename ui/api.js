@@ -253,6 +253,7 @@ export const api = {
   repos: () => req("GET", "/api/repos"),
   productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
   productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),
+  productFaultHotfix: (id, action) => req("POST", `/api/product-faults/${enc(id)}/hotfix`, { action }),
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
   repoCi: (id) => req("GET", `/api/repos/${enc(id)}/ci`),

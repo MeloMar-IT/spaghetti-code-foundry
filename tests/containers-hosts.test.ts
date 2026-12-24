@@ -6,6 +6,7 @@ import { type HostsDeps, runEgressHosts } from "../src/containers/hosts.js";
 import { MAX_EGRESS_HOSTS, isEgressHost } from "../src/containers/requests.js";
 import { GITHUB_HOSTS, PACKAGE_HOSTS } from "../src/engine/egress.js";
 import { parseFlow } from "../src/flow/load.js";
+import type { PluginHostLookup } from "../src/plugins/needs.js";
 
 const workspaces: { id: string; hosts: string[] }[] = [];
 vi.mock("../src/workspaces/index.js", async (importOriginal) => ({ ...(await importOriginal<typeof import("../src/workspaces/index.js")>()), currentWorkspaces: () => workspaces }));
@@ -138,5 +139,53 @@ describe("runEgressHosts with connectors (#1743)", () => {
   it("grants nothing under a declared profile that cannot be read", () => {
     const r = run({ config: withConnectors, flow: JIRA_FLOW, watcherConnectors: ["jira"], toolProfile: null });
     expect(r.hosts).toEqual(run().hosts);
+  });
+});
+
+describe("runEgressHosts with plugins (#1771)", () => {
+  const withPlugins = (names: string[]) => parseFlow(`name: t\nplugins: ${JSON.stringify(names)}\nsteps:\n  - {id: a, type: claude, prompt: x}`);
+  const known = (plugin: string): PluginHostLookup =>
+    plugin === "p.mjs" ? { kind: "ok", hosts: ["p.example.invalid", "p2.example.invalid:8443"] } : plugin === "dup.mjs" ? { kind: "shared" } : { kind: "missing" };
+
+  it("adds the hosts of a named plugin after the other hosts, with a line", () => {
+    const base = run();
+    const r = run({ flow: withPlugins(["p.mjs"]), pluginHosts: known });
+    expect(r.hosts).toEqual([...base.hosts, "p.example.invalid", "p2.example.invalid:8443"]);
+    expect(r.lines).toContain("network: plugin hosts: p.example.invalid, p2.example.invalid:8443");
+    expect(r.lines.at(-1)).toContain(`${r.hosts.length} hosts`);
+  });
+
+  it("gives exactly the old list and lines for a flow without `plugins`, whatever is loaded", () => {
+    expect(run({ pluginHosts: known })).toEqual(run());
+  });
+
+  it("adds a host once and leaves out a host the plugin did not declare", () => {
+    const r = run({ flow: withPlugins(["p.mjs", "p.mjs"]), pluginHosts: known });
+    expect(r.hosts.filter((h) => h === "p.example.invalid")).toHaveLength(1);
+    expect(r.hosts).not.toContain("other.example.invalid");
+  });
+
+  it("says so for a name that is not loaded or is shared, and adds no hosts", () => {
+    const r = run({ flow: withPlugins(["gone.mjs", "dup.mjs"]), pluginHosts: known });
+    expect(r.hosts).toEqual(run().hosts);
+    expect(r.lines).toContain("network: plugin gone.mjs is not loaded, so its hosts are not added");
+    expect(r.lines).toContain("network: plugin dup.mjs is shared by two loaded plugins, so its hosts are not added");
+    expect(r.lines).toContain("network: plugin hosts: none");
+  });
+
+  it("leaves out the plugin hosts that do not fit, keeps the other hosts, and says so", () => {
+    const many = Array.from({ length: MAX_EGRESS_HOSTS }, (_, i) => `h${i}.example.invalid`);
+    const r = run({ flow: withPlugins(["big.mjs"]), pluginHosts: () => ({ kind: "ok", hosts: many }) });
+    expect(r.hosts).toHaveLength(MAX_EGRESS_HOSTS);
+    expect(r.hosts.slice(0, run().hosts.length)).toEqual(run().hosts);
+    expect(r.lines).toContain("network: plugin big.mjs: the run's list of hosts is full; some of its hosts were left out");
+  });
+
+  it("reads the flow key: refuses a control character and more than 20 names, accepts a name with a space", () => {
+    const parse = (names: unknown) => () => parseFlow(`name: t\nplugins: ${JSON.stringify(names)}\nsteps:\n  - {id: a, type: shell, run: "true"}`);
+    expect(parse(["a\u0001b"])).toThrow();
+    expect(parse(Array.from({ length: 21 }, (_, i) => `p${i}.mjs`))).toThrow();
+    expect(parse([""])).toThrow();
+    expect(parse(["my plugin.mjs", "@acme/x"])).not.toThrow();
   });
 });

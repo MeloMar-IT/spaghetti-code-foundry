@@ -181,6 +181,14 @@ describe("scripts/github-tests.mjs", () => {
     if (here.length && here[0]!.startsWith("npx")) expect(f.localEnv()).not.toHaveProperty("GITHUB_TESTS_RESULT");
   });
 
+  it("prints the whole handed-over report of a failed answer", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const file = join(mkdtempSync(join(tmpdir(), "gh-given-")), "github-tests.json");
+    writeFileSync(file, JSON.stringify({ sha: "abcdef0123456789", status: "failed", report: Array.from({ length: 300 }, (_, i) => `line ${i + 1}`).join("\n") }));
+    expect(await fake().go({ GITHUB_TESTS_RESULT: file }, "linux")).toBe(1);
+    expect(String(log.mock.calls.flat().at(-1)).endsWith("line 300")).toBe(true);
+  });
+
   it("takes a test slot for the tests here only when the flow took none", () => {
     const data = mkdtempSync(join(tmpdir(), "gh-data-"));
     const runDir = join(data, "runs", "r1");

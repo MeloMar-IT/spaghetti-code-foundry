@@ -14,6 +14,7 @@ import { isPublicUrl, PUBLIC_URL_MESSAGE } from "./public-url.js";
 import { BASELINE_POLICY_ID, BASELINE_RULE_IDS } from "./policy/baseline.js";
 import { PATTERN_LIMIT, PATTERN_MAX, usablePattern } from "./help/patterns.js";
 import { ContextSettingsSchema } from "./context/settings.js";
+import { CODE_PLATFORM_NAME_RE } from "./code-platforms/contract.js";
 import { MAX_PLUGINS, pluginModuleProblem } from "./plugins/rules.js";
 import { ConnectorIdListSchema, WorkspaceListSchema } from "./workspaces/list.js";
 import { GroupRoleListSchema } from "./auth/group-roles.js";
@@ -1305,6 +1306,25 @@ export const ConfigSchema = z
               .strict(),
           )
           .refine((r) => Object.keys(r).length <= 50, "at most 50 repositories")
+          .default({}),
+      })
+      .strict()
+      .prefault({}),
+    /**
+     * The code platform per repository (#1875): "owner/name" (lower case) → "github" or the name of a platform a plugin supplies.
+     * A repository that is not listed uses github.
+     */
+    code_platform: z
+      .object({
+        repositories: z
+          .record(
+            z
+              .string()
+              .regex(/^[a-z0-9][a-z0-9_.-]{0,99}\/[a-z0-9_.-]{1,100}$/, 'must be a repository as "owner/name" in lower case')
+              .refine((k) => !k.endsWith(".git"), 'must be written without a trailing ".git"'),
+            z.string().regex(CODE_PLATFORM_NAME_RE, 'must be "github" or the name of a code platform a plugin supplies (1 to 40 lower-case letters, digits or dashes, starting with a letter)'),
+          )
+          .refine((r) => Object.keys(r).length <= 200, "at most 200 repositories")
           .default({}),
       })
       .strict()

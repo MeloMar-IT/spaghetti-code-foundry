@@ -7,6 +7,7 @@ import type { IncomingMessage } from "node:http";
 import { CONFIG_BACKUP_FAILED, ConfigMovedError, isConfigBackupError, writeSettingsFile, type ConfigBackup } from "../settings/config-backups.js";
 import { inContainer, partLevel } from "../platform/setup.js";
 import { emptyRegistry, pluginsView, readFilePlugins } from "../plugins/load.js";
+import { codePlatformProblems } from "../code-platforms/project.js";
 import { pluginSettingsProblem, settingSections, uiView } from "../plugins/ui.js";
 import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredEnterprise, withStoredPlugins, withStoredServices, withStoredWebhook } from "./config-view.js";
 import { hasIdentityProvider } from "../auth/identity.js";
@@ -302,7 +303,8 @@ export const adminRoutes: Route = async (ctx, req, res, seg, method, user) => {
   }
 
   if (seg[0] === "plugins" && !seg[1] && method === "GET") {
-    return send(res, 200, pluginsView(ctx.plugins ?? emptyRegistry(), readFilePlugins())), true;
+    const view = pluginsView(ctx.plugins ?? emptyRegistry(), readFilePlugins());
+    return send(res, 200, { ...view, problems: [...view.problems, ...codePlatformProblems(ctx.config())] }), true;
   }
 
   if (seg[0] === "config") {
