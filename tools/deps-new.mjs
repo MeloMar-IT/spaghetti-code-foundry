@@ -56,7 +56,7 @@ const maybeManifest = (path) => {
 const GIT_MAX = positive(env.FACTORY_DEPS_GIT_MAX_BYTES, 64 * 1024 * 1024);
 const STATE_MAX = 4 * 1024 * 1024;
 
-// The scanner sees no credential and none of the agents' answers (FACTORY_OUT_*, and their SCF_OUT_* copies).
+// The scanner sees no credential and none of the agents' answers (the FACTORY_OUT_ variables, and the copies of them under the short prefix).
 const scannerEnv = () => {
   const out = E.depsToolEnv(env);
   for (const k of Object.keys(out)) if (/^(?:FACTORY|SCF)_OUT_/.test(k)) delete out[k];
