@@ -36,11 +36,12 @@ export const SHIPPED_STEPS = [
   "fixed_tests", "force_split", "guard", "handoff", "hotfix_branch", "hotfix_done", "implement", "list_issues", "lock", "make_final", "measure", "merge_back",
   "merge_develop", "wait_develop", "wait_back", "merge_main", "pick", "plan", "plan_rewrite", "plan_check", "plan_review", "plan_stories", "post", "post_plan", "pretest_merge", "pretest_tests", "publish", "pull_ticket", "push",
   "push_back", "push_develop", "push_feature", "push_main", "read_issue", "read_issues", "red_back", "red_develop", "red_main", "rehearsal", "rehearsal_failed", "release_gate", "release_held", "release_pr", "report", "resolve",
-  "resolve_back", "resolve_conflicts", "review", "review_1", "review_2", "review_gate", "revise_gate", "revise_plan", "risk_gate", "round", "run_tests", "run_tests_1",
+  "resolve_back", "resolve_conflicts", "review", "review_1", "review_2", "revise_gate", "revise_plan", "risk_gate", "round", "run_tests", "run_tests_1",
   "run_tests_2", "screen", "send_back", "size_gate", "slow_tests", "sonar_scan", "sonar_fix_start", "sonar_fix_batch", "sonar_fix_code", "sonar_fix_claims", "sonar_fix_opinion", "sonar_fix_guard", "sonar_fix_tests", "sonar_fix_rescan", "sonar_fix_review", "sonar_fix_verdict", "sonar_learn", "sonar_learn_write", "sonar_learn_check", "sonar_learn_commit", "sonar_skill", "sonar_skill_decide", "sonar_skill_check", "sonar_skill_pr", "sonar_skill_pending", "sonar_fix_end", "sonar_deliver_merge", "sonar_deliver_risky", "sonar_deliver_tests", "sonar_deliver_push", "sonar_deliver_end", "split_check", "split_gate", "split_rewrite", "tag_hotfix", "test_back", "test_budget_1", "test_budget_2", "test_develop", "test_main", "upload", "verify", "wait_for_area", "wait_for_merge",
   "wait_for_story", "wait_local_tree", "wait_quiet_develop", "write",
   "risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3",
   "security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle",
+  "risky_collect", "findings_list", "fix_findings", "findings_confirm",
   "risky_approve", "risky_gate_develop", "risky_gate_back", "risky_check_back", "reliability_review_back", "risky_back_stop",
 ] as const;
 

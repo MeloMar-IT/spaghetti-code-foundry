@@ -25,14 +25,22 @@ describe("the risky-area steps in the story flows", () => {
     const at = ids.indexOf("risky_check");
     expect(ids[ids.indexOf("security_settle") + 1]).toBe("risky_check");
     expect(ids.indexOf("run_tests_2")).toBeLessThan(at);
-    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
+    const risky = ["risky_check", "risky_round", "reliability_review", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"];
+    // issue-gitflow (#1755): risky_collect follows the review; the list, the one fix step and the confirm pass follow the approval
+    const gitflow = ["risky_check", "risky_round", "reliability_review", "risky_collect", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve",
+      "findings_list", "fix_findings", "run_tests_1", "test_budget_2", "review_2", "findings_confirm"];
+    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(name === "issue-gitflow" ? gitflow : risky);
   });
 
   it.each(FLOWS)("%s: the reviews go to the security gate, not to docs", (name) => {
     for (const id of ["review_1", "review_2"]) {
-      expect((stepOf(name, id) as ClaudeStep).routes).toEqual([{ if: "^VERDICT: APPROVE\\s*$", goto: "security_gate" }]);
+      // issue-gitflow (#1755): no route; whatever the review says, the list of findings decides what happens next
+      if (name === "issue-gitflow") {
+        expect(stepOf(name, id)).toMatchObject({ on_success: "security_gate" });
+        expect((stepOf(name, id) as ClaudeStep).routes).toBeUndefined();
+      } else expect((stepOf(name, id) as ClaudeStep).routes).toEqual([{ if: "^VERDICT: APPROVE\\s*$", goto: "security_gate" }]);
     }
-    if (name === "issue-gitflow") expect((stepOf(name, "review_gate") as ShellStep).routes).toEqual([{ if: "^DONE\\s*$", goto: "security_gate" }]);
+    if (name === "issue-gitflow") expect(load(name).steps.map((s) => s.id)).not.toContain("review_gate");
   });
 
   it.each(FLOWS)("%s: the control fields of the steps", (name) => {
@@ -43,17 +51,17 @@ describe("the risky-area steps in the story flows", () => {
     expect(check.on_success).toBe("docs");
     // 3 passes for the story's own rounds, 3 more for rechecks after the code changed again (#1130)
     expect(check.max_visits).toBe(6);
-    expect(check.routes?.map((r) => r.goto)).toEqual(["reliability_review", "risky_approve", "risky_round"]);
+    expect(check.routes?.map((r) => r.goto)).toEqual(name === "issue-gitflow" ? ["risky_round", "reliability_review", "risky_approve", "reliability_review"] : ["reliability_review", "risky_approve", "risky_round"]);
     const round = stepOf(name, "risky_round") as ShellStep;
     expect(round).toMatchObject({ max_visits: 2, jump_only: true, on_success: "address_reliability" });
     expect(round.routes?.map((r) => r.goto)).toEqual(["fix_chain"]);
     const review = stepOf(name, "reliability_review") as ClaudeStep;
-    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: "risky_round" });
+    expect(review).toMatchObject({ agent_role: "reviewer", permission_mode: "dontAsk", allowed_tools: ["Read", "Glob", "Grep"], on_success: name === "issue-gitflow" ? "risky_collect" : "risky_round" });
     // the reviewer role gives Codex unless roles.reviewer says otherwise (#1388): no fixed agent on the step
     expect(review.agent).toBeUndefined();
     expect(review.on_failure).toBeUndefined();
     expect(review.skill_role).toBeUndefined();
-    expect(review.routes?.map((r) => r.goto)).toEqual(["risky_round", "risky_approve"]);
+    expect(review.routes?.map((r) => r.goto)).toEqual(name === "issue-gitflow" ? undefined : ["risky_round", "risky_approve"]);
     expect(review.max_visits).toBe(6);
     for (const id of ["fix_chain", "address_reliability"]) expect(stepOf(name, id)).toMatchObject({ resume: "implement", on_success: "run_tests_3" });
     expect(stepOf(name, "run_tests_3")).toMatchObject({ on_failure: "fix_tests_3", on_success: "risky_check" });
@@ -63,7 +71,9 @@ describe("the risky-area steps in the story flows", () => {
   it.each(FLOWS)("%s: the security review steps sit between fix_tests_2 and risky_check", (name) => {
     const ids = idsOf(name);
     const SEC = ["security_gate", "security_review", "security_round", "address_security", "run_tests_security", "fix_tests_security", "security_settle"];
-    expect(ids.slice(ids.indexOf("fix_tests_2") + 1, ids.indexOf("risky_check"))).toEqual(SEC);
+    // issue-gitflow (#1755): the fix loop of the security review is gone, the one fix step comes after the list
+    const gitflow = name === "issue-gitflow";
+    expect(ids.slice(ids.indexOf(gitflow ? "review_1" : "fix_tests_2") + 1, ids.indexOf("risky_check"))).toEqual(gitflow ? ["security_gate", "security_review", "security_round", "security_settle"] : SEC);
     expect(stepOf(name, "security_settle")).toMatchObject({ on_success: "risky_check", jump_only: true });
     const gate = stepOf(name, "security_gate") as ShellStep;
     expect(gate.on_success).toBe("security_review");
@@ -73,8 +83,9 @@ describe("the risky-area steps in the story flows", () => {
     expect(review.skill_role).toBeUndefined();
     expect(review.routes?.map((r) => r.goto)).toEqual(["security_round", "security_settle"]);
     const round = stepOf(name, "security_round") as ShellStep;
-    expect(round).toMatchObject({ max_visits: 3, jump_only: true, on_success: "address_security" });
+    expect(round).toMatchObject({ max_visits: 3, jump_only: true, on_success: gitflow ? "risky_check" : "address_security" });
     expect(round.routes).toEqual([{ if: "^NEXT: settle\\s*$", goto: "security_settle" }]);
+    if (gitflow) return;
     expect(stepOf(name, "address_security")).toMatchObject({ resume: "implement", on_success: "run_tests_security" });
     if (name !== "issue-deliver") expect((stepOf(name, "address_security") as ClaudeStep).allow_commands).toEqual(["images", "project_scripts", "read_only"]);
     expect(stepOf(name, "run_tests_security")).toMatchObject({ on_failure: "fix_tests_security", on_success: "security_review" });
@@ -121,7 +132,7 @@ describe("the risky-area steps in the story flows", () => {
   });
 
   it("only a [high] line of the changed behaviour blocks, and only a VERDICT: APPROVE line passes", () => {
-    const [block, pass] = (stepOf("issue-gitflow", "reliability_review") as ClaudeStep).routes!.map((r) => new RegExp(r.if, "m"));
+    const [block, pass] = (stepOf("issue-code-daily", "reliability_review") as ClaudeStep).routes!.map((r) => new RegExp(r.if, "m"));
     for (const yes of ["[high] a.ts:1 x", "  [High] [changed] x", "- [HIGH] x", "**[high]** x", "1. [high] x", "ok\n[high] x"]) expect(block!.test(yes), yes).toBe(true);
     for (const no of ["[medium] x", "[high] [untouched] x", "[low] x", "no [high] problems", "SEVERITY: high", "VERDICT: APPROVE"]) expect(block!.test(no), no).toBe(false);
     expect(pass!.test("text\nVERDICT: APPROVE")).toBe(true);
@@ -129,16 +140,23 @@ describe("the risky-area steps in the story flows", () => {
   });
 
   it.each(FLOWS)("%s: the three fix prompts tell the coder never to remove areas or chain tests", (name) => {
-    for (const id of ["fix_chain", "address_reliability", "fix_tests_3"]) {
+    for (const id of name === "issue-gitflow" ? ["fix_chain", "address_reliability", "fix_tests_3", "fix_findings"] : ["fix_chain", "address_reliability", "fix_tests_3"]) {
       const prompt = (stepOf(name, id) as ClaudeStep).prompt;
       expect(prompt, id).toContain("Never remove an area, a path or a chain test from `risky_paths`");
       expect(prompt, id).toContain("never delete, disable, skip, rename or weaken a chain test");
     }
-    expect((stepOf(name, "fix_tests_2") as ClaudeStep).prompt).not.toContain("risky_paths");
+    if (name !== "issue-gitflow") expect((stepOf(name, "fix_tests_2") as ClaudeStep).prompt).not.toContain("risky_paths");
   });
 
   it("gitflow: run_tests_3 runs the static gate and fix_tests_3 has the static note", () => {
-    expect((stepOf("issue-gitflow", "run_tests_3") as ShellStep).run).toBe((stepOf("issue-gitflow", "run_tests_2") as ShellStep).run);
+    // the rechecks keep the gate that stops at a failed static check; the two passes of the story record it and run the tests (#1755)
+    const stops = (id: string) => (stepOf("issue-gitflow", id) as ShellStep).run;
+    expect(stops("run_tests_3")).toContain("static checks FAILED (exit $scode) — the tests of this loop did not run");
+    expect(stops("run_tests_3")).not.toContain("static-failed");
+    for (const id of ["run_tests", "run_tests_1"]) {
+      expect(stops(id), id).toContain('> "{{run.dir}}/static-failed"');
+      expect(stops(id), id).not.toContain("the tests of this loop did not run");
+    }
     expect((stepOf("issue-gitflow", "fix_tests_3") as ClaudeStep).prompt).toContain("A failed static check (type check, lint) counts as a failing test");
     expect((stepOf("issue-code-daily", "fix_tests_3") as ClaudeStep).prompt).not.toContain("static check");
     expect((stepOf("issue-gitflow", "reliability_review") as ClaudeStep).prompt).toContain("git diff origin/{{vars.develop_branch}}...HEAD");

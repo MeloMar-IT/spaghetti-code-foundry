@@ -40,7 +40,7 @@ const plain = (id: string, run: string, over: Loose = {}): Step => ({ id, type: 
 const report = (status: string, result: string) =>
   JSON.stringify({ version: 1, status, notes: [], blocked: false, areas: [{ name: "core", paths: ["src/"], changed: ["src/story.ts"], more: 0 }], tests: [{ file: "tests/core.test.js", areas: ["core"], result, detail: "" }] });
 const CHECK_OK = `printf '%s' '${report("ok", "passed")}' > "{{run.dir}}/risky-check.json"; echo "RISKY: ok"`;
-const CHECK_MISSING = `printf '%s' '${report("missing", "failed")}' > "{{run.dir}}/risky-check.json"; echo "RISKY: missing"`;
+const CHECK_MISSING = `printf '%s' '${report("missing", "failed")}' > "{{run.dir}}/risky-check.json"; echo "RISKY: missing"; echo "NEXT: risky_round"`;
 const APPROVE = "echo 'looks fine'; echo 'SEVERITY: none'; echo 'VERDICT: APPROVE'";
 const MEDIUM = "echo '[medium] src/c.ts:3 a hang'; echo 'SEVERITY: medium'; echo 'VERDICT: CHANGES'";
 
@@ -52,7 +52,8 @@ const exec = (steps: Step[], dir: string) => {
   });
 };
 type Summary = Awaited<ReturnType<typeof exec>>;
-const ids = (s: Summary) => s.history.map((h) => h.id);
+// risky_collect (#1755) is the step between a review and its next step; the cases tell the steps around it
+const ids = (s: Summary) => s.history.map((h) => h.id).filter((id) => id !== "risky_collect");
 const runDirOf = (s: Summary) => s.runDir;
 
 describe("before the commit: code changed after the approval (fix_fixed_tests)", () => {
@@ -70,6 +71,7 @@ describe("before the commit: code changed after the approval (fix_fixed_tests)",
       plain("done", "echo done", { on_success: "end" }),
       stub("risky_check", CHECK_OK),
       stub("reliability_review", APPROVE),
+      keep("risky_collect"),
     ], st.dir);
     expect(s.status).toBe("succeeded");
     expect(ids(s)).toEqual([
@@ -107,6 +109,7 @@ describe("before the commit: code changed after the approval (fix_fixed_tests)",
       // the review of the recheck finds a problem once
       stub("risky_check", CHECK_OK),
       stub("reliability_review", `if [ ! -f "{{run.dir}}/reviewed" ]; then echo 1 > "{{run.dir}}/reviewed"; ${MEDIUM}; else ${APPROVE}; fi`),
+      keep("risky_collect"),
       keep("risky_round"),
       stub("address_reliability", 'echo "addressed" > src/work.ts; echo addressed'),
       stub("run_tests_3", "echo tests pass"),
@@ -161,6 +164,7 @@ describe("before develop is pushed: a repair of the merge after the approval (re
       keep("risky_gate_develop"),
       stub("risky_check", CHECK_OK),
       stub("reliability_review", APPROVE),
+      keep("risky_collect"),
       keep("risky_approve"),
       merge,
       plain("test_develop", "echo tests pass", { on_success: "risky_gate_develop" }),
