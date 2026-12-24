@@ -20,6 +20,7 @@ import { foundryDir } from "../self-update-state.js";
 import { factoryHome } from "../home.js";
 import { changesToday } from "../ops/governor.js";
 import { pluginProblems, readFilePlugins, type PluginProblem } from "../plugins/load.js";
+import { codePlatformProblems } from "../code-platforms/project.js";
 import type { ServiceView } from "../services/supervisor.js";
 import type { SupervisorView } from "../supervise.js";
 import { send } from "./http.js";
@@ -226,7 +227,7 @@ export function health(ctx: ApiContext, now = new Date()): Health {
   const skillProblems = skillAll.slice(0, MAX_SKILL_PROBLEMS);
 
   const list = problems.map(safe);
-  const pluginAll = ctx.plugins ? pluginProblems(ctx.plugins, readFilePlugins()) : [];
+  const pluginAll = [...(ctx.plugins ? pluginProblems(ctx.plugins, readFilePlugins()) : []), ...codePlatformProblems(cfg)];
   const services = ctx.services?.view() ?? [];
   const serviceProblems = services.filter((x) => x.state === "refused" || x.state === "waiting" || x.problem !== undefined).length;
   const count = list.length + skillAll.length + pluginAll.length + serviceProblems;

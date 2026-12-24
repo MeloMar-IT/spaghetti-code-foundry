@@ -81,11 +81,18 @@ export interface CodePlatform {
   comment(repo: string, id: number, body: string, signal: AbortSignal): Answer<{ id: string }>;
 }
 
+/** What a caller may add to a call: its own cancel signal and a deadline; the deadline never exceeds the contract's. */
+export interface CallOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 /** What the Foundry calls: checked arguments, a deadline, checked answers. Rejects with CodePlatformError. */
 export interface CodePlatformHandle {
   readonly name: string;
   readonly plugin: string;
-  openChange(change: NewChange): Promise<OpenedChange>;
+  /** `options.signal` (the caller's cancel) and `options.timeoutMs` (shorter than the contract's deadline) only shorten the call. */
+  openChange(change: NewChange, options?: CallOptions): Promise<OpenedChange>;
   updateChange(repo: string, id: number, edit: ChangeEdit): Promise<void>;
   mergeChange(repo: string, id: number, options: MergeOptions): Promise<MergeOutcome>;
   checks(repo: string, ref: string): Promise<ChangeCheck[]>;
@@ -267,8 +274,9 @@ function fail(reg: Registration, reason: string): CodePlatformError {
 }
 
 /** The guarded call: a deadline with an abort, a cap of waiting calls, a checked answer. */
-async function call<T>(reg: Registration, fn: CodePlatformFunction, timeoutMs: number, invoke: (signal: AbortSignal) => unknown, check: (v: unknown) => T | undefined): Promise<T> {
+async function call<T>(reg: Registration, fn: CodePlatformFunction, timeoutMs: number, invoke: (signal: AbortSignal) => unknown, check: (v: unknown) => T | undefined, outer?: AbortSignal): Promise<T> {
   if (reg.disposed) throw new CodePlatformError(`code platform "${reg.name}" is no longer supplied`);
+  if (outer?.aborted) throw new CodePlatformError(`code platform "${reg.name}": ${fn}() was not called because the run was cancelled`);
   if (reg.waiting >= MAX_WAITING_CALLS) throw fail(reg, `${fn}() has ${MAX_WAITING_CALLS} calls waiting`);
   const controller = new AbortController();
   reg.waiting++;
@@ -281,6 +289,15 @@ async function call<T>(reg: Registration, fn: CodePlatformFunction, timeoutMs: n
     }, timeoutMs);
     timer.unref();
   });
+  // a cancel settles the call at once, even when the plugin ignores its signal
+  let onOuter: () => void = () => undefined;
+  const cancelled = new Promise<"cancelled">((resolve) => {
+    onOuter = () => {
+      controller.abort();
+      resolve("cancelled");
+    };
+  });
+  outer?.addEventListener("abort", onOuter, { once: true });
   let pending: Promise<unknown>;
   try {
     pending = Promise.resolve(invoke(controller.signal));
@@ -293,13 +310,19 @@ async function call<T>(reg: Registration, fn: CodePlatformFunction, timeoutMs: n
     () => void reg.waiting--,
   );
   let threw = false;
-  let r: { v: unknown } | "timeout" = "timeout";
+  let r: { v: unknown } | "timeout" | "cancelled" = "timeout";
   try {
-    r = await Promise.race([pending.then((v) => ({ v })), limit]);
+    r = await Promise.race([pending.then((v) => ({ v })), limit, cancelled]);
   } catch {
     threw = true;
   } finally {
     clearTimeout(timer);
+    outer?.removeEventListener("abort", onOuter);
+  }
+  // a cancelled run gets no answer, even a late one: the caller is told, and the plugin's failure is not reported
+  if (r === "cancelled" || outer?.aborted) {
+    controller.abort();
+    throw new CodePlatformError(`code platform "${reg.name}": ${fn}() was cancelled`);
   }
   if (threw) throw fail(reg, `${fn}() failed`);
   if (r === "timeout" || performance.now() - started > timeoutMs) {
@@ -403,12 +426,14 @@ export function suppliedCodePlatform(name: string, o?: { timeoutMs?: number }): 
   return Object.freeze({
     name: reg.name,
     plugin: reg.plugin,
-    async openChange(change: NewChange): Promise<OpenedChange> {
+    async openChange(change: NewChange, options?: CallOptions): Promise<OpenedChange> {
       const c = readChange(reg, change);
-      return call(reg, "openChange", t, (sig) => f.openChange(c, sig), (v) => {
+      const asked = options?.timeoutMs;
+      const limit = typeof asked === "number" && Number.isFinite(asked) && asked > 0 ? Math.min(asked, t) : t;
+      return call(reg, "openChange", limit, (sig) => f.openChange(c, sig), (v) => {
         const p = OpenedSchema.safeParse(v);
         return p.success ? { id: p.data.id, url: p.data.url } : undefined;
-      });
+      }, options?.signal);
     },
     async updateChange(repo: string, id: number, edit: ChangeEdit): Promise<void> {
       const a = checkRepoId(reg, "updateChange", repo, id);
