@@ -250,7 +250,7 @@ describe("filters", () => {
   it("has the user and action choices", async () => {
     await show();
     expect(field("user").all("option").map((o) => o.textContent)).toEqual(["All users", "Ann (ann@example.com)", "Bob (bob@example.com)"]);
-    expect(field("action").all("option")).toHaveLength(90); // "All actions" and 89 actions, with the three fault hotfix ones (#1805), the mail ones (#1373, #1374), the two Copilot token ones (#1661), the four second-factor ones (#1704) and the four role and grant ones (#1702)
+    expect(field("action").all("option")).toHaveLength(92); // "All actions" and 91 actions, with the two deploy token ones (#1789), the three fault hotfix ones (#1805), the mail ones (#1373, #1374), the two Copilot token ones (#1661), the four second-factor ones (#1704) and the four role and grant ones (#1702)
     expect(field("action").all("option")[0]!.textContent).toBe("All actions");
   });
   it("adds the service accounts to the user choices, and goes on without them when they cannot be read", async () => {
