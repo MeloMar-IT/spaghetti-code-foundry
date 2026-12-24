@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { h, mount, table, tableBox } from "./dom.js";
+import { h, mount, table, tableBox, toast } from "./dom.js";
 import { emptyState, errorState, explainError, loadingState, permissionState } from "./states.js";
 
 // The pages of the faults a product reported (#1804): the list of one repository (#/product-faults?repo=owner/name) and one fault
@@ -104,7 +104,50 @@ export async function renderProductFault(box, { id, onName, a = api } = {}) {
     inv.evidence?.length ? list(inv.evidence.map((e) => `${e.kind}: ${e.text}`)) : null,
     inv.files?.length ? [h("h3", {}, "Files"), list(inv.files)] : null,
     inv.todo ? [h("h3", {}, f.forPerson ? "For a person" : "To do"), h("p", {}, inv.todo)] : null) : null;
-  mount(box, facts, found,
+  const redraw = () => { if (!closed) void renderProductFault(box, { id, onName, a }); };
+  mount(box, facts, hotfixBlock(f, a, id, redraw), found,
     h("h2", {}, "Fault text"), h("pre", { class: "fault-text" }, f.text));
   return () => { closed = true; };
+}
+
+const HOTFIX_WORDS = {
+  waiting: "Urgent: the change waits for a decision",
+  approved: "Urgent: hotfix approved",
+  declined: "Urgent: built as a normal bug",
+  normal: "Urgent: built as a normal bug",
+};
+
+/** The urgent part of the page (#1805): where the hotfix stands, and the buttons that fit. Each press calls the server once and draws the page again. */
+function hotfixBlock(f, a, id, redraw) {
+  const stage = f.hotfix;
+  const canAct = stage === "waiting" && f.verdict === "bug";
+  const buttons = [];
+  const press = (action, label, { primary = false, disabled = false } = {}) => {
+    const b = h("button", {
+      type: "button",
+      class: primary ? "primary" : "",
+      onClick: async () => {
+        b.disabled = true;
+        try {
+          await a.productFaultHotfix(id, action);
+          redraw();
+        } catch (e) {
+          b.disabled = disabled;
+          toast(explainError(e, { what: "Could not save this." }), "error");
+        }
+      },
+    }, label);
+    b.disabled = disabled;
+    buttons.push(b);
+  };
+  if (!f.urgent && !f.story) press("urgent", "Mark urgent");
+  if (canAct && !f.hotfixOff) press("approve", "Approve hotfix", { primary: true, disabled: !!f.approveRefused });
+  if (canAct) press("decline", "Build as a normal bug");
+  if (!stage && !buttons.length) return null;
+  return h("div", { class: "fault-hotfix" },
+    stage ? h("p", {}, HOTFIX_WORDS[stage] ?? "Urgent") : null,
+    f.hotfixNote ? h("p", { class: "muted" }, f.hotfixNote) : null,
+    canAct && f.hotfixOff ? h("p", { class: "muted" }, f.hotfixOff) : null,
+    canAct && f.approveRefused ? h("p", { class: "muted" }, f.approveRefused) : null,
+    buttons.length ? h("div", { class: "row" }, buttons) : null);
 }

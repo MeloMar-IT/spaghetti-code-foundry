@@ -3,6 +3,8 @@ import { createJiraSource } from "./jira-source.js";
 export { createJiraSource };
 
 const ALLOWED = ["site", "email", "token_secret", "project", "jql", "status_in_progress", "status_done"];
+/** What the plugin needs (plugin API 0.8): its options, the stored token named in token_secret, and the host of the Jira site. */
+export const needs = { settings: [...ALLOWED], secrets: [{ option: "token_secret" }], hosts: [{ option: "site" }] };
 const PROJECT_RE = /^[A-Za-z][A-Za-z0-9_]{0,29}$/;
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;

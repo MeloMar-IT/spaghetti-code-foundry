@@ -102,6 +102,20 @@ const ERROR_LINE = /(Error|Exception)\b.*:|^\s*(expected|Expected|assert)\b/;
 /** Whether a name has text before and after its last dot (`Class.method`). */
 const isDotted = (name) => name.lastIndexOf(".") > 0 && !name.endsWith(".");
 
+/**
+ * A gradle line `Class > test FAILED` as { cls, name }, read with string methods: the regular expression for it
+ * (`^(\S.*?)\s>\s(.+?)\sFAILED$`) takes quadratic time on a long line of repeated ` > `.
+ */
+function gradleFailed(l) {
+  if (!/^\S/.test(l) || !/\sFAILED$/.test(l)) return undefined;
+  const sep = /\s>\s/.exec(l);
+  if (!sep) return undefined;
+  const rest = l.slice(sep.index + sep[0].length);
+  // The rest is `<name><space>FAILED`, with a name of at least one character.
+  if (rest.length < " FAILED".length + 1) return undefined;
+  return { cls: l.slice(0, sep.index), name: rest.slice(0, -" FAILED".length) };
+}
+
 /** The failing tests a test log names: vitest (without its project label), jest, pytest, go, gradle and maven lines. */
 export function fromLog(text) {
   const lines = String(text).replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").split("\n");
@@ -113,6 +127,7 @@ export function fromLog(text) {
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     let m;
+    let g;
     if ((m = /^\s*FAIL\s+(\S(?:.*\S)?)\s*$/.exec(l))) {
       const name = withoutTag(m[1].replace(PROJECT_LABEL, ""));
       let message = "";
@@ -122,7 +137,7 @@ export function fromLog(text) {
     } else if ((m = /^\s*●(\s.*)$/.exec(l)) && m[1].slice(2, -1).includes("›")) out.push({ test: tidy(m[1].trimStart()), message: tidy(nextText(i)) });
     else if ((m = /^FAILED\s+(\S+)(?:\s+-(\s.+))?$/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(m[2]?.trimStart() ?? "") });
     else if ((m = /^\s*--- FAIL:\s+(\S+)/.exec(l))) out.push({ test: tidy(m[1]), message: tidy(nextText(i)) });
-    else if ((m = /^(\S.*?)\s>\s(.+?)\sFAILED$/.exec(l))) out.push({ test: tidy(`${m[1]} > ${m[2]}`), message: tidy(nextText(i)) });
+    else if ((g = gradleFailed(l))) out.push({ test: tidy(`${g.cls} > ${g.name}`), message: tidy(nextText(i)) });
     else if ((m = /^\[ERROR\]\s+([\w$.]+)(?::\d+)?(\s.+)$/.exec(l)) && isDotted(m[1])) out.push({ test: tidy(m[1]), message: tidy(m[2].trimStart()) });
   }
   return dedupe(out);

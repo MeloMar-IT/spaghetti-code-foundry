@@ -313,6 +313,7 @@ const EXAMPLES: Record<string, Example> = {
   "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
   "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
   "GET product-faults/:id": { path: `product-faults/${"0".repeat(64)}`, user: 404, admin: 404 },
+  "POST product-faults/:id/hotfix": { path: `product-faults/${"0".repeat(64)}/hotfix`, body: { action: "urgent" }, user: 404, admin: 404 },
   "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
   "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
@@ -503,6 +504,10 @@ describe("the table", () => {
     expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
     expect(findRule("POST", ["campaigns", "a", "start"])?.path).toBe("campaigns/:id/start");
     expect(findRule("POST", ["campaigns", "a", "approve"])?.path).toBe("campaigns/:id/approve");
+    const hotfix = findRule("POST", ["product-faults", "a", "hotfix"]);
+    expect(hotfix?.path).toBe("product-faults/:id/hotfix");
+    expect(hotfix?.permission).toBe("approve");
+    expect(hotfix?.scope).toBe("fault");
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
@@ -546,7 +551,7 @@ describe("the table", () => {
   });
 
   it("gives every rule a scope that fits it (#817)", () => {
-    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none"];
+    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none", "fault"];
     for (const r of RULES) {
       expect(scopes, ruleKey(r)).toContain(r.scope);
       expect(r.user === "no", ruleKey(r)).toBe(r.scope === "admin");

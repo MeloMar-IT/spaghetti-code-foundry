@@ -14,18 +14,29 @@ interface VisitTime { readonly each: number; readonly total: number }
 const slowBy = ({ each, total }: VisitTime, usualMs: number, factor: number) => each > factor * usualMs && total > SLOW_FLOOR_MS;
 /** An agent visit of the history: its whole working time, and its time per model turn and per tool call (0 without calls). */
 interface VisitRate { readonly total: number; readonly turn: number; readonly call: number }
+// (`call` is 0 without calls, or when the tool time holds the visit's own test runs or its counts are unknown, #1880.)
 
 /**
  * The speed of an agent visit (#1681). Undefined for every other step, for a record without complete and valid figures,
  * and when the figures do not describe the visit: time lost to the network (they cover the final try only), a wait for a
  * lock (it is inside the tool time, at an unknown call), or more than 2 minutes of the visit outside the measured session.
  */
-function ratesOf(r: Pick<StepRecord, "type" | "agentTime" | "netLostMs" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs">): { turn: number; call: number } | undefined {
+function ratesOf(r: Pick<StepRecord, "type" | "agentTime" | "netLostMs" | "durationMs" | "slotWaitMs" | "pausedMs" | "lockWaitMs" | "testRuns" | "testRunsMissing">): { turn: number; call: number } | undefined {
   const t = r.agentTime;
   if (r.type !== "claude" || !t || (validMs(r.netLostMs) && r.netLostMs > 0) || (validMs(r.lockWaitMs) && r.lockWaitMs > 0)) return undefined;
   if (!Number.isSafeInteger(t.turns) || t.turns < 1 || !Number.isSafeInteger(t.calls) || t.calls < 0 || !validMs(t.modelMs) || !validMs(t.toolMs)) return undefined;
   if (workMs(r) - t.modelMs - t.toolMs > SLOW_FLOOR_MS) return undefined;
-  return { turn: t.modelMs / t.turns, call: t.calls ? t.toolMs / t.calls : 0 };
+  // Its tool time holds its own test runs: the time per call is then 0 ("not comparable"), only the turns are compared (#1880).
+  return { turn: t.modelMs / t.turns, call: t.calls && !ownTestRuns(r) ? t.toolMs / t.calls : 0 };
+}
+
+/**
+ * The visit ran tests itself, or its test counts are not known: its tool time then holds test runs (#1880).
+ * Counts every kind of run that takes time (full, narrow, per file, stopped), not the ones that only reused a pass.
+ */
+function ownTestRuns(r: Pick<StepRecord, "testRuns" | "testRunsMissing">): boolean {
+  const t = r.testRuns;
+  return r.testRunsMissing === true || count(t?.full) + count(t?.below) + count(t?.alone) + count(t?.stopped) > 0;
 }
 
 /**
@@ -333,6 +344,8 @@ export interface StepVisit extends SlowVisit {
   usualSlowShare: number;
   /** The figure the slow rule compares (see judgedWorkMs): per test file or full test run, or the whole working time of an agent step. */
   perRunMs: number;
+  /** Agent visits only: `compared` when its speeds were compared with usual speeds, `whole` when its whole working time alone decided. Absent for other steps. */
+  speed?: "compared" | "whole";
 }
 
 /**
@@ -370,13 +383,18 @@ export function stepVisits(run: RunSummary, history: DurationHistory, factor = S
     const pool = flowSpeeds(h);
     const turnBase = rates && baseFor(own, pool, (u) => enoughTurns(u, minSamples));
     const callBase = rates?.call ? baseFor(own, pool, (u) => enoughCalls(u, minSamples)) : turnBase;
-    if (rates && turnBase && callBase) {
-      const slower = slowerThan(turnBase, callBase, factor, minSamples);
+    // Without a usable tool-call baseline, tool time is not compared and the turns decide (#1880).
+    if (rates && turnBase) {
+      const slower = slowerThan(turnBase, callBase ?? [], factor, minSamples);
       slow &&= slower(rates);
+      // The usual visits are judged on the same dimensions as this visit: tool time only when this visit has its own (#1880).
+      const slowerLike = (s: VisitRate) => slower(rates.call > 0 ? s : { turn: s.turn, call: 0 });
       // Pooled speeds belong to other steps: the share stays the whole-time share unless both baselines are the step's own.
-      if (own && turnBase === own && callBase === own) usualSlowShare = own.filter((s) => slowBy({ each: s.total, total: s.total }, usualMs, factor) && slower(s)).length / own.length;
+      // Without a tool-call baseline only the turns decide, for this visit and for the usual ones (slower has no tool median then).
+      if (own && turnBase === own && (callBase === own || callBase === undefined)) usualSlowShare = own.filter((s) => slowBy({ each: s.total, total: s.total }, usualMs, factor) && slowerLike(s)).length / own.length;
     }
-    out.push({ id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs), slow, usualSlowShare, perRunMs: perRun });
+    const speed = isAgentStep(r) ? (rates && turnBase ? "compared" : "whole") : undefined;
+    out.push({ id: r.id, visit, endedAt: started + r.durationMs, durationMs: took, usualMs: Math.round(usualMs), slow, usualSlowShare, perRunMs: perRun, ...(speed ? { speed } : {}) });
   }
   return out;
 }

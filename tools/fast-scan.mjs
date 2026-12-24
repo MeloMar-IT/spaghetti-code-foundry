@@ -102,6 +102,25 @@ try {
 
   const { shown, elsewhere } = fast.inChangedFiles(found, changed, roots);
   const cleaned = fast.orderScanFindings(shown.map((f) => fast.cleanFinding(f, f.file)));
+  // The rules found in the changed files are kept in the run folder for the learned security rules (#1719): the daily release counts them.
+  // Each pass writes the same file again. A failure here never changes the verdict.
+  try {
+    const learn = await import(new URL("../dist/security-learn.js", import.meta.url).href);
+    const file = join(runDir, "security-learn", learn.FINDINGS_FILE);
+    mkdirSync(join(runDir, "security-learn"), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      // the rules of the earlier passes of this run stay: a finding that the fix step removed is still a repeated one
+      const earlier = learn.parseFindings(readFile(file));
+      const rules = learn.mergeFoundRules(earlier?.rules ?? [], learn.foundRules(shown));
+      writeFileSync(tmp, learn.findingsContent({ run: env.FACTORY_RUN_ID ?? "", repo: learn.repoKey(env.FACTORY_VAR_GITHUB_REPO), story: learn.storyKey(env.FACTORY_VAR_ISSUE, env.FACTORY_RUN_ID), rules }), { mode: 0o600 });
+      renameSync(tmp, file);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  } catch (e) {
+    say(`scanners: the findings could not be recorded for the learned security rules (${line(e?.code ?? e?.message ?? "error", 100)})`);
+  }
   const roundsFile = join(runDir, fast.SCAN_ROUNDS_FILE);
   const roundsText = readFile(roundsFile);
   const runJson = readFile(join(runDir, "run.json"));

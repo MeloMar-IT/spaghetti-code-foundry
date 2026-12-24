@@ -61,6 +61,8 @@ export interface DetectorInput {
   queue: ReturnType<Scheduler["queue"]>;
   /** The queue with the monitor's own story jobs too: only to tell whether a bug story is live. */
   liveQueue?: ReturnType<Scheduler["queue"]>;
+  /** Every run and active run, the monitor's own story runs included: only to name who holds a lock or the merge turn. */
+  holders?: { runs: RunSummary[]; active: ActiveRun[] };
   /** The monitor's own id: its log lines are not evidence. */
   monitorId: string;
   /** When the server woke up after a sleep (set only for the check right after it). */
@@ -194,7 +196,23 @@ export function failure(run: RunSummary): { step: string; error: string; record?
   return { step: record?.id ?? "", error: (record?.error ?? reason).trim(), record };
 }
 
-export const ownerRepo = (r: RunSummary): string | undefined => {
+/** The failed step that started the trouble: a step that only handles another step's failure (`on_failure`) steps back to it. */
+export function rootFailure(run: RunSummary): { step: string; error: string; type?: string; output?: string } {
+  const f = failure(run);
+  const history = Array.isArray(run.history) ? run.history : [];
+  let idx = failedIndex(history);
+  let record = f.record;
+  for (let i = 0; i < 8 && record && idx > 0 && !record.parent; i++) {
+    const prev = history[idx - 1];
+    const step = prev && run.flowDef?.steps?.find((s) => s.id === prev.id);
+    if (!prev || prev.ok || prev.parent || !step || step.on_failure !== record.id) break;
+    idx--;
+    record = prev;
+  }
+  return { step: record?.id ?? f.step, error: (record?.error ?? f.error).trim(), type: record?.type, output: record?.output };
+}
+
+export const ownerRepo =(r: RunSummary): string | undefined => {
   const v = r.vars?.github_repo;
   return v && v !== "owner/repo" && /^[\w.-]+\/[\w.-]+$/.test(v) ? v : undefined;
 };
