@@ -81,6 +81,7 @@ import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
 import { environmentRoutes } from "./api-environments.js";
+import { deployRoutes, deploysOf } from "./api-deploy.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
 import { restartRoutes, type SettingsRestart } from "./api-restart.js";
@@ -291,7 +292,7 @@ export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse,
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -737,6 +738,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     resolvePendingAiAudit(ctx.diagLog);
     stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
     stopDeployRecovery = startDeployTokenRecovery({ log: ctx.diagLog, off: retired });
+    // deploys of environments (#1790): a start that was cut off is finished, open runs are followed again
+    if (!retired()) deploysOf(ctx, retired).resume();
     auditSweep();
     resolveMailIntents(ctx.diagLog);
     replayRoleAudits(ctx.diagLog);
@@ -1203,6 +1206,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       stopDependencySweep();
       stopCopilotRecovery();
       stopDeployRecovery();
+      deploysOf(ctx).stop();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();

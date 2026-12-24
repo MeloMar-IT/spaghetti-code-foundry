@@ -109,6 +109,7 @@ export const EVENT_ACTIONS = [
   "fault-urgent",
   "hotfix-approve",
   "hotfix-decline",
+  "deploy-start",
 ] as const;
 export type EventAction = (typeof EVENT_ACTIONS)[number];
 export const TARGET_MAX = 255;

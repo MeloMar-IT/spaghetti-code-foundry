@@ -322,6 +322,8 @@ const EXAMPLES: Record<string, Example> = {
   "POST campaigns/:id/approve": { path: `campaigns/${UNKNOWN}/approve`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
+  "POST repos/:id/environments/:env/deploy": { path: `repos/${UNKNOWN}/environments/staging/deploy`, body: { ref: "develop" }, user: 404, admin: 404 },
+  "GET repos/:id/deploys": { path: `repos/${UNKNOWN}/deploys`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
