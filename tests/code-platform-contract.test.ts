@@ -171,6 +171,59 @@ describe("the registry", () => {
   });
 });
 
+describe("the options of openChange (#1875)", () => {
+  const ok = { id: 1, url: "https://code.example/c" };
+  it("does not call the plugin when the passed signal is already aborted", async () => {
+    const open = vi.fn(() => ok);
+    supply({ ...fakeCodePlatform().platform, openChange: open });
+    const ac = new AbortController();
+    ac.abort();
+    expect((await rejection(suppliedCodePlatform("fake")!.openChange(change(), { signal: ac.signal }))).message).toContain("cancelled");
+    expect(open).not.toHaveBeenCalled();
+  });
+  it("aborts the plugin's signal when the passed signal aborts", async () => {
+    let seen: AbortSignal | undefined;
+    supply({ ...fakeCodePlatform().platform, openChange: (_c, s) => { seen = s; return new Promise(() => undefined); } });
+    const ac = new AbortController();
+    const p = rejection(suppliedCodePlatform("fake")!.openChange(change(), { signal: ac.signal, timeoutMs: 20 }));
+    await vi.waitFor(() => expect(seen).toBeDefined());
+    ac.abort();
+    expect(seen!.aborted).toBe(true);
+    expect((await p).message).toContain("was cancelled");
+  });
+  it("settles at once on cancel, even when the plugin ignores its signal", async () => {
+    supply({ ...fakeCodePlatform().platform, openChange: () => new Promise(() => undefined) });
+    const ac = new AbortController();
+    const p = rejection(suppliedCodePlatform("fake")!.openChange(change(), { signal: ac.signal }));
+    ac.abort();
+    expect((await p).message).toContain("was cancelled");
+  });
+  it("rejects a late successful answer after cancel, and reports nothing", async () => {
+    let answer!: (v: unknown) => void;
+    const { reports } = supply({ ...fakeCodePlatform().platform, openChange: () => new Promise((r) => (answer = r)) });
+    const ac = new AbortController();
+    const p = rejection(suppliedCodePlatform("fake")!.openChange(change(), { signal: ac.signal }));
+    ac.abort();
+    answer({ id: 1, url: "https://code.example/c" });
+    expect((await p).message).toContain("was cancelled");
+    expect(reports).toEqual([]);
+  });
+  it("applies a timeout shorter than the contract's and ignores a longer one", async () => {
+    fakeClock();
+    supply({ ...fakeCodePlatform().platform, openChange: () => new Promise(() => undefined) });
+    const h = suppliedCodePlatform("fake")!;
+    const short = rejection(h.openChange(change(), { timeoutMs: 1000 }));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await short).message).toContain("did not answer within");
+    const long = rejection(h.openChange(change(), { timeoutMs: 10 * 60_000 }));
+    let settled = false;
+    void long.then(() => void (settled = true));
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await long).message).toContain("did not answer within");
+  });
+});
 describe("the guard", () => {
   it("gives fixed words when the plugin throws or rejects, reports once, and never shows its text", async () => {
     const throwing = { ...fakeCodePlatform().platform, comment: () => { throw new Error("secret-xyz"); } };

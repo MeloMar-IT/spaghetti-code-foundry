@@ -23,8 +23,8 @@ beforeAll(async () => {
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
-const start = (mods: string[]) => {
-  writeFileSync(configPath(), yamlOf(mods));
+const start = (mods: string[], extraYaml = "") => {
+  writeFileSync(configPath(), yamlOf(mods) + extraYaml);
   return startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), watchers: false, claudeBin: resolve("tests/fixtures/fake-claude.mjs") });
 };
 const asAdmin = async (base: string) => signInAs(base);
@@ -106,6 +106,21 @@ describe("plugins at server start", () => {
       expect(await (await call(s.base, admin, "GET", "/api/config")).json()).not.toHaveProperty("plugins");
       expect(await (await call(s.base, admin, "GET", "/api/health")).json()).not.toHaveProperty("pluginProblems");
       expect(await (await call(s.base, admin, "GET", "/api/plugins")).json()).toMatchObject({ plugins: [], problems: [] });
+    } finally {
+      s.close();
+    }
+  });
+
+  it("lists a repository whose code platform no plugin supplies, in the plugin list and in health (#1875)", async () => {
+    const s = await start([], "code_platform:\n  repositories:\n    acme/app: nowhere\n");
+    try {
+      const admin = await asAdmin(s.base);
+      const listed = (await (await call(s.base, admin, "GET", "/api/plugins")).json()) as { problems: { plugin: string; reason: string }[] };
+      expect(listed.problems).toHaveLength(1);
+      expect(listed.problems[0]!.reason).toContain("acme/app");
+      expect(listed.problems[0]!.reason).toContain('"nowhere"');
+      const health = (await (await call(s.base, admin, "GET", "/api/health")).json()) as { pluginProblems?: { reason: string }[] };
+      expect(health.pluginProblems?.[0]?.reason).toContain('"nowhere"');
     } finally {
       s.close();
     }

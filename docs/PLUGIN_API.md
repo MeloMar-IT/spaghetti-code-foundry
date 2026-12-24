@@ -545,8 +545,10 @@ plugin kinds in the same style.
 `api.codePlatform(platform)` supplies a code platform, such as GitLab, for the change requests (pull
 requests), checks, reviews and comments the Foundry works with (#1873, part 1 of 4 of #1776). It may be
 called once per plugin, and only while `register(api)` runs. Detect it with
-`typeof api.codePlatform === "function"`. In this release no core path uses a plugin platform yet: the
-built-in GitHub platform keeps its own path, and an install without plugins behaves as before.
+`typeof api.codePlatform === "function"`. The server opens pull requests through a plugin platform for a
+repository that names it in `code_platform.repositories` (#1875); the built-in GitHub platform keeps its own
+path, and an install without plugins behaves as before. Checks, merges and the other calls do not use a plugin
+platform yet.
 
 ```js
 // plugin.mjs
