@@ -4,12 +4,15 @@ import { StoreError, withAuthLock } from "../auth/store.js";
 import { CredentialError, listCredentials, readSecret } from "../credentials/store.js";
 import { retiredState } from "../data/install.js";
 import { factoryHome, homeMoved } from "../home.js";
-import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, parseAlert, signatureOk, type FaultAlert } from "../product-faults/model.js";
+import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, faultFingerprint, parseAlert, signatureOk, type FaultAlert } from "../product-faults/model.js";
+import { alertSeverity, faultHotfixAction, faultHotfixPolicy, HOTFIX_REASONS, isUrgent, type FaultHotfixAction, type Severity } from "../product-faults/hotfix.js";
 import { faultFullText } from "../product-faults/stories.js";
-import { RedactionUnavailableError, listProductFaults, readProductFault, recordAlert } from "../product-faults/store.js";
+import { RedactionUnavailableError, recordAlert } from "../product-faults/store.js";
+import { applyIntake, dropIntake, hotfixStage, listProductFaults, readProductFault, recordIntake } from "../product-faults/story-files.js";
 import { cleanValues, collectNames } from "../monitor/clean.js";
 import { localGateway } from "./gateway.js";
-import { HttpError, send } from "./http.js";
+import { approvalRefusal } from "./four-eyes.js";
+import { HttpError, readJson, send } from "./http.js";
 import { clientAddress } from "./net.js";
 import type { ApiContext, Route } from "./server.js";
 import { findScopedRepo } from "./workspace-scope.js";
@@ -225,16 +228,41 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new HttpError(415, "expected application/json");
 
   let alert;
+  let severity: Severity | undefined;
   try {
-    alert = parseAlert(repo, JSON.parse(raw.toString("utf8")) as unknown);
+    const body = JSON.parse(raw.toString("utf8")) as unknown;
+    alert = parseAlert(repo, body);
+    severity = alertSeverity(body);
   } catch (e) {
     throw new HttpError(400, e instanceof AlertInputError ? e.message : BAD_JSON);
   }
 
+  // A critical alert is recorded as an intake first, then its fault, then its urgent mark is applied (#1805). A restart or a failed write
+  // in between leaves the intake: the next monitor check applies it before any story of the fault is made, so urgency is never lost.
+  const at = new Date(now);
+  const intakeId = isUrgent(severity) ? faultFingerprint(alert.repo, alert.title, alert.frame) : undefined;
+  if (intakeId !== undefined) {
+    const policy = faultHotfixPolicy(ctx.config(), ctx.opts.repo, repo);
+    const st = policy.state;
+    const normal = st === "on" ? undefined : HOTFIX_REASONS[st];
+    try {
+      withAuthLock(() => recordIntake(intakeId, { at: at.toISOString(), ...(normal !== undefined ? { normal } : {}) }, at), LOCK_WAIT_MS);
+    } catch (e) {
+      log?.(`product-signals: the urgent alert of ${repo} could not be recorded (${errorName(e)})`);
+      throw new HttpError(503, BUSY);
+    }
+  }
   let out;
   try {
-    out = recordUnder(withAuthLock, alert, new Date(now), log);
+    out = recordUnder(withAuthLock, alert, at, log);
   } catch (e) {
+    if (intakeId !== undefined) {
+      try {
+        withAuthLock(() => dropIntake(intakeId, at), LOCK_WAIT_MS);
+      } catch (dropped) {
+        log?.(`product-signals: the urgent intake of ${repo} stays until the next check (${errorName(dropped)})`);
+      }
+    }
     if (e instanceof StoreError) {
       log?.(`product-signals: the fault record of ${repo} is not available (${e.kind})`);
       throw new HttpError(503, BUSY);
@@ -250,8 +278,19 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
     log?.(`product-signals: the fault of ${repo} could not be written (${errorName(e)})`);
     throw new HttpError(500, FAILED);
   }
+  // The urgent mark is applied before the answer: when that fails the sender is told to resend (the intake stays), so an urgent alert is
+  // never answered 200 with its urgency lost.
+  let urgent = false;
+  if (intakeId !== undefined) {
+    try {
+      urgent = withAuthLock(() => applyIntake(at).urgent.has(intakeId), LOCK_WAIT_MS);
+    } catch (e) {
+      log?.(`product-signals: the urgent mark of a fault of ${repo} could not be saved (${errorName(e)})`);
+      throw new HttpError(503, BUSY);
+    }
+  }
   log?.(`product-signals: fault ${out.fault.id.slice(0, 12)} of ${repo} (count ${out.fault.count})`);
-  send(res, 200, { ok: true, id: out.fault.id, count: out.fault.count, created: out.created, ...(out.partial ? { partial: true } : {}) });
+  send(res, 200, { ok: true, id: out.fault.id, count: out.fault.count, created: out.created, ...(out.partial ? { partial: true } : {}), ...(urgent ? { urgent: true } : {}) });
 }
 
 /**
@@ -272,6 +311,7 @@ export async function productSignalRoute(ctx: ApiContext, req: IncomingMessage, 
 
 const NO_FAULT = "no such fault";
 const DETAIL_FAILED = "the fault cannot be shown now";
+const FAILED_ACTION = "the action could not be made";
 
 /**
  * GET /api/product-faults/:id: one fault with its text (cleaned again as for a story: names, e-mail addresses, paths, secrets out),
@@ -289,16 +329,14 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
   }
   if (!found) throw new HttpError(404, NO_FAULT);
   const { fault, item } = found;
-  if (user.role !== "admin") {
-    let mine: unknown;
-    try {
-      mine = findScopedRepo(user, fault.repo);
-    } catch {
-      mine = undefined;
-    }
-    if (!mine) throw new HttpError(404, NO_FAULT);
-  }
+  visibleOrThrow(user, fault.repo);
   const config = ctx.config();
+  // Where an urgent fault waits (#1805): why this account may not approve, and why only "build as a normal bug" is left.
+  const waiting = hotfixStage(found.story) === "waiting";
+  const urgentBy = found.story?.urgent && found.story.urgent.by !== "alert" ? found.story.urgent.by : undefined;
+  const refused = waiting ? approvalRefusal(config, user, urgentBy) : undefined;
+  const policy = waiting ? faultHotfixPolicy(config, ctx.opts.repo, fault.repo) : undefined;
+  const hotfixOff = policy && policy.state !== "on" ? HOTFIX_REASONS[policy.state] : undefined;
   const names = collectNames(fault.repo, config);
   const text = await faultFullText(fault.text, names, { guard: { patterns: config.help.sensitive_patterns ?? [] } });
   const heads = await cleanValues([fault.title, fault.frame ?? ""], names);
@@ -315,13 +353,72 @@ async function faultDetail(ctx: Parameters<Route>[0], res: ServerResponse, id: s
       ...(heads[1] ? { frame: heads[1] } : {}),
       text,
       ...(fault.investigation ? { investigation: fault.investigation } : {}),
+      ...(refused !== undefined ? { approveRefused: refused } : {}),
+      ...(hotfixOff !== undefined ? { hotfixOff } : {}),
     },
   });
 }
 
+/** An admin sees every fault, a user only one of a repository of theirs; anything else is the same 404 as an unknown fault. */
+function visibleOrThrow(user: Parameters<Route>[5], repo: string): void {
+  if (user.role === "admin") return;
+  let mine: unknown;
+  try {
+    mine = findScopedRepo(user, repo);
+  } catch {
+    mine = undefined;
+  }
+  if (!mine) throw new HttpError(404, NO_FAULT);
+}
+
+const HOTFIX_ACTIONS: readonly FaultHotfixAction[] = ["urgent", "approve", "decline"];
+const HOTFIX_BODY = "the body must be { action: urgent, approve or decline }";
+
+/**
+ * POST /api/product-faults/:id/hotfix (#1805): `{ action }`. Visibility as for reading the fault (the same 404). The action is checked
+ * and written under one lock with its audit line; see faultHotfixAction. The labels are added later, by the monitor.
+ */
+async function faultHotfix(ctx: Parameters<Route>[0], req: IncomingMessage, res: ServerResponse, id: string, user: Parameters<Route>[5]): Promise<void> {
+  if (!/^[0-9a-f]{64}$/.test(id)) throw new HttpError(404, NO_FAULT);
+  const found = readProductFault(id);
+  if (!found) throw new HttpError(404, NO_FAULT);
+  visibleOrThrow(user, found.fault.repo);
+  const body = await readJson(req);
+  const keys = Object.keys(body);
+  const action = HOTFIX_ACTIONS.find((a) => a === body.action);
+  if (!action || keys.length !== 1) throw new HttpError(400, HOTFIX_BODY);
+  const config = ctx.config();
+  let result: ReturnType<typeof faultHotfixAction>;
+  try {
+    result = faultHotfixAction({
+      id, action, by: user.id, now: new Date((ctx.opts.signInClock ?? Date.now)()),
+      policy: faultHotfixPolicy(config, ctx.opts.repo, found.fault.repo),
+      refusal: (by) => approvalRefusal(config, user, by),
+      lock: (fn, wait) => withAuthLock(fn, wait ?? LOCK_WAIT_MS),
+    });
+  } catch (e) {
+    ctx.opts.log?.(`product-signals: a hotfix action could not be made (${e instanceof StoreError ? e.kind : errorName(e)})`);
+    throw new HttpError(503, BUSY);
+  }
+  if (!result.ok) throw new HttpError(result.status, result.text);
+  send(res, 200, { fault: result.item });
+}
+
 /** GET /api/product-faults?repo=owner/name (no alert text) and GET /api/product-faults/:id: an admin any repository, a user a repository of theirs in their workspaces. */
 export const productFaultRoutes: Route = async (ctx, req, res, seg, method, user) => {
-  if (method !== "GET" || seg[0] !== "product-faults") return false;
+  if (seg[0] !== "product-faults") return false;
+  if (method === "POST") {
+    if (seg.length !== 3 || seg[2] !== "hotfix") return false;
+    try {
+      await faultHotfix(ctx, req, res, seg[1] ?? "", user);
+    } catch (e) {
+      if (e instanceof HttpError) throw e;
+      ctx.opts.log?.(`product-signals: unexpected ${errorName(e)}`);
+      throw new HttpError(500, FAILED_ACTION);
+    }
+    return true;
+  }
+  if (method !== "GET") return false;
   if (seg.length === 2) {
     try {
       await faultDetail(ctx, res, seg[1] ?? "", user);

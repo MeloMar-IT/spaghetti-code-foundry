@@ -85,7 +85,7 @@ import { restartRoutes, type SettingsRestart } from "./api-restart.js";
 import type { SafeRestart } from "../safe-restart.js";
 import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
-import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
+import { loadPlugins, pluginBlockedDirs, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
 import { CSP, HSTS, effectiveListen, listenProblem, listenWarning, localUrl, requestAccess } from "./net.js";
 import { inContainer } from "../platform/setup.js";
@@ -311,10 +311,7 @@ type StartedServer = {
   begin?: (port: number, beforeWork?: () => void) => Promise<string>;
 };
 
-/** Folders a plugin may not read: the runs folders and the workspace folders, of the runs folder and of the data folder (#824). */
-export function pluginBlockedDirs(runsDir: string, home: string, repo: string): string[] {
-  return [runsDir, join(home, "runs"), join(dirname(runsDir), "workspaces"), join(home, "workspaces"), repo];
-}
+export { pluginBlockedDirs };
 
 export async function startServer(given: ServerOptions): Promise<StartedServer> {
   const loaded: { plugins?: PluginRegistry; runIndex?: RunIndex } = {};

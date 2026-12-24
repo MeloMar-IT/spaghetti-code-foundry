@@ -345,6 +345,15 @@ const TEMPLATES: Record<string, Template> = {
     reproduce: ["Open the failed runs of the repository on the Problems page and read the output of the step.", "Compare the errors of the runs.", "Run the step again after the fix."],
     where: ["the step in the flow's definition (for a built-in flow: `scripts/build-flows.mjs`)", "`src/monitor/work-detectors.ts` (the `same-step-failing` detector)"],
   },
+  "develop-turn-held": {
+    title: "Stories fail waiting for the merge turn of develop",
+    happened: "Stories failed at `wait_develop` because they waited for hours for the merge turn of develop while another run held it. The finding names that run's issue, flow and step.",
+    effect: "Every story that reaches `wait_develop` behind the holder fails until the holder lets go of the turn.",
+    expected: "A run holds the merge turn only for a short time, and a story waiting behind it gets its turn.",
+    reproduce: ["Open the finding on the Problems page and read which issue held the merge turn.", "Open that issue and its run, and find the step it is at.", "Read the step's log to see why it does not finish."],
+    where: ["the holder named in the evidence", "`tools/area-lock` (the `@develop` lock)", "`src/monitor/develop-turn.ts`"],
+    criteria: ["A run that holds the merge turn of develop lets go of it, or a person is told why it cannot.", "Tests cover the case."],
+  },
   "same-step-failing-baseline": {
     title: "The tests fail before any change, story after story",
     happened: "Runs of several different issues stopped at the tests before any change (`baseline_failed`), because the tests of the base branch failed before the story changed anything. A base branch already known to be red is not counted, since it has its own fix story.",

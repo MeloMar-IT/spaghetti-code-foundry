@@ -41,6 +41,7 @@ describe("the fast scanners in run_tests", () => {
     tool("scan-hang", "sleep 30");
     tool("scan-invalid", `printf '%s' '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":"invalid"}]}'`);
     tool("scan-failed", `printf '%s' '{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":[],"invocations":[{"executionSuccessful":false}]}]}'`);
+    tool("scan-clean", "printf '%s' '{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"fk\"}},\"results\":[]}]}'");
     vi.stubEnv("FAKE", fake);
     writeFileSync(join(work, "a.txt"), "a\n");
     writeFileSync(join(work, "other.txt"), "o\n");
@@ -87,6 +88,28 @@ describe("the fast scanners in run_tests", () => {
     const resumed = await step({ scan_cmds: "scan-a" });
     expect(resumed.status, resumed.out).toBe(1);
     expect(resumed.out).toContain("the fix step gets them");
+  });
+
+  it("records the rules found in changed files for the learned security rules (#1719); a later clean pass keeps them", async () => {
+    const file = join(runDir, "security-learn", "findings.json");
+    const args = { github_repo: "Acme/App", issue: "12" };
+    // a finding only in an unchanged file is not recorded
+    expect((await step({ scan_cmds: "scan-other", ...args })).status).toBe(0);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ version: 1, run: "r1", repo: "github.com/acme/app", story: "issue:12", rules: [] });
+    const first = await step({ scan_cmds: "scan-a", ...args });
+    expect(first.status, first.out).toBe(1);
+    expect(first.out).not.toContain("learned security rules");
+    const written = JSON.parse(readFileSync(file, "utf8"));
+    expect(written.rules).toHaveLength(1);
+    expect(written.rules[0].key).toMatch(/^fk-fx-r-[0-9a-f]{16}$/);
+    expect(written.rules[0].sample).toBe("bad thing");
+    // the same finding again changes nothing
+    expect((await step({ scan_cmds: "scan-a", ...args })).status).toBe(1);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(written);
+    // the fix step removed the finding: a clean pass must not erase the rule the run already found (regression)
+    const clean = await step({ scan_cmds: "scan-clean", ...args });
+    expect(clean.status, clean.out).toBe(0);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(written);
   });
 
   it("a finding only in an unchanged file passes", async () => {

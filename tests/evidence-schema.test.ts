@@ -80,6 +80,7 @@ const EVENTS: Record<EvidenceEventType, Record<string, unknown>> = {
   "context.bundled": { ...base, type: "context.bundled", ...WRITTEN },
   "run.autonomy": { ...base, type: "run.autonomy", level: "plan-only", repository: "guarded-write", flow: "plan-only" },
   "governance.decided": { ...base, type: "governance.decided", outcome: "refused", components: [{ kind: "flow", id: "deploy", version: "3", status: "retired", refused: true }, { kind: "model-routes", id: "default", status: "unapproved", refused: false }] },
+  "connector.called": { ...base, type: "connector.called", step: agent, connector: "jira", tool: "search", access: "read", source: "broker", durationMs: 42, outcome: "ok", answerBytes: 120, answerSha256: H2 },
 };
 
 const manifest = (): Record<string, unknown> => ({
@@ -147,6 +148,31 @@ describe("evidence events", () => {
     expect(EvidenceEventSchema.safeParse({ ...ok, resumed: "yes" }).success).toBe(false);
   });
 
+  it("holds a connector call to its answer rules, and reads a version 13 line as 14", () => {
+    const ok = EVENTS["connector.called"] as Record<string, unknown>;
+    const good = (raw: Record<string, unknown>) => EvidenceEventSchema.safeParse(raw).success;
+    const { answerSha256: _hash, ...noHash } = ok;
+    expect(good(ok)).toBe(true);
+    // no answer reached the agent: no hash, 0 bytes, failed
+    expect(good({ ...noHash, outcome: "failed", answerBytes: 0 })).toBe(true);
+    expect(good({ ...noHash, outcome: "failed", answerBytes: 5 })).toBe(false);
+    expect(good({ ...noHash, outcome: "ok", answerBytes: 0 })).toBe(false);
+    expect(good({ ...noHash, outcome: "refused", answerBytes: 0 })).toBe(false);
+    // a generated 502 or a cut-off partial answer is failed with a hash
+    expect(good({ ...ok, outcome: "failed" })).toBe(true);
+    // only the broker refuses
+    expect(good({ ...ok, outcome: "refused", source: "agent" })).toBe(false);
+    expect(good({ ...ok, outcome: "refused", source: "broker" })).toBe(true);
+    // names are checked: a tool is a name or ?, a connector is a slug, and no answer text fits in
+    for (const tool of ["?", "a.b:c-d_1"]) expect(good({ ...ok, tool })).toBe(true);
+    for (const tool of ["has space", "new\nline", "", "$(id)"]) expect(good({ ...ok, tool })).toBe(false);
+    expect(good({ ...ok, connector: "Jira Cloud" })).toBe(false);
+    expect(good({ ...ok, access: "admin" })).toBe(false);
+    expect(good({ ...ok, answer: "text" })).toBe(false);
+    // a line of the version before reads as the current one
+    expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 13 })).toEqual(EVENTS["run.queued"]);
+  });
+
   it("holds a governance decision to its outcome", () => {
     const ok = EVENTS["governance.decided"] as Record<string, unknown>;
     const comp = { kind: "flow", id: "deploy", status: "ok", refused: false };
@@ -190,7 +216,7 @@ describe("evidence events", () => {
   it("names the events that end a run, and the file names", () => {
     expect(TERMINAL_EVENT_TYPES).toEqual(["run.cancelled", "run.failed", "run.completed"]);
     expect([EVIDENCE_EVENTS_FILE, EVIDENCE_MANIFEST_FILE]).toEqual(["evidence.jsonl", "evidence.json"]);
-    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([13, 1]);
+    expect([EVIDENCE_EVENT_VERSION, RUN_EVIDENCE_VERSION]).toEqual([14, 1]);
     expect(STEP_TYPES).toEqual(["claude", "shell", "approval", "parallel", "flow"]);
   });
 
@@ -392,9 +418,9 @@ describe("the run manifest", () => {
 
 describe("versions and migration", () => {
   it("refuses a version it does not support, in one clear sentence", () => {
-    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 14 }));
+    const e = problems(() => parseEvidenceEvent({ ...EVENTS["run.queued"], version: 15 }));
     expect([e.kind, e.code]).toEqual(["event", "unsupported-version"]);
-    expect(e.message).toBe("evidence event: version 14 is not supported; this Foundry reads versions 1 to 13. It was written by a newer Foundry: update to read it");
+    expect(e.message).toBe("evidence event: version 15 is not supported; this Foundry reads versions 1 to 14. It was written by a newer Foundry: update to read it");
     expect(problems(() => upgradeEvidence({ version: 9 }, "manifest", 3, {})).message).toContain("this Foundry reads versions 1 to 3");
   });
 
@@ -427,9 +453,9 @@ describe("versions and migration", () => {
   });
 
   it("checks a migrated record against the current schema", () => {
-    // A version 13 record is current, so the step table is only used for lower versions.
+    // A version 14 record is current, so the step table is only used for lower versions.
     const typed: EvidenceEvent = parseEvidenceEvent(EVENTS["run.queued"], { 1: () => ({ version: 2 }) });
-    expect(typed.version).toBe(13);
+    expect(typed.version).toBe(14);
     // version 1, 2, 6, 7 and 8 lines of an older Foundry read as version 13 (the real migrations only set the version)
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 8 })).toEqual(EVENTS["run.queued"]);
     expect(parseEvidenceEvent({ ...EVENTS["run.queued"], version: 7 })).toEqual(EVENTS["run.queued"]);

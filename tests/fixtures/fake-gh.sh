@@ -22,6 +22,8 @@ if [ -n "$FAKE_GH_AUTH_LOG" ]; then
   if [ -z "${GH_CONFIG_DIR+x}" ]; then cfg=host; else cfg=$(ls -A "$GH_CONFIG_DIR" 2>/dev/null | wc -l | tr -d ' '); fi
   printf '%s\t%s\t%s\t%s\t%s\n' "${GH_TOKEN:--}" "${GITHUB_TOKEN:--}" "${GH_ENTERPRISE_TOKEN:--}" "$cfg" "$*" >> "$FAKE_GH_AUTH_LOG"
 fi
+# $FAKE_GH_HOST_LOG=<file>: every call appends one line, tab separated: GH_HOST, SSL_CERT_FILE (each "-" when unset) and the arguments.
+if [ -n "$FAKE_GH_HOST_LOG" ]; then printf '%s\t%s\t%s\n' "${GH_HOST:--}" "${SSL_CERT_FILE:--}" "$*" >> "$FAKE_GH_HOST_LOG"; fi
 echo "gh $*" >> "$FAKE_GH_LOG"
 # $FAKE_GH_LOG.raw: the same lines written with printf, so the backslashes of an argument (a jq program) stay as they are.
 printf 'gh %s\n' "$*" >> "$FAKE_GH_LOG.raw"
@@ -110,10 +112,14 @@ all="$*"
 # $FAKE_GH_LOG.pr-view.json (404 when it is missing); "api --paginate repos/R/pulls/<n>/reviews?per_page=100 --jq …" prints one {body,commitId,login}
 # per line from the list in $FAKE_GH_LOG.pr-reviews.json; "api -X POST repos/R/pulls/<n>/reviews --input -" logs "--- pr review:", the JSON from stdin and
 # "--- end pr review", and keeps it in that list (login $FAKE_GH_LOGIN, default foundry-owner). $FAKE_GH_FAIL_API=review: rejected, nothing kept;
-# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
+# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api -X POST repos/R/statuses/<sha> --input -" logs
+# "--- commit status <sha>:", the JSON from stdin and "--- end commit status"; $FAKE_GH_FAIL_API=status: rejected, nothing logged. $FAKE_GH_BREAK_TMP=<path>: after a status that was set, makes <path> a folder, so the next receipt write fails. "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
 PRV_JS='const fs=require("fs"),e=process.env;const f=e.FAKE_GH_LOG+".pr-reviews.json";const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const what=process.argv[1];
 if(what==="view"){const p=e.FAKE_GH_LOG+".pr-view.json";if(!fs.existsSync(p)){console.error("GraphQL: Could not resolve to a PullRequest");process.exit(1)}console.log(JSON.stringify(read(p,{})))}
 if(what==="list"){for(const r of read(f,[]))console.log(JSON.stringify(r))}
+if(what==="status"){const s=fs.readFileSync(0,"utf8");if(e.FAKE_GH_FAIL_API==="status"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
+ fs.appendFileSync(e.FAKE_GH_LOG,"--- commit status "+process.argv[2]+":\n"+s+"\n--- end commit status\n");
+ if(e.FAKE_GH_BREAK_TMP){fs.mkdirSync(e.FAKE_GH_BREAK_TMP)}console.log("{\"id\":1}")}
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  fs.appendFileSync(e.FAKE_GH_LOG,"--- pr review:\n"+JSON.stringify(j)+"\n--- end pr review\n");const l=read(f,[]);l.push({body:j.body,commitId:j.commit_id,login:e.FAKE_GH_LOGIN||"foundry-owner"});fs.writeFileSync(f,JSON.stringify(l));
  if(mode==="review-lost"){console.error("connection lost");process.exit(1)}console.log(JSON.stringify({id:l.length,html_url:"https://github.com/owner/repo/pull/7#pullrequestreview-"+l.length}))}'
@@ -121,6 +127,7 @@ case "$all" in
   "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
   "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
   "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
+  "api -X POST repos/"*"/statuses/"*" --input -") sha=${all##*/statuses/}; sha=${sha%% *}; node -e "$PRV_JS" status "$sha"; exit $? ;;
 esac
 case "$all" in "api repos/"*"/issues/comments/"*)
   id=${all##*/issues/comments/}; id=${id%% *}
@@ -679,7 +686,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
       *url*)
          # a skill branch is answered by its own name, in any state (those of $FAKE_GH_LOG.prs.json), with the words of the real gh when none
          case "$3" in
-           sonar-skill/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
+           sonar-skill/*|security-rules/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
            *) [ -f "$FAKE_GH_LOG.pr" ] && cat "$FAKE_GH_LOG.pr" || exit 1 ;;
          esac ;;
       *) exit 1 ;;
