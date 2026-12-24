@@ -336,7 +336,10 @@ export function register(api) {
   `name` (1 to 100 characters), `roles` (`"admin"` and/or `"user"`; any other role is refused), and
   optional `workspace` (a workspace id; an unknown one becomes `default`), and optional `groups` (a list of
   up to 200 group names, each 1 to 256 characters, trimmed, without control characters; any other shape is
-  refused as `REASON_BAD`). No other key is allowed.
+  refused as `REASON_BAD`), and optional `platformLogin` (the GitHub login of the person, 1 to 39 characters
+  matching `GITHUB_LOGIN_RE` in `src/auth/identity.ts`: letters, digits and single hyphens, not at the start or
+  end; an invalid value refuses the whole answer). It is kept in memory only and is used by `platform_access`
+  (#1711) to check repository permissions. No other key is allowed.
   When the admin has set **Identity provider groups** (setting `identity.group_roles`), the groups decide the
   roles, workspaces and repositories of the person; a person with no matching group gets no access. If the
   groups give more than 20 grants, the answer is refused as `REASON_GROUPS`. Without such rows, or without

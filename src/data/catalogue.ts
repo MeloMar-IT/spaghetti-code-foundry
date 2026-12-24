@@ -75,6 +75,7 @@ const ACCOUNTS: CatalogueItem[] = [
   item("state", "config.yaml.before-watcher-move-*", "the settings as they were before watchers moved to repositories", SECRET),
   item("essential", "users.json", "accounts", { ...SECRET, ...VERSIONED }),
   item("essential", "roles.json", "custom roles: names and permissions", VERSIONED),
+  item("essential", "platform-logins.json", "the GitHub login an admin linked to each account, and link changes whose audit line is not written yet", { ...PERSONAL, ...VERSIONED }),
   item("state", "role-intents.json", "role and grant changes whose audit line is not written yet (names, permissions and account ids; no secret)", VERSIONED),
   item("essential", "mail-notify.json", "which accounts get e-mail when a run needs them or finishes", { ...PERSONAL, ...VERSIONED }),
   item("state", "mail-intents.json", "SMTP password changes and test e-mails whose audit line is not written yet (no password, no address)", { ...PERSONAL, ...VERSIONED }),
