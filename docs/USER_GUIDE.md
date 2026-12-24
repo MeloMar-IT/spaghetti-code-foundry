@@ -1447,7 +1447,7 @@ The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Faults in your product
 
-A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 5, 6 and 7 of the self-repair work (#1799, #1803, #1804, #1805, #1638).
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6 and 7 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1638).
 
 - **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
 
@@ -1477,6 +1477,26 @@ A product can tell the Foundry about a fault in the running product, so the faul
 - **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
 - **Read the list:** `GET /api/product-faults?repo=owner/name` lists the faults of one repository: id, title, first frame, count, first and last seen and state, the verdict, `forPerson`, the story and the `problem`. It never includes the alert text. An admin can read any repository; a user only a repository they own in their workspaces, and any other answers 404. A missing or badly formed `repo` answers 400. The page `#/product-faults?repo=owner/name` shows the same list; without `server.public_url` it asks for the repository.
 - **Read one fault:** `GET /api/product-faults/:id` (or the page `#/product-faults/<id>`) gives the cleaned text of the alert, the agent's answer and the story. The same access rules apply, and an unknown or badly formed id answers 404.
+
+#### Health checks
+
+- **Set them up:** under the repository, in `config.yaml`, list up to 10 checks in `health`. Each has a `url` (`https`; plain `http` only for this computer), and optionally `expected_status` (default 200), `interval_seconds` (default 300, at least 60) and `timeout_seconds` (default 10, at most 60). Naming the same address twice is refused when the file loads.
+
+  ```yaml
+  product_signals:
+    repositories:
+      owner/name:
+        health:
+          - url: https://app.example.com/healthz
+            expected_status: 200
+            interval_seconds: 120
+            timeout_seconds: 5
+  ```
+
+- **When a fault opens:** two failed checks in a row open a fault of kind `health`. A failure is a different status than expected, no answer within the timeout, a connection error, a redirect to another host, or too many redirects. One pass after that marks the fault `recovered`. A check that passes while no fault is open writes nothing.
+- **Redirects:** a redirect is followed only to the same host and port (and not from https to http), at most 3 times. Any other redirect counts as a failure. The body of the answer is never read.
+- **Pauses:** no check runs while the repository's watchers are all switched off or waiting because their owner is blocked, and none runs during an export hold. Intervals are a minimum: with many checks, some run later than their interval.
+- **Where it is kept:** health faults are in `product-health.json`, apart from the alert faults in `product-faults.json`. `GET /api/product-faults?repo=owner/name` lists both kinds, with `kind` and `state`. A health fault that could not be written yet is kept in `product-health-pending.json` and written again first.
 
 The rules are in the permission table of section 7 (`/api/product-signals` and `/api/product-faults`).
 
@@ -14775,6 +14795,10 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `product_signals.repositories.*.webhook.secret` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
 | `product_signals.repositories.*.webhook.owner` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
 | `code_platform.repositories` | Code platforms come from plugins, which are set in config.yaml; the platform of a repository is set in config.yaml for now, and a Settings control is a follow-up (#1875). |
+| `product_signals.repositories.*.health.*.url` | Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up. |
+| `product_signals.repositories.*.health.*.expected_status` | Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up. |
+| `product_signals.repositories.*.health.*.interval_seconds` | Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up. |
+| `product_signals.repositories.*.health.*.timeout_seconds` | Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up. |
 | `policy.mandatory` | Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
 | `policy.repositories` | Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
 | `policy.packs` | Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
