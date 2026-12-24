@@ -95,6 +95,7 @@ for (const name of [
 rules["vars.agent_env"] = t3("environment of the agent; may hold secrets");
 for (const name of ["risk_threshold", "review_plan_label", "auto_split_max_risk", "split_family_gate"]) rules[`vars.${name}`] = t3(GATE);
 for (const name of ["develop_branch", "main_branch", "ref", "hotfix_labels", "hotfix_prefix"]) rules[`vars.${name}`] = t3(MERGE);
+rules["vars.review_status"] = t3("a check that can block the merge of pull requests");
 rules["vars.release_pr_sign_in"] = t3("names a stored token that opens the release pull request");
 rules["vars.forbidden_paths"] = t3("a protection: which paths the agent may not change");
 rules["vars.quarantine_protected"] = t3("a protection: which tests may not be quarantined");

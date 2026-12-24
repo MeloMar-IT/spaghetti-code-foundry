@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { parse } from "yaml";
 import { factoryHome } from "../flow/load.js";
 import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/identity.js";
+import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
@@ -18,7 +19,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.8";
+export const PLUGIN_API_VERSION = "0.10";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -64,6 +65,13 @@ export interface PluginApi {
    * `typeof api.workSource === "function"`.
    */
   readonly workSource: (source: WorkSource) => void;
+  /**
+   * Supplies a code platform (#1873): a named platform with six functions (openChange, updateChange, mergeChange, checks, reviews,
+   * comment). Once per plugin, and only while register(api) runs; an invalid platform stops the start, and so does the name
+   * `github` (the built-in platform). A second plugin with the same name is reported in the problem list. The repository broker opens
+   * pull requests through it for a repository whose `code_platform.repositories` entry names it (#1875). Detect it with `typeof api.codePlatform === "function"`.
+   */
+  readonly codePlatform: (platform: CodePlatform) => void;
   /**
    * Reads one stored `token` credential by name (saved on the Credentials page): the one of the oldest active admin that has it.
    * Only a name declared in `needs.secrets` works; any other name throws and is listed once as a plugin problem. Undefined when there is none. Read it again for each use, so a deleted token is not used. Keep the value and anything made
@@ -229,6 +237,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeChecks(owner);
     disposeIdentity(owner);
     disposeWorkSources(owner);
+    disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
     disposePluginHosts(owner);
     life.disposed = true;
@@ -298,6 +307,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let checkCount = 0;
     let suppliesIdentity = false;
     let suppliesWorkSource = false;
+    let suppliesCodePlatform = false;
     let suppliesNoticeChannel = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
@@ -418,6 +428,29 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "work-source", name });
       },
+      codePlatform: (platform: CodePlatform): void => {
+        if (!open) throw new Error("codePlatform(platform) can only be called while register(api) runs");
+        if (suppliesCodePlatform) throw new Error("codePlatform(platform) can only be called once");
+        const read = readCodePlatform(platform);
+        if ("problem" in read) throw new TypeError(`codePlatform(platform): ${read.problem}`);
+        suppliesCodePlatform = true;
+        const copy = read.platform;
+        const name = copy.name;
+        const r = supplyCodePlatform({
+          owner,
+          plugin: label,
+          platform: copy,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `codePlatform(platform): plugin "${r.taken}" supplies the code platform "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "code-platform", name });
+      },
       secret: (name: string): string | undefined => {
         if (life.disposed) throw new Error("secret(name): the plugin is no longer loaded");
         // one problem per plugin and kind of refusal, in fixed words: neither the name nor a value is written down, even when
@@ -509,6 +542,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeChecks(owner);
       disposeIdentity(owner);
       disposeWorkSources(owner);
+      disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
       disposePluginHosts(owner);
     },

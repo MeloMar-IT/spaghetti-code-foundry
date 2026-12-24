@@ -6504,9 +6504,11 @@ const PR_FILES = [
 write("pr-review", {
   title: "Review one pull request and post one GitHub review",
   lines: [
-    "scf run pr-review --var github_repo=owner/name --var pr=<number>",
+    "scf run pr-review --var github_repo=owner/name --var pr=<number> [--var review_status=high]",
     "",
     "read_pr → clone → review (read-only) → check_review → verify (a second agent) → check_verify ⟲ fix_verify → post_review",
+    "review_status (off by default) is an optional merge check: the commit status foundry/pr-review is pending, then success or failure (from the",
+    "posted review), or error when a step fails (status_error). Make it a required check in the branch protection of the repository.",
     "A finding is posted only when the second agent confirms it. Findings on lines the pull request adds become line comments; the others",
     "go into the review text. One review per head commit; nothing of the pull request is built or run; the agents have no token.",
   ],
@@ -6515,22 +6517,23 @@ write("pr-review", {
   workspace: "empty",
   defaults: { timeout_sec: 1800 },
   limits: { max_cost_usd: 10 },
-  vars: { github_repo: "owner/repo", pr: "" },
+  vars: { github_repo: "owner/repo", pr: "", review_status: "off" },
   var_info: {
     pr: RUN_SET, // the number of the open pull request: chosen for each run, like github_repo
+    review_status: { label: "Merge check", help: "Sets the commit status foundry/pr-review: failure when the posted review has a confirmed finding of this severity or worse, else success; error when the run fails. off: no status.", kind: "choice", choices: ["off", "critical", "high", "medium", "low"] },
   },
   steps: [
     {
-      id: "read_pr", on_failure: "fail",
+      id: "read_pr", on_failure: "status_error",
       type: "shell",
       repo_access: true,
       description: "Read the pull request (it must be open) and stop when its head commit has a review of the Foundry already",
       run: 'node "$FACTORY_TOOLS/pr-review" info "{{run.dir}}"',
       routes: [{ if: "^ALREADY_REVIEWED: yes$", goto: "end" }],
     },
-    PR_CLONE,
+    { ...PR_CLONE, on_failure: "status_error" },
     {
-      id: "review",
+      id: "review", on_failure: "status_error",
       ...REVIEW_AGENT,
       description: "A read-only agent reviews the pull request and answers with JSON findings",
       pass_if: '"findings"\\s*:\\s*\\[',
@@ -6554,12 +6557,12 @@ write("pr-review", {
     {
       id: "check_review",
       type: "shell",
-      on_failure: "fail",
+      on_failure: "status_error",
       description: "Check the form of the review answer; a malformed finding fails the run, it is never read as no finding",
       run: 'node "$FACTORY_TOOLS/pr-review" check review "{{run.dir}}"',
     },
     {
-      id: "verify",
+      id: "verify", on_failure: "status_error",
       ...REVIEW_AGENT,
       description: "A second agent session checks each finding in the code and confirms it or drops it",
       prompt: [
@@ -6585,9 +6588,11 @@ write("pr-review", {
       description: "Check the form of the verify answer; a wrong form goes back to the verify agent",
       run: 'node "$FACTORY_TOOLS/pr-review" check verify "{{run.dir}}"',
       on_failure: "fix_verify",
+      // The engine's max_visits failure skips on_failure, so the check itself gives up after 3 bad answers and routes here.
+      routes: [{ if: "^VERIFY_GAVE_UP: yes$", goto: "status_error" }],
     },
     {
-      id: "fix_verify",
+      id: "fix_verify", on_failure: "status_error",
       ...REVIEW_AGENT, // read-only, as verify: resume restores the session, not the permissions
       resume: "verify",
       jump_only: true,
@@ -6596,7 +6601,7 @@ write("pr-review", {
       on_success: "check_verify",
     },
     {
-      id: "post_review", on_failure: "fail",
+      id: "post_review", on_failure: "status_error",
       type: "shell",
       repo_access: true,
       description: "Post one review for the head commit (line comments on added lines, the rest in the text); never twice for the same commit",
@@ -6604,6 +6609,20 @@ write("pr-review", {
         // One poster at a time: the check for an earlier review and the post are one step under this lock. No lock, no post.
         '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "@pr-review" --wait-sec "${FACTORY_PR_REVIEW_LOCK_SEC:-600}" >/dev/null || { echo "could not get the lock @pr-review: nothing was posted"; exit 1; }',
         'node "$FACTORY_TOOLS/pr-review" post "{{run.dir}}"; code=$?',
+        '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" "@pr-review" >/dev/null 2>&1',
+        'exit $code',
+      ].join("\n"),
+    },
+    {
+      id: "status_error", on_success: "fail", on_failure: "fail",
+      type: "shell",
+      jump_only: true,
+      repo_access: true,
+      description: "Set the commit status to error after a failed step (only with review_status on)",
+      run: [
+        // Under the same lock as the post, so it never runs between another run's post and that run's final status.
+        '"$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" "@pr-review" --wait-sec "${FACTORY_PR_REVIEW_LOCK_SEC:-600}" >/dev/null || { echo "could not get the lock @pr-review: the commit status was not changed"; exit 1; }',
+        'node "$FACTORY_TOOLS/pr-review" status error "{{run.dir}}"; code=$?',
         '"$FACTORY_TOOLS/area-lock" release "$FACTORY_RUN_ID" "@pr-review" >/dev/null 2>&1',
         'exit $code',
       ].join("\n"),

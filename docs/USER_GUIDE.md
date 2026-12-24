@@ -1017,6 +1017,8 @@ The review event is `COMMENT`: it never approves and never requests changes. One
 
 The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there.
 
+**Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
+
 ### Review a whole repository
 
 `repo-review` reviews a whole repository and files what it confirms as stories the Foundry can build. You write no issues yourself.
@@ -4426,9 +4428,26 @@ A **Pull request review** watcher (source `pr-review`) reviews every pull reques
 - **Off switch.** A disabled watcher (`enabled: false`) starts nothing. A label in `exclude_labels` skips one pull request.
 - **Spending limit.** The repository's daily budget and the owner's daily budget apply, as for any run. **Reviews per day (at most)** (`max_reviews_per_day`, a whole number from 1 to 1,000; empty means no limit) caps the reviews this watcher starts on one calendar day, counting queued reviews too. When a limit is reached, the watcher starts no new review and its activity says why, once: for example "no new reviews: the limit of 20 reviews a day (max_reviews_per_day) is reached".
 - **Per check.** No more than **Max new runs per check** reviews start at one check.
+- **Merge check (optional).** Off by default. Set `review_status` (`critical`, `high`, `medium` or `low`) under the watcher's `vars` in `config.yaml`, and each review also sets the commit status `foundry/pr-review` on its head commit:
+  - **pending** when the review starts;
+  - **failure** when the posted review has a confirmed finding of that severity or worse; the status links to the review;
+  - **success** when it has no such finding;
+  - **error** when the run fails.
+
+  `off`, or no value, sets no status.
 - **Local projects** cannot have this source: a local project has no pull requests.
 
 The option `max_reviews_per_day` is refused on any other source. Existing watchers do not change.
+
+#### Make the review a required check
+
+A status blocks a merge only when GitHub requires it. Once per repository, add the check to the branch protection rule (Settings → Branches) or to a ruleset (Settings → Rules → Rulesets, "Require status checks to pass"), and add `foundry/pr-review` to the list. GitHub lists a check only after it was reported on a commit in the last week, so let one review run first.
+
+- **Permission.** The token must be able to write commit statuses: a classic token with `repo`, or a fine-grained token or GitHub App with "Commit statuses: Read and write". Without it the review is still posted, the run fails, and the next check tries again from the stored counts.
+- **Choose the source.** Anyone with write access can set a status with any name. With a GitHub App, choose the app as the source of the required check, so a status of the same name set by someone else does not count.
+- **A stuck `pending`.** A run that stops without ending (cancelled, out of budget, machine stopped) leaves `pending`, which keeps the merge blocked. Push a new commit, or start the review again by hand.
+- **Older heads.** A head reviewed before the option was turned on has no finding counts, so the review does not set a status for it. The next push is reviewed with the option on.
+- **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
 
 ### Fix a review comment with /fix
 
@@ -4713,14 +4732,15 @@ Notes:
   network, a lock wait or with figures that do not add up, the rule is the same as before: the whole
   working time decides. When the step itself has fewer than 10 usual visits with figures, the usual
   figures of all agent visits of the same flow in the same repository are used instead (#1692); the
-  step's own figures are used again once it has 10. If that pool is too small too (or a visit made tool
-  calls and too few visits did), the whole working time decides. Visits recorded before the figures
+  step's own figures are used again once it has 10. If that pool is too small too, the whole working time decides.
+  When too few visits have tool-call figures for a visit that made tool calls, only the turns decide (#1880). Visits recorded before the figures
   existed (#1681) have none and are judged by whole time. Older runs and shell steps are judged as before.
   Both sides leave out the time a step waited for a test
   slot and the time its test runs were paused while the machine was overloaded (`pausedMs`, recorded
   by shell steps); the waits and pauses are the ones the run records for the step, and retries add up.
   A visit whose pauses and waits together are longer than the visit counts as 0 work time.
   A short visit that only reused an earlier test pass (no test run of its own, at most 2 minutes of work) is left out of both sides, so it is never a usual time and never reported as slow.
+  An agent visit whose tool time holds its own test runs, or whose test counts are unknown, is not compared on time per tool call (its tool time is mostly test runs, #1880): only its turns are compared, and the usual visits are judged on the same terms. Such visits do not count in the tool-call figures either. Each agent visit records `speed`: `compared` when its turns (and, where it has them, its tool calls) were compared, or `whole` when only its whole working time was. The `slow-step` finding adds `slow_by_whole_time` to its counts when some of its slow visits were decided by whole time alone.
 - The monitor keeps running while a new version waits for the server to restart.
 - The five service-level detectors (policy service failed, evidence not finalized, step latency
   p95, repeated tool denial, abnormal output) read only local files: `run.json` and the evidence
@@ -7096,7 +7116,7 @@ If a repository is on GitHub and has Actions workflows that start on a push to a
 How it works, before each test step that would run the full suite (`baseline_tests`, `test_develop`, `verify` of `release-daily`, and the story's own test steps when no quick test command is set):
 
 1. A small trusted step sends the committed code to a temporary branch `ci/scf-<commit>-<time>` in the repository, waits for all the workflow runs that start for that commit, and removes the branch. It is the only code that holds the repository's sign-in (in a run container it runs in the GitHub container). It writes `github-tests.json` into the run folder.
-2. The test step reads that file for the commit that is checked out. **Passed** on GitHub: no test runs here, the step says `result: PASSED (on GitHub)`. **Failed** on GitHub (after one more try, because a test can fail by chance): the step fails and its output is the report of the failed workflow runs, jobs and steps and the end of the failed log, which the fixer reads. **No answer**: the tests run here, as before.
+2. The test step reads that file for the commit that is checked out. **Passed** on GitHub: no test runs here, the step says `result: PASSED (on GitHub)`. **Failed** on GitHub (after one more try, because a test can fail by chance): the step fails and its output is the report of the failed workflow runs, jobs and steps, the end of the failed log of each job (jobs without a failing test first, each under a `log of job "<name>":` header), and at the end a `tests named on GitHub:` block that lists the failing tests of the logs (at most 40). A test that passes on this computer can still fail on GitHub's machines, so read the named tests there first. **No answer**: the tests run here, as before.
 
 There is no answer, and the tests run here, when: `github_tests` is `no`; the repository is not on github.com; there is no workflow that starts on a push to `ci/…` (a workflow with `on: push` and no branch filter, or with `branches: ['ci/**']`, does); the code has uncommitted changes; the repository's test command already sends the code to GitHub itself (the Foundry's own `scripts/github-tests.mjs`); the step has no sign-in for the repository; GitHub does not start a run within 5 minutes or does not finish within 30 minutes (`GITHUB_TESTS_START_SEC`, `GITHUB_TESTS_WAIT_SEC`); the whole check (clean-up, both tries and the waits) does not fit in 2900 seconds (`GITHUB_TESTS_BUDGET_SEC`, which can only be set lower); or a call to GitHub keeps failing. When the budget runs out before a second try can start, the answer is "no time left to send the commit to GitHub a second time" and the tests run here.
 
@@ -12846,7 +12866,8 @@ secrets in test files is repaired alone, once per run (see `test-values-faked` i
 | `watcher-silent` | fixes alone | an enabled watcher finished no check (critical) |
 | `unexplained-failure` | fixes alone | a run failed with an error no rule explains (minor) |
 | `stuck-run` | fixes alone | a running run wrote nothing to its log for too long (major) |
-| `same-step-failing` | fixes alone | the same step ended runs as failed for different issues (major) |
+| `same-step-failing` | fixes alone | the same step ended runs as failed for different issues; runs that waited too long for the merge turn of develop are not counted, `develop-turn-held` reports them (major) |
+| `develop-turn-held` | asks you first | a story failed waiting for the merge turn of develop while another run held it; the finding names the holder's issue, flow and step (major) |
 | `label-mismatch` | fixes alone | an issue's status label does not match its newest run (major) |
 | `waiting-unlisted` | fixes alone | an open issue has a waiting label, but Needs you does not list it (minor) |
 | `held-unknown` | fixes alone | a watcher keeps a story back for no known reason (major) |
@@ -14747,6 +14768,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `delivery.repositories.*.provenance` | Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163. |
 | `product_signals.repositories.*.webhook.secret` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
 | `product_signals.repositories.*.webhook.owner` | Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up. |
+| `code_platform.repositories` | Code platforms come from plugins, which are set in config.yaml; the platform of a repository is set in config.yaml for now, and a Settings control is a follow-up (#1875). |
 | `policy.mandatory` | Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
 | `policy.repositories` | Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |
 | `policy.packs` | Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement. |

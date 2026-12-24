@@ -70,6 +70,7 @@ function waitForDockerBeforeRetry(box: StepContainer, engine: { log: (line: stri
   return holdShellRetry({ client: box.client, runId: box.runId, resultsDir: box.resultsDir, log: engine.log, step: prefix + stepId, retry: { attempt: engine.summary.shellRetry?.tries ?? 1, of: shellFailureRetries() }, signal: engine.signal, waitMs, everyMs: box.pollMs?.every });
 }
 import { sweepHeldRun } from "./held-run.js";
+import { codePlatformLine, codePlatformRefused } from "../code-platforms/project.js";
 import { readPlainFile, runSandbox } from "./os-sandbox.js";
 import { githubHostRefused, githubReleaseTagEnv, localRepoEnv, ownerReposEnv, removeSignInDir } from "./repo-access.js";
 import { keptStepUncollected, keptStepWaitsLine, runStepKeeper, validKeptStep } from "../containers/kept-steps.js";
@@ -368,6 +369,8 @@ async function startClaimed(flow: Flow, opts: RunOptions, config: Config, summar
   const queued = AutonomyLevelSchema.safeParse(opts.queuedAutonomy);
   recordRunAutonomy(autonomy, log, evidence, queued.success ? { queued: queued.data } : {});
   if (opts.localTest) log(LOCAL_TEST_LINE);
+  const platformLine = codePlatformLine(config, summary.vars.github_repo);
+  if (platformLine) log(platformLine);
   // the packs are read once: the run and the promotion check below use the same list
   const packs = loadRunPacks(summary, config);
   const policy = runPolicy(summary, config, log, evidence, undefined, packs);
@@ -634,7 +637,7 @@ async function drive(
   // Linux: what a step made of the server's files in a run that was cut off is removed before the run goes on (held-run.ts)
   sweepHeldRun(summary.runDir, process.env.FACTORY_HOME ?? factoryHome());
   // a user's run in the server's own folder or a branch of it never runs a step (start, resume, approve, reject, answer and the queue all pass here)
-  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source);
+  const refused = workspaceRefused(summary.flowDef?.workspace, summary.owner, summary.workspace) ?? skillWriteRefused(summary.flowDef?.name, summary.owner) ?? githubHostRefused(summary.vars, summary.owner, undefined, summary.source) ?? codePlatformRefused(config, summary.vars.github_repo);
   if (refused) return finish(summary, opts, config, { outcome: "failed", reason: refused, next: summary.state.next, lastOutput: "" });
   // a user's run that cannot be held in an OS sandbox never runs a step (also on resume), unless an admin allowed it; a team's run always needs it
   // With containers.runs on, the run's container holds every step: the OS sandbox and its refusals do not apply. A run that cannot
