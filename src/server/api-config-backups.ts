@@ -113,6 +113,7 @@ export const configBackupRoutes: Route = async (ctx, req, res, seg, method, user
     delete next.plugins;
     delete next.services;
     delete next.connectors;
+    delete next.github_enterprise;
     const out = saveConfigBody(ctx, req, user.id, text, next, {
       action: "undo", reason, undoOf: id, ...(keys.put.length || keys.drop.length ? { storedKeys: keys } : {}),
     });

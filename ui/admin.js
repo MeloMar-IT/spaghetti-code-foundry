@@ -10,6 +10,7 @@ import { dataSelectionPanel, importPausedNotice } from "./admin-data.js";
 import { installPanel } from "./admin-install.js";
 import { mailPanel } from "./mail-panel.js";
 import { sonarPanel } from "./sonar-panel.js";
+import { deployTokenPanel } from "./deploy-token-panel.js";
 import { pluginsPanel } from "./admin-plugins.js";
 import { pluginSettingCards } from "./plugins.js";
 import { errorState, explainError, loadingState } from "./states.js";
@@ -416,6 +417,7 @@ export async function renderSettings(main, { readOnly = false } = {}) {
     ...(askScf.card ? [askScf.card] : []),
     ...(simpleCard.card ? [simpleCard.card] : []),
     ...(deliveryCard.card ? [deliveryCard.card] : []),
+    deployTokenPanel({ readOnly }),
     ...(sonarCard.card ? [sonarCard.card] : []),
     ...(containersCard.card ? [containersCard.card] : []),
     sonarPanel({ readOnly }),

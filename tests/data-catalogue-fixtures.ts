@@ -13,6 +13,8 @@ const wrongKind: Record<string, string[]> = {
   "break-glass": ["audit.jsonl"],
   "controller-rollback": ["audit.jsonl"],
   "copilot-token-pending": ["audit.jsonl", "copilot-token-pending.json.tmp"],
+  "deploy-token": ["audit.jsonl", "deploy-token-pending.json.tmp"],
+  "deploy-token-recovery": ["audit.jsonl", "deploy-token-pending.json.tmp"],
   "environments-config": ["audit.jsonl"],
   "feed-api": ["feed.json"],
   "issue-list": ["issue-lists"],
@@ -27,7 +29,9 @@ const wrongKind: Record<string, string[]> = {
   // The real files moved aside while a folder takes their place.
   "mail-audit-trail": ["audit.jsonl", "mail-intents.json", "audit.jsonl.aside", "mail-intents.json.aside"],
   "metrics-sharing-api": ["audit.jsonl"],
-  monitor: ["monitor-repair-state.json"],
+  // a folder in the place of the audit log, to make its write fail (#1805)
+  "product-fault-hotfix": ["audit.jsonl"],
+  monitor:["monitor-repair-state.json"],
   "monitor-cli": ["step-stats.1.jsonl"],
   "notices-api": ["notices.json"],
   "run-gate": ["issue-states"],

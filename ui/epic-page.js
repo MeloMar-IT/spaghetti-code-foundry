@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { chartPoints, chartRows, chainNotes, criticalPathView, forecastView, historyLines, paceView, storyItems } from "./epic-page-model.js";
+import { chartPoints, chartRows, chainNotes, criticalPathView, deployedLine, forecastView, historyLines, issueBatches, paceView, storyItems } from "./epic-page-model.js";
 import { h, mount, svg, table } from "./dom.js";
 import { progressBar, progressNode } from "./epics.js";
 import { statusPill } from "./icons.js";
@@ -13,6 +13,7 @@ import { detailPage } from "./templates.js";
 // (ui/epic-page-model.js) turns them into words, this file draws them. Dates use the person's time zone.
 
 const HISTORY_SHOWN = 7;
+const DEPLOYED_FAILED = "Could not read where these changes are deployed.";
 const CANNOT_KNOW = "It cannot know when a usage limit stops work or when a person will answer.";
 const localZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const tr = (...cells) => h("tr", {}, cells.map((c) => h("td", {}, c)));
@@ -62,16 +63,21 @@ function pathSection(d) {
   return section("path", "Critical path", h("p", {}, v.summary), v.path ? h("p", { class: "mono epic-path" }, v.path) : null, v.now ? h("p", {}, v.now) : null);
 }
 
-function storiesSection(d, repo) {
+function storiesSection(d, repo, dep) {
   const items = storyItems(d.stories, d.chains, repo);
   return section("stories", "Changes in build order",
     items.length
-      ? h("ol", { class: "epic-stories" }, items.map((s) => h("li", {},
-        s.href ? h("a", { href: s.href, target: "_blank", rel: "noopener" }, `#${s.issue} ${s.title}`) : `#${s.issue} ${s.title}`,
-        s.words ? [" ", statusPill(s.semantic, s.words, "epic-words")] : null,
-        s.status ? h("p", { class: "muted" }, s.status) : null,
-        s.help ? h("p", { class: "muted" }, s.help) : null,
-        s.notes.length ? h("p", { class: "muted" }, s.notes.join("; ")) : null)))
+      ? [h("ol", { class: "epic-stories" }, items.map((s) => {
+        const line = deployedLine(dep.map?.get(s.issue));
+        return h("li", {},
+          s.href ? h("a", { href: s.href, target: "_blank", rel: "noopener" }, `#${s.issue} ${s.title}`) : `#${s.issue} ${s.title}`,
+          s.words ? [" ", statusPill(s.semantic, s.words, "epic-words")] : null,
+          s.status ? h("p", { class: "muted" }, s.status) : null,
+          s.help ? h("p", { class: "muted" }, s.help) : null,
+          s.notes.length ? h("p", { class: "muted" }, s.notes.join("; ")) : null,
+          line ? h("p", { class: "muted epic-deployed" }, line) : null);
+      })),
+      dep.failed ? h("p", { class: "muted" }, DEPLOYED_FAILED) : null]
       : h("p", { class: "muted" }, "This epic has no changes yet."));
 }
 
@@ -110,6 +116,8 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
   let at = null;
   let notice = null;
   let title = "Epic";
+  let deployed = null; // Map issue -> entry of the environments answer; reset with every new epic answer
+  let deployedFailed = false;
   let bodyOf = (_opts) => loadingState("Loading the epic", { shape: "detail", rows: 6 });
   const wanted = typeof query.repo === "string" ? query.repo : "";
 
@@ -136,6 +144,24 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
       ] : null,
       sections: bodyOf(opts),
     }));
+  };
+
+  // Where the stories are deployed: batches one after another; a failed batch gives one note, the others still show.
+  const loadDeployed = async (n, got) => {
+    const map = new Map();
+    let failed = false;
+    for (const batch of issueBatches(got.stories)) {
+      try {
+        const r = await a.repoEnvironments(choice.id, batch);
+        for (const s of Array.isArray(r?.stories) ? r.stories : []) if (s && Number.isInteger(s.issue)) map.set(s.issue, s);
+      } catch {
+        failed = true;
+      }
+      if (closed || n !== seq) return;
+    }
+    deployed = map;
+    deployedFailed = failed;
+    draw();
   };
 
   const gone = () => permissionState("This epic is not there, or you cannot see it.", { href: "#/epics", label: "Epics" });
@@ -188,6 +214,8 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
     }
     if (closed || n !== seq) return;
     detail = got;
+    deployed = null; // lines of the old answer must not stand next to the new one
+    deployedFailed = false;
     at = Date.now();
     notice = null;
     const repo = choice.name;
@@ -199,9 +227,10 @@ export async function renderEpic(box, { id, admin = false, me, query = {}, a = a
       const e = got.epic;
       title = e.issue != null ? `#${e.issue} ${e.title}` : e.title;
       onName?.(title);
-      bodyOf = (opts) => [finishSection(got, opts), pathSection(got), storiesSection(got, repo), chainsSection(got, repo), chartSection(got, opts.now), paceSection(got)];
+      bodyOf = (opts) => [finishSection(got, opts), pathSection(got), storiesSection(got, repo, { map: deployed, failed: deployedFailed }), chainsSection(got, repo), chartSection(got, opts.now), paceSection(got)];
     }
     draw();
+    if (got.epic && got.data?.state !== "no-data") await loadDeployed(n, got);
   };
 
   draw();

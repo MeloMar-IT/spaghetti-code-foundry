@@ -154,6 +154,8 @@ export interface ClaudeRunOptions {
   onProgress?: (msg: string) => void;
   /** The name of each tool the model calls; never its arguments. Once per call: when its result comes back, with the time in whole ms, or at the end of the session without one. */
   onTool?: (name: string, durationMs?: number) => void;
+  /** Each event of the agent's stream, parsed, and each stdout line too long to be read (#1742). A failing callback does not stop the session. */
+  onEvent?: { line(ev: unknown): void; skipped(): void };
 }
 
 /** One refused tool call, in full (not cut for display). `gate` is a refusal of the image gate. */
@@ -437,6 +439,13 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
     signal: o.signal,
     logFile: o.logFile,
     keep: { stdout: 0, stderr: AGENT_STDERR_KEEP },
+    onSkippedLine: () => {
+      try {
+        o.onEvent?.skipped();
+      } catch {
+        // a broken observer does not stop the session
+      }
+    },
     onText: (stream, text) => {
       if (stream === "stderr") stderrCheck.write(text);
     },
@@ -448,6 +457,11 @@ export async function runClaude(o: ClaudeRunOptions): Promise<ClaudeRunResult> {
         return;
       }
       meter.line(ev);
+      try {
+        o.onEvent?.line(ev);
+      } catch {
+        // a broken observer does not stop the session
+      }
       if (ev && typeof ev.session_id === "string" && ev.session_id) sessionId = ev.session_id;
       if (ev.type === "result") final = ev;
       else if (ev.type === "assistant" && o.onProgress) {

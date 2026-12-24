@@ -7,15 +7,75 @@ import { checkSecretName, pluginSecret } from "../src/plugins/secrets.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 
-const load = async (register: (api: PluginApi) => unknown, secret?: (n: string) => string | undefined) =>
-  loadPlugins([{ module: "/abs/p0.mjs", options: {} }], {
+const NO_NEEDS = Symbol("no needs"); // `undefined` would take the default
+const load = async (register: (api: PluginApi) => unknown, secret?: (n: string) => string | undefined, needs: unknown = { secrets: ["my-token", "none"] }, options: Record<string, unknown> = {}, log?: (m: string) => void) =>
+  loadPlugins([{ module: "/abs/p0.mjs", options }], {
     blockedDirs: [],
     resolve: (s) => s,
-    importModule: async () => ({ register }),
+    importModule: async () => ({ register, ...(needs === NO_NEEDS ? {} : { needs }) }),
     ...(secret ? { secret } : {}),
+    ...(log ? { log } : {}),
   });
 
 describe("api.secret in the loader", () => {
+  it("refuses an undeclared name before the lookup, with one problem and no name or value", async () => {
+    const asked: string[] = [];
+    const lines: string[] = [];
+    let api!: PluginApi;
+    const reg = await load((a) => void (api = a), (n) => (asked.push(n), "placeholder-value-2"), { secrets: ["declared-one"] }, {}, (m) => lines.push(m));
+    expect(() => api.secret("other-name")).toThrow("not declared in needs.secrets");
+    expect(() => api.secret("other-name")).toThrow("not declared in needs.secrets");
+    expect(asked).toEqual([]);
+    expect(reg.problems).toHaveLength(1);
+    expect(JSON.stringify([reg.problems, lines])).not.toContain("other-name");
+    expect(api.secret("declared-one")).toBe("placeholder-value-2");
+    expect(JSON.stringify([reg.problems, lines])).not.toContain("placeholder-value-2");
+    reg.dispose!();
+  });
+
+  it("lists a refused name even when the plugin catches the error, without the name", async () => {
+    const asked: string[] = [];
+    const lines: string[] = [];
+    let api!: PluginApi;
+    const reg = await load((a) => void (api = a), (n) => (asked.push(n), "placeholder-value-5"), { secrets: ["declared-one"] }, {}, (m) => lines.push(m));
+    // a plugin that catches what it gets: the refusal still reaches the problem list
+    for (const bad of ["repo:example-name", "x".repeat(101)]) {
+      expect(() => api.secret(bad)).toThrow(TypeError);
+      try {
+        api.secret(bad);
+      } catch {
+        /* the plugin carries on */
+      }
+    }
+    expect(asked).toEqual([]);
+    expect(reg.problems.map((p) => p.reason)).toEqual(["secret(name): asked for a name that is not a valid secret name"]);
+    expect(JSON.stringify([reg.problems, lines])).not.toContain("repo:example-name");
+    reg.dispose!();
+  });
+
+  it("refuses every name for a plugin without needs", async () => {
+    const asked: string[] = [];
+    let api!: PluginApi;
+    const reg = await load((a) => void (api = a), (n) => (asked.push(n), "placeholder-value-3"), NO_NEEDS);
+    expect(() => api.secret("my-token")).toThrow("not declared in needs.secrets");
+    expect(asked).toEqual([]);
+    expect(reg.problems).toHaveLength(1);
+    expect(reg.plugins[0]!.needs).toBeUndefined();
+    reg.dispose!();
+  });
+
+  it("gives the secret an { option } entry names, and nothing when the option is missing", async () => {
+    let api!: PluginApi;
+    const reg = await load((a) => void (api = a), () => "placeholder-value-4", { secrets: [{ option: "tok" }] }, { tok: "my-token" });
+    expect(api.secret("my-token")).toBe("placeholder-value-4");
+    expect(reg.plugins[0]!.needs?.secrets).toEqual(["my-token"]);
+    reg.dispose!();
+    const none = await load((a) => void (api = a), () => "placeholder-value-4", { secrets: [{ option: "tok" }] });
+    expect(() => api.secret("my-token")).toThrow("not declared");
+    expect(none.plugins[0]!.needs?.secrets).toEqual([]);
+    none.dispose!();
+  });
+
   it("returns what the lookup gives, during and after register, and refuses bad names", async () => {
     const asked: string[] = [];
     let api!: PluginApi;

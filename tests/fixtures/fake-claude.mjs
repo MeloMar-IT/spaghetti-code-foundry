@@ -115,6 +115,7 @@ let result = `ok args=${args.join(" ")}`;
 const denials = [];
 const shown = [];
 let writes = 0;
+let mcpCalls = 0;
 // "TIMED": like the real CLI, the session starts with an init line, so its time can be measured.
 if (/^TIMED$/m.test(prompt)) emit({ type: "system", subtype: "init" });
 for (const line of prompt.split("\n")) {
@@ -173,12 +174,17 @@ for (const line of prompt.split("\n")) {
   if (mcpCall) {
     const file = args[args.indexOf("--mcp-config") + 1];
     const url = JSON.parse(readFileSync(file, "utf8")).mcpServers[mcpCall[1]].url;
+    // like the real CLI: the tool_use (named mcp__<server>__<tool>) and, after the call, its tool_result in a user line
+    const mcpId = `mcp-${mcpCalls++}`;
+    emit({ type: "assistant", message: { id: `msg_${mcpId}`, content: [{ type: "tool_use", id: mcpId, name: `mcp__${mcpCall[1]}__${mcpCall[2]}`, input: {} }] } });
     const answer = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mcpCall[2], arguments: {} } }),
     });
-    shown.push(`mcp=${answer.status} ${await answer.text()}`);
+    const mcpText = await answer.text();
+    emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: mcpId, content: mcpText, ...(answer.ok ? {} : { is_error: true }) }] } });
+    shown.push(`mcp=${answer.status} ${mcpText}`);
   }
   const mcpDump = line.match(/^MCP_DUMP (.+)$/);
   if (mcpDump) writeFileSync(mcpDump[1], JSON.stringify({ env: process.env, args }));
