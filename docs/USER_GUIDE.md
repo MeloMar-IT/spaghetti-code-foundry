@@ -6052,6 +6052,23 @@ flowchart LR
     "no findings" for it. The findings block is capped at 15 000 characters; secrets are hidden
     before the text is cut, and code snippets are never shown. Empty (the default) or `off` means no
     scanners. Only `issue-gitflow` runs them.
+  - **Security gate before the merge** (`merge_gate_cmds` and `merge_gate_level`, #1720): a gate that
+    a story must pass before its change is merged. **Security gate scanners** takes one command per
+    line (at most 10), in the same SARIF form as the fast scanners. **Security gate level** is the
+    lowest level that blocks: `error` (the default), `warning` or `note`. Empty scanners (the default)
+    mean no gate, and the merge goes on as before. With scanners set, each one runs on the base of the
+    merge (the merge base with the target branch) and on the story's head, each in its own clean
+    worktree, within one time budget for both commits. Only a finding the head adds blocks the merge:
+    one that is not on the base, at or above the level. A finding is matched by its SARIF partial
+    fingerprints, or else by its rule, file and normalised code. The run stops, and its log names each
+    blocking finding with its file and line. A scanner that fails, runs out of time, or gives no usable
+    or incomplete result also blocks, with a plain reason (the gate fails closed). An exit status other
+    than 0 or 1 is not a result either. The gate judges the merge result on `develop` (including a
+    conflict the agent resolved), the hotfix merges into `main` and back into `develop`, and a commit
+    made during the merge; only the commit the gate approved is pushed. For a hotfix back-merge that
+    the gate blocks, `develop` stays without the fix, and the run says so. The SonarQube delivery of
+    `release-daily` has the same gate with the same two settings. The gate reads the scanners' output
+    only; it runs no agent and gives the scanners no repository sign-in.
 - **Stories tested together before the merge (`merge_batch_size`, #1001).** When more than one story
   waits for its turn to merge into `develop`, the story that has the turn merges the others on top of
   its own merge, one after the other, and runs the full tests once on the result. `develop` gets
