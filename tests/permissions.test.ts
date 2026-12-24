@@ -421,6 +421,7 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
+  "PUT admin/repos/:id/review-rules": no(`admin/repos/${UNKNOWN}/review-rules`, 404, { reviewRules: "x" }),
   "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),

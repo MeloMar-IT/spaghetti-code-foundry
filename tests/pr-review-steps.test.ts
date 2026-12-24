@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
@@ -47,6 +47,9 @@ describe("the flow", () => {
     for (const s of f.steps) if (s.type === "shell") expect(runsTestsOrBuild(s.run), s.id).toBe(false);
     // the only templates in the prompts: the two variables, the review answer, and the problems of the check
     const prompts = f.steps.filter((s) => s.type === "claude").map((s) => (s as { prompt: string }).prompt).join("\n");
+    // both agents are told about rules.md, and the clone step makes it
+    for (const id of ["review", "verify"]) expect((f.steps.find((x) => x.id === id) as { prompt: string }).prompt, id).toContain("rules.md");
+    expect((f.steps.find((x) => x.id === "clone") as { run: string }).run).toContain('pr-review" rules');
     expect(prompts).not.toMatch(/\{\{(?!vars\.(?:pr|github_repo)\}\}|steps\.(?:review|check_verify)\.output\}\})/);
   });
 });
@@ -95,32 +98,152 @@ describe("check_verify", () => {
   });
 });
 
+// A small real repository: base on main, the pull request's head on top of it. Its folder is removed after each case.
+const dirs: string[] = [];
+afterAll(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+type Write = (n: string, t: string) => void;
+function repoWith(change: (git: (...a: string[]) => void, write: Write) => void, onBase?: (write: Write, repo: string) => void) {
+  const ws = mkdtempSync(join(tmpdir(), "pr-review-diff-"));
+  dirs.push(ws);
+  const repo = join(ws, "repo");
+  mkdirSync(repo);
+  const git = (...a: string[]) => void execFileSync("git", a, { cwd: repo, stdio: "pipe" });
+  const write: Write = (n, t) => {
+    mkdirSync(dirname(join(repo, n)), { recursive: true });
+    writeFileSync(join(repo, n), t);
+  };
+  git("init", "-q", "-b", "main");
+  write("keep.txt", "1\n2\n3\n");
+  write("old name.txt", "a\nb\nc\nd\ne\nf\ng\n");
+  onBase?.(write, repo);
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("update-ref", "refs/pr-review/base", "HEAD");
+  change(git, write);
+  git("add", "-A");
+  git("commit", "-q", "--allow-empty", "-m", "head");
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+  git("update-ref", "refs/pr-review/head", head);
+  put("pr.json", { number: 7, head, base: "main" }, ws);
+  return ws;
+}
+const toolEnv = (ws: string, cmd: string, env: Record<string, string> = {}) =>
+  execFileSync("node", [resolve("tools/pr-review"), cmd, ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1", ...env }, encoding: "utf8", stdio: "pipe" });
+
+// The `rules` step on one real repository, built once for the block: the base has CLAUDE.md and a link named AGENTS.md; the head
+// changes CLAUDE.md and adds instruction files and .claude folders at several depths. The tool runs four times on it, in this order:
+// refused (a rule could not be read), no pr.json, normal, and with the team and repository rules. Each case asserts on what those runs
+// left behind. The formatting and the choice of files are unit tests in pr-review.test.ts.
+describe("rules", () => {
+  type Run = { status: number | null; stdout: string; stderr: string; wroteRules: boolean; text?: string; present?: Record<string, boolean>; kept?: string; tmpLeft?: boolean };
+  const PATHS = ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude", "src/.claude/rules/review.md", ".claude", "keep.txt"];
+  const seen: Record<string, Run> = {};
+  let ws = "";
+  const presence = (): Record<string, boolean> => Object.fromEntries(PATHS.map((p) => [p, existsSync(join(ws, "repo", p))]));
+  const runTool = (name: string, env: Record<string, string> = {}): Run => {
+    const r = spawnSync("node", [resolve("tools/pr-review"), "rules", ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1", ...env }, encoding: "utf8" });
+    const out: Run = { status: r.status, stdout: r.stdout, stderr: r.stderr, wroteRules: existsSync(join(ws, "rules.md")) };
+    seen[name] = out;
+    return out;
+  };
+  const readRules = (run: Run) => {
+    run.text = readFileSync(join(ws, "rules.md"), "utf8");
+    run.present = presence();
+    // the readable copy of what was taken out: the index and every file's text
+    const kept = join(ws, "head-instructions");
+    run.kept = existsSync(kept) ? readdirSync(kept).sort().map((f) => `${f}: ${readFileSync(join(kept, f), "utf8")}`).join("\n") : undefined;
+  };
+
+  beforeAll(() => {
+    ws = repoWith((_g, write) => {
+      write("CLAUDE.md", "HEAD RULE\n");
+      write("CLAUDE.local.md", "HEAD LOCAL\n");
+      write("sub/AGENTS.md", "HEAD SUB RULE\n");
+      write("src/.claude/rules/review.md", "HEAD NESTED RULE\n");
+      write(".claude/settings.json", "{}\n");
+    }, (write, repo) => {
+      write("CLAUDE.md", "BASE RULE\n");
+      write("target.txt", "LINK TARGET TEXT");
+      symlinkSync("target.txt", join(repo, "AGENTS.md"));
+    });
+    runTool("refused", { FACTORY_REVIEW_RULES_ERROR: "1" }).present = presence();
+    const pr = join(ws, "pr.json");
+    renameSync(pr, `${pr}.away`);
+    runTool("noPr");
+    renameSync(`${pr}.away`, pr);
+    readRules(runTool("normal"));
+    // a run that stopped after the removal: the files are gone from repo/, the copy is lost and a half-made one is left behind
+    rmSync(join(ws, "head-instructions"), { recursive: true });
+    mkdirSync(join(ws, "head-instructions.tmp"));
+    readRules(runTool("rebuilt"));
+    seen.rebuilt!.tmpLeft = existsSync(join(ws, "head-instructions.tmp"));
+    readRules(runTool("ordered", { FACTORY_REVIEW_RULES_TEAM: "TEAM TEXT", FACTORY_REVIEW_RULES_REPO: "REPO TEXT", FACTORY_WORKSPACE: "team-a" }));
+  }, 60_000);
+
+  it("stops before anything is written or removed when a rule could not be read, or without pr.json", () => {
+    expect(seen.refused!.status).toBe(1);
+    expect(seen.refused!.stderr).toContain("could not be read");
+    expect(seen.refused!.present).toEqual(Object.fromEntries(PATHS.map((p) => [p, true])));
+    expect(seen.refused!.wroteRules).toBe(false);
+    expect(seen.noPr!.status).toBe(1);
+    expect(seen.noPr!.wroteRules).toBe(false);
+  });
+  it("reads CLAUDE.md of the base branch, not the head's", () => {
+    expect(seen.normal!.status).toBe(0);
+    expect(seen.normal!.text).toContain("BASE RULE");
+    expect(seen.normal!.text).not.toContain("HEAD RULE");
+  });
+  it("takes the head's instruction files and .claude folders out of repo/ at every depth, and keeps the rest", () => {
+    expect(seen.normal!.present).toEqual(Object.fromEntries(PATHS.map((p) => [p, p === "keep.txt"])));
+  });
+  it("keeps a readable copy of every file it removes, under names nothing loads, and lists them in INDEX.txt", () => {
+    const kept = seen.normal!.kept!;
+    for (const text of ["HEAD RULE", "HEAD LOCAL", "HEAD SUB RULE", "HEAD NESTED RULE"]) expect(kept).toContain(text);
+    for (const path of ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude/rules/review.md", ".claude/settings.json"]) expect(kept).toContain(JSON.stringify(path));
+    expect(kept).toContain("INDEX.txt");
+    expect(seen.normal!.stdout).toContain("instruction files of the pull request kept");
+    // the copy is outside repo/ and the folder holds no CLAUDE.md, AGENTS.md or .claude that a tool would load
+    expect(kept).not.toMatch(/^(?:CLAUDE|AGENTS)\.md:/m);
+  });
+  it("makes the same copy again when a run is repeated after an interruption, from the head commit and not from what is left in repo/", () => {
+    expect(seen.rebuilt!.status).toBe(0);
+    expect(seen.rebuilt!.kept).toBe(seen.normal!.kept);
+    expect(seen.rebuilt!.tmpLeft).toBe(false);
+    expect(seen.ordered!.kept).toBe(seen.normal!.kept);
+  });
+  it("leaves out a base AGENTS.md that is a link, and never reads its target", () => {
+    expect(seen.normal!.text).toContain("not a regular file");
+    expect(seen.normal!.text).not.toContain("LINK TARGET TEXT");
+    expect(seen.normal!.stdout).toContain("AGENTS.md (not-a-file)");
+  });
+  it("puts the team's rules first and the repository's last, with the base files in between", () => {
+    const t = seen.ordered!.text!;
+    const at = ["TEAM TEXT", "BASE RULE", "REPO TEXT"].map((x) => t.indexOf(x));
+    expect(at.every((i) => i >= 0)).toBe(true);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(t).toContain("workspace team-a");
+  });
+});
+
+// A change the copy cannot hold in full fails the step before anything is removed: it never drops out of every source the agents read.
+describe("rules, when an instruction file is too large to keep", () => {
+  let ws = "";
+  let run: ReturnType<typeof spawnSync>;
+  beforeAll(() => {
+    ws = repoWith((_g, write) => write(".claude/big.md", "x".repeat(1_000_001)));
+    run = spawnSync("node", [resolve("tools/pr-review"), "rules", ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1" }, encoding: "utf8" });
+  }, 60_000);
+  it("fails, and removes and writes nothing", () => {
+    expect(run.status).toBe(1);
+    expect(String(run.stderr)).toContain("too many or too large");
+    expect(existsSync(join(ws, "repo", ".claude", "big.md"))).toBe(true);
+    expect(existsSync(join(ws, "rules.md"))).toBe(false);
+    expect(existsSync(join(ws, "head-instructions"))).toBe(false);
+  });
+});
+
 describe("diff", () => {
-  // A small real repository: base on main, the pull request's head on top of it. Its folder is removed after each case.
-  const dirs: string[] = [];
-  afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
-  function repoWith(change: (git: (...a: string[]) => void, write: (n: string, t: string) => void) => void) {
-    const ws = mkdtempSync(join(tmpdir(), "pr-review-diff-"));
-    dirs.push(ws);
-    const repo = join(ws, "repo");
-    mkdirSync(repo);
-    const git = (...a: string[]) => void execFileSync("git", a, { cwd: repo, stdio: "pipe" });
-    const write = (n: string, t: string) => writeFileSync(join(repo, n), t);
-    git("init", "-q", "-b", "main");
-    write("keep.txt", "1\n2\n3\n");
-    write("old name.txt", "a\nb\nc\nd\ne\nf\ng\n");
-    git("add", ".");
-    git("commit", "-qm", "base");
-    git("update-ref", "refs/pr-review/base", "HEAD");
-    change(git, write);
-    git("add", "-A");
-    git("commit", "-qm", "head");
-    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
-    git("update-ref", "refs/pr-review/head", head);
-    put("pr.json", { number: 7, head, base: "main" }, ws);
-    return ws;
-  }
-  const tool = (ws: string) => execFileSync("node", [resolve("tools/pr-review"), "diff", ws], { cwd: ws, env: { ...process.env, FACTORY_RUN_ID: "r-1" }, encoding: "utf8" });
+  const tool = (ws: string) => toolEnv(ws, "diff");
 
   it("finds the added lines of files with spaces, colons and wildcards, and selects no other file", () => {
     const ws = repoWith((_g, write) => {

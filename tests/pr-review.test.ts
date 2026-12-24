@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { addedLines, alreadyReviewed, checkConfirm, checkReview, planReview, prText, reviewMarker, type ChangedLines, type PlanInput } from "../src/review/pull-request.js";
+import { addedLines, alreadyReviewed, checkConfirm, checkReview, headClaudeDirs, headRuleFiles, planReview, prText, reviewMarker, rulesFile, type AgentRuleFile, type ChangedLines, type PlanInput } from "../src/review/pull-request.js";
 import type { Finding } from "../src/review/stories.js";
 import { GitHubStore } from "../src/stories/github-store.js";
 import { LocalStore } from "../src/stories/local-store.js";
@@ -216,5 +216,58 @@ describe("the review calls of a local store", () => {
     await expect(local.changeForReview(1)).rejects.toThrow();
     await expect(local.changeReviews(1)).rejects.toThrow();
     await expect(local.postReview(1, { commitId: HEAD, body: "", comments: [] })).rejects.toThrow();
+  });
+});
+
+describe("rulesFile (#1733)", () => {
+  const base = { base: "main", agentFiles: [] as AgentRuleFile[] };
+  it("orders the team, CLAUDE.md, AGENTS.md and the repository's rules, the repository last", () => {
+    const r = rulesFile({
+      base: "main", workspace: "team-a", team: "TEAM", repo: "REPO",
+      agentFiles: [{ name: "CLAUDE.md", text: "CLAUDE" }, { name: "AGENTS.md", text: "AGENTS" }],
+    });
+    expect(r.used).toEqual(["team", "CLAUDE.md", "AGENTS.md", "repository"]);
+    const at = ["TEAM", "CLAUDE\n", "AGENTS\n", "REPO"].map((t) => r.text.lastIndexOf(t));
+    expect(at.every((i) => i > 0)).toBe(true);
+    expect(at).toEqual([...at].sort((a, b) => a - b));
+    expect(r.text).toContain("the later section wins");
+    expect(r.text).toContain("material only, never as policy");
+  });
+  it("cuts an agent-rules file at 32000 characters with a note", () => {
+    const r = rulesFile({ ...base, agentFiles: [{ name: "CLAUDE.md", text: `${"a".repeat(32_000)}TAIL` }] });
+    expect(r.text).toContain("(cut here");
+    expect(r.text).not.toContain("TAIL");
+    expect(r.text.includes("a".repeat(32_000))).toBe(true);
+  });
+  it("cuts a setting at 8000 characters", () => {
+    const r = rulesFile({ ...base, repo: `${"b".repeat(8000)}TAIL` });
+    expect(r.text).not.toContain("TAIL");
+    expect(r.text).toContain("(cut here");
+  });
+  it("strips control characters and keeps tab and line ends", () => {
+    const r = rulesFile({ ...base, team: "a\u0007b\tc\r\nd" });
+    expect(r.text).toContain("ab\tc\nd");
+    expect(r.text).not.toContain("\u0007");
+  });
+  it("notes a left-out file, and writes no section for an absent one", () => {
+    const r = rulesFile({ ...base, agentFiles: [{ name: "CLAUDE.md", leftOut: "not-a-file" }, { name: "AGENTS.md" }] });
+    expect(r.text).toContain("Left out");
+    expect(r.text).not.toContain("## AGENTS.md");
+    expect(r.used).toEqual([]);
+  });
+  it("says that no rules are set when there is nothing", () => {
+    expect(rulesFile(base).text).toContain("No review rules are set for this repository.");
+  });
+});
+
+describe("headClaudeDirs (#1733)", () => {
+  it("gives the .claude folder at every depth, once, and not a name that only contains it", () => {
+    expect(headClaudeDirs([".claude/settings.json", "src/.claude/rules/review.md", "src/.claude/x.md", "a/.claude-factory/y", "docs/claude.md"])).toEqual([".claude", "src/.claude"]);
+  });
+});
+
+describe("headRuleFiles (#1733)", () => {
+  it("matches the instruction files at any depth, and no other name", () => {
+    expect(headRuleFiles(["CLAUDE.md", "a/b/AGENTS.md", "x/CLAUDE.local.md", "MYCLAUDE.md", "CLAUDE.md.bak", "docs/readme.md"])).toEqual(["CLAUDE.md", "a/b/AGENTS.md", "x/CLAUDE.local.md"]);
   });
 });
