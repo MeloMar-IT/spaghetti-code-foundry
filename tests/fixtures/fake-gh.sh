@@ -175,8 +175,10 @@ case "$all" in
   "api graphql "*resolveReviewThread*) node -e "$PRV_JS" resolve "$@"; exit $? ;;
   "api -X POST repos/"*"/statuses/"*" --input -") sha=${all##*/statuses/}; sha=${sha%% *}; node -e "$PRV_JS" status "$sha"; exit $? ;;
 esac
+# Read of one comment ("api repos/…/issues/comments/<id>", nothing else): its author is $FAKE_GH_LOGIN ("name[bot]" for an app), default foundry-owner.
 case "$all" in "api repos/"*"/issues/comments/"*)
   id=${all##*/issues/comments/}; id=${id%% *}
+  if [ "$#" -eq 2 ]; then node -e 'console.log(JSON.stringify({id:Number(process.argv[1]),user:{login:process.env.FAKE_GH_LOGIN||"foundry-owner"}}))' "$id"; exit 0; fi
   case "$all" in
     *DELETE*) echo "--- comment delete $id" >> "$FAKE_GH_LOG" ;;
     *) echo "--- comment edit $id:" >> "$FAKE_GH_LOG"
@@ -333,6 +335,8 @@ case "$all" in
     case "$all" in *"?page="*|*"&page="*)
       node -e 'const fs=require("fs");const f=process.argv[1];const a=process.argv[2];const q=new URLSearchParams(a.slice(a.indexOf("?")+1));
 let l=process.env.FAKE_GH_BUG_ISSUES?JSON.parse(process.env.FAKE_GH_BUG_ISSUES):fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];
+// $FAKE_GH_CLI_ISSUES: the issues made by "issue create" are listed here too, in the REST shape (state lower case, author = the fake login).
+if(process.env.FAKE_GH_CLI_ISSUES&&fs.existsSync(process.env.FAKE_GH_LOG+".cli-issues.json")){const rp="https://github.com/"+a.slice(6).split("/").slice(0,2).join("/")+"/issues/";const c=JSON.parse(fs.readFileSync(process.env.FAKE_GH_LOG+".cli-issues.json","utf8"));l=[...l,...c.filter(x=>x&&typeof x.url==="string"&&x.url.startsWith(rp)).map(x=>({number:x.number,title:x.title,body:x.body,labels:x.labels||[],state:String(x.state).toLowerCase(),state_reason:null,closed_at:null,created_at:"2026-01-01T00:00:00Z",html_url:x.url,user:{login:x.author||process.env.FAKE_GH_LOGIN||"foundry-owner"}}))]}
 if(q.get("state")==="all"||q.get("labels")){const repo=a.slice(6).split("/").slice(0,2).join("/");let base=[];
 try{const by=process.env.FAKE_GH_ISSUES_BY_REPO?JSON.parse(process.env.FAKE_GH_ISSUES_BY_REPO)[repo]:undefined;base=by!==undefined?by:JSON.parse(process.env.FAKE_GH_ISSUES||"[]")}catch(e){base=[]}
 if(!Array.isArray(base))base=[];

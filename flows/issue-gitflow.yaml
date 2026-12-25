@@ -2045,14 +2045,14 @@ steps:
     type: shell
     jump_only: true
     max_visits: 2
-    description: At most two fix rounds for the chain tests and the reliability review together; a third fails the run
+    description: A fix round for the chain tests or the reliability review (counted in the run; two at the start, and the owner is asked when they are used up); a chain round past the limit fails the run
     run: |-
       if [ "${FACTORY_RAN_RELIABILITY_REVIEW:-0}" -gt "${FACTORY_RAN_RISKY_CHECK:-0}" ]; then
         echo "fix round: the reliability review found problems"; echo "NEXT: address_reliability"
       else
         echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"
       fi
-      node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || echo "reliability findings: not recorded"
+      node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: the fix round could not be recorded — the run stops here"; exit 1; }
       exit 0
     routes:
       - if: "^NEXT: fix_chain\\s*$"
@@ -2149,7 +2149,7 @@ steps:
         case "$v" in *"RELIABILITY_VERDICT: approved"*) echo "NEXT: risky_approve" ;; *) echo "NEXT: reliability_question" ;; esac
         exit 0
       fi
-      node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: not recorded — the run stops here, the work is kept"; exit 1; }
+      RF_NO_ROUND=1 node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: not recorded — the run stops here, the work is kept"; exit 1; }
       if [ "${FACTORY_RAN_FIX_FINDINGS:-0}" -gt 0 ]; then echo "NEXT: findings_confirm"; else echo "NEXT: findings_list"; fi
       exit 0
     routes:
@@ -2165,15 +2165,16 @@ steps:
     repo_access: true
     jump_only: true
     max_visits: 6
-    description: "A blocking finding the coder disputed and the review repeated: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round"
+    description: "A blocking finding the coder disputed and the review repeated, or the fix rounds used up with the review still blocking: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round"
     resume_from: claim_areas
     run: |-
-      out=$(node "$FACTORY_TOOLS/risky-findings.mjs" gate "{{run.dir}}"); code=$?
+      out=$(RF_OWNER_ASK=1 node "$FACTORY_TOOLS/risky-findings.mjs" gate "{{run.dir}}"); code=$?
       if [ "$code" -ne 0 ]; then printf '%s\n' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi
       if ! printf '%s\n' "$out" | grep -q '^QUESTION: ask '; then printf '%s\n' "$out"; echo "NEXT: risky_round"; exit 0; fi
+      first="$FACTORY_FIRST_QUESTIONS"; if printf '%s\n' "$out" | grep -q '^QUESTION_FOR: person$'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi
       view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }
       printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" posted "{{run.dir}}"; pc=$?
-      body=$( { echo "$FACTORY_FIRST_QUESTIONS"; echo
+      body=$( { echo "$first"; echo
         node "$FACTORY_TOOLS/risky-findings.mjs" comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }
       case "$pc" in
         0) ;; # already on the issue: not posted again
@@ -2190,11 +2191,27 @@ steps:
     type: shell
     repo_access: true
     jump_only: true
-    description: Read the owner's answer to the reliability question on the issue and keep it for the review and the coder
+    description: Read the owner's answer to the reliability question on the issue and keep it; a rounds question goes on to one more fix round, to the follow-up issues, or stops the story
     run: |-
       view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — the question stays open"; exit 1; }
-      printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" reread "{{run.dir}}" || { echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }
+      out=$(printf '%s' "$view" | node "$FACTORY_TOOLS/risky-findings.mjs" reread "{{run.dir}}") || { printf '%s\n' "$out"; echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }
+      printf '%s\n' "$out"
+      if printf '%s\n' "$out" | grep -q '^NEXT: stop_story$'; then echo "the owner stopped the story at the reliability review; the work stays on the branch"; exit 1; fi
+    routes:
+      - if: "^NEXT: risky_round\\s*$"
+        goto: risky_round
+      - if: "^NEXT: reliability_pass_over\\s*$"
+        goto: reliability_pass_over
     on_success: reliability_review
+  - id: reliability_pass_over
+    type: shell
+    repo_access: true
+    jump_only: true
+    max_visits: 6
+    on_failure: fail
+    description: "The owner chose to go on without the fix: file one follow-up issue per open finding of the reliability review (each once) and name them on the issue"
+    run: 'node "$FACTORY_TOOLS/risky-findings.mjs" pass-over "{{run.dir}}" || { echo "reliability follow-ups: not every follow-up issue could be filed — the run stops here; a retry files only the missing ones"; exit 1; }'
+    on_success: risky_approve
   - id: fix_chain
     type: claude
     resume: implement
@@ -2604,7 +2621,7 @@ steps:
     prompt: |-
       The checks and reviews of your change are done. Everything they found is in ONE list, the file {{run.dir}}/findings.json
       (read it; the key `collect.findings` has every finding, with id, sources, severity, file, line, text and `blocking`). This is the
-      only fix round: there is no second one. After it, every check and review runs again, and a blocking finding that is left stops the story.
+      only fix round. After it, every check and review runs again, and a blocking finding that is left stops the story.
       - Fix every point marked BLOCKS (failing tests or static checks, a chain test without proof, a [high] [changed] reliability point).
       - Fix every code-review point you agree with; for each one you do not fix, say why in one line.
       - Fix every [high] and [medium] security point; a [low] one may stay.
@@ -2640,9 +2657,9 @@ steps:
       The list, blocking points first (the file has all of it):
       {{steps.findings_list.output}}
 
-      A fixed rule (the repository's formatter, a simple version bump) may already have fixed some points: they are under `collect.fixedByRule`
+      A fixed rule (formatter, version bump) may already have fixed some points: they are under `collect.fixedByRule`
       in the file and named below; do not fix them again. A point marked `appliedByRule` is a version bump that a rule already applied to the
-      file: do not apply it again, and leave it be (the review of the confirm pass checks it).
+      file: do not apply it again, and leave it be.
       {{steps.rule_fix.output}}
 
       The tests of the first pass:
@@ -2651,10 +2668,7 @@ steps:
       The risky check:
       {{steps.risky_check.output}}
 
-      After you, the flow runs these gate checks; each can send the work back. Run them once after your last change, before you hand over
-      (test runs wait for a test slot; don't run them after every edit). A check that says "not run" is run by the gate after you: go on.
-      Fix what a check reports; never weaken a check or a test.
-
+      Gate checks to run (`factory-check`), weaken none:
       {{steps.gate_checks.output}}
 
       Read-only checks are allowed: `git log`, `git show`, `git diff`, `git status`, `git rev-parse`, `git ls-remote origin`, `git branch -r`, and with `gh` only `run list`, `run view`, `pr view`, `issue view` and `api` (GET only). The step has no GitHub sign-in, so a `gh` check may still fail. If a command you need is refused, look for another way first. If the refused command was only a check (for example a look at a log or one test file), go on without it. Write the marker only when a refusal keeps you from finishing a part of the issue (for example a picture you cannot make): then do not leave that part out, and end your answer with the line `REFUSED_COMMAND: <the command>`. Leave this line out when you found a workaround or nothing was refused, and never write `REFUSED_COMMAND: none`. Never read or delete real Keychain items: such `security` commands are always refused. To test code that uses the Keychain, use a fake Keychain: a fake `security` first on the PATH. A line of the issue that ends with `— a person checks this` is for a person: do not try it, and do not write `REFUSED_COMMAND` for it. List it in your answer under the heading `For a person to check`.
