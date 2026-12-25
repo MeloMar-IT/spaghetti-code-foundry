@@ -130,6 +130,7 @@ export const API_ONLY: Record<string, string> = {
   "POST repos/:id/environments/:env/deploy": "the Deploy control of the Environments section of the repository page (#1790); `scf api POST repos/<id>/environments/<env>/deploy` makes the call",
   "GET repos/:id/deploys": "the deploy state lines of the Environments section of the repository page (#1790); `scf api GET repos/<id>/deploys` makes the call",
   "GET repos/:id/environments":"the Environments section of the repository page (#1813); `scf api GET repos/<id>/environments` makes the call",
+  "PUT admin/repos/:id/review-rules": "sets or clears the review rules of one repository (#1733), for the repository page; `scf api PUT` makes the same call",
   "PUT admin/repos/:id/controller": "turns the controller on or off for one repository (#1317), for the repository page; `scf api PUT` makes the same call",
   "GET admin/mail":"the E-mail panel of the Settings page (#1373); a secret is never typed on a command line",
   "PUT admin/mail/password": "stores the SMTP password from the Settings page (#1373); a secret is never typed on a command line",

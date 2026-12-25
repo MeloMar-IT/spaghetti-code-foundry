@@ -6,7 +6,7 @@ import { confirmDialog, h, toast } from "./dom.js";
 import { statusPill } from "./icons.js";
 import { statusSummary } from "./kit/product.js";
 import { reposChanged } from "./context.js";
-import { ownerText, readyDialog, settingsDialog, transferDialog } from "./admin-repos.js";
+import { ownerText, readyDialog, reviewRulesDialog, settingsDialog, transferDialog } from "./admin-repos.js";
 import { repoWatcherDialog } from "./watcher-form.js";
 import { toggleWatcher } from "./watcher-preview.js";
 import { describeWatcher, watcherStateMark } from "./watchers.js";
@@ -28,7 +28,7 @@ export const adminSource = (me) => ({
   foreign: (repo) => repo.owner !== me,
   back: (repo) => (repo.owner !== me ? { label: "Repositories", href: "#/all-repos" } : undefined),
   // the answer of "Generate a new key" is the public record: these keys are kept from the admin record
-  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar", "controller", "runDocker"],
+  keep: ["owner", "settings", "ready", "account", "watcherProblem", "offAppList", "sonar", "controller", "runDocker", "reviewRules"],
 });
 
 /** The SonarQube status of a repository (#1223) in plain words. `view` is the `sonar` of the admin row. */
@@ -158,6 +158,22 @@ function releaseTag(ctx) {
   ];
 }
 
+/** The review rules of the repository (#1733), for the pr-review flow. `repo.reviewRules` is text, null (none) or missing (could not be read). */
+function reviewRules(ctx) {
+  const { repo, readOnly } = ctx;
+  if (repo.reviewRules === undefined) return unavailable("The review rules");
+  return [
+    repo.reviewRules ? h("pre", { class: "mono" }, repo.reviewRules) : h("p", { class: "muted" }, "None. Reviews of pull requests use the team's rules and the CLAUDE.md and AGENTS.md of the base branch."),
+    h("small", {}, "These come last: they win over the team's rules and the CLAUDE.md and AGENTS.md of the base branch. The pull request's own files never count."),
+    readOnly ? null : h("div", { class: "row" },
+      h("button", { "data-action": "review-rules", onClick: ctx.once("review-rules", async () => {
+        const saved = await reviewRulesDialog(repo);
+        if (saved === undefined) return undefined;
+        return ctx.reload();
+      }) }, "Edit")),
+  ];
+}
+
 /** What turning on Docker for tests means (the same words as RUN_DOCKER_TRADE_OFF on the server). */
 export const RUN_DOCKER_TRADE_OFF =
   "Runs of this repository get a Docker of their own inside their run container, removed with the run. To run it, their sandbox is loosened: no seccomp or AppArmor profile, and the rights to map users. The host's Docker is never shared. It works only when containers.runs is on and the image has rootless Docker.";
@@ -243,6 +259,7 @@ export function adminSections(base) {
     { id: "agent-roles", title: "Coder and reviewer", show, draw: repoRolesSection },
     { id: "release-recipe", title: "Release recipe", show, draw: releaseRecipe },
     { id: "release-tag", title: "Release tag", show, draw: releaseTag },
+    { id: "review-rules", title: "Review rules", show, draw: reviewRules },
     { id: "watchers", title: "Watchers", show, draw: watchers },
   ];
   return base.flatMap((s, i) => (i === at ? [...added, { ...s, draw: (ctx) => [s.draw(ctx), transfer(ctx)] }] : [s]));
