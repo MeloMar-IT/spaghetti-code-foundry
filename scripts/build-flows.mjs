@@ -1785,9 +1785,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         id: "risky_round",
         type: "shell",
         jump_only: true,
-        // The two fix rounds are for the whole run: a recheck after the code changed again (see risky_approve) has what is left.
+        // The fix rounds are counted in the run folder (reliability-findings.json, `fixRounds`) and are for the whole run: a recheck after the
+        // code changed again (see risky_approve) has what is left. When the reliability review blocks and they are used up, the gate of
+        // reliability_question asks the owner before this step; the max_visits is only the backstop (the chain tests, and runs saved before #1896).
         max_visits: 2,
-        description: "At most two fix rounds for the chain tests and the reliability review together; a third fails the run",
+        description: "A fix round for the chain tests or the reliability review (counted in the run; two at the start, and the owner is asked when they are used up); a chain round past the limit fails the run",
         run: [
           'if [ "${FACTORY_RAN_RELIABILITY_REVIEW:-0}" -gt "${FACTORY_RAN_RISKY_CHECK:-0}" ]; then',
           '  echo "fix round: the reliability review found problems"; echo "NEXT: address_reliability"',
@@ -1795,7 +1797,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
           '  echo "fix round: a chain test has no proof"; echo "NEXT: fix_chain"',
           "fi",
           // The findings so far are kept in the run, and the next review round gets them in its prompt (it only verifies them).
-          'node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || echo "reliability findings: not recorded"',
+          // The round is counted here: a count that cannot be kept fails the step before the fix runs.
+          'node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: the fix round could not be recorded — the run stops here"; exit 1; }',
           "exit 0",
         ].join("\n"),
         routes: [{ if: "^NEXT: fix_chain\\s*$", goto: "fix_chain" }],
@@ -1811,15 +1814,19 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         repo_access: true,
         jump_only: true,
         max_visits: 6,
-        description: "A blocking finding the coder disputed and the review repeated: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round",
+        description: "A blocking finding the coder disputed and the review repeated, or the fix rounds used up with the review still blocking: ask the owner on the issue and stop (a reply or /defaults resumes at the reread); otherwise go on to the fix round",
         resume_from: "reliability_reread",
         run: [
-          'out=$(' + RF + ' gate "{{run.dir}}"); code=$?',
+          // RF_OWNER_ASK=1 is what lets the gate ask the rounds question (#1896). A run saved before it has the old text of this step,
+          // which never sets it, so such a run keeps its old behaviour (it fails at risky_round after its rounds).
+          'out=$(RF_OWNER_ASK=1 ' + RF + ' gate "{{run.dir}}"); code=$?',
           'if [ "$code" -ne 0 ]; then printf \'%s\\n\' "$out"; echo "reliability question: the question could not be recorded — the run stops here"; exit 1; fi',
           'if ! printf \'%s\\n\' "$out" | grep -q \'^QUESTION: ask \'; then printf \'%s\\n\' "$out"; echo "NEXT: risky_round"; exit 0; fi',
+          // A rounds question that the watcher took twice already is for a person: its first line asks the person.
+          'first="$FACTORY_FIRST_QUESTIONS"; if printf \'%s\\n\' "$out" | grep -q \'^QUESTION_FOR: person$\'; then first="$FACTORY_FIRST_QUESTIONS_PERSON"; fi',
           'view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — nothing was posted"; exit 1; }',
           'printf \'%s\' "$view" | ' + RF + ' posted "{{run.dir}}"; pc=$?',
-          'body=$( { echo "$FACTORY_FIRST_QUESTIONS"; echo',
+          'body=$( { echo "$first"; echo',
           '  ' + RF + ' comment "{{run.dir}}"; } ) || { echo "reliability question: the comment could not be made"; exit 1; }',
           'case "$pc" in',
           '  0) ;; # already on the issue: not posted again',
@@ -1838,12 +1845,32 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         type: "shell",
         repo_access: true,
         jump_only: true,
-        description: "Read the owner's answer to the reliability question on the issue and keep it for the review and the coder",
+        description: "Read the owner's answer to the reliability question on the issue and keep it; a rounds question goes on to one more fix round, to the follow-up issues, or stops the story",
         run: [
           'view=$(node "$FACTORY_TOOLS/story" comments-labels) || { echo "reliability question: the comments of the issue could not be read — the question stays open"; exit 1; }',
-          'printf \'%s\' "$view" | ' + RF + ' reread "{{run.dir}}" || { echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }',
+          'out=$(printf \'%s\' "$view" | ' + RF + ' reread "{{run.dir}}") || { printf \'%s\\n\' "$out"; echo "reliability question: the answer could not be recorded — the question stays open, the run stops here"; exit 1; }',
+          'printf \'%s\\n\' "$out"',
+          // C: the decision is saved already (a reread prints it again); the run ends as failed and the work stays on the branch.
+          'if printf \'%s\\n\' "$out" | grep -q \'^NEXT: stop_story$\'; then echo "the owner stopped the story at the reliability review; the work stays on the branch"; exit 1; fi',
         ].join("\n"),
+        // A rounds question answers with a NEXT line; the answer text is indented, so it never fakes one. No NEXT line: the review checks again.
+        routes: [{ if: "^NEXT: risky_round\\s*$", goto: "risky_round" }, { if: "^NEXT: reliability_pass_over\\s*$", goto: "reliability_pass_over" }],
         on_success: "reliability_review",
+      },
+      // B: the owner goes on without the fix. Each open finding of the question becomes one follow-up issue (once: found again by its marker,
+      // also when it was closed), one note on the story's issue names them, and the run goes on to the approval. Any failure stops the run.
+      {
+        id: "reliability_pass_over",
+        type: "shell",
+        repo_access: true,
+        jump_only: true,
+        max_visits: 6,
+        on_failure: "fail",
+        description: "The owner chose to go on without the fix: file one follow-up issue per open finding of the reliability review (each once) and name them on the issue",
+        run: [
+          RF + ' pass-over "{{run.dir}}" || { echo "reliability follow-ups: not every follow-up issue could be filed — the run stops here; a retry files only the missing ones"; exit 1; }',
+        ].join("\n"),
+        on_success: "risky_approve",
       },
       {
         id: "fix_chain",
@@ -2498,7 +2525,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "                                       └─ otherwise → code straight away",
       "  → Sonnet codes → guard → tests ⟲ fix → 2 × (review → fix → tests)",
       "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
-      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)",
+      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds, then the owner is asked on the issue: one more round, go on with follow-up issues, or stop; a finding the coder disputes is asked too → stop, continues when you reply)",
       "  → docs → guard",
       "  → commit \"Resolve #N\" → push → open/update the factory PR → report on the issue",
     ],
@@ -2620,7 +2647,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → review 1 → Claude fixes → tests ⟲ fix (max 3)",
       "  → review 2 → Claude fixes → tests ⟲ fix (max 3)      (an APPROVE skips ahead)",
       "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
-      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)",
+      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds, then the owner is asked on the issue: one more round, go on with follow-up issues, or stop; a finding the coder disputes is asked too → stop, continues when you reply)",
       "  (Claude codes and Codex reviews unless roles.coder / roles.reviewer say otherwise)",
       "  → docs → guard (+ docs updated) → commit \"Resolve #N\" → push → report on the issue",
       "implement times out again after the retries → the planner splits it (split gate) or asks",
@@ -4068,7 +4095,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "  exit 0",
         "fi",
         // A ledger that cannot be recorded stops the step: the list is not built without it (#1755).
-        'node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: not recorded — the run stops here, the work is kept"; exit 1; }',
+        // RF_NO_ROUND=1: the story's two passes keep the findings but are not fix rounds; those are counted by risky_round (#1896).
+        'RF_NO_ROUND=1 node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: not recorded — the run stops here, the work is kept"; exit 1; }',
         'if [ "${FACTORY_RAN_FIX_FINDINGS:-0}" -gt 0 ]; then echo "NEXT: findings_confirm"; else echo "NEXT: findings_list"; fi',
         "exit 0",
       ].join("\n"),

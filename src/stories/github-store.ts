@@ -60,6 +60,9 @@ function fieldList(s: unknown): string {
   return s;
 }
 
+/** Every issue of a repository is read in pages of this size, at most MAX_STORY_PAGES pages (20000 issues). */
+const STORY_PAGE = 100;
+const MAX_STORY_PAGES = 200;
 const listSize =(n: unknown, max = 1000): number => {
   if (!whole(n, max)) throw new Error("not a list size");
   return n;
@@ -300,6 +303,14 @@ export class GitHubStore implements StoryStore {
   async stepLogin(timeoutMs?: number): Promise<string> {
     return github.ghLogin(timeoutMs);
   }
+  /** The author's login of one comment, as the REST issue list shows it: "name[bot]" for an app. */
+  async stepCommentAuthor(commentId: number, timeoutMs?: number): Promise<string> {
+    number(commentId, "a comment id");
+    const comment = JSON.parse(await gh(["api", `repos/${this.repo}/issues/comments/${commentId}`], undefined, timeoutMs)) as { user?: { login?: unknown } } | null;
+    const login = comment?.user?.login;
+    if (typeof login !== "string" || !login) throw new Error("GitHub did not name the author of the comment");
+    return `${login}\n`;
+  }
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);
   }
@@ -318,11 +329,38 @@ export class GitHubStore implements StoryStore {
     number(pr, "a pull request number");
     return gh(["pr", "view", String(pr), "--repo", this.repo, "--json", "reviews,comments", "--jq", REVIEWS], undefined, timeoutMs);
   }
-  async stepOpenStories(o: { limit: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number> {
+  async stepOpenStories(o: { limit?: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number> {
+    if (o.state === "all" && o.limit === undefined) return this.allStories(o.comments, o.timeoutMs);
     const limit = listSize(o.limit);
     // `state: "all"` (#1758) also lists the closed stories (the follow-up marker is looked up there); `state` is "open" and `timeoutMs` unset otherwise.
     const fields = o.comments ? "number,title,body,labels,comments" : o.state === "all" ? "number,title,body,labels,state" : "number,title,body,labels";
     return ghInherit(["issue", "list", "--repo", this.repo, "--state", o.state ?? "open", "--limit", String(limit), "--json", fields], undefined, o.timeoutMs);
+  }
+  /**
+   * Every issue (open and closed), read page by page through the REST list: no cap of 1000, so a large repository is read whole.
+   * Pull requests are left out. A page that cannot be read fails the call, and so does a list longer than MAX_STORY_PAGES pages:
+   * then nothing is printed, so a caller never takes a part for the whole.
+   */
+  private async allStories(comments: boolean, timeoutMs?: number): Promise<number> {
+    if (comments) throw new Error("the comments are not listed with --state all");
+    const out: Array<Record<string, unknown>> = [];
+    for (let page = 1; page <= MAX_STORY_PAGES; page++) {
+      const batch: unknown = JSON.parse(await gh(["api", `repos/${this.repo}/issues?state=all&per_page=${STORY_PAGE}&page=${page}`], undefined, timeoutMs));
+      if (!Array.isArray(batch)) throw new Error("GitHub did not answer with a list of issues");
+      for (const i of batch as Array<Record<string, unknown>>) {
+        if (!i || i.pull_request !== undefined) continue;
+        const user = i.user as { login?: unknown } | null | undefined;
+        out.push({
+          number: i.number, title: i.title, body: i.body ?? "", labels: Array.isArray(i.labels) ? i.labels : [],
+          state: String(i.state ?? "").toUpperCase(), url: i.html_url, author: { login: typeof user?.login === "string" ? user.login : "" },
+        });
+      }
+      if (batch.length < STORY_PAGE) {
+        process.stdout.write(`${JSON.stringify(out)}\n`);
+        return 0;
+      }
+    }
+    throw new Error(`${this.repo} has more than ${MAX_STORY_PAGES * STORY_PAGE} issues: not every issue could be listed, so nothing is listed`);
   }
   private createArgs(o: { title: string; labels: string[] }): string[] {
     return ["issue", "create", "--repo", this.repo, "--title", o.title, "--body-file", "-", ...o.labels.flatMap((l) => ["--label", l])];

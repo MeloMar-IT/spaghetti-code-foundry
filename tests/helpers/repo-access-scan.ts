@@ -24,6 +24,9 @@ const COMMAND_RE = new RegExp(
 /** Tools that talk to the remote only in some subcommands (their header says so: "repo-access: remote for <subcommand>"). */
 const PARTLY_REMOTE: Record<string, string[]> = { "repo-review": ["file"], "pr-review": ["info", "post", "status"], "pr-fix": ["info", "reply"], "contracts-nightly": ["file", "release-file"], "deps-weekly": ["actions", "file"], "secret-scan": ["--fix-tests"], "sonar-fix": ["deliver-end"] };
 
+/** A subcommand of a node tool that reaches gh through the story tool: the text of the tool itself does not name gh. */
+const STORY_CALLERS = /(?:FACTORY|SCF)_TOOLS\}?"?\/risky-findings\.mjs"?[ \t]+pass-over\b/;
+
 /** Names of the files in tools/ that call gh or the remote, sorted. */
 export function remoteTools(root = "."): string[] {
   const names: string[] = [];
@@ -43,7 +46,7 @@ export function remoteTools(root = "."): string[] {
 
 /** Does the command call gh, the remote with git, or one of `tools`? */
 export function usesRepo(run: string, tools: readonly string[]): boolean {
-  if (GH_RE.test(run) || GIT_REMOTE_RE.test(run)) return true;
+  if (GH_RE.test(run) || GIT_REMOTE_RE.test(run) || STORY_CALLERS.test(run)) return true;
   for (const m of run.matchAll(/(?:FACTORY|SCF)_TOOLS\}?"?\/([\w-]+)"?(?:[ \t]+([\w-]+))?/g)) {
     if (!tools.includes(m[1]!)) continue;
     // A tool with a "repo-access: remote for <subcommand>" header is remote only for that subcommand.

@@ -8824,8 +8824,17 @@ the code reviews and before `docs`. Where it goes next:
 
 The hotfix recheck (`reliability_review_back`) keeps its stricter rule: there a `[medium]` finding also blocks.
 
-A story gets at most two fix rounds, chain rounds and review rounds together. A third one fails the run
-with `risky_round exceeded max_visits (2)`. The coder is told never to remove an area, a path or a chain
+A story starts with two fix rounds, chain rounds and review rounds together. When they are used up and the review still
+blocks, the run asks the owner on the issue and stops. In `issue-gitflow` this is about the rechecks after the code
+changed: the first pass has its one fix step (see "One fix pass for all findings").
+
+- **A** (or `/defaults`): one more fix round.
+- **B**: go on without the fix. Each open finding becomes a follow-up issue, named in a comment on the story.
+- **C**: stop the story. The work stays on its branch.
+
+Only an answer from a person with write access counts. When the watcher has taken the recommendation twice in a run,
+the next question waits for a person. A chain round past the limit, with no blocking review finding to ask about,
+fails the run with `risky_round exceeded max_visits (2)`. The coder is told never to remove an area, a path or a chain
 test, and never to disable, skip, rename or weaken a chain test; the check reads the config at the story's
 base too, so removing one does not help. The check uses the default deadline unless the flow sets
 `FACTORY_RISKY_CHECK_SEC`.
@@ -8854,8 +8863,9 @@ review have run again on the revised change. Only a story that touches a risky p
   chain test, a blocking finding, no proof or a failed review goes to `risky_back_stop`: develop is not pushed
   and stays without the fix, which is already on main (the same way as any merge that cannot be finished).
 
-The fix rounds are the run's: two in all (`risky_round`), also for a recheck. A recheck that needs a third round
-fails the run, with the work kept on the feature branch (the commit is not made, develop is not pushed).
+The fix rounds are the run's (`risky_round`), also for a recheck. A recheck that needs more rounds than are left
+asks the owner or fails as described above, with the work kept on the feature branch (the commit is not made, develop
+is not pushed).
 `risky_check` and `reliability_review` can run six times in a run (three for the story, three for rechecks).
 
 `push_develop` and `push_back` check the approval themselves, so a run that was resumed at that step is held too:
