@@ -23,6 +23,8 @@ let repoGets: (Answer | undefined)[];
 let gates: { reposGet?: (() => void)[]; put?: (() => void)[]; test?: (() => void)[] };
 let testResult: any;
 let previewAnswer: any; // the GET of /preview; "fail" answers 500
+let faultsAnswer: any; // the GET of /api/product-faults; "fail" answers 500
+let faultsGets: string[];
 let ciAnswer: any; // the GET of /ci; "fail" answers 500
 let runImageAnswer: any; // the answer to GET and PUT of /run-image (#1464); "fail" answers 500
 let runImageSent: string[]; // the bodies of the PUTs of /run-image
@@ -58,6 +60,8 @@ beforeEach(() => {
   gates = {};
   testResult = goodConn();
   previewAnswer = { state: "stopped" };
+  faultsAnswer = { repo: "o/a", faults: [] };
+  faultsGets = [];
   ciAnswer = { watched: false, branches: [] };
   runImageAnswer = { image: null, allowed: false, base: null, foundry: "1.3.0", containers: "on" };
   runImageSent = [];
@@ -92,6 +96,10 @@ beforeEach(() => {
     }
     if (init.method === "GET" && url.endsWith("/ci")) return ciAnswer === "fail" ? reply({ error: "down" }, 500) : reply(ciAnswer);
     if (init.method === "GET" && url.endsWith("/preview")) return previewAnswer === "fail" ? reply({ error: "down" }, 500) : reply(previewAnswer);
+    if (init.method === "GET" && url.startsWith("/api/product-faults")) {
+      faultsGets.push(url);
+      return faultsAnswer === "fail" ? reply({ error: "down" }, 500) : reply(faultsAnswer);
+    }
     if (init.method === "GET" && url.startsWith("/api/outcomes")) return reply({ values: { flows: [] }, definitions: [], measures: [] });
     if (init.method === "GET" && url.endsWith("/ready")) return reply({ items: [{ id: "a", text: "first" }], isDefault: true });
     if (init.method === "GET" && url.startsWith("/api/flows")) return reply([]);
@@ -176,7 +184,7 @@ describe("a source that returns foreign and back", () => {
 describe("the sections", () => {
   it("draws Overview, Connection and Dangerous actions in that order, the last one as a fail card", async () => {
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "danger"]);
     expect(section("danger").attrs.class).toContain("scf-card--fail");
     expect(section("overview").attrs.class).toContain("scf-card--neutral");
     expect(button(section("danger"), "Generate a new key")).toBeUndefined();
@@ -337,7 +345,7 @@ describe("the sections", () => {
       ...view.SECTIONS,
     ];
     await show(rec(), { sections });
-    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["one", "overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "danger"]);
     expect(view.SECTIONS.at(-1).id).toBe("danger");
   });
 });
@@ -376,7 +384,7 @@ describe("unknown repository, name and loading", () => {
   it("tolerates a failed methods call", async () => {
     methodsAnswer = undefined;
     await show(rec());
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "danger"]);
   });
 });
 
@@ -385,7 +393,7 @@ describe("read-only", () => {
     methodsAnswer = { methods: ["github-app"], githubApp: { available: true, installUrl: APP_URL } };
     const c = { ...badConn(), checks: [{ check: "github-api", ok: false, code: "app-not-installed", message: "The app is not installed." }] };
     await show(rec({ method: "github-app", connection: c }), { readOnly: true });
-    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "danger"]);
+    expect(titles()).toEqual(["overview", "connection", "outcomes", "preview", "environments", "safe-points", "github-ci", "run-image", "product-faults", "danger"]);
     expect(buttons()).toEqual([]);
     expect(walk(main()).some((e) => e.attrs.href === APP_URL)).toBe(false);
     expect(section("danger").textContent).toContain("Remove is not available in a read-only view.");
@@ -962,6 +970,31 @@ describe("the Preview section", () => {
     press(button(section("preview"), "Retry"));
     await settle();
     expect(section("preview").textContent).toContain("No preview is running.");
+  });
+
+  it("lists the product faults of a GitHub repository in its own section", async () => {
+    faultsAnswer = { repo: "o/a", faults: [{ id: "a".repeat(64), repo: "o/a", title: "TypeError: x", count: 3, lastSeen: "2026-03-02T00:00:00.000Z", state: "open", verdict: "bug" }] };
+    await show(rec());
+    await settle();
+    expect(faultsGets).toEqual(["/api/product-faults?repo=o%2Fa"]);
+    expect(section("product-faults").textContent).toContain("TypeError: x");
+    expect(walk(section("product-faults")).some((e) => e.tag === "a" && e.attrs.href === `#/product-faults/${"a".repeat(64)}`)).toBe(true);
+  });
+
+  it("says product faults are for GitHub repositories only, and makes no call for another host", async () => {
+    await show(rec({ url: "https://git.example.org/x/y", method: "https-token", username: "bob" }));
+    await settle();
+    expect(section("product-faults").textContent).toContain("reported for GitHub repositories only");
+    expect(faultsGets).toEqual([]);
+  });
+
+  it("shows the error with Retry when the faults do not load, and the rest of the page is drawn", async () => {
+    faultsAnswer = "fail";
+    await show(rec());
+    await settle();
+    expect(section("product-faults").textContent).toContain("Could not load the product faults.");
+    expect(section("product-faults").textContent).toContain("The rest of the page is shown.");
+    expect(section("overview").textContent).toContain("https://github.com/o/a");
   });
 
   it("reads again on the button", async () => {

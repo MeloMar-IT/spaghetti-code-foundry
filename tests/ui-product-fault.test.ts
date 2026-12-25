@@ -171,3 +171,77 @@ describe("renderProductFault", () => {
     expect(b.textContent).toContain("Retry");
   });
 });
+
+describe("stateText of a recovered fault", () => {
+  it("says Recovered, with the time when there is one, and not Open", () => {
+    expect(pf.stateText({ state: "recovered", recoveredAt: "2026-03-02T00:00:00.000Z" })).toMatch(/^Recovered \S/);
+    expect(pf.stateText({ state: "recovered" })).toBe("Recovered");
+    expect(pf.stateText({ state: "open" })).toBe("Open");
+  });
+});
+
+describe("productFaultsPart", () => {
+  const mk = (faults: any[], extra: any = {}) => ({ productFaults: vi.fn(async () => ({ repo: "acme/shop", faults, ...extra })), productFault: vi.fn() });
+  const settled = (el: FakeElement, text: string) => vi.waitFor(() => expect(el.textContent).toContain(text));
+
+  it("lists open, checking and recovered faults, not gone ones, and never asks for the text", async () => {
+    const a = mk([
+      item({ verdict: "bug", story: { issue: 12, url: "https://github.com/acme/shop/issues/12" }, text: "SECRET-TEXT" }),
+      item({ id: "b".repeat(64), title: "Checking", state: "verifying", check: { until: "2026-03-05T00:00:00.000Z" } }),
+      item({ id: "c".repeat(64), title: "Back to normal", state: "recovered", recoveredAt: "2026-03-03T00:00:00.000Z" }),
+      item({ id: "d".repeat(64), title: "Quiet now", state: "gone" }),
+    ]);
+    const { el } = pf.productFaultsPart("acme/shop", { a });
+    await settled(el, "Back to normal");
+    const rows = el.all("tbody")[0]!.all("tr");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.all("a")[0]!.getAttribute("href")).toBe(`#/product-faults/${ID}`);
+    expect(rows[0]!.textContent).toContain("Change #12");
+    expect(rows[0]!.textContent).toContain("Bug");
+    expect(rows[1]!.textContent).toContain("Checking until");
+    expect(rows[2]!.textContent).toContain("Recovered");
+    expect(el.textContent).toContain("1 open, 1 checking after a fix, 1 recovered");
+    expect(el.textContent).not.toContain("Quiet now");
+    expect(el.textContent).not.toContain("SECRET-TEXT");
+    expect(a.productFault).not.toHaveBeenCalled();
+    expect(el.all("a").some((x) => x.getAttribute("href") === "#/product-faults?repo=acme%2Fshop")).toBe(true);
+  });
+
+  it("says there are no open faults, and when some records could not be read", async () => {
+    const { el } = pf.productFaultsPart("acme/shop", { a: mk([item({ state: "gone" })], { partial: true }) });
+    await settled(el, "No open faults.");
+    expect(el.textContent).toContain("Some records could not be read.");
+  });
+
+  it("says a 404 or 403 is not allowed, and shows another failure with Retry, or through the given note", async () => {
+    for (const code of [404, 403]) {
+      const { el } = pf.productFaultsPart("acme/shop", { a: { productFaults: vi.fn(async () => { throw status(code); }) } });
+      await settled(el, "You cannot see the faults of this repository.");
+    }
+    const bad = { productFaults: vi.fn(async () => { throw status(500); }) };
+    const { el } = pf.productFaultsPart("acme/shop", { a: bad });
+    await settled(el, "Could not load the product faults.");
+    expect(el.textContent).toContain("Retry");
+    expect(el.textContent).toContain("The rest of the page is shown.");
+    const note = vi.fn((what: string) => dom.h("p", {}, `NOTE ${what}`));
+    const given = pf.productFaultsPart("acme/shop", { a: bad, note });
+    await settled(given.el, "NOTE the product faults");
+    expect(note).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the error with Retry when the answer cannot be drawn, not a section stuck on Loading", async () => {
+    const { el } = pf.productFaultsPart("acme/shop", { a: mk([null]) });
+    await settled(el, "Could not load the product faults.");
+    expect(el.textContent).toContain("Retry");
+    expect(el.textContent).not.toContain("Loading the product faults");
+  });
+
+  it("reads again on the Read again button", async () => {
+    const a = mk([item()]);
+    const { el } = pf.productFaultsPart("acme/shop", { a });
+    await settled(el, "Read again");
+    el.all("button").find((b) => b.textContent === "Read again")!.click();
+    await vi.waitFor(() => expect(a.productFaults).toHaveBeenCalledTimes(2));
+    await settled(el, "TypeError: x");
+  });
+});
