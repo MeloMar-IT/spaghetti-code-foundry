@@ -379,6 +379,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     description: Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes; [ -n "$FACTORY_LOCAL_REPO_DIR" ] || { echo "the folder of this local project is not known to the Foundry"; exit 1; } ;; esac
@@ -550,7 +551,7 @@ steps:
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       fi
-      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
+      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due" "{{run.dir}}/static-accepted.json"
       if [ "$code" -eq 0 ]; then
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
       case "$sc" in
@@ -558,13 +559,15 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) why="the command could not run (exit $scode)" ;;
           *) why="it already fails before the change (exit $scode)" ;;
         esac
-        if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
+        if [ "$scode" -ne 0 ] && [ "$sdcode" -eq 3 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — a standing decision has ended"
+        elif [ "$scode" -ne 0 ] && [ "$sdcode" -ne 1 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — the standing decisions could not be checked"
+        elif [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
       printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
@@ -619,7 +622,7 @@ steps:
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       if [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi
-      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
+      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due" "{{run.dir}}/static-accepted.json"
       if [ "$code" -eq 0 ]; then
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
       case "$sc" in
@@ -627,13 +630,15 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) why="the command could not run (exit $scode)" ;;
           *) why="it already fails before the change (exit $scode)" ;;
         esac
-        if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
+        if [ "$scode" -ne 0 ] && [ "$sdcode" -eq 3 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — a standing decision has ended"
+        elif [ "$scode" -ne 0 ] && [ "$sdcode" -ne 1 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — the standing decisions could not be checked"
+        elif [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
       printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
@@ -646,6 +651,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     jump_only: true
     description: Start (or continue) this issue's hotfix branch from the newest main
     run: |-
@@ -1689,7 +1695,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -2292,7 +2298,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -2583,6 +2589,7 @@ steps:
       - Fix every code-review point you agree with; for each one you do not fix, say why in one line.
       - Fix every [high] and [medium] security point; a [low] one may stay.
       - Leave the reliability points that do not block (they go to a follow-up story).
+      - Leave the points marked ACCEPTED: the owner accepts them by a standing decision, and a follow-up story has them.
       - For a reliability blocker you do not fix, write one line `DISAGREE F<n>: <your reason>` (the id of the list, e.g. F1, on the same line as the reason).
       Where a failure is covered only by fakes or not at all, add a test of the real chain. Keep tests passing; don't write docs yet.
       A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept.
@@ -2650,7 +2657,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -2960,7 +2967,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -3154,6 +3161,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     run: |-
       node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
@@ -3326,13 +3334,14 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     max_visits: 20
     timeout_sec: 3600
     description: Merge the feature branch into develop (one merge at a time); conflicts go to an agent
     run: |-
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       # A new merge is never pushed on the strength of an earlier test.
-      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit"
+      rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"
       # This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.
       out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?
       if [ "$code" -ne 0 ]; then
@@ -3360,6 +3369,16 @@ steps:
       git checkout -q -B "$dev" "origin/$dev" || { echo "cannot switch to $dev (see above)"; exit 2; }
       [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ] || { echo "not on $dev"; exit 2; }
       if node "$FACTORY_TOOLS/develop-batch.mjs" landed "{{run.dir}}"; then echo "BATCH_LANDED"; exit 0; fi
+      # With "Require signed commits" every commit of the branch must be signed before anything is merged.
+      if [ "${FACTORY_REQUIRE_SIGNED:-}" = yes ]; then
+        sc_list=$(git rev-list "origin/$dev..$f") || { echo "could not list the commits to merge — nothing was merged"; exit 1; }
+        sc_bad=""; sc_n=0
+        for sc_c in $sc_list; do
+          if [ "$(git log -1 --format=%G? "$sc_c" 2>/dev/null)" = G ] && git cat-file commit "$sc_c" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$'; then continue; fi
+          sc_n=$((sc_n + 1)); [ "$sc_n" -gt 20 ] || sc_bad="$sc_bad $(git rev-parse --short "$sc_c")"
+        done
+        [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was merged: this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }
+      fi
       git rev-parse HEAD > "{{run.dir}}/develop-before"
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then
@@ -3469,6 +3488,7 @@ steps:
       - read_only
   - id: finish_merge
     type: shell
+    sign: true
     jump_only: true
     run: |-
       left=$(git diff --name-only --diff-filter=U); [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }
@@ -3480,6 +3500,7 @@ steps:
     on_failure: resolve_conflicts
   - id: check_merge
     type: shell
+    sign: true
     on_failure: fail
     jump_only: true
     max_visits: 3
@@ -3550,7 +3571,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -3584,7 +3605,9 @@ steps:
       }
       to_github() { echo "batch: $1 goes to GitHub — this step runs again when GitHub has answered"; git rev-parse HEAD > "{{run.dir}}/batch-github-asked"; echo "BATCH_GITHUB"; exit 0; }
       if [ -f "{{run.dir}}/batch.json" ]; then
-        while node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; do
+        while :; do
+          node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; ncode=$?
+          [ "$ncode" -eq 0 ] || break
           gh_ready || to_github "the next test run of the search"
           ( rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
             cmd="$FACTORY_VAR_TEST_CMD"
@@ -3628,8 +3651,13 @@ steps:
           if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
           outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass
           if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi
-          node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || break
+          node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || { ncode=1; break; }
         done
+        # A signed batch is not merged here (this step runs the tests, so it never holds the key): sign_rebuild makes the merges, then this step tests again.
+        case "$ncode" in
+          4) echo "SIGN_REBUILD"; exit 0 ;;
+          5) echo "The signed batch must be made again, but the note for it could not be written, so nothing was tested or pushed. Resume this run at test_develop (scf resume $FACTORY_RUN_ID --from test_develop) to try again."; echo "SIGN_STOP"; exit 0 ;;
+        esac
         tested=$(git rev-parse HEAD)
         alone_red
         gh_ready || to_github "the test of this commit"
@@ -3766,20 +3794,39 @@ steps:
       case "$(printf "%s" "$gate_cmds" | tr A-Z a-z)" in ""|off|no|none) gate_on=no;; esac
       if [ "$code" -eq 0 ] && [ "$gate_on" = yes ] && [ -s "{{run.dir}}/develop-tested" ] && ! [ "$(cat "{{run.dir}}/merge-gate/approved" 2>/dev/null)" = "$tested" ]; then echo "MERGE_RESCAN: the tested commit is not the one the security gate scanned"; fi
       exit "$code"
-    max_visits: 25
+    max_visits: 40
     routes:
       - if: ^NOT_ON_DEVELOP\s*$
         goto: fail
       - if: ^BATCH_GITHUB\s*$
         goto: test_develop
+      - if: ^SIGN_REBUILD\s*$
+        goto: sign_rebuild
+      - if: ^SIGN_STOP\s*$
+        goto: fail
       - if: "^MERGE_RESCAN:"
         goto: batch_scan_gate
     on_success: risky_gate_develop
     on_failure: red_develop
     jump_only: true
+  - id: sign_rebuild
+    type: shell
+    sign: true
+    jump_only: true
+    max_visits: 20
+    timeout_sec: 1800
+    on_failure: fail
+    description: "A signed batch lost a story: make the merges of the other stories again, signed, so that test_develop tests exactly what is pushed"
+    run: |-
+      node "$FACTORY_TOOLS/develop-batch.mjs" rebuild "{{run.dir}}"; rcode=$?
+      [ "$rcode" -ne 0 ] || exit 0
+      [ "$rcode" -ne 1 ] || { echo "the signed batch is kept and nothing was pushed. Turn signing on for this repository, then resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }
+      node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}" "the batch could not be made again, signed" || { echo "the batch could not be dropped"; exit 1; }
+    on_success: test_develop
   - id: red_develop
     on_failure: fail
     type: shell
+    sign: true
     repo_access: true
     jump_only: true
     max_visits: 6
@@ -3821,7 +3868,7 @@ steps:
       if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ]; then
         before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")
         [ -n "$before" ] && [ -n "$tip" ] || { echo "cannot carry the merge to $f: the commits are missing"; exit 1; }
-        c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { echo "cannot move the merge result onto $f (see above)"; exit 1; }
+        c=$(git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { echo "cannot move the merge result onto $f (see above)"; exit 1; }
       fi
       # 3. Keep it on the remote, then give up develop (the code areas of the run stay locked).
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
@@ -3886,6 +3933,7 @@ steps:
   - id: commit_develop_fix
     on_failure: fail
     type: shell
+    sign: true
     repo_access: true
     jump_only: true
     run: |-
@@ -3921,6 +3969,7 @@ steps:
   - id: risky_gate_develop
     on_failure: fail
     type: shell
+    sign: true
     repo_access: true
     jump_only: true
     max_visits: 10
@@ -3934,7 +3983,7 @@ steps:
         if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ]; then
           before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")
           [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }
-          c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }
+          c=$(git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }
         fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
         if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed"; exit 1; }; fi
@@ -3954,12 +4003,15 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     description: Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)
     run: |-
       dev="$FACTORY_VAR_DEVELOP_BRANCH"
       # Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.
       f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)
       refuse() { echo "$1 — nothing was pushed to $dev."; echo "Resume this run at merge_develop (scf resume $FACTORY_RUN_ID --from merge_develop): it merges the feature branch with the newest develop again and tests that merge. Changes in the workspace are kept; commit a fix on the feature branch first."; exit 1; }
+      # A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.
+      node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }
       # Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.
       if [ -s "{{run.dir}}/batch-landed" ]; then
         read -r c id stories < "{{run.dir}}/batch-landed"
@@ -3985,6 +4037,16 @@ steps:
       # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
       # sends it back; this is for a run that was resumed at this step).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; refuse "the reliability approval is missing or out of date"; }
+      # With "Require signed commits": a tested commit that has an unsigned commit (a run saved before the gate, resumed here) is not pushed.
+      if [ "${FACTORY_REQUIRE_SIGNED:-}" = yes ]; then
+        sc_list=$(git rev-list "origin/$dev..$tested") || { echo "could not list the commits to merge — nothing was merged"; exit 1; }
+        sc_bad=""; sc_n=0
+        for sc_c in $sc_list; do
+          if [ "$(git log -1 --format=%G? "$sc_c" 2>/dev/null)" = G ] && git cat-file commit "$sc_c" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$'; then continue; fi
+          sc_n=$((sc_n + 1)); [ "$sc_n" -gt 20 ] || sc_bad="$sc_bad $(git rev-parse --short "$sc_c")"
+        done
+        [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was pushed: this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }
+      fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       [ ! -s "{{run.dir}}/batch-left" ] || echo "BATCH: $(cat "{{run.dir}}/batch-left") left-out"
       # Every story of the batch must still wait for this push (a cancelled one must not reach develop).
@@ -4050,6 +4112,7 @@ steps:
   - id: wait_quiet_develop
     on_failure: fail
     type: shell
+    sign: true
     repo_access: true
     jump_only: true
     max_visits: 12
@@ -4081,7 +4144,7 @@ steps:
       if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ] && [ "$(git rev-parse HEAD)" = "$key" ]; then
         before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")
         [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }
-        c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }
+        c=$(git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }
       fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed. Resume this run to try again."; exit 1; }; fi
@@ -4094,6 +4157,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     jump_only: true
     max_visits: 4
     timeout_sec: 7200
@@ -4114,6 +4178,15 @@ steps:
       git rev-parse "origin/$main" > "{{run.dir}}/main-before"
       rm -f "{{run.dir}}/main-tested" "{{run.dir}}/main-sha"
       git checkout -q -B "$main" "origin/$main" || { echo "cannot switch to $main (see above)"; exit 2; }
+      if [ "${FACTORY_REQUIRE_SIGNED:-}" = yes ]; then
+        sc_list=$(git rev-list "origin/$main..$h") || { echo "could not list the commits to merge — nothing was merged"; exit 1; }
+        sc_bad=""; sc_n=0
+        for sc_c in $sc_list; do
+          if [ "$(git log -1 --format=%G? "$sc_c" 2>/dev/null)" = G ] && git cat-file commit "$sc_c" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$'; then continue; fi
+          sc_n=$((sc_n + 1)); [ "$sc_n" -gt 20 ] || sc_bad="$sc_bad $(git rev-parse --short "$sc_c")"
+        done
+        [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was merged: this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }
+      fi
       title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)
       if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($h)" "$h" >/dev/null 2>&1; then echo "MERGED: $h into $main"; exit 0; fi
       if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20
@@ -4230,6 +4303,7 @@ steps:
   - id: merge_back
     on_failure: fail
     type: shell
+    sign: true
     repo_access: true
     jump_only: true
     max_visits: 8
@@ -4348,6 +4422,7 @@ steps:
       - read_only
   - id: finish_back
     type: shell
+    sign: true
     jump_only: true
     run: |-
       fail() { echo "$1"; n=$(($(cat "{{run.dir}}/back-unresolved" 2>/dev/null || echo 0) + 1)); echo "$n" > "{{run.dir}}/back-unresolved"; [ "$n" -le 1 ] && exit 1
@@ -4364,6 +4439,7 @@ steps:
     on_failure: resolve_back
   - id: check_merge_back
     type: shell
+    sign: true
     on_failure: fail
     jump_only: true
     max_visits: 3
@@ -4432,7 +4508,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -4625,6 +4701,7 @@ steps:
       - read_only
   - id: commit_back_fix
     type: shell
+    sign: true
     jump_only: true
     on_failure: fail
     run: |-
@@ -4799,6 +4876,7 @@ steps:
     on_success: tag_hotfix
   - id: tag_hotfix
     type: shell
+    sign: true
     repo_access: true
     jump_only: true
     description: "Hotfix: give the fix on main a release tag (a tag is never moved); a refused tag is only reported"
@@ -4898,6 +4976,7 @@ steps:
       fi
       verdict() { printf '%s\n' "$1" | sed -n 's/^VERDICT: *//p' | tail -1; }
       rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
+      FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }
       { echo "$first"; echo
         echo "🤖 **Spaghetti Code Foundry** $did"
         [ -n "$warn" ] && { echo; echo "$warn"; }
@@ -4906,6 +4985,7 @@ steps:
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }
+        [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
         [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }

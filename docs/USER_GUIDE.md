@@ -5745,6 +5745,37 @@ Before `fix_findings`, a shell step (`rule_fix`) fixes the findings that a fixed
 
 The fixes are checked again by the same checks. A static check that still fails leaves its finding on the list. The log says which findings were fixed by rule and why any were not.
 
+#### Standing decisions for style findings
+
+The owner can decide once that some style findings may be accepted without a fix, instead of
+being asked once per story. A standing decision is per repository and per rule, and it is valid for
+a limited time: 14 days by default, or 1 to 30 days when you give `days`.
+
+- **The list is fixed.** Only the style rules of the catalogue can be chosen: ESLint layout and
+  formatting rules (`eslint:<rule>`, `eslint:@stylistic/<rule>`, `eslint:prettier/prettier`) and
+  Python format codes (`python:<code>`). Any security, failing-test or data finding is refused
+  (`400`, "can never be accepted"), and so is a rule that is not in the catalogue.
+- **Who sets it.** An admin sets the list through the API, `PUT /api/admin/repos/:id/standing-decisions`
+  with `{ "rules": [{ "rule": "eslint:semi", "days": 14 }] }` (`[]` clears the list). `GET` on the
+  same path shows the list, which days are still valid and the catalogue. Each change writes one
+  audit line. There is no page for it yet. A renewal of a rule that is already listed, without
+  `days`, keeps its end date; a new `days` starts a new decision.
+- **What a run does.** When the static check of `issue-gitflow` fails, `static.log` is read line by
+  line. If every error in it belongs to an active decision, the check counts as passed for that
+  rule: the story does not go to a fix step for it, and the run report gets a section
+  "Accepted by a standing decision" with each rule, the places and the date the decision ends. In
+  `findings.json` the finding is listed as `ACCEPTED`; it does not block the story and does not
+  count as a test or static-check finding in the round.
+- **When it blocks again.** After the end date the rule is no longer accepted, and its findings
+  block like any others. The report says the decision has ended. A check with an npm script or a
+  chained command (`&&`, `|`, `;`, a line break) is never accepted by a decision.
+- **Follow-up stories.** While a decision is valid, each accepted rule files one follow-up story per
+  repository and decision, not one per story. The story is found again by a hidden marker
+  (`<!-- claude-factory standing-decision rule=… decision=… -->`), so a second run does not file it
+  twice. A failed filing is tried again within the same run, at most three attempts in all.
+- **Fail closed.** When the list cannot be read, or the decision file is broken, nothing is accepted
+  and the static check blocks as before.
+
 #### Test rules for fix agents
 
 The fix steps of a story (`fix_tests`, `fix_tests_1`) and the `address_review` steps that act on
@@ -8148,8 +8179,25 @@ step (see `docs/FLOW_AUTHORING.md`). The run stops before the step's script runs
 the key credential is missing or cannot be read, when the key has a passphrase, or when the owner has no
 settings record for the repository while another record has signing on. A step marked `sign` cannot run in a
 Docker container or sandbox. A signing run leaves no key file behind, and the key text is hidden from the
-step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`. Requiring
-signed commits (the switch above) is not enforced by runs yet.
+step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`.
+
+With **Require signed commits** on (#1820), a story or hotfix merges only when every commit it brings in is good
+from the repository's signing key or from an allowed signer. The merge step of `develop` checks the commits of
+the story branch, and the merge step of `main` checks the commits of the hotfix branch, before anything is
+merged. A commit that is not good stops the step with `UNSIGNED:` and the commits listed, and "Nothing was
+merged": the base branch does not change. The run is then stopped; sign the commits and run the story again.
+A signed batch is never pushed untested: when a story leaves a batch, the batch is merged again, signed, and
+tested before it is pushed. If that cannot be recorded, the run stops and waits for you; resume it at
+`sign_rebuild`. With signed commits required, a story does not join a batch at all, so each story is tested and
+merged on its own. `secret-scan --fix-tests` refuses to rewrite a signed commit ("a signed commit is never
+rewritten") and leaves HEAD where it is.
+
+**What is not signed yet.** The Foundry signs only the commits and tags of a shell step marked `sign: true`.
+A commit made by any other step, or by hand, is not signed by the Foundry, so with signed commits required its
+story is stopped at the merge gate until the commit is signed. Signing needs a signing key on the repository:
+"Require signed commits" without a key stops a sign step before its script runs, and it does not turn the
+check off. Existing runs and batches made before this change are checked when they reach the gate or the push;
+they are not signed retroactively.
 
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
@@ -8434,6 +8482,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
+| `GET /api/admin/repos/:id/standing-decisions` | yes | no | secret | the standing decisions of a repository: the style rules whose static-check findings are accepted without a fix, each with its end date, and the fixed catalogue of rules that may be chosen |
+| `PUT /api/admin/repos/:id/standing-decisions` | yes | no | secret | set the standing decisions of a repository (`{ rules: [{ rule, days? }] }`, days 1 to 30, default 14; `[]` clears them); only rules of the catalogue; security, failing-test and data findings are refused (400); writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
 | `PUT /api/admin/repos/:id/ready` | yes | no | admin | set the Definition of Ready of a repository, or put the default list back |
 | `GET /api/admin/repos/:id/agent-roles` | yes | no | secret | the coder and the reviewer of a GitHub repository: its own choice, the Foundry setting, what is in effect and the choices with their readiness; `repository: null` and a `note` for a repository that is not on GitHub |

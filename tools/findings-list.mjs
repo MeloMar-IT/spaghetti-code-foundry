@@ -15,6 +15,7 @@
 import { readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dayOf, readAccepted } from "./standing-decisions.mjs";
 
 export const FILE = "findings.json";
 export const PRINT_LIMIT = 15000;
@@ -210,21 +211,22 @@ export function merge(lists) {
   });
 }
 
-/** `tests` when a tests, static-check or chain-test finding is in the list, else `review`. */
-export const roundCause = (findings) => (findings.some((f) => f.sources.some((s) => s === "tests" || s === "static" || s === "chain")) ? "tests" : "review");
+/** `tests` when a tests, static-check or chain-test finding is in the list, else `review`. A finding accepted by a standing decision does not count. */
+export const roundCause = (findings) => (findings.filter((f) => !f.accepted).some((f) => f.sources.some((s) => s === "tests" || s === "static" || s === "chain")) ? "tests" : "review");
 
-const ordered = (findings) => [...findings.filter((f) => f.blocking), ...findings.filter((f) => !f.blocking)];
+const ordered = (findings) => [...findings.filter((f) => f.blocking), ...findings.filter((f) => !f.blocking && !f.accepted), ...findings.filter((f) => !f.blocking && f.accepted)];
 const place = (f) => (f.file ? ` ${f.file}${f.line === undefined ? "" : `:${f.line}`}` : "");
 
 /** The printed list: blocking findings first, each line cut, the whole under PRINT_LIMIT characters. */
 export function render(findings, head = "FINDINGS") {
   const blocking = findings.filter((f) => f.blocking).length;
-  const out = [`${head}: ${findings.length} (${blocking} block)`];
+  const accepted = findings.filter((f) => f.accepted).length;
+  const out = [`${head}: ${findings.length} (${blocking} block${accepted ? `, ${accepted} accepted` : ""})`];
   let size = out[0].length;
   const list = ordered(findings);
   for (const [i, f] of list.entries()) {
     // only the printed line is cut; the file has the whole body
-    const line = `- ${f.blocking ? "BLOCKS" : "open"} ${f.id}${f.ref ? ` (${f.ref})` : ""} [${f.sources.join("+")}] ${f.severity}${place(f)}: ${clean(f.text, TEXT_LIMIT)}`;
+    const line = `- ${f.blocking ? "BLOCKS" : f.accepted ? "ACCEPTED" : "open"} ${f.id}${f.ref ? ` (${f.ref})` : ""} [${f.sources.join("+")}] ${f.severity}${place(f)}: ${clean(f.text, TEXT_LIMIT)}`;
     if (size + line.length + 1 > PRINT_LIMIT - 200) {
       out.push(`… ${list.length - i} more in ${FILE}`);
       break;
@@ -239,7 +241,8 @@ const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const validFinding = (f) =>
   isObject(f) && typeof f.id === "string" && Array.isArray(f.sources) && f.sources.every((s) => typeof s === "string") &&
   typeof f.severity === "string" && typeof f.text === "string" && typeof f.blocking === "boolean" &&
-  (f.file === undefined || typeof f.file === "string") && (f.line === undefined || Number.isInteger(f.line)) && (f.ref === undefined || typeof f.ref === "string");
+  (f.file === undefined || typeof f.file === "string") && (f.line === undefined || Number.isInteger(f.line)) && (f.ref === undefined || typeof f.ref === "string") &&
+  (f.accepted === undefined || (Array.isArray(f.accepted) && f.accepted.length <= 50 && f.accepted.every((a) => isObject(a) && typeof a.rule === "string" && typeof a.until === "string")));
 const validPass = (p) => p === undefined || (isObject(p) && Array.isArray(p.findings) && p.findings.every(validFinding));
 
 /** The stored snapshot: { version: 1, collect?, confirm? }. Missing file: an empty snapshot. Throws Error when it is not valid. */
@@ -316,6 +319,16 @@ const readText = (runDir, name) => {
   }
 };
 
+/** The style findings the owner accepts by a standing decision (#1758): one finding that never blocks. Throws when static-accepted.json is unreadable. */
+export function acceptedFindings(runDir) {
+  const data = readAccepted(runDir);
+  if (!data?.rules.length) return [];
+  const list = data.rules.map((r) => ({ rule: r.rule, until: r.until }));
+  const names = data.rules.map((r) => `${r.rule} (${r.count})`).join(", ");
+  const decisions = list.map((r) => `${r.rule} until ${dayOf(r.until)}`).join("; ");
+  return [make(["static"], "low", `style findings accepted without a fix: ${names} (standing decision: ${decisions})`, false, { accepted: list })];
+}
+
 /** All findings of one pass. `pass` is collect or confirm. */
 export function gather(env, runDir, pass) {
   const [tests, budget, review] = pass === "confirm" ? ["RUN_TESTS_1", "TEST_BUDGET_2", "REVIEW_2"] : ["RUN_TESTS", "TEST_BUDGET_1", "REVIEW_1"];
@@ -323,6 +336,7 @@ export function gather(env, runDir, pass) {
   const lists = [];
   if (ranIn(env, tests, pass)) {
     lists.push(testFindings(out(tests), lines(readText(runDir, "failed-tests.txt")), clean(readText(runDir, "static-failed"), 400), env[`FACTORY_FAILED_${tests}`] === "1"));
+    lists.push(acceptedFindings(runDir));
   }
   if (ranIn(env, budget, pass)) lists.push(budgetFindings(out(budget)));
   if (ranIn(env, review, pass)) lists.push(reviewFindings(out(review)));
@@ -358,7 +372,7 @@ export function gather(env, runDir, pass) {
 export function collectFindings(env, runDir) {
   const findings = gather(env, runDir, "collect");
   writeSnapshot(runDir, { version: 1, collect: { cause: roundCause(findings), findings } });
-  return { findings, text: [render(findings), `ROUND_CAUSE: ${roundCause(findings)}`, `NEXT: ${findings.length ? "fix" : "none"}`].join("\n"), ok: true };
+  return { findings, text: [render(findings), `ROUND_CAUSE: ${roundCause(findings)}`, `NEXT: ${findings.some((f) => !f.accepted) ? "fix" : "none"}`].join("\n"), ok: true };
 }
 
 /** The confirm pass: adds what is left to findings.json. ok is false when a blocking finding is left. Throws on an invalid file. */
