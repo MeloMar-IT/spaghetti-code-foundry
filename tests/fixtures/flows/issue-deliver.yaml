@@ -2096,13 +2096,13 @@ steps:
         the file that starts with `test-budget:` and gives the reason.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
 
-      The findings with their ids:
+      Findings with their ids:
       {{steps.risky_round.output}}
 
       The review:
       {{steps.reliability_review.output}}
 
-      The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, no new DISAGREE line.
+      The owner's answers on disputed findings (may be empty). `A — fix it` or `/defaults`: fix it, write no DISAGREE line for it again.
       `B — keep it`: leave that code.
       {{steps.reliability_reread.output}}
     on_success: run_tests_3
