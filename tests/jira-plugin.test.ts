@@ -410,7 +410,7 @@ describe("package and boundary", () => {
     expect(pkg).toMatchObject({ private: true, type: "module" });
     expect(pkg.dependencies).toBeUndefined();
     const root = JSON.parse(readFileSync("package.json", "utf8")) as { files: string[] };
-    expect(root.files.some((f) => f.startsWith("plugins") || f.includes("jira"))).toBe(false);
+    expect(root.files.some((f) => (f.startsWith("plugins") && f !== "plugins/oidc") || f.includes("jira")) /* the built-in OIDC plugin (#1706) ships with the core */).toBe(false);
     const ts = JSON.parse(readFileSync("tsconfig.build.json", "utf8")) as { include: string[] };
     expect(ts.include).toEqual(["src"]);
   });

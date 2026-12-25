@@ -21,7 +21,7 @@ import { CHECK_POINTS, MAX_CHECKS, disposeChecks, registerPluginCheck, type Chec
 import { checkUiSpec, pluginUiName, registrationsOf, settingsValues, type PluginUiEntry, type PluginUiHandle } from "./ui.js";
 
 /** The version of the plugin API: what `register(api)` gets as `api.version`. */
-export const PLUGIN_API_VERSION = "0.11";
+export const PLUGIN_API_VERSION = "0.12";
 export const REGISTER_TIMEOUT_MS = 30_000;
 export { MAX_PLUGINS } from "./rules.js";
 export const MAX_USAGE_HANDLERS = 10;
@@ -58,6 +58,9 @@ export interface PluginApi {
    * come from your own account system). One provider for the whole install, once, and only while register(api) runs; a second
    * call, a call after register ended, or a provider without resolve() stops the start. Detect it with `typeof api.identityProvider === "function"`.
    * This is the access-system contract; test a provider with `identityProviderContract()`.
+   * An optional `redirect(step, request, signal)` (#1706) lets a provider that signs in at another site (OIDC) answer a redirect:
+   * `step` is "start" (GET /api/identity/start), "callback" (GET /api/identity/callback) or "logout" (DELETE /api/session). It returns
+   * `{ location, cookies? }`; the cookies are named `scf_idp_<name>`, and the core sets them HttpOnly, SameSite=Lax. A throw gives a fixed 503.
    */
   readonly identityProvider: (provider: IdentityProvider) => void;
   /**
@@ -409,6 +412,9 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         if (!provider || typeof provider !== "object" || typeof provider.resolve !== "function") {
           throw new TypeError(failIdentity(spec, "identityProvider(provider): the provider needs a resolve() function"));
+        }
+        if (provider.redirect !== undefined && typeof provider.redirect !== "function") {
+          throw new TypeError(failIdentity(spec, "identityProvider(provider): redirect must be a function"));
         }
         if (suppliesIdentity) throw new Error(failIdentity(spec, "identityProvider(provider) can only be called once"));
         const r = supplyIdentity({

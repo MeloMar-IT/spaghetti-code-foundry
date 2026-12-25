@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { adoptRuns } from "../auth/run-owner.js";
 import { writeAudit } from "../auth/audit.js";
-import { hasIdentityProvider } from "../auth/identity.js";
+import { hasIdentityProvider, hasIdentityRedirect, redirectIdentity } from "../auth/identity.js";
 import {
   changePassword, checkPassword, createUser, checkSignIn, findUserByEmail, getUser, hasAdmin, isBreakGlass, PROVIDER_ACCOUNT, redeemPasswordLink, setMetricsSharing, setView, sharingAnswer, startSession, UserError, type User,
 } from "../auth/users.js";
@@ -13,7 +13,8 @@ import {
 import { asParam } from "./view-as.js";
 import { findServiceByToken } from "../auth/service-accounts.js";
 import { clientLabel, refuseBearer, resolveActing, serviceBearer } from "./service-requests.js";
-import { providerSignIn, recheckProviderSession } from "./identity-session.js";
+import { identityRequest, providerSignIn, recheckProviderSession } from "./identity-session.js";
+import { identityRedirectRoute, providerCookieLines } from "./identity-redirect.js";
 import { isView, viewOf, viewsFor } from "../auth/views.js";
 import { SESSION_TTL_MS, csrfToken, findSession, revokeSession, sessionId } from "../auth/sessions.js";
 import { StoreError } from "../auth/store.js";
@@ -234,7 +235,7 @@ const groupRowsOf = (ctx: ApiContext) => () => ctx.config().identity.group_roles
 
 /** GET /api/session while an identity provider is active: recheck a live provider session, else sign in whoever the provider names. */
 async function providerSessionView(ctx: ApiContext, req: IncomingMessage, res: ServerResponse) {
-  const flags = { identityProvider: true, setupNeeded: false };
+  const flags = { identityProvider: true, setupNeeded: false, ...(hasIdentityRedirect() ? { identitySignIn: true } : {}) };
   const cur = await guarded(ctx, () => currentSession(ctx, req));
   if (cur) {
     if (cur.user.source !== "provider") return send(res, 200, { ...sessionBody(cur), ...flags }); // break-glass: no recheck
@@ -494,6 +495,13 @@ async function setup(ctx: ApiContext, req: IncomingMessage, res: ServerResponse)
 export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string): Promise<boolean> {
   // POST /api/session/second-factor (#1704) finishes a sign-in that asked for a code; it needs no session
   if (seg.length === 2 && seg[0] === "session" && seg[1] === "second-factor" && method === "POST") return await secondFactorSignIn(ctx, req, res), true;
+  // GET /api/identity/start and /callback (#1706): an identity provider that signs in at another site; no session
+  if (seg.length === 2 && seg[0] === "identity" && method === "GET" && (seg[1] === "start" || seg[1] === "callback")) {
+    notMoved();
+    const step = seg[1];
+    await guarded(ctx, () => identityRedirectRoute(ctx, req, res, step, cookieName(ctx)));
+    return true;
+  }
   if (seg.length !== 1) return false;
   // Liveness for a container's health check (#1369): no session, from anywhere, says nothing.
   if (seg[0] === "live" && method === "GET") return send(res, 200, { ok: true }), true;
@@ -521,14 +529,24 @@ export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: Ser
   if (method === "POST") return await signIn(ctx, req, res), true;
   if (method === "DELETE") {
     notMoved();
-    await guarded(ctx, () => {
+    await guarded(ctx, async () => {
       const cur = currentSession(ctx, req);
       if (cur) {
         const sent = req.headers["x-csrf-token"];
         if (typeof sent !== "string" || !sameToken(sent, csrfToken(cur.token))) throw new HttpError(403, "bad CSRF token");
         revokeSession(sessionId(cur.token));
       }
-      clearCookie(ctx, req, res);
+      // an identity provider with its own session ends it too (#1706); the local session is revoked and its cookie cleared in any case
+      const lines = [`${cookieName(ctx)}=; ${COOKIE_ATTRS}; Max-Age=0${secure(ctx, req)}`];
+      let providerEnded = true;
+      if (hasIdentityRedirect()) {
+        // the provider ends its own session and names the cookies to clear; a failure is told, not hidden (the local session is gone anyway)
+        const out = await redirectIdentity("logout", identityRequest(req, cookieName(ctx)));
+        if (out.kind === "ok") lines.push(...providerCookieLines(out.redirect.cookies ?? [], accessOf(ctx, req).https));
+        else providerEnded = false;
+      }
+      res.setHeader("set-cookie", lines);
+      if (!providerEnded) throw new HttpError(503, "you are signed out here, but the account system did not end its session; try again");
       send(res, 200, { ok: true });
     });
     return true;

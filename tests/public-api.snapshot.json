@@ -1,5 +1,5 @@
 {
-  "apiVersion": "0.11",
+  "apiVersion": "0.12",
   "exports": {
     "AlertSource": "type",
     "AlertSourceContractSubject": "type",
@@ -23,8 +23,10 @@
     "FlowScope": "type",
     "FlowStep": "type",
     "IdentityAnswer": "type",
+    "IdentityCookie": "type",
     "IdentityProvider": "type",
     "IdentityProviderContractSubject": "type",
+    "IdentityRedirect": "type",
     "IdentityRequest": "type",
     "MergeOptions": "type",
     "MergeOutcome": "type",
@@ -42,6 +44,7 @@
     "PlatformReview": "type",
     "PluginAlert": "type",
     "PluginApi": "type",
+    "RedirectStep": "type",
     "ResumeOptions": "type",
     "RunOptions": "type",
     "RunStatus": "type",
