@@ -1460,7 +1460,7 @@ The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Faults in your product
 
-A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7 and 8 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1638).
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7, 8 and 9 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1807, #1638).
 
 - **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
 
@@ -1486,6 +1486,8 @@ A product can tell the Foundry about a fault in the running product, so the faul
   - Each step is in the audit log: `fault-urgent`, `hotfix-approve` and `hotfix-decline`, with the fault id as the target. The decision is saved only after its audit line is written, and a refused decision writes no line.
   - The mark and the decision are kept in `product-faults.stories.json`, beside the fault record.
 - **Check after the release (#1806):** when the fix's tag is released, the fault goes to `verifying` for a quiet window of 24 hours (`verify_hours` under `product_signals.repositories.<owner/name>` in `config.yaml`, 1 to 720). If no new alert and no failed health check comes in that window, the Foundry adds one comment that names the tag and the window, and closes the story. A new alert or failed health check after the release reopens the fault and its story, with one comment that has no alert text. A health check is sent to the same signed route as an alert, with the body `{"kind":"health","ok":false}`; `ok: true` is not stored. A bug story is no longer closed by the merge into `develop`; it is closed by this check, so it stays open until the fix is released. A check that cannot write its comment or close the story is tried again at the next check, and no comment is repeated.
+- **Serious faults and their incident (#1807):** a fault is serious when it is marked urgent or came back after its fix was released. Each time it happens it is recorded as a `product-fault` incident (see [Incidents the Foundry records](#incidents-the-foundry-records), the kinds table), and the incident ends when the check after the release says `gone`. Ten minutes later the Foundry writes its postmortem ([Postmortems of incidents](#postmortems-of-incidents)) with the cause, the fix and the check.
+- **Postmortem and follow-up stories (#1807):** the postmortem is filed as an issue in the fault's own repository, never in `monitor.report_to`. Only a private repository gets the first frame of the stack; a public one gets the issue without that line. An existing issue is taken up only when the sign-in account of the repository wrote it. Two follow-up stories are then made, "Add a test for the cause" and "Report this fault sooner", once each for each fault. While the story guard says no (quiet time, circuit breaker is open), the postmortem and its stories wait. Without an eligible sign-in for the repository, the step stays pending and is tried again at the next check.
 - **Public repositories:** a repository that is public, or whose visibility GitHub does not answer for, gets a story with only a cleaned summary: no alert text and no first frame. The full text stays in the Foundry and the story links to `#/product-faults/<id>`, when `server.public_url` is set. A private repository gets the cleaned text of the alert too (the last 60 lines, at most 4,000 characters).
 - **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial.
 - **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
@@ -4836,7 +4838,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The seven kinds:
+separate faults of the same kind make two records. The eight kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4847,6 +4849,7 @@ separate faults of the same kind make two records. The seven kinds:
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 | `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
+| `product-fault` | a product fault is marked urgent, or came back after its fix was released (see [Faults in your product](#faults-in-your-product)) | the check after the release says the fault is gone |
 
 The `branch-red` finding comes half an hour before the `red-branch` incident. A `branch-red` finding
 is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
@@ -4894,7 +4897,9 @@ To list them, on the command line:
 #### Postmortems of incidents
 
 Each incident gets a short, blameless write-up. The monitor's check writes it once the incident is
-an hour old, or ten minutes after the incident ended if that comes first. The file is
+an hour old, or ten minutes after the incident ended if that comes first. A product fault (see
+[Faults in your product](#faults-in-your-product)) is the exception: it is written up only ten minutes
+after it ended, so the postmortem can tell the cause, the fix and the check. The file is
 `docs/postmortems/<date>-<kind>-<id>.md` in the data folder, where `<date>` is the day the incident
 started (UTC), `<kind>` its kind from the table above, and `<id>` its ID. Each file has four parts:
 
@@ -4926,10 +4931,13 @@ Each postmortem is turned into fixes without your asking. Once the postmortem is
 monitor proposes one story for each gap the incident shows. A gap is one of three kinds: a missing
 **detector**, a missing **test of the real chain**, or a missing **retry**. Which of the three an
 incident shows comes from a fixed list per kind of incident, not from an agent. The story text is fixed
-too and holds no value of the record.
+too and holds no value of the record. A product fault has two gaps of its own instead: a missing
+**test for the cause** ("Add a test for the cause") and a fault that was seen **too late** ("Report this
+fault sooner"). Its stories are filed in the fault's own repository, once for each fault, and get no epic line.
 
 - **Already covered:** before a story is made, the open stories with the label `postmortem-gap` are
-  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap). An
+  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap; a
+  product fault's marker also holds its incident ID). An
   open story that has it covers the gap: it is linked and no new story is made. Only stories the Foundry
   made carry the marker; a story you wrote by hand is not recognised.
 - **New story:** it is filed in the same repository as the postmortem, with the labels `enhancement` and

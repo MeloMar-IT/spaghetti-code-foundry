@@ -256,6 +256,8 @@ export interface FaultCheck {
   baseline?: { count: number; healthCount: number };
   by?: "alert" | "health";
   decidedAt?: string;
+  /** When a check last decided `back`. Kept when a newer release starts a new check, so the recurrence is not lost (#1807). */
+  cameBack?: string;
   /** What the decision was made from (see fingerprint in verify.ts). */
   fp?: string;
   claim?: { id: string; until: string };
@@ -296,7 +298,7 @@ const isCount = (v: unknown): v is number => typeof v === "number" && Number.isS
 
 function tidyCheck(v: unknown): FaultCheck | undefined {
   if (!isObject(v)) return undefined;
-  const { issue, tag, sha, madeAt, until, hours, state, baseline, by, decidedAt, fp, claim, done, problem, attempt } = v;
+  const { issue, tag, sha, madeAt, until, hours, state, baseline, by, decidedAt, cameBack, fp, claim, done, problem, attempt } = v;
   if (attempt !== undefined && !isTime(attempt)) return undefined;
   if (!(typeof issue === "number" && Number.isSafeInteger(issue) && issue >= 1)) return undefined;
   if (!(typeof tag === "string" && tag.length >= 1 && tag.length <= MAX_TAG) || !(typeof sha === "string" && SHA.test(sha))) return undefined;
@@ -304,6 +306,7 @@ function tidyCheck(v: unknown): FaultCheck | undefined {
   if (!oneOf(["verifying", "gone", "back"] as const, state)) return undefined;
   if (by !== undefined && !oneOf(["alert", "health"] as const, by)) return undefined;
   if (decidedAt !== undefined && !isTime(decidedAt)) return undefined;
+  if (cameBack !== undefined && !isTime(cameBack)) return undefined;
   if (fp !== undefined && !(typeof fp === "string" && fp.length <= 400)) return undefined;
   if (done !== undefined && done !== true) return undefined;
   if (problem !== undefined && !(typeof problem === "string" && problem.length >= 1 && problem.length <= MAX_PROBLEM)) return undefined;
@@ -320,6 +323,7 @@ function tidyCheck(v: unknown): FaultCheck | undefined {
   return {
     issue, tag, sha, madeAt, until, hours, state,
     ...(base ? { baseline: base } : {}), ...(by !== undefined ? { by } : {}), ...(decidedAt !== undefined ? { decidedAt } : {}),
+    ...(cameBack !== undefined ? { cameBack } : {}),
     ...(fp !== undefined ? { fp } : {}), ...(cl ? { claim: cl } : {}), ...(done ? { done } : {}), ...(problem !== undefined ? { problem } : {}),
     ...(attempt !== undefined ? { attempt } : {}),
   };
