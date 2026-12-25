@@ -175,12 +175,12 @@ describe("the stored deploy token", () => {
     expect(await readDeployToken()).toEqual({ state: "invalid" });
   });
 
-  it("is the only reader: no other file under src/ names it", () => {
+  it("is read by the server-side deploy call only (#1790): no other file under src/ names it", () => {
     const files = readdirSync("src", { recursive: true, encoding: "utf8" })
       .filter((f) => f.endsWith(".ts"))
       .map((f) => `src/${f}`)
       .filter((f) => readFileSync(f, "utf8").includes("readDeployToken"));
-    expect(files).toEqual(["src/auth/deploy-token.ts"]);
+    expect(files).toEqual(["src/auth/deploy-token.ts", "src/environments/deploy.ts"]);
   });
 });
 

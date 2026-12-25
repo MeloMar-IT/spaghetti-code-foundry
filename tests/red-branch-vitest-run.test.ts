@@ -4,7 +4,8 @@
 // state → the held story runs to the end → the incident ends. No saved run history and no push by the test: every run and
 // the merge come from the scheduler and the flow. (red-branch-vitest-chain.test.ts covers the single step decisions.)
 // test-budget: four real issue-gitflow runs (two baseline stops, the fix run with its merge, the held story); about 40 s on
-// a heavily loaded machine.
+// a heavily loaded machine. On the GitHub runners a real issue-gitflow run takes 15 to 60 s (tests/gitflow-hotfix.test.ts), so
+// four of them do not fit the default 60 s of one test: the timeout is that of the other test files with real runs (#1900).
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -26,7 +27,7 @@ const byText = (a: unknown, b: unknown) => String(a).localeCompare(String(b));
 const stories = (...numbers: (number | string)[]) =>
   JSON.stringify(numbers.map((n) => ({ number: Number(n), title: `issue ${n}`, createdAt: `2026-01-0${n}T00:00:00Z`, labels: [{ name: "Factory_go" }] })));
 
-describe("the red branch chain with real runs, from this repository's own vitest report", () => {
+describe("the red branch chain with real runs, from this repository's own vitest report", { timeout: 240_000 }, () => {
   let gh: ReturnType<typeof fakeGithub>;
   let scratch: string;
   let home: string;

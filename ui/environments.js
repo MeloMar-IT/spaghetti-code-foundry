@@ -1,6 +1,7 @@
 // Environments (#1813): what GitHub's deployments say is live in each environment of a repository. The list is the admin's (#1812).
 import { api } from "./api.js";
 import { h, mount, timeAgo } from "./dom.js";
+import { deployControls } from "./environment-deploy.js";
 import { errorState, explainError, loadingState } from "./states.js";
 
 export const NO_PRODUCTION = "no production environment set";
@@ -29,8 +30,9 @@ export function environmentsPart(id, opts) {
   const el = h("div", {});
   let loads = 0;
   const textId = `environments-${id}`;
+  let deploys = [];
   const draw = (v, problem, typed) => {
-    const list = Array.isArray(v?.environments) ? v.environments : [];
+    const list =Array.isArray(v?.environments) ? v.environments : [];
     const saved = Array.isArray(v?.list) ? v.list : [];
     const area = h("textarea", { id: textId, rows: 10, cols: 60 });
     area.value = typed ?? (saved.length > 0 ? JSON.stringify(saved, null, 2) : "");
@@ -47,7 +49,8 @@ export function environmentsPart(id, opts) {
       list.map((e) => h("div", { class: "environment" },
         h("strong", {}, e.production ? `${e.name} (production)` : String(e.name)),
         h("div", {}, deployedText(e.deployed)),
-        e.deployed?.state === "deployed" ? addressOf(e.deployed.url) : null)),
+        e.deployed?.state === "deployed" ? addressOf(e.deployed.url) : null,
+        deployControls(id, String(e.name), { deploy: deploys.find((d) => d.environment === e.name), readOnly: opts?.readOnly === true }))),
       list.length > 0 && !list.some((e) => e.production === true) ? h("p", { class: "muted" }, `Production: ${NO_PRODUCTION}.`) : null,
       v?.readAt ? h("p", { class: "muted" }, `Read from GitHub ${timeAgo(v.readAt)}`) : null,
       problem ? h("div", { class: "status bad" }, problem) : null,
@@ -60,8 +63,10 @@ export function environmentsPart(id, opts) {
   function reload() {
     const my = ++loads;
     mount(el, loadingState("Loading the environments…", { rows: 2 }));
+    // the deploy lines are an extra: a failure only hides them
+    const stored = Promise.resolve().then(() => api.repoDeploys(id)).then((d) => (Array.isArray(d?.deploys) ? d.deploys : []), () => []);
     Promise.resolve().then(() => api.repoEnvironments(id)).then(
-      (v) => { if (my === loads) draw(v); },
+      async (v) => { const d = await stored; if (my === loads) { deploys = d; draw(v); } },
       (e) => {
         if (my !== loads) return;
         mount(el, errorState(explainError(e, { what: "Could not load the environments.", safe: "The rest of the page is shown." }), { onRetry: reload }));

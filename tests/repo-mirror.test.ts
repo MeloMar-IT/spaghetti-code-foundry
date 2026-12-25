@@ -2,7 +2,7 @@
 // The local mirror of a GitHub repository (#1325): the id and folder (unit), tools/repo-mirror (spawned, with a bare repository as
 // GitHub), the sandbox profile, git-retry's give-up line, and the feature_branch step run alone.
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -13,6 +13,7 @@ import { sandboxProfile, type SandboxPaths } from "../src/engine/os-sandbox.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { fakeGit, fakeGithub, flowPath } from "./helpers/fake-github.js";
+import { waitForFile } from "./helpers/wait-for-file.js";
 
 const TOOL = resolve("tools/repo-mirror");
 const RETRY = resolve("tools/git-retry");
@@ -237,7 +238,9 @@ describe("tools/repo-mirror", () => {
         watchers.push({ text, ok, fail });
         check();
       });
-    return { child, done, seen };
+    // `done` waits for every process that holds the pipes; `exited` is the end of the tool itself
+    const exited = new Promise<number | null>((res) => child.once("exit", (code) => res(code)));
+    return { child, done, seen, exited, errText: () => err };
   };
   const tool = (args: string[], e?: NodeJS.ProcessEnv) => start(args, e).done;
   const clone = (d: string, extra: Record<string, string> = {}) => tool(["clone", d], env(extra));
@@ -384,39 +387,39 @@ describe("tools/repo-mirror", () => {
   };
   /** The process group of a process. */
   const groupOf = (pid: number) => Number(spawnSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
-  /** Resolves when the file exists; the folder is watched, so no timer is used. */
-  const appears = (file: string) =>
-    new Promise<void>((ok, fail) => {
-      const w = watch(gh.tmp, () => {
-        if (existsSync(file)) {
-          w.close();
-          ok();
-        }
-      });
-      w.on("error", (e) => {
-        w.close();
-        fail(e);
-      });
-      // the file may have appeared before the watcher was ready: no event would come then
-      if (existsSync(file)) {
-        w.close();
-        ok();
-      }
-    });
+  // a git that never starts fails within the helper's bound instead of using up the 60 s test timeout
+  const appears = (file: string, ended?: Promise<unknown>) => waitForFile(file, ended, gh.tmp);
 
   it("ends a git that runs past its deadline with everything it started, and leaves nothing behind", async () => {
     const hang = hangingGit("timeout");
     // The first start of a script that was just written can take seconds on a busy machine (the system checks a new executable
     // first), and the deadline runs from the start of the tool's git: a git that is ended before it ran proves nothing. So the
     // script is started once and ended first, the deadline is generous, and the test waits until the git has really started.
-    const probe = spawn(hang.script, [], { detached: true, stdio: "ignore" });
-    await appears(hang.pidFile);
-    if (probe.pid !== undefined) process.kill(-probe.pid, "SIGKILL");
-    spawnSync("kill", ["-9", readFileSync(hang.pidFile, "utf8").trim()]);
-    rmSync(hang.pidFile);
+    // Both new executables are started once: the fake git (a fresh copy in every test) and the script it runs.
+    const probe = spawn(join(gh.tmp, "bin", "git"), [], { detached: true, stdio: "ignore", env: env({ FAKE_GIT_REAL: hang.script }) });
+    const probeEnded = new Promise<number | null>((res) => {
+      probe.once("error", () => res(null));
+      probe.once("exit", (code) => res(code));
+    });
+    try {
+      await appears(hang.pidFile, probeEnded);
+    } finally {
+      if (probe.pid !== undefined) {
+        try {
+          process.kill(-probe.pid, "SIGKILL");
+        } catch {
+          // the group is already gone
+        }
+      }
+      if (existsSync(hang.pidFile)) {
+        spawnSync("kill", ["-9", readFileSync(hang.pidFile, "utf8").trim()]);
+        rmSync(hang.pidFile);
+      }
+      await probeEnded;
+    }
     const d = dest();
     const t = start(["clone", d], env({ FAKE_GIT_REAL: hang.script, FACTORY_MIRROR_GIT_TIMEOUT_SEC: "6" }));
-    await appears(hang.pidFile);
+    await appears(hang.pidFile, t.exited);
     const r = await t.done;
     expect(r.code).toBe(3);
     expect(r.out).toContain("not used");
@@ -429,7 +432,7 @@ describe("tools/repo-mirror", () => {
     const hang = hangingGit("term");
     const d = dest();
     const t = start(["clone", d], env({ FAKE_GIT_REAL: hang.script }));
-    await appears(hang.pidFile);
+    await appears(hang.pidFile, t.exited);
     t.child.kill("SIGTERM");
     const r = await t.done;
     expect(r.code).toBe(143);
@@ -441,7 +444,7 @@ describe("tools/repo-mirror", () => {
   it("after the tool is killed during a fetch, the next run ends that git first, then fetches", async () => {
     const hang = hangingGit("killed");
     const first = start(["clone", dest()], env({ FAKE_GIT_REAL: hang.script }));
-    await appears(hang.pidFile);
+    await appears(hang.pidFile, first.exited);
     expect(hang.pid()).toBeGreaterThan(0);
     // the git's group was written into the holder before the git started
     const holder = JSON.parse(readFileSync(join(lockDir(), "holder"), "utf8"));
