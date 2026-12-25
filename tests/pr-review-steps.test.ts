@@ -144,7 +144,7 @@ describe("check_verify", () => {
 const dirs: string[] = [];
 afterAll(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
 type Write = (n: string, t: string) => void;
-function repoWith(change: (git: (...a: string[]) => void, write: Write) => void, onBase?: (write: Write, repo: string) => void) {
+function repoWith(change: (git: (...a: string[]) => void, write: Write, repo: string) => void, onBase?: (write: Write, repo: string) => void) {
   const ws = mkdtempSync(join(tmpdir(), "pr-review-diff-"));
   dirs.push(ws);
   const repo = join(ws, "repo");
@@ -161,7 +161,7 @@ function repoWith(change: (git: (...a: string[]) => void, write: Write) => void,
   git("add", ".");
   git("commit", "-qm", "base");
   git("update-ref", "refs/pr-review/base", "HEAD");
-  change(git, write);
+  change(git, write, repo);
   git("add", "-A");
   git("commit", "-q", "--allow-empty", "-m", "head");
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
@@ -178,7 +178,8 @@ const toolEnv = (ws: string, cmd: string, env: Record<string, string> = {}) =>
 // left behind. The formatting and the choice of files are unit tests in pr-review.test.ts.
 describe("rules", () => {
   type Run = { status: number | null; stdout: string; stderr: string; wroteRules: boolean; text?: string; present?: Record<string, boolean>; kept?: string; tmpLeft?: boolean };
-  const PATHS = ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude", "src/.claude/rules/review.md", ".claude", "keep.txt"];
+  const PATHS = ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude", "src/.claude/rules/review.md", ".claude", "docs/CLAUDE.md", "vendor/AGENTS.md", "keep.txt"];
+  const SUBMODULE_COMMIT = "1234567890abcdef1234567890abcdef12345678";
   const seen: Record<string, Run> = {};
   let ws = "";
   const presence = (): Record<string, boolean> => Object.fromEntries(PATHS.map((p) => [p, existsSync(join(ws, "repo", p))]));
@@ -197,7 +198,12 @@ describe("rules", () => {
   };
 
   beforeAll(() => {
-    ws = repoWith((_g, write) => {
+    ws = repoWith((git, write, repo) => {
+      // a link and a submodule with instruction-file names: what they point to must stay readable
+      write("docs/readme.txt", "x\n");
+      symlinkSync("../keep.txt", join(repo, "docs", "CLAUDE.md"));
+      mkdirSync(join(repo, "vendor", "AGENTS.md"), { recursive: true });
+      git("update-index", "--add", "--cacheinfo", `160000,${SUBMODULE_COMMIT},vendor/AGENTS.md`);
       write("CLAUDE.md", "HEAD RULE\n");
       write("CLAUDE.local.md", "HEAD LOCAL\n");
       write("sub/AGENTS.md", "HEAD SUB RULE\n");
@@ -243,6 +249,12 @@ describe("rules", () => {
     for (const text of ["HEAD RULE", "HEAD LOCAL", "HEAD SUB RULE", "HEAD NESTED RULE"]) expect(kept).toContain(text);
     for (const path of ["CLAUDE.md", "CLAUDE.local.md", "sub/AGENTS.md", "src/.claude/rules/review.md", ".claude/settings.json"]) expect(kept).toContain(JSON.stringify(path));
     expect(kept).toContain("INDEX.txt");
+    // a link keeps the path it points to and a submodule its commit id, as plain text: neither can vanish from what the agents read
+    expect(kept).toContain("../keep.txt");
+    expect(kept).toContain(`submodule commit ${SUBMODULE_COMMIT}`);
+    for (const path of ["docs/CLAUDE.md", "vendor/AGENTS.md"]) expect(kept).toContain(JSON.stringify(path));
+    expect(kept).toContain("a link");
+    expect(kept).toContain("a submodule");
     expect(seen.normal!.stdout).toContain("instruction files of the pull request kept");
     // the copy is outside repo/ and the folder holds no CLAUDE.md, AGENTS.md or .claude that a tool would load
     expect(kept).not.toMatch(/^(?:CLAUDE|AGENTS)\.md:/m);
