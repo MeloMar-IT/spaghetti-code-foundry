@@ -395,6 +395,19 @@ describe("a flow run on GitHub Copilot", () => {
     expect(s.reason).toContain("usage limit reached");
   });
 
+  it("refuses a step that names a connector before Copilot starts (#1740)", async () => {
+    signIn();
+    const jira = { id: "jira", title: "Jira", transport: { type: "http", url: "https://example.invalid/jira" }, hosts: ["example.invalid"], tools: [{ name: "jira/search", access: "read" }] };
+    const repo = join(dir, `repo-${n}`);
+    mkdirSync(repo, { recursive: true });
+    const s = await runFlow(parseFlow(`name: t\nworkspace: inplace\nsteps:\n  - {id: a, type: claude, agent: copilot, connectors: [jira], skills: off, prompt: "SAY hi"}\n`), {
+      task: "t", repo, runsDir: runsDir(), codexBin, config: ConfigSchema.parse({ isolate_agents: false, protected_branches: [], connectors: [jira] }), connectors: ["jira"],
+    });
+    expect(s.status).toBe("failed");
+    expect(s.reason).toContain("cannot yet be held to the granted connectors");
+    expect(existsSync(started)).toBe(false);
+  });
+
   it("stops as signed out without a stored token, and starts nothing", async () => {
     const s = await run(`  - {id: a, type: claude, agent: copilot, prompt: "SAY hi"}\n`);
     expect(s.reason).toMatch(/^signed out — GitHub Copilot is not signed in/);

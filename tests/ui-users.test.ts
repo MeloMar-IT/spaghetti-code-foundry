@@ -73,6 +73,8 @@ beforeEach(() => {
       if (m && !Object.keys(into).length) delete limits.users[m[1]!];
       return reply(limits);
     }
+    // the Require checkbox of the toolbar asks for the state of the second factor (#1704); it is not a list load
+    if (init.method === "GET" && url === "/api/account/second-factor") return reply({ available: true, on: false, recoveryLeft: 0, required: false });
     if (init.method === "GET") {
       gets++;
       const snapshot = users.map((u) => ({ ...u }));
@@ -181,6 +183,14 @@ describe("pure functions", () => {
       if (k !== "view") expect(typeof ui.DIALOGS[k], k).toBe("function");
     }
   });
+  it("offers Reset second factor only for a local account whose second factor is on (#1704)", () => {
+    expect(ui.actionsFor(user({ secondFactor: true }))).toEqual(["edit", "limits", "app", "reset", "second-factor", "block", "view", "delete"]);
+    expect(ui.actionsFor(user({ secondFactor: false }))).toEqual(ui.actionsFor(user()));
+    expect(ui.actionsFor(user({ secondFactor: null }))).toEqual(ui.actionsFor(user()));
+    expect(ui.actionsFor(user({ secondFactor: true, provider: true }))).not.toContain("second-factor");
+    expect(ui.LABELS["second-factor"]).toBe("Reset second factor");
+    expect(typeof ui.DIALOGS["second-factor"]).toBe("function");
+  });
   it("limitParts", () => {
     expect(ui.limitParts({ defaults: {}, users: {} }, "u1")).toEqual([]);
     expect(ui.limitParts(null, "u1")).toEqual([]);
@@ -268,16 +278,16 @@ describe("the list", () => {
   it("shows the columns and one row per account, with no action buttons", async () => {
     users.push(user({ id: "u2", name: "Bob", status: "blocked", lastSignIn: null }), user({ id: "u3", name: "Cy", hasPassword: false, lastSignIn: null }));
     await show();
-    expect(main().all("th").map((t) => t.textContent)).toEqual(["Name", "E-mail", "Role", "View", "Status", "Last sign-in", "Runs", "Limits"]);
+    expect(main().all("th").map((t) => t.textContent)).toEqual(["Name", "E-mail", "Role", "View", "Status", "Last sign-in", "Runs", "Limits", "Second factor"]);
     const cells = (n: string) => rowOf(n).all("td").map((t) => t.textContent);
     expect(cells("Root").slice(0, 3)).toEqual(["Root (you)", "root@example.com", "admin"]);
-    expect(cells("Ann")).toEqual(["Ann", "ann@example.com", "user", "", "active", "just now", "2", "no limits"]);
+    expect(cells("Ann")).toEqual(["Ann", "ann@example.com", "user", "", "active", "just now", "2", "no limits", ""]);
     expect(cells("Bob")[4]).toBe("blocked");
     expect(cells("Bob")[5]).toBe("never");
     expect(cells("Cy")[4]).toBe("no password yet");
     for (const r of rows()) expect(r.all("button"), r.textContent).toHaveLength(0);
     expect(main().all("table")[0]!.all("button")).toHaveLength(0);
-    expect(main().all("input").map((i) => i.attrs.name)).toEqual(["simpleOnly"]); // only the filter; nothing in the table
+    expect(main().all("input").map((i) => i.attrs.name)).toEqual(["simpleOnly", "secondFactorRequired"]); // the filter and the Require checkbox of the toolbar; nothing in the table
   });
 
   it("the name links to the account's page", async () => {
@@ -519,5 +529,65 @@ describe("read-only Users", () => {
     await show();
     expect(texts()).toContain("+ Add user");
     expect(texts()).toContain("Default limits");
+  });
+});
+
+describe("the second factor (#1704)", () => {
+  const target = () => users.find((u) => u.id === "u1");
+  const reset = async () => {
+    const done = ui.DIALOGS["second-factor"](user({ secondFactor: true }));
+    await flush();
+    press(button(root(), "Reset second factor"));
+    await flush();
+    return done;
+  };
+  it("the toolbar has a labelled Require checkbox for an admin, the list has a Second factor column, and read-only has no checkbox", async () => {
+    users = [user({ id: "me", name: "Root", role: "admin", secondFactor: false }), user({ secondFactor: true }), user({ id: "u2", name: "Bob", secondFactor: null })];
+    await show();
+    expect(main().all("label").some((l) => l.textContent.includes("Require a second factor") && l.all("input").length === 1)).toBe(true);
+    expect(main().all("th").map((c) => c.textContent)).toContain("Second factor");
+    expect(rowOf("Ann").textContent).toContain("on");
+    expect(rowOf("Bob").textContent).toContain("not available");
+    await ui.renderUsers(main(), { me: "me", page, readOnly: true });
+    expect(field(main(), "secondFactorRequired")).toBeUndefined();
+  });
+  it("a reset calls the server and closes with the answer", async () => {
+    users = [user({ id: "me", role: "admin" }), user({ secondFactor: true })];
+    const answer = await reset();
+    expect(sent).toEqual([{ method: "DELETE", url: "/api/users/u1/second-factor", body: undefined }]);
+    expect(answer).toBeDefined();
+  });
+  it("a lost answer and then a timed-out re-read: the error shows, the button works again, and nothing is reported as done", async () => {
+    users = [user({ id: "me", role: "admin" }), user({ secondFactor: true })];
+    answers = ["throw"];
+    const re = vi.spyOn(api, "usersWithDeadline").mockRejectedValue(Object.assign(new Error("signal timed out"), { name: "TimeoutError" }));
+    try {
+      const done = ui.DIALOGS["second-factor"](user({ secondFactor: true }));
+      await flush();
+      const go = button(root(), "Reset second factor")!;
+      press(go);
+      await vi.waitFor(() => expect(re).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(errLine(root()).map((e) => e.textContent)).toEqual(["Could not reach the server."]));
+      expect(go.disabled).toBe(false);
+      pressEscape();
+      expect(await done).toBeUndefined();
+    } finally {
+      re.mockRestore();
+    }
+  });
+  it("a lost answer reads the account again: reset when the server says so, else the error with what the server has", async () => {
+    users = [user({ id: "me", role: "admin" }), user({ secondFactor: false })];
+    answers = ["throw"];
+    expect(await reset()).toMatchObject({ user: { id: "u1", secondFactor: false } }); // the reset had happened
+    users = [user({ id: "me", role: "admin" }), user({ secondFactor: true })];
+    answers = ["throw"];
+    const done = ui.DIALOGS["second-factor"](user({ secondFactor: true }));
+    await flush();
+    press(button(root(), "Reset second factor"));
+    await flush();
+    expect(errLine(root())[0]!.textContent).toContain("Their second factor is still on.");
+    expect(target().secondFactor).toBe(true);
+    pressEscape();
+    await done;
   });
 });

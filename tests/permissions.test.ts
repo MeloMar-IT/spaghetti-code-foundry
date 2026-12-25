@@ -10,6 +10,7 @@ import { userCommand } from "../src/auth/cli.js";
 import { auditPath } from "../src/auth/audit.js";
 import { reposPath } from "../src/auth/repos.js";
 import { readRunDockerAllowed } from "../src/containers/run-docker.js";
+import { environmentReadsCached, repoEnvironments, type DeploymentReader } from "../src/environments/read.js";
 import { parseFlow } from "../src/flow/load.js";
 import { emptyRedactor } from "../src/credentials/redact.js";
 import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } from "../src/repos/controller-suggestions.js";
@@ -135,6 +136,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET info": no("info", 200),
   "GET config": no("config", 200),
   "GET plugins": no("plugins", 200),
+  "GET connectors": no("connectors", 200),
   "GET plugins/ui": { path: "plugins/ui", user: 200, admin: 200 },
   "PUT config": no("config", 400, { concurrency: 0 }),
   "GET settings": no("settings", 200),
@@ -223,6 +225,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/evidence": { path: "runs/nope/evidence", user: 404, admin: 404 },
   "GET runs/:id/context": { path: "runs/nope/context", user: 404, admin: 404 },
   "GET runs/:id/test-times": { path: "runs/nope/test-times", user: 404, admin: 404 },
+  "GET runs/:id/environments": { path: "runs/nope/environments", user: 404, admin: 404 },
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
@@ -268,8 +271,22 @@ const EXAMPLES: Record<string, Example> = {
   "PUT account/metrics-sharing": { path: "account/metrics-sharing", body: {}, user: 400, admin: 400 },
   "GET account/mail-notifications": { path: "account/mail-notifications", user: 200, admin: 200 },
   "PUT account/mail-notifications": { path: "account/mail-notifications", body: {}, user: 400, admin: 400 },
+  "GET account/second-factor": { path: "account/second-factor", user: 200, admin: 200 },
+  "POST account/second-factor": { path: "account/second-factor", body: {}, user: 200, admin: 200 },
+  "POST account/second-factor/confirm": { path: "account/second-factor/confirm", body: {}, user: 400, admin: 400 },
+  "POST account/second-factor/off": { path: "account/second-factor/off", body: {}, user: 400, admin: 400 },
+  "POST account/second-factor/recovery-codes": { path: "account/second-factor/recovery-codes", body: {}, user: 409, admin: 409 },
+  "PUT users/second-factor-required": no("users/second-factor-required", 400, {}),
+  "DELETE users/:id/second-factor": no(`users/${UNKNOWN}/second-factor`, 404),
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
+  "GET roles": no("roles", 200),
+  "POST roles": no("roles", 400, {}),
+  "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
+  "DELETE roles/:name": no("roles/nope", 404),
+  "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
+  "GET users/platform-logins": no("users/platform-logins", 200),
+  "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),
   "POST service-accounts": no("service-accounts", 400, {}),
   "PUT service-accounts/:id": no(`service-accounts/${UNKNOWN}`, 404, {}),
@@ -294,7 +311,23 @@ const EXAMPLES: Record<string, Example> = {
   "GET repos/:id/ready": { path: `repos/${UNKNOWN}/ready`, user: 404, admin: 404 },
   "GET repos/:id/epics": { path: `repos/${UNKNOWN}/epics`, user: 404, admin: 404 },
   "GET repos/:id/epics/:issue": { path: `repos/${UNKNOWN}/epics/1`, user: 404, admin: 404 },
+  "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
+  "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
+  "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
+  "GET product-faults/:id": { path: `product-faults/${"0".repeat(64)}`, user: 404, admin: 404 },
+  "POST product-faults/:id/hotfix": { path: `product-faults/${"0".repeat(64)}/hotfix`, body: { action: "urgent" }, user: 404, admin: 404 },
+  "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
+  "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
+  "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
+  "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/approve": { path: `campaigns/${UNKNOWN}/approve`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/pause": { path: `campaigns/${UNKNOWN}/pause`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/resume": { path: `campaigns/${UNKNOWN}/resume`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/stop": { path: `campaigns/${UNKNOWN}/stop`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/take-back": { path: `campaigns/${UNKNOWN}/take-back`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
+  "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
@@ -390,6 +423,12 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/mail": no("admin/mail", 200),
   "PUT admin/mail/password": no("admin/mail/password", 400, { password: "" }),
   "DELETE admin/mail/password": no("admin/mail/password", 200),
+  "GET admin/copilot": no("admin/copilot", 200),
+  "PUT admin/copilot/token": no("admin/copilot/token", 400, { token: "" }),
+  "DELETE admin/copilot/token": no("admin/copilot/token", 200),
+  "GET admin/deploy": no("admin/deploy", 200),
+  "PUT admin/deploy/token": no("admin/deploy/token", 400, { token: "" }),
+  "DELETE admin/deploy/token": no("admin/deploy/token", 200),
   "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
@@ -405,6 +444,7 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
   "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
+  "PUT admin/repos/:id/environments": no(`admin/repos/${UNKNOWN}/environments`, 404, { environments: null }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
   "POST admin/controller-suggestions/:id/preview": no(`admin/controller-suggestions/${UNKNOWN}/preview`, 404, {}),
   "POST admin/controller-suggestions/:id/approve": no(`admin/controller-suggestions/${UNKNOWN}/approve`, 404, { shown: "a".repeat(64) }),
@@ -469,6 +509,15 @@ describe("the table", () => {
     expect(findRule("PUT", ["repos", "a", "auth"])?.path).toBe("repos/:id/auth");
     expect(findRule("POST", ["repos", "a", "test"])?.path).toBe("repos/:id/test");
     expect(findRule("GET", ["repos", "a", "ready"])?.path).toBe("repos/:id/ready");
+    expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
+    expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
+    expect(findRule("POST", ["campaigns", "a", "start"])?.path).toBe("campaigns/:id/start");
+    expect(findRule("POST", ["campaigns", "a", "approve"])?.path).toBe("campaigns/:id/approve");
+    const hotfix = findRule("POST", ["product-faults", "a", "hotfix"]);
+    expect(hotfix?.path).toBe("product-faults/:id/hotfix");
+    expect(hotfix?.permission).toBe("approve");
+    expect(hotfix?.scope).toBe("fault");
+    for (const a of ["pause", "resume", "stop", "take-back"]) expect(findRule("POST", ["campaigns", "a", a])?.path).toBe(`campaigns/:id/${a}`);
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
@@ -512,7 +561,7 @@ describe("the table", () => {
   });
 
   it("gives every rule a scope that fits it (#817)", () => {
-    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none"];
+    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none", "fault"];
     for (const r of RULES) {
       expect(scopes, ruleKey(r)).toContain(r.scope);
       expect(r.user === "no", ruleKey(r)).toBe(r.scope === "admin");
@@ -681,6 +730,7 @@ describe("own runs", () => {
     "GET runs/:id/evidence": 200,
     "GET runs/:id/context": 200,
     "GET runs/:id/test-times": 200,
+    "GET runs/:id/environments": 200,
   };
   const own = RULES.filter((r) => r.user === "own");
 
@@ -1303,6 +1353,64 @@ describe("the Docker-for-tests switch of a repository over HTTP (#1240)", () => 
   });
 });
 
+describe("the environments of a repository over HTTP (#1812)", () => {
+  it("are set by an admin only, checked with the field path, saved with one audit line, and cleared", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const path = `/api/admin/repos/${mine}/environments`;
+    const audits = () => readFileSync(auditPath(), "utf8").split("\n").filter((l) => l.includes("environments: "));
+    const list = [{ name: "staging", github_environment: "staging" }, { name: "prod", github_environment: "production", production: true }];
+    try {
+      expect((await call(ann, "PUT", path, { environments: list })).status).toBe(403);
+      const before = audits().length;
+      const put = await call(admin, "PUT", path, { environments: list });
+      expect([put.status, put.json()]).toEqual([200, { environments: list }]);
+      expect(audits()).toHaveLength(before + 1);
+      expect(audits()[before]).toContain("environments: staging, prod");
+      expect((await call(admin, "PUT", path, { environments: list })).status).toBe(200);
+      expect(audits()).toHaveLength(before + 1); // unchanged: no new line
+      const bad = await call(admin, "PUT", path, { environments: [{ name: "Staging!", github_environment: "s" }] });
+      expect(bad.status).toBe(400);
+      expect((bad.json() as { error: string }).error).toMatch(/^environments\.0\.name:/);
+      const yaml = await call(admin, "PUT", path, { environments: "- name: staging\n  github_environment: staging" });
+      expect([yaml.status, (yaml.json() as { environments: unknown[] }).environments]).toEqual([200, [{ name: "staging", github_environment: "staging" }]]);
+    } finally {
+      const cleared = await call(admin, "PUT", path, { environments: null });
+      expect([cleared.status, cleared.json()]).toEqual([200, { environments: [] }]);
+    }
+  });
+});
+
+describe("the environments of a repository read over HTTP (#1813)", () => {
+  it("are read by the owner and an admin only, and a save empties the cache", async () => {
+    const mine = ((await call(ann, "GET", "/api/repos")).json() as { id: string; github?: string }[]).find((r) => r.github === "acme/app")!.id;
+    const get = `/api/repos/${mine}/environments`;
+    const put = `/api/admin/repos/${mine}/environments`;
+    const list = [{ name: "prod", github_environment: "production", production: true }];
+    try {
+      for (const who of [ann, admin]) {
+        const r = await call(who, "GET", get);
+        expect([r.status, r.json()]).toEqual([200, { environments: [], list: [] }]);
+      }
+      expect((await call(bob, "GET", get)).status).toBe(404);
+      expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);
+      const read = await call(ann, "GET", get);
+      const body = read.json() as { environments: { name: string; production: boolean; deployed: { state: string } }[] };
+      expect(read.status).toBe(200);
+      expect(body.environments.map((e) => [e.name, e.production])).toEqual([["prod", true]]);
+      expect(["deployed", "none", "unknown"]).toContain(body.environments[0]!.deployed.state);
+      // fill the shared cache, then a save over HTTP empties it
+      const reader: DeploymentReader = { deployments: async () => [], statuses: async () => [] };
+      const entry = { id: "x", environments: [{ name: "prod", github_environment: "production" }] };
+      await repoEnvironments({ id: "x", url: "https://github.com/acme/app", method: "github-token" }, entry, { reader, signIn: async (fn) => ({ ok: true, value: await fn() }) });
+      expect(environmentReadsCached()).toBeGreaterThan(0);
+      expect((await call(admin, "PUT", put, { environments: list })).status).toBe(200);
+      expect(environmentReadsCached()).toBe(0);
+    } finally {
+      await call(admin, "PUT", put, { environments: null });
+    }
+  });
+});
+
 describe("the own run image of a repository over HTTP (#1464)", () => {
   const REF = `example.invalid/me/java-run:1@sha256:${"a".repeat(64)}`;
   it("is named by its owner, only as a digest, and allowed only by an administrator's config", async () => {
@@ -1536,6 +1644,110 @@ describe("starting release-build through the server", () => {
     expect(like.status).toBe(403);
     expect(like.error()).toContain('not "feature"');
     await ctx.scheduler.idle();
+  });
+});
+
+describe("roles and grants over HTTP (#1702)", () => {
+  const start = (who: TestSession, body: unknown) => call(who, "POST", "/api/runs", body);
+  const grant = (grants: unknown) => call(admin, "PUT", `/api/users/${ann.user.email}/grants`, { grants });
+  const lines = () => readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { action: string; target?: string });
+  const DENIED = "your role does not allow this here";
+  let repoId: string;
+  let waiting: string;
+
+  beforeAll(async () => {
+    waiting = await waitingRun(ann);
+    const repos = (await call(ann, "GET", "/api/repos")).json() as { id: string }[];
+    repoId = repos.find((r) => JSON.stringify(r).includes("acme/app"))!.id;
+    expect((await call(admin, "PUT", "/api/flows/owned", { yaml: QUICK("owned", "vars:\n  github_repo: acme/app\n"), scope: "repo" })).status).toBe(200);
+  });
+  afterAll(async () => {
+    await grant([]);
+    await ctx.scheduler.idle();
+  });
+
+  it("lets an admin make roles and a user not", async () => {
+    expect((await call(admin, "POST", "/api/roles", { name: "reader", permissions: ["see-work"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "worker", permissions: ["see-work", "start-work"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "releaser", permissions: ["see-work", "start-work", "release"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "reader", permissions: [] })).status).toBe(409);
+    expect((await call(admin, "PUT", "/api/roles/user", { permissions: [] })).status).toBe(409);
+    expect((await call(admin, "DELETE", "/api/roles/admin")).status).toBe(409);
+    expect((await call(ann, "POST", "/api/roles", { name: "mine", permissions: [] })).status).toBe(403);
+    expect((await call(ann, "PUT", `/api/users/${ann.user.id}/grants`, { grants: [] })).status).toBe(403);
+    const listed = (await call(admin, "GET", "/api/roles")).json() as { roles: { name: string }[] };
+    expect(listed.roles.map((r) => r.name)).toEqual(["admin", "user", "reader", "releaser", "worker"]);
+  });
+
+  it("takes the approval away for a workspace, and still lets the run be read", async () => {
+    expect((await grant([{ role: "reader", workspace: "default" }])).status).toBe(200);
+    expect((await call(ann, "GET", `/api/runs/${waiting}`)).status).toBe(200);
+    const denied = await call(ann, "POST", `/api/runs/${waiting}/approve`, {});
+    expect(denied.status).toBe(403);
+    expect(denied.error()).toBe(DENIED);
+    // a run that names no repository is in the workspace of its job: the workspace grant still stops it
+    const noRepo = await start(ann, { flow: "walk", task: "no repository" });
+    expect(noRepo.status).toBe(403);
+    expect(noRepo.error()).toBe(DENIED);
+  });
+
+  it("checks start-work and release against the repository of a started run", async () => {
+    expect((await grant([{ role: "reader", repo: repoId }])).status).toBe(200);
+    const none = await start(ann, { flow: "owned" });
+    expect(none.status).toBe(403);
+    expect(none.error()).toBe(DENIED);
+    expect((await grant([{ role: "worker", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "rb-input", vars: { github_repo: "acme/app" } })).status).toBe(403);
+    expect((await start(ann, { flow: "owned" })).status).toBe(201);
+    expect((await grant([{ role: "releaser", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "rb-input", vars: { github_repo: "acme/app" } })).status).toBe(201);
+  });
+
+  it("lets a repository grant beat a workspace grant", async () => {
+    expect((await grant([{ role: "reader", workspace: "default" }, { role: "worker", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "owned" })).status).toBe(201);
+    expect((await grant([{ role: "reader", workspace: "default" }])).status).toBe(200);
+    expect((await start(ann, { flow: "owned" })).status).toBe(403);
+  });
+
+  it("refuses a bad grant and an admin account", async () => {
+    expect((await grant([{ role: "nope", workspace: "default" }])).status).toBe(400);
+    expect((await call(admin, "PUT", `/api/users/${admin.user.id}/grants`, { grants: [] })).status).toBe(409);
+  });
+
+  it("refuses to delete a role that is granted, and then deletes it and lets the run go on", async () => {
+    const busy = await call(admin, "DELETE", "/api/roles/reader");
+    expect(busy.status).toBe(409);
+    expect(busy.error()).toBe("the role is granted to 1 account; take the grants away first");
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "POST", `/api/runs/${waiting}/approve`, {})).status).toBe(202);
+    expect((await call(admin, "DELETE", "/api/roles/reader")).status).toBe(200);
+    await ctx.scheduler.idle();
+  });
+
+  it("writes an audit line for each change", () => {
+    const seen = lines().map((l) => l.action);
+    for (const action of ["role-create", "grant-change", "role-delete"]) expect(seen, action).toContain(action);
+    expect(lines().filter((l) => l.action === "role-create").map((l) => l.target)).toEqual(["reader", "worker", "releaser"]);
+  });
+
+  it("keeps a repository that a role is granted for, so removing it cannot drop the restriction", async () => {
+    // a role that may remove repositories but not approve: without the guard, removing the record would end the restriction
+    expect((await call(admin, "POST", "/api/roles", { name: "keeper", permissions: ["see-work", "manage-repos"] })).status).toBe(201);
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "POST", "/api/repos", { name: "acme/granted" })).status).toBe(201);
+    const repos = (await call(ann, "GET", "/api/repos")).json() as { id: string }[];
+    const id = repos.find((r) => JSON.stringify(r).includes("acme/granted"))!.id;
+    expect((await grant([{ role: "keeper", repo: id }])).status).toBe(200);
+    for (const path of [`/api/repos/${id}`, "/api/repos/acme/granted"]) {
+      const refused = await call(ann, "DELETE", path);
+      expect(refused.status, path).toBe(409);
+      expect(refused.error()).toBe("a role is granted for this repository; take the grant away first");
+    }
+    expect(JSON.stringify((await call(ann, "GET", "/api/repos")).json())).toContain("acme/granted");
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "DELETE", `/api/repos/${id}`)).status).toBe(200);
+    expect((await call(admin, "DELETE", "/api/roles/keeper")).status).toBe(200);
   });
 });
 

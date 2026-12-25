@@ -9,6 +9,7 @@ import { runIssueState } from "./issue-states.js";
 import { labelNames } from "./queue/watcher.js";
 import { runOrigin } from "./your-turn.js";
 import { partLevel } from "./platform/setup.js";
+import { suppliedNoticeChannels, type NoticeChannel } from "./notice-channels/contract.js";
 
 export function runMessage(config: Config, s: RunSummary): string {
   const what = s.vars.issue ? `${s.vars.github_repo}#${s.vars.issue}` : s.task.split("\n")[0] || s.flow;
@@ -175,15 +176,19 @@ export function clickThrough(): boolean {
 
 const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-/** Posts to Slack; true when Slack answered with success. Never throws. */
-export async function sendSlack(webhook: string, n: Notice): Promise<boolean> {
+/**
+ * Posts to Slack; true when Slack answered with success. Never throws. The request stops at 10 s or when `signal` (if given)
+ * is aborted, whichever comes first.
+ */
+export async function sendSlack(webhook: string, n: Notice, signal?: AbortSignal): Promise<boolean> {
   const link = n.url && /^https?:\/\/[^\s<>|]+$/.test(n.url) ? `\n<${n.url}|Open>` : "";
+  const limit = AbortSignal.timeout(10_000);
   try {
     const res = await fetch(webhook, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ text: `*${esc(n.title)}*\n${esc(n.message)}${link}` }),
-      signal: AbortSignal.timeout(10_000),
+      signal: signal ? AbortSignal.any([limit, signal]) : limit,
     });
     return res.ok;
   } catch {
@@ -193,16 +198,41 @@ export async function sendSlack(webhook: string, n: Notice): Promise<boolean> {
 
 type NotifyConfig = Config["notify"];
 
-/** Is a channel for notices (desktop or Slack) switched on here? */
-export function hasChannel(n: NotifyConfig): boolean {
-  return (n.macos && desktopPossible()) || !!n.slack_webhook;
+/** Slack as a notice channel (#1773): the unchanged `sendSlack` behind the contract. */
+export function slackChannel(webhook: string): NoticeChannel {
+  return { name: "slack", send: (n, signal) => sendSlack(webhook, n, signal) };
 }
 
-/** Sends a notice through the desktop and Slack channels. True when at least one channel got it. Never throws. */
+/** The desktop notice as a notice channel (#1773): the unchanged `sendDesktop` behind the contract. */
+export function desktopChannel(): NoticeChannel {
+  return { name: "desktop", send: (n) => sendDesktop(n).catch(() => false) };
+}
+
+/** The built-in channels that are switched on here and can be used. */
+export function builtInChannels(cfg: NotifyConfig): NoticeChannel[] {
+  const out: NoticeChannel[] = [];
+  if (cfg.macos && desktopPossible()) out.push(desktopChannel());
+  if (cfg.slack_webhook) out.push(slackChannel(cfg.slack_webhook));
+  return out;
+}
+
+/** Is a channel for notices (desktop, Slack or one a plugin supplies) switched on here? */
+export function hasChannel(n: NotifyConfig): boolean {
+  return (n.macos && desktopPossible()) || !!n.slack_webhook || suppliedNoticeChannels().length > 0;
+}
+
+/** Sends a notice through the built-in channels and the plugin channels. True when at least one channel got it. Never throws. */
 export async function deliver(n: Notice, cfg: NotifyConfig): Promise<boolean> {
-  const jobs: Promise<boolean>[] = [];
-  if (cfg.macos && desktopPossible()) jobs.push(sendDesktop(n).catch(() => false));
-  if (cfg.slack_webhook) jobs.push(sendSlack(cfg.slack_webhook, n));
+  const signal = new AbortController().signal; // the built-in channels have their own limits
+  const jobs: Promise<boolean>[] = builtInChannels(cfg).map((c) =>
+    Promise.resolve()
+      .then(() => c.send(n, signal))
+      .then(
+        (v) => v === true,
+        () => false,
+      ),
+  );
+  for (const h of suppliedNoticeChannels()) jobs.push(h.send(n));
   return (await Promise.all(jobs)).some(Boolean);
 }
 

@@ -1,10 +1,12 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, copyFileSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, copyFileSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLocalRepoName } from "../auth/local-name.js";
 import { releaseMarker, tagPattern, type Recipe } from "./recipe.js";
 import { compareCodeUnits } from "../code-unit-order.js";
+import { storeFor } from "../stories/store.js";
+import { SBOM_FILE } from "./sbom.js";
 
 /** Runs `gh` with these arguments and returns its output. Rejects when gh fails. */
 export type GhRunner = (args: string[]) => Promise<string>;
@@ -62,6 +64,50 @@ function walk(root: string, rel = ""): string[] {
   return out.sort(compareCodeUnits);
 }
 
+/** The two files of the build provenance (#1723): the statement and its signature. */
+export const PROVENANCE_FILE = "provenance.intoto.json";
+export const PROVENANCE_SIG_FILE = "provenance.intoto.json.sig";
+
+/**
+ * The text of an uploaded `SHA256SUMS`: every line follows the asset name of its file. Undefined when a line is not a known
+ * file (the bytes then stay as they are).
+ */
+export function renderAssetSums(text: string, known: Set<string>): string | undefined {
+  const lines = text.split("\n").filter((l) => l !== "");
+  const parsed = lines.map((l) => /^([0-9a-f]{64}) {2}(.+)$/.exec(l));
+  if (lines.length && parsed.every((m) => m && known.has(m[2]!))) return parsed.map((m) => `${m![1]}  ${assetName(m![2]!)}\n`).join("");
+  return undefined;
+}
+
+/** The release files this tool makes (see uploadRelease): a reused draft's old copies of them are reconciled. */
+const MANAGED_NAMES: ReadonlySet<string> = new Set([SBOM_FILE, PROVENANCE_FILE, PROVENANCE_SIG_FILE]);
+
+/** The notes with exactly one provenance line (`note`) or none: any old provenance line is replaced. */
+export function withProvenanceNote(body: string, note: string | undefined): string {
+  const kept = body.split("\n").filter((l) => !l.startsWith("Build provenance:")).join("\n").replace(/\n{3,}/g, "\n\n");
+  if (!note) return kept;
+  const at = kept.indexOf("\n\n");
+  return at < 0 ? `${kept}\n\n${note}\n` : `${kept.slice(0, at)}\n\n${note}${kept.slice(at)}`;
+}
+
+/** The release-notes line about the build provenance in `outDir`; undefined when there is no statement. */
+export function provenanceNote(outDir: string): string | undefined {
+  try {
+    if (!lstatSync(join(outDir, PROVENANCE_FILE)).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
+  let signed = false;
+  try {
+    signed = lstatSync(join(outDir, PROVENANCE_SIG_FILE)).isFile();
+  } catch {
+    signed = false;
+  }
+  return signed
+    ? `Build provenance: ${PROVENANCE_FILE}, signed with the delivery key (namespace scf-release-provenance).`
+    : `Build provenance: ${PROVENANCE_FILE} is not signed: no delivery signing key was set (delivery.signing_key_path).`;
+}
+
 /**
  * Puts the files of `outDir` under their asset names into a fresh `stageDir`. Files are hard-linked, except `SHA256SUMS`,
  * which is a new file (its lines follow the new names). `outDir` is never changed.
@@ -86,11 +132,9 @@ export function stageFiles(outDir: string, stageDir: string): StagedFile[] {
     const dest = join(stageDir, name);
     const src = join(outDir, f);
     if (f === "SHA256SUMS") {
-      const lines = readFileSync(src, "utf8").split("\n").filter((l) => l !== "");
-      const parsed = lines.map((l) => /^([0-9a-f]{64}) {2}(.+)$/.exec(l));
-      if (lines.length && parsed.every((m) => m && known.has(m[2]!))) {
-        writeFileSync(dest, parsed.map((m) => `${m![1]}  ${assetName(m![2]!)}\n`).join(""));
-      } else copyFileSync(src, dest);
+      const text = renderAssetSums(readFileSync(src, "utf8"), known);
+      if (text !== undefined) writeFileSync(dest, text);
+      else copyFileSync(src, dest);
     } else {
       try {
         linkSync(src, dest);
@@ -115,9 +159,6 @@ export function formatSize(bytes: number): string {
   }
   return `${v.toFixed(1)} ${units[i]}`;
 }
-
-const LIST_JQ =
-  ".[] | {id, tag_name, draft, prerelease, created_at, html_url, upload_url, body, assets: [.assets[] | {id, name, size}]} | tojson";
 
 function toRelease(raw: unknown): GhRelease {
   const r = raw as Record<string, unknown>;
@@ -146,7 +187,7 @@ function parseJson(text: string, what: string): unknown {
 
 /** Every release of the repository (all pages), one JSON line each from `gh api --paginate --jq`. */
 export async function listReleases(gh: GhRunner, repo: string): Promise<GhRelease[]> {
-  const text = await gh(["api", "--paginate", `repos/${repo}/releases?per_page=100`, "--jq", LIST_JQ]);
+  const text = await storeFor(repo).releases(gh).list();
   return text
     .split("\n")
     .filter((l) => l.trim())
@@ -155,7 +196,7 @@ export async function listReleases(gh: GhRunner, repo: string): Promise<GhReleas
 
 /** One release by its ID. */
 export async function getRelease(gh: GhRunner, repo: string, id: number): Promise<GhRelease> {
-  return toRelease(parseJson(await gh(["api", `repos/${repo}/releases/${id}`]), `release ${id}`));
+  return toRelease(parseJson(await storeFor(repo).releases(gh).get(id), `release ${id}`));
 }
 
 export interface PrunePick { remove: GhRelease[]; kept: GhRelease[] }
@@ -194,6 +235,7 @@ export interface UploadResult {
 /** Upload the release files to the draft of the plan's tag (made if needed), then prune old drafts of this recipe. */
 export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   const { gh, repo, plan } = i;
+  const calls = storeFor(repo).releases(gh);
   const warnings: string[] = [];
   const warn = (w: string) => {
     warnings.push(w);
@@ -209,12 +251,9 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
   let rel: GhRelease;
   let created = false;
   if (!same.length) {
-    const notes = `Built from ${plan.sha.slice(0, 7)} by the Spaghetti Code Foundry.\n\n${releaseMarker(plan.recipe)}\n`;
-    const answer = await gh([
-      "api", "-X", "POST", `repos/${repo}/releases`,
-      "-f", `tag_name=${plan.tag}`, "-f", `target_commitish=${plan.sha}`, "-f", `name=${plan.tag}`, "-f", `body=${notes}`,
-      "-F", "draft=true", "-F", `prerelease=${plan.prerelease ? "true" : "false"}`,
-    ]);
+    const prov = provenanceNote(i.outDir);
+    const notes = `Built from ${plan.sha.slice(0, 7)} by the Spaghetti Code Foundry.\n\n${prov ? `${prov}\n\n` : ""}${releaseMarker(plan.recipe)}\n`;
+    const answer = await calls.create({ tag: plan.tag, commit: plan.sha, body: notes, prerelease: plan.prerelease });
     rel = toRelease(parseJson(answer, "the new release"));
     created = true;
   } else {
@@ -238,13 +277,26 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
       rel = { ...rel, assets: now.assets };
     }
     const old = rel.assets.find((a) => a.name.toLowerCase() === f.name.toLowerCase());
-    if (old) await gh(["api", "-X", "DELETE", `repos/${repo}/releases/assets/${old.id}`]);
+    if (old) await calls.removeAsset(old.id);
     const answer = parseJson(
-      await gh(["api", "-X", "POST", `${uploadBase}?name=${encodeURIComponent(f.name)}`, "-H", "Content-Type: application/octet-stream", "--input", f.path]),
+      await calls.upload(uploadBase, f.name, f.path),
       `the upload of ${f.name}`,
     ) as { name?: unknown };
     if (answer.name !== f.name) throw new UploadError(`GitHub stored "${f.name}" as "${String(answer.name)}"; the upload is not complete`);
   }
+  if (!created) {
+    // A reused draft keeps the files and the note of an earlier build. Only this build's release-build files are reconciled:
+    // a managed file this build does not make (say a signature of a signed build, rebuilt unsigned) is removed, and the note
+    // is made to match this build (#1723). Nothing else on the draft is touched.
+    const now = await getRelease(gh, repo, rel.id);
+    if (!now.draft || now.tag !== plan.tag) throw new UploadError(`release ${rel.id} was published or changed during the upload; the old files and the note were not reconciled`);
+    const want = new Set(files.map((f) => f.name.toLowerCase()));
+    for (const a of now.assets) if (MANAGED_NAMES.has(a.name) && !want.has(a.name.toLowerCase())) await calls.removeAsset(a.id);
+    const body = withProvenanceNote(now.body, provenanceNote(i.outDir));
+    if (body !== now.body) await calls.updateNotes(rel.id, body);
+  }
+  const provLine = provenanceNote(i.outDir);
+  if (provLine) i.log(provLine);
   i.log(`UPLOADED: ${files.length} files`);
   for (const f of files) i.log(`  ${f.name}  ${formatSize(f.size)}`);
 
@@ -260,7 +312,7 @@ export async function uploadRelease(i: UploadInput): Promise<UploadResult> {
         warn(`not deleting ${r.tag} (id ${r.id}): it changed since the list`);
         continue;
       }
-      await gh(["api", "-X", "DELETE", `repos/${repo}/releases/${r.id}`]);
+      await calls.remove(r.id);
       deleted.push(`${r.tag} (${r.id})`);
     } catch (e) {
       skipped.push({ tag: r.tag, id: r.id, why: (e as Error).message });

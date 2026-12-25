@@ -183,7 +183,9 @@ describe("skill catalogue in the shipped planners", { timeout: 180_000 }, () => 
     delete process.env.FAKE_IMPL_BUG;
     delete process.env.FAKE_FIX_NOOP;
     const marker = logOf(failed).length;
-    scheduler.submit({ kind: "resume", runId: failed.runId });
+    // The run stopped at findings_confirm (the one fix pass did not help; #1755). A resume of that shell step alone would run no agent, so the
+    // lock would not be read again: the person's way on is to run the confirm tests again, which reaches the confirm review.
+    scheduler.submit({ kind: "resume", runId: failed.runId, from: "run_tests_1" });
     await settle();
     const again = runOf("issue-gitflow", "5");
     expect(readFileSync(join(again.runDir, RUN_SKILL_LOCK_FILE), "utf8")).toBe(before);

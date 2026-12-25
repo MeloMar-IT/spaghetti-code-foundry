@@ -22,8 +22,11 @@ import { TOKEN_MIN } from "../credentials/store.js";
 import { hideAiAccounts, resolvePendingAiAudit }from "../auth/ai-accounts.js";
 import { aiTokenStartLine, hideAiToken } from "../auth/ai-token.js";
 import { startCopilotTokenRecovery } from "../auth/copilot-token-recovery.js";
+import { deployPurgeKeeperLocked, hideDeployToken, hideStoredDeployToken, startDeployTokenRecovery } from "../auth/deploy-token.js";
 import { aiSignIn, probeAiSignIn, recheckAiSignIn } from "../auth/ai-sign-in.js";
 import { startDependencySweep } from "./dependency-sweep.js";
+import { startHealthSweep } from "./health-sweep.js";
+import { healthChecksOf, repoChecksPaused } from "../product-faults/health.js";
 import { startSignInSweep } from "./sign-in-sweep.js";
 import { factoryHome } from "../home.js";
 import { homeMoved } from "../home.js";
@@ -40,11 +43,17 @@ import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
 import { RESET_DRAIN_MS, closeResets, resumeResetMails } from "./forgot-password.js";
-import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive } from "./api-auth.js";
+import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive, sessionUserFresh } from "./api-auth.js";
+import { replayPlatformLoginAudits } from "../auth/platform-logins.js";
+import { disposePlatformAccess, ghPermissionReader, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
+import { platformWatchTarget } from "./workspace-scope.js";
 import { metricsShareRoutes } from "./api-metrics-share.js";
 import { mailNotifyRoutes } from "./api-mail-notify.js";
 import { adminRoutes } from "./api-admin.js";
+import { connectorRoutes } from "./api-connectors.js";
 import { mailRoutes } from "./api-mail.js";
+import { copilotTokenRoutes } from "./api-copilot-token.js";
+import { deployTokenRoutes } from "./api-deploy-token.js";
 import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
@@ -76,13 +85,14 @@ import { NoticeLog, noticesRoutes, succeededRuns } from "./notices.js";
 import { ClarityRecorder, clarityRoutes } from "./clarity.js";
 import { busyRoutes } from "./api-busy.js";
 import { agentRoleRoutes } from "./api-agent-roles.js";
+import { environmentRoutes } from "./api-environments.js";
 import { onboardingRoutes } from "./api-onboarding.js";
 import { stopSignIns } from "../onboarding.js";
 import { restartRoutes, type SettingsRestart } from "./api-restart.js";
 import type { SafeRestart } from "../safe-restart.js";
 import type { ExportHold } from "./data-export-hold.js";
 import { BUSY_RENEW_MS, syncBusyCap } from "../ops/busy.js";
-import { loadPlugins, type PluginRegistry } from "../plugins/load.js";
+import { loadPlugins, pluginBlockedDirs, type PluginRegistry } from "../plugins/load.js";
 import { PLUGIN_PATH, servePluginFile } from "./plugin-files.js";
 import { CSP, HSTS, effectiveListen, listenProblem, listenWarning, localUrl, requestAccess } from "./net.js";
 import { inContainer } from "../platform/setup.js";
@@ -93,6 +103,10 @@ import { hasAdmin, type User } from "../auth/users.js";
 import { repoRoutes } from "./api-repos.js";
 import { starterRoutes } from "./api-starters.js";
 import { epicRoutes } from "./api-epics.js";
+import { startCampaignSweep } from "../campaigns/sweep.js";
+import { campaignRoutes, campaignSweepDeps } from "./api-campaigns.js";
+import { campaignControlRoutes, endedCampaignCleanup } from "./api-campaign-control.js";
+import { productFaultRoutes, productSignalRoute } from "./api-product-faults.js";
 import { githubWatchRoutes } from "./api-github-watch.js";
 import { safePointRoutes } from "./api-safe-points.js";
 import { restoreRoutes } from "./api-restore.js";
@@ -121,9 +135,12 @@ import { settingBackupRoutes } from "./api-setting-backups.js";
 import { configBackupRoutes } from "./api-config-backups.js";
 import { serviceLineRoutes } from "./api-service-line.js";
 import { promotionRoutes } from "./api-promotions.js";
-import { AUDIT_SWEEP_MS, auditSweeper } from "../auth/audit.js";
+import { AUDIT_SWEEP_MS, auditSweeper, type AuditRecord } from "../auth/audit.js";
+import { copilotPurgeKeeperLocked } from "../auth/copilot-token-pending.js";
 import { resolveMailIntents } from "../mail/intents.js";
+import { replayRoleAudits } from "../auth/roles.js";
 import { userRoutes } from "./api-users.js";
+import { roleRoutes } from "./api-roles.js";
 import { serviceAccountRoutes, checkServiceScope } from "./api-service-accounts.js";
 import { ServiceSupervisor, type ServicesHandle } from "../services/supervisor.js";
 import { watchServiceConfig } from "../services/watch.js";
@@ -135,7 +152,7 @@ import { containerTarget } from "../containers/requests.js";
 import { DependencyHealth, diskState, serverDependencyChecks } from "../health/dependencies.js";
 import { DependencyRepair, PERIODS_FILE, containerServiceControl, indexedStaleRuns, type ServiceControl } from "../health/repair.js";
 import { WorkspaceCleaner } from "../engine/workspace-cleanup.js";
-import { authorize, findRule, ruleKey } from "./permissions.js";
+import { authorize, findRule, ruleKey, type Rule } from "./permissions.js";
 import { sinceRoutes } from "./since.js";
 import { turnIssues, yourTurnRoutes } from "./your-turn.js";
 import { USER_ERROR, movedText } from "./user-view.js";
@@ -177,6 +194,8 @@ export interface ServerOptions {
   refinementSweepMs?: number;
   /** How often stopped runs that the daily cap of their project stopped are looked at again, in ms (#792; default 300000). */
   projectBudgetSweepMs?: number;
+  /** How often the approved campaigns file their next stories, in ms (#1763; default 60000). */
+  campaignSweepMs?: number;
   /** How often runs that stopped for the AI sign-in are looked at again, in ms (default 60000). */
   signInSweepMs?: number;
   /** The clock of the sign-in waits and locks, in ms (default Date.now). A test moves it. */
@@ -276,9 +295,39 @@ export interface ApiContext {
 /** A route handler: returns true when it handled the request. */
 export type Route = (ctx: ApiContext, req: IncomingMessage, res: ServerResponse, seg: string[], method: string, user: User) => Promise<boolean>;
 
+/**
+ * What an open stream keeps checking for platform access (#1711): the call it serves, not the repository record. Every tick finds
+ * the repository again, so a record that changed its method or went away is seen at once.
+ */
+interface PlatformWatch {
+  rule: Pick<Rule, "method" | "path">;
+  seg: string[];
+}
+
+/**
+ * The watch of an open stream, for any caller (an admin too: the role is read again on every tick). Taken whatever the setting is
+ * now: a stream opened while the setting is off is checked on its ticks once it is turned on. Undefined: nothing to check.
+ */
+function platformWatch(ctx: ApiContext, user: User, rule: Rule, seg: string[]): PlatformWatch | undefined {
+  return platformWatchTarget(ctx, user, rule, seg) ? { rule: { method: rule.method, path: rule.path }, seg: [...seg] } : undefined;
+}
+
+/**
+ * One tick for a stream under platform access: a provider session is asked again, then the effective account (the viewed one under
+ * view-as, the person a service account acts for) is checked, with its current role, against the repository found again now.
+ * False ends the stream; so does a repository that is gone, for anyone but an admin.
+ */
+async function platformStillAllowed(ctx: ApiContext, req: IncomingMessage, as: string | undefined, w: PlatformWatch): Promise<boolean> {
+  const caller = await sessionUserFresh(ctx, req);
+  const who = as !== undefined ? viewedUser(ctx, req, caller, as) : caller;
+  const target = platformWatchTarget(ctx, who, w.rule, w.seg);
+  if (!target) return who.role === "admin";
+  return refreshStream(who, target, "read");
+}
+
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, repoRoutes, epicRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, userRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, mailRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, platformRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -291,17 +340,15 @@ function logMonitorStart(config: Config, log: (msg: string) => void) {
 type StartedServer = {
   url: string;
   port: number;
-  close: () => void;
+  /** Stops the server; resolves when the listener is closed (open connections are dropped). */
+  close: () => Promise<void>;
   ctx: ApiContext;
   notifier?: TurnNotifier;
   /** Only with `warmUp`: moves to `port`, reads fresh state, does the skipped start-up work. Once; resolves to the URL. */
   begin?: (port: number, beforeWork?: () => void) => Promise<string>;
 };
 
-/** Folders a plugin may not read: the runs folders and the workspace folders, of the runs folder and of the data folder (#824). */
-export function pluginBlockedDirs(runsDir: string, home: string, repo: string): string[] {
-  return [runsDir, join(home, "runs"), join(dirname(runsDir), "workspaces"), join(home, "workspaces"), repo];
-}
+export { pluginBlockedDirs };
 
 export async function startServer(given: ServerOptions): Promise<StartedServer> {
   const loaded: { plugins?: PluginRegistry; runIndex?: RunIndex } = {};
@@ -341,6 +388,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       log(`! the key in ${name} is shorter than ${TOKEN_MIN} characters, so it is not hidden in output`);
     }
     hideAiToken();
+    hideDeployToken();
     hideAiAccounts();
     return c;
   };
@@ -586,7 +634,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   const watchers = new WatcherManager({ scheduler, runsDir: opts.runsDir, repo: opts.repo, config: () => effective, areaWait, log, serverLog: ring.lines, claudeBin: opts.claudeBin, restart: () => ctx.restart, hold: () => !!ctx.startHeld, containersUp,
     // Read on every monitor check; files only. It must never throw into the monitor, not even before ctx exists.
     needsYou: () => { try { return turnIssues(ctx); } catch { return undefined; } },
-    disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace }) : undefined,
+    disk: freeSpace ? diskWatch({ dataDir, runsDir: opts.runsDir, freeSpace, log: (m) => log(`[disk] ${m}`) }) : undefined,
         reliabilityBudget: (repo, signal) => (budgetFor ??= budgetService(ctx))(repo, signal),
     onIncidents: (fresh) => void sendAlerts(ctx, alertsOfIncidents(fresh)),
     startedAt: new Date(), beforeSync: refreshStored, held: () => holding || importWaits() || !!ctx.exportHold?.active(),
@@ -635,6 +683,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // what the check before the queue found
     if (!warming && !retired()) repairs.observe(health.entries());
   }
+  // platform access (#1711): a cache of GitHub permissions per account; it reads nothing while the setting is off
+  usePlatformAccess({ config: ctx.config, reader: ghPermissionReader(ctx.config), log: (m) => log(m) });
   ctx.importConfirmed = () => {
     syncStored();
     scheduler.kick();
@@ -657,9 +707,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let helpSweep: () => void = () => {};
   let auditSweep: () => void = () => {};
   let stopProjectSweep: () => void = () => {};
+  let stopCampaignSweep: () => void = () => {};
   let stopSignInSweep: () => void = () => {};
   let stopDependencySweep: () => void = () => {};
+  let stopHealthSweep: () => void = () => {};
   let stopCopilotRecovery: () => void = () => {};
+  let stopDeployRecovery: () => void = () => {};
   const unlessRetired = (fn: () => void) => () => {
     if (!retired()) fn();
   };
@@ -701,6 +754,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // Ask Foundry: a reply that a stopped server left unfinished is marked as interrupted, and the retention policy is applied.
     // Stopped runs of a project at its daily cap go on by themselves the next day (#792): at start, then every few minutes.
     stopProjectSweep = startProjectBudgetSweep({ scheduler, runsDir: opts.runsDir, log: sink, off: retired }, opts.projectBudgetSweepMs);
+    // Approved campaigns file their next stories within their limits (#1763); nothing runs on a retired or import-paused install.
+    stopCampaignSweep = startCampaignSweep({ ...campaignSweepDeps(ctx, () => retired() || importWaits(), sink), cleanup: (c) => endedCampaignCleanup(ctx, c, sink) }, opts.campaignSweepMs).stop;
     // Runs that stopped for the AI sign-in and that no issues watcher handles go on by themselves once it is set.
     stopSignInSweep = startSignInSweep(
       { scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, log: sink, reprobe: probeSignIn, off: retired },
@@ -710,14 +765,29 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     const dependencySweep = startDependencySweep({ scheduler, runsDir: opts.runsDir, watchers: () => ctx.config().watchers, containersUp, log: sink, off: retired });
     stopDependencySweep = dependencySweep.stop;
     kickDependencySweep = () => void dependencySweep.kick();
+    // The Foundry calls the health addresses of products itself; two failed checks in a row open a fault (#1800).
+    stopHealthSweep = startHealthSweep({
+      checks: () => healthChecksOf(ctx.config().product_signals),
+      paused: (r) => repoChecksPaused(r, ctx.config().watchers, ctx.blockedWatchers()) || !!ctx.exportHold?.active(),
+      log: sink,
+      // a held start (a new version not yet confirmed) holds the watchers too: no call and no write until it is confirmed
+      off: () => retired() || importWaits() || !!ctx.startHeld || isOtherInstallPaused(process.env.FACTORY_HOME ?? factoryHome()),
+    }).stop;
     helpSweep = unlessRetired(helpSweeper(log, () => ctx.config().help.keep_days, () => helpTurnsOf(ctx).live()));
     helpSweep();
-    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog));
+    auditSweep = unlessRetired(auditSweeper(() => ctx.config().audit.retention_days, ctx.diagLog, () => {
+      const copilot = copilotPurgeKeeperLocked();
+      const deploy = deployPurgeKeeperLocked();
+      return (r: AuditRecord) => copilot(r) || deploy(r);
+    }));
     // before the clean-up, so it sees the lines a removal that stopped partway left behind
     resolvePendingAiAudit(ctx.diagLog);
     stopCopilotRecovery = startCopilotTokenRecovery({ log: ctx.diagLog, off: retired });
+    stopDeployRecovery = startDeployTokenRecovery({ log: ctx.diagLog, off: retired });
     auditSweep();
     resolveMailIntents(ctx.diagLog);
+    replayRoleAudits(ctx.diagLog);
+    replayPlatformLoginAudits(ctx.diagLog);
     void resumeResetMails(ctx, { off: retired });
   };
   if (!warming) writeAfterQueue();
@@ -790,6 +860,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     // GET /api/session is the one call that ignores `as`; every other call with `as` passes the view checks below
     const plain = as === undefined || (seg.length === 1 && seg[0] === "session");
     if (!call && plain && (await authRoutes(ctx, req, res, seg, method))) return;
+    // a product's signed alert (#1799): no session, the signature is the check
+    if (!call && plain && (await productSignalRoute(ctx, req, res, seg, method))) return;
     const caller = call ? serviceCaller(ctx, req, call, as) : await requireSession(ctx, req, method);
     // in a view an unexpected error gets the fixed sentence of a user
     const admin = as === undefined && caller.role === "admin";
@@ -801,6 +873,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       const rule = findRule(method, seg);
       if (!rule) throw new HttpError(404, "not found");
       where = rule.path;
+      // the GitHub reads for platform access (#1711) happen here, so that authorize() and the list filters stay synchronous
+      await preparePlatformAccess(user);
       authorize(ctx, user, rule, seg);
       checkServiceRepos(ctx, user, rule, seg, new URL(req.url ?? "/", "http://x").searchParams);
       const moved = method === "GET" ? undefined : homeMoved();
@@ -809,7 +883,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       if (old) throw new HttpError(409, `This Foundry is ${retiredText(old)}. Its data is read-only.`);
       if (call) serviceOk(ctx, call, res);
       for (const route of ROUTES) {
-        if (await route(ctx, req, res, seg, method, user)) return watchSession(req, res, as, call);
+        if (await route(ctx, req, res, seg, method, user)) return watchSession(req, res, as, call, platformWatch(ctx, user, rule, seg));
       }
       throw new HttpError(404, "not found");
     } catch (e) {
@@ -821,12 +895,24 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   }
 
   /** A response that stays open (the run log stream) is closed when its session ends. */
-  function watchSession(req: IncomingMessage, res: ServerResponse, as?: string, call?: ServiceCall) {
+  function watchSession(req: IncomingMessage, res: ServerResponse, as?: string, call?: ServiceCall, platform?: PlatformWatch) {
     if (res.writableEnded || res.destroyed) return;
+    let checking = false;
     const timer = setInterval(() => {
       if (!sessionAlive(ctx, req) || (as !== undefined && !viewRunning(ctx, req, as))) res.destroy();
       // a service stream also ends when its route leaves the scope, or the token, account or computer no longer fits
       else if (call && !serviceStillAllowed(ctx, req, call)) res.destroy();
+      else if (platform && platformAccessOn() && !checking) {
+        // platform access (#1711): the provider is asked again, then the effective account's GitHub access is checked
+        checking = true;
+        void platformStillAllowed(ctx, req, as, platform)
+          .then((ok) => {
+            if (!ok) res.destroy();
+          }, () => res.destroy())
+          .finally(() => {
+            checking = false;
+          });
+      }
     }, opts.sessionRecheckMs ?? SESSION_RECHECK_MS);
     timer.unref();
     res.on("close", () => clearInterval(timer));
@@ -1124,6 +1210,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // the reads come first: when one fails, nothing is written and the new listener is closed
       await untilReady(runIndex);
       ctx.reloadConfig();
+      // the redactor learns a deploy token that the CLI stored, before any run or job can print output (the redactor never asks the secret store itself)
+      await hideStoredDeployToken(ctx.diagLog);
       await health.waitForContainers(); // with the settings as they are now, before the queue is released
       scheduler.reload();
     } catch (e) {
@@ -1152,6 +1240,10 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     ctx,
     close: () => {
       closed = true;
+      const listenerClosed = new Promise<void>((resolve) => {
+        server.close(() => resolve()); // the callback also runs with an error when it was not listening
+        server.closeAllConnections();
+      });
       // still warming: nothing was started, and nothing may be written
       if (warming) {
         scheduler.close();
@@ -1159,9 +1251,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
         repairs?.close();
         runIndex.stop();
         plugins.dispose?.();
-        server.close();
-        server.closeAllConnections();
-        return;
+        return Promise.all([listenerClosed, disposePlatformAccess()]).then(() => undefined);
       }
       ctx.exportHold?.stop();
       clarity?.stop();
@@ -1170,9 +1260,12 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(sweepTimer);
       clearInterval(refinementTimer);
       stopProjectSweep();
+      stopCampaignSweep();
       stopSignInSweep();
       stopDependencySweep();
+      stopHealthSweep();
       stopCopilotRecovery();
+      stopDeployRecovery();
       clearInterval(helpTimer);
       runWatches?.stop();
       selfHeal?.stop();
@@ -1210,7 +1303,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       // no plugin handler gets another event; queued ones are dropped
       plugins.dispose?.();
       void usageIdle(2000);
-      server.close();
+      // the listener is closed and the reads of platform access are settled (their sign-ins disposed) before this resolves
+      return Promise.all([listenerClosed, disposePlatformAccess()]).then(() => undefined);
     },
   };
   if (warming) result.begin = begin;

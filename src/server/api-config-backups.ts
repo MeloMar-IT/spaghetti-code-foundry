@@ -109,9 +109,11 @@ export const configBackupRoutes: Route = async (ctx, req, res, seg, method, user
       const found = findConfigBackup(seg[2]!, history);
       return { id: found.id, next: planConfigUndo(current, found, history, storedConfigTree(text)), keys: storedKeysOfUndo(found) };
     });
-    // as the Settings page sends it: plugins and services are never part of a save
+    // as the Settings page sends it: plugins, services and connectors are never part of a save
     delete next.plugins;
     delete next.services;
+    delete next.connectors;
+    delete next.github_enterprise;
     const out = saveConfigBody(ctx, req, user.id, text, next, {
       action: "undo", reason, undoOf: id, ...(keys.put.length || keys.drop.length ? { storedKeys: keys } : {}),
     });

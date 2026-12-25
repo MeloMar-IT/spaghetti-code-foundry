@@ -23,6 +23,9 @@ let answers: Answer[];
 let heldGets: (() => void)[][];
 /** The next GETs fail with these answers (in order) instead of returning the list. */
 let getFails: (Answer | "throw")[];
+/** The answer of GET /api/admin/credentials; `credentialsFail` makes it an error. */
+let credentials: any[];
+let credentialsFail = false;
 const realFetch = globalThis.fetch;
 let nextId = 1;
 
@@ -37,7 +40,10 @@ beforeEach(() => {
   (document as any).getElementById("toast").textContent = "";
   const reply = (body: unknown, status = 200) => ({ ok: status < 400, status, statusText: "x", json: async () => body });
   getFails = [];
+  credentials = [];
+  credentialsFail = false;
   (globalThis as any).fetch = async (url: string, init: { method: string; body?: string }) => {
+    if (init.method === "GET" && url === "/api/admin/credentials") return credentialsFail ? reply({ error: "The server is busy." }, 500) : reply(credentials);
     if (init.method === "GET" && url === "/api/repos/methods") return reply({ methods: ["github-token", "ssh-deploy-key", "https-token", "github-app", "none"], githubApp: { available: true } });
     if (init.method === "GET" && url.startsWith("/api/runs")) return reply([]);
     if (init.method === "GET") {
@@ -106,6 +112,17 @@ describe("pure functions", () => {
     expect(ui.settingsBody({ sonarDraft: true }).sonar_draft).toBe("on");
     expect("sonar_draft" in ui.settingsBody({ sonarDraft: false })).toBe(false);
     expect("sonar_draft" in ui.settingsBody()).toBe(false);
+  });
+
+  it("settingsBody sends the signing fields only when they are set (#1818)", () => {
+    expect(ui.settingsBody({ signingKey: " k1 ", requireSigned: true, signers: " ssh-ed25519 AAAA one\n\n ssh-rsa BBBB \n" })).toMatchObject({
+      signing_key: "k1",
+      require_signed: true,
+      signers: ["ssh-ed25519 AAAA one", "ssh-rsa BBBB"],
+    });
+    for (const body of [ui.settingsBody(), ui.settingsBody({ signingKey: " ", requireSigned: false, signers: "\n " })]) {
+      for (const k of ["signing_key", "require_signed", "signers"]) expect(k in body).toBe(false);
+    }
   });
 
   it("settingsBody sends bot_prs only for close and keep (#1100)", () => {
@@ -392,6 +409,94 @@ describe("settings dialog", () => {
     await open();
     (document as any).listeners.keydown.forEach((fn: any) => fn({ key: "Escape" }));
     expect(await closed).toBeUndefined();
+  });
+
+  describe("signing (#1818)", () => {
+    const OWNER = "owner-1";
+    const KEY = "11111111-1111-4111-8111-111111111111";
+    const OTHER = "22222222-2222-4222-8222-222222222222";
+    const SIGNERS = ["ssh-ed25519 AAAA", "ssh-rsa BBBB"];
+    const SIGNED = { ...S, signing_key: KEY, require_signed: true, signers: SIGNERS };
+    const cred = (id: string, name: string, over: object = {}) => ({ id, name, type: "ssh-key", owner: OWNER, ownerName: "Ann", ...over });
+    const options = () => walk(field(root(), "signingKey")!).filter((e) => e.tag === "option").map((e) => `${e.value}=${e.textContent}`);
+    const save = async () => {
+      press(button(root(), "Save"));
+      await flush();
+      await flush();
+    };
+
+    it("lists only the owner's SSH keys, and draws the checkbox and the textarea, each in a label, without autofocus", async () => {
+      credentials = [cred(KEY, "signing"), cred(OTHER, "theirs", { owner: "someone-else" }), cred("33333333-3333-4333-8333-333333333333", "a token", { type: "token" })];
+      await open(rec({ owner: OWNER, settings: S }));
+      expect(options()).toEqual(["=None", `${KEY}=signing`]);
+      for (const name of ["signingKey", "requireSigned", "signers"]) {
+        const el = field(root(), name)!;
+        expect(el, name).toBeDefined();
+        expect(el.parent?.tag, name).toBe("label");
+        expect(el.attrs.autofocus, name).toBeUndefined();
+      }
+      expect(root().textContent).toContain("Require signed commits");
+      expect(root().textContent).toContain("Allowed signers (one public key per line)");
+    });
+
+    it("sets all three controls from the saved settings, so a save without edits keeps them", async () => {
+      credentials = [cred(KEY, "signing")];
+      await open(rec({ owner: OWNER, settings: SIGNED }));
+      expect(field(root(), "signingKey")!.value).toBe(KEY);
+      expect(field(root(), "requireSigned")!.checked).toBe(true);
+      expect(field(root(), "signers")!.value).toBe(SIGNERS.join("\n"));
+      await save();
+      expect(sent[0]!.body).toMatchObject({ signing_key: KEY, require_signed: true, signers: SIGNERS });
+    });
+
+    it("keeps a stored key that is not one of the owner's SSH keys, under its own name", async () => {
+      credentials = [cred(OTHER, "theirs", { owner: "someone-else" })];
+      await open(rec({ owner: OWNER, settings: SIGNED }));
+      expect(options()).toEqual(["=None", `${KEY}=A key that is not one of the owner's SSH keys`]);
+      expect(field(root(), "signingKey")!.value).toBe(KEY);
+      await save();
+      expect(sent[0]!.body.signing_key).toBe(KEY);
+    });
+
+    it("sends the key, the requirement and the signers that were entered", async () => {
+      credentials = [cred(KEY, "signing")];
+      await open(rec({ owner: OWNER, settings: S }));
+      field(root(), "signingKey")!.value = KEY;
+      field(root(), "requireSigned")!.checked = true;
+      field(root(), "signers")!.value = "ssh-ed25519 AAAA me@example.invalid\n ssh-rsa BBBB ";
+      await save();
+      expect(sent[0]!.body).toMatchObject({ signing_key: KEY, require_signed: true, signers: ["ssh-ed25519 AAAA me@example.invalid", "ssh-rsa BBBB"] });
+    });
+
+    it("sends none of them when nothing is chosen", async () => {
+      await open(rec({ owner: OWNER, settings: S }));
+      await save();
+      for (const k of ["signing_key", "require_signed", "signers"]) expect(k in sent[0]!.body).toBe(false);
+    });
+
+    it("sends them back unchanged from current() when only other fields are drawn", async () => {
+      await open(rec({ owner: OWNER, settings: S }), { only: ["mainBranch"], current: async () => SIGNED });
+      expect(walk(root()).some((e) => e.attrs.name === "signingKey")).toBe(false);
+      await save();
+      expect(sent[0]!.body).toMatchObject({ signing_key: KEY, require_signed: true, signers: SIGNERS });
+    });
+
+    it("marks the checkbox for a 400 about require_signed, and the textarea for one about a signer", async () => {
+      await open(rec({ owner: OWNER, settings: S }));
+      answers.push({ status: 400, error: "require_signed needs a signing_key: choose the SSH key that signs" });
+      await save();
+      expect(errText(root())).toContain("require_signed needs a signing_key");
+      expect(field(root(), "requireSigned")!.attrs["aria-invalid"]).toBe("true");
+      answers.push({ status: 400, error: '"ssh-ed25519 AAA" is not an SSH public key (one of: ssh-ed25519, ssh-rsa)' });
+      await save();
+      expect(field(root(), "signers")!.attrs["aria-invalid"]).toBe("true");
+    });
+
+    it("says so when the stored keys cannot be loaded", async () => {
+      credentialsFail = true;
+      await open(rec({ owner: OWNER, settings: S }));
+      expect(errText(root())).toContain("The stored SSH keys could not be loaded");
+    });
   });
 
   describe("with only some fields", () => {

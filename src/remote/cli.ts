@@ -27,13 +27,13 @@ export const REMOTE_USAGE = `Commands that talk to a running Foundry (sign in fi
                                   with --data; DELETE, PUT and PATCH ask first (--yes answers)`;
 
 /** Words that are also commands working on files. For these, only a known action is taken here; everything else is left to the file command. */
-export const LOCAL_WORDS = ["run", "resume", "approve", "reject", "eval", "clean", "flows", "blocks", "skills", "validate", "new", "ui", "serve", "user", "credential", "monitor", "evidence", "service", "watch", "analyst", "governor", "flaky", "limits", "blockage", "digest", "housekeeping", "watchdog", "test-step"];
+export const LOCAL_WORDS = ["run", "resume", "approve", "reject", "eval", "clean", "flows", "blocks", "skills", "validate", "new", "ui", "serve", "user", "credential", "monitor", "evidence", "service", "watch", "analyst", "governor", "flaky", "limits", "blockage", "digest", "housekeeping", "watchdog", "test-step", "plugins"];
 
 /** The sub-commands the file commands take for a word that is also an area here: these are left to them. */
-export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", "status", "steps", "changes"] };
+export const LOCAL_ACTIONS: Record<string, string[]> = { monitor: ["on", "off", "status", "steps", "changes"], plugins: ["install", "check"] };
 
 /** Words that run an action when none is given. */
-export const DEFAULT_ACTIONS: Record<string, string> = { plugins: "list", services: "list" };
+export const DEFAULT_ACTIONS: Record<string, string> = { plugins: "list", services: "list", connectors: "list" };
 
 const areasOf =(cmds: Cmd[]) => [...new Set(cmds.map((c) => c.area))].sort(compareCodeUnits);
 
@@ -79,18 +79,44 @@ async function login(argv: string[], d: RemoteDeps, path: string): Promise<numbe
   const f = flagsOf(argv);
   if (f.rest.length) throw new Error("usage: scf login [--server <address>] [--email <address>]");
   const server = serverUrl(f.server ?? loadSession(path)?.server ?? DEFAULT_SERVER);
-  // without a terminal both come from standard input, a line each: the e-mail address (unless --email), then the password
+  // without a terminal these come from standard input, a line each: the e-mail address (unless --email), the password, and the code when the server asks for one
   const email = (f.email ?? (d.io.isTTY ? await d.io.ask("E-mail: ") : await d.io.readStdinLine()) ?? "").trim();
   // typed without echo; a script may pipe it in. It is sent to the server and never kept.
   const password = d.io.isTTY ? await d.io.askHidden("Password: ") : await d.io.readStdinLine();
   if (!email || !password) throw new Error("an e-mail address and a password are needed");
-  const r = await call(server, undefined, { method: "POST", path: "session", body: { email, password }, timeoutMs: LOGIN_TIMEOUT_MS }, d.fetcher);
+  let r = await call(server, undefined, { method: "POST", path: "session", body: { email, password }, timeoutMs: LOGIN_TIMEOUT_MS }, d.fetcher);
+  // a second step is read before the cookie: an answer that is not understood saves nothing
+  const second = secondStepReply(r.data);
+  if (second) {
+    if (second.mode === "enroll") throw new Error("an admin requires a second factor: set it up once by signing in in the web interface, then run scf login again");
+    const code = (d.io.isTTY ? await d.io.ask("Code from your authenticator app (or a recovery code): ") : await d.io.readStdinLine())?.trim();
+    if (!code) throw new Error("a code is needed");
+    r = await call(server, undefined, { method: "POST", path: "session/second-factor", body: { challenge: second.challenge, code }, timeoutMs: LOGIN_TIMEOUT_MS }, d.fetcher);
+    if (!isRecord(r.data)) throw new Error(NOT_UNDERSTOOD);
+    if (secondStepReply(r.data)) throw new Error(NOT_UNDERSTOOD);
+  }
   // only the Foundry's own session cookie is kept, whatever else the answer sets
   const cookie = r.setCookie.map((c) => /^(scf_session_\d+)=([^;\s]+)/.exec(c)).find((m) => m);
   if (!cookie) throw new Error("the server did not start a session");
   saveSession({ server, cookie: cookie[1]!, token: cookie[2]!, email }, path);
   d.io.out(`signed in to ${server} as ${email}`);
+  if (isRecord(r.data) && r.data.recoveryLeft === 0) d.io.out("you used your last recovery code; make new ones in the web interface (account menu, Second factor)");
   return 0;
+}
+
+const NOT_UNDERSTOOD = "the server sent an answer scf does not understand";
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * Reads the answer to the password. Undefined for an ordinary sign-in answer; the step and challenge when the server asks for a
+ * code (or for a set-up). Anything that is not a JSON object, or a malformed second step, is an error.
+ */
+export function secondStepReply(data: unknown): { mode: "code" | "enroll"; challenge: string } | undefined {
+  if (!isRecord(data)) throw new Error(NOT_UNDERSTOOD);
+  if (!("secondFactor" in data)) return undefined;
+  const { secondFactor, challenge } = data;
+  if ((secondFactor !== "code" && secondFactor !== "enroll") || typeof challenge !== "string" || challenge === "") throw new Error(NOT_UNDERSTOOD);
+  return { mode: secondFactor, challenge };
 }
 
 async function api(argv: string[], d: RemoteDeps, path: string): Promise<number> {

@@ -21,6 +21,7 @@ import { Scheduler } from "../src/queue/scheduler.js";
 import { labelFor, lockedLabelFix } from "../src/queue/status-labels.js";
 import { labelLies, labelNames, toHold, Watcher } from "../src/queue/watcher.js";
 import { nextStep } from "../src/next-step.js";
+import { stampHolds, waitStarts } from "../src/queue/wait-reason.js";
 import { RESTART_INTERRUPTED } from "../src/engine/running.js";
 import { fakeGithub } from "./helpers/fake-github.js";
 
@@ -128,6 +129,27 @@ describe("same step failing", () => {
   const steps = [{ id: "baseline_tests", type: "shell", run: "x", on_failure: "baseline_failed" }, { id: "baseline_failed", type: "shell", run: "x" }, { id: "build", type: "shell", run: "x" }];
   const failedAt = (step: string, issue: string, over: Partial<RunSummary> = {}) =>
     run({ reason: `step "${step}" failed: boom`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef(steps), history: [rec({ id: step, ok: false, error: "boom" })], ...over });
+
+  describe("a wait for the merge turn of develop (#1878)", () => {
+    const wait = (issue: string, output: string, step = "wait_develop") =>
+      run({ reason: `step "${step}" failed: exit 1`, vars: { github_repo: "acme/app", issue }, flowDef: flowDef([{ id: step, type: "shell", run: "x" }]), history: [rec({ id: step, ok: false, error: "exit 1", output })] });
+    const timeout = "TIMEOUT: waiting for run 20261001-110000-aaaa (@develop)\ndevelop stayed locked for 8 hours";
+
+    it("does not count a TIMEOUT of the develop lock", () => {
+      expect(find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, timeout)) })).toEqual([]);
+    });
+
+    it("still counts a failure of wait_develop without a TIMEOUT line, and the same output at another step", () => {
+      const plain = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, "could not take the merge turn of develop")) });
+      expect(plain.map((x) => x.fingerprint)).toEqual(["same-step-failing|acme/app|issue-gitflow|wait_develop"]);
+      const other = find("same-step-failing", { runs: ["1", "2", "3"].map((i) => wait(i, timeout, "build")) });
+      expect(other).toHaveLength(1);
+    });
+
+    it("counts only the issues that are not timeouts", () => {
+      expect(find("same-step-failing", { runs: [wait("1", timeout), wait("2", timeout), wait("3", "boom")] })).toEqual([]);
+    });
+  });
 
   describe("error lines of the step's output", () => {
     const withOutput = (type: string, output: string, issue: string) =>
@@ -595,17 +617,36 @@ describe("restart overdue", () => {
   });
 
   describe("starts that stand still while a restart waits", () => {
-    const restart = { why: "new_version" as const, since: ago(30 * MIN) };
+    const restart = { why: "new_version" as const, since: ago(60 * MIN) };
     const job = (over: object = {}) => ({ runId: "q1", enqueuedAt: ago(5 * HOUR), kind: "run" as const, ...over });
     const queue = (pending: object[] = [job()], active: object[] = []) => ({ pending, active, concurrency: 1 }) as never;
-    const stall = { restart, queue: queue(), lastStart: ago(60 * MIN) };
+    const stall = { restart, queue: queue(), lastStart: ago(90 * MIN) };
 
     it("is found at the monitor-blind limit, not before", () => {
       const f = find("restart-overdue", stall);
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 30, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
+      expect(f[0]!.evidence.counts).toMatchObject({ waited_minutes: 60, held_jobs: 1, stalled_minutes: 60, free_slots: 1 });
       expect(f[0]!.summary).toContain("1 job could start in 1 free slot but nothing started for 60 minutes");
+      expect(find("restart-overdue", { ...stall, restart: { ...restart, since: ago(59 * MIN) } })).toEqual([]);
       expect(find("restart-overdue", { ...stall, lastStart: ago(59 * MIN) })).toEqual([]);
+    });
+
+    it("a drain that freed a slot 53 minutes in is not a stand-still", () => {
+      const f = find("restart-overdue", { restart: { ...restart, since: ago(53 * MIN) }, queue: queue([job(), job({ runId: "q2" })]), lastStart: ago(90 * MIN) });
+      expect(f).toEqual([]);
+    });
+
+    it.each(["new_version", "data_folder", "settings", "health"] as const)("never counts a stand-still longer than the wait (%s)", (why) => {
+      for (const wait of [60, 90, 150]) {
+        const f = find("restart-overdue", { restart: { why, since: ago(wait * MIN) }, queue: queue(), lastStart: ago(5 * HOUR) });
+        expect(f).toHaveLength(1);
+        const counts = f[0]!.evidence.counts as { stalled_minutes: number; waited_minutes: number };
+        expect(counts.stalled_minutes).toBeLessThanOrEqual(counts.waited_minutes);
+      }
+    });
+
+    it("a wake-up after the restart start still wins", () => {
+      expect(find("restart-overdue", { ...stall, restart: { ...restart, since: ago(90 * MIN) }, wokeAt: ago(10 * MIN) })).toEqual([]);
     });
 
     it("needs ready work, a free slot, a last start, an awake monitor and the limit", () => {
@@ -737,6 +778,72 @@ describe("develop is red", () => {
     expect(second(90, { status: "running", stepStartedAt: ago(51 * MIN) })).toHaveLength(1);
     expect(second(5, { status: "failed", reason: 'step "test_develop" failed' })).toHaveLength(1);
   });
+
+  describe("a red that the story's own first fix still answers (#1831)", () => {
+    const shipped = parseFlow(readFileSync("flows/issue-gitflow.yaml", "utf8"));
+    const fixLine = (n: number, branch = "feature/1-x") => `fix attempt ${n} of 2, on ${branch}`;
+    const named = (tail: string, test = "tests/a.test.ts > one: x") => rec({ id: "red_develop", output: `| The failing tests (from the test log), 1 in all:\n|   - ${test}\ngave up develop\n${tail}\n` });
+    const unnamed = (tail: string) => rec({ id: "red_develop", output: `| No failing test could be named\ngave up develop\n${tail}\n` });
+    const withFix = (minutesAgo: number, red: StepRecord, over: Partial<RunSummary> = {}, vars: Record<string, string> = {}) =>
+      story([visit(false, minutesAgo), red], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: String(minutesAgo), ...vars }, ...over });
+
+    it("is not found while each story's first fix is pending, named, unnamed or mixed", () => {
+      expect(find("develop-red", { runs: [withFix(165, named(fixLine(1))), withFix(20, unnamed(fixLine(1)))] })).toEqual([]);
+      expect(find("develop-red", { runs: [withFix(60, unnamed(fixLine(1))), withFix(30, unnamed(fixLine(1)))] })).toEqual([]);
+      expect(find("develop-red", { runs: [withFix(60, named(fixLine(1))), withFix(30, named(fixLine(1)))] })).toEqual([]);
+    });
+
+    it("counts a story's red after its own fix", () => {
+      const a = story([visit(false, 120), named(fixLine(1)), visit(false, 90), named(fixLine(2))], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "1" } });
+      const b = story([visit(false, 60), named(fixLine(1)), visit(false, 30), named(fixLine(2))], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "2" } });
+      const f = find("develop-red", { runs: [a, b] });
+      expect(f).toHaveLength(1);
+      // the first reds count too: their fixes were tested again, so all four reds are in a row
+      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2 });
+    });
+
+    it("counts a story's first red once its fix was tested again, even when the failures differ (regression)", () => {
+      // both stories first fail on the shared test a; their fixes break other tests, so the shared key is only in the first reds
+      const a = story([visit(false, 120), named(fixLine(1)), visit(false, 90), named(fixLine(2), "tests/b.test.ts > two: x")], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "1" } });
+      const b = story([visit(false, 60), named(fixLine(1)), visit(false, 30), named(fixLine(2), "tests/c.test.ts > three: x")], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "2" } });
+      const f = find("develop-red", { runs: [a, b] });
+      expect(f).toHaveLength(1);
+      expect(f[0]!.evidence.counts).toEqual({ failures_in_a_row: 4, stories: 2 });
+    });
+
+    it("counts a first-fix red of a run that has ended, or that waited past its timeouts", () => {
+      const other = withFix(30, named(fixLine(2)));
+      for (const status of ["failed", "cancelled", "succeeded"] as const) {
+        const ended = withFix(60, named(fixLine(1)), { status });
+        expect(find("develop-red", { runs: [ended, other] })).toHaveLength(status === "cancelled" ? 0 : 1);
+      }
+      // 12 hours: the run may still wait for the merge turn of develop (up to 8 hours), so it is held back
+      expect(find("develop-red", { runs: [withFix(60 * 12, named(fixLine(1))), other] })).toEqual([]);
+      // 23 hours: past every limit of the shipped flow
+      expect(find("develop-red", { runs: [withFix(60 * 23, named(fixLine(1))), other] })).toHaveLength(1);
+      expect(find("develop-red", { runs: [withFix(60, named(fixLine(1)), { flowDef: undefined }), other] })).toHaveLength(1);
+    });
+
+    it("counts a red that stopped, an unfinished red and a red without red_develop", () => {
+      const stopped = named("stopped after 2 fix attempts");
+      expect(find("develop-red", { runs: [withFix(60, stopped), withFix(30, named(fixLine(2)))] })).toHaveLength(1);
+      const unfinished = unnamed("RETEST test again 1 of 2");
+      expect(find("develop-red", { runs: [withFix(60, unfinished), withFix(30, unfinished)] })).toHaveLength(1);
+      expect(find("develop-red", { runs: [withFix(60, named(fixLine(1))), story([visit(false, 30)], { flowDef: shipped, status: "running" })] })).toEqual([]);
+    });
+
+    it("is not found when the story's own pass follows, and one red elsewhere", () => {
+      const passed = story([visit(false, 90), named(fixLine(1)), visit(true, 60)], { flowDef: shipped, status: "running", vars: { github_repo: "acme/app", issue: "1" } });
+      expect(find("develop-red", { runs: [passed, withFix(30, named(fixLine(2)))] })).toEqual([]);
+    });
+
+    it("does not let test-log text forge the marker", () => {
+      const forged = (text: string) => find("develop-red", { runs: [withFix(60, named(text)), withFix(30, named(fixLine(2)))] });
+      expect(forged(`| ${fixLine(1)}`)).toHaveLength(1);
+      expect(forged(`x\u2028${fixLine(1)}`)).toHaveLength(1);
+      expect(forged(`x\u2029${fixLine(1)}`)).toHaveLength(1);
+    });
+  });
 });
 
 describe("slow step", () => {
@@ -866,7 +973,7 @@ describe("slow step", () => {
       const f = find("slow-step", { runs: visits(100, { testRuns: { full: 1 } }), history: usual });
       expect(f).toHaveLength(1);
       expect(f[0]!.fingerprint).toBe("slow-step|acme/app|issue-gitflow|b");
-      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100 });
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 3, visits: 3, usual_slow_percent: 0, usual_minutes: 30, slowest_minutes: 100, slow_by_whole_time: 3 });
     });
   });
 
@@ -890,7 +997,7 @@ describe("slow step", () => {
     it("reports the same visits without the timing figures, as before", () => {
       const f = find("slow-step", { runs: runsOf(window, false), history: buildHistory(runsOf(baseline, false)) });
       expect(f).toHaveLength(1);
-      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14 });
+      expect(f[0]!.evidence.counts).toEqual({ slow_visits: 8, visits: 25, usual_slow_percent: 16, usual_minutes: 2, slowest_minutes: 14, slow_by_whole_time: 8 });
     });
 
     it.each([
@@ -944,13 +1051,55 @@ describe("slow step", () => {
       const f = find("slow-step", { runs: visitsOf(false), history: baseline });
       expect(f).toHaveLength(1);
       expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
-      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40 });
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 5, usual_slow_percent: 40, usual_minutes: 2, slowest_minutes: 40, slow_by_whole_time: 5 });
     });
 
     it("reports visits with model turns much slower than the other agent visits", () => {
       const f = find("slow-step", { runs: visitsOf(true, 5), history: baseline });
       expect(f).toHaveLength(1);
       expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|resolve_conflicts");
+    });
+  });
+
+  describe("an agent step that runs the tests itself (address_reliability, #1880)", () => {
+    // Made-up figures built from the report (5 of 15 slow, usual 0%, usual 2 minutes, slowest 18): the run records were not available.
+    const reliabilityFlow = flowDef([{ id: "implement", type: "claude", prompt: "p" }, { id: "address_reliability", type: "claude", prompt: "p" }]);
+    /** A visit of `min` minutes at the usual 7.5 s per model turn; the rest is tool time. */
+    const usualSpeed = { turns: 12, modelMs: 1.5 * MIN, toolMs: 0.5 * MIN, calls: 11 };
+    const longSpeed = (min: number, full: number) => ({ turns: 24, modelMs: 3 * MIN, toolMs: (min - 3) * MIN, calls: 22 + 2 * full });
+    /** The same minutes with model turns four to eight times slower than usual. */
+    const slowTurns = (min: number) => ({ turns: 12, modelMs: (min - 1) * MIN, toolMs: MIN, calls: 12 });
+    const runOf = (min: number, endedMinAgo: number, extra: Partial<StepRecord> = {}) =>
+      done(2, { flowDef: reliabilityFlow, history: [rec({ id: "address_reliability", type: "claude", durationMs: min * MIN, startedAt: ago((endedMinAgo + min) * MIN), ...extra })] });
+    const baseline = buildHistory(Array.from({ length: 12 }, () => runOf(2, 500, { agentTime: usualSpeed })));
+    const window = (long: (min: number) => Partial<StepRecord>) => [
+      ...Array.from({ length: 10 }, (_, i) => runOf(2, 10 + 10 * i, { agentTime: usualSpeed })),
+      ...[7, 9, 12, 15, 18].map((min, i) => runOf(min, 10 + 10 * i, long(min))),
+    ];
+    const withTests = (min: number) => ({ testRuns: { full: 2 }, agentTime: longSpeed(min, 2) });
+
+    it("does not report visits whose long tool time is their own test runs", () => {
+      expect(find("slow-step", { runs: window(withTests), history: baseline })).toEqual([]);
+    });
+
+    it("reports the same visits without test runs, as the report shows", () => {
+      const f = find("slow-step", { runs: window((min) => ({ agentTime: longSpeed(min, 0) })), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.fingerprint).toBe("slow-step|acme/app|issue-gitflow|address_reliability");
+      expect(f[0]?.evidence.counts).toEqual({ slow_visits: 5, visits: 15, usual_slow_percent: 0, usual_minutes: 2, slowest_minutes: 18 });
+    });
+
+    it("counts the slow visits that were judged on their whole time", () => {
+      const f = find("slow-step", { runs: window(() => ({})), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.evidence.counts).toMatchObject({ slow_visits: 5, visits: 15, slow_by_whole_time: 5 });
+    });
+
+    it("still reports visits with test runs whose model turns are much slower", () => {
+      const f = find("slow-step", { runs: window((min) => ({ testRuns: { full: 1 }, agentTime: slowTurns(min) })), history: baseline });
+      expect(f).toHaveLength(1);
+      expect(f[0]?.evidence.counts).toMatchObject({ slow_visits: 5, visits: 15 });
+      expect(f[0]?.evidence.counts).not.toHaveProperty("slow_by_whole_time");
     });
   });
 
@@ -1132,6 +1281,42 @@ describe("a story that waits too long (long-wait)", () => {
     // held for five hours, then queued for two
     expect(run([job({ enqueuedAt: ago(2 * HOUR) })], [watcher([], {}, [{ issue: 12, title: "t", waiting: ago(7 * HOUR) }])])).toHaveLength(1);
     expect(run([job()], [watcher([holdOf("starting", long)])])[0]!.evidence.counts).toMatchObject({ stories: 1 });
+  });
+
+  it("counts a slot wait only while no job starts (a backlog is not a stop)", () => {
+    const run = (pending: object[], over: Partial<DetectorInput> = {}) => find("long-wait", { queue: queueOf(pending), ...over });
+    const old = job({ enqueuedAt: ago(8 * HOUR + 35 * MIN) });
+    expect(run([old], { storyStart: ago(20 * MIN) })).toEqual([]);
+    // a scheduler start time that is no story start (a refinement run, a chore, a restart) does not clear the wait
+    expect(run([old], { lastStart: ago(20 * MIN) })).toHaveLength(1);
+    const out = run([old], { storyStart: ago(7 * HOUR) });
+    expect(out).toHaveLength(1);
+    expect(out[0]!.evidence.counts).toEqual({ stories: 1, hours: 8 });
+    expect(out[0]!.evidence.lines![0]).toContain("queued");
+    expect(out[0]!.evidence.lines![0]).toMatch(/for 8 hours$/);
+    expect(run([old])).toHaveLength(1);
+    for (const kind of ["queued", "starting"] as const) {
+      expect(go([holdOf(kind, long)], { storyStart: ago(HOUR) })).toEqual([]);
+      expect(go([holdOf(kind, long)], { storyStart: ago(7 * HOUR) })).toHaveLength(1);
+    }
+    expect(go([holdOf("queued", long)], { storyStart: ago(7 * HOUR), wokeAt: ago(HOUR) })).toEqual([]);
+  });
+
+  it("keeps judging the other kinds while jobs start", () => {
+    for (const kind of ["one_at_a_time", "capped"] as const) expect(go([holdOf(kind, long)], { storyStart: ago(MIN) })).toHaveLength(1);
+  });
+
+  it("does not count the time of an ignored wait (real stampHolds and waitStarts chain)", () => {
+    const issue = 12;
+    const first = (kind: "dependency" | "one_at_a_time") => ({ ...holdOf(kind, 0, kind === "dependency" ? { blockers: [{ issue: 3 }] } : {}), seen: ago(8 * HOUR), waiting: ago(8 * HOUR) });
+    const chain = (kind: "dependency" | "one_at_a_time") => {
+      const before = [first(kind)];
+      const next = [{ ...holdOf("one_at_a_time", 0), seen: ago(0), waiting: undefined }];
+      stampHolds(before, next, new Date().toISOString(), waitStarts(before));
+      return go(next, { watchers: [watcher(next, {}, [{ issue, title: "t", waiting: next[0]!.waiting, waitingJudged: kind !== "dependency" }])] });
+    };
+    expect(chain("dependency")).toEqual([]);
+    expect(chain("one_at_a_time")).toHaveLength(1);
   });
 
   it("gives one finding per repository", () => {
@@ -1371,7 +1556,7 @@ describe("repair classes", () => {
 
   it("the ask detectors are exactly the ten of the rule", () => {
     const info = detectorInfo();
-    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "red-fix-blocked", "red-fix-failed", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
+    expect(info.filter((d) => d.repair === "ask").map((d) => d.name).sort()).toEqual(["bot-prs", "branch-red", "ci-main-red","dead-chain", "develop-turn-held", "red-fix-blocked", "red-fix-failed", "red-fix-waiting", "repair-failed", "repeated-tool-denial", "self-update", "skill-source-check", "test-leftovers"]);
     expect(info.find((d) => d.name === "detector-failed")!.repair).toBe("auto");
   });
 
@@ -1403,8 +1588,8 @@ describe("repair classes", () => {
 describe("descriptions", () => {
   it("every detector has a unique name and a description of two sentences, at most 240 characters", () => {
     const info = detectorInfo();
-    expect(info).toHaveLength(41); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed and disk-low
-    expect(new Set(info.map((d) => d.name)).size).toBe(41);
+    expect(info).toHaveLength(43); // with the 8 SLO detectors, monitor-blind, the 2 about the own tests, ci-main-red, bot-prs, branch-red, red-fix-blocked, red-fix-failed, red-fix-waiting and disk-low
+    expect(new Set(info.map((d) => d.name)).size).toBe(43);
     expect(info.find((d) => d.name === "monitor-blind")!.repair).toBe("auto");
     expect(info.map((d) => d.name)).toContain("skill-source-check");
     expect(info.map((d) => d.name)).toContain("detector-failed");

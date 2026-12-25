@@ -3,6 +3,9 @@ import type { User } from "../auth/users.js";
 import type { WatcherConfig } from "../config.js";
 import { canWrite, commentsAfter, ghActsAsApp, ghLogin, isBot, mayWrite, repoPermission, withGhEnv, type Comment } from "../github.js";
 import { createHash } from "node:crypto";
+import type { Campaign } from "../campaigns/model.js";
+import { readCampaign } from "../campaigns/store.js";
+import { canSeeCampaign } from "./api-campaigns.js";
 import { isLocalRepoName, isStoryRepoName, storeFor } from "../stories/store.js";
 import { StoryCommitError } from "../stories/local-store.js";
 import { countQuestions, type NextStep } from "../next-step.js";
@@ -12,7 +15,10 @@ import { labelNames } from "../queue/watcher.js";
 import { CLOSED_MESSAGE, gateRun } from "../run-gate.js";
 import { commentDigest, composeComment, findComment, parseProposal, parseQuestions, visibleText, type ComposeAction, type Proposal, type Question } from "../turn-actions.js";
 import type { TurnAct, TurnItem } from "../your-turn.js";
+import { approvalRefusal, itemStarter, refuseOwnApproval } from "./four-eyes.js";
 import { HttpError, readJson, send, str } from "./http.js";
+import { getRepo } from "../auth/repos.js";
+import { NO_ACCESS, platformRefusal, type Need } from "./platform-access.js";
 import { mayPush } from "./repo-change.js";
 import type { ApiContext, Route } from "./server.js";
 import { MAX_TEXT, RetryPostError, badText, claimRetry, hintOnStory, retryWrites, signerOf, type RetryResult } from "./story-retry.js";
@@ -45,6 +51,8 @@ export interface TurnDetail {
   proposal?: Proposal;
   /** The repository change an owner_action question names (#952). `mine`: this account may run it. */
   change?: { repo: string; branch?: string; commands: string[]; refused?: string; mine: boolean };
+  /** Four-eyes (#1703): why this account may not approve this item (display only; the route refuses too). */
+  approveRefused?: string;
 }
 
 export interface ActRequest {
@@ -62,7 +70,7 @@ const guards = new WeakMap<ApiContext, Guards>();
 const guardsOf = (ctx: ApiContext) => guards.get(ctx) ?? guards.set(ctx, { busy: new Set(), hinted: new Map() }).get(ctx)!;
 
 /** One entry of `GET your-turn/mine`: no repository name, no comment text. */
-export interface MineItem { key: string; kind: NextStep["kind"]; runId?: string; acts: TurnAct[] }
+export interface MineItem { key: string; kind: NextStep["kind"]; runId?: string; campaign?: string; acts: TurnAct[] }
 
 /** A key that hides the repository name (the raw key holds it). Not a secret: every use is authorized. */
 export const opaqueKey = (key: string) => "m-" + createHash("sha256").update(key).digest("hex").slice(0, 24);
@@ -73,11 +81,29 @@ export const opaqueKey = (key: string) => "m-" + createHash("sha256").update(key
  */
 export function mayActOn(ctx: ApiContext, item: Pick<TurnItem, "watcher">, user: Pick<User, "id">, admin: boolean): boolean {
   if (admin) return true;
-  return ownsWatcher(ctx, ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, false);
+  return ownsWatcherRaw(ctx, ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, false);
 }
 
-/** The same rule for a watcher's settings (also for one that does not run now). */
+/**
+ * The refusal sentence of platform access (#1711) for a watcher's repository, or undefined: the GitHub login of a user needs `need`
+ * on it. Admins, and a watcher of a repository that is not a stored GitHub repository, pass.
+ */
+function watcherPlatformRefusal(cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean, need: Need): string | undefined {
+  if (admin || !cfg || cfg.repoId === undefined) return undefined;
+  try {
+    const rec = getRepo(cfg.repoId);
+    return platformRefusal({ id: user.id, role: "user" }, rec ? { rec } : { name: cfg.github_repo }, need);
+  } catch {
+    return NO_ACCESS;
+  }
+}
+
+/** The same rule for a watcher's settings (also for one that does not run now); with platform access on, the GitHub login needs write access. */
 export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean): boolean {
+  return ownsWatcherRaw(ctx, cfg, user, admin) && watcherPlatformRefusal(cfg, user, admin, "write") === undefined;
+}
+
+function ownsWatcherRaw(ctx: ApiContext, cfg: WatcherConfig | undefined, user: Pick<User, "id">, admin: boolean): boolean {
   if (admin) return true;
   if (!cfg || cfg.repoId === undefined || !cfg.ownerId || cfg.ownerId !== user.id) return false;
   if (isLocalRepoName(cfg.github_repo)) return true;
@@ -89,18 +115,43 @@ export function ownsWatcher(ctx: ApiContext, cfg: WatcherConfig | undefined, use
   }
 }
 
-export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, admin: boolean, now: Date) {
+/**
+ * The item of a key the person may act on: 404 for an unknown one or one that is not theirs. Then, with platform access on (#1711),
+ * 403 when their GitHub login may not `need` the repository (details need read; actions and changes need write).
+ */
+export function findItem(ctx: ApiContext, key: string, user: Pick<User, "id">, admin: boolean, now: Date, need: Need = "write") {
   const item = turnFor(ctx, now).all.find((i) => i.key === key || opaqueKey(i.key) === key);
   if (!item || !mayActOn(ctx, item, user, admin)) throw new HttpError(404, "no such item");
+  const refusal = watcherPlatformRefusal(ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher, user, admin, need);
+  if (refusal !== undefined) throw new HttpError(403, refusal);
   return item;
 }
 
 /** The items this person may act on, with opaque keys. */
 export function turnMine(ctx: ApiContext, user: Pick<User, "id">, admin: boolean, now = new Date()): { items: MineItem[] } {
-  const items = turnFor(ctx, now).all
-    .filter((i) => i.acts.length > 0 && !wasActed(ctx, i.key, i.stamp, now) && mayActOn(ctx, i, user, admin))
+  const all = turnFor(ctx, now).all;
+  const items = all
+    .filter((i) => i.acts.length > 0 && !wasActed(ctx, i.key, i.stamp, now) && mayActOn(ctx, i, user, admin) && watcherPlatformRefusal(ctx.watchers.tracked().find((t) => t.watcher.id === i.watcher)?.watcher, user, admin, "write") === undefined)
     .map((i): MineItem => ({ key: opaqueKey(i.key), kind: i.next.kind, ...(i.next.runId ? { runId: i.next.runId } : {}), acts: i.acts }));
+  // A campaign that waits for its owner (#1763): no act here, the answer is POST campaigns/:id/approve.
+  const seen = new Set<string>();
+  for (const i of all) {
+    const id = i.next.kind === "campaign" ? i.key.split("|")[1] : undefined;
+    if (id === undefined || seen.has(id)) continue;
+    const c = readCampaignSafely(id);
+    if (!c || !canSeeCampaign({ id: user.id, role: admin ? "admin" : "user" }, c)) continue;
+    seen.add(id);
+    items.push({ key: opaqueKey(i.key), kind: "campaign", campaign: id, acts: [] });
+  }
   return { items };
+}
+
+function readCampaignSafely(id: string): Campaign | undefined {
+  try {
+    return readCampaign(id);
+  } catch {
+    return undefined;
+  }
 }
 
 function target(item: { next: { repo: string; issue?: number } }) {
@@ -175,10 +226,14 @@ export async function foundryComment(repo: string, issue: number, kind: string, 
 }
 
 /** The questions, plan or split of an item, read from its comment on the issue. */
-export async function turnDetail(ctx: ApiContext, user: Pick<User, "id">, admin: boolean, key: string, now = new Date()): Promise<TurnDetail> {
-  const item = findItem(ctx, key, user, admin, now);
+export async function turnDetail(ctx: ApiContext, user: Pick<User, "id" | "kind">, admin: boolean, key: string, now = new Date()): Promise<TurnDetail> {
+  const item = findItem(ctx, key, user, admin, now, "read");
   if (!item.acts.length) throw new HttpError(409, "there is nothing to show for this item here");
   const base = { stamp: item.stamp, acts: item.acts, kind: item.next.kind };
+  const refused = (on: boolean): { approveRefused?: string } => {
+    const why = on ? approvalRefusal(ctx.config(), user, itemStarter(ctx, item)) : undefined;
+    return why === undefined ? {} : { approveRefused: why };
+  };
   if (item.next.kind === "failed") return { ...base, text: item.next.text };
   const { repo, issue } = target(item);
   const { c } = await asRepo(ctx, item.watcher, () => foundryComment(repo, issue, item.next.kind, item.next.runId));
@@ -189,11 +244,11 @@ export async function turnDetail(ctx: ApiContext, user: Pick<User, "id">, admin:
     const change = isLocalRepoName(repo) ? undefined : proposedChange(c.body);
     const cfg = ctx.watchers.tracked().find((t) => t.watcher.id === item.watcher)?.watcher;
     return {
-      ...base, digest: commentDigest(c), text: visibleText(c.body), questions,
+      ...base, digest: commentDigest(c), text: visibleText(c.body), questions, ...refused(!!change && !!cfg),
       ...(change && cfg ? { change: { repo, ...(change.branch ? { branch: change.branch } : {}), commands: change.lines, ...(change.refused ? { refused: change.refused } : {}), mine: mayPush(cfg, { id: user.id, role: admin ? "admin" : "user" }) } } : {}),
     };
   }
-  return { ...base, digest: commentDigest(c), text: visibleText(c.body), proposal: parseProposal(c.body) };
+  return { ...base, digest: commentDigest(c), text: visibleText(c.body), proposal: parseProposal(c.body), ...refused(item.acts.includes("approve")) };
 }
 
 /** Checks the body of POST your-turn/act. */
@@ -225,9 +280,11 @@ export function readAct(body: Record<string, unknown>): ActRequest {
 }
 
 /** Posts what the user decided as a normal comment on the issue (or removes the failed label); returns nothing: the page reloads. */
-export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name">, admin: boolean, req: ActRequest, now = new Date()): Promise<void> {
+export async function turnAct(ctx: ApiContext, user: Pick<User, "id" | "name" | "kind">, admin: boolean, req: ActRequest, now = new Date()): Promise<void> {
   const item = findItem(ctx, req.key, user, admin, now);
   if (!item.acts.includes(req.action)) throw new HttpError(409, "that is not possible for this item");
+  // Four-eyes (#1703): before anything is read from GitHub or posted.
+  if (req.action === "approve") refuseOwnApproval(ctx.config(), user, itemStarter(ctx, item));
   if (wasActed(ctx, item.key, item.stamp, now)) throw new HttpError(409, "this is done already — it is continuing");
   if (req.stamp !== undefined && req.stamp !== item.stamp) throw new HttpError(409, "this item changed meanwhile — look at it again");
   const name = signerOf(user.name);

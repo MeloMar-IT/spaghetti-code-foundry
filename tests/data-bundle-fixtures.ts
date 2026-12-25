@@ -18,6 +18,8 @@ export const FIXTURE_DIR = resolve(import.meta.dirname, "fixtures/bundles");
 /** As in scripts/make-bundle-fixture.ts: it protects made-up data only. */
 export const FIXTURE_PASSPHRASE = "fixture bundle passphrase";
 const OLD_HOME = "/Users/example";
+/** Records of an unfinished change: the import completes or undoes the change and keeps no file (#1663, #1818). */
+const SETTLED = new Set(["sonar-hold.pending.json", "repo-signing.pending.json"]);
 
 export const fixtureNames = (): string[] => readdirSync(FIXTURE_DIR).filter((n) => /\.tar(\.enc)?$/.test(n)).sort();
 
@@ -48,13 +50,14 @@ export async function checkFixtureImport(name: string, version: string): Promise
     // everything arrives; a file this Foundry no longer knows would be listed here
     expect(plan.leftOut.filter((l) => !/^(hooks|tested-v2)\//.test(l.path))).toEqual([]);
     const left = new Set(plan.leftOut.map((l) => l.path));
-    const missing = manifest.files.map((f) => f.path).filter((p) => !left.has(p) && !existsSync(join(home, p)));
-    expect(missing).toEqual([]);
+    const gone = manifest.files.map((f) => f.path).filter((p) => !left.has(p) && !existsSync(join(home, p)));
+    // only a settled record may be gone; any other file that is missing is a failure
+    expect(gone.filter((p) => !SETTLED.has(p))).toEqual([]);
     expect(plan.added.files).toBe(manifest.files.length - left.size);
     expect(isImportPaused(home)).toBe(true);
 
     for (const [path, bytes] of files) {
-      if (left.has(path)) continue;
+      if (left.has(path) || (SETTLED.has(path) && !existsSync(join(home, path)))) continue;
       const item = matchItem(path, "file")!;
       const now = readFileSync(join(home, path));
       // only the files that name paths or have an older schema change

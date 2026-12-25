@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
-import { SEQ_WORK_LIMIT, setYamlKey } from "../src/config-edit.js";
+import { SEQ_WORK_LIMIT, appendYamlListItem, setYamlKey } from "../src/config-edit.js";
 import { configVersion, editConfigText, parseConfigText, resetConfigText, saveConfig, storedConfigTree, storedKeysText, type Config } from "../src/config.js";
 
 describe("keys of the file without an effective change", () => {
@@ -35,6 +35,32 @@ const edit = (text: string, change: (c: Record<string, any>) => void) => {
   change(c);
   return editConfigText(text, c).text;
 };
+
+describe("appendYamlListItem", () => {
+  it("adds to an existing list and keeps comments and the options of other entries", () => {
+    const text = "# my settings\nconcurrency: 2 # two\nplugins:\n  # the first one\n  - module: /a.mjs\n    options: { k: 1 }\n";
+    const out = appendYamlListItem(text, ["plugins"], { module: "/b.mjs" });
+    expect(out).toContain("# my settings");
+    expect(out).toContain("# two");
+    expect(out).toContain("# the first one");
+    expect(parse(out)).toEqual({ concurrency: 2, plugins: [{ module: "/a.mjs", options: { k: 1 } }, { module: "/b.mjs" }] });
+  });
+  it("makes the list when the key is missing or empty", () => {
+    expect(parse(appendYamlListItem("", ["plugins"], { module: "/a.mjs" }))).toEqual({ plugins: [{ module: "/a.mjs" }] });
+    expect(parse(appendYamlListItem("concurrency: 2\nplugins:\n", ["plugins"], { module: "/a.mjs" }))).toEqual({ concurrency: 2, plugins: [{ module: "/a.mjs" }] });
+  });
+  it("throws for a key that is not a list and for broken YAML, without quoting the file", () => {
+    expect(() => appendYamlListItem("plugins: 5\n", ["plugins"], { module: "/a" })).toThrow("config.yaml: plugins is not a list");
+    let message = "";
+    try {
+      appendYamlListItem("secret: SECRET-VALUE\nplugins: [\n", ["plugins"], { module: "/a" });
+    } catch (e) {
+      message = (e as Error).message;
+    }
+    expect(message).toMatch(/cannot be read/);
+    expect(message).not.toContain("SECRET-VALUE");
+  });
+});
 
 describe("editConfigText", () => {
   it("changes one key and nothing else", () => {

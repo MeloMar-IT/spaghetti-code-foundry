@@ -8,11 +8,11 @@ import type { BotPrsState } from "./bot-prs.js";
 import { githubKey, validGithubName } from "./auth/repo-url.js";
 import { redactText } from "./credentials/redact.js";
 import { safeSentence } from "./failure.js";
-import { gh, type RestIssue } from "./github.js";
+import type { RestIssue } from "./github.js";
 import { scrub } from "./help/guard.js";
 import { ciStoryClosed, ciStoryMade, recordRepair } from "./monitor/repair-log.js";
 import { inOrder } from "./queue/release-trigger.js";
-import type { StoryStore } from "./stories/store.js";
+import { storeFor, type StoryStore } from "./stories/store.js";
 
 export const CI_READ_EVERY_MS = 15 * 60_000;
 export const TAIL_LINES = 40;
@@ -369,17 +369,18 @@ export function ciView(file: string, key: string): CiView {
 // ---- the check
 
 export function ghCiReader(): CiReader {
-  const call = async (repo: string, path: string, ms: number) => {
+  const store = (repo: string) => {
     if (!validGithubName(repo)) throw new Error("not a GitHub repository name");
-    return gh(["api", `repos/${repo}/actions/${path}`], undefined, ms);
+    return storeFor(repo);
   };
   return {
     runs: async (repo, branch) => {
+      const s = store(repo);
       if (!validBranchName(branch)) throw new Error("not a usable branch name");
-      return JSON.parse(await call(repo, `runs?branch=${encodeURIComponent(branch)}&status=completed&per_page=30`, 20_000)) as unknown;
+      return JSON.parse(await s.ciRuns(branch, 20_000)) as unknown;
     },
-    jobs: async (repo, runId) => JSON.parse(await call(repo, `runs/${Number(runId)}/jobs?filter=latest`, 20_000)) as unknown,
-    log: (repo, jobId) => call(repo, `jobs/${Number(jobId)}/logs`, 30_000),
+    jobs: async (repo, runId) => JSON.parse(await store(repo).ciJobs(Number(runId), 20_000)) as unknown,
+    log: async (repo, jobId) => store(repo).ciJobLog(Number(jobId), 30_000),
   };
 }
 

@@ -105,6 +105,8 @@ export interface ShallowCloneOptions {
   gitBin?: string;
   /** Extra git settings for the clone, as `-c key=value`. */
   gitConfig?: [string, string][];
+  /** How many commits to fetch (default 1). */
+  depth?: number;
 }
 
 export type ShallowCloneResult = { ok: true } | { ok: false; reason: "no-branch" | "no-source" | "checkout-failed"; detail: string };
@@ -142,7 +144,7 @@ export async function shallowClone(o: ShallowCloneOptions): Promise<ShallowClone
     const settings = (o.gitConfig ?? []).flatMap(([k, v]) => ["-c", `${k}=${v}`]);
     const clone = await runGit(
       bin,
-      [...SAFE_OPTIONS, ...authArgs, ...settings, "clone", "--quiet", "--no-tags", "--single-branch", "--depth", "1", "--template=", ...extra, ...(o.branch !== undefined ? [`--branch=${o.branch}`] : []), "--", address, o.dir],
+      [...SAFE_OPTIONS, ...authArgs, ...settings, "clone", "--quiet", "--no-tags", "--single-branch", "--depth", String(o.depth ?? 1), "--template=", ...extra, ...(o.branch !== undefined ? [`--branch=${o.branch}`] : []), "--", address, o.dir],
       env,
       dirname(o.dir),
       o.signal,

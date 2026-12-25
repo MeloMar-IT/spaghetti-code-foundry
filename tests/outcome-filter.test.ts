@@ -131,7 +131,9 @@ describe("narrowBriefs", () => {
 describe("outcomeDefinitionsFor", () => {
   it("leaves out cost and returning users for a user", () => {
     const ids = outcomeDefinitionsFor(false).map((d) => d.id);
-    expect(ids).toHaveLength(8);
+    expect(ids).toHaveLength(10);
+    expect(ids).toContain("rounds_after_first");
+    expect(ids).toContain("finished_without_person");
     expect(ids).not.toContain("cost_per_successful_run");
     expect(ids).not.toContain("returning_users");
     expect(outcomeDefinitionsFor(true).map((d) => d.id)).toEqual([...OUTCOME_IDS]);
@@ -234,11 +236,11 @@ describe("outcomesFor", () => {
     const deps = { cache, load: async (x: RunBrief) => runOf(x) };
     const admin = await outcomesFor({ ...input, admin: true }, deps);
     expect(admin.values).toEqual({ models: ["claude:anthropic:opus"], policies: ["baseline@1"] });
-    expect(admin.measures).toHaveLength(10);
+    expect(admin.measures).toHaveLength(12);
     const user = await outcomesFor({ ...input, admin: false }, deps);
     expect(user.values).toEqual({});
     expect(user.measures.map((m) => m.id)).toEqual(user.definitions.map((d) => d.id));
-    expect(user.measures).toHaveLength(8);
+    expect(user.measures).toHaveLength(10);
     expect(JSON.stringify(user)).not.toContain("costUsd");
   });
 });

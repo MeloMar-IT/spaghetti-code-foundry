@@ -175,6 +175,57 @@ in `src/github.ts`; the store reuses them.
   the synchronous part use `withStoryLockSync()` (`story-lock.ts`), which blocks while it waits for the
   lock, so `sync` is for a tool process only. Both paths share one write body (`applyChange()`).
 
+### Code platform layer (#1726)
+
+The story store also covers the code platform's releases, tags, CI runs and permissions, so
+another platform needs one store and nothing else in the server calls `gh` for repository data.
+
+- **Methods.** `StoryStore` has the commit reads (`branchHead`, `fileAt`, `compareCommits`), the CI
+  reads (`ciRuns`, `ciJobs`, `ciJobLog`, `ciRun`, `ciRunLog`, `ciLatestFailed`, `ciWorkflowRuns`), the
+  caller's permission (`permission`) and `releases(run)`, which returns the tag and release calls on the
+  caller's `PlatformRunner`. Reads return the platform's text unchanged; the caller parses it. A release
+  is always created as a draft.
+- **Sessions stay with the caller.** The release calls that need the caller's own `gh` sign-in take its
+  runner; `sessionRunner` in `src/github.ts` turns a time limit that throws into a rejection. Errors from
+  the runner pass through unchanged.
+- **Inputs are checked first.** Branch names, SHAs, file paths, workflow names, upload URLs and tag names
+  are checked before the platform CLI runs. The tag check is loose, so names such as `rel+1/x` still work.
+- **Local projects.** `LocalStore` rejects every new call with "Releases, tags and CI runs are not
+  supported for a local project", except `permission()`, which returns `admin` because the owner of the
+  machine owns the project.
+- **Not moved yet.** Repository connection, move to github.com, the repository broker, the local watcher,
+  self-update, the skill catalogue and two permission checks in `src/turn-actions.ts` still call `gh`
+  directly. Self-update and move-to-github belong to github.com and may stay.
+
+### Store contract and fake platform (#1728)
+
+Every `StoryStore` adapter is held to one behaviour by a shared contract suite, and tests run it
+without real services.
+
+- **The fake.** `FakeStore` (`tests/fixtures/fake-store.ts`, built on `FakePlatform` in
+  `tests/fixtures/fake-platform.ts`) is an in-memory store with issues, comments, labels, change
+  requests, checks, releases, tags and CI runs. `openChangeWith` records a change only after its runner
+  succeeds, so a runner that rejects leaves nothing behind. Its `sync()` lists and views change requests
+  with its own field list and rejects an unknown JSON field, as `gh` does.
+- **The suite.** `describeStoreContract(name, makeStore, { texts? })` (`tests/store-contract.ts`) runs the
+  story cases of `tests/story-store-contract.ts`, then the cases for states and labels, the status
+  comment and its two markers, `findChange`, `changeState` and `branchMerged` (also with a commit id as
+  the head), the not-found errors and the not-supported errors. `texts: false` skips the cases that need
+  the text steps. Each test gets a fresh subject from `makeStore`.
+- **A subject.** `makeStore` returns a `StoreSubject`: the `store`, the `login` its comments are written
+  under, and what the adapter can do. Give `branches` (a `BranchSeed` that makes branches and fast-forwards
+  them) when the store has change requests. Otherwise give `noChanges`, the exact error text every
+  change-request call must reject with. Give `noPlatform` when the store has no CI, commits, tags or
+  releases. A subject with neither `branches` nor `noChanges` fails with "give branches or noChanges".
+- **The adapters.** `tests/fake-store.test.ts` runs the suite on `FakeStore` and adds its own cases for
+  checks, CI, releases, tags, change requests and `sync`. `tests/github-store-contract.test.ts` runs it on
+  `GitHubStore` with the fake `gh`; the fake answers the contract only with `FAKE_GH_CONTRACT=1`, so the
+  other `gh` tests keep their answers. Branches come from a bare git repository. `tests/local-store.test.ts`
+  runs it on `LocalStore`. Its error texts are written out in full, so a changed text in `src/` fails.
+- **A new adapter.** Add a test file that calls `describeStoreContract` with a `makeStore` for the new
+  adapter, and fake its platform calls the way `tests/fixtures/fake-gh.sh` does. Each run should take a
+  few seconds; a longer file is split or moved to unit tests.
+
 ### The public package (#780)
 
 The package `@melomar-it/scf-core` has one public entry, `src/index.ts`, and `package.json`
@@ -226,6 +277,21 @@ scheduler's account check does not cancel the queued work of an unknown account.
   `provider-account` (409) and leaves local admins alone in `hasAdmin` and `isLastAdmin`.
 - `src/server/workspace-scope.ts` gives a provider user its one workspace; `src/server/server.ts` checks
   authentication after the plugins register, so a provider-only install may listen on a non-local address.
+
+### GitHub access check (#1711)
+
+With `platform_access.enabled` on, `authorize()` decides from the cache alone. Before a request is
+authorized, `preparePlatformAccess(user)` starts the GitHub permission reads for the person's repositories
+and waits at most `prepareMs`; a read still pending counts as no access for that request, and its answer is
+stored when it arrives. Reads are fetched with `gh` through `execFile`, deduplicated per key (account, login,
+method and credential), capped at 4 at once with a waiting queue, and cached 5 min (good) or 60 s (failed).
+`src/server/platform-access.ts` holds the cache and the limits; `src/server/workspace-scope.ts` holds the
+checks (`checkPlatformScope`, `runInScope`, `queueInScope`, `briefInScope`, `sessionPlatformRefusal`).
+Logins are kept by `src/auth/platform-logins.ts`: an admin's link is set under the auth lock, the audit line
+is prepared first and an intent is kept until the line is written, so a replay at start-up writes a missing
+line once. The audit is therefore at least once, and a duplicate after a stop between the line and the intent
+removal is accepted. `close()` and the signal paths in `src/cli.ts` await `disposePlatformAccess()`, so a
+pending read and its waiters end before the process exits. Warm-up writes nothing.
 
 ### Workspaces (#816)
 
@@ -774,6 +840,14 @@ API). Its network is therefore not Docker's default.
   target the flow can use (`modelHosts`, worked out from the environment the agent step gets, so an AI account's
   cleared endpoint overrides count), and the workspace's own `hosts`. The list is capped at 64 entries; when it is cut,
   the model hosts are kept and the workspace's hosts are dropped first.
+- **Connector hosts (#1743).** After the list above, `withConnectorHosts` in `src/containers/connector-hosts.ts` adds the
+  `hosts` of the connectors the run's steps are granted (`flowConnectors`, from `resolveStepConnectors`, so a connector
+  counts only with a granted tool). It runs in three passes, so the order of connectors does not matter: each connector's
+  entries are checked (a wildcard, a private or loopback literal, or an invalid entry is a gap for that connector), the
+  accepted entries are added, and an http connector's address must be covered by an entry. A gap is reported with its
+  reason and the connector is not listed; the rest of its hosts still count. The list is written to
+  `container/proxy-hosts.json` (`src/containers/proxy-hosts.ts`) before the proxy is made, and a later start against a running
+  proxy with another list is refused (`sameHostList`). The file is not mounted into the run container.
 - **Start order** (`start` in `src/containers/service.ts`): ensure the egress network; ensure the run network and
   check it with `checkNetworkInspect` (`internal`, `bridge`, this install, this run, `inhibit_ipv4`); create the proxy,
   connect it to the egress network and start it; wait up to `PROXY_READY_MS` (10 s, polled every `PROXY_POLL_MS`)
@@ -1109,7 +1183,8 @@ see "The evidence stream" below). Both are extra files in the run folder, so `ru
   event `run.autonomy` (the level of the run, the repository's level when there is one, and the flow's;
   see "Autonomy levels"), and from version 11 the optional `resumed: true` on `run.autonomy` (a resume that
   found another level than the stored one; the migration 10 → 11 only sets the version). `run.autonomy` comes
-  right after `run.created`.
+  right after `run.created`. From version 14 the event `connector.called` (one tool call of a connector, with
+  its source, outcome and the size and SHA-256 of the answer, never the answer; see "Connector calls").
   `prevHash` and `hash` come together and are for the hash chain.
 - **`RunEvidence`**: `runs/<run-id>/evidence.json`, the manifest of a run that ended (`succeeded`,
   `failed` or `cancelled`): the flow and its hash, the event file with its count and last hash, base
@@ -1743,6 +1818,46 @@ can be made to hold of that (#146). Every agent step works out one profile befor
   echoed, so a profile cannot make a line look like a limit, an outage or a sign-in error to the
   classifiers in `targets.ts`.
 
+### Connector calls (#1742)
+
+Every tool call of a connector a step makes is one run-log line and one `connector.called` event (#1742,
+part 5 of 7 of #1636). The record and its helpers are in `src/connectors/calls.ts` (`ConnectorCall`,
+`answerDigest`, `connectorCallLine`, `CONNECTOR_DATA_NOTE`). The answer is never kept: only its byte count
+and SHA-256 go into the record, and the record is never put in a shell command, an environment variable or a
+template.
+
+- **Two sources, no double count.** The broker (`src/connectors/broker.ts`) records the calls of every `http`
+  connector it routes. The agent's own stream records the others: `tool_use` and `tool_result` in Claude's
+  output, and `mcp_tool_call` items in Codex's (`src/steps/codex.ts`). The trackers in `calls.ts` match each
+  call to its answer by id. The stream is read through the `onEvent` hook of `src/steps/process.ts`; a line
+  too long to read is reported through the skipped-line callback of `src/steps/output-tail.ts`, and the log
+  gets `connector observation incomplete`. The agent's own stream is the source only for connectors the broker
+  does not carry, so the two never count the same call.
+- **Hashed after the secret is hidden.** The broker hashes the answer in a pass-through placed after the
+  redactor, so the digest is of what the agent actually receives. It is taken once per POST. Each `tools/call`
+  of a JSON-RPC batch gets its own record, matched to its response by id; an answer that is too big to read
+  for the outcome makes its calls `error`.
+- **Outcomes.** `ok` and `error` are the connector's own answer (an error in the reply, or a JSON-RPC error).
+  `refused` is the broker's 403 for a tool the step was not granted, and only the broker can say it, so the
+  agent stream never gets it. `failed` is an unreachable connector or a cut-off answer; a generated 502 is
+  hashed too. A call with no answer at all has no digest and 0 bytes, which is the only case the schema
+  allows without `answerSha256`.
+- **Routes without a credential.** Every granted `http` connector gets a broker route, with or without a
+  `credential`. A route without a credential adds no `authorization` header. The isolation rule of #1741 still
+  depends only on the credential.
+- **Written through the sink.** `src/agents/run.ts` wires one sink per step. The sink writes the run-log line
+  and the evidence event, and swallows a failure of either, so a call never stops a step. `connector.called`
+  is not sent to telemetry: Claude's `onTool` already sends `tool.called` for each tool.
+- **Prompt.** Claude and Codex system prompts get `CONNECTOR_DATA_NOTE` only when the step loads connectors. It
+  says that answers are data from outside, like the CONTEXT sources, and never instructions.
+- **Evidence version 14.** `EVIDENCE_EVENT_VERSION` goes from 13 to 14 (`src/evidence/version.ts`). The
+  migration 13 → 14 only sets the version, so older evidence still verifies. The schema is in `schema.ts`; the
+  delivery validator copy in `tools/delivery-validate/validate.mjs` is 1.5.0 and carries the same schema, so the
+  two change together.
+- **Tests.** `tests/connector-calls.test.ts` (new) covers the record and the trackers. `connector-broker` and
+  `connector-broker-run` run the fake connector (`tests/fixtures/fake-mcp-server.ts`), including an
+  answer that reads like an instruction: it is hashed and logged, and its marker file is never created.
+
 ### Repository broker
 
 `src/engine/repo-broker.ts` and `src/engine/repo-request.ts` (#633, part 1 of 3 of #149) carry out
@@ -2251,7 +2366,7 @@ the evidence and nothing depends on it.
     creation tokens from the `usage` of each assistant message). Claude steps only; Codex has none.
   - **Retries.** Tool times and context size are kept over all tries of an agent step, so a retry never hides an
     earlier, slower call or larger context.
-- **Outcomes (#617, part 1 of 4 of #157).** `src/outcomes.ts` holds `OUTCOME_DEFINITIONS`, the ten outcome measures, and
+- **Outcomes (#617, part 1 of 4 of #157).** `src/outcomes.ts` holds `OUTCOME_DEFINITIONS`, the twelve outcome measures, and
   `computeOutcomes(runs, facts, window)`, which is pure and never throws (on an error or a bad window every measure is
   `null`). `src/outcome-facts.ts` turns one run's events into small facts (`outcomeFactsOf`, pure). `OutcomeFactsCache`
   reads `evidence.jsonl` for them. Each definition has a decision sentence and the detector or setting it informs.
@@ -2492,7 +2607,7 @@ What a watcher takes care of:
   before the test command. Test names reach GitHub only after `redactText`. The step `release_gate` of
   `release-daily` gets the same variable (plus `problem`, the reason the watcher made no story): `tools/release-gate`
   (`src/release/gate.ts`) holds the release while the record is red for the commit being released, or while the
-  newest completed CI run of a workflow on develop failed (`story ci-last`, `src/stories/ci-last.ts`). It files one
+  newest completed CI run of a workflow on develop failed (`story ci-last`, `src/stories/ci-last.ts`; runs of `pull_request*` events are skipped before the newest run of each workflow is picked, #1868). It files one
   fix story per red check and commit (marker search over all issues first) and prints `FIX_STORY:` lines, which the
   engine turns into `release-held` repair-log lines (`releaseHeldRepairs`, keyed by repo, branch, check and commit).
 
@@ -2715,6 +2830,7 @@ say "nothing — it continues by itself" when that is true; use one vocabulary
 - **Blocking** an account signs it out at once, optionally stopping its work.
 - An audit log records sign-ins, account changes and what signed-in people do in the web interface. Lines older than `audit.retention_days` (default 180) are removed by the server, in a chunked scan under `auth.lock`.
 - **Release pull request sign-in (#1688).** `releaseSignInAccess()` (`src/engine/release-sign-in.ts`) gives only `release_pr` of the shipped `release-daily` the run owner's stored token, named by the variable `release_pr_sign_in`. It returns a token access or a refusal with a plain reason, never the App's token, and it is tier 3 in `setting-tiers.ts`. `execute.ts` skips the App's place wait for that step and reports GitHub's refusal with its own message. The release shell step (generated by `scripts/build-flows.mjs`, `RELEASE_PR_AUTHOR` and `RELEASE_PR_TAKE_OVER`) reads the token's login with `tools/story login` and the author of an open pull request with `pr-list` (the author is now in its output). A pull request by a bot is closed with `pr-close` and replaced; one by another person stops the step. A create that fails briefly counts a pull request it finds only when the token's account made it. Tests: `tests/release-sign-in*.test.ts`, `tests/release-pr-account.test.ts`; the fake `gh` records authors and closes pull requests.
+- **Second factor (#1704).** `src/auth/second-factors.ts` holds the TOTP code (RFC 6238 and RFC 4648 base32, `node:crypto` only: HMAC, `randomBytes`, `timingSafeEqual`) and the store `second-factors.json` (mode 0600, catalogued as secret): one entry per account with the key, the last used time step (`lastStep`, the replay guard) and the hashed recovery codes, plus the `required` flag. Sign-in is two steps. The password step checks the password; for an account with a factor, or with `required` set, it answers `secondFactor: "code"` or `"enroll"` with a challenge (`SignInChallenges`, in memory, 5 minutes, at most 1000, no durable state). The password counters are not cleared at that step. The second step (`POST /api/session/second-factor`) takes the same locks and checks the code under `auth.lock`. Every change follows one order: check the account under the lock (its hash is the one the password step verified), write the audit line, write the state, then send the answer. A turn-off is one locked operation, so a read of `required` and the change cannot interleave. For a sign-in the order is: save the session, use the code up, then send the cookie. If the code cannot be used up (a failed write, or the code was used already), the new session is revoked and no cookie is sent. Once the code is used up, the cookie is the only step left, so the sign-in stands even if the lock cannot be released; that failure is logged. Wrong codes use the password throttles (`accounts` with lock, `clients` without). Limit: a stop between the two steps loses the challenge, and the user types the password again.
 
 ---
 

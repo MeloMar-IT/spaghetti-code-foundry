@@ -146,6 +146,32 @@ export function storyItems(stories, chains, repo) {
   });
 }
 
+/** Story numbers asked for per call of the environments route (its limit). */
+export const ENV_BATCH = 50;
+
+/** The distinct issue numbers of the stories, in order, in chunks of `size`. */
+export function issueBatches(stories, size = ENV_BATCH) {
+  const seen = new Set();
+  for (const s of Array.isArray(stories) ? stories : []) if (Number.isInteger(s?.issue) && s.issue > 0) seen.add(s.issue);
+  const all = [...seen];
+  const out = [];
+  for (let i = 0; i < all.length; i += size) out.push(all.slice(i, i + size));
+  return out;
+}
+
+/** The muted line under a story from one `stories` entry of the environments answer; null when there is nothing to say. */
+export function deployedLine(entry) {
+  if (!entry || typeof entry.commit !== "string" || !Array.isArray(entry.environments)) return null;
+  const names = (v) => entry.environments.filter((e) => e?.deployed === v).map((e) => e.name);
+  const yes = names(true);
+  const no = names(false);
+  const unknown = names(null);
+  const tail = unknown.length ? `unknown for ${unknown.join(", ")}` : "";
+  if (yes.length) return `Deployed to ${yes.join(", ")}${tail ? `; ${tail}` : ""}`;
+  if (no.length) return `Not deployed yet${tail ? `; ${tail}` : ""}`;
+  return tail ? `Deployed to: ${tail}` : null;
+}
+
 /** Sentences about cycles and about stories outside the epic. */
 export function chainNotes(chains) {
   const out = [];

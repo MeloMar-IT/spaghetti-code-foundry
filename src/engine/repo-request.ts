@@ -10,8 +10,14 @@ import type { ToolKind } from "../tool-profile/schema.js";
 export const REPO_OPERATIONS = ["clone", "fetch", "branch", "commit", "push", "pull-request", "status"] as const;
 export type RepoOperation = (typeof REPO_OPERATIONS)[number];
 
+/** `merge` (#1876): carried out only through a plugin code platform, for a shell step's channel. It is not in `REPO_OPERATIONS`: `repo_ops` of agent steps never names it. */
+export const MERGE_OPERATION = "merge" as const;
+/** Every operation the broker knows. */
+export const BROKER_OPERATIONS = [...REPO_OPERATIONS, MERGE_OPERATION] as const;
+export type BrokerOperation = (typeof BROKER_OPERATIONS)[number];
+
 /** What evidence can name: the operations, and "unknown" for a request that names none of them. */
-export const REPO_EVIDENCE_OPERATIONS = [...REPO_OPERATIONS, "unknown"] as const;
+export const REPO_EVIDENCE_OPERATIONS = [...BROKER_OPERATIONS, "unknown"] as const;
 export type RepoEvidenceOperation = (typeof REPO_EVIDENCE_OPERATIONS)[number];
 
 /** Operations that touch no network, so never get a credential. */
@@ -34,6 +40,8 @@ export function validBranchName(name: string): boolean {
 
 const branch = z.string().refine(validBranchName, "must be a valid branch name");
 const text = z.string().refine((s) => s.length >= 1 && s.length <= 5000 && !s.includes("\0"), "must be 1 to 5000 characters without NUL");
+/** The text of a pull request; a request with no text leaves `body` out. */
+const bodyText = z.string().refine((s) => s.length >= 1 && s.length <= 60000 && !s.includes("\0"), "must be 1 to 60000 characters without NUL");
 const title = z.string().refine((s) => s.length >= 1 && s.length <= 256 && !/[\u0000-\u001f\u007f-\u009f]/.test(s), "must be 1 to 256 characters on one line");
 
 // Mirrors RepositorySchema in evidence/identity.ts; not imported, because identity → flow/schema → this file would be a cycle.
@@ -45,7 +53,8 @@ export const RepoRequestSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("branch"), name: branch, from: branch.optional(), repository: repository.optional() }).strict(),
   z.object({ op: z.literal("commit"), message: text, repository: repository.optional() }).strict(),
   z.object({ op: z.literal("push"), branch, repository: repository.optional() }).strict(),
-  z.object({ op: z.literal("pull-request"), head: branch, base: branch, title, body: text.optional(), draft: z.boolean().optional(), repository: repository.optional() }).strict(),
+  z.object({ op: z.literal("pull-request"), head: branch, base: branch, title, body: bodyText.optional(), draft: z.boolean().optional(), repository: repository.optional() }).strict(),
+  z.object({ op: z.literal("merge"), head: branch, repository: repository.optional() }).strict(),
   z.object({ op: z.literal("status"), repository: repository.optional() }).strict(),
 ]);
 export type RepoRequest = z.infer<typeof RepoRequestSchema>;
@@ -57,7 +66,8 @@ export function otherRepository(req: RepoRequest, target: string): string | unde
 }
 
 /** The tool of the profile an operation is: `git.<op>`, or `github.pull-request.write` for a pull request. */
-export function repoToolOf(op: RepoOperation): { kind: Extract<ToolKind, "git" | "github">; operation: string } {
+export function repoToolOf(op: BrokerOperation): { kind: Extract<ToolKind, "git" | "github">; operation: string } {
+  if (op === "merge") return { kind: "github", operation: "pull-request.merge" };
   return op === "pull-request" ? { kind: "github", operation: "pull-request.write" } : { kind: "git", operation: op };
 }
 

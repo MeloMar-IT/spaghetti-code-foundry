@@ -63,6 +63,8 @@ export interface ProcessOptions {
   /** Called with each complete stdout line. A line longer than `maxLine` (default MAX_LINE) is skipped. */
   onLine?: (line: string) => void;
   maxLine?: number;
+  /** Called once for each stdout line that was skipped for being longer than `maxLine`. */
+  onSkippedLine?: () => void;
   /** The most characters of each stream kept in the result: its tail. Unset: all of it. */
   keep?: { stdout?: number; stderr?: number };
   /** Called with each redacted piece of output as it arrives. */
@@ -455,7 +457,7 @@ function startProcess(cmd: string, args: string[], opts: ProcessOptions, machine
 
     const [stdout, stderr] = [new TailText(opts.keep?.stdout ?? Infinity), new TailText(opts.keep?.stderr ?? Infinity)];
     const logPace = pacedWriter(log, [child.stdout, child.stderr]);
-    const lines = opts.onLine ? new LineSplitter((l) => void (l.trim() && opts.onLine!(l)), opts.maxLine ?? MAX_LINE) : undefined;
+    const lines = opts.onLine ? new LineSplitter((l) => void (l.trim() && opts.onLine!(l)), opts.maxLine ?? MAX_LINE, undefined, opts.onSkippedLine) : undefined;
     let timedOut = false;
     let aborted = false;
     // the raw bytes of each stream that are in the log (#1467), and the splitters that cut each stream into characters

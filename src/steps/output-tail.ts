@@ -74,6 +74,8 @@ export class LineSplitter {
     private readonly onLine: (line: string) => void,
     private readonly max = Infinity,
     private readonly overlap?: number,
+    /** Called once for each line that is skipped because it is longer than `max` (only without `overlap`). */
+    private readonly onSkip?: () => void,
   ) {}
 
   /** Characters held now (for tests). */
@@ -106,6 +108,11 @@ export class LineSplitter {
       this.pieces = [];
       this.size = 0;
       this.skipping = true;
+      try {
+        this.onSkip?.();
+      } catch {
+        // a failing callback does not stop the stream
+      }
       return;
     }
     const all = this.pieces.join("");

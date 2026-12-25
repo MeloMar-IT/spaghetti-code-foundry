@@ -7,7 +7,7 @@ import { createUser } from "../src/auth/users.js";
 import { ConfigSchema } from "../src/config.js";
 import { evaluationLimits, OUTBOUND_REFUSED, READ_DENY_REFUSED, setEvaluationLimits } from "../src/engine/eval-limits.js";
 import { toolDependencyDirs } from "../src/engine/guards.js";
-import { DELIVERY_KEYS_DIR, installDir, ownDir, RUN_DELIVERY_DIR, readPlainFile, resetSandboxCache, SANDBOX_FOLDER_FAILED, SANDBOX_REFUSED, sandboxedRun, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, wrapsStep, type SandboxPaths } from "../src/engine/os-sandbox.js";
+import { DELIVERY_KEYS_DIR, installDir, ownDir, RUN_DELIVERY_DIR, RUN_PROVENANCE_DIR, readPlainFile, resetSandboxCache, SANDBOX_FOLDER_FAILED, SANDBOX_REFUSED, sandboxedRun, sandboxHomeEnv, sandboxProfile, stepSandboxPaths, wrapsStep, type SandboxPaths } from "../src/engine/os-sandbox.js";
 import { spawnTarget } from "../src/steps/process.js";
 import { TEST_PASSWORD } from "./helpers/session.js";
 
@@ -41,6 +41,39 @@ const readable = (text: string, path: string): boolean => {
   }
   return ok;
 };
+
+describe("the request folders of the shell channels (#1876)", () => {
+  const all = "/Users/mac/.data/runs/r1/platform-requests";
+  const own = `${all}/0123456789abcdef`;
+  const sibling = `${all}/fedcba9876543210/0000000000000001.req.json`;
+
+  it("denies reading and writing every request folder, and allows the step's own, which it cannot move", () => {
+    const text = sandboxProfile({ ...base, platformRequests: { all, own } }, same);
+    expect(readable(text, sibling)).toBe(false);
+    expect(readable(text, `${own}/0000000000000001.res.json`)).toBe(true);
+    const deny = at(text, `(deny file-write* (subpath "${all}"))`);
+    const allow = at(text, `(allow file-write* (subpath "${own}"))`);
+    const pin = at(text, `(deny file-write* (literal "${own}"))`);
+    expect(deny).toBeLessThan(allow);
+    expect(allow).toBeLessThan(pin);
+    // after the broad write allow of the run folder
+    expect(deny).toBeGreaterThan(at(text, `(allow file-write* (subpath "${base.runDir}"))`));
+  });
+
+  it("denies a step without a channel everything under the request folders", () => {
+    const text = sandboxProfile({ ...base, platformRequests: { all } }, same);
+    expect(readable(text, `${own}/x`)).toBe(false);
+    expect(text).toContain(`(deny file-write* (subpath "${all}"))`);
+    expect(text).not.toContain(`(allow file-write* (subpath "${own}"))`);
+    expect(sandboxProfile(base, same)).not.toContain("platform-requests");
+  });
+
+  it("is always named by the paths of a step, with the own folder only when it has a channel", () => {
+    const paths = (o: { platformRequestsOwn?: string }) => stepSandboxPaths({ runDir: base.runDir, learnings: base.learnings, ...o });
+    expect(paths({}).platformRequests).toEqual({ all });
+    expect(paths({ platformRequestsOwn: own }).platformRequests).toEqual({ all, own });
+  });
+});
 
 describe("compiled code for the tools (tools/story loads dist/)", () => {
   const installed: SandboxPaths = { ...base, tools: "/Users/mac/app/tools", compiled: { dir: "/Users/mac/app/dist", files: ["/Users/mac/app/package.json"] } };
@@ -243,6 +276,15 @@ describe("sandboxProfile for an agent step", () => {
       const t = sandboxProfile(base, same);
       const line = '(deny file-write* (subpath "/Users/mac/.data/runs/r1/delivery"))';
       expect(at(t, line)).toBeGreaterThan(at(t, "(deny file-write* (literal \"/Users/mac/.data/runs/r1/evidence"));
+    });
+
+    it("denies writes to the provenance folder of the run, next to the delivery line (#1723)", () => {
+      expect(RUN_PROVENANCE_DIR).toBe("provenance");
+      const line = '(deny file-write* (subpath "/Users/mac/.data/runs/r1/provenance"))';
+      for (const t of [sandboxProfile(base, same), sandboxProfile({ ...base, workspaceReadOnly: true }, same)]) {
+        expect(at(t, line)).toBeGreaterThan(at(t, '(deny file-write* (subpath "/Users/mac/.data/runs/r1/delivery"))'));
+      }
+      expect(at(sandboxProfile(base, same), line)).toBeGreaterThan(at(sandboxProfile(base, same), '(allow file-write* (subpath "/Users/mac/.data/runs/r1"))'));
     });
 
     it("denies writes (and chmod) to the reference copies of the run, after the allow lines, in both variants (#878)", () => {

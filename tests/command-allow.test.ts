@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   IMAGE_TOOLS, commandParts, commandProgram, cutCommand, deniedProgram, excusedRefusal, findOnPath, gateDenied, imageToolRules, installedImageTools, projectScriptRules, readGateRefusals, refusedCommand, refusedCommandReason, refusedCommandStop, ruleAllows, stepCommands,
 } from "../src/agents/command-allow.js";
-import { allowedCommand, deliberateRefusal, lookupCommand } from "../src/agents/command-allow.js";
+import { allowedCommand, deliberateRefusal, lookupCommand, refusedCommandName } from "../src/agents/command-allow.js";
 import { readOnlyGitRules } from "../src/agents/read-only-set.js";
 import { mergeRules, writable } from "../src/agents/run.js";
 import { PERSON_MARK, lineForCommand } from "../src/stories/refused-lines.js";
@@ -519,7 +519,7 @@ describe("refusals", () => {
 });
 
 describe("the shipped flows", () => {
-  const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
+  const WITH = ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "fix_findings", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"];
   const MARKER = "REFUSED_COMMAND: <the command>";
   for (const name of ["issue-gitflow", "issue-code-daily"]) {
     it(`${name}: the code steps carry allow_commands, the reviewers and docs do not`, () => {
@@ -636,5 +636,75 @@ describe("what the writers are told the agents may run", () => {
 
   it("the steps that write the code do not hold the block", () => {
     for (const id of ["implement", "review_1", "docs"]) expect(promptOf("flows/issue-gitflow.yaml", id), id).not.toContain(START);
+  });
+});
+
+describe("refusedCommandName", () => {
+  it("names the program, and the subcommand of some tools", () => {
+    const table: [string, string | undefined][] = [
+      ["rm -rf dist", "rm"],
+      ["/bin/rm x", "rm"],
+      ["git rm --cached a", "git rm"],
+      ["git -C x mv a b", "git mv"],
+      ["git -c user.name=x commit -m y", "git commit"],
+      ["git --version", "git"],
+      ["CI=1 npm test", "VAR=… npm test"],
+      ["cd src && npx tsc", "cd + npx tsc"],
+      ["a; b; c; d", "a + b + c"],
+      ["gh pr view 3", "gh pr"],
+      ["ls -la", "ls"],
+      ["", undefined],
+      ["\u202erm -rf x", "?"],
+    ];
+    for (const [command, name] of table) expect(refusedCommandName(command), command).toBe(name);
+  });
+
+  it("never holds a quoted path or argument", () => {
+    const table: [string, string][] = [
+      ['rm -rf "/Users/Jane Roe/secret"', "rm"],
+      ['git commit -m "Jane Roe /etc"', "git commit"],
+      ['"/Users/Jane Roe/bin/tool" --x', "?"],
+      ['npm "/tmp/Jane Roe"', "npm"],
+      ['git --git-dir "privateproject" status', "git"],
+      ['/Users/Jane" Roe"/bin/tool', "?"],
+    ];
+    for (const [command, name] of table) {
+      const got = refusedCommandName(command);
+      expect(got, command).toBe(name);
+      expect(got).not.toMatch(/Jane|Roe|secret|Users|tmp|etc|privateproject/);
+    }
+  });
+
+  it("names the subcommand after flags, and never a quoted word", () => {
+    const table: [string, string][] = [
+      ["npx --yes tsc", "npx tsc"],
+      ["git --no-pager diff", "git diff"],
+      ["git --git-dir privateproject status", "git status"],
+      ["git --unknown-flag x status", "git"],
+      ['npx "private-project"', "npx"],
+      ['npx --yes "private-project"', "npx"],
+      ['npx "./private-project"', "npx"],
+      ['git -C "private project" status', "git"],
+    ];
+    for (const [command, name] of table) {
+      const got = refusedCommandName(command);
+      expect(got, command).toBe(name);
+      expect(got).not.toMatch(/private/);
+    }
+  });
+
+  it("stays short", () => {
+    expect(refusedCommandName(`${"x".repeat(200)} a; b`)).toBe("? + b");
+    const long = ["git", "npm", "yarn"].map((p) => `${p} ${"s".repeat(30)}`).join("; ");
+    expect(refusedCommandName(long)!.length).toBeLessThanOrEqual(100);
+  });
+
+  it("is fast on long input", () => {
+    const start = performance.now();
+    for (const input of ["a=b ".repeat(1000), "'".repeat(4000), "x;".repeat(2000), "git -C x ".repeat(444), "\\".repeat(4000)]) {
+      const got = refusedCommandName(input);
+      expect(got === undefined || typeof got === "string").toBe(true);
+    }
+    expect(performance.now() - start).toBeLessThan(1000);
   });
 });

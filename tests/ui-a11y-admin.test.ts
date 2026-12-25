@@ -69,6 +69,8 @@ beforeEach(() => {
     if (found === "GET /api/admin/components" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ components: [], problems: [] }) };
     if (found === "GET /api/admin/data/selection" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => DATA_SELECTION };
     if (found === "GET /api/admin/sonar" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ tokenSet: false }) };
+    // the "Deploy token" card of Settings loads its status by itself (#1789)
+    if (found === "GET /api/admin/deploy" && !(found in routes)) return { ok: true, status: 200, statusText: "OK", headers: { get: () => null }, json: async () => ({ tokenSet: false }) };
     if (!(found in routes)) throw new Error(`unexpected call: ${key}`);
     const version = versions[found]?.shift();
     return { ok: true, status: 200, statusText: "OK", headers: { get: (n: string) => (n === "x-config-version" ? (version ?? null) : null) }, json: async () => routes[found] };
@@ -224,7 +226,7 @@ describe("pages", () => {
     noViolations(main());
   });
   it("Models", async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles, "GET /api/admin/copilot": { tokenSet: false } };
     await m.models.renderModels(main());
     noViolations(main());
     tablesOk(main());
@@ -875,7 +877,7 @@ describe("Audit", () => {
 
 describe("Models", () => {
   const show = async () => {
-    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles };
+    routes = { "GET /api/config": config, "GET /api/providers": providers, "GET /api/agent-roles": agentRoles, "GET /api/admin/copilot": { tokenSet: false } };
     await m.models.renderModels(main());
   };
   it("names the routing controls", async () => {

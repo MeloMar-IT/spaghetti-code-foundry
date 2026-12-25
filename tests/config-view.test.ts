@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ConfigSchema, parseConfigText } from "../src/config.js";
 import { ZodError } from "zod";
-import { configIssues, configView, storedConfigProblem, withStoredPlugins, withStoredServices, withStoredWebhook } from "../src/server/config-view.js";
+import { configIssues, configView, storedConfigProblem, withStoredConnectors, withStoredPlugins, withStoredServices, withStoredWebhook } from "../src/server/config-view.js";
 
 describe("configIssues", () => {
   const issuesOf = (input: unknown) => {
@@ -70,6 +70,23 @@ describe("services in the settings (#867)", () => {
     expect(body).toEqual({ concurrency: 2 });
     expect(withStoredServices("x", stored)).toBe("x");
     expect(withStoredServices(body, [])).toBe(body);
+  });
+});
+
+describe("connectors in the settings (#1738)", () => {
+  const connectors = [{ id: "jira", title: "Jira", transport: { type: "stdio", command: "jira-mcp", args: ["FAKE-ARG"] }, hosts: [], tools: [{ name: "jira/a", access: "read" }] }];
+  it("configView leaves them out", () => {
+    const v = configView(ConfigSchema.parse({ connectors }));
+    expect("connectors" in v).toBe(false);
+    expect(JSON.stringify(v)).not.toContain("FAKE-ARG");
+  });
+  it("withStoredConnectors puts the stored list back without changing the body", () => {
+    const stored = ConfigSchema.parse({ connectors }).connectors;
+    const body = { concurrency: 2 };
+    expect(withStoredConnectors(body, stored)).toEqual({ concurrency: 2, connectors: stored });
+    expect(body).toEqual({ concurrency: 2 });
+    expect(withStoredConnectors("x", stored)).toBe("x");
+    expect(withStoredConnectors(body, [])).toBe(body);
   });
 });
 

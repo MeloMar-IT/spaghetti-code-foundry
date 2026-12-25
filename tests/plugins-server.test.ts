@@ -23,8 +23,8 @@ beforeAll(async () => {
 });
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
-const start = (mods: string[]) => {
-  writeFileSync(configPath(), yamlOf(mods));
+const start = (mods: string[], extraYaml = "") => {
+  writeFileSync(configPath(), yamlOf(mods) + extraYaml);
   return startTestServer({ repo: tmp, runsDir: join(tmp, "runs"), watchers: false, claudeBin: resolve("tests/fixtures/fake-claude.mjs") });
 };
 const asAdmin = async (base: string) => signInAs(base);
@@ -43,7 +43,7 @@ describe("plugins at server start", () => {
       expect(r.status).toBe(200);
       const text = await r.text();
       expect(text).not.toContain("SECRET-OPT");
-      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.4", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
+      expect(JSON.parse(text)).toMatchObject({ apiVersion: "0.10", plugins: [{ label: "order-a.mjs", version: "1.0.0" }, { label: "order-b.mjs", version: "2.0.0" }], problems: [] });
       const user = await signInAs(s.base, { email: "user@example.com", role: "user", name: "User" });
       expect((await call(s.base, user, "GET", "/api/plugins")).status).toBe(403);
       expect((await fetch(`${s.base}/api/plugins`)).status).toBe(401);
@@ -57,6 +57,18 @@ describe("plugins at server start", () => {
     await expect(start([fx("import-throws.mjs")])).rejects.toThrow(/plugin ".*import-throws\.mjs" could not be imported/);
     await expect(start([fx("no-register.mjs")])).rejects.toThrow(/does not export a function register/);
     await expect(start(["/nonexistent/plugin.mjs"])).rejects.toThrow(/plugin "\/nonexistent\/plugin\.mjs"/);
+  });
+
+  it("stops the start for a plugin that needs a newer plugin API", async () => {
+    // outside `tmp`: that folder is the repository here, and a plugin may not live in it
+    const dir = mkdtempSync(join(tmpdir(), "factory-plugins-new-"));
+    try {
+      const file = join(dir, "needs-new.mjs");
+      writeFileSync(file, 'export const apiVersion = "0.11";\nexport function register() { throw new Error("must not run"); }\n');
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.11, but this Foundry has plugin API 0\.10/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("lists an identity provider, and lets a non-local address start with an empty user store", async () => {
@@ -94,6 +106,21 @@ describe("plugins at server start", () => {
       expect(await (await call(s.base, admin, "GET", "/api/config")).json()).not.toHaveProperty("plugins");
       expect(await (await call(s.base, admin, "GET", "/api/health")).json()).not.toHaveProperty("pluginProblems");
       expect(await (await call(s.base, admin, "GET", "/api/plugins")).json()).toMatchObject({ plugins: [], problems: [] });
+    } finally {
+      s.close();
+    }
+  });
+
+  it("lists a repository whose code platform no plugin supplies, in the plugin list and in health (#1875)", async () => {
+    const s = await start([], "code_platform:\n  repositories:\n    acme/app: nowhere\n");
+    try {
+      const admin = await asAdmin(s.base);
+      const listed = (await (await call(s.base, admin, "GET", "/api/plugins")).json()) as { problems: { plugin: string; reason: string }[] };
+      expect(listed.problems).toHaveLength(1);
+      expect(listed.problems[0]!.reason).toContain("acme/app");
+      expect(listed.problems[0]!.reason).toContain('"nowhere"');
+      const health = (await (await call(s.base, admin, "GET", "/api/health")).json()) as { pluginProblems?: { reason: string }[] };
+      expect(health.pluginProblems?.[0]?.reason).toContain('"nowhere"');
     } finally {
       s.close();
     }

@@ -5,6 +5,7 @@ import { renderSimpleProjects } from "./admin-repos.js";
 import { defaultGo } from "./filters.js";
 import { statusPill } from "./icons.js";
 import { LIMIT_FIELDS, limitParts, limitsPatch, readLimits } from "./user-limits.js";
+import { requireSecondFactorBox } from "./second-factor.js";
 import { table } from "./kit/display.js";
 import { pageHeader } from "./kit/product.js";
 import { emptyState, loadingState, staleNote } from "./states.js";
@@ -59,6 +60,7 @@ export const actionsFor = (u, now = Date.now()) =>
         "limits",
         "app",
         u.hasPassword ? "reset" : "link",
+        ...(u.secondFactor === true ? ["second-factor"] : []),
         ...(u.hasPassword && isLocked(u, now) ? ["unlock"] : []),
         u.status === "blocked" ? "unblock" : "block",
         ...(u.role === "user" ? ["view"] : []),
@@ -238,6 +240,27 @@ const resetDialog = (u, { me, page }) => callDialog({
   done: showLink(u, page, "The password was reset, but the link was not shown. Use New link on the account to make one."),
 });
 
+/**
+ * Takes the second factor of a person away (a lost phone). When the answer is lost the account is read again: if its second
+ * factor is off now, the reset happened; else the error says what the server has.
+ */
+const secondFactorDialog = (u) => callDialog({
+  title: `Reset the second factor of ${u.name}?`,
+  body: [para(`${u.name} (${u.email}) loses the second factor and signs in with the password alone, until they turn it on again or an admin requires it. Their sessions stay.`)],
+  label: "Reset second factor",
+  danger: true,
+  prepare: () => async () => {
+    try {
+      return await api.resetUserSecondFactor(u.id);
+    } catch (e) {
+      const fresh = await api.usersWithDeadline().then((list) => list.find((x) => x.id === u.id)).catch(() => undefined);
+      if (fresh?.secondFactor === false && (e?.name === "TimeoutError" || e?.name === "AbortError" || e instanceof TypeError)) return { user: fresh };
+      const state = fresh?.secondFactor === true ? " Their second factor is still on." : fresh?.secondFactor === false ? " Their second factor is off." : "";
+      throw new Error(`${errorText(e)}${state}`);
+    }
+  },
+});
+
 const unlockDialog = (u) => callDialog({
   title: `Unlock ${u.name}?`,
   body: [para(`Remove the lock of ${u.name} (${u.email}) and its wrong tries. A short wait for the address the tries came from can remain.`)],
@@ -362,8 +385,8 @@ const appReposDialog = (u, { repos }) => {
   });
 };
 
-export const DIALOGS = { app: appReposDialog, edit: editDialog, limits: limitsDialog, link: linkDialog, reset: resetDialog, unlock: unlockDialog, block: blockDialog, unblock: unblockDialog, delete: deleteDialog };
-export const LABELS = { edit: "Edit", limits: "Limits", app: "App repositories", link: "New link", reset: "Reset password", unlock: "Unlock", block: "Block", unblock: "Unblock", view: "View as user", delete: "Delete" };
+export const DIALOGS = { app: appReposDialog, edit: editDialog, limits: limitsDialog, link: linkDialog, reset: resetDialog, "second-factor": secondFactorDialog, unlock: unlockDialog, block: blockDialog, unblock: unblockDialog, delete: deleteDialog };
+export const LABELS = { edit: "Edit", limits: "Limits", app: "App repositories", link: "New link", reset: "Reset password", "second-factor": "Reset second factor", unlock: "Unlock", block: "Block", unblock: "Unblock", view: "View as user", delete: "Delete" };
 
 // Each load gets a number; an answer that is not the newest load, or that arrives after the person left the page, is dropped.
 let generation = 0;
@@ -433,6 +456,7 @@ export async function renderUsers(main, { me = "", notice, page = browserPage, d
     { key: "lastSignIn", label: "Last sign-in", cell: (u) => h("span", { class: "muted" }, lastSignInText(u)) },
     { key: "runs", label: "Runs", cell: (u) => h("span", { class: "mono" }, String(u.runs ?? 0)) },
     { key: "limits", label: "Limits", cell: (u) => h("span", {}, limitsCell(limits, u.id)) },
+    { key: "secondFactor", label: "Second factor", cell: (u) => (u.secondFactor === true ? "on" : u.secondFactor === null ? h("span", { class: "muted" }, "not available") : "") },
   ];
   const shown = simpleOnly ? users.filter(isSimple) : users;
   const toggle = () => {
@@ -445,7 +469,7 @@ export async function renderUsers(main, { me = "", notice, page = browserPage, d
   mount(main,
     pageHeader({ layout: "toolbar", title: "Users", meta: h("span", { class: "muted" }, "Who can sign in"),
       actions: [h("span", { class: "spacer" }), filter,
-        ...(readOnly ? [] : [" ", h("button", { disabled: limits === null, onClick: defaultLimits }, "Default limits"), " ",
+        ...(readOnly ? [] : [" ", requireSecondFactorBox(), " ", h("button", { disabled: limits === null, onClick: defaultLimits }, "Default limits"), " ",
           h("button", { class: "primary", onClick: add }, "+ Add user")])] }),
     note,
     users.length === 0 ? (readOnly ? emptyState("No users yet.") : emptyState("No users yet.", { label: "+ Add user", onClick: add }))

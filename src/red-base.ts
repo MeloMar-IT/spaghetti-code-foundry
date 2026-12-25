@@ -7,10 +7,10 @@ import { githubKey } from "./auth/repo-url.js";
 import { redactText } from "./credentials/redact.js";
 import type { RunSummary } from "./engine/state.js";
 import { isBaselineStop, safeSentence } from "./failure.js";
-import { gh, type RestIssue } from "./github.js";
+import type { RestIssue } from "./github.js";
 import type { NextData } from "./next-step.js";
 import { validCommit } from "./release/build-claims.js";
-import type { StoryStore } from "./stories/store.js";
+import { storeFor, type StoryStore } from "./stories/store.js";
 import { compareCodeUnits } from "./code-unit-order.js";
 
 export const NO_STORY_HOTFIX = "The trigger label is a hotfix label, so a fix story would skip the base branch. Fix the failing tests by hand, or list them in a story.";
@@ -367,7 +367,7 @@ export function fixStory(o: { repo: string; state: RedState; commits?: { lines: 
 
 export async function readCommits(repo: string, from: string, to: string, timeoutMs: number): Promise<{ lines: string[]; total: number }> {
   if (!validCommit(from) || !validCommit(to)) throw new Error("not a commit id");
-  const j = JSON.parse(await gh(["api", `repos/${repo}/compare/${from}...${to}`], undefined, timeoutMs)) as { commits?: { commit?: { message?: string } }[]; total_commits?: number };
+  const j = JSON.parse(await storeFor(repo).compareCommits(from, to, timeoutMs)) as { commits?: { commit?: { message?: string } }[]; total_commits?: number };
   const lines = (j.commits ?? []).slice(0, 30).map((c) => (c.commit?.message ?? "").split("\n")[0] ?? "");
   return { lines, total: typeof j.total_commits === "number" ? j.total_commits : lines.length };
 }
