@@ -1013,11 +1013,15 @@ What it does, in order (each step shows on the run page):
    - A finding on any other line goes into the review body.
    - With no confirmed finding, the review is one short text that says so.
 
-The review event is `COMMENT`: it never approves and never requests changes. One review is posted per head commit. A second run for the same head commit does not post again, and a push of a new commit to the pull request is reviewed on the next run.
+The review event is `COMMENT`: it never approves and never requests changes. One review is posted per head commit. A second run for the same head commit does not post again.
+
+**A new push is reviewed only where it changed.** The Foundry keeps the commit it last reviewed in a hidden marker in its review. On a new head commit, the review covers only the diff from that commit to the new head, and the review text says "the changes since commit …". The files the review reads are still shown in full for context (`pr-full.diff`), and the agents are told to report only what the incremental diff covers. The run falls back to a full review when no earlier commit can be used, for example after a force push; `scope.md` in the run folder says which of the two it was and why. With the merge check on (below), every review is a full one.
+
+**Earlier comments that are fixed are resolved.** After the review is posted, the Foundry resolves its own earlier line comments on the pull request that both agents call fixed. Each thread is read again just before it is resolved, and a thread is resolved only if it is unresolved, has one comment and was written by the Foundry's GitHub login. Threads that a person wrote or replied to are never touched. If the head of the pull request has changed while the run was going, the resolving is skipped and the run says so. A resolve that fails makes the step exit 1 with "N of M"; a rerun does not post the review again and resolves only what is left. `resolved.json` in the run folder lists the threads that were resolved.
 
 The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there.
 
-**Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
+**Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. With the merge check on, a new head commit is reviewed in full again (not only what changed), so a problem that was reported before and is still there keeps the status at `failure`; it can then get a second line comment. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
 
 #### Review rules
 
