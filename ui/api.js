@@ -490,6 +490,7 @@ export const api = {
   governor: () => req("GET", "/api/governor"),
   reliability: () => req("GET", "/api/reliability"),
   reliabilityWeek: () => req("GET", "/api/reliability/week"),
+  reliabilityRounds: () => req("GET", "/api/reliability/rounds"),
   budgetOverride: (repo, hours) => req("POST", "/api/reliability/override", { repo, hours }),
   yourTurn: () => req("GET", "/api/your-turn"),
   since: (from) => req("GET", `/api/since?since=${enc(from)}`),

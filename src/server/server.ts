@@ -58,6 +58,7 @@ import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
 import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
+import { startSendBackProposals } from "./send-back-service.js";
 import { startWeekReport } from "./week-report-service.js";
 import { startBackups } from "./backup-service.js";
 import { budgetService } from "./budget-service.js";
@@ -1018,6 +1019,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
   let weekTimer: NodeJS.Timeout | undefined;
+  let sendBack: { stop(): Promise<void> } | undefined;
   let stopBackups: (() => void) | undefined;
   let notifier: TurnNotifier | undefined;
   let runWatches: RunWatches | undefined;
@@ -1187,6 +1189,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     selfHeal = new SelfHeal(ctx, { claudeBin: opts.claudeBin });
     selfHeal.start(undefined, retired);
     weekTimer = startWeekReport(ctx, log);
+    sendBack = startSendBackProposals(ctx, log);
     stopBackups = startBackups(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
     clarity.start();
@@ -1283,6 +1286,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(auditTimer);
       clearInterval(clearTimer);
       clearInterval(weekTimer);
+      // no further step starts; the one that runs is waited for (up to 20 s) before close() resolves
+      const sendBackStopped = sendBack?.stop() ?? Promise.resolve();
       stopBackups?.();
       clearInterval(skillTimer);
       clearInterval(gapTimer);
@@ -1310,7 +1315,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       plugins.dispose?.();
       void usageIdle(2000);
       // the listener is closed and the reads of platform access are settled (their sign-ins disposed) before this resolves
-      return Promise.all([listenerClosed, disposePlatformAccess()]).then(() => undefined);
+      return Promise.all([listenerClosed, disposePlatformAccess(), sendBackStopped]).then(() => undefined);
     },
   };
   if (warming) result.begin = begin;
