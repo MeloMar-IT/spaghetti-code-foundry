@@ -25,6 +25,13 @@ function storyNode(f) {
   return f.problem ?? "None";
 }
 
+/** The state of a fault after its fix: "Open", "Checking until <time>" (the window after the release) or "Gone". Text only. */
+export function stateText(f) {
+  if (f?.state === "verifying") return f.check?.until ? `Checking until ${new Date(f.check.until).toLocaleString()}` : "Checking";
+  if (f?.state === "gone") return "Gone";
+  return "Open";
+}
+
 const when = (t) => (t ? new Date(t).toLocaleString() : "");
 const field = (name, value) => h("tr", {}, h("th", { scope: "row" }, name), h("td", {}, value));
 
@@ -61,11 +68,12 @@ export async function renderProductFaultList(box, { repo, a = api } = {}) {
   const rows = faults.map((f) => h("tr", {},
     h("td", {}, h("a", { href: `#/product-faults/${encodeURIComponent(f.id)}` }, f.title)),
     h("td", {}, verdictText(f)),
+    h("td", {}, stateText(f)),
     h("td", {}, storyNode(f)),
     h("td", {}, String(f.count)),
     h("td", {}, when(f.lastSeen))));
   mount(box, head, h("p", { class: "muted" }, repo), note,
-    faults.length ? table(["Fault", "Verdict", "Change", "Seen", "Last seen"], rows, { label: "Product faults" }) : emptyState("This product has reported no faults."));
+    faults.length ? table(["Fault", "Verdict", "State", "Change", "Seen", "Last seen"], rows, { label: "Product faults" }) : emptyState("This product has reported no faults."));
   return () => { closed = true; };
 }
 
@@ -95,6 +103,7 @@ export async function renderProductFault(box, { id, onName, a = api } = {}) {
   const facts = tableBox(h("table", { class: "table", "aria-label": "The fault" }, h("tbody", {},
     field("Repository", f.repo),
     field("Verdict", verdictText(f)),
+    field("State", stateText(f)),
     field("Change", storyNode(f)),
     field("Seen", `${f.count} ${f.count === 1 ? "time" : "times"}, first ${when(f.firstSeen)}, last ${when(f.lastSeen)}`),
     f.frame ? field("First frame", f.frame) : null)));

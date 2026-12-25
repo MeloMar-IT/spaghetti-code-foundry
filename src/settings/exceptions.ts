@@ -24,6 +24,7 @@ export const SETTING_EXCEPTIONS: Record<string, string> = {
   "product_signals.repositories.*.health.*.expected_status": "Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up.",
   "product_signals.repositories.*.health.*.interval_seconds": "Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up.",
   "product_signals.repositories.*.health.*.timeout_seconds": "Health checks reach addresses on the network and are set in config.yaml by an admin (#1800); a Settings control is a follow-up.",
+  "product_signals.repositories.*.verify_hours": "The quiet window after a fault's fix is released is set per repository in config.yaml (#1806); a Settings control is a follow-up.",
   "policy.mandatory": "Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement.",
   "policy.repositories": "Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement.",
   "policy.packs": "Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement.",

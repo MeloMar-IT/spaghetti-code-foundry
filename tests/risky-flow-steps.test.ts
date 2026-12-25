@@ -28,7 +28,7 @@ describe("the risky-area steps in the story flows", () => {
     const risky = ["risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"];
     // issue-gitflow (#1755): risky_collect follows the review; the list, the one fix step and the confirm pass follow the approval
     const gitflow = ["risky_check", "risky_round", "reliability_review", "risky_collect", "reliability_question", "reliability_reread", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve",
-      "findings_list", "fix_findings", "run_tests_1", "test_budget_2", "review_2", "findings_confirm"];
+      "findings_list", "rule_fix", "fix_findings", "run_tests_1", "test_budget_2", "review_2", "findings_confirm"];
     expect(ids.slice(at, ids.indexOf("docs"))).toEqual(name === "issue-gitflow" ? gitflow : risky);
   });
 
