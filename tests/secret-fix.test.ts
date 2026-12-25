@@ -81,8 +81,10 @@ describe("secret-scan --fix-tests", () => {
   });
 
   it("refuses to rewrite a commit that has a signature header (#1820)", () => {
-    // A value the scanner flags (a hard-coded password) that is only an example.invalid placeholder, not a real secret.
-    commit({ "tests/a.test.ts": `const pw = { password: "fake-test-value" };\n` }, "add test");
+    // A value the scanner flags (a hard-coded password) that is only an example.invalid address, not a real secret. It is built
+    // from pieces, so this file has no flaggable literal (the push scan would replace it, and then the test finds nothing).
+    const pw = ["https://example.", "invalid/pw-1234"].join("");
+    commit({ "tests/a.test.ts": `const pw = { password: "${pw}" };\n` }, "add test");
     // The same commit with a (fake) signature header: git cat-file commit, header inserted, written back.
     const object = git("cat-file", "commit", "HEAD");
     const end = object.indexOf("\n\n");
