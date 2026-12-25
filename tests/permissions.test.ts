@@ -233,6 +233,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/context": { path: "runs/nope/context", user: 404, admin: 404 },
   "GET runs/:id/test-times": { path: "runs/nope/test-times", user: 404, admin: 404 },
   "GET runs/:id/security-gate": { path: "runs/nope/security-gate", user: 404, admin: 404 },
+  "GET runs/:id/security-report": { path: "runs/nope/security-report", user: 404, admin: 404 },
   "POST runs/:id/security-gate/accept": { path: "runs/nope/security-gate/accept", body: {}, user: 404, admin: 404 },
   "GET runs/:id/environments": { path: "runs/nope/environments", user: 404, admin: 404 },
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
@@ -757,6 +758,7 @@ describe("own runs", () => {
     "GET runs/:id/context": 200,
     "GET runs/:id/test-times": 200,
     "GET runs/:id/security-gate": 200,
+    "GET runs/:id/security-report": 200,
     "POST runs/:id/security-gate/accept": 400,
     "GET runs/:id/environments": 200,
   };

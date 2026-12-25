@@ -86,6 +86,9 @@ try {
     blocked(`security gate: the base commit cannot be found (origin/${line(targetArg, 100)} is not known here, or has no commit in common with HEAD) — the merge is blocked`);
   }
 
+  // the security report of a release (#1725) reads from the log which commit this pass judged
+  say(`security gate: scanned head ${head} (base ${base})`);
+
   const dir = join(resolve(dirArg), gate.GATE_DIR);
   const approved = join(dir, "approved");
   const blockingPath = join(dir, gate.BLOCKING_FILE);

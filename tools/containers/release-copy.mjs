@@ -9,7 +9,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const NAMES = ["provenance.intoto.json", "provenance.intoto.json.sig"];
+const NAMES = ["provenance.intoto.json", "provenance.intoto.json.sig", "security-report.json"];
+// the largest stdin: a security report of 4 MiB, written as hex, and the two provenance files (#1725)
+const STDIN_MAX = 9 * 1024 * 1024;
 const PLAN_MAX = 1_000_000;
 const MAX_DEPTH = 32;
 const MAX_ENTRIES = 5000;
@@ -112,7 +114,7 @@ function readStdin() {
     let size = 0;
     process.stdin.on("data", (c) => {
       size += c.length;
-      if (size > 1024 * 1024) reject(new Refused("input too large"));
+      if (size > STDIN_MAX) reject(new Refused("input too large"));
       else parts.push(c);
     });
     process.stdin.on("end", () => resolve(Buffer.concat(parts).toString("utf8")));

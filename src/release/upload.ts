@@ -79,8 +79,11 @@ export function renderAssetSums(text: string, known: Set<string>): string | unde
   return undefined;
 }
 
+/** The security report of the release (#1725), made by the server together with the provenance. */
+export const SECURITY_REPORT_FILE = "security-report.json";
+
 /** The release files this tool makes (see uploadRelease): a reused draft's old copies of them are reconciled. */
-const MANAGED_NAMES: ReadonlySet<string> = new Set([SBOM_FILE, PROVENANCE_FILE, PROVENANCE_SIG_FILE]);
+const MANAGED_NAMES: ReadonlySet<string> = new Set([SBOM_FILE, PROVENANCE_FILE, PROVENANCE_SIG_FILE, SECURITY_REPORT_FILE]);
 
 /** The notes with exactly one provenance line (`note`) or none: any old provenance line is replaced. */
 export function withProvenanceNote(body: string, note: string | undefined): string {

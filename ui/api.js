@@ -255,6 +255,7 @@ export const api = {
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
   securityGate: (id) => req("GET", `/api/runs/${enc(id)}/security-gate`),
+  securityReport: (id) => req("GET", `/api/runs/${enc(id)}/security-report`),
   acceptSecurityFinding: (id, fingerprint, commit, reason) => req("POST", `/api/runs/${enc(id)}/security-gate/accept`, { fingerprint, commit, reason }),
   runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
   repos: () => req("GET", "/api/repos"),

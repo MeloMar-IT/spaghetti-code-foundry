@@ -9,10 +9,11 @@ import type { Flow } from "../flow/schema.js";
 import { CommitSchema } from "../evidence/identity.js";
 import { RELEASE_BUILD_FLOW } from "../release/auto-build.js";
 import { parseReleaseSource, provenanceStatement, provenanceText, releaseSubjects, signProvenance, verifyProvenance, type ReleaseSource, type Subject } from "../release/provenance.js";
-import { PROVENANCE_FILE, PROVENANCE_SIG_FILE } from "../release/upload.js";
+import { PROVENANCE_FILE, PROVENANCE_SIG_FILE, SECURITY_REPORT_FILE } from "../release/upload.js";
 import { foundryDir } from "../self-update-state.js";
 import { isShippedFlow } from "./guards.js";
 import { readPlainFile, RUN_PROVENANCE_DIR } from "./os-sandbox.js";
+import { makeSecurityReport, writeServerReport, writeStoriesSnapshot } from "./release-security-report.js";
 
 /** The server's record of the source, in `<run>/provenance/`. */
 export const RUN_PROVENANCE_SOURCE = "source.json";
@@ -37,6 +38,8 @@ export interface ProvenanceInput {
   container?: ReleaseTransport;
   delivery: Pick<Config["delivery"], "signing_key_path">;
   dataDir: string;
+  /** The folder of the runs, where the runs of the stories are (#1725). */
+  runsDir?: string;
   signal?: AbortSignal;
   lost?: () => boolean;
   /** Tests: is the flow the shipped one? */
@@ -94,7 +97,8 @@ function parsePlan(text: string): Plan | undefined {
 }
 
 async function recordSource(i: ProvenanceInput, now: Date): Promise<ProvenanceOutcome> {
-  const plan = parsePlan(await planText(i));
+  const text = await planText(i);
+  const plan = parsePlan(text);
   if (!plan || plan.skip) return {};
   const dir = join(i.runDir, RUN_PROVENANCE_DIR);
   try {
@@ -119,6 +123,8 @@ async function recordSource(i: ProvenanceInput, now: Date): Promise<ProvenanceOu
     const tmp = join(dir, `.${RUN_PROVENANCE_SOURCE}.${randomBytes(6).toString("hex")}`);
     writeFileSync(tmp, JSON.stringify(source, null, 2), { flag: "wx", mode: 0o600 });
     renameSync(tmp, join(dir, RUN_PROVENANCE_SOURCE));
+    // the stories of the release as they are now: a build step cannot change them (#1725)
+    writeStoriesSnapshot(i.runDir, text);
   } catch {
     return { failure: SOURCE_FAIL };
   }
@@ -162,6 +168,33 @@ const summaryLine = (subjects: number, key: Key): string => {
 
 const alsoKnownOf = (key: Key): string[] => (key.kind === "key" ? [PROVENANCE_FILE, PROVENANCE_SIG_FILE] : [PROVENANCE_FILE]);
 
+/** The security report of the release (#1725), written into `dir`; a one-line summary for the log. */
+async function reportOf(i: ProvenanceInput, dir: string, now: Date, source: ReleaseSource, key: Key, signal: AbortSignal): Promise<{ text: string; line: string } | { failure: string }> {
+  // a copy of an earlier attempt must not be shown as this one's report
+  try {
+    rmSync(join(i.runDir, RUN_PROVENANCE_DIR, SECURITY_REPORT_FILE), { force: true });
+  } catch {
+    // not a file: keepServerCopy says that the copy cannot be saved
+  }
+  const r = await makeSecurityReport({ dir, runDir: i.runDir, runId: i.runId, ...(i.runsDir ? { runsDir: i.runsDir } : {}), source, signed: key.kind === "key", now, signal, ...(i.lost ? { lost: i.lost } : {}) });
+  if ("failure" in r) return r;
+  const line = r.complete ? `  security report: ${SECURITY_REPORT_FILE}, complete` : `  security report: ${SECURITY_REPORT_FILE}, incomplete: ${r.missing} ${r.missing === 1 ? "piece" : "pieces"} of evidence missing`;
+  return { text: r.text, line };
+}
+
+/** The server's own copy for the run page; tried twice. The release does not depend on it, so a failure is a line in the log, not a failed step. */
+function keepServerCopy(runDir: string, text: string): string {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeServerReport(runDir, text);
+      return "";
+    } catch {
+      // tried once more below
+    }
+  }
+  return `\n  security report: the copy for the run page could not be saved; the report in ${SECURITY_REPORT_FILE} is the one that is published`;
+}
+
 /** The statement text and its signature, from the subjects of the copy or the folder. */
 function statementOf(i: ProvenanceInput, now: Date, source: ReleaseSource, key: Key, subjects: Subject[]): { text: string; sig: string | undefined } {
   const text = provenanceText(provenanceStatement({ subjects, source, runId: i.runId, flow: i.flow, startedAt: i.startedAt, finishedAt: now.toISOString(), builderVersion: (i.builderVersion ?? version)() }));
@@ -172,7 +205,7 @@ const sha256Hex = (s: string): string => createHash("sha256").update(s, "utf8").
 
 /** A run in a container (#1787): the release files are copied out through the container, hashed there on the server, and the statement is written back. */
 async function containerProvenance(i: ProvenanceInput, transport: ReleaseTransport, now: Date, source: ReleaseSource, key: Key): Promise<ProvenanceOutcome> {
-  const names = key.kind === "key" ? [PROVENANCE_FILE, PROVENANCE_SIG_FILE] : [PROVENANCE_FILE];
+  const names = key.kind === "key" ? [PROVENANCE_FILE, PROVENANCE_SIG_FILE, SECURITY_REPORT_FILE] : [PROVENANCE_FILE, SECURITY_REPORT_FILE];
   const base = join(i.runDir, RUN_PROVENANCE_DIR);
   const marker = join(base, PUBLISHING_MARKER);
   const staging = join(base, STAGING_DIR);
@@ -181,7 +214,7 @@ async function containerProvenance(i: ProvenanceInput, transport: ReleaseTranspo
   const cleanup = async (): Promise<boolean> => {
     const c = limited(undefined, CLEANUP_MS);
     try {
-      return await transport.remove([PROVENANCE_FILE, PROVENANCE_SIG_FILE], c.signal);
+      return await transport.remove([PROVENANCE_FILE, PROVENANCE_SIG_FILE, SECURITY_REPORT_FILE], c.signal);
     } catch {
       return false;
     } finally {
@@ -206,10 +239,13 @@ async function containerProvenance(i: ProvenanceInput, transport: ReleaseTranspo
     } catch {
       return { failure: COPY_FAIL };
     }
+    // the security report is made first, so that the statement covers it (#1725)
+    const report = await reportOf(i, staging, now, source, key, lim.signal);
+    if ("failure" in report) return { failure: report.failure };
     const subjects = await releaseSubjects(staging, { signal: lim.signal, alsoKnown: alsoKnownOf(key) });
     if (i.lost?.() || lim.signal.aborted) return { failure: "provenance: cancelled or timed out while the release files were read; nothing was published" };
     const { text, sig } = statementOf(i, now, source, key, subjects);
-    const files: Record<string, string> = sig === undefined ? { [PROVENANCE_FILE]: text } : { [PROVENANCE_FILE]: text, [PROVENANCE_SIG_FILE]: sig };
+    const files: Record<string, string> = { [SECURITY_REPORT_FILE]: report.text, [PROVENANCE_FILE]: text, ...(sig === undefined ? {} : { [PROVENANCE_SIG_FILE]: sig }) };
     // written before the first byte goes into the container, removed by the runner once the step is recorded
     writeFileSync(marker, "", { flag: "w", mode: 0o600 });
     try {
@@ -220,7 +256,8 @@ async function containerProvenance(i: ProvenanceInput, transport: ReleaseTranspo
       if (await cleanup()) rmSync(marker, { force: true });
       return { failure: BUILD_FAIL };
     }
-    return { line: summaryLine(subjects.length, key) };
+    const copyNote = keepServerCopy(i.runDir, report.text);
+    return { line: `${summaryLine(subjects.length, key)}\n${report.line}${copyNote}` };
   } catch {
     return { failure: BUILD_FAIL };
   } finally {
@@ -247,10 +284,22 @@ async function hostProvenance(i: ProvenanceInput, now: Date, source: ReleaseSour
   const lim = limited(i.signal, i.hashLimitMs ?? HASH_LIMIT_MS);
   const written: string[] = [];
   let checked = false;
+  let reportMade = false;
+  const dropReport = (): void => {
+    if (reportMade) rmSync(join(outDir, SECURITY_REPORT_FILE), { force: true });
+  };
   try {
     if (!lstatSync(join(i.runDir, "release")).isDirectory()) return { failure: "provenance: the release folder is not a plain folder" };
+    if (!lstatSync(outDir).isDirectory()) return { failure: "provenance: the release files folder is not a plain folder" };
+    // the security report is made first, so that the statement covers it (#1725)
+    const report = await reportOf(i, outDir, now, source, key, lim.signal);
+    if ("failure" in report) return { failure: report.failure };
+    reportMade = true;
     const subjects = await releaseSubjects(outDir, { signal: lim.signal, alsoKnown: alsoKnownOf(key) });
-    if (i.lost?.() || lim.signal.aborted) return { failure: "provenance: cancelled or timed out while the release files were read; nothing was published" };
+    if (i.lost?.() || lim.signal.aborted) {
+      dropReport();
+      return { failure: "provenance: cancelled or timed out while the release files were read; nothing was published" };
+    }
     const { text, sig } = statementOf(i, now, source, key, subjects);
     // from here `release/out` was checked to be a plain folder: only now may a failure remove files in it
     checked = true;
@@ -270,8 +319,10 @@ async function hostProvenance(i: ProvenanceInput, now: Date, source: ReleaseSour
       const back = readPlainFile(join(outDir, PROVENANCE_SIG_FILE));
       if (!verifyProvenance(text, back, publicKeyLine(key.key)).ok) throw new Error("read back");
     }
-    return { line: summaryLine(subjects.length, key) };
+    const copyNote = keepServerCopy(i.runDir, report.text);
+    return { line: `${summaryLine(subjects.length, key)}\n${report.line}${copyNote}` };
   } catch {
+    dropReport();
     if (checked) {
       for (const f of written) rmSync(f, { force: true });
       for (const f of [PROVENANCE_FILE, PROVENANCE_SIG_FILE]) rmSync(join(outDir, f), { force: true });
