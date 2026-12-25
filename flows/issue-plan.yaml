@@ -93,6 +93,7 @@ steps:
 
       Investigate before you write (this is the most important part):
       - Read CLAUDE.md, the design docs it points to, and the parts of the code this issue touches.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and make the plan follow its rules.
       - Find the existing classes, interfaces and patterns to reuse or extend, and how similar features
         were built. Check how the code is tested today (test style, helpers, fixtures).
       - Verify every class, file, function and module you mention actually exists as you describe it.

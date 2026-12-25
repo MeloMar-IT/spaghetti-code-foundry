@@ -12,8 +12,8 @@ import { runShellStepAlone } from "../src/flow/step-harness.js";
 const flow = parseFlow(readFileSync(resolve("flows/issue-gitflow.yaml"), "utf8"));
 const SARIF = (file: string) =>
   `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"fk"}},"results":[{"ruleId":"fx/r","level":"error","message":{"text":"bad thing"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"${file}"},"region":{"startLine":1}}}]}]}]}`;
-// what the engine records once the fix step has run once
-const AFTER_FIX = '{"state":{"visits":{"fix_tests":1}},"history":[{"id":"fix_tests"}]}';
+// what the engine records once the fix step has run once: the story's one fix step is fix_findings (#1755, max_visits 1)
+const AFTER_FIX = '{"state":{"visits":{"fix_findings":1}},"history":[{"id":"fix_findings"}]}';
 
 describe("the fast scanners in run_tests", () => {
   let tmp: string, work: string, fake: string, runDir: string;
@@ -142,7 +142,7 @@ describe("the fast scanners in run_tests", () => {
   });
 
   it("never fails the step when the fix step has no visit left", async () => {
-    setRun('{"state":{"visits":{"fix_tests":3}},"history":[]}');
+    setRun('{"state":{"visits":{"fix_findings":1}},"history":[]}');
     const r = await step({ scan_cmds: "scan-a" });
     expect(r.status, r.out).toBe(0);
     expect(r.out).toContain("no round left");
@@ -179,7 +179,13 @@ describe("the generated flow", () => {
     expect(flow.vars.scan_cmds).toBe("");
     expect(flow.var_info?.scan_cmds).toMatchObject({ kind: "list", separator: "line" });
   });
-  it.each(["run_tests", "run_tests_1", "run_tests_2", "run_tests_3"])("%s runs the scanners from the environment only", (id) => {
+  // run_tests_2 and fix_tests, fix_tests_1 and fix_tests_2 are not in this flow any more (#1755): one pass of the checks, one fix step
+  it("the steps of the old send-back loops are gone, and the story's passes hand their scan findings to the one fix step", () => {
+    for (const id of ["run_tests_2", "fix_tests", "fix_tests_1", "fix_tests_2"]) expect(flow.steps.some((s) => s.id === id), id).toBe(false);
+    for (const id of ["run_tests", "run_tests_1"]) expect(run(id), id).toContain(`fast-scan.mjs" "{{run.dir}}" ${id} fix_findings 1 `);
+    expect(run("run_tests_3")).toContain(" fix_tests_3 ");
+  });
+  it.each(["run_tests", "run_tests_1", "run_tests_3"])("%s runs the scanners from the environment only", (id) => {
     expect(run(id)).toContain("$FACTORY_VAR_SCAN_CMDS");
     expect(run(id)).toContain("fast-scan.mjs");
     expect(run(id)).not.toContain("{{vars.scan_cmds}}");
@@ -190,7 +196,7 @@ describe("the generated flow", () => {
   it.each(["fixed_tests", "test_develop"])("%s has no scan", (id) => {
     expect(run(id)).not.toContain("fast-scan.mjs");
   });
-  it.each(["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"])("%s tells the coder about the scanners", (id) => {
+  it.each(["fix_findings", "fix_tests_3"])("%s tells the coder about the scanners", (id) => {
     expect(prompt(id)).toContain("fast scanners");
   });
 });
