@@ -7,7 +7,7 @@ import { platformAllows, preparePlatformAccess, type Need, type PlatformTarget }
 import { stepProgress } from "../board.js";
 import { fileDryRun, type FilingDeps } from "../campaigns/filing.js";
 import { reportNoteOf } from "../campaigns/notes.js";
-import { campaignNext, storyKey, type CampaignSweepDeps, type SweepProgress } from "../campaigns/sweep.js";
+import { campaignNext, campaignSpend, storyKey, type CampaignSweepDeps, type SweepProgress } from "../campaigns/sweep.js";
 import { existsSync } from "node:fs";
 import type { WatcherConfig } from "../config.js";
 import { loadRun, progressFromRuns, spentByStory } from "../engine/state.js";
@@ -110,13 +110,66 @@ export function visibleCampaign(user: Who, id: string, need: Need = "read"): Cam
   return c;
 }
 
-export function listFor(user: Who): { campaigns: CampaignSummary[] } {
-  return { campaigns: listCampaigns().filter((c) => canSeeCampaign(user, c)).map(summaryOf) };
+/** A campaign answer (#1764): the rows the caller may see, `hiddenRepos` when some were dropped, `spentUsd` when a cap is set and the spend can be read. */
+export type CampaignAnswer = CampaignView & { spentUsd?: number; hiddenRepos?: number };
+export type CampaignListItem = CampaignSummary & { hiddenRepos?: number };
+
+/** undefined: an admin, no filter. A user: the ids of their own repository records that are in their workspaces. Read once per request. */
+export function visibleRepoIds(user: Who): ReadonlySet<string> | undefined {
+  if (user.role === "admin") return undefined;
+  return new Set(scopedRepos(user, listRepos(user.id)).map((r) => r.id));
 }
 
-export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"]): CampaignView {
+/** Splits the repositories of a campaign into the rows the caller may see and a count of the others. A record that is gone is hidden (fail closed). */
+export function rowsFor<T extends { repoId: string }>(ids: ReadonlySet<string> | undefined, repos: readonly T[]): { rows: T[]; hidden: number } {
+  if (ids === undefined) return { rows: [...repos], hidden: 0 };
+  const rows = repos.filter((r) => ids.has(r.repoId));
+  return { rows, hidden: repos.length - rows.length };
+}
+
+const SPEND_CACHE_MS = 60_000;
+const spendCache = new Map<string, { at: number; byStory: Map<string, number> }>();
+
+/**
+ * The spend of a campaign with a cap (the same total the sweep compares with the cap), rounded to cents. undefined without a cap or when
+ * the run files cannot be read. The scan of the run files is kept in memory for a minute per runs folder; nothing is stored.
+ */
+export function spendFor(runsDir: string, c: Campaign, now: number = Date.now()): number | undefined {
+  if (c.capUsd === undefined) return undefined;
+  try {
+    let hit = spendCache.get(runsDir);
+    if (!hit || now - hit.at >= SPEND_CACHE_MS || now < hit.at) {
+      hit = { at: now, byStory: spentByStory(runsDir) };
+      spendCache.set(runsDir, hit);
+    }
+    return Math.round(campaignSpend(c, hit.byStory) * 100) / 100;
+  } catch {
+    return undefined;
+  }
+}
+
+function answerFor(user: Who, c: Campaign, progress?: Map<string, RepoProgress>, spentUsd?: number, stillOwned?: FilingDeps["stillOwned"], ids = visibleRepoIds(user)): CampaignAnswer {
+  const { rows, hidden } = rowsFor(ids, c.repos);
+  return {
+    ...viewWith({ ...c, repos: rows }, progress, stillOwned && ((r) => stillOwned(c.owner, r))),
+    ...(spentUsd !== undefined ? { spentUsd } : {}),
+    ...(hidden > 0 ? { hiddenRepos: hidden } : {}),
+  };
+}
+
+export function listFor(user: Who): { campaigns: CampaignListItem[] } {
+  const ids = visibleRepoIds(user);
+  return {
+    campaigns: listCampaigns().filter((c) => canSeeCampaign(user, c)).map((c) => {
+      const { rows, hidden } = rowsFor(ids, c.repos);
+      return { ...summaryOf({ ...c, repos: rows }), ...(hidden > 0 ? { hiddenRepos: hidden } : {}) };
+    }),
+  };
+}
+
+export function getFor(user: Who, id: string, progress?: ProgressOf, stillOwned?: FilingDeps["stillOwned"], spend?: (c: Campaign) => number | undefined): CampaignAnswer {
   const c = visibleCampaign(user, id);
-  return viewWith(c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, stillOwned && ((r) => stillOwned(c.owner, r)));
+  return answerFor(user, c, progress && c.repos.some((r) => r.filing === "filed") ? progress(c) : undefined, spend?.(c), stillOwned);
 }
 
 function workspaceFor(user: Who, given: string | undefined): string {
@@ -135,15 +188,15 @@ function workspaceFor(user: Who, given: string | undefined): string {
   return first;
 }
 
-export function createFor(user: Who, body: Record<string, unknown>, log?: Log): CampaignView {
+export function createFor(user: Who, body: Record<string, unknown>, log?: Log): CampaignAnswer {
   const input = parseCampaignBody(body, "create");
   const workspace = workspaceFor(user, input.workspace);
   const made = createCampaign({ title: input.title!, text: input.text!, owner: user.id, workspace }, pickResolver(user, input.pick!), { onUnlockFailed: unlockLogger(log) });
   if (!made.ok) throw new HttpError(409, `you have ${MAX_CAMPAIGNS_PER_OWNER} campaigns; delete one first`);
-  return viewWith(made.campaign);
+  return answerFor(user, made.campaign);
 }
 
-export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
+export function editFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignAnswer {
   visibleCampaign(user, id, "write");
   const input = parseCampaignBody(body, "edit");
   const pick = input.pick;
@@ -152,7 +205,7 @@ export function editFor(user: Who, id: string, body: Record<string, unknown>, lo
   const change = { ...(input.title !== undefined ? { title: input.title } : {}), ...(input.text !== undefined ? { text: input.text } : {}) };
   const done = updateCampaign(id, change, resolve, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw refusal(done.why, "changed");
-  return viewWith(done.campaign);
+  return answerFor(user, done.campaign);
 }
 
 export function deleteFor(user: Who, id: string, log?: Log): { deleted: string } {
@@ -166,7 +219,7 @@ const refusal = (why: "missing" | "not-draft", verb: string): HttpError =>
   why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, `only a draft campaign can be ${verb}`);
 
 /** What a start does, in order: the claim (a draft becomes `dry_run`), then one story per target, each result saved as it is known. */
-export async function startFor(user: Who, id: string, body: Record<string, unknown>, deps: Omit<FilingDeps, "record">, log?: Log): Promise<CampaignView> {
+export async function startFor(user: Who, id: string, body: Record<string, unknown>, deps: Omit<FilingDeps, "record">, log?: Log): Promise<CampaignAnswer> {
   const first = visibleCampaign(user, id, "write");
   const input = parseStartBody(body);
   // A marker in the text could be taken for the Foundry's own, in the story and in the lookup.
@@ -176,19 +229,19 @@ export async function startFor(user: Who, id: string, body: Record<string, unkno
   const c = claim.campaign;
   // A failed save is not caught: the answer is 500 and the campaign stays `dry_run` with the repositories not filed.
   await fileDryRun(c, dryRunTargets(c), { ...deps, stillFiling: () => readCampaign(id)?.state === DRY_RUN, record: (repoId, rec) => void recordFiling(id, repoId, rec, { onUnlockFailed: unlockLogger(log) }) });
-  return viewWith(readCampaign(id) ?? c);
+  return answerFor(user, readCampaign(id) ?? c);
 }
 
 /**
  * Approves a campaign (#1763): `running` with `parallel` and `capUsd`, who approved and when. Calling it again changes the limits (a
  * higher cap lets a campaign that reached its cap go on). The sweep acts on it at its next tick.
  */
-export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignView {
+export function approveFor(user: Who, id: string, body: Record<string, unknown>, log?: Log): CampaignAnswer {
   visibleCampaign(user, id, "write");
   const input = parseApproveBody(body);
   const done = approveCampaign(id, input, user.id, (c) => canSeeCampaign(user, c, "write"), { onUnlockFailed: unlockLogger(log) });
   if (!done.ok) throw done.why === "missing" ? new HttpError(404, NO_CAMPAIGN) : new HttpError(409, "only a campaign that waits for approval, runs or reached its cap can be approved");
-  return viewWith(done.campaign);
+  return answerFor(user, done.campaign);
 }
 
 /**
@@ -359,7 +412,7 @@ export const campaignRoutes: Route = async (ctx, req, res, seg, method, user) =>
   const id = seg[1]!;
   if (method === "GET") {
     await ctx.scheduler.whenIndexReady();
-    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx, false).stillOwned))), true;
+    return send(res, 200, guardedCampaigns(log, () => getFor(user, id, (c) => progressFor(ctx, user, c), startDeps(ctx, false).stillOwned, (c) => spendFor(ctx.opts.runsDir, c)))), true;
   }
   if (method === "DELETE") return send(res, 200, guardedCampaigns(log, () => deleteFor(user, id, log))), true;
   if (method !== "PATCH") return false;

@@ -124,6 +124,33 @@ if(what==="status"){const s=fs.readFileSync(0,"utf8");if(e.FAKE_GH_FAIL_API==="s
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  fs.appendFileSync(e.FAKE_GH_LOG,"--- pr review:\n"+JSON.stringify(j)+"\n--- end pr review\n");const l=read(f,[]);l.push({body:j.body,commitId:j.commit_id,login:e.FAKE_GH_LOGIN||"foundry-owner"});fs.writeFileSync(f,JSON.stringify(l));
  if(mode==="review-lost"){console.error("connection lost");process.exit(1)}console.log(JSON.stringify({id:l.length,html_url:"https://github.com/owner/repo/pull/7#pullrequestreview-"+l.length}))}'
+# The /fix command of the pr-review watcher and the pr-fix flow (#1735):
+# $FAKE_GH_REVIEW_COMMENTS (JSON list, or @file): the REST review comments of the repository; the replies posted with
+# "api -X POST repos/R/pulls/<n>/comments/<id>/replies --input -" are kept in $FAKE_GH_LOG.review-replies.json (login $FAKE_GH_LOGIN, default
+# foundry-owner; the review id of their root) and logged as "--- review reply <id>:", the JSON, "--- end review reply". $FAKE_GH_FAIL_API=reply rejects the post.
+# "api repos/R/pulls/comments?…&per_page=N&page=P": one page of the list and the replies. "api repos/R/pulls/comments/<id>": one comment, or 404.
+# $FAKE_GH_REVIEWS_BY_ID (JSON {"<id>": {body, user: {login}}}): "api repos/R/pulls/<n>/reviews/<id>".
+# $FAKE_GH_PR_FIX_VIEW (JSON object): "pr view <n> --json number,state,headRefName,headRefOid,baseRefName,isCrossRepository,title"; 404 without it.
+PRF_JS='const fs=require("fs"),e=process.env;const rd=(n)=>{const v=e[n]||"[]";return JSON.parse(v[0]==="@"?fs.readFileSync(v.slice(1),"utf8"):v)};const f=e.FAKE_GH_LOG+".review-replies.json";const reps=()=>fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];
+const die=(m)=>{console.error(m);process.exit(1)};const a=process.argv.slice(1);const what=a[0];const all=()=>rd("FAKE_GH_REVIEW_COMMENTS").concat(reps());
+if(what==="list"){const u=new URL("https://x/"+a[1]);const per=Number(u.searchParams.get("per_page")||30),page=Number(u.searchParams.get("page")||1);console.log(JSON.stringify(all().slice((page-1)*per,page*per)))}
+if(what==="one"){const id=Number(a[1].split("/").pop());const c=all().find(x=>x.id===id);if(!c)die("gh: Not Found (HTTP 404)");console.log(JSON.stringify(c))}
+if(what==="review"){const id=a[1].split("/").pop();const r=JSON.parse(e.FAKE_GH_REVIEWS_BY_ID||"{}")[id];if(!r)die("gh: Not Found (HTTP 404)");console.log(JSON.stringify(r))}
+// "api repos/R/pulls/<n>/comments?…": one page of the review comments of that pull request (its pull_request_url ends with /pulls/<n>).
+if(what==="prlist"){const m=/^repos\/[^/]+\/[^/]+\/pulls\/(\d+)\/comments\?(.*)$/.exec(a[1]);const q=new URLSearchParams(m[2]);const per=Number(q.get("per_page")||30),page=Number(q.get("page")||1);const l=all().filter(c=>String(c.pull_request_url).endsWith("/pulls/"+m[1]));console.log(JSON.stringify(l.slice((page-1)*per,page*per)))}
+if(what==="view"){if(!e.FAKE_GH_PR_FIX_VIEW)die("GraphQL: Could not resolve to a PullRequest");console.log(e.FAKE_GH_PR_FIX_VIEW)}
+if(what==="reply"){const m=/^repos\/([^/]+\/[^/]+)\/pulls\/(\d+)\/comments\/(\d+)\/replies$/.exec(a[1]);if(e.FAKE_GH_FAIL_API==="reply")die(e.FAKE_GH_FAIL_TEXT||"boom");const j=JSON.parse(fs.readFileSync(0,"utf8"));const root=all().find(x=>x.id===Number(m[3]));if(!root)die("gh: Not Found (HTTP 404)");
+ const l=reps();const id=9000+l.length+1;fs.appendFileSync(e.FAKE_GH_LOG,"--- review reply "+id+":\n"+JSON.stringify(j)+"\n--- end review reply\n");
+ l.push({id,body:j.body,in_reply_to_id:root.id,pull_request_review_id:root.pull_request_review_id,pull_request_url:"https://api.github.com/repos/"+m[1]+"/pulls/"+m[2],user:{login:e.FAKE_GH_LOGIN||"foundry-owner",type:"User"},created_at:new Date().toISOString(),path:root.path,line:root.line});fs.writeFileSync(f,JSON.stringify(l));
+ console.log(JSON.stringify({id,html_url:"https://github.com/"+m[1]+"/pull/"+m[2]+"#discussion_r"+id}))}'
+case "$all" in
+  "api repos/"*"/pulls/comments?"*) node -e "$PRF_JS" list "$2"; exit $? ;;
+  "api repos/"*"/pulls/comments/"[0-9]*) node -e "$PRF_JS" one "$2"; exit $? ;;
+  "api repos/"*"/pulls/"[0-9]*"/comments?"*) node -e "$PRF_JS" prlist "$2"; exit $? ;;
+  "api repos/"*"/pulls/"[0-9]*"/reviews/"[0-9]*) node -e "$PRF_JS" review "$2"; exit $? ;;
+  "api -X POST repos/"*"/pulls/"*"/comments/"*"/replies --input -") node -e "$PRF_JS" reply "$4"; exit $? ;;
+  "pr view "*"--json number,state,headRefName,headRefOid,baseRefName,isCrossRepository,title") node -e "$PRF_JS" view; exit $? ;;
+esac
 case "$all" in
   "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
   "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
@@ -700,7 +727,7 @@ console.log(JSON.stringify({number:i.number,title:i.title,state:(fs.existsSync(c
       *url*)
          # a skill branch is answered by its own name, in any state (those of $FAKE_GH_LOG.prs.json), with the words of the real gh when none
          case "$3" in
-           sonar-skill/*|security-rules/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
+           sonar-skill/*|security-rules/*|review-rules/*) node -e 'const f=process.argv[1],h=process.argv[2],fs=require("fs");const p=(fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[]).find(x=>x.headRefName===h);if(!p){console.error("no pull requests found for branch \""+h+"\"");process.exit(1)}console.log(p.url)' "$FAKE_GH_LOG.prs.json" "$3" || exit 1 ;;
            *) [ -f "$FAKE_GH_LOG.pr" ] && cat "$FAKE_GH_LOG.pr" || exit 1 ;;
          esac ;;
       *) exit 1 ;;

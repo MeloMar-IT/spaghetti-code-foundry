@@ -1105,7 +1105,7 @@ Variables: `develop_branch` (default `develop`; the run fails when that branch d
 
 ### Check dependencies weekly
 
-`deps-weekly` lists the dependencies of a repository that have a newer version, and the ones with a known vulnerability, and files them as stories on the repository, so each update is built and tested on `develop` before it reaches `main`. It uses no agent. It writes only issues and labels: it opens no pull request and changes nothing in the repository.
+`deps-weekly` lists the dependencies of a repository that have a newer version, and the ones with a known vulnerability, and files them as stories on the repository, so each update is built and tested on `develop` before it reaches `main`. It uses no agent. It writes only issues and labels: it opens no pull request and changes nothing in the repository. For dependencies a story adds, see the **Dependency check** under **Test tiers** in the story section; it runs during the story, not weekly.
 
 Start it by hand, or let a schedule watcher start it every 7 days:
 
@@ -1420,11 +1420,12 @@ It cannot know when a usage limit stops work or when a person will answer. It al
 
 ### Campaigns (API)
 
-A campaign is one change written once, with the repositories it applies to. There is no page yet, so use the API. Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that are `awaiting_approval` (the dry run is finished), `running` (approved; a sweep files the rest), `cap_reached` (the spending cap was reached; nothing more is filed until it is raised) and `finished` (every filed story has ended). The owner's controls add `paused` (no new story is filed), `stopped` (nothing more is filed, for good) and `taken_back` (see below).
+A campaign is one change written once, with the repositories it applies to. The web UI has a Campaigns page (`#/campaigns`, also linked from Epics) for every signed-in user; the API does the same work (below). Each campaign is saved as one file, `campaigns/<id>.json` in the data folder, readable only by the Foundry's user. A new campaign is in state `draft`; a start moves it to `dry_run` (below). The states after that are `awaiting_approval` (the dry run is finished), `running` (approved; a sweep files the rest), `cap_reached` (the spending cap was reached; nothing more is filed until it is raised) and `finished` (every filed story has ended). The owner's controls add `paused` (no new story is filed), `stopped` (nothing more is filed, for good) and `taken_back` (see below).
 
 - **Make one:** `POST /api/campaigns` with `title` (1 to 200 characters), `text` (the change in words, 1 to 20,000 characters) and the repositories. Give them as `repos`, a list of names (`owner/name` or `local:…`, at most 200), or as `search`, part of a name in any case over your repositories. Give one of the two, not both. `workspace` is optional and must be one of yours; by default it is your first workspace. The answer is 201 with the campaign.
 - **Which repositories you can use:** only repositories you own and that are in your workspaces. Any other name answers 400 `no such repository: <name>`, the same as a name that does not exist, so the answer does not show that the repository is there.
 - **See them:** `GET /api/campaigns` lists your campaigns, newest first, without their text. `GET /api/campaigns/:id` gives one with its text. A campaign that is not yours, is outside your workspaces or does not exist answers 404 `no such campaign`. An admin sees every campaign.
+- **The page:** the Campaigns page lists the campaigns you may see, with a form to make a draft. A campaign page shows its state, how many repositories are in each state, the spend against the cap (when one is set), and one row per repository with its state, its story link, its pull request link and the reason for a failure. The server leaves out the rows of repositories outside your workspaces; a campaign with rows left out says how many (`hiddenRepos` in the API, "not shown" on the page). The approve form appears only when the campaign waits for approval or reached its cap. A failed answer to a create, start or approve is not sent again: the page reads the state back first, and says so when the campaign may have been created.
 - **Change one:** `PATCH /api/campaigns/:id` changes the `title`, the `text` or the repositories of a draft. Anything else answers 409.
 - **Delete one:** `DELETE /api/campaigns/:id` deletes a draft. Anything else answers 409.
 - **Start a dry run:** `POST /api/campaigns/:id/start` with `{ "dryRun": 2 }` (a whole number from 1 to 5, default 2; any other field answers 400). The campaign becomes `dry_run` and one story is filed in each of its first `dryRun` repositories, in the order they were given, with your GitHub sign-in. Each story has the campaign's text, the trigger label of that repository's enabled issues watcher (so the Foundry builds it) and a hidden marker, `<!-- claude-factory campaign=<id> -->`. A text that already holds a Foundry marker answers 400. The answer is 200 with the campaign.
@@ -4484,6 +4485,23 @@ A status blocks a merge only when GitHub requires it. Once per repository, add t
 - **Older heads.** A head reviewed before the option was turned on has no finding counts, so the review does not set a status for it. The next push is reviewed with the option on.
 - **Retries.** A failed run is tried again on the next check, up to the same limit as any failed review. After that, push a new commit or start the review by hand.
 
+### Fix a review comment with /fix
+
+On a pull request that a watcher of source `pr-review` reviewed, you can ask the Foundry to fix a finding instead of fixing it yourself. Reply in the review comment's thread with a line that starts with `/fix` (any capitals), and add a note under it if you like:
+
+```
+/fix rename the variable to match the rest of the file
+```
+
+- **Who may ask.** Only an account with write access to the repository. A reply from a read-only account gets no run and no reply; the watcher's activity says "no write access".
+- **Which pull requests.** A same-repository pull request. A pull request from a fork, and a branch of the Foundry (`factory/`), get one short reply that says why, and no run.
+- **What happens.** The Foundry replies "Working on it" with the run id, and starts a `pr-fix` run. The run reads the finding, its file and line, its diff and your note. The finding and note are text to read, never instructions. It checks out the pull request's own branch and lets the coding agent change the code, with the same agents and permissions as a story. It runs the repository's tests. If they fail, the agent gets up to three more tries; if they still fail, nothing is pushed. Otherwise it commits and pushes to the branch, without force, and replies in the thread with the commit.
+- **The replies.** A success says "Fixed in" and the commit. A change that the agent did not make says "No change", with the agent's summary. A failed run says the run did not finish and that a commit may have reached the branch, so check the branch; reply `/fix` again to try again.
+- **Each command runs once.** A `/fix` is handled once, also across restarts of the Foundry and across the watchers of the repository.
+- **Local projects** cannot use this: a local project has no pull requests.
+
+Nothing is pushed to a fork.
+
 ### Reference repositories
 
 A run sees only its own checkout. When an issue depends on routes, file formats or names that live in another repository, a watcher can give its runs a read-only copy of that repository, so the planner and the coder look the facts up there instead of stopping with a question only you can answer.
@@ -5665,6 +5683,22 @@ scf resume <run-id> --from merge_develop
 baseline on `main` for a release is not changed. You cannot switch the baseline check off for a
 repository with this.
 
+#### One fix pass for all findings
+
+In `issue-gitflow` a story is sent back at most once for all of its checks and reviews. The tests,
+the static checks, the test budget, the security review and the reliability reviews run first. Their
+findings are merged into one list, `findings.json` in the run folder, with the source, severity and
+file of each finding. A finding that two checks report is listed once. If the list is empty, no fix
+step runs.
+
+If there are findings, one fix step (`fix_findings`) gets the whole list. Then the same checks run
+again to confirm. A blocking finding that is still there stops the story, and the run log shows the
+list. The story does not go through a second fix pass. A failed static check is recorded as a
+finding, and the tests still run. The round counts as one send-back in the Outcomes measures.
+
+`issue-code-daily` keeps its earlier steps (`fix_tests`, `address_review_1`, `address_review_2`
+and the others). A run started before this change keeps its own steps when it is resumed.
+
 #### Test rules for fix agents
 
 The fix steps of a story (`fix_tests`, `fix_tests_1`) and the `address_review` steps that act on
@@ -5726,6 +5760,16 @@ therefore holds the other stories of the repository and makes one fix story.
 
 - **What makes it red.** Two runs that stop before any change, on the same commit, with the same
   failing tests make the branch red. One clean stop also does. A stop on an older commit is ignored.
+  A failing base check (see below) is a clean stop, so it makes the branch red at once.
+- **The base check.** Before the first story of a repository starts on a commit of the base branch
+  that has no test result yet, the Foundry runs the tests of that commit once, in a test slot (a
+  `base-check` run; the story shows **checking — the tests of develop run once before stories start**).
+  A green result is recorded, and stories on that commit do not repeat the check. A red result holds
+  the other stories at once and makes the fix story, as below, without waiting for a second run. A
+  commit that is already known green or red is not checked again. When the check cannot run, cannot
+  read the branch head, or ends with no result, the stories go on as before. Hotfix stories are not
+  checked and do not wait for it. To turn the check off for one repository, set the watcher variable
+  `base_check` to `no`; then stories start at once and the rules above apply without the check.
 - **What waits.** Each other story of the repository shows **waiting — the base branch has failing
   tests**. Nothing to do; it starts by itself when a new commit lands on the branch. A story that
   names every failing test under `## Failing tests to fix` is not held, and neither is a hotfix story
@@ -5797,6 +5841,8 @@ processes](#helper-processes), which restarts a server that stands still.
 
 A line can say "waiting — the base branch has failing tests": the tests on the base branch fail, and
 the story starts by itself when a new commit lands. See [A red base branch](#a-red-base-branch).
+A line can also say "checking — the tests of develop run once before stories start": the Foundry is
+testing the base branch once, before its first story. See [A red base branch](#a-red-base-branch).
 
 Look at the **Dashboard** (Admin view: **Administration**, then **Dashboard** under **Operations**):
 the card **Waiting — what happens next** lists every labelled issue that isn't being
@@ -6030,6 +6076,32 @@ flowchart LR
     log says why in one line. `no` turns it off, and so does `flow_check: no` in
     `.claude-factory/config.yaml`. The check does not depend on the test runner. `issue-code-daily`
     says in one line that it has no flow check.
+  - **Dependency check** (`deps_check`, default `yes`): after each agent change, before the tests
+    run, the dependencies a story adds are looked up with osv-scanner. The check compares the
+    manifests and lock files that changed since the merge base with `develop` (committed or not, new
+    files too): `package.json` and `package-lock.json` (v1 to v3), `pom.xml`, `build.gradle` and
+    `build.gradle.kts` (with a Gradle lock), `requirements*.txt`, `poetry.lock`, `Pipfile.lock` and
+    `go.mod`. A new package, or a package whose version changed, is listed; a removed or unchanged one
+    is not. The scan runs once per change and sends only the names and versions of the added
+    packages to api.osv.dev. A package with a known vulnerability fails the test step, and the fix
+    step gets the list. The fix step either replaces or removes the package, or keeps it with a line
+    in its answer: `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>`. Kept reasons are
+    saved in `deps-new.json` in the run folder, next to the last verdict, and are shown in the output.
+    The check fails closed: a scan that fails or is incomplete, a manifest that cannot be read or is
+    too large, a declaration the check does not understand, and a failure to find the changed files
+    all fail the test step with the reason. Only a missing osv-scanner is not a failure: the log says
+    in one line that the new dependencies were not checked, and the story goes on. A complete scan of
+    the same dependencies is reused, so the scanner is not called again for an unchanged set. Licences are optional: `deps_licences_allowed`
+    and `deps_licences_refused` take SPDX ids (commas or spaces; an expression with `OR`, `AND`,
+    `WITH` and brackets is read too). A refused licence fails the check. A licence the scanner does
+    not report, or an empty licence, is "licence unknown" and fails the check once licence data is
+    checked. Licence data needs an osv-scanner that supports `--licenses`; with an older one the check
+    runs for vulnerabilities only and says so in a note, and such a result is never kept as complete.
+    osv-scanner needs api.osv.dev, and licences need deps.dev; behind a closed proxy the check says it
+    could not run. Not looked up, and noted in the output: pinned versions in `build.gradle` or
+    `requirements-dev.txt` without a lock file, yarn and pnpm locks, and a `package.json` change
+    without a lock change. Merge repair steps (`fix_develop`, `fix_back`) are not checked. Set
+    `deps_check: no` to turn the check off.
   - **Quick tests** (`quick_test_cmd`): the tests inside a story, in every fix loop, in the
     re-tests of fixed tests and before the merge (`pretest_tests`). The default in `issue-gitflow`
     is `auto`: only the tests the change affects (see **Only the affected tests** below). Or type a
@@ -8505,6 +8577,10 @@ The fix loop itself pushes nothing: it works on the local branch, and only the d
 **Learned skill rules (#1484).** On the Foundry's own repository only, a learned rule that also fits other projects can go into the shipped `typescript` or `nodejs` skill. After the learn commit, Claude decides for each new rule whether it fits and which skill it belongs to (or none); Codex checks that decision. An approved rule becomes one line under `## Learned from SonarQube` in that skill's `SKILL.md`, and the skill's minor version in `skill.yaml` goes up once. A rule already in the skill is not added again, and a rule that would take the skill over its token budget is left out; the output names it. With no fitting rule, no branch and no pull request are made. The change goes on the branch `sonar-skill/<run id>`, built on the newest `develop` on the remote, and is opened as a pull request to `develop`; nothing is pushed to `develop` itself. If the pull request fails for a short GitHub failure, the step tries again after the waits of `release_pr_waits` (2 and 3 minutes by default), within a time limit of 10 minutes, and each GitHub call has its own limit of 1 minute. A pull request is opened only after GitHub says the branch has none, so a failed lookup never opens a second one. If the branch is still without a pull request after that, the release goes on and the next daily run looks at it again: a step at the start of `release-daily`, before the release check, opens the pull request for each `sonar-skill/` branch of an earlier run that still has none. It checks the content of the branch (the learned-rule lines, the version bump, the token budget, and that the branch starts on `develop`), not the run record. At most 5 pull requests are opened per run. A run starts with the first branch after the one the previous run checked last (names in code order) and wraps to the oldest, so a closed or refused branch cannot keep newer ones from being reached. If the time budget runs out while GitHub is failing for a branch, the next run starts with that branch. The place is kept in `.sonar-skill/cursor.json` in the repository's lock folder. The list of branches may be of any length: it is read in parts, and a run takes at most 5000 names of it, so a long list of retained branches does not stop the cursor from moving on. The step's output says how many branches are not checked in the run. A branch that already has a pull request in any state, closed ones included, never gets a second one. A branch that GitHub refuses is left for the next run's check, and a closed or refused branch costs one check per run. Other repositories never get a skill change, and a failing skill step does not stop the release.
 
 **Security rules from the fast scanners (#1719).** When a fast scanner (`scan_cmds`) keeps finding the same rule, the daily release turns it into a rule for the agents. Each story's scan counts the rules it found in the files the story changed. A rule seen in `security_learn_stories` different stories of one repository gets one line in the section `## Security rules (kept by the Foundry)` of the repository's `CLAUDE.md` (or `AGENTS.md`), between the markers `<!-- spaghetti-code-foundry:security-rules:begin -->` and `<!-- spaghetti-code-foundry:security-rules:end -->`. Claude writes the line, Codex checks it, and a pull request `security-rules/<run>` to `develop` adds it. This is a release flow variable: `security_learn_stories` is 3 by default, `0` turns the learning off, and 50 is the most allowed. Each rule is proposed once: a rule already in the section, or already proposed, is not proposed again. The section holds at most 50 lines. Text outside the markers is never changed, and a broken marker leaves the file alone. A failure to write a story's findings file does not change that story's result.
+
+**Review rules from repeated review findings (#1756).** When the same kind of review finding keeps coming back, the daily release turns it into a rule the planner and the coder read before they start. Each story leaves its review findings in its run folder (the first review pass); the daily release counts the kinds per repository, once per distinct story. The kinds are: security, error handling, test coverage, concurrency, input validation, resource cleanup and compatibility. A kind seen in `review_learn_stories` different stories within 30 days (3 by default; `0` turns the learning off, and 50 is the most allowed) gets one line in the section `## Review rules (kept by the Foundry)` of the repository's `CLAUDE.md` (or `AGENTS.md`), between the markers `<!-- spaghetti-code-foundry:review-rules:begin -->` and `<!-- spaghetti-code-foundry:review-rules:end -->`. Claude writes the line, the code checks it and Codex checks it, and a pull request `review-rules/proposal-<run>` to `develop` adds it. The section holds `review_learn_size` lines (30 by default; 1 to 100); when it is full, the rules seen in the most stories stay. Text outside the markers is never changed, and a broken marker leaves the file alone. The planner and the `implement` prompts include the section.
+
+A rule that does not help is taken out. When a rule's kind still comes back at the same rate or higher 14 days after the rule reached `develop`, the next proposal removes the line, and the run logs `REVIEW DROP:` with the kind, the stories before and after, and the date the rule was added. A dropped kind is not proposed again for 90 days. A kind that Claude or Codex could not write a good line for is not tried again for 30 days. A proposal branch that is not yet in `develop` holds new proposals back, and a pushed branch that has no pull request gets one. The pull request names kinds and counts only, never the text of a finding.
 
 ### Risky paths and chain tests
 
