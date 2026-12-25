@@ -72,6 +72,8 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/board/:id` | admin | Board with the repository picked | yes | |
 | `#/epics` | admin | Epics in the nav | yes | Not prototyped |
 | `#/epics/:id` | admin | Epics in the nav (detail page) | yes | Not prototyped |
+| `#/campaigns` | admin | Campaigns link on the Epics page | yes | Not prototyped |
+| `#/campaigns/:id` | admin | Campaigns link on the Epics page (detail page) | yes | Not prototyped |
 | `#/refinement` | both | Refinement in the nav | yes | Not prototyped; list unchanged |
 | `#/refinement/:id` | both | Session page | yes | Not prototyped; unchanged |
 | `#/flows` | admin | Flows in the nav | yes | Not prototyped |
@@ -118,6 +120,8 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `/user/#/repos/:id` | user | One repository, in sections | yes | Not prototyped |
 | `/user/#/epics` | user | Epics in the nav | yes | Not prototyped |
 | `/user/#/epics/:id` | user | Epics in the nav (detail page) | yes | Not prototyped |
+| `/user/#/campaigns` | user | Campaigns link on the Epics page | yes | Not prototyped |
+| `/user/#/campaigns/:id` | user | Campaigns link on the Epics page (detail page) | yes | Not prototyped |
 | `/user/#/refinement` | user | Refinement in the nav | yes | Not prototyped |
 | `/user/#/refinement/:id` | user | Session page | yes | Not prototyped |
 | `/` (no hash) | admin | Home | yes | Nothing waiting: Home, empty state (was Flows) |

@@ -171,10 +171,11 @@ describe("factory-check and its gates", () => {
       ["false", 1, "static checks FAILED (exit 1)"],
       ["no-such-program-xyz", 0, "static checks could not run (exit 127) — skipped"],
       ["off", 0, "static checks: off (static_check_cmd is empty or off)"],
-    ])("static_check_cmd %s gives the same line as run_tests", async (cmd, code, line) => {
+    ])("static_check_cmd %s gives the same line as run_tests_3", async (cmd, code, line) => {
       settings({ staticCheckCmd: cmd });
       const mine = fc("static");
-      const gate = await alone("run_tests", { static_check_cmd: cmd, test_cmd: "true" });
+      // run_tests_3 stops at a failed static check; the two story passes (#1755) record it as a finding and go on.
+      const gate = await alone("run_tests_3", { static_check_cmd: cmd, test_cmd: "true" });
       expect(mine.code, mine.out).toBe(code);
       expect(gate.exitCode === 0, gate.output).toBe(code === 0);
       expect(lines(mine.out, "static checks")).toEqual(lines(gate.output, "static checks"));
@@ -370,10 +371,10 @@ describe("factory-check and its gates", () => {
       expect(ids.get("claim_areas")).toBe("gate_checks");
       expect(ids.get("gate_checks")).toBe("implement");
       const p = prompts(flow);
-      for (const id of ["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_security", "fix_tests_3", "address_review_1", "address_review_2", "address_security", "fix_chain", "address_reliability", "fix_fixed_tests"]) {
+      for (const id of ["implement", "fix_guard", "fix_tests_3", "fix_findings", "fix_chain", "address_reliability", "fix_fixed_tests"]) {
         expect(p.get(id), id).toContain("{{steps.gate_checks.output}}");
       }
-      expect(p.get("fix_tests")).toContain("A failed static check");
+      expect(p.get("fix_findings")).toContain("A failed static check");
       expect(flow.defaults.allowed_tools).toContain("Bash(factory-check *)");
     });
 

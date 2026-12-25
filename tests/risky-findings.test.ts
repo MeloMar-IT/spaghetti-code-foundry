@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -12,7 +13,9 @@ import { cleanupStory, story } from "./helpers/risky-story.js";
 // changed behaviour blocks; the rest goes to one follow-up story. The steps run alone (risky_round, risky_approve) with the fake gh.
 const flow = loadFlow("issue-gitflow", process.cwd()).flow;
 const review = flow.steps.find((s) => s.id === "reliability_review") as ClaudeStep;
-const blocks = (text: string) => new RegExp(review.routes![0]!.if, "m").test(text);
+// issue-gitflow's review has no routes any more (#1755: risky_collect decides); the rule they held is the daily flow's
+const routed = (loadFlow("issue-code-daily", process.cwd()).flow.steps.find((s) => s.id === "reliability_review") as ClaudeStep).routes!;
+const blocks = (text: string) => new RegExp(routed[0]!.if, "m").test(text);
 
 const ROUND1 = [
   "[high] [changed] src/queue.ts:10 a crash loses the queue; write the file first",
@@ -60,7 +63,7 @@ describe("what blocks", () => {
   });
 
   it("a review with only a [medium] finding and VERDICT: APPROVE goes on", () => {
-    const pass = new RegExp(review.routes![1]!.if, "m");
+    const pass = new RegExp(routed[1]!.if, "m");
     expect(blocks(UNRELATED_MEDIUM)).toBe(false);
     expect(pass.test(UNRELATED_MEDIUM)).toBe(true);
   });
@@ -210,6 +213,22 @@ describe("finding ids and the coder's disagreement (#1809)", () => {
     expect(again.output).toContain("- F1 (after round 1): the file is already written first");
   });
 
+  it("reads the DISAGREE lines of fix_findings (#1755), the answer that ran later, and only for known ids", async () => {
+    const st = story();
+    await step("risky_round", st, [["reliability_review", ROUND1]]);
+    // the one fix step of issue-gitflow answers the first round; an older address_reliability answer is not the one read
+    const r = await step("risky_round", st, [
+      ["reliability_review", ROUND1],
+      ["address_reliability", "DISAGREE F1: an old answer"],
+      ["fix_findings", "Done.\nDISAGREE F1: the file is already written first\nDISAGREE F77: unknown id"],
+      ["reliability_review", ROUND2],
+    ]);
+    expect(r.output).toContain("- F1 (after round 1): the file is already written first");
+    expect(r.output).not.toContain("an old answer");
+    expect(r.output).not.toContain("F77");
+    expect(stored(st).rounds[0]!.answered).toBe(3);
+  });
+
   it("a [question] or [reason wrong] line blocks", async () => {
     for (const tag of ["[question]", "[reason wrong]"]) expect(blocks(`[high] [changed] ${tag} (F1) a.ts:1 is the lock released?`), tag).toBe(true);
     const r = await step("risky_round", story(), [["reliability_review", "[high] [changed] [question] (F1) a.ts:1 is the lock released?"]]);
@@ -235,5 +254,24 @@ describe("finding ids and the coder's disagreement (#1809)", () => {
     expect(r.output).toContain("- F1: [high] [changed] a.ts:1 old");
     const done = await step("risky_approve", st, [["reliability_review", "x"], ["address_reliability", "y"], ["reliability_review", "Fine.\nSEVERITY: none\nVERDICT: APPROVE"]]);
     expect(done.output).toMatch(/^RELIABILITY_FINDINGS: 1 fixed, 0 to a follow-up story, 2 review round\(s\)/m);
+  });
+});
+
+describe("record stops with an error when the ledger cannot be saved (#1755 review)", () => {
+  it("exits 1, so risky_collect does not build a list without the ledger", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ledger-"));
+    try {
+      // a run folder that is a plain file: the save cannot write into it
+      const notFolder = join(tmp, "not-a-folder");
+      writeFileSync(notFolder, "x");
+      const r = spawnSync(process.execPath, [resolve("tools/risky-findings.mjs"), "record", notFolder], {
+        encoding: "utf8",
+        env: { ...process.env, FACTORY_RAN_RELIABILITY_REVIEW: "1", FACTORY_OUT_RELIABILITY_REVIEW: "[high] [changed] src/a.ts:1 a crash\nVERDICT: CHANGES" },
+      });
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain("not recorded");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

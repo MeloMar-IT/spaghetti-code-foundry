@@ -43,6 +43,8 @@ export interface LearnedRule {
   text: string;
   /** How many findings of the rule were fixed (summed over runs). */
   count: number;
+  /** The day the rule was proposed (YYYY-MM-DD); only the review rules (#1756) have it, and only for reading. */
+  since?: string;
 }
 
 export type RulesSection =
@@ -51,6 +53,31 @@ export type RulesSection =
   | { state: "ok"; rules: LearnedRule[]; start: number; end: number };
 
 const LINE_FORM = /^- (.{1,300}) \(SonarQube ([\w.-]{1,60}:[\w.-]{1,80}), fixed (\d{1,9}) times\)$/;
+
+/** A section the Foundry keeps in the instruction file: its markers, its heading and the form of its lines. */
+export interface SectionForm {
+  begin: string;
+  end: string;
+  heading: string;
+  /** The rule of a line, undefined when the line cannot be read. */
+  read(line: string): LearnedRule | undefined;
+  format(r: LearnedRule): string;
+}
+
+export const formatRule = (r: LearnedRule): string => `- ${r.text} (SonarQube ${r.rule}, fixed ${r.count} times)`;
+
+/** The SonarQube section; the form every caller gets without asking for another. */
+export const SONAR_FORM: SectionForm = {
+  begin: RULES_BEGIN,
+  end: RULES_END,
+  heading: RULES_HEADING,
+  read(line) {
+    const m = LINE_FORM.exec(line);
+    const rule = m?.[2];
+    return m && rule !== undefined ? { rule, text: m[1] ?? "", count: Number.parseInt(m[3] ?? "0", 10) } : undefined;
+  },
+  format: formatRule,
+};
 
 const occurrences = (text: string, needle: string): number[] => {
   const at: number[] = [];
@@ -62,27 +89,26 @@ const occurrences = (text: string, needle: string): number[] => {
 const alone = (text: string, at: number, marker: string): boolean => (at === 0 || text[at - 1] === "\n") && (text.length === at + marker.length || text[at + marker.length] === "\n");
 
 /** The section between the markers. `broken`: the markers or a line in it cannot be read; the file is then left alone. */
-export function parseRulesSection(file: string): RulesSection {
-  const begins = occurrences(file, RULES_BEGIN);
-  const ends = occurrences(file, RULES_END);
+export function parseRulesSection(file: string, form: SectionForm = SONAR_FORM): RulesSection {
+  const begins = occurrences(file, form.begin);
+  const ends = occurrences(file, form.end);
   if (begins.length === 0 && ends.length === 0) return { state: "none" };
   const [b] = begins;
   const [e] = ends;
   if (begins.length !== 1 || ends.length !== 1 || b === undefined || e === undefined) return { state: "broken", why: "the markers are not there once each" };
   if (e < b) return { state: "broken", why: "the end marker comes before the begin marker" };
-  if (!alone(file, b, RULES_BEGIN) || !alone(file, e, RULES_END)) return { state: "broken", why: "a marker is not alone on its line" };
+  if (!alone(file, b, form.begin) || !alone(file, e, form.end)) return { state: "broken", why: "a marker is not alone on its line" };
   const rules: LearnedRule[] = [];
   const seen = new Set<string>();
-  for (const raw of file.slice(b + RULES_BEGIN.length, e).split("\n")) {
+  for (const raw of file.slice(b + form.begin.length, e).split("\n")) {
     const line = raw.trimEnd();
-    if (line === "" || line === RULES_HEADING) continue;
-    const m = LINE_FORM.exec(line);
-    const rule = m?.[2];
-    if (!m || rule === undefined || seen.has(rule)) return { state: "broken", why: "a line of the section cannot be read" };
-    seen.add(rule);
-    rules.push({ rule, text: m[1] ?? "", count: Number.parseInt(m[3] ?? "0", 10) });
+    if (line === "" || line === form.heading) continue;
+    const r = form.read(line);
+    if (!r || seen.has(r.rule)) return { state: "broken", why: "a line of the section cannot be read" };
+    seen.add(r.rule);
+    rules.push(r);
   }
-  return { state: "ok", rules, start: b, end: e + RULES_END.length };
+  return { state: "ok", rules, start: b, end: e + form.end.length };
 }
 
 export interface RuleChange {
@@ -91,6 +117,8 @@ export interface RuleChange {
   add: number;
   /** The line of a new rule; without it only a known rule is counted. */
   text?: string;
+  /** The day of a new rule (see `LearnedRule.since`). */
+  since?: string;
 }
 
 /** The final list: highest count first, a rule that was there first on a tie, then the rule key; cut to `size`. */
@@ -100,37 +128,43 @@ export function rankRules(existing: readonly LearnedRule[], added: readonly Lear
   return { kept: all.slice(0, size).map((x) => x.r), dropped: all.slice(size).map((x) => x.r.rule) };
 }
 
-export const formatRule = (r: LearnedRule): string => `- ${r.text} (SonarQube ${r.rule}, fixed ${r.count} times)`;
-const render = (rules: readonly LearnedRule[]): string => [RULES_BEGIN, RULES_HEADING, "", ...rules.map(formatRule), RULES_END].join("\n");
+const render = (rules: readonly LearnedRule[], form: SectionForm): string => [form.begin, form.heading, "", ...rules.map((r) => form.format(r)), form.end].join("\n");
 
 /**
  * The file with the changes in the section; the text outside the section is never touched. A known rule only gets a higher count.
  * `doc` is undefined when the section is broken; without a change the file is returned as it is. `added` and `dropped` are the new
  * rules inside and outside the section, from the same ranking (after the counts went up) that the section is written from.
  */
-export function sectionWithRules(file: string, changes: readonly RuleChange[], size: number): { doc: string | undefined; added: string[]; dropped: string[] } {
-  const section = parseRulesSection(file);
+export function sectionWithRules(
+  file: string,
+  changes: readonly RuleChange[],
+  size: number,
+  form: SectionForm = SONAR_FORM,
+  removed: readonly string[] = [],
+): { doc: string | undefined; added: string[]; dropped: string[] } {
+  const section = parseRulesSection(file, form);
   if (section.state === "broken") return { doc: undefined, added: [], dropped: [] };
-  const existing = section.state === "ok" ? section.rules : [];
+  // `removed` rules are taken out before the ranking (the review rules that did not help, #1756)
+  const existing = (section.state === "ok" ? section.rules : []).filter((r) => !removed.includes(r.rule));
   const counted = new Map(existing.map((r) => [r.rule, { ...r }]));
   const added = new Map<string, LearnedRule>();
   for (const c of changes) {
     const known = counted.get(c.rule);
     if (known) known.count += c.add;
-    else if (c.text !== undefined && !added.has(c.rule)) added.set(c.rule, { rule: c.rule, text: c.text, count: c.add });
+    else if (c.text !== undefined && !added.has(c.rule)) added.set(c.rule, { rule: c.rule, text: c.text, count: c.add, ...(c.since === undefined ? {} : { since: c.since }) });
   }
-  if (changes.length === 0 || (section.state === "none" && added.size === 0)) return { doc: file, added: [], dropped: [] };
+  if ((changes.length === 0 && removed.length === 0) || (section.state === "none" && added.size === 0)) return { doc: file, added: [], dropped: [] };
   const ranked = rankRules([...counted.values()], [...added.values()], size);
   const inside = ranked.kept.map((r) => r.rule).filter((r) => added.has(r));
   const outside = ranked.dropped.filter((r) => added.has(r));
-  if (section.state === "ok") return { doc: file.slice(0, section.start) + render(ranked.kept) + file.slice(section.end), added: inside, dropped: outside };
+  if (section.state === "ok") return { doc: file.slice(0, section.start) + render(ranked.kept, form) + file.slice(section.end), added: inside, dropped: outside };
   const lead = file === "" ? "" : file.endsWith("\n") ? "\n" : "\n\n";
-  return { doc: `${file}${lead}${render(ranked.kept)}\n`, added: inside, dropped: outside };
+  return { doc: `${file}${lead}${render(ranked.kept, form)}\n`, added: inside, dropped: outside };
 }
 
 /** The file of `sectionWithRules`. */
-export function withRules(file: string, changes: readonly RuleChange[], size: number): string | undefined {
-  return sectionWithRules(file, changes, size).doc;
+export function withRules(file: string, changes: readonly RuleChange[], size: number, form: SectionForm = SONAR_FORM): string | undefined {
+  return sectionWithRules(file, changes, size, form).doc;
 }
 
 export interface RuleToLearn {

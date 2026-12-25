@@ -97,7 +97,7 @@ describe("the red branch chain, from two baseline stops to the end of the incide
   };
 
   const watcher = () => new Watcher(WatcherSchema.parse({
-    id: "w", github_repo: REPO, flow: "issue-gitflow", max_per_tick: 5, vars: { test_cmd: "true" },
+    id: "w", github_repo: REPO, flow: "issue-gitflow", max_per_tick: 5, vars: { test_cmd: "true", base_check: "no" },
   }), { scheduler, runsDir: runsDir(), repo: gh.tmp, log: () => {} });
   const head = (sha: string) => { process.env.FAKE_GH_MAIN_SHA = sha; };
   const story5 = () => {

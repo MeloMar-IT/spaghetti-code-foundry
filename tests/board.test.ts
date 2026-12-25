@@ -25,8 +25,9 @@ const REVIEW = "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 
 const FLOWS: Record<string, Groups> = {
   "issue-gitflow": [
     ...g("planning", "pull_ticket feature_branch baseline_tests fetch_main baseline_main hotfix_branch plan plan_review revise_gate revise_plan wait_for_story send_back split_check split_rewrite split_gate approve_split create_split size_gate force_split risk_gate plan_rewrite approve_plan close_parts claim_areas wait_for_area"),
-    ...g("coding", "gate_checks implement guard fix_guard run_tests fix_tests"),
-    ...g("reviewing", "test_budget_1 review_1 address_review_1 run_tests_1 fix_tests_1 review_gate test_budget_2 review_2 address_review_2 run_tests_2 fix_tests_2 security_gate security_review security_round address_security run_tests_security fix_tests_security security_settle risky_check risky_round reliability_review reliability_question reliability_reread fix_chain address_reliability run_tests_3 fix_tests_3 risky_approve docs final_guard fixed_tests fix_fixed_tests"),
+    // issue-gitflow has one fix step for all findings (#1755): no fix_tests, address_review_*, review_gate or the security fix loop
+    ...g("coding", "gate_checks implement guard fix_guard run_tests"),
+    ...g("reviewing", "test_budget_1 review_1 security_gate security_review security_round security_settle risky_check risky_round reliability_review risky_collect reliability_question reliability_reread fix_chain address_reliability run_tests_3 fix_tests_3 risky_approve findings_list fix_findings run_tests_1 test_budget_2 review_2 findings_confirm docs final_guard fixed_tests fix_fixed_tests"),
     ...g("merging", "commit push_feature merge_scan_gate pretest_merge pretest_tests merge_develop merged_scan_gate batch_scan_gate wait_develop resolve_conflicts finish_merge check_merge test_develop red_develop fix_develop commit_develop_fix fix_scan_gate risky_gate_develop push_develop wait_local_tree wait_quiet_develop merge_main merged_main_scan_gate test_main red_main push_main merge_back merged_back_scan_gate wait_back resolve_back finish_back check_merge_back test_back red_back fix_back commit_back_fix risky_gate_back risky_check_back reliability_review_back risky_back_stop push_back hotfix_done tag_hotfix report"),
     ...g("planning", "baseline_failed"),
   ],

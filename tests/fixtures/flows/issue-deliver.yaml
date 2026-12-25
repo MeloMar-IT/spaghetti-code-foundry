@@ -190,6 +190,7 @@ steps:
 
       Investigate before you write (this is the most important part):
       - Read CLAUDE.md, the design docs it points to, and the parts of the code this issue touches.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and make the plan follow its rules.
       - Find the existing classes, interfaces and patterns to reuse or extend, and how similar features
         were built. Check how the code is tested today (test style, helpers, fixtures).
       - Verify every class, file, function and module you mention actually exists as you describe it.
@@ -856,6 +857,7 @@ steps:
 
       Follow the repository's CLAUDE.md conventions.
       - If CLAUDE.md or AGENTS.md has a section "SonarQube rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
+      - If CLAUDE.md or AGENTS.md has a section "Review rules (kept by the Foundry)", read it (in whichever of the two files has it) and follow its rules in your change.
       - Add or update tests for everything you change.
       - Test data never uses values shaped like secrets (webhooks, tokens, keys): use only `https://example.invalid/...` or clearly fake placeholders.
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
@@ -2070,7 +2072,7 @@ steps:
       and [untouched] points alone. Fix each blocking point with the smallest change. If you do not fix one, write
       `DISAGREE F<n>: <your reason>` (id from the list), or it is reported again.
       For a fixed blocking point with no real-chain test, add one (or extend one).
-      No tests for other points. Keep tests passing; no docs yet.
+      Add no tests for other points. Keep tests passing; no docs yet.
       Never remove an area, a path or a chain test from `risky_paths` in `.claude-factory/config.yaml`, and never delete, disable, skip, rename or weaken a chain test. The risky check also reads the config at the story's base, so removing one never makes it pass.
 
       Rules for tests (for every test runner):
