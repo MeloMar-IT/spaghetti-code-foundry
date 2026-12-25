@@ -1013,11 +1013,15 @@ What it does, in order (each step shows on the run page):
    - A finding on any other line goes into the review body.
    - With no confirmed finding, the review is one short text that says so.
 
-The review event is `COMMENT`: it never approves and never requests changes. One review is posted per head commit. A second run for the same head commit does not post again, and a push of a new commit to the pull request is reviewed on the next run.
+The review event is `COMMENT`: it never approves and never requests changes. One review is posted per head commit. A second run for the same head commit does not post again.
+
+**A new push is reviewed only where it changed.** The Foundry keeps the commit it last reviewed in a hidden marker in its review. On a new head commit, the review covers only the diff from that commit to the new head, and the review text says "the changes since commit …". The files the review reads are still shown in full for context (`pr-full.diff`), and the agents are told to report only what the incremental diff covers. The run falls back to a full review when no earlier commit can be used, for example after a force push; `scope.md` in the run folder says which of the two it was and why. With the merge check on (below), every review is a full one.
+
+**Earlier comments that are fixed are resolved.** After the review is posted, the Foundry resolves its own earlier line comments on the pull request that both agents call fixed. Each thread is read again just before it is resolved, and a thread is resolved only if it is unresolved, has one comment and was written by the Foundry's GitHub login. Threads that a person wrote or replied to are never touched. If the head of the pull request has changed while the run was going, the resolving is skipped and the run says so. A resolve that fails makes the step exit 1 with "N of M"; a rerun does not post the review again and resolves only what is left. `resolved.json` in the run folder lists the threads that were resolved.
 
 The run needs a GitHub repository and the GitHub App with `pull_requests: write`. The local store cannot post a review, so the run stops there.
 
-**Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
+**Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. With the merge check on, a new head commit is reviewed in full again (not only what changed), so a problem that was reported before and is still there keeps the status at `failure`; it can then get a second line comment. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
 
 #### Review rules
 
@@ -1460,7 +1464,7 @@ The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Faults in your product
 
-A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7 and 8 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1638).
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7, 8 and 9 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1807, #1638).
 
 - **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
 
@@ -1486,6 +1490,8 @@ A product can tell the Foundry about a fault in the running product, so the faul
   - Each step is in the audit log: `fault-urgent`, `hotfix-approve` and `hotfix-decline`, with the fault id as the target. The decision is saved only after its audit line is written, and a refused decision writes no line.
   - The mark and the decision are kept in `product-faults.stories.json`, beside the fault record.
 - **Check after the release (#1806):** when the fix's tag is released, the fault goes to `verifying` for a quiet window of 24 hours (`verify_hours` under `product_signals.repositories.<owner/name>` in `config.yaml`, 1 to 720). If no new alert and no failed health check comes in that window, the Foundry adds one comment that names the tag and the window, and closes the story. A new alert or failed health check after the release reopens the fault and its story, with one comment that has no alert text. A health check is sent to the same signed route as an alert, with the body `{"kind":"health","ok":false}`; `ok: true` is not stored. A bug story is no longer closed by the merge into `develop`; it is closed by this check, so it stays open until the fix is released. A check that cannot write its comment or close the story is tried again at the next check, and no comment is repeated.
+- **Serious faults and their incident (#1807):** a fault is serious when it is marked urgent or came back after its fix was released. Each time it happens it is recorded as a `product-fault` incident (see [Incidents the Foundry records](#incidents-the-foundry-records), the kinds table), and the incident ends when the check after the release says `gone`. Ten minutes later the Foundry writes its postmortem ([Postmortems of incidents](#postmortems-of-incidents)) with the cause, the fix and the check.
+- **Postmortem and follow-up stories (#1807):** the postmortem is filed as an issue in the fault's own repository, never in `monitor.report_to`. Only a private repository gets the first frame of the stack; a public one gets the issue without that line. An existing issue is taken up only when the sign-in account of the repository wrote it. Two follow-up stories are then made, "Add a test for the cause" and "Report this fault sooner", once each for each fault. While the story guard says no (quiet time, circuit breaker is open), the postmortem and its stories wait. Without an eligible sign-in for the repository, the step stays pending and is tried again at the next check.
 - **Public repositories:** a repository that is public, or whose visibility GitHub does not answer for, gets a story with only a cleaned summary: no alert text and no first frame. The full text stays in the Foundry and the story links to `#/product-faults/<id>`, when `server.public_url` is set. A private repository gets the cleaned text of the alert too (the last 60 lines, at most 4,000 characters).
 - **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial.
 - **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
@@ -4854,7 +4860,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The seven kinds:
+separate faults of the same kind make two records. The eight kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4865,6 +4871,7 @@ separate faults of the same kind make two records. The seven kinds:
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 | `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
+| `product-fault` | a product fault is marked urgent, or came back after its fix was released (see [Faults in your product](#faults-in-your-product)) | the check after the release says the fault is gone |
 
 The `branch-red` finding comes half an hour before the `red-branch` incident. A `branch-red` finding
 is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
@@ -4912,7 +4919,9 @@ To list them, on the command line:
 #### Postmortems of incidents
 
 Each incident gets a short, blameless write-up. The monitor's check writes it once the incident is
-an hour old, or ten minutes after the incident ended if that comes first. The file is
+an hour old, or ten minutes after the incident ended if that comes first. A product fault (see
+[Faults in your product](#faults-in-your-product)) is the exception: it is written up only ten minutes
+after it ended, so the postmortem can tell the cause, the fix and the check. The file is
 `docs/postmortems/<date>-<kind>-<id>.md` in the data folder, where `<date>` is the day the incident
 started (UTC), `<kind>` its kind from the table above, and `<id>` its ID. Each file has four parts:
 
@@ -4944,10 +4953,13 @@ Each postmortem is turned into fixes without your asking. Once the postmortem is
 monitor proposes one story for each gap the incident shows. A gap is one of three kinds: a missing
 **detector**, a missing **test of the real chain**, or a missing **retry**. Which of the three an
 incident shows comes from a fixed list per kind of incident, not from an agent. The story text is fixed
-too and holds no value of the record.
+too and holds no value of the record. A product fault has two gaps of its own instead: a missing
+**test for the cause** ("Add a test for the cause") and a fault that was seen **too late** ("Report this
+fault sooner"). Its stories are filed in the fault's own repository, once for each fault, and get no epic line.
 
 - **Already covered:** before a story is made, the open stories with the label `postmortem-gap` are
-  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap). An
+  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap; a
+  product fault's marker also holds its incident ID). An
   open story that has it covers the gap: it is linked and no new story is made. Only stories the Foundry
   made carry the marker; a story you wrote by hand is not recognised.
 - **New story:** it is filed in the same repository as the postmortem, with the labels `enhancement` and
@@ -5754,6 +5766,37 @@ Before `fix_findings`, a shell step (`rule_fix`) fixes the findings that a fixed
 - **What is left.** Findings that were not fixed this way go to `fix_findings`, unchanged. When none is left, no fix agent runs and the story goes on to the docs step. A run that has risky collect in it skips this step.
 
 The fixes are checked again by the same checks. A static check that still fails leaves its finding on the list. The log says which findings were fixed by rule and why any were not.
+
+#### Standing decisions for style findings
+
+The owner can decide once that some style findings may be accepted without a fix, instead of
+being asked once per story. A standing decision is per repository and per rule, and it is valid for
+a limited time: 14 days by default, or 1 to 30 days when you give `days`.
+
+- **The list is fixed.** Only the style rules of the catalogue can be chosen: ESLint layout and
+  formatting rules (`eslint:<rule>`, `eslint:@stylistic/<rule>`, `eslint:prettier/prettier`) and
+  Python format codes (`python:<code>`). Any security, failing-test or data finding is refused
+  (`400`, "can never be accepted"), and so is a rule that is not in the catalogue.
+- **Who sets it.** An admin sets the list through the API, `PUT /api/admin/repos/:id/standing-decisions`
+  with `{ "rules": [{ "rule": "eslint:semi", "days": 14 }] }` (`[]` clears the list). `GET` on the
+  same path shows the list, which days are still valid and the catalogue. Each change writes one
+  audit line. There is no page for it yet. A renewal of a rule that is already listed, without
+  `days`, keeps its end date; a new `days` starts a new decision.
+- **What a run does.** When the static check of `issue-gitflow` fails, `static.log` is read line by
+  line. If every error in it belongs to an active decision, the check counts as passed for that
+  rule: the story does not go to a fix step for it, and the run report gets a section
+  "Accepted by a standing decision" with each rule, the places and the date the decision ends. In
+  `findings.json` the finding is listed as `ACCEPTED`; it does not block the story and does not
+  count as a test or static-check finding in the round.
+- **When it blocks again.** After the end date the rule is no longer accepted, and its findings
+  block like any others. The report says the decision has ended. A check with an npm script or a
+  chained command (`&&`, `|`, `;`, a line break) is never accepted by a decision.
+- **Follow-up stories.** While a decision is valid, each accepted rule files one follow-up story per
+  repository and decision, not one per story. The story is found again by a hidden marker
+  (`<!-- claude-factory standing-decision rule=… decision=… -->`), so a second run does not file it
+  twice. A failed filing is tried again within the same run, at most three attempts in all.
+- **Fail closed.** When the list cannot be read, or the decision file is broken, nothing is accepted
+  and the static check blocks as before.
 
 #### Test rules for fix agents
 
@@ -8157,8 +8200,25 @@ step (see `docs/FLOW_AUTHORING.md`). The run stops before the step's script runs
 the key credential is missing or cannot be read, when the key has a passphrase, or when the owner has no
 settings record for the repository while another record has signing on. A step marked `sign` cannot run in a
 Docker container or sandbox. A signing run leaves no key file behind, and the key text is hidden from the
-step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`. Requiring
-signed commits (the switch above) is not enforced by runs yet.
+step's output. Signed commits and tags are checked by `git verify-commit` and `git verify-tag`.
+
+With **Require signed commits** on (#1820), a story or hotfix merges only when every commit it brings in is good
+from the repository's signing key or from an allowed signer. The merge step of `develop` checks the commits of
+the story branch, and the merge step of `main` checks the commits of the hotfix branch, before anything is
+merged. A commit that is not good stops the step with `UNSIGNED:` and the commits listed, and "Nothing was
+merged": the base branch does not change. The run is then stopped; sign the commits and run the story again.
+A signed batch is never pushed untested: when a story leaves a batch, the batch is merged again, signed, and
+tested before it is pushed. If that cannot be recorded, the run stops and waits for you; resume it at
+`sign_rebuild`. With signed commits required, a story does not join a batch at all, so each story is tested and
+merged on its own. `secret-scan --fix-tests` refuses to rewrite a signed commit ("a signed commit is never
+rewritten") and leaves HEAD where it is.
+
+**What is not signed yet.** The Foundry signs only the commits and tags of a shell step marked `sign: true`.
+A commit made by any other step, or by hand, is not signed by the Foundry, so with signed commits required its
+story is stopped at the merge gate until the commit is signed. Signing needs a signing key on the repository:
+"Require signed commits" without a key stops a sign step before its script runs, and it does not turn the
+check off. Existing runs and batches made before this change are checked when they reach the gate or the push;
+they are not signed retroactively.
 
 **Which flows a user may start.** A user starts a *published* flow by name (`POST /api/runs
 {"flow": "<name>", "task": "…", "vars": {…}}`), never by `yaml` (403 "only an admin can run a
@@ -8443,6 +8503,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
+| `GET /api/admin/repos/:id/standing-decisions` | yes | no | secret | the standing decisions of a repository: the style rules whose static-check findings are accepted without a fix, each with its end date, and the fixed catalogue of rules that may be chosen |
+| `PUT /api/admin/repos/:id/standing-decisions` | yes | no | secret | set the standing decisions of a repository (`{ rules: [{ rule, days? }] }`, days 1 to 30, default 14; `[]` clears them); only rules of the catalogue; security, failing-test and data findings are refused (400); writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
 | `PUT /api/admin/repos/:id/ready` | yes | no | admin | set the Definition of Ready of a repository, or put the default list back |
 | `GET /api/admin/repos/:id/agent-roles` | yes | no | secret | the coder and the reviewer of a GitHub repository: its own choice, the Foundry setting, what is in effect and the choices with their readiness; `repository: null` and a `note` for a repository that is not on GitHub |

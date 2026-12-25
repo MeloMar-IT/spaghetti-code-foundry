@@ -15,7 +15,9 @@ export interface ReviewComment { body: string; created_at: string; user?: { logi
 /** A pull request as the pr-review flow reads it. `headRefOid` is the commit the review is for. */
 export interface ChangeForReview { number: number; state: string; title: string; body: string; baseRefName: string; headRefOid: string }
 /** A review of a pull request: its text, the commit it was made for and its author. */
-export interface ChangeReview { body: string; commitId: string; login: string }
+export interface ChangeReview { body: string; commitId: string; login: string; id?: number }
+/** A review thread of a pull request; only its first comment is read. `reviewId` is the id of the review that comment belongs to (0 when none). */
+export interface ReviewThread { id: string; isResolved: boolean; isOutdated: boolean; path: string; line: number; comments: number; author: string; body: string; reviewId: number }
 /** One review to post: a line comment is on a line of the new file (`RIGHT`). */
 export interface ReviewToPost { commitId: string; body: string; comments: { path: string; line: number; side: "RIGHT"; body: string }[] }
 /** A commit status to set (the merge check of the pr-review flow). */
@@ -155,12 +157,17 @@ export interface StoryStore {
   stepChangeText(pr: number, timeoutMs?: number): Promise<string>;
   stepReviewComments(pr: number, timeoutMs?: number): Promise<string>;
   stepReviews(pr: number, timeoutMs?: number): Promise<string>;
-  stepOpenStories(o: { limit: number; comments: boolean }): Promise<number>;
+  /** `state: "all"` and `timeoutMs` are for the GitHub store only (#1758); the local store lists its open stories and ignores them. */
+  stepOpenStories(o: { limit: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number>;
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
   /** The open pull requests for the pr-review watcher: up to `pages` pages of 100, oldest first, entries unchecked (the caller checks each one). `more`: the bound stopped the reading. GitHub only. */
   openChangesForReview?(pages: number, timeoutMs?: number): Promise<{ entries: unknown[]; more: boolean }>;
+  /** The review threads of a pull request (up to 1000), malformed entries left out. GitHub only. The timeout is not optional. */
+  reviewThreads?(pr: number, timeoutMs: number): Promise<ReviewThread[]>;
+  /** Marks one review thread as resolved; throws unless GitHub says it is. GitHub only. The timeout is not optional. */
+  resolveReviewThread?(threadId: string, timeoutMs: number): Promise<void>;
   /** Prints workflow, commit, branch and address of one CI run, as gh does (live gh: its output and exit status). GitHub only. */
   stepCiRun?(runId: number, timeoutMs?: number): Promise<number>;
   /** Prints the log of the failed jobs of one CI run, as `gh run view --log-failed` (live gh). GitHub only. */

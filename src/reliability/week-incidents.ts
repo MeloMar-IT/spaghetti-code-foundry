@@ -43,7 +43,7 @@ export interface WeekIncidents {
   lines: string[];
 }
 
-const GAP_WORDS: Record<GapRef["kind"], string> = { detector: "detector", "chain-test": "chain test", retry: "retry" };
+const GAP_WORDS: Record<GapRef["kind"], string> = { detector: "detector", "chain-test": "chain test", retry: "retry", "cause-test": "test for the cause", "early-signal": "earlier signal" };
 const t = (v: string): number => Date.parse(v);
 const stamp = (at: string): string => new Date(t(at)).toISOString().slice(0, 16).replace("T", " ");
 /** A value from a record, as plain text: no markup characters and a limit on the length. */

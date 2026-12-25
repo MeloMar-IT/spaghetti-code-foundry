@@ -94,6 +94,7 @@ const ACCOUNTS: CatalogueItem[] = [
   // kept as opaque evidence: a record that did not parse may have any version field, so it is copied as it is (#1663)
   item("state", "sonar-hold.unresolved.json", "an unfinished change of the release hold that did not match the files, as an older version kept it"),
   item("state", "sonar-hold.unresolved.*.json", "an unfinished change of the release hold that did not match the files, kept to be looked at (one file each)"),
+  item("essential", "standing-decisions.json", "the style rules each repository accepts without a fix for a limited time (rule ids and dates; no secret)", VERSIONED),
   item("essential", "repo-signing.json", "the signing key, required signatures and allowed signers of each repository", { ...PERSONAL, ...VERSIONED }),
   // essential: it belongs to repo-signing.json and repos.json, so it never stays behind when they are copied
   item("essential", "repo-signing.pending.json", "an unfinished change of the signing settings, put right at the next read", { ...PERSONAL, ...VERSIONED }),
@@ -248,6 +249,7 @@ const HISTORY: CatalogueItem[] = [
   history("telemetry/events-*.jsonl", "telemetry events", "telemetry", "time", { ...PERSONAL, v: 2, field: "version" }),
   history("monitor-findings.json", "monitor findings", "findings", "lastSeen", VERSIONED),
   history("monitor-incidents.json", "incidents the Foundry recorded by itself", "findings", "start", VERSIONED),
+  history("monitor-incidents.product-faults.json", "incidents of serious product faults (kept apart so an older version cannot drop them)", "findings", "start", VERSIONED),
   history("monitor-log*.jsonl", "the monitor's log", "findings", "at"),
   history("monitor-repairs*.jsonl", "automatic repairs", "findings", "at"),
   history("step-stats*.jsonl", "measures of each finished step", "findings", "at"),
@@ -259,6 +261,7 @@ const JOBS: CatalogueItem[] = [
   item("state", "*.lost", "empty marks that history of a record was lost, for the reliability targets"),
   item("state", "monitor-findings.json.broken", "a findings file that could not be read"),
   item("state", "monitor-incidents.json.broken", "an incident file that could not be read"),
+  item("state", "monitor-incidents.product-faults.json.broken", "a file of product fault incidents that could not be read"),
   item("state", "product-faults.json", "faults the products of watched repositories reported, with their redacted alert text", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.investigations.json", "what the read-only investigation found for each product fault (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.hotfix.json", "the urgent state of each product fault and the urgent alerts not yet applied: approvals and decisions of people (kept apart so an older version cannot drop them)", { ...PERSONAL, ...VERSIONED }),
