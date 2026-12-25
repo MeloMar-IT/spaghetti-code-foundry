@@ -5325,6 +5325,7 @@ const VERSION_STEPS = (() => {
       id: "version_raise",
       type: "shell",
       repo_access: true,
+      sign: true,
       max_visits: 4,
       timeout_sec: 4000,
       description: "Raise the version on the newest develop above main's (own repository, raise_version): one commit under the merge turn, not pushed yet",
