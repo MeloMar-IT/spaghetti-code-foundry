@@ -5,7 +5,7 @@ import { ConfigSchema, WatcherSchema } from "../src/config.js";
 import { checkReleaseTags, isRefusal, releaseTagMarker, type ReleaseTagCheck, type ReleaseTagEvent } from "../src/queue/release-tags.js";
 import { Scheduler } from "../src/queue/scheduler.js";
 import { Watcher } from "../src/queue/watcher.js";
-import { markTagCommit, readTagState, releaseTagsDir, tagMark, writeTagState } from "../src/release/tag-claims.js";
+import { markTagCommit, readTagRelease, readTagState, releasesClosing, releaseTagsDir, tagMark, writeTagRelease, writeTagState } from "../src/release/tag-claims.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
 const A = "a".repeat(40), B = "b".repeat(40), C = "c".repeat(40), D = "d".repeat(40);
@@ -86,6 +86,58 @@ describe("release tags", () => {
     await check();
     expect(made()).toEqual([expect.objectContaining({ tag_name: "release-2026-12-03", draft: true, body: expect.stringContaining("- #3 A story") })]);
     expect(events.filter((e) => e.kind === "released")).toHaveLength(1);
+  });
+
+  it("keeps the issues a release pull request closes, and the time of the tag, on the release record (#1806)", async () => {
+    started();
+    merged(pr(7, B, { body: "Closes #3\n  closes #9  \nCloses #3\nnot Closes #4 here\nFault check #7\n\n<!-- claude-factory run=r1 release -->" }));
+    await check();
+    const rec = readTagRelease("acme/app", B);
+    expect(rec?.closes).toEqual([3, 9]);
+    expect(rec?.checks).toEqual([7]); // a fault story is checked, not closed by the merge
+    expect(rec?.madeAt).toBe("2026-12-03T10:00:00.000Z");
+    expect(releasesClosing("acme/app").map((r) => r.sha)).toEqual([B]);
+  });
+
+  it("rebuilds the release record with its issues when a stop came between the tag and the record (#1806)", async () => {
+    const body = "Closes #3\n\n<!-- claude-factory run=r1 release -->";
+    writeTagState("acme/app", {
+      firstAt: "x", notices: [],
+      pending: { sha: B, name: "release-2026-12-03", day: "2026-12-03", rec: { at: "2026-12-02T23:30:00.000Z", madeAt: "2026-12-03T09:00:00.000Z", closes: [3], body } },
+    });
+    process.env.FAKE_GH_TAGS = JSON.stringify({ "release-2026-12-03": B });
+    await check();
+    expect(events[0]).toEqual({ kind: "found", sha: B, name: "release-2026-12-03" });
+    expect(readTagRelease("acme/app", B)).toMatchObject({ closes: [3], madeAt: "2026-12-03T09:00:00.000Z" });
+  });
+
+  it("keeps the issues of a release whose pull request is gone from the list when the tag is tried again (#1806)", async () => {
+    const body = "Closes #3\nFault check #7\n\n<!-- claude-factory run=r1 release -->";
+    writeTagState("acme/app", {
+      firstAt: "x", notices: [],
+      pending: { sha: B, name: "release-2026-12-03", day: "2026-12-03", rec: { at: "2026-12-02T23:30:00.000Z", madeAt: "2026-12-03T09:00:00.000Z", closes: [3], checks: [7], body } },
+    });
+    merged(); // the pull request is not in the list any more
+    await check();
+    expect(tags()).toEqual(["release-2026-12-03"]);
+    expect(readTagRelease("acme/app", B)).toMatchObject({ closes: [3], checks: [7] });
+    expect(releasesClosing("acme/app")).toEqual([expect.objectContaining({ sha: B, rec: expect.objectContaining({ closes: [3], checks: [7] }) })]);
+  });
+
+  it("an older Foundry that rewrites the release record without the new fields does not lose the links (#1806)", () => {
+    writeTagRelease("acme/app", B, { state: "wait", name: "release-2026-12-03", at: "2026-12-02T23:30:00Z", madeAt: "2026-12-03T09:00:00.000Z", closes: [3], checks: [7] });
+    // what an older writer leaves when it completes the record: only the fields it knows
+    writeTagRelease("acme/app", B, { state: "made", name: "release-2026-12-03", at: "2026-12-02T23:30:00Z" });
+    expect(readTagRelease("acme/app", B)?.closes).toBeUndefined();
+    expect(releasesClosing("acme/app")).toEqual([expect.objectContaining({ sha: B, rec: expect.objectContaining({ state: "made", closes: [3], checks: [7], madeAt: "2026-12-03T09:00:00.000Z" }) })]);
+  });
+
+  it("a record written before this change (no closes) still reads, and a bad closes list is refused", () => {
+    writeTagRelease("acme/app", B, { state: "wait", name: "release-2026-12-03", at: "2026-12-02T23:30:00Z" });
+    expect(readTagRelease("acme/app", B)?.closes).toBeUndefined();
+    expect(releasesClosing("acme/app")).toEqual([]);
+    writeTagRelease("acme/app", C, { state: "wait", name: "release-2026-12-03", at: "2026-12-02T23:30:00Z", closes: [0] });
+    expect(readTagRelease("acme/app", C)).toBeUndefined();
   });
 
   it("a failed GitHub release is reported once and does not undo the tag or stop the next tag", async () => {
