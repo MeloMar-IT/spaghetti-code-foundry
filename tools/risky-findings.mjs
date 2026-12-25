@@ -218,13 +218,17 @@ function parseDisagree(text, known) {
 
 /** Keeps the coder's answer to the newest review, once. Returns true when the state changed. */
 function answer(state, env) {
-  const n = Number(env.FACTORY_RAN_ADDRESS_RELIABILITY);
+  // The coder's answer is the one of address_reliability (a recheck loop) or of fix_findings (the one fix pass), whichever ran later.
+  const fromRecheck = Number(env.FACTORY_RAN_ADDRESS_RELIABILITY) || 0;
+  const fromList = Number(env.FACTORY_RAN_FIX_FINDINGS) || 0;
+  const n = Math.max(fromRecheck, fromList) || Number.NaN;
+  const said = fromList > fromRecheck ? env.FACTORY_OUT_FIX_FINDINGS : env.FACTORY_OUT_ADDRESS_RELIABILITY;
   const last = state.rounds.at(-1);
   if (!last || !Number.isInteger(n) || n <= Number(last.review) || last.answered !== undefined) return false;
   const known = new Set();
   for (const r of state.rounds) for (const f of Array.isArray(r.findings) ? r.findings : []) if (f?.id) known.add(f.id);
   last.answered = n;
-  last.disagree = parseDisagree(env.FACTORY_OUT_ADDRESS_RELIABILITY, known);
+  last.disagree = parseDisagree(said, known);
   return true;
 }
 
@@ -519,4 +523,6 @@ if (STATEFUL.includes(command)) {
   }
 } catch (e) {
   console.log(`reliability findings: not recorded (${e instanceof Error ? e.message : "error"})`);
+  // record stops the story's pass: the findings list must not go on without the ledger (#1755). settle keeps its old exit.
+  if (command === "record") process.exitCode = 1;
 }

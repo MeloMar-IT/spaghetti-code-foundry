@@ -44,7 +44,7 @@ const VAR_INFO = {
   auto_split_max_risk: { label: "Auto-split risk limit", help: "A plan above the threshold but not above this score is split into smaller issues instead of waiting for a person. 0 to 100.", ...pct },
   split_family_gate: { label: "Splits of earlier splits", help: "ask: a split of an issue that is itself a part of an earlier split, or that has open parts, waits for a person. split: it is created without asking, within the auto-split risk limit.", kind: "text" },
   revise_above_risk: { label: "Revise above risk", help: "A plan with a risk score above this number is revised after Codex has reviewed it. 0 to 100.", ...pct },
-  review_twice_above_risk: { label: "Review twice above risk", help: "Use off, or a risk score from 0 to 100. A plan above that score gets a second review.", kind: "text" },
+  review_twice_above_risk: { label: "Review twice above risk", help: "Use off, or a risk score from 0 to 100. A plan above that score gets a second review. No effect in issue-gitflow: its confirm review runs after each fix pass.", kind: "text" },
   max_files: { label: "Most files per issue", help: "A plan that changes more files than this is split instead of built.", kind: "number", min: 1 },
   max_code_lines: { label: "Most code lines per issue", help: "A plan with more lines of new or changed production code than this is split instead of built.", kind: "number", min: 1 },
   test_cmd: { label: "Test command", help: "Use auto to find the command from the project files, or type the command that builds and tests the project.", kind: "text" },
@@ -127,7 +127,7 @@ const RETIRED = new Set(["chore", "ci-fix", "github-auto", "github-issue", "gith
 
 // Steps of the code flows that may run image tools and the repository's own build and test scripts (allow_commands),
 // and that say so when a refused command stops them (the engine then stops the run once and names the command).
-const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
+const ALLOW_COMMAND_STEPS = new Set(["implement", "fix_guard", "fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_security", "fix_tests_security", "fix_fixed_tests", "address_review_1", "address_review_2", "fix_findings", "resolve_conflicts", "resolve_back", "fix_develop", "fix_back"]);
 // The allow_commands sets of those steps. The block "What the coding agents may run" names the same sets.
 const CODE_STEP_SETS = ["images", "project_scripts", "read_only"];
 const ALLOW_COMMAND_FLOWS = new Set(["issue-gitflow", "issue-code-daily", "pr-fix"]);
@@ -1324,6 +1324,12 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     'fi',
     'fi',
   ].join("\n");
+  // issue-gitflow's first two test steps (#1755): a failed static check is recorded in <run-dir>/static-failed and the tests still
+  // run, so the one list of findings has both. tools/findings-list.mjs reads the file.
+  const staticRecord = () => 'rm -f "{{run.dir}}/static-failed"\n' + swap(swap(staticGate([
+    // A failed write stops the step: the static failure must not vanish from the list (#1755).
+    '      { echo "exit $scode"; tail -20 "{{run.dir}}/static.log" 2>/dev/null || true; } > "{{run.dir}}/static-failed" || { echo "static checks: the failure could not be recorded — the run stops here, the work is kept"; exit 1; }',
+  ]), "      exit 1 ;;", "      ;;"), "the tests of this loop did not run", "recorded as a finding; the tests run next");
   // The merge steps run them only after an agent changed the merge (static-due). The failure looks like a finished
   // test run (summary line, no old log), so red_develop and red_back send it to their fixer.
   const STATIC_DUE = 'if [ -f "{{run.dir}}/static-due" ]; then\n' + staticGate([
@@ -1574,6 +1580,18 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const RISKY_APPROVAL = 'node "$FACTORY_TOOLS/risky-approval.mjs"';
   const RF = 'node "$FACTORY_TOOLS/risky-findings.mjs"';
   const RISKY_RETURNS = ["final_guard", "merge_develop", "push_back"];
+  // The review loop is over: what it found is recorded, and what did not block becomes one follow-up story for the run (once).
+  // Then the code of the working tree is recorded as approved.
+  const RISKY_APPROVE_LINES = [
+    'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
+    'f="{{run.dir}}/reliability-followup.md"',
+    'if [ -s "$f" ]; then',
+    '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then',
+    '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
+    '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
+    "fi",
+    RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
+  ];
   const riskyApprove = {
     id: "risky_approve", on_failure: "fail",
     type: "shell",
@@ -1583,15 +1601,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     max_visits: 8,
     description: "The chain tests and the reliability review passed: record this code as approved, and go back to where a recheck came from",
     run: [
-      // The review loop is over: what it found is recorded, and what did not block becomes one follow-up story for the run (once).
-      'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}" || echo "reliability findings: not recorded"',
-      'f="{{run.dir}}/reliability-followup.md"',
-      'if [ -s "$f" ]; then',
-      '  if url=$(sed 1d "$f" | node "$FACTORY_TOOLS/story" create --title "$(head -n 1 "$f")"); then',
-      '    node "$FACTORY_TOOLS/risky-findings.mjs" made "{{run.dir}}" "$url"; echo "FOLLOW_UP_STORY: $url"',
-      '  else echo "reliability findings: the follow-up story could not be made; the points are in reliability-findings.json"; fi',
-      "fi",
-      RISKY_APPROVAL + ' approve "{{run.dir}}" || { echo "risky approval: the approval could not be recorded — the run stops here"; exit 1; }',
+      ...RISKY_APPROVE_LINES,
       'next=$(cat "{{run.dir}}/risky-return" 2>/dev/null); rm -f "{{run.dir}}/risky-return"',
       'case "$next" in ' + RISKY_RETURNS.join("|") + ') echo "NEXT: $next" ;; *) echo "NEXT: docs" ;; esac',
     ].join("\n"),
@@ -3860,21 +3870,174 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     ].join("\n"),
     on_success: "end",
   };
-  // One Codex round per change by default. With review_twice_above_risk set to a number: a second round
-  // when round 1 found something serious, or the story is riskier than that.
-  const reviewGate = {
-    id: "review_gate",
-    type: "shell",
-    description: "One review per change; a second round only when review_twice_above_risk is set (then after a [high] finding or for riskier stories)",
-    run: [
-      '# One review per code change by default; a number in review_twice_above_risk switches the second round on.',
-      'case "${FACTORY_VAR_REVIEW_TWICE_ABOVE_RISK:-off}" in ""|off|no|never) echo "one review per change (review_twice_above_risk is off)"; echo "DONE"; exit 0 ;; esac',
-      'sev=$(printf \'%s\\n\' "$FACTORY_OUT_REVIEW_1" | sed -n \'s/^SEVERITY: *\\([a-z]*\\).*/\\1/p\' | tail -1)',
-      'risk=$(printf \'%s\\n\' "$FACTORY_OUT_RISK_GATE" | sed -n \'s/^RISK: *\\([0-9][0-9]*\\).*/\\1/p\' | tail -1)',
-      'if [ "${sev:-high}" = high ] || [ "${risk:-100}" -gt "${FACTORY_VAR_REVIEW_TWICE_ABOVE_RISK:-50}" ]; then echo "round 2: severity ${sev:-unknown}, risk ${risk:-unknown}"; echo "REVIEW_AGAIN"',
-      'else echo "no round 2 needed: severity $sev, risk $risk"; echo "DONE"; fi',
-    ].join("\n"),
-    routes: [{ if: "^DONE\\s*$", goto: "security_gate" }],
+  // One pass of the checks and reviews, one fix, one confirm pass (#1755), for issue-gitflow only (the shared list `s` keeps its loops).
+  // Collect: run_tests → test_budget_1 → review_1 → security review → risky check → reliability review → risky_collect → findings_list.
+  // Fix: fix_findings, once, with the whole list. Confirm: the same checks again → findings_confirm, which fails the run when a
+  // blocking finding is left. The shell steps tell the passes apart by FACTORY_RAN_FIX_FINDINGS (see tools/findings-list.mjs).
+  // review_twice_above_risk stays a declared variable, but has no effect here: the confirm review runs after every fix pass.
+  const ONE_PASS_DROP = new Set(["fix_tests", "address_review_1", "fix_tests_1", "address_review_2", "run_tests_2", "fix_tests_2", "address_security", "run_tests_security", "fix_tests_security"]);
+  const FIX_STATIC_NOTE = "A failed static check (type check, lint) counts as a failing test: fix what it reports.";
+  const onePass = (list) => {
+    const keep = list.filter((x) => !ONE_PASS_DROP.has(x.id));
+    const find = (id) => {
+      const x = keep.find((y) => y.id === id);
+      if (!x) throw new Error(`build-flows: no step ${id} in the one-pass list`);
+      return x;
+    };
+    // The collect pass: no step sends the story back to coding.
+    find("run_tests").on_failure = "test_budget_1";
+    find("run_tests").on_success = "test_budget_1";
+    find("test_budget_1").on_success = "review_1";
+    const review1 = find("review_1");
+    delete review1.routes;
+    review1.on_success = "security_gate";
+    review1.prompt = swap(review1.prompt, "Code review, round 1 of 2.", "Code review, first pass (the findings of all checks go into one list; one fix step follows).");
+    // The security gate decides afresh in the first pass; after the fix pass it keeps the findings of the first review.
+    const gate = find("security_gate");
+    gate.run = [
+      'if [ "${FACTORY_RAN_FIX_FINDINGS:-0}" -gt 0 ] && [ "${FACTORY_RAN_SECURITY_ROUND:-0}" -gt 0 ] && [ "${FACTORY_RAN_SECURITY_ROUND:-0}" -lt "${FACTORY_RAN_FIX_FINDINGS:-0}" ]; then',
+      '  echo "SECURITY: confirm — the fix pass ran: the review checks its earlier findings again"',
+      "else",
+      "  " + gate.run.trim(),
+      "fi",
+    ].join("\n");
+    // The security round only records in the first pass (the one fix step follows); after the fix pass it ends the review.
+    const round = find("security_round");
+    round.run = round.run.trimEnd() + '\nif [ "${FACTORY_RAN_FIX_FINDINGS:-0}" -gt 0 ]; then echo "NEXT: settle"; fi\n';
+    round.on_success = "risky_check";
+    // A missing chain proof still goes to the reliability review; a recheck (risky-return) keeps its old way to risky_round.
+    const check = find("risky_check");
+    check.run = swap(check.run, '  "0:RISKY: none"|"0:RISKY: ok"|"1:RISKY: missing") exit 0 ;;',
+      '  "0:RISKY: none"|"0:RISKY: ok") exit 0 ;;\n  "1:RISKY: missing") [ ! -f "{{run.dir}}/risky-return" ] || echo "NEXT: risky_round"; exit 0 ;;');
+    check.routes = [{ if: "^NEXT: risky_round\\s*$", goto: "risky_round" }, ...check.routes.map((r) => (r.goto === "risky_round" ? { ...r, goto: "reliability_review" } : r))];
+    const rel = find("reliability_review");
+    delete rel.routes;
+    rel.on_success = "risky_collect";
+    rel.prompt = swap(rel.prompt, "{{steps.risky_round.output}}", "{{steps.risky_round.output}}\n{{steps.risky_collect.output}}");
+    rel.prompt = swap(rel.prompt, "{{steps.address_reliability.output}}", "{{steps.address_reliability.output}}\n{{steps.fix_findings.output}}");
+    // After the review: a recheck goes on as before; the story's two passes go to the list.
+    const collect = {
+      id: "risky_collect",
+      type: "shell",
+      jump_only: true,
+      // The story's two passes and the rechecks after the code changed again.
+      max_visits: 6,
+      description: "After the reliability review: its verdict. A recheck goes on to risky_round or risky_approve; the story's passes record the findings and go to the list",
+      run: [
+        'printf \'%s\\n\' "$FACTORY_OUT_RISKY_CHECK" | grep -q \'^RISKY: missing\' && echo "RELIABILITY: chain"',
+        'v=$(node "$FACTORY_TOOLS/findings-list.mjs" verdict)',
+        'printf \'%s\\n\' "$v"',
+        'if [ -f "{{run.dir}}/risky-return" ]; then',
+        '  case "$v" in *"RELIABILITY_VERDICT: approved"*) echo "NEXT: risky_approve" ;; *) echo "NEXT: reliability_question" ;; esac',
+        "  exit 0",
+        "fi",
+        // A ledger that cannot be recorded stops the step: the list is not built without it (#1755).
+        'node "$FACTORY_TOOLS/risky-findings.mjs" record "{{run.dir}}" || { echo "reliability findings: not recorded — the run stops here, the work is kept"; exit 1; }',
+        'if [ "${FACTORY_RAN_FIX_FINDINGS:-0}" -gt 0 ]; then echo "NEXT: findings_confirm"; else echo "NEXT: findings_list"; fi',
+        "exit 0",
+      ].join("\n"),
+      routes: [
+        // A recheck that still has a blocking finding goes the way of develop: the question of a disputed finding, then the fix round.
+        { if: "^NEXT: reliability_question\\s*$", goto: "reliability_question" },
+        { if: "^NEXT: risky_approve\\s*$", goto: "risky_approve" },
+        { if: "^NEXT: findings_confirm\\s*$", goto: "findings_confirm" },
+      ],
+      on_success: "findings_list",
+    };
+    // No risky area: risky_approve comes from risky_check and goes to the pass's list step; after a recheck it goes back as before.
+    const approve = find("risky_approve");
+    approve.run = swap(approve.run, '*) echo "NEXT: docs" ;; esac', [
+      "*)",
+      '    ran=${FACTORY_RAN_RISKY_CHECK:-0}; seen=${FACTORY_RAN_FINDINGS_LIST:-0}; [ "${FACTORY_RAN_FINDINGS_CONFIRM:-0}" -gt "$seen" ] && seen=${FACTORY_RAN_FINDINGS_CONFIRM}',
+      '    if [ "$ran" -le "$seen" ]; then echo "NEXT: docs"',
+      '    elif [ "${FACTORY_RAN_FIX_FINDINGS:-0}" -gt 0 ]; then echo "NEXT: findings_confirm"',
+      '    else echo "NEXT: findings_list"; fi ;;',
+      "esac",
+    ].join("\n"));
+    approve.routes.push({ if: "^NEXT: findings_list\\s*$", goto: "findings_list" }, { if: "^NEXT: findings_confirm\\s*$", goto: "findings_confirm" });
+    // The approval of code that no later step changes: the end of the pass that has no more fixes (an empty list, or the confirm pass).
+    const approveHere = (when) => ["if " + when + "; then", ...RISKY_APPROVE_LINES.map((l) => "  " + l), "fi"];
+    const FINDINGS_STEP = { on_failure: "fail", repo_access: true, jump_only: true, max_visits: 1 };
+    const findingsList = {
+      id: "findings_list",
+      type: "shell",
+      ...FINDINGS_STEP,
+      description: "All the findings of the checks and reviews in one list (findings.json in the run folder); an empty list goes straight on to docs",
+      run: [
+        'out=$(node "$FACTORY_TOOLS/findings-list.mjs" collect "{{run.dir}}"); code=$?',
+        'printf \'%s\\n\' "$out"',
+        '[ "$code" -eq 0 ] || exit 1',
+        "if printf '%s\\n' \"$out\" | grep -q '^NEXT: none$'; then",
+        ...approveHere('[ "${FACTORY_RAN_RISKY_COLLECT:-0}" -gt 0 ]').map((l) => "  " + l),
+        "fi",
+      ].join("\n"),
+      routes: [{ if: "^NEXT: none\\s*$", goto: "docs" }],
+      on_success: "fix_findings",
+    };
+    const fixFindings = {
+      id: "fix_findings",
+      type: "claude",
+      resume: "implement",
+      jump_only: true,
+      max_visits: 1,
+      timeout_sec: 3600,
+      prompt: [
+        "The checks and reviews of your change are done. Everything they found is in ONE list, the file {{run.dir}}/findings.json",
+        "(read it; the key `collect.findings` has every finding, with id, sources, severity, file, line, text and `blocking`). This is the",
+        "only fix round: there is no second one. After it, every check and review runs again, and a blocking finding that is left stops the story.",
+        "- Fix every point marked BLOCKS (failing tests or static checks, a chain test without proof, a [high] [changed] reliability point).",
+        "- Fix every code-review point you agree with; for each one you do not fix, say why in one line.",
+        "- Fix every [high] and [medium] security point; a [low] one may stay.",
+        "- Leave the reliability points that do not block (they go to a follow-up story).",
+        "- For a reliability blocker you do not fix, write one line `DISAGREE F<n>: <your reason>` (the id of the list, e.g. F1, on the same line as the reason).",
+        "Where a failure is covered only by fakes or not at all, add a test of the real chain. Keep tests passing; don't write docs yet.",
+        FIX_STATIC_NOTE,
+        RISKY_RULE,
+        FIXTURE_RULE,
+        RUN_HINT,
+        "",
+        TEST_RULES,
+        "",
+        "The list, blocking points first (the file has all of it):",
+        "{{steps.findings_list.output}}",
+        "",
+        "The tests of the first pass:",
+        "{{steps.run_tests.output}}",
+        "",
+        "The risky check:",
+        "{{steps.risky_check.output}}",
+      ].join("\n"),
+      on_success: "run_tests_1",
+    };
+    const findingsConfirm = {
+      id: "findings_confirm",
+      type: "shell",
+      ...FINDINGS_STEP,
+      description: "After the fix pass: what is left of the findings. A blocking one stops the run with the list; there is no second fix pass",
+      run: [
+        'out=$(node "$FACTORY_TOOLS/findings-list.mjs" confirm "{{run.dir}}"); code=$?',
+        'printf \'%s\\n\' "$out"',
+        '[ "$code" -eq 0 ] || exit 1',
+        ...approveHere('[ "${FACTORY_RAN_RISKY_COLLECT:-0}" -gt "${FACTORY_RAN_FIX_FINDINGS:-0}" ]'),
+      ].join("\n"),
+      on_success: "docs",
+    };
+    // The confirm pass: the same checks again, after the fix. Nothing in it goes back to a fix step.
+    const confirm = ["run_tests_1", "test_budget_2", "review_2"].map(find);
+    find("run_tests_1").on_failure = "test_budget_2";
+    find("run_tests_1").on_success = "test_budget_2";
+    find("test_budget_2").on_success = "review_2";
+    const review2 = find("review_2");
+    delete review2.routes;
+    review2.on_success = "security_gate";
+    review2.prompt = swap(review2.prompt, "Code review, round 2 of 2.", "Code review, confirm pass after the one fix step. The list of findings that was fixed is the file {{run.dir}}/findings.json (read it): check that its points are fixed and that the fixes broke nothing. Report every point that is still open and every new problem.");
+    const out = [];
+    for (const x of keep.filter((y) => !confirm.includes(y))) {
+      out.push(x);
+      if (x.id === "reliability_review") out.push(collect);
+      if (x.id === "risky_approve") out.push(findingsList, fixFindings, ...confirm, findingsConfirm);
+    }
+    return out;
   };
   // A hotfix is never split by itself and its risk gate says it goes straight to main (a feature is unchanged).
   // split_family_gate=split (issue-gitflow only): the owner lets splits of earlier splits go ahead without asking.
@@ -3917,7 +4080,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     claimAreas,
     waitForArea,
     implement,
-    ...s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "commit")).map((x) => structuredClone(x)),
+    ...onePass(s.slice(s.findIndex((x) => x.id === "guard"), s.findIndex((x) => x.id === "commit")).map((x) => structuredClone(x))),
     byId("commit"),
     pushFeature,
     mergeScanGate,
@@ -3951,7 +4114,6 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   gitflowSteps.find((x) => x.id === "approve_plan").on_success = "close_parts";
   for (const id of ["plan", "revise_plan"]) gitflowSteps.find((x) => x.id === id).max_budget_usd = 8;
   for (const x of gitflowSteps) if (["merge_develop", "resolve_conflicts", "finish_merge", "test_develop", "red_develop", "fix_develop", "commit_develop_fix"].includes(x.id)) x.jump_only = true;
-  gitflowSteps.splice(gitflowSteps.findIndex((x) => x.id === "test_budget_2"), 0, reviewGate);
   // A local project has no pull request: the review reads the commits already on the feature branch as well as the pending changes.
   for (const x of gitflowSteps) {
     if (x.id !== "review_1" && x.id !== "review_2" && x.id !== "security_review" && x.id !== "reliability_review") continue;
@@ -3983,7 +4145,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const FIX_TESTS = "The tests fail. Fix the code so they pass.";
   for (const [i, x] of gitflowSteps.entries()) {
     if (["run_tests", "run_tests_1", "run_tests_2", "run_tests_security", "run_tests_3", "fixed_tests"].includes(x.id)) {
-      const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, staticGate(), DEPS_GATE].join("\n"));
+      // The story's two test passes record a failed static check and run the tests (#1755); the other test steps stop at it.
+      const run = swap(x.run, ADD_NEW, [ADD_NEW, FLOW_CHECK, x.id === "run_tests" || x.id === "run_tests_1" ? staticRecord() : staticGate(), DEPS_GATE].join("\n"));
       const pick = ['if [ -n "$flow_unchecked" ]; then all_cmd="$cmd"; q=""', "else", QUICK_PICK, "fi"].join("\n");
       // Quarantine only eases the story's own test steps: the tests that gate a push (test_develop …) count every test.
       gitflowSteps[i] = { ...x, run: (x.id === "fixed_tests" ? "" : "quarantine_ok=yes\n") + swap(run, QUICK_PICK, pick) };
@@ -3995,8 +4158,9 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       const run = swap(x.run, "\n" + before, "\n" + STATIC_PROBE + "\n" + before);
       gitflowSteps[i] = { ...x, run: x.id === "baseline_tests" ? quarantineBaseline(run) : run };
     }
-    else if (["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
-    else if (x.id === "fix_tests_security") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE) };
+    // fix_tests, fix_tests_1 and fix_tests_2 are not in this flow any more (#1755): fix_findings has the notes.
+    else if (x.id === "fix_tests_3") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_TESTS, FIX_TESTS + " " + STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
+    else if (x.id === "fix_findings") gitflowSteps[i] = { ...x, prompt: swap(x.prompt, FIX_STATIC_NOTE, FIX_STATIC_NOTE + " " + SCAN_NOTE + " " + DEPS_NOTE) };
     else if (x.id === "fix_fixed_tests") gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE + " " + DEPS_NOTE };
     else if (["fix_develop", "fix_back"].includes(x.id)) gitflowSteps[i] = { ...x, prompt: x.prompt + "\n\n" + STATIC_NOTE };
   }
@@ -4005,7 +4169,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   // failing test step exits exactly as before.
   for (const [i, x] of gitflowSteps.entries()) {
     if (!["run_tests", "run_tests_1", "run_tests_2", "run_tests_3"].includes(x.id)) continue;
-    const fix = gitflowSteps.find((s) => s.id === x.on_failure);
+    // The story's passes (#1755) do not go back to a fix step per check: their scan findings go to the one fix step (fix_findings).
+    const fix = gitflowSteps.find((s) => s.id === (x.id === "run_tests" || x.id === "run_tests_1" ? "fix_findings" : x.on_failure));
     if (!fix || !Number.isInteger(fix.max_visits)) throw new Error(`${x.id}: on_failure must be a step with max_visits`);
     // The scan shares the step's own time limit: the tool gets the seconds left of it (less a margin) and never runs past them.
     if (!Number.isInteger(x.timeout_sec) || x.timeout_sec <= 600) throw new Error(`${x.id}: needs a timeout_sec above 600`);
@@ -4041,9 +4206,10 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       "  → risk > 75 or Factory_review_plan → wait for /approve",
       "  → a split parent built as one change: close its open parts, their dependants wait for it",
       "  → lock the plan's code areas (runs on other areas code at the same time)",
-      "  → Sonnet codes → tests ⟲ fix → 2 × review",
-      "  → a security risk in the plan or a security path touched: security review ⟲ fix (3 reviews at most)",
-      "  → risky areas touched: chain tests (risky_check) → reliability review ⟲ fix (2 rounds at most; a finding the coder disputes is asked on the issue → stop, continues when you reply)",
+      "  → Sonnet codes → one pass of every check and review: tests → review → security review (when a risk is named)",
+      "      → chain tests (risky areas) → reliability review; all findings go into one list (findings.json)",
+      "  → an empty list goes on; else ONE fix step gets the whole list, then every check and review runs again (confirm):",
+      "      a blocking finding that is left stops the story with the list (no second fix pass)",
       "  → docs → commit → push the feature branch",
       "  → merge into develop (one at a time; changelog merges keep both sides; conflicts → agent resolves)",
       "  → tests on the merged develop ⟲ (red: develop is freed, fixed on the feature branch, merged again) → push develop ⟲ (moved 3 times: wait for a quiet moment, try once more, then stop and ask) → report on the issue",

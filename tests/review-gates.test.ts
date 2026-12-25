@@ -61,43 +61,13 @@ describe("revise_gate", () => {
   });
 });
 
-describe("review_gate", () => {
-  const review = (severity: string, risk: string | undefined, vars: Record<string, string> = {}) =>
-    gate("review_gate", [
-      ["risk_gate", risk === undefined ? "no number here" : `RISK: ${risk}`],
-      ["review_1", `[${severity}] a remark\nSEVERITY: ${severity}\nVERDICT: CHANGES`],
-    ], vars);
-
-  it("is one review per change by default, also after a [high] finding", async () => {
-    const r = await review("high", "90");
-    expect(r.goto).toBe("security_gate");
-    expect(r.output).toContain("one review per change");
-  });
-
-  it("with review_twice_above_risk set: no second round for a low finding on a quiet story", async () => {
-    const r = await review("low", "20", { review_twice_above_risk: "50" });
-    expect(r.goto).toBe("security_gate");
-    expect(r.output).toContain("no round 2 needed");
-  });
-
-  it("with review_twice_above_risk set: a second round after a [high] finding", async () => {
-    const r = await review("high", "20", { review_twice_above_risk: "50" });
-    expect(r.goto).toBeUndefined();
-    expect(r.output).toContain("round 2: severity high");
-  });
-
-  it("with review_twice_above_risk set: a second round for a riskier story, whatever the finding", async () => {
-    expect((await review("low", "60", { review_twice_above_risk: "50" })).goto).toBeUndefined();
-    expect((await review("low", "50", { review_twice_above_risk: "50" })).goto).toBe("security_gate");
-  });
-
-  it("asks for the second round when the severity or the risk cannot be read (both count as the worst case)", async () => {
-    expect((await gate("review_gate", [["risk_gate", "RISK: 10"], ["review_1", "no severity line"]], { review_twice_above_risk: "50" })).goto).toBeUndefined();
-    expect((await review("low", undefined, { review_twice_above_risk: "50" })).goto).toBeUndefined();
-  });
-
-  it("treats off, no, never and an empty value as one review", async () => {
-    for (const v of ["off", "no", "never", ""]) expect((await review("high", "99", { review_twice_above_risk: v })).goto, v).toBe("security_gate");
+// review_gate is gone from issue-gitflow (#1755): the confirm review runs after every fix pass, so review_twice_above_risk has no
+// effect there. The variable stays declared, so a saved setting still loads.
+describe("review_gate (removed)", () => {
+  it("is not a step of issue-gitflow, and review_twice_above_risk is still declared", () => {
+    const f = flow();
+    expect(f.steps.map((s) => s.id)).not.toContain("review_gate");
+    expect(f.vars).toHaveProperty("review_twice_above_risk");
   });
 });
 
