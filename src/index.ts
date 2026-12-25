@@ -18,6 +18,9 @@ export type { IdentityProviderContractSubject } from "./auth/identity-contract.j
 export type { OutsideCheckResult, OutsideGate, OutsideGateAnswer, OutsideGateRequest } from "./plugins/outside-gates.js";
 export { outsideGateContract } from "./plugins/outside-gates-suite.js";
 export type { OutsideGateContractSubject } from "./plugins/outside-gates-suite.js";
+export type { AlertSource, PluginAlert } from "./alert-sources/contract.js";
+export { alertSourceContract } from "./alert-sources/contract-suite.js";
+export type { AlertSourceContractSubject } from "./alert-sources/contract-suite.js";
 export { startServer } from "./server/server.js";
 export type { ServerOptions } from "./server/server.js";
 export { ConfigSchema, ConfigIssuesError, loadConfig, parseConfigText } from "./config.js";

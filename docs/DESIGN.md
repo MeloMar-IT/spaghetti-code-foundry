@@ -2889,7 +2889,7 @@ Everything is in the data folder (`~/.spaghetti-code-foundry`):
 | `help-holds.json` | The Ask Foundry holds (#1646, `version: 1`): per model call its owner, message, reserved cost, `at` and `until`, and a `settle` with the day and the usage once it is known (`src/help/hold-file.ts`) |
 | `help-self-heal-spend.json` | What each self-healing investigation spent per UTC day (`days`) and what its running call may still cost (`pendingUsd`), keyed like `help-self-heal.json` (`version: 1`; `src/help/self-heal.ts`) |
 | `quarantine.json` | Tests quarantined for failing only on a busy machine (per workspace) |
-| `reliability-week.json`, `reliability-alerts.json` | The weekly reliability report, and the urgent alerts already sent |
+| `reliability-week.json`, `reliability-alerts.json` | The weekly reliability report, and the urgent alerts already sent or still being sent |
 | `backup-state.json` | The last backup and restore drill, and the backup files this install made |
 | `install.json`, `other-install.json`, `handover.json` | The install id, another install that was seen, and the file that retires the old computer |
 | `import-pause.json`, `redo-list.json` | An import that waits for its confirmation, and what to set up again after it |

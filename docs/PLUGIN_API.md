@@ -72,7 +72,9 @@ with them. Version `0.2` added `api.onUsage` (see [Usage events](#usage-events))
 [Declared needs](#declared-needs)). Version `0.9` added `api.codePlatform(platform)` (see
 [Code platforms](#code-platforms)). Version `0.10` added the contract tests for code platforms (see
 [Contract tests](#code-platform-contract-tests)). Version `0.11` added `api.outsideGate(gate)`, the
-gate an `approval` step with `outside:` waits for (see [Outside gates](#outside-gates)).
+gate an `approval` step with `outside:` waits for (see [Outside gates](#outside-gates)), and `api.alertSource(source)` (`source.poll(signal)` answers the
+alerts that fire now; the Foundry sends each new key once through the channels of its own alerts) with
+the `alertSourceContract` test suite.
 
 The arguments and results of these names are the types in the package's `.d.ts` files. The
 exported names and their kinds are kept in `tests/public-api.snapshot.json`; a test fails when

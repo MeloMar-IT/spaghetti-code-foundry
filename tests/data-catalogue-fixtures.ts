@@ -42,6 +42,8 @@ const wrongKind: Record<string, string[]> = {
   service: ["service-backup"],
   "skill-auto-approve": ["audit.jsonl"],
   "user-delete": ["audit.jsonl"],
+  // A folder in the place of a record file (it cannot be read), and the real pending file moved aside meanwhile.
+  "reliability-alerts": ["reliability-alerts.json", "reliability-alerts-pending.json", "reliability-alerts-pending.json.kept"],
   "user-view": ["queue.json"],
   "watch-issue-list": ["issue-lists"],
   "watch-labels": ["monitor-repairs.jsonl"],

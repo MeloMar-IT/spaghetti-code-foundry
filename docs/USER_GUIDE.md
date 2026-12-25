@@ -11699,7 +11699,10 @@ alert in `FACTORY_MESSAGE`):
 
 Each alert says what happened and what the Foundry already does about it (for example that it went back to the working version, or
 builds reliability work first, and that it writes a postmortem). An alert is sent at most once for each incident (for the budget: once for each
-period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. Quiet hours and the throttle
+period in which the budget stays spent); the record is `reliability-alerts.json` in the data folder. An alert that a channel did not get
+(Slack or the desktop failed, or the notify command ended with an error) is tried again on that channel only, when the server starts or
+the alert is raised again, at most 3 times in all. In rare cases, such as a full disk, a channel can get an alert twice. A record that
+cannot be read or is damaged is left as it is: no alert is sent until you fix or remove the file, and the server log names it. Quiet hours and the throttle
 for other notices do not hold an alert back. With `FACTORY_NO_NOTIFY=1` nothing is sent. A rollback or restart that is more than
 24 hours old when it is first recorded is not sent. The first three come from the incident record, so they need the monitor to be
 on (and a restart needs the watchdog); the server tells you after it is up again.

@@ -9,6 +9,7 @@ import { disposeIdentity, supplyIdentity, type IdentityProvider } from "../auth/
 import { disposeCodePlatforms, readCodePlatform, supplyCodePlatform, type CodePlatform } from "../code-platforms/contract.js";
 import { disposeWorkSources, readWorkSource, supplyWorkSource, type WorkSource } from "../work-sources/contract.js";
 import { disposeNoticeChannels, readNoticeChannel, supplyNoticeChannel, type NoticeChannel } from "../notice-channels/contract.js";
+import { disposeAlertSources, readAlertSource, supplyAlertSource, type AlertSource } from "../alert-sources/contract.js";
 import { disposeUsage, subscribeUsage } from "../usage/hub.js";
 import type { UsageHandler } from "../usage/schema.js";
 import { disposeWorkspaces, supplyWorkspaces, suppliedWorkspaces, type WorkspaceStore } from "../workspaces/list.js";
@@ -94,6 +95,13 @@ export interface PluginApi {
    * gate fails closed: the run stops when it cannot be asked. Detect it with `typeof api.outsideGate === "function"`.
    */
   readonly outsideGate: (gate: OutsideGate) => void;
+  /**
+   * Supplies an alert source (#1774): `source.poll(signal)` answers the alerts that fire now (at most 20, each with a key, a title
+   * and a text). The Foundry polls it every minute and sends each new key once through the channels of its own alerts. Once per
+   * plugin, and only while register(api) runs; an invalid source stops the start. A second plugin with the same name is reported
+   * in the problem list. Detect it with `typeof api.alertSource === "function"`.
+   */
+  readonly alertSource: (source: AlertSource) => void;
 }
 export interface Registration {
   point: string;
@@ -247,6 +255,7 @@ export async function loadPlugins(entries: readonly PluginEntry[], deps: LoadDep
     disposeWorkSources(owner);
     disposeCodePlatforms(owner);
     disposeNoticeChannels(owner);
+    disposeAlertSources(owner);
     disposePluginHosts(owner);
     disposeOutsideGates(owner);
     life.disposed = true;
@@ -319,6 +328,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
     let suppliesCodePlatform = false;
     let suppliesNoticeChannel = false;
     let suppliesGate = false;
+    let suppliesAlertSource = false;
     let usageCount = 0; // counted apart from `usage`: other registrations must not use up the handler allowance
     const api: PluginApi = Object.freeze({
       version: PLUGIN_API_VERSION,
@@ -524,6 +534,30 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
         }
         usage.push({ point: "outside-gate", name });
       },
+      alertSource: (source: AlertSource): void => {
+        if (!open) throw new Error("alertSource(source) can only be called while register(api) runs");
+        if (suppliesAlertSource) throw new Error("alertSource(source) can only be called once");
+        // one copy: each part is read once, and the copy is what is checked, named and supplied
+        const read = readAlertSource(source);
+        if ("problem" in read) throw new TypeError(`alertSource(source): ${read.problem}`);
+        suppliesAlertSource = true;
+        const copy = read.source;
+        const name = copy.name;
+        const r = supplyAlertSource({
+          owner,
+          plugin: label,
+          source: copy,
+          report: (reason) => {
+            problems.push({ plugin: label, reason });
+            deps.log?.(`plugin ${label}: ${reason}`);
+          },
+        });
+        if (r !== "ok") {
+          problems.push({ plugin: label, reason: `alertSource(source): plugin "${r.taken}" supplies the alert source "${name}" already; this one is not used` });
+          return;
+        }
+        usage.push({ point: "alert-source", name });
+      },
     });
     let failed: PluginLoadError | undefined;
     try {
@@ -572,6 +606,7 @@ async function loadAll(entries: readonly PluginEntry[], deps: LoadDeps, owner: s
       disposeWorkSources(owner);
       disposeCodePlatforms(owner);
       disposeNoticeChannels(owner);
+      disposeAlertSources(owner);
       disposePluginHosts(owner);
       disposeOutsideGates(owner);
     },

@@ -1,6 +1,8 @@
 {
   "apiVersion": "0.11",
   "exports": {
+    "AlertSource": "type",
+    "AlertSourceContractSubject": "type",
     "ApprovalStep": "type",
     "ChangeCheck": "type",
     "ChangeEdit": "type",
@@ -38,6 +40,7 @@
     "PLUGIN_API_VERSION": "string",
     "ParallelStep": "type",
     "PlatformReview": "type",
+    "PluginAlert": "type",
     "PluginApi": "type",
     "ResumeOptions": "type",
     "RunOptions": "type",
@@ -53,6 +56,7 @@
     "WorkItem": "type",
     "WorkSource": "type",
     "WorkSourceContractSubject": "type",
+    "alertSourceContract": "function/2",
     "codePlatformContract": "function/2",
     "identityProviderContract": "function/2",
     "listFlows": "function/1",
