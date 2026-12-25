@@ -339,7 +339,9 @@ describe("the run_tests step", () => {
 describe("the flow text", () => {
   it("the fix steps of the test loops explain DEPENDENCY_KEPT; the merge fixers do not", () => {
     const prompt = (id: string) => String((flow.steps.find((s) => s.id === id) as { prompt?: string } | undefined)?.prompt ?? "");
-    for (const id of ["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_fixed_tests"]) expect(prompt(id), id).toContain("DEPENDENCY_KEPT:");
+    // fix_tests, fix_tests_1 and fix_tests_2 are not in this flow any more (#1755): fix_findings is the story's one fix step
+    for (const id of ["fix_findings", "fix_tests_3", "fix_fixed_tests"]) expect(prompt(id), id).toContain("DEPENDENCY_KEPT:");
+    for (const id of ["fix_tests", "fix_tests_1", "fix_tests_2"]) expect(flow.steps.some((s) => s.id === id), id).toBe(false);
     expect(prompt("fix_develop")).not.toContain("DEPENDENCY_KEPT:");
     expect(prompt("fix_back")).not.toContain("DEPENDENCY_KEPT:");
   });

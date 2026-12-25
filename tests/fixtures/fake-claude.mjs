@@ -539,7 +539,9 @@ else if (prompt.includes("Everything they found is in ONE list")) {
   if (process.env.FAKE_FIX_FINDINGS_CAPTURE) appendFileSync(process.env.FAKE_FIX_FINDINGS_CAPTURE, `${JSON.stringify({ prompt })}\n`);
   appendFileSync("findings-fix.txt", "fixed\n");
   // a list that has a blocking point (a line "- BLOCKS …") is fixed like the failing tests were: feature.txt is written right
-  if (!process.env.FAKE_FIX_NOOP && /^- BLOCKS /m.test(prompt)) writeFileSync("feature.txt", "fixed\n");
+  // (FAKE_FIX_NOOP=1 does nothing; FAKE_FIX_NEEDS=<text> writes only when the prompt holds that text, e.g. a scanner finding)
+  const needs = process.env.FAKE_FIX_NEEDS;
+  if (!process.env.FAKE_FIX_NOOP && /^- BLOCKS /m.test(prompt) && (!needs || prompt.includes(needs))) writeFileSync("feature.txt", "fixed\n");
   canned = "- fixed the findings of the list";
 } else if (prompt.includes("A reliability review of your change found the problems below")) {
   // the fix round of the reliability review (address_reliability): one line per call in reliability-fix.txt;

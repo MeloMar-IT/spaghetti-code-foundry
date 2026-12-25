@@ -248,7 +248,7 @@ describe("gitflow pipeline", { timeout: 180_000 }, () => {
     const run = runOf("5")!;
     expect(run.status).toBe("succeeded");
     const ids = run.history.map((h) => h.id);
-    expect(ids.filter((id) => id === "fix_findings")).toHaveLength(1); // the finding is worked in, once
+    expect(ids.filter((id) => id === "fix_findings"), `${ids.join(" ")}\n${run.history.find((h) => h.id === "findings_list")?.output}\n${run.history.find((h) => h.id === "review_1")?.output}`).toHaveLength(1); // the finding is worked in, once
     expect(ids).toContain("review_2"); // the confirm pass
     expect(ids).not.toContain("address_review_1");
     expect(ids).not.toContain("review_gate");
