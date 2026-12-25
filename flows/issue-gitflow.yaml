@@ -550,7 +550,7 @@ steps:
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       fi
-      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
+      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due" "{{run.dir}}/static-accepted.json"
       if [ "$code" -eq 0 ]; then
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
       case "$sc" in
@@ -558,13 +558,15 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) why="the command could not run (exit $scode)" ;;
           *) why="it already fails before the change (exit $scode)" ;;
         esac
-        if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
+        if [ "$scode" -ne 0 ] && [ "$sdcode" -eq 3 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — a standing decision has ended"
+        elif [ "$scode" -ne 0 ] && [ "$sdcode" -ne 1 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — the standing decisions could not be checked"
+        elif [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
       printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
@@ -619,7 +621,7 @@ steps:
       if [ "$code" -ne 0 ]; then node "$FACTORY_TOOLS/baseline-tests" red "$marker" "{{run.dir}}" && code=0
       else base_green=$(node "$FACTORY_TOOLS/baseline-tests" green "{{run.dir}}") || true; printf '%s\n' "$base_green" | sed '/^BASE_GREEN: /d;/^$/d'; fi
       if [ "$code" -eq 0 ]; then mv "{{run.dir}}/baseline-sha.new" "{{run.dir}}/baseline-sha"; fi
-      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"
+      rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due" "{{run.dir}}/static-accepted.json"
       if [ "$code" -eq 0 ]; then
       sc="$FACTORY_VAR_STATIC_CHECK_CMD"
       case "$sc" in
@@ -627,13 +629,15 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) why="the command could not run (exit $scode)" ;;
           *) why="it already fails before the change (exit $scode)" ;;
         esac
-        if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
+        if [ "$scode" -ne 0 ] && [ "$sdcode" -eq 3 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — a standing decision has ended"
+        elif [ "$scode" -ne 0 ] && [ "$sdcode" -ne 1 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — the standing decisions could not be checked"
+        elif [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf '%s\n' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi
       fi
       fi
       printf '%s\n' "$base_green" | sed -n '/^BASE_GREEN: /p'
@@ -1689,7 +1693,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -2309,7 +2313,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -2600,6 +2604,7 @@ steps:
       - Fix every code-review point you agree with; for each one you do not fix, say why in one line.
       - Fix every [high] and [medium] security point; a [low] one may stay.
       - Leave the reliability points that do not block (they go to a follow-up story).
+      - Leave the points marked ACCEPTED: the owner accepts them by a standing decision, and a follow-up story has them.
       - For a reliability blocker you do not fix, write one line `DISAGREE F<n>: <your reason>` (the id of the list, e.g. F1, on the same line as the reason).
       Where a failure is covered only by fakes or not at all, add a test of the real chain. Keep tests passing; don't write docs yet.
       A failed static check (type check, lint) counts as a failing test: fix what it reports. Findings of the fast scanners (listed in the output below) count as failing tests too: fix each one in the code, never by turning a scanner off or adding a suppression. A failed dependency check counts as a failing test: replace or remove each package it lists, or keep it with a line `DEPENDENCY_KEPT: <tool>:<name> <version> — <why it must stay>` in your answer. A check that could not run or is incomplete cannot be kept.
@@ -2667,7 +2672,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -2977,7 +2982,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -3567,7 +3572,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -4449,7 +4454,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -4915,6 +4920,7 @@ steps:
       fi
       verdict() { printf '%s\n' "$1" | sed -n 's/^VERDICT: *//p' | tail -1; }
       rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
+      FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }
       { echo "$first"; echo
         echo "🤖 **Spaghetti Code Foundry** $did"
         [ -n "$warn" ] && { echo; echo "$warn"; }
@@ -4923,6 +4929,7 @@ steps:
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }
+        [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
         [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }

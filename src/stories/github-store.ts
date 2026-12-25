@@ -320,22 +320,23 @@ export class GitHubStore implements StoryStore {
     number(pr, "a pull request number");
     return gh(["pr", "view", String(pr), "--repo", this.repo, "--json", "reviews,comments", "--jq", REVIEWS], undefined, timeoutMs);
   }
-  async stepOpenStories(o: { limit: number; comments: boolean; state?: "all" }): Promise<number> {
-    if (o.state === "all") return this.allStories(o.comments);
+  async stepOpenStories(o: { limit?: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number> {
+    if (o.state === "all" && o.limit === undefined) return this.allStories(o.comments, o.timeoutMs);
     const limit = listSize(o.limit);
-    const fields = o.comments ? "number,title,body,labels,comments" : "number,title,body,labels";
-    return ghInherit(["issue", "list", "--repo", this.repo, "--state", "open", "--limit", String(limit), "--json", fields]);
+    // `state: "all"` (#1758) also lists the closed stories (the follow-up marker is looked up there); `state` is "open" and `timeoutMs` unset otherwise.
+    const fields = o.comments ? "number,title,body,labels,comments" : o.state === "all" ? "number,title,body,labels,state" : "number,title,body,labels";
+    return ghInherit(["issue", "list", "--repo", this.repo, "--state", o.state ?? "open", "--limit", String(limit), "--json", fields], undefined, o.timeoutMs);
   }
   /**
    * Every issue (open and closed), read page by page through the REST list: no cap of 1000, so a large repository is read whole.
    * Pull requests are left out. A page that cannot be read fails the call, and so does a list longer than MAX_STORY_PAGES pages:
    * then nothing is printed, so a caller never takes a part for the whole.
    */
-  private async allStories(comments: boolean): Promise<number> {
+  private async allStories(comments: boolean, timeoutMs?: number): Promise<number> {
     if (comments) throw new Error("the comments are not listed with --state all");
     const out: Array<Record<string, unknown>> = [];
     for (let page = 1; page <= MAX_STORY_PAGES; page++) {
-      const batch: unknown = JSON.parse(await gh(["api", `repos/${this.repo}/issues?state=all&per_page=${STORY_PAGE}&page=${page}`]));
+      const batch: unknown = JSON.parse(await gh(["api", `repos/${this.repo}/issues?state=all&per_page=${STORY_PAGE}&page=${page}`], undefined, timeoutMs));
       if (!Array.isArray(batch)) throw new Error("GitHub did not answer with a list of issues");
       for (const i of batch as Array<Record<string, unknown>>) {
         if (!i || i.pull_request !== undefined) continue;

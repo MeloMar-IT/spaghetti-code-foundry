@@ -7,8 +7,8 @@
 //   story create --title <title> [--label <label>]...          create a story from stdin; prints its address
 //   story close --reason <completed|"not planned">             close the issue
 //   story label [--add <label>] [--remove <label>]...          change the labels of the issue
-//   story open-stories --limit <1-1000> [--comments]           the open stories as JSON (live gh: its exit status)
-//   story open-stories --state all                             every story, open and closed, as JSON with state, url and author; no --limit:
+//   story open-stories --limit <1-1000> [--comments] [--state open|all] [--timeout-sec <1-3600>]   the open stories (`--state all`: closed ones too, with `state`) as JSON (live gh: its exit status)
+//   story open-stories --state all                             without --limit: every story, open and closed, with state, url and author;
 //                                                              all pages are read, or the call fails (nothing printed)
 //   story pr-find <branch> | pr-review-decision <branch>       print the address or the review decision of the branch's pull request
 //   story pr-list --head <branch> --base <branch>              the open pull requests of a branch pair, as JSON
@@ -98,9 +98,12 @@ const COMMANDS = new Map([
     run: async (c) => { await c.store.setLabels(c.issue, c.values.get("--add"), c.repeats.get("--remove") ?? []); },
   }],
   ["open-stories", {
-    values: ["--limit", "--state"], switches: ["--comments"], required: ["--limit"], limit: "--limit", oneOf: { "--state": ["open", "all"] }, optional: ["--state"],
-    // --state all lists every issue (open and closed) with no --limit: the store reads all pages, or fails.
-    run: (c) => c.store.stepOpenStories({ limit: Number(c.values.get("--limit")), comments: c.switches.has("--comments"), ...(c.values.get("--state") === "all" ? { state: "all" } : {}) }),
+    values: ["--limit", "--state", "--timeout-sec"], switches: ["--comments"], required: ["--limit"], limit: "--limit",
+    run: (c) => {
+      const state = c.values.get("--state");
+      if (state !== undefined && state !== "open" && state !== "all") return Promise.reject(new Error("story: --state must be open or all\n"));
+      return c.store.stepOpenStories({ ...(c.values.has("--limit") ? { limit: Number(c.values.get("--limit")) } : {}), comments: c.switches.has("--comments"), ...(state === "all" ? { state: "all" } : {}), timeoutMs: timeoutMs(c) });
+    },
   }],
   ["pr-find", { arg: "branch", values: ["--timeout-sec"], run: (c) => c.store.stepFindChange(c.arg, timeoutMs(c)) }],
   ["pr-review-decision", { arg: "branch", run: (c) => c.store.stepReviewDecision(c.arg) }],
@@ -180,12 +183,11 @@ const allStories = values.get("--state") === "all";
 for (const f of spec.required ?? []) if (!values.has(f) && !(allStories && f === "--limit")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.nonEmpty ?? []) if (values.get(f) === "" || (repeats.get(f) ?? []).includes("")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.branches ?? []) if (values.has(f) && !branchOk(values.get(f))) fail(`not a branch: ${values.get(f)}`);
-for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!(spec.optional?.includes(f) && !values.has(f)) && !ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
+for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
 if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail(`${sub} needs ${spec.anyOf.join(" or ")}`);
 const limitSec = values.get("--timeout-sec");
 if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");
 if (spec.limit && values.has(spec.limit) && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
-if (spec.limit && allStories && values.has(spec.limit)) fail("--limit does not apply to --state all");
 
 // A repository on a code platform a plugin supplies (#1876): only pr-open and pr-merge work, through the server's request folder of
 // this step. Every other pr- and ci- command is refused before the store is loaded, so no gh is called for a repository that is not on GitHub.

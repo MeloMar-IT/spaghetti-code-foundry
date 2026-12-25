@@ -277,6 +277,8 @@ export const RULES: Rule[] = [
   r("PUT", "admin/repos/:id/controller", "no", "turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line"),
   r("GET", "admin/repos/:id/budget","no", "the daily spending cap of a repository, the Simple default, the cap in effect and today's spend"),
   r("PUT", "admin/repos/:id/budget", "no", "set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line"),
+  r("GET", "admin/repos/:id/standing-decisions", "no", "the standing decisions of a repository: the style rules whose static-check findings are accepted without a fix, each with its end date, and the fixed catalogue of rules that may be chosen"),
+  r("PUT", "admin/repos/:id/standing-decisions", "no", "set the standing decisions of a repository (`{ rules: [{ rule, days? }] }`, days 1 to 30, default 14; `[]` clears them); only rules of the catalogue; security, failing-test and data findings are refused (400); writes an audit line"),
   r("PUT", "admin/repos/:id/workspace", "no", "set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line"),
   r("PUT", "admin/repos/:id/ready", "no", "set the Definition of Ready of a repository, or put the default list back"),
   r("GET", "admin/repos/:id/agent-roles", "no", "the coder and the reviewer of a GitHub repository: its own choice, the Foundry setting, what is in effect and the choices with their readiness; `repository: null` and a `note` for a repository that is not on GitHub"),
@@ -406,7 +408,7 @@ export const ruleKey = (rule: Rule) => `${rule.method} ${rule.path}`;
  */
 export const NEVER_GRANTED: readonly string[] = [
   "credentials", "admin/credentials", "admin/ai-accounts", "users", "roles", "service-accounts", "admin/view-as", "password", "account",
-  "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "repos/:id/publish-remote", "repos/:id/environments/:env/deploy",
+  "config", "settings", "restart", "onboarding/agents", "agent-roles", "admin/repos/:id/agent-roles", "admin/repos/:id/settings", "admin/repos/:id/standing-decisions", "repos/:id/publish-remote", "repos/:id/environments/:env/deploy",
   "autonomy", "self-update", "plugins", "connectors", "audit/export", "access-report", "admin/data/export-hold", "admin/data/export-release", "admin/data/import", "admin/data/import-confirm", "admin/install", "admin/sonar", "admin/mail", "admin/copilot", "admin/deploy", "admin/controller-suggestions",
   // accepting a security finding is a person's decision with a reason (#1721); a service account never makes it
   "runs/:id/security-gate/accept",

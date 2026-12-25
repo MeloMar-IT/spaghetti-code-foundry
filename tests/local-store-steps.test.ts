@@ -219,12 +219,27 @@ describe("LocalStore steps", () => {
       expect(all[0]!.comments).toHaveLength(1);
     });
 
-    it("state all lists closed stories too, with their state, address and the store's own author", async () => {
+    it("lists the closed stories too with state all (the follow-up lookup of #1758), each with its state", async () => {
       const d = proj();
       put(d, story(1));
       put(d, story(2, { state: "closed" }));
       const s = store(d);
-      const list = JSON.parse((await run(s, { limit: 10, comments: false, state: "all" })).out) as { number: number; state: string; author: { login: string }; url: string }[];
+      const open = JSON.parse((await run(s, { limit: 10, comments: false })).out) as { number: number }[];
+      expect(open.map((x) => x.number)).toEqual([1]);
+      const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      await s.stepOpenStories({ limit: 10, comments: false, state: "all" });
+      const out = write.mock.calls.map((c) => String(c[0])).join("");
+      write.mockRestore();
+      const all = JSON.parse(out) as { number: number; state: string }[];
+      expect(all.map((x) => [x.number, x.state])).toEqual([[2, "CLOSED"], [1, "OPEN"]]);
+    });
+
+    it("state all without a limit lists every story with its state, address and the store's own author", async () => {
+      const d = proj();
+      put(d, story(1));
+      put(d, story(2, { state: "closed" }));
+      const s = store(d);
+      const list = JSON.parse((await run(s, { comments: false, state: "all" })).out) as { number: number; state: string; author: { login: string }; url: string }[];
       expect(list.map((x) => [x.number, x.state.toUpperCase()])).toEqual([[2, "CLOSED"], [1, "OPEN"]]);
       expect(list.every((x) => typeof x.author.login === "string" && x.author.login !== "" && typeof x.url === "string")).toBe(true);
     });

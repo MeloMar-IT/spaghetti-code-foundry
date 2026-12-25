@@ -190,7 +190,6 @@ describe("bad input is refused before gh runs", () => {
     [["open-stories", "--limit", "1001"], {}],
     [["open-stories", "--limit", "x"], {}],
     [["open-stories", "--limit", "5", "--state", "closed"], {}],
-    [["open-stories", "--state", "all", "--limit", "5"], {}],
     [["open-stories", "--limit", "5", "--state"], {}],
     [["pr-list", "--head", "dev"], {}],
     [["pr-list", "--head", "dev", "--base", "-x"], {}],

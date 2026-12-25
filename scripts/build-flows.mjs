@@ -17,7 +17,13 @@ const FOLLOW_PLAN = "Follow the plan in the latest \"Spaghetti Code Foundry plan
 // "Codex", or "Codex and Claude" when the two review rounds ran on different agents: from the steps' records.
 // Stages the work for a commit in place of `git add -A` (#1890): leaves temporary folders out, stops on a nested repository or a login file.
 const STAGE_WORK = 'node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1';
-const REVIEWERS ='rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"';
+const REVIEWERS = 'rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"';
+// Standing decisions (#1758), in the reports of issue-gitflow and release-daily: one follow-up story per accepted style rule (filed after
+// every gate, through the repository's queue in the shared folder of the runs, so a failure is retried by the next run that reaches its
+// report), and the section of the issue report. A story that cannot be filed stays queued and never stops the run; a queue that cannot be
+// saved fails the step, so the report is not posted before the accepted findings are safe in the queue.
+const FOLLOWUPS = 'FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }';
+const STANDING_REPORT = '  [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }';
 const SHIPS_DAILY ="_This goes to main with the release pull request._";
 const SHIPS_DELIVER = "_It is in the release pull request: $FACTORY_OUT_OPEN_PR — merge it whenever you like._";
 // Like String.replace, but a text that is gone is an error (a silent no-op would ship the old wording).
@@ -1306,10 +1312,27 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     '  auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;',
     'esac',
   ].join("\n");
-  const RUN_STATIC = 'sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?';
+  // Standing decisions (#1758): a failed static command whose errors are all of accepted style rules counts as passed
+  // (tools/standing-decisions.mjs reads $FACTORY_STANDING_DECISIONS and static.log; exit 0 = accepted, 3 = an ended decision is in the
+  // failure, 1 = no). Only a direct lint or format command is accepted: an npm script or any other command may run a check after
+  // the lint one (its result would be skipped unseen), so it is never accepted, and neither is a chain, a substitution or a line break.
+  // $sdcode is the tool's exit.
+  // The space of a case pattern is quoted, or the shell splits it into words; the `*` stays a wildcard: `eslint' '*`.
+  const STATIC_LINT_CMDS = "eslint|eslint *|npx eslint|npx eslint *|ruff|ruff *|flake8|flake8 *|pycodestyle|pycodestyle *|python3 -m ruff *|python -m ruff *|python3 -m flake8 *|python -m flake8 *"
+    .split("|").map((p) => p.replaceAll(" ", "' '")).join("|");
+  const RUN_STATIC = [
+    'sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1;',
+    'if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then',
+    'nl=$(printf \'\\n_\'); nl=${nl%_};',
+    // Another command (an npm script, a chain) is never accepted, but the tool still looks for an ended decision in its failure (exit 3),
+    // so an expired rule under `npm run lint` keeps the checks on. Exit 1 = looked and found none; any other exit = could not be looked at.
+    `case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'\`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; ${STATIC_LINT_CMDS}) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac;`,
+    "fi",
+  ].join(" ");
   // On the untouched code, after the tests passed.
   const STATIC_PROBE = [
-    'rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due"',
+    // static-accepted.json (#1758) is reset here only, once per run: it accumulates over every static run of the run.
+    'rm -f "{{run.dir}}/static-check-off" "{{run.dir}}/static-due" "{{run.dir}}/static-accepted.json"',
     'if [ "$code" -eq 0 ]; then',
     STATIC_PICK,
     'if [ -n "$sc" ]; then',
@@ -1319,7 +1342,11 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     '    126|127) why="the command could not run (exit $scode)" ;;',
     '    *) why="it already fails before the change (exit $scode)" ;;',
     '  esac',
-    '  if [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf \'%s\\n\' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi',
+    // An ended decision in the failure (exit 3), or a decision that could not be looked at (any exit but 0 and 1), does not switch the
+    // checks off: the story's own gates run and block. Only a failure the tool looked at and found no decision in (exit 1) is "already failing".
+    '  if [ "$scode" -ne 0 ] && [ "$sdcode" -eq 3 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — a standing decision has ended"',
+    '  elif [ "$scode" -ne 0 ] && [ "$sdcode" -ne 1 ]; then tail -20 "{{run.dir}}/static.log"; echo "static checks: they stay on for this story — the standing decisions could not be checked"',
+    '  elif [ "$scode" -ne 0 ]; then tail -20 "{{run.dir}}/static.log"; printf \'%s\\n\' "$why" > "{{run.dir}}/static-check-off"; echo "static checks: off for this story — $why"; fi',
     'fi',
     'fi',
   ].join("\n");
@@ -2162,6 +2189,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "branch=$(git branch --show-current); sha=$(git rev-parse HEAD)",
         'verdict() { printf \'%s\\n\' "$1" | sed -n \'s/^VERDICT: *//p\' | tail -1; }',
         REVIEWERS,
+        FOLLOWUPS,
         '{ echo "$FACTORY_FIRST_SHIPS"; echo',
         '  echo "🤖 **Spaghetti Code Foundry** implemented this on branch \\`$branch\\` (commit https://github.com/$FACTORY_VAR_GITHUB_REPO/commit/$sha)."',
         '  echo; echo "### What was done"; printf \'%s\\n\' "$FACTORY_OUT_IMPLEMENT"',
@@ -2169,6 +2197,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         '  echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"',
         '  [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"',
         '  [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }',
+        STANDING_REPORT,
         '  echo; echo "### Tests"; echo \'```\'; cat "{{run.dir}}/last-tests.txt"; echo \'```\'',
         '  [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }',
         '  [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }',
@@ -3904,6 +3933,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'fi',
       'verdict() { printf \'%s\\n\' "$1" | sed -n \'s/^VERDICT: *//p\' | tail -1; }',
       REVIEWERS,
+      FOLLOWUPS,
       '{ echo "$first"; echo',
       '  echo "🤖 **Spaghetti Code Foundry** $did"',
       '  [ -n "$warn" ] && { echo; echo "$warn"; }',
@@ -3912,6 +3942,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"',
       '  [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"',
       '  [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }',
+      STANDING_REPORT,
       '  echo; echo "### Tests"; echo \'```\'; cat "{{run.dir}}/last-tests.txt"; echo \'```\'',
       '  [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }',
       '  [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }',
@@ -4074,6 +4105,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         "- Fix every code-review point you agree with; for each one you do not fix, say why in one line.",
         "- Fix every [high] and [medium] security point; a [low] one may stay.",
         "- Leave the reliability points that do not block (they go to a follow-up story).",
+        "- Leave the points marked ACCEPTED: the owner accepts them by a standing decision, and a follow-up story has them.",
         "- For a reliability blocker you do not fix, write one line `DISAGREE F<n>: <your reason>` (the id of the list, e.g. F1, on the same line as the reason).",
         "Where a failure is covered only by fakes or not at all, add a test of the real chain. Keep tests passing; don't write docs yet.",
         FIX_STATIC_NOTE,
@@ -6161,6 +6193,9 @@ write("release-daily", {
         'if printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"',
         'else printf \'%s\\n\' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi',
         'if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi',
+        // Standing decisions (#1758): the follow-up stories of the style findings this release accepted, and their section.
+        FOLLOWUPS,
+        STANDING_REPORT.trimStart(),
         'if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi',
       ].join("\n"),
       on_success: "end",

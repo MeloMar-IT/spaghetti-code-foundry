@@ -155,8 +155,11 @@ export interface StoryStore {
   stepChangeText(pr: number, timeoutMs?: number): Promise<string>;
   stepReviewComments(pr: number, timeoutMs?: number): Promise<string>;
   stepReviews(pr: number, timeoutMs?: number): Promise<string>;
-  /** `state: "all"`: closed stories too, with their state, address and author (the author of a local story is the store's own). */
-  stepOpenStories(o: { limit: number; comments: boolean; state?: "all" }): Promise<number>;
+  /**
+   * `state: "all"`: closed stories too. With a `limit`, each has its `state` (#1758). Without one, every story is listed, with its state,
+   * address and author (the author of a local story is the store's own). `timeoutMs` is for the GitHub store only.
+   */
+  stepOpenStories(o: { limit?: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number>;
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;

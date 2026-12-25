@@ -79,7 +79,6 @@ if [ -n "$FAKE_GH_FAIL_ON" ]; then case "$*" in *"$FAKE_GH_FAIL_ON"*) fail_now ;
 # $FAKE_GH_CLI_ISSUES=1: "issue create --repo R --title T --body-file - [--label L]…" keeps {number (101, 102, …), repo, title, body, labels, state OPEN, url}
 # in $FAKE_GH_LOG.cli-issues.json and prints the url; "issue list --repo R --state open …" prints the OPEN issues of R from that file. A test closes an
 # issue by setting its "state" to "CLOSED" in the file (or plants issues there). Both come after $FAKE_GH_FAIL / $FAKE_GH_FAIL_ON.
-# "issue list --state all" also prints body, labels, state, url and author ({login}: the issue's "author" string, else $FAKE_GH_LOGIN, else foundry-owner).
 if [ -n "$FAKE_GH_CLI_ISSUES" ]; then
   case "$1 $2" in
     "issue create"|"issue list")
@@ -87,7 +86,7 @@ if [ -n "$FAKE_GH_CLI_ISSUES" ]; then
       node -e 'const fs=require("fs");const [mode,f,stdin,...a]=process.argv.slice(1);const l=fs.existsSync(f)?JSON.parse(fs.readFileSync(f,"utf8")):[];
 let repo="",title="",state="",labels=[];for(let i=2;i<a.length;i++){if(a[i]==="--repo")repo=a[++i];else if(a[i]==="--title")title=a[++i];else if(a[i]==="--state")state=a[++i];else if(a[i]==="--label")labels.push(a[++i])}
 if(mode==="create"){const n=Math.max(100,...l.map(x=>x.number))+1;const url="https://github.com/"+repo+"/issues/"+n;l.push({number:n,repo,title,body:fs.readFileSync(stdin,"utf8"),labels:labels.map(name=>({name})),state:"OPEN",url});fs.writeFileSync(f,JSON.stringify(l));console.log(url)}
-else console.log(JSON.stringify(l.filter(x=>x.repo===repo&&(state!=="open"||x.state==="OPEN")).map(x=>state==="all"?{number:x.number,title:x.title,body:x.body,labels:x.labels||[],state:x.state,url:x.url,author:{login:x.author||process.env.FAKE_GH_LOGIN||"foundry-owner"}}:{number:x.number,title:x.title})))' "${2}" "$FAKE_GH_LOG.cli-issues.json" "$FAKE_GH_LOG.cli-stdin" "$@"
+else console.log(JSON.stringify(l.filter(x=>x.repo===repo&&(state!=="open"||x.state==="OPEN")).map(x=>({number:x.number,title:x.title,body:x.body,state:x.state}))))' "${2}" "$FAKE_GH_LOG.cli-issues.json" "$FAKE_GH_LOG.cli-stdin" "$@"
       exit $? ;;
   esac
 fi

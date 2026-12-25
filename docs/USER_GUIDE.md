@@ -5745,6 +5745,37 @@ Before `fix_findings`, a shell step (`rule_fix`) fixes the findings that a fixed
 
 The fixes are checked again by the same checks. A static check that still fails leaves its finding on the list. The log says which findings were fixed by rule and why any were not.
 
+#### Standing decisions for style findings
+
+The owner can decide once that some style findings may be accepted without a fix, instead of
+being asked once per story. A standing decision is per repository and per rule, and it is valid for
+a limited time: 14 days by default, or 1 to 30 days when you give `days`.
+
+- **The list is fixed.** Only the style rules of the catalogue can be chosen: ESLint layout and
+  formatting rules (`eslint:<rule>`, `eslint:@stylistic/<rule>`, `eslint:prettier/prettier`) and
+  Python format codes (`python:<code>`). Any security, failing-test or data finding is refused
+  (`400`, "can never be accepted"), and so is a rule that is not in the catalogue.
+- **Who sets it.** An admin sets the list through the API, `PUT /api/admin/repos/:id/standing-decisions`
+  with `{ "rules": [{ "rule": "eslint:semi", "days": 14 }] }` (`[]` clears the list). `GET` on the
+  same path shows the list, which days are still valid and the catalogue. Each change writes one
+  audit line. There is no page for it yet. A renewal of a rule that is already listed, without
+  `days`, keeps its end date; a new `days` starts a new decision.
+- **What a run does.** When the static check of `issue-gitflow` fails, `static.log` is read line by
+  line. If every error in it belongs to an active decision, the check counts as passed for that
+  rule: the story does not go to a fix step for it, and the run report gets a section
+  "Accepted by a standing decision" with each rule, the places and the date the decision ends. In
+  `findings.json` the finding is listed as `ACCEPTED`; it does not block the story and does not
+  count as a test or static-check finding in the round.
+- **When it blocks again.** After the end date the rule is no longer accepted, and its findings
+  block like any others. The report says the decision has ended. A check with an npm script or a
+  chained command (`&&`, `|`, `;`, a line break) is never accepted by a decision.
+- **Follow-up stories.** While a decision is valid, each accepted rule files one follow-up story per
+  repository and decision, not one per story. The story is found again by a hidden marker
+  (`<!-- claude-factory standing-decision rule=… decision=… -->`), so a second run does not file it
+  twice. A failed filing is tried again within the same run, at most three attempts in all.
+- **Fail closed.** When the list cannot be read, or the decision file is broken, nothing is accepted
+  and the static check blocks as before.
+
 #### Test rules for fix agents
 
 The fix steps of a story (`fix_tests`, `fix_tests_1`) and the `address_review` steps that act on
@@ -8433,6 +8464,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
 | `GET /api/admin/repos/:id/budget` | yes | no | admin | the daily spending cap of a repository, the Simple default, the cap in effect and today's spend |
 | `PUT /api/admin/repos/:id/budget` | yes | no | admin | set (a number above 0) or clear (null) the daily spending cap of a repository; writes an audit line |
+| `GET /api/admin/repos/:id/standing-decisions` | yes | no | secret | the standing decisions of a repository: the style rules whose static-check findings are accepted without a fix, each with its end date, and the fixed catalogue of rules that may be chosen |
+| `PUT /api/admin/repos/:id/standing-decisions` | yes | no | secret | set the standing decisions of a repository (`{ rules: [{ rule, days? }] }`, days 1 to 30, default 14; `[]` clears them); only rules of the catalogue; security, failing-test and data findings are refused (400); writes an audit line |
 | `PUT /api/admin/repos/:id/workspace` | yes | no | admin | set the workspace of a repository (`workspace`: an id from `workspaces` in config.yaml or from a plugin; `null` or `default` puts it back in the default workspace); writes an audit line |
 | `PUT /api/admin/repos/:id/ready` | yes | no | admin | set the Definition of Ready of a repository, or put the default list back |
 | `GET /api/admin/repos/:id/agent-roles` | yes | no | secret | the coder and the reviewer of a GitHub repository: its own choice, the Foundry setting, what is in effect and the choices with their readiness; `repository: null` and a `note` for a repository that is not on GitHub |
