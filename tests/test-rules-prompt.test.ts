@@ -4,10 +4,12 @@ import { loadFlow } from "../src/flow/load.js";
 import type { ClaudeStep } from "../src/flow/schema.js";
 
 const FLOWS = ["issue-gitflow", "issue-code-daily"];
+// issue-gitflow has one fix step for all findings (#1755); the daily flow keeps the fix of each check
 const FIXES = ["fix_tests", "fix_tests_1", "fix_tests_2", "fix_tests_3", "fix_chain", "address_reliability", "address_review_1", "address_review_2"];
+const GITFLOW_FIXES = ["fix_tests_3", "fix_chain", "address_reliability", "fix_findings"];
 const WRITERS = ["implement", "review_1", "review_2"];
 const MERGE_FIXES = ["fix_develop", "fix_back"];
-const stepsOf = (flow: string) => [...FIXES, ...WRITERS, ...(flow === "issue-gitflow" ? MERGE_FIXES : [])];
+const stepsOf = (flow: string) => [...(flow === "issue-gitflow" ? GITFLOW_FIXES : FIXES), ...WRITERS, ...(flow === "issue-gitflow" ? MERGE_FIXES : [])];
 const HEAD = "Rules for tests (for every test runner):";
 
 const prompt = (flow: string, id: string): string => {
@@ -25,7 +27,8 @@ describe("the testing rules in the prompts", () => {
         const text = prompt(flow, id);
         expect(text.split(HEAD).length, id).toBe(2);
         expect(section(text).length, id).toBeLessThanOrEqual(2200);
-        expect(text.length, id).toBeLessThanOrEqual(WRITERS.includes(id) ? 6000 : 4500);
+        // fix_findings holds the whole list's rules next to the testing rules
+        expect(text.length, id).toBeLessThanOrEqual(WRITERS.includes(id) || id === "fix_findings" ? 6000 : 4500);
       }
     });
 
@@ -43,7 +46,8 @@ describe("the testing rules in the prompts", () => {
         expect(step.on_failure).toBe(`review_${n}`);
         expect(step.run.trimEnd().endsWith("exit 0")).toBe(true);
       }
-      if (flow === "issue-gitflow") expect(ids[ids.indexOf("test_budget_2") - 1]).toBe("review_gate");
+      // the confirm pass of issue-gitflow: the tests, then the budget, then the review (no review_gate any more)
+      if (flow === "issue-gitflow") expect(ids[ids.indexOf("test_budget_2") - 1]).toBe("run_tests_1");
       expect(vars).toMatchObject({ test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes" });
       expect(var_info).toMatchObject({ test_rules: { kind: "yes_no" }, test_file_budget_sec: { kind: "number", min: 0 }, propose_testing_doc: { kind: "yes_no" } });
       expect((steps[ids.indexOf("report")] as { run: string }).run).toContain("testing-note.md");
@@ -63,7 +67,7 @@ describe("the testing rules in the prompts", () => {
   });
 
   it("has all the rules, for several runners, with a fallback that does nothing and says so", () => {
-    const text = section(prompt("issue-gitflow", "fix_tests")).replace(/\s+/g, " ");
+    const text = section(prompt("issue-gitflow", "fix_findings")).replace(/\s+/g, " ");
     for (const phrase of [
       "Before you raise a timeout, run the failing test file alone",
       "If it passes alone, it is load, not code: say so and don't change the timeout.",
@@ -81,7 +85,7 @@ describe("the testing rules in the prompts", () => {
   });
 
   it("never stops a step: no marker or other template text", () => {
-    const text = section(prompt("issue-gitflow", "fix_tests")).replace(/\{\{vars\.(test_rules|test_file_budget_sec)\}\}/g, "");
+    const text = section(prompt("issue-gitflow", "fix_findings")).replace(/\{\{vars\.(test_rules|test_file_budget_sec)\}\}/g, "");
     expect(text).not.toMatch(/REFUSED_COMMAND|VERDICT:|STATUS|ERROR|\{\{|^(WRITE|RUN|SAY) /m);
   });
 });

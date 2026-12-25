@@ -191,6 +191,23 @@ describe("GitHubStore direct reads", () => {
     await expect(store().ciWorkflowRuns("a.yml", { page: 1, perPage: 101 })).rejects.toThrow("not a list size");
   });
 
+  it("refuses a bad run number for the live CI calls, and stops a held call at its time limit", async () => {
+    await expect(store().stepCiRun!(0)).rejects.toThrow("not a run number");
+    await expect(store().stepCiFailedLog!(Number.NaN)).rejects.toThrow("not a run number");
+    const hold = join(mkdtempSync(join(tmpdir(), "ci-hold-")), "hold");
+    writeFileSync(hold, "");
+    process.env.FAKE_GH_HOLD = hold;
+    process.env.FAKE_GH_HOLD_ON = "run view";
+    try {
+      expect(await store().stepCiRun!(31, 50)).toBe(137);
+      expect(await store().stepCiFailedLog!(31, 50)).toBe(137);
+    } finally {
+      rmSync(hold, { force: true });
+      delete process.env.FAKE_GH_HOLD;
+      delete process.env.FAKE_GH_HOLD_ON;
+    }
+  });
+
   it("reads one run, its log and the latest failed run of a branch", async () => {
     expect(JSON.parse(await store().ciRun(31)) as { id: number }).toEqual({ id: 31, conclusion: "failure" });
     logged(`api repos/${REPO}/actions/runs/31`);
@@ -294,6 +311,8 @@ describe("LocalStore", () => {
     ];
     for (const p of refused) await expect(p).rejects.toThrow(NO_PLATFORM);
     expect(await store.permission("anyone")).toBe("admin");
+    expect(Reflect.get(store, "stepCiRun")).toBeUndefined();
+    expect(Reflect.get(store, "stepCiFailedLog")).toBeUndefined();
   });
 
   it("refuses every release call and never uses the runner", async () => {

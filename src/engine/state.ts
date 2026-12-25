@@ -469,7 +469,8 @@ const TITLE_LINE = /^# #\d+: /;
 const OUTPUT_MARKERS = [
   /^SPLIT_PARTS: /, /^#\d+ \S/, /^#{2,4}\s*ISSUE\s+\d+\s*:/i, /^PUSHED:/, /closed #\d+/, TITLE_LINE,
   // safe-points.ts: push_develop, verify and changes outputs.
-  /^COMMIT: /i, /^BATCH: /, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
+  // `MAIN: ` of hotfix_done is read by src/monitor/fix.ts and src/environments/deployed.ts.
+  /^COMMIT: /i, /^MAIN: /, /^BATCH: /, /^TESTED: /i, /^CHECKS: /i, /^\s*(?:Merge|Resolve) #\d+: /,
 ];
 /** A first or last output line longer than this is cut (first) or replaced (last), so memory stays small. */
 export const SLIM_LINE_MAX = 2000;
@@ -1106,7 +1107,8 @@ export function spentTodayByProject(runsDir: string, project: ProjectRef, now = 
   }
   return total;
 }
-const monthCache = new Map<string, { mtimeMs: number; size: number; startedAt: string; workspace: string; cost: number }>();
+type RunEntry = { mtimeMs: number; size: number; startedAt: string; workspace: string; cost: number; story?: string; status: string; interrupted: boolean };
+const monthCache = new Map<string, RunEntry>();
 
 /**
  * The runs folders for spend accounting (#786): the given one, then the `runs` folder of every workspace folder. Unlike
@@ -1163,6 +1165,23 @@ export function accountingRunIds(dir: string): string[] {
   });
 }
 
+const STORY_ISSUE_RE = /^\d{1,15}$/;
+
+/** What the accounting reads of one run.json, cached by the file's mtime and size. THROWS when the file cannot be read. */
+function cachedRunEntry(file: string): RunEntry {
+  const st = statSync(file);
+  let e = monthCache.get(file);
+  if (!e || e.mtimeMs !== st.mtimeMs || e.size !== st.size) {
+    const s = parseRunText(readFileSync(file, "utf8")) as RunSummary;
+    const repo = s.vars?.github_repo;
+    const issue = s.vars?.issue;
+    const story = typeof repo === "string" && repo !== "" && typeof issue === "string" && STORY_ISSUE_RE.test(issue) ? `${repo}#${issue}`.toLowerCase() : undefined;
+    e = { mtimeMs: st.mtimeMs, size: st.size, startedAt: String(s.startedAt), workspace: validWorkspaceId(s.workspace) ? s.workspace : DEFAULT_WORKSPACE, cost: s.totalCostUsd, status: String(s.status), interrupted: (s.status === "failed" || s.status === "cancelled") && /^interrupted\b/.test(s.reason ?? ""), ...(story !== undefined ? { story } : {}) };
+    monthCache.set(file, e);
+  }
+  return e;
+}
+
 /** Every run.json of the accounting folders, parsed with the mtime/size cache. THROWS when a file cannot be read. */
 function monthSpend(runsDir: string, now: Date, keep: (workspace: string) => boolean): number {
   const from = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
@@ -1170,14 +1189,7 @@ function monthSpend(runsDir: string, now: Date, keep: (workspace: string) => boo
   let total = 0;
   for (const dir of accountingRunsDirs(runsDir)) {
     for (const id of accountingRunIds(dir)) {
-      const file = runFile(join(dir, id));
-      const st = statSync(file);
-      let e = monthCache.get(file);
-      if (!e || e.mtimeMs !== st.mtimeMs || e.size !== st.size) {
-        const s = parseRunText(readFileSync(file, "utf8")) as RunSummary;
-        e = { mtimeMs: st.mtimeMs, size: st.size, startedAt: String(s.startedAt), workspace: validWorkspaceId(s.workspace) ? s.workspace : DEFAULT_WORKSPACE, cost: s.totalCostUsd };
-        monthCache.set(file, e);
-      }
+      const e = cachedRunEntry(runFile(join(dir, id)));
       const at = Date.parse(e.startedAt);
       if (keep(e.workspace) && at >= from && at < to && Number.isFinite(e.cost)) total += e.cost;
     }
@@ -1198,6 +1210,53 @@ export function spentThisMonthByWorkspace(runsDir: string, workspace: string, no
 /** Total spend of all runs of all workspaces that started in the current UTC month (#786). May throw, like spentThisMonthByWorkspace. */
 export function spentThisMonth(runsDir: string, now = new Date()): number {
   return monthSpend(runsDir, now, () => true);
+}
+
+/**
+ * The summed cost of the runs of each story (`github_repo#issue`, lowercase), over all days, in the runs folder, runs-archive and the
+ * workspace folders (#1763). A cost that is not finite is skipped. THROWS like spentThisMonth when a folder or file cannot be read.
+ */
+export function spentByStory(runsDir: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const dir of accountingRunsDirs(runsDir)) {
+    for (const id of accountingRunIds(dir)) {
+      const e = cachedRunEntry(runFile(join(dir, id)));
+      if (e.story !== undefined && Number.isFinite(e.cost)) out.set(e.story, (out.get(e.story) ?? 0) + e.cost);
+    }
+  }
+  return out;
+}
+
+/**
+ * Where each story stands by its newest persisted run (#1763): done (succeeded), failed (failed or cancelled), else open. Read from the
+ * run files, so a Done run older than the board's week still counts. THROWS like spentByStory.
+ */
+export function progressFromRuns(runsDir: string): Map<string, { state: "done" | "failed" | "open"; runId: string }> {
+  const newest = new Map<string, { at: number; status: string; interrupted: boolean; runId: string }>();
+  for (const dir of accountingRunsDirs(runsDir)) {
+    for (const id of accountingRunIds(dir)) {
+      const e = cachedRunEntry(runFile(join(dir, id)));
+      if (e.story === undefined) continue;
+      const parsed = Date.parse(e.startedAt);
+      const at = Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+      const have = newest.get(e.story);
+      if (!have || at >= have.at) newest.set(e.story, { at, status: e.status, interrupted: e.interrupted, runId: id });
+    }
+  }
+  const out = new Map<string, { state: "done" | "failed" | "open"; runId: string }>();
+  for (const [story, v] of newest) out.set(story, { state: stateOfRun(v), runId: v.runId });
+  return out;
+}
+
+/**
+ * The state a run gives its story. A run a restart interrupted is resumed by itself (the board's `interrupted` rule), so it is
+ * open, not failed; a run the person cancelled is failed; a succeeded run is done.
+ */
+function stateOfRun(v: { status: string; interrupted: boolean }): "done" | "failed" | "open" {
+  if (v.interrupted) return "open";
+  if (v.status === "succeeded") return "done";
+  if (v.status === "failed" || v.status === "cancelled") return "failed";
+  return "open";
 }
 
 /** A stop that the Foundry answers with a retry after a step ran out of time (see engine/auto-retry.ts). */
@@ -1418,6 +1477,37 @@ export function listAllRunIds(runsDir: string): { id: string; runsDir: string }[
   const seen = new Map<string, string>();
   for (const dir of allRunsDirs(runsDir)) for (const id of listRunIds(dir)) if (!seen.has(id)) seen.set(id, dir);
   return [...seen.entries()].sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0)).map(([id, dir]) => ({ id, runsDir: dir }));
+}
+
+/**
+ * As listAllRunIds, but it says when the listing may be incomplete: `incomplete` counts the runs folders (or workspace listing) that could
+ * not be listed and the run folders whose run.json could not be looked at (a permission error is not "no run"). Never throws.
+ */
+export function listAllRunIdsStrict(runsDir: string): { runs: { id: string; runsDir: string }[]; incomplete: number } {
+  const seen = new Map<string, string>();
+  let incomplete = 0;
+  const listing = listRunsDirs(runsDir);
+  if (!listing.complete) incomplete += 1;
+  for (const dir of listing.dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch (e) {
+      if (!notThere(e)) incomplete += 1;
+      continue;
+    }
+    for (const id of names) {
+      if (seen.has(id)) continue;
+      try {
+        statSync(runFile(join(dir, id)));
+        seen.set(id, dir);
+      } catch (e) {
+        if (!notThere(e)) incomplete += 1; // EACCES and the like: the run may be there
+      }
+    }
+  }
+  const runs = [...seen.entries()].sort((a, b) => (a[0] < b[0] ? 1 : a[0] > b[0] ? -1 : 0)).map(([id, dir]) => ({ id, runsDir: dir }));
+  return { runs, incomplete };
 }
 
 /** The folder of a run: the first runs folder with `<id>/run.json`. Undefined for an invalid or unknown id. */

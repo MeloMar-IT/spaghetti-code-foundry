@@ -3,10 +3,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { reviewRulesPath } from "../src/auth/review-rules.js";
 import { runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
 import { claudeBin, fakeGithub } from "./helpers/fake-github.js";
 
+// test-budget: every case runs the whole flow (a real clone and fake agents, about 3-4 s each), so the file is over 20 s by design.
 // The pr-review flow end to end, with the fake claude and the fake gh. One fake GitHub and one pull request serve the four cases;
 // each case resets the reviews and what it reads. The decisions of single steps are in pr-review-steps.test.ts.
 const STEPS = ["read_pr", "clone", "review", "check_review", "verify", "check_verify", "post_review"];
@@ -99,6 +101,25 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     expect(existsSync(join(again.workdir!, "repo"))).toBe(false);
   });
 
+  it("stops at the clone step when a review rule cannot be read, and a rerun after the repair writes rules.md (#1733)", async () => {
+    try {
+      writeFileSync(reviewRulesPath(), "{ not json");
+      const failed = await run();
+      expect(failed.status).toBe("failed");
+      // the failing clone step leads to status_error (the commit status), which ends the run as failed; nothing is reviewed or posted
+      expect(ids(failed)).toEqual(["read_pr", "clone", "status_error"]);
+      expect(posted()).toHaveLength(0);
+      expect(existsSync(join(failed.workdir!, "rules.md"))).toBe(false);
+      writeFileSync(reviewRulesPath(), JSON.stringify({ version: 1, repos: {} }));
+      const again = await run();
+      expect(again.status).toBe("succeeded");
+      expect(readFileSync(join(again.workdir!, "rules.md"), "utf8")).toContain("# Review rules");
+      expect(posted()).toHaveLength(1);
+    } finally {
+      rmSync(reviewRulesPath(), { force: true });
+    }
+  });
+
   it("sends a wrong verify answer back to the verify agent once, then posts", async () => {
     process.env.FAKE_PR_REVIEW = JSON.stringify({ findings: [finding("F1")] });
     process.env.FAKE_PR_VERIFY = JSON.stringify({ confirmed: [], dropped: [] });
@@ -108,5 +129,46 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     expect(ids(s)).toEqual([...STEPS.slice(0, 6), "fix_verify", "check_verify", "post_review"]);
     expect(posted()).toHaveLength(1);
     expect(posted()[0]!.comments).toHaveLength(1);
+  });
+});
+
+describe("pr-review flow with the merge check on", { timeout: 60_000 }, () => {
+  const runOn = () =>
+    runFlow(loadFlow("pr-review", gh.tmp).flow, { runsDir: join(gh.tmp, "runs"), claudeBin, task: "", repo: gh.tmp, vars: { github_repo: "acme/app", pr: "7", review_status: "high" } });
+  const statuses = (from: number) => gh.commitStatuses().slice(from);
+
+  it("sets pending, then failure for a confirmed high finding, with the review as the link", async () => {
+    process.env.FAKE_PR_REVIEW = JSON.stringify({ findings: [finding("F1")] });
+    process.env.FAKE_PR_VERIFY = JSON.stringify({ confirmed: [{ finding: "F1", reason: "r" }], dropped: [] });
+    const from = gh.commitStatuses().length;
+    const s = await runOn();
+    expect(s.status).toBe("succeeded");
+    expect(ids(s)).toEqual(STEPS);
+    expect(statuses(from).map((x) => [x.sha, x.state])).toEqual([[head, "pending"], [head, "failure"]]);
+    expect(statuses(from)[1]!.target_url).toMatch(/^https:\/\//);
+    expect(posted()).toHaveLength(1);
+  });
+
+  it("sets pending, then error when a step fails, and the run ends failed", async () => {
+    process.env.FAKE_PR_REVIEW = "this is not json";
+    const from = gh.commitStatuses().length;
+    const s = await runOn();
+    expect(s.status).toBe("failed");
+    expect(ids(s)).toContain("status_error");
+    expect(statuses(from).map((x) => x.state)).toEqual(["pending", "error"]);
+    expect(posted()).toHaveLength(0);
+  });
+
+  it("ends at error, not at the step limit, when the verify answer stays wrong", async () => {
+    process.env.FAKE_PR_REVIEW = JSON.stringify({ findings: [finding("F1")] });
+    process.env.FAKE_PR_VERIFY = JSON.stringify({ confirmed: [], dropped: [] });
+    process.env.FAKE_PR_VERIFY_FIX = JSON.stringify({ confirmed: [], dropped: [] });
+    const from = gh.commitStatuses().length;
+    const s = await runOn();
+    expect(s.status).toBe("failed");
+    expect(ids(s).filter((x) => x === "fix_verify")).toHaveLength(2);
+    expect(ids(s).at(-1)).toBe("status_error");
+    expect(statuses(from).map((x) => x.state)).toEqual(["pending", "error"]);
+    expect(posted()).toHaveLength(0);
   });
 });

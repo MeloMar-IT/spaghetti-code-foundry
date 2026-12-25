@@ -7,7 +7,8 @@ import { ConfigSchema } from "../src/config.js";
 import { isAgentCrash } from "../src/errors.js";
 import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { liveLogFile } from "../src/engine/state.js";
-import { agentFailureRetries, agentRetryAction, noRetryLeft, shellRetryAction, shellRetryLine, stepRetryAction, type StepRetryAsk } from "../src/engine/transient-retry.js";
+import { isAuthError } from "../src/agents/targets.js";
+import { agentFailureRetries, agentOutageRetry, agentOutageSpent, agentOutageStopLine,agentRetryAction, noRetryLeft, shellRetryAction, shellRetryLine, stepRetryAction, type StepRetryAsk } from "../src/engine/transient-retry.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runCodex } from "../src/steps/codex.js";
 import { setCopilotToken } from "../src/auth/copilot-token.js";
@@ -222,5 +223,51 @@ steps:
     expect(s.status).toBe("failed");
     expect(recordsOf(s)).toHaveLength(3);
     expect(logOf(s).split("retry 1 of 2").length - 1).toBe(1);
+  });
+});
+
+describe("agentOutageRetry", () => {
+  const waits = [10, 20];
+  const error = "API Error: 529 overloaded_error";
+
+  it("retries up to the limit, then stops", () => {
+    expect(agentOutageRetry({ error, output: "", used: 0, waits })).toEqual({ attempt: 1, of: 2, waitMs: 10, cause: "outage" });
+    expect(agentOutageRetry({ error, output: "", used: 1, waits })).toEqual({ attempt: 2, of: 2, waitMs: 20, cause: "outage" });
+    expect(agentOutageRetry({ error, output: "", used: 2, waits })).toBeUndefined();
+  });
+
+  it("finds the transient text in the output", () => {
+    expect(agentOutageRetry({ error: "exit code 1", output: "503 Service Unavailable", used: 0, waits })).toBeDefined();
+  });
+
+  it("does not retry a real failure", () => {
+    for (const e of ["claude result: error_max_turns", "claude exited with code 1 and no result. boom", "timed out", "", undefined]) {
+      expect(agentOutageRetry({ error: e, output: "", used: 0, waits })).toBeUndefined();
+    }
+  });
+
+  it("does not retry a sign-in error", () => {
+    const o = { error: "503 Service Unavailable", output: "HTTP 401: bad credentials", used: 0, waits };
+    expect(isAuthError(o.error, o.output)).toBe(true);
+    expect(agentOutageRetry(o)).toBeUndefined();
+  });
+
+  it("does not retry with no waits", () => {
+    expect(agentOutageRetry({ error, output: "", used: 0, waits: [] })).toBeUndefined();
+  });
+
+  it("says when the retries are spent", () => {
+    expect(agentOutageSpent({ error, output: "", used: 2, waits })).toBe(true);
+    expect(agentOutageSpent({ error, output: "", used: 1, waits })).toBe(false);
+    expect(agentOutageSpent({ error, output: "", used: 0, waits })).toBe(false);
+    expect(agentOutageSpent({ error: "timed out", output: "", used: 2, waits })).toBe(false);
+    expect(agentOutageSpent({ error, output: "HTTP 401: bad credentials", used: 2, waits })).toBe(false);
+  });
+
+  it("writes the lines in the shared format", () => {
+    expect(shellRetryLine("claude:anthropic", error, "", { attempt: 1, of: 2, waitMs: 60000, cause: "outage" })).toBe(
+      "    ↻ claude:anthropic: API Error: 529 overloaded_error — trying again in 60s (retry 1 of 2)",
+    );
+    expect(agentOutageStopLine("claude:anthropic")).toBe("    ! claude:anthropic: still unavailable — no retry left, the run pauses");
   });
 });

@@ -1,6 +1,10 @@
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { evalsDir } from "../evals.js";
 import { aiSignIn } from "../auth/ai-sign-in.js";
+import { DELETED_OWNER, ownerNames } from "../auth/run-owner.js";
+import { AWAITING_APPROVAL, CAP_REACHED, type Campaign } from "../campaigns/model.js";
+import { campaignNext } from "../campaigns/sweep.js";
+import { listCampaigns } from "../campaigns/store.js";
 import { importPause } from "../data/import-pause.js";
 import { otherInstall, retiredState, retiredText } from "../data/install.js";
 import { dirname, join } from "node:path";
@@ -11,6 +15,7 @@ import { evidenceLines, readFindings } from "../monitor/findings.js";
 import { asksPerson, waitsForPerson } from "../monitor/fix.js";
 import { attemptLine } from "../monitor/attempts.js";
 import { heldGaps } from "../monitor/gap-stories.js";
+import { faultHotfixTurns } from "../product-faults/hotfix.js";
 import { gapHash, gapTitle } from "../monitor/gaps.js";
 import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
@@ -229,6 +234,33 @@ function unbuiltQuestion(e: IssueEntry, live: LiveWork): boolean {
   return !!e.extra && !(e.runId && live.runs.has(e.runId)) && !live.issues.has(e.key.toLowerCase());
 }
 
+/**
+ * One item for each campaign that waits for its owner (#1763): its dry run ended, or it reached its spending cap. It cannot be
+ * dismissed: approving the campaign ends it. The text holds no amount.
+ */
+export function campaignTurns(list: readonly Campaign[], nameOf: (id: string) => string): TurnSource[] {
+  const out: TurnSource[] = [];
+  for (const c of list) {
+    const next = campaignNext(c);
+    if (!next) continue;
+    const since = c.stateSince;
+    out.push({ key: `campaign|${c.id}|${c.state}`, next, ...(since !== undefined ? { since } : {}), stamp: since ?? "", dismissable: false, owner: c.owner, ownerName: nameOf(c.owner) });
+  }
+  return out;
+}
+
+/** The campaigns, or none when they cannot be read: a broken campaigns folder must not break Your turn. */
+function waitingCampaigns(): TurnSource[] {
+  try {
+    const list = listCampaigns().filter((c) => c.state === AWAITING_APPROVAL || c.state === CAP_REACHED);
+    if (list.length === 0) return [];
+    const names = ownerNames();
+    return campaignTurns(list, (id) => names.get(id) ?? DELETED_OWNER);
+  } catch {
+    return [];
+  }
+}
+
 /** Every current item (dismissed ones too) and the page. `unbuilt` are the questions left off it, see unbuiltQuestion. */
 export function turnFor(ctx: ApiContext, now = new Date()) {
   const cfg = ctx.config();
@@ -294,7 +326,7 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     sources.push({ key: "monitor|silent", next, since: alarm.since, stamp: `${alarm.off ? "off" : "silent"}|${alarm.since}`, dismissable: !!alarm.off, ...(mon ? { watcher: mon.id } : {}) });
   }
 
-  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id));
+  if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id), ...faultHotfixTurns(cfg, ctx.opts?.repo ?? "", mon.id));
   // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
   const stuck = ctx.queueWatch?.notice();
   if (stuck) {
@@ -306,6 +338,9 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
     const next = nextStep("home_changed", { repo: n.repo, title: homeChangeTitle(n) }, { homeSummary: homeChangeSummary(n), evidence: n.changes.slice(0, 5).map(homeChangeLine), lastRun: n.lastRunId });
     sources.push({ key: n.key, next, since: n.since, stamp: n.since, dismissable: true });
   }
+
+  // A campaign waits for its owner: the dry run ended, or the spending cap was reached (#1763).
+  sources.push(...waitingCampaigns());
 
   // An issue closed on GitHub while its run is busy is no longer tracked: the watcher's hold is all there is.
   for (const t of tracked) {

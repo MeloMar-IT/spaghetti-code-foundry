@@ -197,11 +197,11 @@ const TEMPLATES: Record<string, Template> = {
   },
   "disk-low": {
     title: "The disk of the data folder is nearly full",
-    happened: "The free space on the disk of the data folder fell under the limit of `monitor.disk_low.percent`. The evidence lists the size of the runs folder and the biggest folders.",
+    happened: "The free space on the disk of the data folder fell under the limit of `monitor.disk_low.percent`. The evidence gives, in MB, the data folder, the space used outside it (an estimate), `runs/` with the workspace, home and temp folders of its runs, and `runs-archive/`; `sizes unknown` means a size could not be read.",
     effect: "Under `limits.min_free_gb` no new run starts. When the disk is full, runs fail and the Foundry cannot write its files.",
     expected: "The Foundry keeps the disk of its data folder from filling up: it removes what it no longer needs, and the biggest folders stay small.",
-    reproduce: ["Look at the sizes in the evidence: the runs folder and the biggest folders of the data folder.", "Look at how many runs ended more than `limits.workspace_keep_days` days ago and still have a `workspace/` folder."],
-    where: ["`src/engine/workspace-cleanup.ts` (the clean-up of old workspaces)", "`src/disk.ts` (the free space and the sizes)", "the folders that the evidence names as the biggest"],
+    reproduce: ["Compare `data mb` with `other used mb`: the Foundry only cleans its data folder.", "Look at `runs workspace mb`, `runs home mb`, `runs tmp mb` and `run workspaces`.", "Look at how many runs ended more than `limits.workspace_keep_days` days ago and still have a `workspace/` folder."],
+    where: ["`src/engine/workspace-cleanup.ts` (the clean-up of old workspaces)", "`src/disk.ts` (the free space and the sizes)", "`src/ops/runs-archive.ts` (archived runs keep their folders; the workspace clean-up does not visit them)", "the folders that the evidence names as the biggest"],
   },
   "ci-main-red": {
     title: "GitHub CI fails on the main branch",
@@ -344,6 +344,15 @@ const TEMPLATES: Record<string, Template> = {
     expected: "The step passes for a correct story, or fails only for a fault of the story itself.",
     reproduce: ["Open the failed runs of the repository on the Problems page and read the output of the step.", "Compare the errors of the runs.", "Run the step again after the fix."],
     where: ["the step in the flow's definition (for a built-in flow: `scripts/build-flows.mjs`)", "`src/monitor/work-detectors.ts` (the `same-step-failing` detector)"],
+  },
+  "develop-turn-held": {
+    title: "Stories fail waiting for the merge turn of develop",
+    happened: "Stories failed at `wait_develop` because they waited for hours for the merge turn of develop while another run held it. The finding names that run's issue, flow and step.",
+    effect: "Every story that reaches `wait_develop` behind the holder fails until the holder lets go of the turn.",
+    expected: "A run holds the merge turn only for a short time, and a story waiting behind it gets its turn.",
+    reproduce: ["Open the finding on the Problems page and read which issue held the merge turn.", "Open that issue and its run, and find the step it is at.", "Read the step's log to see why it does not finish."],
+    where: ["the holder named in the evidence", "`tools/area-lock` (the `@develop` lock)", "`src/monitor/develop-turn.ts`"],
+    criteria: ["A run that holds the merge turn of develop lets go of it, or a person is told why it cannot.", "Tests cover the case."],
   },
   "same-step-failing-baseline": {
     title: "The tests fail before any change, story after story",

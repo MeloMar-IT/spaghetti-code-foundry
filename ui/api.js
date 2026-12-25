@@ -1,5 +1,10 @@
 let csrf = "";
 
+/** Time limits of the campaign calls (#1764): reads, the writes that only save a record, and a start that files stories. */
+export const CAMPAIGN_READ_MS = 15_000;
+export const CAMPAIGN_WRITE_MS = 30_000;
+export const CAMPAIGN_START_MS = 600_000;
+
 // The version of config.yaml that each answer came from (X-Config-Version), kept by the answer object.
 const configVersions = new WeakMap();
 /** The version of the settings file `data` was read from, or undefined. */
@@ -74,6 +79,9 @@ async function req(method, url, body, stay = false, plain = false, extra = undef
 
 const enc = encodeURIComponent;
 
+/** How long the access report may take to arrive, its body included; a stalled server must not hold the page. */
+export const ACCESS_REPORT_TIMEOUT_MS = 30000;
+
 /** How long a call about the view may take; a stalled server must not hold the page. */
 export const VIEW_TIMEOUT_MS = 10000;
 
@@ -89,6 +97,8 @@ export const PROGRESS_TIMEOUT_MS = 15000;
 export const SONAR_TIMEOUT_MS = 45000;
 /** How long a call about the Copilot token may take: a wait for the lock and the secret store calls. */
 export const COPILOT_TOKEN_TIMEOUT_MS = 45000;
+/** How long a call about the deploy token may take: a wait for the lock and the secret store calls. */
+export const DEPLOY_TOKEN_TIMEOUT_MS = 45000;
 /**
  * How long the test e-mail call may take: up to 14 SMTP waits of 30 s (src/mail/smtp.ts SMTP_MAX_WAITS), and room for the
  * lock and the Keychain. After it the panel says "Not confirmed" and the button works again.
@@ -244,16 +254,29 @@ export const api = {
   evidence: (id) => req("GET", `/api/runs/${enc(id)}/evidence`),
   context: (id) => req("GET", `/api/runs/${enc(id)}/context`),
   runTestTimes: (id) =>req("GET", `/api/runs/${enc(id)}/test-times`),
+  runEnvironments: (id) => req("GET", `/api/runs/${enc(id)}/environments`),
   repos: () => req("GET", "/api/repos"),
+  productFaults: (repo) => req("GET", `/api/product-faults?repo=${enc(repo)}`),
+  productFault: (id) => req("GET", `/api/product-faults/${enc(id)}`),
+  productFaultHotfix: (id, action) => req("POST", `/api/product-faults/${enc(id)}/hotfix`, { action }),
   epics: (id) => req("GET", `/api/repos/${enc(id)}/epics`),
   safePoints: (id) => req("GET", `/api/repos/${enc(id)}/safe-points`),
   repoCi: (id) => req("GET", `/api/repos/${enc(id)}/ci`),
-  repoEnvironments: (id) => req("GET", `/api/repos/${enc(id)}/environments`),
-  setRepoEnvironments: (id, environments) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, { environments }),
+  repoEnvironments: (id, issues) => req("GET", `/api/repos/${enc(id)}/environments${Array.isArray(issues) && issues.length ? `?issues=${issues.map((n) => enc(String(n))).join(",")}` : ""}`),
+  deployEnvironment: (id, env, ref, dryRun) => req("POST", `/api/repos/${enc(id)}/environments/${enc(env)}/deploy`, dryRun ? { ref, dryRun: true } : { ref }),
+  repoDeploys: (id) => req("GET", `/api/repos/${enc(id)}/deploys`),
+  setRepoEnvironments:(id, environments) => req("PUT", `/api/admin/repos/${enc(id)}/environments`, { environments }),
   repoRunImage: (id) => req("GET", `/api/repos/${enc(id)}/run-image`),
   setRepoRunImage: (id, image) => req("PUT", `/api/repos/${enc(id)}/run-image`, { image }),
   restoreSafePoint:(id, body) => req("POST", `/api/repos/${enc(id)}/safe-points/restore`, body),
   epic: (id, epicId) => req("GET", `/api/repos/${enc(id)}/epics/${enc(epicId)}`),
+  // Campaigns (#1764). Every call has a bound. A call that times out gives no answer: the page then reads the state again and never sends the POST twice.
+  campaigns: () => req("GET", "/api/campaigns", undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
+  campaign: (id) => req("GET", `/api/campaigns/${enc(id)}`, undefined, false, false, undefined, AbortSignal.timeout(CAMPAIGN_READ_MS)),
+  createCampaign: (body) => req("POST", "/api/campaigns", body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
+  // A start files one story per repository of the dry run, each with GitHub calls of up to 15 s: 10 minutes is above the worst case.
+  startCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/start`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_START_MS)),
+  approveCampaign: (id, body) => req("POST", `/api/campaigns/${enc(id)}/approve`, body, false, false, undefined, AbortSignal.timeout(CAMPAIGN_WRITE_MS)),
   repoMethods: () => req("GET", "/api/repos/methods"),
   addRepo: (body) => req("POST", "/api/repos", body),
   setRepoAuth: (id, body) => req("PUT", `/api/repos/${enc(id)}/auth`, body),
@@ -291,10 +314,20 @@ export const api = {
   promoteAutonomy: (body) => req("POST", "/api/autonomy/promote", body),
   approveAutonomy: (body) => req("POST", "/api/autonomy/approve", body),
   demoteAutonomy: (body) => req("POST", "/api/autonomy/demote", body),
+  /** The report. `signal` (optional) cancels it, e.g. when the page is left; it also ends by itself after ACCESS_REPORT_TIMEOUT_MS. */
+  accessReport: (signal) => {
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(new DOMException("the access report took too long", "TimeoutError")), ACCESS_REPORT_TIMEOUT_MS);
+    if (signal?.aborted) limit.abort(signal.reason);
+    else signal?.addEventListener("abort", () => limit.abort(signal.reason), { once: true });
+    return req("GET", "/api/access-report", undefined, false, false, undefined, limit.signal).finally(() => clearTimeout(timer));
+  },
+  accessReportExportUrl: (format) => `/api/access-report/export?format=${enc(format)}`,
   auditExportUrl:(filters) => `/api/audit/export${auditQuery(filters)}`,
   allRepos: () => req("GET", "/api/admin/repos"),
   setRepoSettings: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/settings`, body),
-  setRepoRunDocker: (id, on) => req("PUT", `/api/admin/repos/${enc(id)}/run-docker`, { on }),
+  setRepoReviewRules: (id, text) => req("PUT", `/api/admin/repos/${enc(id)}/review-rules`, { reviewRules: text }),
+  setRepoRunDocker:(id, on) => req("PUT", `/api/admin/repos/${enc(id)}/run-docker`, { on }),
   setRepoController: (id, on) => req("PUT", `/api/admin/repos/${enc(id)}/controller`, { on }),
   setRepoReady:(id, body) => req("PUT", `/api/admin/repos/${enc(id)}/ready`, body),
   repoBudget: (id) => req("GET", `/api/admin/repos/${enc(id)}/budget`),
@@ -352,6 +385,9 @@ export const api = {
   copilotToken: () => req("GET", "/api/admin/copilot", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
   setCopilotToken: (token) => req("PUT", "/api/admin/copilot/token", { token }, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
   clearCopilotToken: () => req("DELETE", "/api/admin/copilot/token", undefined, false, false, undefined, AbortSignal.timeout(COPILOT_TOKEN_TIMEOUT_MS)),
+  deployToken: () => req("GET", "/api/admin/deploy", undefined, false, false, undefined, AbortSignal.timeout(DEPLOY_TOKEN_TIMEOUT_MS)),
+  setDeployToken: (token) => req("PUT", "/api/admin/deploy/token", { token }, false, false, undefined, AbortSignal.timeout(DEPLOY_TOKEN_TIMEOUT_MS)),
+  clearDeployToken: () => req("DELETE", "/api/admin/deploy/token", undefined, false, false, undefined, AbortSignal.timeout(DEPLOY_TOKEN_TIMEOUT_MS)),
   checkSonar: () => req("POST", "/api/admin/sonar/check"),
   confirmImport: (override = false) => req("POST", "/api/admin/data/import-confirm", override ? { override } : undefined),
   dataSelection: () => req("GET", "/api/admin/data/selection"),

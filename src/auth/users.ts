@@ -13,6 +13,7 @@ import { removeLimitsLocked } from "./limits.js";
 import { removeReposLocked, watchersRemovedDetail } from "./repos.js";
 import { addSessionLocked, removeSessionsLocked, sessionId } from "./sessions.js";
 import { WORKSPACE_ID_RE } from "../workspaces/list.js";
+import { settleRoleAuditsLocked } from "./role-pending.js";
 import { ViewSchema, viewsFor, type View } from "./views.js";
 import { dataHome, readJsonFile, withAuthLock, writeJsonFile, type StoreError } from "./store.js";
 import { RESET_MAIL_BOOT, ResetMailNotKept, addResetMailLocked, dropResetMail, holdResetMail, otherResetMailsLocked, readResetMails, releaseResetMail, storeResetMailToken } from "./reset-mails.js";
@@ -121,6 +122,16 @@ export function checkEmail(input: string): string {
   return email;
 }
 
+/** The name of a custom role (#1702). */
+export const ROLE_NAME_RE = /^[a-z][a-z0-9-]{0,39}$/;
+
+/** A role given to an account for one workspace or one repository (the id of its record). Several grants at one level add up (#1702). */
+export const GrantSchema = z.union([
+  z.object({ role: z.string().regex(ROLE_NAME_RE), workspace: z.string().regex(WORKSPACE_ID_RE) }).strict(),
+  z.object({ role: z.string().regex(ROLE_NAME_RE), repo: z.uuid() }).strict(),
+]);
+export type Grant = z.infer<typeof GrantSchema>;
+
 const UserSchema = z
   .object({
     id: z.uuid(),
@@ -154,6 +165,12 @@ const UserSchema = z
     actsFor: z.uuid().optional(),
     /** Only a person: the answer to "may the metrics of my runs be shared?" (#887). Missing means not asked yet. */
     metricsSharing: z.object({ answer: z.enum(["yes", "no"]), changed: z.iso.datetime() }).strict().optional(),
+    /** Only a person who is not an admin: roles for one workspace or repository (#1702). They only narrow what `role` gives. Missing means none. */
+    grants: z.array(GrantSchema).max(20).optional(),
+    /** Only a provider account whose access comes from identity provider groups (#1705): the workspaces those groups give. Its `grants` are the ones from the groups. */
+    groupAccess: z.object({ workspaces: z.array(z.string().regex(WORKSPACE_ID_RE)).max(20) }).strict().optional(),
+    /** Only with `groupAccess`: the grants an admin set by hand before the groups took over. Inactive while the groups decide; restored into `grants` when they stop. */
+    handGrants: z.array(GrantSchema).max(20).optional(),
   })
   .strict();
 
@@ -164,7 +181,7 @@ const UserSchema = z
 export function accountProblem(u: z.infer<typeof UserSchema>): string | undefined {
   if (u.kind === "service") {
     if (u.role !== "user") return "service with a role";
-    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined) return "service with person fields";
+    if (u.passwordHash !== undefined || u.passwordLink || u.source !== undefined || u.workspace !== undefined || u.breakGlass || u.view !== undefined || u.metricsSharing !== undefined || u.grants !== undefined || u.groupAccess !== undefined || u.handGrants !== undefined) return "service with person fields";
     if (u.scope === undefined) return "service without scope";
     if (u.email !== `${u.id}@${SERVICE_EMAIL_DOMAIN}`) return "service with a wrong e-mail";
     return undefined;
@@ -186,6 +203,8 @@ const FileSchema = z
       if (u.passwordHash !== undefined && u.passwordLink) ctx.addIssue({ code: "custom", message: "hash and link", path: ["users", i, "passwordLink"] });
       if (u.source === "provider" && (u.passwordHash !== undefined || u.passwordLink)) ctx.addIssue({ code: "custom", message: "provider with password", path: ["users", i, "source"] });
       if (u.workspace !== undefined && u.source !== "provider") ctx.addIssue({ code: "custom", message: "workspace without provider", path: ["users", i, "workspace"] });
+      if ((u.groupAccess !== undefined || u.handGrants !== undefined) && u.source !== "provider") ctx.addIssue({ code: "custom", message: "group access without provider", path: ["users", i, "groupAccess"] });
+      if (u.handGrants !== undefined && u.groupAccess === undefined) ctx.addIssue({ code: "custom", message: "hand grants without group access", path: ["users", i, "handGrants"] });
       if (u.passwordLink) {
         if (links.has(u.passwordLink.id)) ctx.addIssue({ code: "custom", message: "duplicate", path: ["users", i, "passwordLink", "id"] });
         links.add(u.passwordLink.id);
@@ -864,6 +883,10 @@ export function deleteUser(id: string, opts: ChangeOptions = {}): DeletedUser {
     const user = file.users.find((u) => u.id === id);
     if (!user) throw new UserError("not-found", "no such account");
     if (isLastAdmin(file.users, user)) throw new UserError("last-admin", LAST_ADMIN);
+    // The audit line of a role or grant change is checked against the account: write the lines that are owed before it is gone.
+    if (settleRoleAuditsLocked() > 0) {
+      throw new UserError("changed", "a role or grant change still waits for its audit line; try again when the audit log can be written");
+    }
     return audited(opts.by, { action: "delete", userId: id }, () => {
       // A refinements.json that cannot be read stops the delete before anything changes; then the repository list
       // (a repos.json that cannot be read stops it too), then the refinement sessions.

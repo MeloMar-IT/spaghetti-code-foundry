@@ -44,6 +44,32 @@ describe("lastCiOf", () => {
     expect(r.url).toBeUndefined();
     expect(r.workflow).toBe("a b");
   });
+  it("skips runs a pull request started", () => {
+    for (const event of ["pull_request", "pull_request_target", "pull_request_review"]) {
+      const r = lastCiOf(list(run({ event, conclusion: "failure" })));
+      expect(r.state).toBe("none");
+      expect(r.runs).toEqual([]);
+    }
+  });
+  it("lets a pull-request run neither hide nor replace a branch run", () => {
+    const green = lastCiOf(list(
+      run({ event: "push", head_sha: C1, created_at: "2026-01-01T00:00:00Z" }),
+      run({ event: "pull_request", conclusion: "failure", head_sha: C2, created_at: "2026-01-03T00:00:00Z" })));
+    expect(green.state).toBe("green");
+    expect(green.runs[0]!.sha).toBe(C1);
+    const red = lastCiOf(list(
+      run({ event: "push", conclusion: "failure", head_sha: C1, created_at: "2026-01-01T00:00:00Z", html_url: "https://github.com/acme/app/actions/runs/5" }),
+      run({ event: "pull_request", head_sha: C2, created_at: "2026-01-03T00:00:00Z" })));
+    expect(red.state).toBe("red");
+    expect(red.runs[0]!.sha).toBe(C1);
+    expect(red.runs[0]!.url).toBe("https://github.com/acme/app/actions/runs/5");
+  });
+  it("counts push, schedule, manual and runs without a string event", () => {
+    for (const event of ["push", "schedule", "workflow_dispatch", null, 42, {}]) {
+      expect(lastCiOf(list(run({ event, conclusion: "failure" }))).state).toBe("red");
+    }
+    expect(lastCiOf(list(run({ conclusion: "failure" }))).state).toBe("red");
+  });
   it("says when GitHub has more runs than were read", () => {
     expect(lastCiOf({ total_count: 300, workflow_runs: [run()] }).partial).toBe(true);
     expect(lastCiOf(list(run())).partial).toBeUndefined();
@@ -80,6 +106,11 @@ describe("redChecks", () => {
     expect(r.red).toHaveLength(1);
     expect(r.red[0]).toMatchObject({ kind: "ci", commit: C1, link: "https://github.com/acme/app/actions/runs/9" });
     expect(r.red[0]!.line).toContain("CI on develop is red");
+  });
+  it("does not hold the gate for a failed pull-request check", () => {
+    const r = redChecks({ ...base, ci: lastCiOf(list(run({ name: "Owner PR policy", event: "pull_request", conclusion: "failure" }))) });
+    expect(r.red).toEqual([]);
+    expect(r.notes.join(" ")).toContain("no completed run");
   });
   it("skips CI for no runs and for a local project, and holds when CI could not be read", () => {
     expect(redChecks({ ...base, ci: lastCiOf(list()) }).red).toEqual([]);

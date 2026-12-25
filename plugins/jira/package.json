@@ -1,0 +1,12 @@
+{
+  "name": "@melomar-it/scf-plugin-jira",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Jira Cloud work source for the Spaghetti Code Foundry (plugin API 0.6 or later)",
+  "license": "FSL-1.1-MIT",
+  "exports": "./jira-plugin.js",
+  "engines": {
+    "node": ">=20"
+  }
+}
