@@ -1019,6 +1019,18 @@ The run needs a GitHub repository and the GitHub App with `pull_requests: write`
 
 **Merge check (optional).** Add `--var review_status=<severity>` (`critical`, `high`, `medium` or `low`) to set the commit status `foundry/pr-review` on the head commit. It is `pending` while the review runs, then `failure` when the posted review has a confirmed finding of that severity or worse, and `success` otherwise. `error` means the run failed. The default `off` sets no status. To block merges with it, make it a required check (see [Reviews of pull requests people open](#reviews-of-pull-requests-people-open)).
 
+#### Review rules
+
+The review agents apply your own rules. The clone step writes them to `rules.md`, in this order (the later section wins when two disagree):
+
+1. **Team rules.** The `review_rules` text of the team's workspace in `config.yaml` (at most 8000 characters).
+2. **Agent rules of the base branch.** The `CLAUDE.md` and `AGENTS.md` at the root of the base branch. They are read from git, never from the checkout. A file over 1 MB, a link or a folder is left out, and the review says so. A longer file is cut at 32000 characters.
+3. **Repository rules.** The text set on the repository's page under **Review rules** (**Edit**, an admin), at most 8000 characters. They come last, so they win over the rules above.
+
+The pull request cannot change its own rules: the `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` and `.claude/` folders of the pull request (at any depth) are taken out of `repo/` before the review starts. Their changes stay in `pr.diff` and, when they were cut from the checkout, in `head-instructions/` as material to read, never as rules.
+
+The rules are passed as files and variables, never in a shell command. A rule that exists but cannot be read stops the run before anything is reviewed; repair it and start the run again. An admin sets the repository's rules with `PUT /api/admin/repos/:id/review-rules` (see the API table).
+
 ### Review a whole repository
 
 `repo-review` reviews a whole repository and files what it confirms as stories the Foundry can build. You write no issues yourself.
@@ -8356,12 +8368,15 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/repos/:id/safe-points` | yes | yes | summary | the safe points of your repository: the last 10 commits of its develop branch (gitflow) or main branch that a successful run or a release left green, newest first, with the time, the change titles and who started them; read from the run records, no call to GitHub, changes nothing (an admin: any repository) |
 | `POST /api/repos/:id/preview` | yes | yes | admin | start the develop version, or the version of a run that waits for your check (`version`, `runId`), of your repository (an admin: any repository) in a folder of its own; replaces a running one; answers 202 |
 | `GET /api/repos/:id/environments` | yes | yes | summary | the environments of your repository (an admin: any repository) with the commit GitHub's deployments say is live in each, when and its address; read with the repository's own sign-in, never the server's login; cached 5 minutes (60 seconds after a failed read); `unknown` with a reason when it cannot be told; with `?issues=1,2` (at most 50 numbers, 400 otherwise) also `stories`: per issue the commit of its newest merged run and whether each environment has it, `unknown` when the checks take longer than 20 seconds |
+| `POST /api/repos/:id/environments/:env/deploy` | yes | yes | secret | deploy `{ ref }` to one environment of your repository (an admin: any repository), by starting the environment's `workflow` on GitHub with the stored deploy token: `ref` is develop, main (the configured names) or a 40-character commit that is on one of them, any other ref gets 409 with the reason; with `dryRun: true` only the checks run and the commit is answered; 202 with the deploy (`queued`); 409 with a plain sentence and nothing sent when there is no stored deploy token, no `workflow` setting, no such environment, or a deploy of it is still running; 502 when GitHub refuses, or does not clearly answer (the owner then checks the Actions page); another user gets 404; no service account can be given this call; each request writes one `deploy-start` audit line |
+| `GET /api/repos/:id/deploys` | yes | yes | summary | the newest deploy of each environment of your repository (an admin: any repository), as the Foundry stored it: state (`starting`, `queued`, `running`, `succeeded`, `failed` or `unknown`), ref, commit, link to the run on GitHub and a fixed reason; no call to GitHub is made |
 | `GET /api/repos/:id/preview` | yes | yes | log | the state, URL, reason, version and redacted output of the preview of your repository (an admin: any repository) |
 | `DELETE /api/repos/:id/preview` | yes | yes | admin | stop the preview of your repository and remove its folder |
 | `DELETE /api/repos/:id` | yes | yes | admin | remove your repository and its stored token or key |
 | `DELETE /api/repos/:owner/:name` | yes | yes | admin | remove a GitHub repository by name (old form) |
 | `GET /api/admin/repos` | yes | no | admin | the repositories of all accounts, with their settings and autonomy level |
 | `PUT /api/admin/repos/:id/settings` | yes | no | secret | set the test command, docs, protected branches, branch names, release-build recipe (`releaseRecipe`, YAML text up to 16384 characters, checked like `.factory/release-build.yaml`), the release tag pattern (`release_tag`, e.g. `release-{date}`; `{date}` and `{n}`; no v1.2.3-like names) and the decide-technical-questions switch (`questions: { decide_technical: boolean }`, on unless `false`) of a repository; writes an audit line. It cannot turn `pushRemote` on (409): that is the owner's Yes, publish (`POST repos/:id/publish-remote`); keeping it on and turning it off work |
+| `PUT /api/admin/repos/:id/review-rules` | yes | no | admin | set (text up to 8000 characters) or clear (`{ reviewRules: null }`) the review rules of a repository, which the pr-review flow gives its agents; writes an audit line without the text |
 | `PUT /api/admin/repos/:id/run-docker` | yes | no | admin | allow or forbid Docker for tests in the run containers of one repository (`{ on: boolean }`); on, its run containers get a rootless Docker of their own with a loosened sandbox; the host's Docker is never shared; writes an audit line |
 | `PUT /api/admin/repos/:id/environments` | yes | no | admin | set the environments of a repository (`{ environments: [...] }`, or YAML or JSON text of the list; `null`, `[]` or empty text clears it): at most 10, each with `name` and `github_environment`, optional `production` (one at most), `workflow`, `watch_minutes` and `smoke`; covers every record of the same GitHub repository; a bad list gets 400 starting with the field path; writes an audit line |
 | `PUT /api/admin/repos/:id/controller` | yes | no | admin | turn the controller on or off for one repository (`{ on: boolean }`); off, it changes, offers, approves and rolls back nothing there; writes an audit line |
@@ -14945,6 +14960,7 @@ This chapter is made from the settings schema (`ConfigSchema` in `src/config.ts`
 | `workspaces.*.id` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.name` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.members` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
+| `workspaces.*.review_rules` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.hosts` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.max_concurrent` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |
 | `workspaces.*.limits.test_slots` | Workspaces are set in config.yaml or by a plugin (#816); a Settings control is a follow-up. |

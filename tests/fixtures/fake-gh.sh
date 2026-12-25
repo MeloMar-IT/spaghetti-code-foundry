@@ -427,7 +427,16 @@ esac
 # ".../actions/runs/<id>/jobs" answers $FAKE_GH_ACTION_JOBS (default {"jobs":[]}); ".../actions/jobs/<id>/logs" prints $FAKE_GH_JOB_LOG, else 404.
 # "api repos/R/actions/workflows/<file>/runs?…&per_page=N&page=P" (src/monitor/incident-check.ts) answers page P from $FAKE_GH_WORKFLOW_RUNS
 # (JSON {"<file>": [runs, newest first]}), else no runs.
+# Deploys (src/environments/deploy.ts): "api repos/R/actions/workflows/<file>/dispatches -X POST … --input -" appends the JSON of stdin as one line to
+# $FAKE_GH_LOG.dispatches and answers {workflow_run_id, run_url, html_url} with the id $FAKE_GH_DISPATCH_RUN_ID (default 4242), or with nothing
+# when $FAKE_GH_DISPATCH_NO_RUN is set. It fails through $FAKE_GH_FAIL_ON=dispatches and $FAKE_GH_FAIL_TEXT like any call.
+# "api repos/R/actions/runs/<id> --method GET" answers the run with that id from the lists of $FAKE_GH_WORKFLOW_RUNS (else the answer below).
 case "$1 $2" in
+  "api repos/"*"/actions/workflows/"*"/dispatches")
+    cat >> "$FAKE_GH_LOG.dispatches"; echo >> "$FAKE_GH_LOG.dispatches"
+    if [ -n "${FAKE_GH_DISPATCH_NO_RUN:-}" ]; then exit 0; fi
+    did=${FAKE_GH_DISPATCH_RUN_ID:-4242}; drepo=${2#repos/}; drepo=${drepo%%/actions/*}
+    printf '{"workflow_run_id":%s,"run_url":"https://api.github.com/repos/%s/actions/runs/%s","html_url":"https://github.com/%s/actions/runs/%s"}\n' "$did" "$drepo" "$did" "$drepo" "$did"; exit 0 ;;
   "api repos/"*"/actions/workflows/"*"/runs?"*)
     if [ -z "${FAKE_GH_WORKFLOW_RUNS:-}" ]; then echo '{"total_count":0,"workflow_runs":[]}'; exit 0; fi
     node -e 'const [p,s]=process.argv[1].split("?");const q=new URLSearchParams(s);const f=p.split("workflows/")[1].split("/")[0];const l=JSON.parse(process.env.FAKE_GH_WORKFLOW_RUNS)[f]||[];const n=+q.get("per_page")||30;const i=((+q.get("page")||1)-1)*n;console.log(JSON.stringify({total_count:l.length,workflow_runs:l.slice(i,i+n)}))' "$2"; exit $? ;;
@@ -444,6 +453,10 @@ case "$1 $2" in
     if [ -z "${FAKE_GH_RUN_LOG:-}" ]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
     printf '%s\n' "$FAKE_GH_RUN_LOG"; exit 0 ;;
   "api repos/"*"/actions/runs/"[0-9]*)
+    if [ -n "${FAKE_GH_WORKFLOW_RUNS:-}" ]; then
+      node -e 'const id=+process.argv[1].split("/actions/runs/")[1];const r=Object.values(JSON.parse(process.env.FAKE_GH_WORKFLOW_RUNS)).flat().find(x=>x&&x.id===id);if(!r)process.exit(3);console.log(JSON.stringify(r))' "$2" && exit 0
+      echo "gh: Not Found (HTTP 404)" >&2; exit 1
+    fi
     id=${2##*/actions/runs/}; printf '{"id":%s,"conclusion":"failure"}\n' "$id"; exit 0 ;;
 esac
 # Releases. State: $FAKE_GH_LOG.releases.json, a list of { id, tag_name, draft, prerelease, created_at, body, html_url, upload_url, name, target_commitish,

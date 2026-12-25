@@ -28,6 +28,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "GET admin/repos/:id/budget": "see-costs",
   "PUT runs/:id/issue-limit": "manage-repos",
   "POST repos/:id/publish-remote": "release",
+  "POST repos/:id/environments/:env/deploy": "release",
   "POST repos/:id/preview": "start-work",
   "DELETE repos/:id/preview": "start-work",
   "POST repos/:id/safe-points/restore": "start-work",
