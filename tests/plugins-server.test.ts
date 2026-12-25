@@ -64,8 +64,8 @@ describe("plugins at server start", () => {
     const dir = mkdtempSync(join(tmpdir(), "factory-plugins-new-"));
     try {
       const file = join(dir, "needs-new.mjs");
-      writeFileSync(file, 'export const apiVersion = "0.11";\nexport function register() { throw new Error("must not run"); }\n');
-      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.11, but this Foundry has plugin API 0\.10/);
+      writeFileSync(file, 'export const apiVersion = "0.12";\nexport function register() { throw new Error("must not run"); }\n');
+      await expect(start([file])).rejects.toThrow(/plugin ".*needs-new\.mjs" needs plugin API 0\.12, but this Foundry has plugin API 0\.11/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
