@@ -106,6 +106,7 @@ Every address of the audit (`inventory.md`) still works. New places get new addr
 | `#/users` | admin | Administration, Users | yes | |
 | `#/users/:id` | admin | Administration, Users, name | yes | |
 | `#/audit` | admin | Administration, Audit (title only) | yes | |
+| `#/access-report` | admin | Administration, Access report (title only) | yes | |
 | `#/autonomy` | admin | Administration, Autonomy | yes | |
 | `/user/#/start` | user | Start work panel, any page | yes | |
 | `/user/#/setup` | user | Setup check page | yes | |
