@@ -103,6 +103,8 @@ const VAR_INFO = {
   test_file_budget_sec: { label: "Time budget per test file (seconds)", help: "Before each review, every new or changed test file runs alone. A file slower than this gets a review point: make it faster or give a reason. 0 = off.", kind: "number", min: 0, max: 3600 },
   propose_testing_doc: { label: "Propose a TESTING.md", help: "When the repository has no docs/TESTING.md, the story report shows a short template for one. no = off.", kind: "yes_no" },
   agent_env: { label: "Agent environment", help: "Environment variables for the agent steps, as KEY=value, one per line. A semicolon also separates them.", kind: "list", separator: "line" },
+  base_check: { label: "Test the base branch first", help: "Before the first story on a new commit of the base branch, run its tests once. no: each story finds out itself.", kind: "yes_no" },
+  base_check_commit: { ...RUN_SET, label: "Commit to check", help: "The commit of the base branch the watcher asked about. Set by the watcher.", kind: "text" },
 };
 // The var_info of a shipped flow: one entry per variable; a variable without a description is an error.
 const describeVars = (vars, own = {}) => Object.fromEntries(Object.keys(vars).map((k) => {
@@ -149,7 +151,7 @@ ${header.lines.map((l) => `# ${l}`).join("\n")}
 `;
   // Flows that change code: one run per repository at a time. Planning / PR-only flows run in parallel.
   const { description, workspace, vars, var_info, steps: flowSteps, ...rest } = flow;
-  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "pr-review", "pr-fix", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
+  const coding = !["issue-plan", "daily-pr", "epic-questions", "release-daily", "release-build", "base-check", "issue-gitflow", "refine-brief", "refine-round", "repo-review", "pr-review", "pr-fix", "deps-weekly", "nightly-slow-tests", "contracts-nightly"].includes(name);
   // Retired flows are no longer shipped; they stay as test material (tests/fixtures/flows) and get no var_info.
   const retired = RETIRED.has(name);
   const described = vars === undefined || retired ? {} : { var_info: describeVars(vars, var_info) };
@@ -4193,6 +4195,20 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       ].join("\n"),
     };
   }
+  const gitflowVars = {
+    github_repo: "owner/repo", issue: "", test_cmd: "auto",
+    develop_branch: "develop", main_branch: "main", feature_prefix: "feature/",
+    forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
+    risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
+    max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
+    revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_gate_level: "error", flow_check: "yes", deps_check: "yes", deps_licences_allowed: "", deps_licences_refused: "", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
+    test_sizes: "yes", test_activity: "yes", test_size_rules: "",
+    test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
+    hotfix_labels: "bug", hotfix_prefix: "hotfix/",
+    test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
+    quarantine_max: "5", quarantine_protected: "security, auth, login, signin, sign-in, sign_in, password, permission, deliver, merge",
+    base_check: "yes",
+  };
   write("issue-gitflow", {
     title: "Plan and code an issue on a feature branch, merged into develop (gitflow)",
     lines: [
@@ -4220,19 +4236,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     workspace: "empty",
     defaults: { agent_role: "coder", model: "claude-sonnet-5-5", timeout_sec: 2400, max_budget_usd: 6, allowed_tools: CODING_TOOLS },
     limits: { max_cost_usd: 40 },
-    vars: {
-      github_repo: "owner/repo", issue: "", test_cmd: "auto",
-      develop_branch: "develop", main_branch: "main", feature_prefix: "feature/",
-      forbidden_paths: "", docs_required: "", union_merge_files: "", agent_env: "",
-      risk_threshold: "75", review_plan_label: "Factory_review_plan", auto_split_max_risk: "50", split_family_gate: "ask", trigger_label: "",
-      max_files: "15", max_code_lines: "800", delete_merged_branches: "yes", close_when_merged: "yes",
-      revise_above_risk: "75", review_twice_above_risk: "off", reuse_test_results: "yes", github_tests: "yes", static_check_cmd: "auto", scan_cmds: "", merge_gate_cmds: "", merge_gate_level: "error", flow_check: "yes", deps_check: "yes", deps_licences_allowed: "", deps_licences_refused: "", quick_test_cmd: "auto", agent_quick_tests: "yes", test_slots: "2", test_silence_minutes: "20", merge_batch_size: "4",
-      test_sizes: "yes", test_activity: "yes", test_size_rules: "",
-      test_lanes: "yes", large_test_slots: "1", test_limit_small_sec: "60", test_limit_medium_sec: "300", test_limit_large_sec: "900",
-      hotfix_labels: "bug", hotfix_prefix: "hotfix/",
-      test_rules: "yes", test_file_budget_sec: "20", propose_testing_doc: "yes",
-      quarantine_max: "5", quarantine_protected: "security, auth, login, signin, sign-in, sign_in, password, permission, deliver, merge",
-    },
+    vars: gitflowVars,
     // Each loop needs a step with its own limit (scf validate warns otherwise). 5 is the engine's default.
     steps: gitflowSteps.map((x) => (x.id === "pull_ticket" || x.id === "force_split" ? { ...x, max_visits: x.max_visits ?? 5 } : x)),
   });
@@ -4356,6 +4360,49 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         repo_access: true,
         description: "Answer in the thread: the pushed commit, or no change and the agent's reason; once",
         run: 'node "$FACTORY_TOOLS/pr-fix" reply "{{run.dir}}"',
+      },
+    ],
+  });
+
+  // ── base-check: the tests of the base branch, once, before the first story on a new commit ──
+  // The watcher queues it (src/queue/base-check.ts) for one commit. The commit is pinned: it is checked out, and origin/<develop_branch>
+  // is moved to it in this clone, so the baseline step tests and names exactly this commit even when the branch moved on since.
+  // A pass prints BASE_GREEN (the stories reuse it); a stop writes baseline-stop.json (the server turns it into the red base state).
+  const checkVars = ["github_repo", "develop_branch", "test_cmd", "reuse_test_results", "github_tests", "static_check_cmd", "flow_check", "quick_test_cmd",
+    "test_slots", "test_silence_minutes", "test_sizes", "test_activity", "test_size_rules", "test_lanes", "large_test_slots",
+    "test_limit_small_sec", "test_limit_medium_sec", "test_limit_large_sec", "quarantine_max", "quarantine_protected"];
+  const PIN_COMMIT = [
+    'c="$FACTORY_VAR_BASE_CHECK_COMMIT"; b="$FACTORY_VAR_DEVELOP_BRANCH"',
+    'case "$c" in ""|*[!0-9a-fA-F]*) echo "base_check_commit is not a commit id"; exit 1 ;; esac',
+    '[ -n "$b" ] || { echo "no develop_branch"; exit 1; }',
+    'git cat-file -e "$c^{commit}" 2>/dev/null || git fetch -q origin "$c" 2>/dev/null || true',
+    'full=$(git rev-parse -q --verify "$c^{commit}") || { echo "cannot find the commit $c"; exit 1; }',
+    'git checkout -q --detach "$full" || { echo "cannot check out $full"; exit 1; }',
+    'git update-ref "refs/remotes/origin/$b" "$full" || { echo "cannot pin $b to $full"; exit 1; }',
+    'true > "{{run.dir}}/issue-body.md"',
+    'git log --oneline -1',
+  ].join("\n");
+  const baseTests = structuredClone(gitflowSteps.find((x) => x.id === "baseline_tests"));
+  delete baseTests.routes; delete baseTests.jump_only; delete baseTests.resume_from;
+  write("base-check", {
+    title: "Test the base branch once, before the first story on a new commit",
+    lines: [
+      "Queued by the watcher of a gitflow repository (var base_check_commit): clone → check out that commit → the baseline tests (the step of issue-gitflow).",
+      "  pass → BASE_GREEN: the commit counts as green and the stories reuse the pass",
+      "  fail → baseline-stop.json: the base branch is red, the stories wait and one fix story is filed",
+    ],
+  }, {
+    description: "Run the baseline tests of the base branch once on one commit, before stories start on it",
+    workspace: "empty",
+    defaults: { timeout_sec: 7200 },
+    vars: { ...Object.fromEntries(checkVars.map((k) => [k, gitflowVars[k]])), base_check_commit: "" },
+    steps: [
+      { ...clone, on_failure: "fail", run: clone.run + "\n" + PIN_COMMIT },
+      { ...baseTests, on_success: "end", on_failure: "baseline_failed" },
+      {
+        id: "baseline_failed", type: "shell", on_failure: "fail", jump_only: true,
+        description: "Stop: the tests fail on the base branch",
+        run: 'echo "The tests already fail on $FACTORY_VAR_DEVELOP_BRANCH — stories of this repository wait for a fix."; tail -40 "{{run.dir}}/tests.log" 2>/dev/null; echo; cat "{{run.dir}}/baseline-verdict.txt" 2>/dev/null; exit 1',
       },
     ],
   });

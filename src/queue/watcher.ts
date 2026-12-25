@@ -22,7 +22,7 @@ import { commentsAfter, ghActsAsApp, ghJson, isBot, isOverruleReply, isStatusCom
 import { storeFor, type BranchMergeState, type StoryStore } from "../stories/store.js";
 import { knownIssueState, markIssueCheckFailed, noteIssueState, saveIssueStates } from "../issue-states.js";
 import { dependencyTriesFor } from "./dependency-tries.js";
-import { dependencyRetryDue, failedIndex, failureSummary, isBaselineStop } from "../failure.js";
+import { dependencyRetryDue, failedIndex, failureSummary, isBaselineStop, safeSentence } from "../failure.js";
 import { ENV_RESTART_MAX, baselineSpentSentence, envRestart, envSpentSentence, githubReachable, hasLimitSpentNote, limitSpentComment,limitRestart, restartCause, restartWhy, type EnvRestart } from "./env-restart.js";
 import { asksQuestions, countQuestions, firstLine, releaseAtFor, runClosedIssue, LIMIT_RETRY_MS, nextStep, runNextStep, type NextData, type BlockerInfo, type NextKind, type NextStep } from "../next-step.js";
 import { flowRetired } from "../run-gate.js";
@@ -37,7 +37,10 @@ import { checkReleaseTags, releaseTagOf, type ReleaseTagEvent } from "./release-
 import { checkReleaseBuild,inOrder, mainBranchOf, readMain, releaseCheckEvery } from "./release-trigger.js";
 import { dockerApiProblem, dockerApiStateFile, fileDockerApiStories, needsDockerApiStory } from "../test-env-story.js";
 import { quarantineProblem, upkeepQuarantines } from "../quarantine.js";
-import { NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
+import { baseCheckGate, baseCheckLock, newestStopPerCommit } from "./base-check.js";
+import { redactText } from "../credentials/redact.js";
+import { validCommit } from "../release/build-claims.js";
+import { BASE_CHECK_FLOW, BASE_CHECK_VAR, NO_STORY_AUTONOMY, NO_STORY_HOTFIX, checkRed, greenOf, type BaseCheckRun, labelNames as issueLabelNames, readBaseStop, readCommits, redBaseFacts, redComment, redFile, redLine, readRed, runBody, writeRed, stoppedOnRed, storyHeld, judgeStops, type BaseGreen, type BaseStop, type RedResult } from "../red-base.js";
 import { hotfixState } from "../engine/guards.js";
 import { botPrsSettingOf, watchBotPrs } from "../bot-prs.js";
 import { CI_NO_STORY_AUTONOMY, ciWatchFile, watchCi } from "../ci-watch.js";
@@ -348,6 +351,9 @@ export function minutesNow(timeZone?: string, now = new Date()): { day: string; 
   return { day: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour) * 60 + Number(parts.minute) };
 }
 
+/** A base-check run as the watcher keeps it: where it is, which branch it tested, which commit (when it has one) and its stop (when it failed there). */
+interface BaseCheckIndexed { runId: string; dirName: string; branch: string; commit?: string; stop?: BaseStop }
+
 /** Polls one GitHub repo and turns tickets / PR comments into runs. */
 export class Watcher {
   status: WatcherStatus;
@@ -395,6 +401,8 @@ export class Watcher {
   /** /overrule: comment keys whose ack or note is being posted right now (a given-up check may still be posting). */
   private overruleInFlight = new Set<string>();
   private kickAgain = false;
+  /** Set when the base-check gate saw a red commit: the next red check reads the head even without new evidence. */
+  private redUrgent = false;
   /** The last problem of the release tags, so the same one is said once. */
   private tagProblem?: string;
   private setupDone = false;
@@ -692,7 +700,7 @@ export class Watcher {
    * The base branch this watcher's flow tests before a story starts (gitflow: `develop_branch`), and the labels that make a story a
    * real hotfix. Undefined when the flow has no baseline step or no valid base branch (then a red base branch is not watched).
    */
-  private redFlow(): { branch: string; hotfix: string[] } | undefined {
+  private redFlow(): { branch: string; hotfix: string[]; vars: Record<string, string>; check: boolean } | undefined {
     if (this.access.local) return undefined; // the red-base check reads GitHub
     try {
       const flow = loadFlow(this.flowName(), this.d.repo).flow;
@@ -702,7 +710,7 @@ export class Watcher {
       if (!branch || !validBranchName(branch)) return undefined;
       const on = hotfixState(flow, { hotfix_to_main: this.d.hotfixToMain?.() ?? false }) === "on";
       const hotfix = on ? (vars.hotfix_labels ?? "").split(",").map((l) => l.trim()).filter(Boolean) : [];
-      return { branch, hotfix };
+      return { branch, hotfix, vars, check: (vars.base_check ?? "yes").trim().toLowerCase() !== "no" };
     } catch {
       return undefined;
     }
@@ -815,7 +823,8 @@ export class Watcher {
 
   private baseGreens(branch: string): BaseGreen[] {
     const seen = new Map<string, BaseGreen | undefined>();
-    const out = this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo).flatMap((b) => {
+    // the whole run index, not a window: a green commit stays known however many runs came after it (the reads are cached above)
+    const out = this.d.scheduler.newestWhere((b) => b.githubRepo === this.repo, Infinity).flatMap((b) => {
       const key = `${b.dirName}\n${b.updatedAt}\n${branch}`;
       let green = this.greenSeen.get(key);
       if (!this.greenSeen.has(key)) {
@@ -844,7 +853,85 @@ export class Watcher {
       const stop = readBaseStop(s);
       if (stop && stop.branch === branch) out.push(stop);
     }
+    // the failures of the base checks of this branch, one per commit (the newest): a commit that failed stays red evidence after the branch
+    // moved on and came back to it. A check of another branch is not looked at.
+    const checks = this.checkIndex().flatMap((c) => (c.branch === branch && c.stop && c.stop.branch === branch && !this.d.scheduler.isActive(c.runId) ? [c.stop] : []));
+    return [...out, ...newestStopPerCommit(checks)];
+  }
+
+  /** What each base-check run says (its branch and commit), kept per written version of the run: a run is read once. */
+  private checkSeen = new Map<string, BaseCheckIndexed | undefined>();
+
+  /**
+   * Every base-check run of the repository, the newest first, over the whole run index: a commit that was checked stays known however
+   * many runs came after it. Only the branch and the commit are kept per run; a run.json is read once per written version.
+   */
+  private checkIndex(): BaseCheckIndexed[] {
+    const seen = new Map<string, BaseCheckIndexed | undefined>();
+    const out: BaseCheckIndexed[] = [];
+    for (const b of this.d.scheduler.newestWhere((x) => x.githubRepo === this.repo && x.flow === BASE_CHECK_FLOW, Infinity)) {
+      const key = `${b.dirName}\n${b.updatedAt}`;
+      let entry: BaseCheckIndexed | undefined;
+      if (this.checkSeen.has(key)) {
+        entry = this.checkSeen.get(key);
+      } else {
+        try {
+          const run = this.d.scheduler.get(b.dirName);
+          const commit = run?.vars?.[BASE_CHECK_VAR];
+          // the stop file of a failed check does not change any more: it is read once with the run
+          const stop = run && run.status === "failed" ? readBaseStop(run) : undefined;
+          entry = run && typeof run.vars?.develop_branch === "string" ? { runId: run.runId, dirName: b.dirName, branch: run.vars.develop_branch, commit: validCommit(commit) ? commit : undefined, ...(stop ? { stop } : {}) } : undefined;
+        } catch {
+          entry = undefined; // a run.json that cannot be read is left out
+        }
+      }
+      seen.set(key, entry);
+      if (entry) out.push(entry);
+    }
+    this.checkSeen = seen;
     return out;
+  }
+
+  /** The base checks of one branch by commit: `ended` when the run is neither queued nor running. */
+  private baseChecks(branch: string): BaseCheckRun[] {
+    return this.checkIndex().flatMap((c) => (c.branch === branch && c.commit ? [{ commit: c.commit, ended: !this.d.scheduler.isActive(c.runId) && !this.d.scheduler.isQueued(c.runId) }] : []));
+  }
+
+  /** Queues the base check of one commit (the run tests that exact commit) and returns its run id. Throws when it cannot be queued. */
+  private startBaseCheck(rf: NonNullable<ReturnType<Watcher["redFlow"]>>, head: string): string {
+    const { flow } = loadFlow(BASE_CHECK_FLOW, this.d.repo);
+    if (refusalFor(this.refusals(), this.repo, flow.name)) throw new Error("a refusal holds the base-check flow");
+    const vars: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rf.vars)) if (k in flow.vars) vars[k] = v;
+    Object.assign(vars, { github_repo: this.repo, develop_branch: rf.branch, [BASE_CHECK_VAR]: head });
+    return this.queue(
+      { kind: "run", flow, repo: this.d.repo, task: `Run the tests of ${rf.branch} once before stories start`, vars },
+      { lockKey: baseCheckLock(this.repo, rf.branch), source: `watcher ${this.cfg.id} base-check` },
+    );
+  }
+
+  /** Should a story that is about to start wait for the base check of the base branch? One chain per repository and branch. */
+  private baseGate(rf: NonNullable<ReturnType<Watcher["redFlow"]>>): Promise<"wait" | "go"> {
+    const say = (m: string) => {
+      const text = m.replace(/^! /, "");
+      if (!this.status.lastActions.some((a) => a.endsWith(text))) this.act(text);
+    };
+    return baseCheckGate({
+      repo: this.repo, branch: rf.branch,
+      locked: () => this.d.scheduler.isLocked(baseCheckLock(this.repo, rf.branch)),
+      head: () => readMain(this.repo, rf.branch, 30_000),
+      cur: () => readRed(redFile(this.d.runsDir), this.repo, rf.branch),
+      greens: () => this.baseGreens(rf.branch),
+      stops: () => this.baseStops(rf.branch),
+      checks: () => this.baseChecks(rf.branch),
+      start: (head) => this.startBaseCheck(rf, head),
+      // a red verdict of the gate is a commit that the red state must look at now (its head is read, see checkRed)
+      redSeen: () => {
+        this.redUrgent = true;
+        this.kick();
+      },
+      log: say,
+    });
   }
 
   /** The red state a failed run belongs to (no GitHub call): a stop on the recorded commit, or two stops that make the commit red. */
@@ -2128,8 +2215,10 @@ export class Watcher {
       const own = [...(this.cfg.exclude_labels ?? [])];
       const eligible = (labels: string[]) => labels.includes(this.cfg.label) && !labels.some((l) => own.includes(l));
       try {
+        const urgent = this.redUrgent;
+        this.redUrgent = false;
         red = await inOrder(`red-base:${this.repo}#${redFlow.branch}`, () => checkRed({
-          repo: this.repo, branch: redFlow.branch, label: this.cfg.label, file: redFile(this.d.runsDir),
+          repo: this.repo, branch: redFlow.branch, label: this.cfg.label, file: redFile(this.d.runsDir), urgent,
           stops: this.baseStops(redFlow.branch),
           listed: new Map(issues.map((i) => [i.number, i.labels.map((l) => l.name)])),
           greens: () => this.baseGreens(redFlow.branch),
@@ -2261,6 +2350,23 @@ export class Watcher {
       const msg = `#${issue.number} waits: ${redLine(red.state)}`;
       if (!this.status.lastActions.some((a) => a.endsWith(msg))) this.act(msg);
       holds.push(this.held("red_base", issue, { ...(runId ? { runId } : {}), redBase: redBaseFacts(red.state) }));
+      return true;
+    };
+    /**
+     * A new run on a base-branch commit with no test result waits for the base check (a hotfix, and any story while the base branch is
+     * red, do not). The decision is made once per check. True when the story is held; it is "checking" with the base-check wording.
+     */
+    let baseGate: Promise<"wait" | "go"> | undefined;
+    const holdForBase = async (issue: Issue, runId?: string): Promise<boolean> => {
+      if (!redFlow?.check || red?.held || goesFirst(issue, redFlow.hotfix)) return false;
+      baseGate ??= this.baseGate(redFlow).catch((e): "go" => {
+        this.d.log(`[${this.cfg.id}] ! base check: ${errorLine((e as Error).message)}`);
+        return "go"; // the check cannot help: the stories go on as before
+      });
+      const verdict = await baseGate;
+      alive();
+      if (verdict !== "wait") return false;
+      holds.push(this.held("checking", issue, { ...(runId ? { runId } : {}), baseCheck: { branch: safeSentence(redactText(redFlow.branch), 100) } }));
       return true;
     };
     /** While the error budget is spent and reliability work waits, a new feature story does not start (running ones go on). True when it is held. */
@@ -2479,6 +2585,8 @@ export class Watcher {
               if (!(action === "restart" ? ownerLeft : this.budgetLeftFor(run.owner))) { holds.push(this.held("user_limit", issue, { userLimit: "budget" })); continue; }
               if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
               if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+              // a restart is a fresh run on the base branch; a resume is not gated
+              if (action === "restart" && (await holdForBase(issue, run.runId))) continue;
               if (!recheck(action) || !(await this.ackOverrules(n, accepted, alive))) continue;
               alive();
               await this.labelUnlessClosed(n, this.L.queued, this.allStatus, closedFrom, alive);
@@ -2736,6 +2844,7 @@ export class Watcher {
         if (!projectLeft) { holds.push(this.held("project_limit", issue)); await waitLabel(); continue; }
         if (overLimit(isFirst)) { holds.push(limited(issue)); await waitLabel(); continue; }
         alive();
+        if (await holdForBase(issue, run?.runId)) { await waitLabel(); continue; }
         // It ran before: GitHub's issue list can lag behind (a just-failed or just-finished issue still
         // listed without its new label, or as open). Ask for this issue directly before starting again.
         if (run && run.status !== "running" && !(await this.reallyStartable(n))) continue;
@@ -2933,6 +3042,9 @@ export class Watcher {
           if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
           if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
           if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          // Refused before its first step, or its workspace is gone: a new run, which waits for the base check like any new run.
+          const liftedFrom = refusalOf(run)?.step?.split("/")[0];
+          if (!(liftedFrom && run.workdir && existsSync(run.workdir)) && (await holdForBase(issue, run.runId))) continue;
           alive();
           if (!this.stillResumable(n, run, closedFrom)) continue;
           // Once per run: a resume that cannot start must not be queued on every check.
@@ -2961,6 +3073,8 @@ export class Watcher {
           if (!this.budgetLeftFor(run.owner)) { holds.push(this.held("user_limit", issue, { userLimit: "budget", runId: run.runId })); continue; }
           if (!projectLeft) { holds.push(this.held("project_limit", issue, { runId: run.runId })); continue; }
           if (overLimit(isFirst)) { holds.push(limited(issue, run.runId)); continue; }
+          // no workspace: the restart is a new run, which waits for the base check like any new run
+          if (!this.hasWorkspace(run) && (await holdForBase(issue, run.runId))) continue;
           alive();
           // A cause that is still there does not use up a try: the next check asks again.
           const up = await (this.d.reachable ?? githubReachable)().catch(() => false);
