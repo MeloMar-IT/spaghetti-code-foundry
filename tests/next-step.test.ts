@@ -247,6 +247,16 @@ describe("next-step records, one per kind", () => {
     expect(n.why).toBe("The monitor found a problem only a person can fix: A sign-in ended");
   });
 
+  it("words a product fault only a person can fix, with a link to the fault page and no monitor button (#1808)", () => {
+    const id = "a".repeat(64);
+    const n = nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { reason: "product fault aaaaaaaaaaaa of acme/shop", fault: { id, person: true } });
+    expect(n).toMatchObject({ who: "You", status: "waiting for you — only a person can fix it", where: { label: "Product fault", url: `#/product-faults/${id}` } });
+    expect(n.why).toContain("acme/shop");
+    expect(n.monitor).toBeUndefined();
+    expect(n.help).toContain("Open the fault");
+    expect(nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { fault: { id } }).status).toBe("waiting for you — approve a hotfix");
+  });
+
   it("words an urgent product fault that waits for a hotfix decision, with a link to the fault page and no monitor button (#1805)", () => {
     const id = "a".repeat(64);
     const n = nextStep("monitor_needs_you", { ...base, repo: "acme/shop" }, { reason: "product fault aaaaaaaaaaaa of acme/shop", fault: { id } });

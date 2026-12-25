@@ -29,7 +29,67 @@ function storyNode(f) {
 export function stateText(f) {
   if (f?.state === "verifying") return f.check?.until ? `Checking until ${new Date(f.check.until).toLocaleString()}` : "Checking";
   if (f?.state === "gone") return "Gone";
+  if (f?.state === "recovered") return f.recoveredAt ? `Recovered ${new Date(f.recoveredAt).toLocaleString()}` : "Recovered";
   return "Open";
+}
+
+/** The states the repository page lists (a "gone" fault is left out; the list page has it). */
+export const REPO_PAGE_STATES = ["open", "verifying", "recovered"];
+
+const stateCount = (faults, state) => faults.filter((f) => (f.state ?? "open") === state).length;
+
+/**
+ * The "Product faults" section of the repository page (#1808): the open, checking and recovered faults of one GitHub repository, from
+ * the list route (no fault text). Each title links to the fault page, which shows the text only to admins and the owner.
+ * `note(what, error, retry)` draws a load error the way the page does. Returns `{ el }`.
+ */
+export function productFaultsPart(repo, { a = api, note } = {}) {
+  const el = h("div", {});
+  let loads = 0;
+  const again = () => h("button", { type: "button", onClick: reload }, "Read again");
+  const draw = (got) => {
+    const faults = (got?.faults ?? []).filter((f) => REPO_PAGE_STATES.includes(f.state ?? "open"));
+    const parts = [];
+    for (const [state, word] of [["open", "open"], ["verifying", "checking after a fix"], ["recovered", "recovered"]]) {
+      const n = stateCount(faults, state);
+      if (n) parts.push(`${n} ${word}`);
+    }
+    const rows = faults.map((f) => h("tr", {},
+      h("td", {}, h("a", { href: `#/product-faults/${encodeURIComponent(f.id)}` }, f.title)),
+      h("td", {}, stateText(f)),
+      h("td", {}, verdictText(f)),
+      h("td", {}, storyNode(f)),
+      h("td", {}, String(f.count)),
+      h("td", {}, when(f.lastSeen))));
+    mount(el,
+      faults.length ? h("p", { class: "muted" }, parts.join(", ")) : h("p", { class: "muted" }, "No open faults."),
+      got?.partial ? h("p", { class: "muted" }, "Some records could not be read.") : null,
+      faults.length ? table(["Fault", "State", "Verdict", "Change", "Seen", "Last seen"], rows, { label: "Product faults of this repository" }) : null,
+      h("div", { class: "row" },
+        h("a", { href: `#/product-faults?repo=${encodeURIComponent(repo)}` }, "All faults of this repository"),
+        again()));
+  };
+  const fail = (e) => {
+    if (e?.status === 404 || e?.status === 403) {
+      mount(el, h("p", { class: "muted" }, "You cannot see the faults of this repository."), again());
+      return;
+    }
+    const make = note ?? ((what, err, retry) => errorState(explainError(err, { what: `Could not load ${what}.`, safe: "The rest of the page is shown." }), { onRetry: retry }));
+    mount(el, make("the product faults", e, reload));
+  };
+  function reload() {
+    const my = ++loads;
+    mount(el, loadingState("Loading the product faults…", { rows: 2 }));
+    // A failure while drawing (a broken answer) is shown the same way as a failed load, with Retry.
+    Promise.resolve()
+      .then(() => a.productFaults(repo))
+      .then(
+        (got) => { if (my === loads) draw(got); },
+        (e) => { if (my === loads) fail(e); })
+      .catch((e) => { if (my === loads) fail(e); });
+  }
+  reload();
+  return { el };
 }
 
 const when = (t) => (t ? new Date(t).toLocaleString() : "");
