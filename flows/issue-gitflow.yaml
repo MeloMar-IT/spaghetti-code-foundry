@@ -4835,7 +4835,10 @@ steps:
         # itself when work reaches the default branch). Closed before the comment, so a close that fails is
         # said in it; it never fails the run: the work is merged, and the Factory_done label frees the dependants.
         if [ "$FACTORY_VAR_CLOSE_WHEN_MERGED" != no ]; then
-          if node "$FACTORY_TOOLS/story" close --reason completed >/dev/null 2>&1; then closed=yes; else warn="⚠ This issue could not be closed — close it by hand."; fi
+          if ! fb=$(node "$FACTORY_TOOLS/story" body 2>/dev/null); then warn="⚠ This issue could not be read, so it is not closed — close it by hand."
+          elif printf '%s\n' "$fb" | grep -q "<!-- claude-factory product-fault="; then :
+          elif node "$FACTORY_TOOLS/story" close --reason completed >/dev/null 2>&1; then closed=yes
+          else warn="⚠ This issue could not be closed — close it by hand."; fi
         fi
       else
         h=$(cat "{{run.dir}}/hotfix-branch"); sha=$(cat "{{run.dir}}/main-sha"); from=$(cat "{{run.dir}}/main-before")
