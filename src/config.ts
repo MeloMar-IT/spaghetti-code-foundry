@@ -1310,6 +1310,8 @@ export const ConfigSchema = z
                   .optional(),
                 /** Health addresses the Foundry calls itself (#1800): two failed checks in a row open a fault of kind `health`. */
                 health: HealthCheckListSchema.optional(),
+                /** Hours a fixed fault must stay quiet after its release before its story is closed (#1806). */
+                verify_hours: z.number().int().min(1).max(720).optional(),
               })
               .strict(),
           )

@@ -23,6 +23,8 @@ export interface GhSession {
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** gh acts as a GitHub App installation: there is no user, so `api user` and collaborator checks do not work. */
   readonly app?: boolean;
+  /** The login the issues and comments of this session have as author (an App: `<slug>[bot]`), when it is known without asking GitHub. */
+  readonly login?: string;
   readonly stamp: string;
 }
 
@@ -443,6 +445,8 @@ export interface RestIssue {
   /** Set when the "issue" is a pull request. */
   pull_request?: unknown;
   labels: ({ name?: string } | string)[];
+  /** The author, as the REST list gives it. */
+  user?: { login?: string } | null;
 }
 
 const errorText = (e: unknown) => `${String((e as { stderr?: string }).stderr ?? "")} ${String((e as Error).message)}`;

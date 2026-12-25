@@ -75,6 +75,16 @@ describe("the table", () => {
     expect(callOf("find", "id", ["run:r1"])).toEqual({ method: "GET", path: "search", query: { id: "run:r1" } });
   });
 
+  it("lists the security gate and accepts a finding with its commit", () => {
+    expect(callOf("runs", "security-gate", ["r1"])).toEqual({ method: "GET", path: "runs/r1/security-gate" });
+    expect(callOf("runs", "accept-finding", ["r1", "f1", "a test value", "--commit", "c1"])).toEqual({ method: "POST", path: "runs/r1/security-gate/accept", body: { fingerprint: "f1", reason: "a test value", commit: "c1" } });
+    expect(cmd("runs", "accept-finding").confirm).toBeTruthy();
+    const out = cmd("runs", "security-gate").show!({ runId: "r1", state: "blocked", head: "c1", openCount: 1, more: 0, findings: [{ fingerprint: "a".repeat(64), tool: "t", rule: "r", file: "x.ts", line: 3, level: "high", message: "m" }] }, {});
+    expect(out).toContain("1 open · commit c1");
+    expect(out).toContain("a".repeat(64));
+    expect(out).toContain("x.ts:3");
+  });
+
   it("sends an action on an item with what `turn show` printed", () => {
     const seen = ["--stamp", "s1", "--digest", "d1"];
     expect(callOf("turn", "answer", ["k", "--answers", '[{"n":1,"text":"yes"}]', ...seen]).body).toEqual({ action: "answer", key: "k", answers: [{ n: 1, text: "yes" }], stamp: "s1", digest: "d1" });

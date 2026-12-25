@@ -1,6 +1,6 @@
 // The incident record (<data>/monitor-incidents.json): one entry per serious fault. Pure detection and merge, then the file.
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isRefinementRun } from "../auth/run-owner.js";
 import type { CiRed, CiRun } from "../ci-watch.js";
@@ -15,7 +15,7 @@ import { ownerRepo, when } from "./detectors.js";
 import type { Finding } from "./findings.js";
 import type { RepairEntry } from "./repair-log.js";
 
-export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget", "restore-drill"] as const;
+export const INCIDENT_KINDS = ["self-update", "red-branch", "release", "failed-runs", "watchdog-restart", "budget", "restore-drill", "product-fault"] as const;
 export type IncidentKind = (typeof INCIDENT_KINDS)[number];
 export const FAILED_RUNS_IN_A_ROW = 3;
 export const RED_FOR_MS = 3_600_000;
@@ -32,6 +32,8 @@ const RED = ["failure", "timed_out", "startup_failure"];
 export interface IncidentEvidence {
   runs?: string[]; workflowRuns?: number[]; times?: string[]; findings?: string[];
   steps?: string[]; targets?: string[]; commit?: string; branch?: string; workflow?: string; trigger?: "rollback" | "tries";
+  /** A product fault (#1807): the fault id, its bug story and why it is serious. No fault text is kept here. */
+  fault?: string; story?: number; serious?: "urgent" | "back";
 }
 export interface Incident {
   id: string; kind: IncidentKind; repo?: string; subject: string; key: string; endKey?: string;
@@ -65,7 +67,7 @@ export interface PostmortemRef {
   /** When the work on the gaps failed last. */
   gapsTriedAt?: string;
 }
-export const GAP_KINDS = ["detector", "chain-test", "retry"] as const;
+export const GAP_KINDS = ["detector", "chain-test", "retry", "cause-test", "early-signal"] as const;
 export type GapKind = (typeof GAP_KINDS)[number];
 export interface GapRef {
   kind: GapKind;
@@ -106,6 +108,8 @@ export interface Signal {
   streaks?: Record<string, string>;
   /** Keeps an open record alive but never makes one. */
   onlyKeep?: true;
+  /** A product fault only: the times that show it happened (its newest alert, the newest `back` decision). Not stored. */
+  seen?: string[];
 }
 export interface Recovery { subject: string; key: string; at: string }
 /** `presence`: an open record that nothing matches has ended. */
@@ -123,7 +127,14 @@ export interface IncidentInput {
   budgets?: BudgetSpent[];
   /** The restore drill of the backups (#1045): `since` and `why` while it fails. Undefined: not known, so no incident ends. */
   drill?: { since?: string; why?: string };
+  /** The product faults that have a bug story (#1807). Undefined: not known, so no record ends. */
+  productFaults?: ProductFaultInput[];
 }
+/**
+ * One product fault with a bug story. `serious` is why it counts; `end` is set while the check after the release says `gone`;
+ * `lastSeen` is the newest alert; `back` is when a check last decided that the fault came back (also without a new alert: a health check).
+ */
+export interface ProductFaultInput { id: string; repo: string; start: string; story: number; serious?: "urgent" | "back"; end?: string; lastSeen?: string; back?: string }
 /** A repository whose error budget is spent: since when (the start of this budget period) and each spent target with its budget, in words. */
 export interface BudgetSpent { repo: string; since: string; spent: string[] }
 
@@ -182,6 +193,10 @@ export function cleanEvidence(v: unknown): IncidentEvidence {
   const workflow = text(v.workflow);
   if (workflow !== undefined) out.workflow = workflow;
   if (v.trigger === "rollback" || v.trigger === "tries") out.trigger = v.trigger;
+  if (typeof v.fault === "string" && /^[0-9a-f]{64}$/.test(v.fault)) out.fault = v.fault;
+  const story = int(v.story);
+  if (story !== undefined && story > 0) out.story = story;
+  if (v.serious === "urgent" || v.serious === "back") out.serious = v.serious;
   return out;
 }
 
@@ -277,29 +292,58 @@ const cleanRelease = (v: unknown): IncidentFile["release"] => {
   return { repo: v.repo, workflows };
 };
 
-/** Read only. Missing: empty. Not a file of version 1: empty and `broken`. A bad record is left out. Other read errors throw. */
-export function readIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean; partial?: boolean } {
-  const empty = (): IncidentFile => ({ version: 1, incidents: [] });
+/**
+ * The records of product faults (#1807) live in a file of their own beside the incident file. An older version drops a kind it
+ * does not know and saves the rest, so a rollback would delete them from the main file; it never reads or writes this one.
+ */
+export const faultIncidentsFile = (file: string): string => `${file.replace(/\.json$/, "")}.product-faults.json`;
+const isFaultKind = (i: Incident): boolean => i.kind === "product-fault";
+
+interface Records { j?: Record<string, unknown>; incidents: Incident[]; broken: boolean; partial: boolean }
+
+/** One file of records. Missing: empty. Not a file of version 1: empty and `broken`. A bad record is left out. Other read errors throw. */
+function readRecords(file: string): Records {
   let text: string;
   try {
     text = readFileSync(file, "utf8");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { file: empty(), broken: false };
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { incidents: [], broken: false, partial: false };
     throw e;
   }
   try {
     const j: unknown = JSON.parse(text);
-    if (!isObject(j) || j.version !== 1 || !Array.isArray(j.incidents)) return { file: empty(), broken: true };
-    const release = cleanRelease(j.release);
+    if (!isObject(j) || j.version !== 1 || !Array.isArray(j.incidents)) return { incidents: [], broken: true, partial: false };
     const incidents = (j.incidents as unknown[]).filter(isIncident).map(cleanRecord);
-    return {
-      file: { version: 1, incidents, ...(release ? { release } : {}), ...(isTime(j.droppedBefore) ? { droppedBefore: j.droppedBefore } : {}) },
-      broken: false,
-      ...(incidents.length < j.incidents.length ? { partial: true } : {}),
-    };
+    return { j, incidents, broken: false, partial: incidents.length < j.incidents.length };
   } catch {
-    return { file: empty(), broken: true };
+    return { incidents: [], broken: true, partial: false };
   }
+}
+
+interface Parts { main: Records; side: Records; sideKept: Incident[]; incidents: Incident[] }
+
+function readParts(file: string): Parts {
+  const main = readRecords(file);
+  const side = readRecords(faultIncidentsFile(file));
+  const sideKept = side.incidents.filter(isFaultKind);
+  const ids = new Set(sideKept.map((i) => i.id));
+  return { main, side, sideKept, incidents: [...main.incidents.filter((i) => !isFaultKind(i) || !ids.has(i.id)), ...sideKept] };
+}
+
+function compose(p: Parts): { file: IncidentFile; broken: boolean; partial?: boolean } {
+  const j = p.main.j;
+  const release = j ? cleanRelease(j.release) : undefined;
+  const partial = p.main.partial || p.side.partial || p.sideKept.length < p.side.incidents.length;
+  return {
+    file: { version: 1, incidents: p.incidents, ...(release ? { release } : {}), ...(j && isTime(j.droppedBefore) ? { droppedBefore: j.droppedBefore } : {}) },
+    broken: p.main.broken || p.side.broken,
+    ...(partial ? { partial: true } : {}),
+  };
+}
+
+/** Read only. Missing: empty. Not a file of version 1: empty and `broken`. A bad record is left out. Other read errors throw. */
+export function readIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean; partial?: boolean } {
+  return compose(readParts(file));
 }
 
 /**
@@ -307,14 +351,16 @@ export function readIncidents(file = incidentsFile()): { file: IncidentFile; bro
  * Records that are left out are lost at the next save: that is noted beside the file first.
  */
 export function loadIncidents(file = incidentsFile()): { file: IncidentFile; broken: boolean } {
-  const r = readIncidents(file);
-  if (r.broken) renameSync(file, `${file}.broken`);
-  if (r.partial) markLost(file);
-  return r;
+  const p = readParts(file);
+  const side = faultIncidentsFile(file);
+  if (p.main.broken) renameSync(file, `${file}.broken`);
+  if (p.side.broken) renameSync(side, `${side}.broken`);
+  if (p.main.partial) markLost(file);
+  if (p.side.partial || p.sideKept.length < p.side.incidents.length) markLost(side);
+  return compose(p);
 }
 
-export function saveIncidents(data: IncidentFile, file = incidentsFile()): void {
-  mkdirSync(dirname(file), { recursive: true });
+function writeAtomic(file: string, data: unknown): void {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
@@ -323,6 +369,15 @@ export function saveIncidents(data: IncidentFile, file = incidentsFile()): void 
     rmSync(tmp, { force: true });
     throw e;
   }
+}
+
+/** The records of product faults go to their own file (see faultIncidentsFile); the main file holds only the kinds an older version knows. */
+export function saveIncidents(data: IncidentFile, file = incidentsFile()): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const side = faultIncidentsFile(file);
+  const faults = data.incidents.filter(isFaultKind);
+  if (faults.length || existsSync(side)) writeAtomic(side, { version: 1, incidents: faults });
+  writeAtomic(file, { ...data, incidents: data.incidents.filter((i) => !isFaultKind(i)) });
 }
 
 // ---- detection, one function per kind
@@ -492,6 +547,28 @@ export function drillIncidents(drill: IncidentInput["drill"]): KindResult | unde
   return { kind: "restore-drill", signals, presence: true };
 }
 
+/** A serious product fault is an incident (#1807): from its first alert until the check after the release says it is gone. A fault that is not serious only ends a record. */
+export function productFaultIncidents(list: ProductFaultInput[] | undefined): KindResult | undefined {
+  if (!list) return undefined;
+  const signals: Signal[] = [];
+  for (const f of list) {
+    if (!/^[0-9a-f]{64}$/.test(f.id) || !isTime(f.start)) continue;
+    const subject = `${f.repo.toLowerCase()}|${f.id}`;
+    const seen = [f.lastSeen, f.back].filter(isTime).sort((a, b) => Date.parse(a) - Date.parse(b));
+    signals.push({
+      kind: "product-fault", subject, key: subject, start: f.start, repo: f.repo,
+      // The summary never names the repository: a name would make the whole value be left out.
+      summary: f.serious === "back" ? "A product fault came back after its fix was released." : "A product fault was marked urgent.",
+      evidence: { fault: f.id, story: f.story, ...(f.serious ? { serious: f.serious } : {}) },
+      // The evidence that the fault happened again after an episode ended (see faultEpisode).
+      ...(seen.length ? { seen, last: seen[seen.length - 1] } : {}),
+      ...(isTime(f.end) ? { end: f.end } : {}),
+      ...(f.serious ? {} : { onlyKeep: true as const }),
+    });
+  }
+  return { kind: "product-fault", signals };
+}
+
 export function detectIncidents(i: IncidentInput): KindResult[] {
   return [
     selfUpdateIncidents(i.update, i.findings, i.selfRepo),
@@ -501,6 +578,7 @@ export function detectIncidents(i: IncidentInput): KindResult[] {
     watchdogIncidents(i.repairs, i.now),
     budgetIncidents(i.budgets),
     drillIncidents(i.drill),
+    productFaultIncidents(i.productFaults),
   ].filter((r): r is KindResult => !!r);
 }
 
@@ -541,6 +619,29 @@ function same(r: Incident, s: Signal): boolean {
   return (!r.end || Date.parse(r.end) >= Date.parse(s.start)) && !!s.evidence.runs?.some((x) => r.evidence.runs?.includes(x));
 }
 
+/**
+ * The episodes of a product fault (#1807), one record each:
+ * - open: no `end`. There is at most one, and the signal belongs to it.
+ * - ended: `end` is set by a `gone` check, is never before `start`, and the record never changes again.
+ * - recurrence: a serious fault with an alert or a `back` decision after the newest episode ended opens a new one. It starts at
+ *   the first such time and is keyed by the end of the one before. Without that evidence (a check decided again) there is none.
+ * The check of the fault can be older than its alerts (it is decided later), so an end before the start of the episode is the end of
+ * an earlier one and is left out. Returns the signal as it applies to the episode, and the record when there is one.
+ */
+function faultEpisode(s: Signal, incidents: Incident[], droppedBefore?: string): { s: Signal; r?: Incident } {
+  const episodes = incidents.filter((x) => x.kind === s.kind && x.subject === s.subject).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  let r = episodes.find((x) => !x.end) ?? episodes[episodes.length - 1];
+  // The newest ended episode, or one that was dropped at the limit: what happened after it is a new one.
+  const over = r?.end ? iso(Math.max(Date.parse(r.start), Date.parse(r.end))) : !r && droppedBefore && Date.parse(s.start) <= Date.parse(droppedBefore) ? droppedBefore : undefined;
+  const again = over && !s.onlyKeep ? s.seen?.find((t) => Date.parse(t) > Date.parse(over)) : undefined;
+  if (again) {
+    s = { ...s, key: `${s.subject}|${over}`, start: again };
+    r = undefined;
+  }
+  if (s.end && Date.parse(s.end) < Date.parse(r?.start ?? s.start)) s = { ...s, end: undefined };
+  return { s, ...(r ? { r } : {}) };
+}
+
 export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date, droppedBefore?: string): { incidents: Incident[]; fresh: Incident[]; ended: Incident[]; droppedBefore?: string } {
   const stamp = now.toISOString();
   const incidents = cur.map((r) => ({ ...r }));
@@ -548,8 +649,11 @@ export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date
   const fresh: Incident[] = [];
   const matched = new Set<Incident>();
   for (const result of results) {
-    for (const s of [...result.signals].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
-      const r = incidents.find((x) => x.key === s.key && x.kind === s.kind) ?? incidents.find((x) => same(x, s));
+    for (const original of [...result.signals].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
+      let s = original;
+      let r: Incident | undefined;
+      if (s.kind === "product-fault") ({ s, r } = faultEpisode(s, incidents, droppedBefore));
+      else r = incidents.find((x) => x.key === s.key && x.kind === s.kind) ?? incidents.find((x) => same(x, s));
       if (r) {
         matched.add(r);
         if (r.end) continue;
@@ -570,8 +674,8 @@ export function mergeIncidents(cur: Incident[], results: KindResult[], now: Date
         continue;
       }
       if (s.onlyKeep || (droppedBefore && Date.parse(s.last ?? s.start) <= Date.parse(droppedBefore))) continue;
-      const { onlyKeep: _, ...rest } = s;
-      const made: Incident = { id: createHash("sha256").update(`${s.kind}|${s.key}`).digest("hex").slice(0, 12), ...rest, seenAt: stamp };
+      const { onlyKeep: _, seen: _s, end, ...rest } = s;
+      const made: Incident = { id: createHash("sha256").update(`${s.kind}|${s.key}`).digest("hex").slice(0, 12), ...rest, ...(end ? { end } : {}), seenAt: stamp };
       incidents.push(made);
       matched.add(made);
       fresh.push(made);

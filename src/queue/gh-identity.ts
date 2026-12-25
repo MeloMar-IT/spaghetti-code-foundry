@@ -88,7 +88,7 @@ export function repoGhIdentity(repoId: string, o: RepoGhOptions): RepoGhIdentity
     const made = (async (): Promise<{ session: GhSession; expires: number }> => {
       const r = await appTokenAccess({ kind: "app", installationId, url: rec.url, github }, o.config());
       if (!r.ok) throw new SignInError(r.reason);
-      const session: GhSession = Object.freeze({ env: Object.freeze(ghTokenEnv(r.token, settingsDir())), app: true, stamp: `app:${cfg.app_id}:${installationId}` });
+      const session: GhSession = Object.freeze({ env: Object.freeze(ghTokenEnv(r.token, settingsDir())), app: true, login: `${cfg.slug}[bot]`, stamp: `app:${cfg.app_id}:${installationId}` });
       return { session, expires: now() + (r.expires - Date.now()) };
     })();
     const promise = made.then((m) => m.session);

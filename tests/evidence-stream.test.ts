@@ -244,6 +244,44 @@ describe("what the engine records", () => {
     expect(hashPlainFile(join(runDir, "logs", "none.log"))).toBeUndefined();
   });
 
+  it("names the acceptance records of the security gate once each, for shell steps only (#1721)", () => {
+    const gate = join(runDir, "merge-gate");
+    mkdirSync(gate, { recursive: true });
+    const one = "acceptance-0123456789abcdef.json";
+    writeFileSync(join(gate, one), "{\"one\":1}\n");
+    writeFileSync(join(gate, "acceptance-notahexvalue0000.json"), "x");
+    writeFileSync(join(gate, "approved"), "x");
+    const r = new RunRecorder(stream(), runDir);
+    r.stepEnded(rec({ id: "claude_step", type: "claude" }));
+    r.stepEnded(rec({ id: "merge_scan_gate" }));
+    // a record left by an attempt that stopped before its step ended is named by the next step's end
+    writeFileSync(join(gate, "acceptance-fedcba9876543210.json"), "{\"two\":2}\n");
+    r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
+    r.stepEnded(rec({ id: "later" }));
+    const named = lines().map((e) => ((e as { artifacts?: { kind: string; path: string; sha256: string; required: boolean }[] }).artifacts ?? []).filter((a) => a.path.startsWith("merge-gate/")));
+    expect(named[0]).toEqual([]);
+    expect(named[1]).toEqual([{ kind: "other", path: `merge-gate/${one}`, sha256: sha256Hex("{\"one\":1}\n"), bytes: 10, required: true }]);
+    expect(named[2]).toEqual([expect.objectContaining({ kind: "other", path: "merge-gate/acceptance-fedcba9876543210.json", sha256: sha256Hex("{\"two\":2}\n"), required: true })]);
+    expect(named[3]).toEqual([]);
+    expect(said).toEqual([]);
+  });
+
+  it("names the record the server wrote for an accepted finding at the next shell step, even when the gate still blocks (#1721)", () => {
+    const name = "acceptance-aaaaaaaaaaaaaaaa.json";
+    const text = "{\"reason\":\"checked\"}\n";
+    writeFileSync(join(runDir, "logs", name), text);
+    const r = new RunRecorder(stream(), runDir);
+    r.stepEnded(rec({ id: "merge_scan_gate" }));
+    const arts = (lines()[0] as { artifacts?: { kind: string; path: string; required: boolean; sha256: string }[] }).artifacts ?? [];
+    expect(arts.filter((a) => a.path.startsWith("logs/acceptance-"))).toEqual([
+      { kind: "other", path: `logs/${name}`, sha256: sha256Hex(text), bytes: Buffer.byteLength(text), required: true },
+    ]);
+    // named once: the next shell step does not name it again
+    r.stepEnded(rec({ id: "merge_scan_gate", visit: 2 }));
+    const again = (lines()[1] as { artifacts?: { path: string }[] }).artifacts ?? [];
+    expect(again.filter((a) => a.path.startsWith("logs/acceptance-"))).toEqual([]);
+  });
+
   it("leaves out what has no valid form instead of guessing", () => {
     const r = new RunRecorder(stream(), runDir);
     r.started({ baseSha: "abc123", branch: "factory/x", vars: {} });

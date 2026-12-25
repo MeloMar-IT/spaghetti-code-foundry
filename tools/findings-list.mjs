@@ -268,7 +268,9 @@ export function writeSnapshot(runDir, data) {
   const file = join(runDir, FILE);
   const tmp = `${file}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n");
+    // A link planted at the temporary name is removed (never followed), and the file is made new: flag "wx" is O_EXCL.
+    rmSync(tmp, { force: true });
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { flag: "wx" });
     renameSync(tmp, file);
   } catch (e) {
     try {
