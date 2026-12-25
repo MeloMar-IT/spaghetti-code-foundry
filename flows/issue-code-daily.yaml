@@ -251,6 +251,7 @@ steps:
       - Do not add new dependencies. Do not change: {{vars.forbidden_paths}}
       - Do not write documentation yet; that is a separate step.
       - Do not commit.
+      - Temporary files go in `$TMPDIR`, never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - You may run the build and the tests yourself (e.g. `./gradlew test --tests <Class>`, `npm test`); after you, the flow runs: {{vars.test_cmd}}
 
       Rules for tests (for every test runner):
@@ -264,7 +265,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -478,7 +478,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -538,7 +537,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -579,7 +577,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -749,7 +746,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -809,7 +805,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -850,7 +845,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -1020,7 +1014,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -1136,7 +1129,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -1312,7 +1304,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -1518,7 +1509,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -1562,7 +1552,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
@@ -1744,7 +1733,6 @@ steps:
       - Tests never write to the real Keychain, home folder or user settings: use a temporary home folder and fakes.
       - The test stops every process it starts (`afterEach`/`afterAll`, or the runner's teardown), also when it fails.
       - A test that checks timing uses a generous limit or a fake clock.
-      - Temporary files go in `$TMPDIR` (each step has its own, outside the project), never in a folder inside the project: the Foundry leaves such folders out of the commit and stops on a nested git repository or a login file.
       - Before you raise a timeout, run the failing test file alone (for example `npx vitest run <file>`, `npx jest <file>`,
         `pytest <file>`, `./gradlew test --tests <Class>`, `mvn test -Dtest=<Class>`).
         If it passes alone, it is load, not code: say so and don't change the timeout.
