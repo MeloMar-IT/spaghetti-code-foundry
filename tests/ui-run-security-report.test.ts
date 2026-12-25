@@ -41,7 +41,7 @@ describe("securityReportModel", () => {
   it("shows what is missing and an incomplete mark, and a story with no run", () => {
     const m = mod.securityReportModel(view([story(1, { runId: null, complete: false, checks: [], problems: ["missing: no finished run of this story was found"] })], { complete: false, missing: ["story #1: no-run"], sbom: { file: "sbom.cdx.json", missing: true } }));
     expect(m.complete).toBe(false);
-    expect(m.missing).toEqual(["story #1: no-run"]);
+    expect(m.missing).toEqual(["change #1: no-run"]);
     expect(m.stories[0].run).toBe("No run found");
     expect(m.lines[0]).toContain("missing");
   });
@@ -82,7 +82,7 @@ describe("securityReportSection", () => {
     node.all("button")[0].click();
     await flush();
     expect(load).toHaveBeenCalledTimes(2);
-    expect(node.textContent).toContain("Complete: every story has verified evidence.");
+    expect(node.textContent).toContain("Complete: every change has verified evidence.");
   });
 
   it("draws the report as text, an HTML-like title included", async () => {
@@ -91,7 +91,7 @@ describe("securityReportSection", () => {
     expect(node.all("h3")[0].textContent).toBe("Security report");
     expect(node.textContent).toContain("<img src=x onerror=alert(1)>");
     expect(node.all("img")).toHaveLength(0);
-    expect(node.textContent).toContain("Complete: every story has verified evidence.");
+    expect(node.textContent).toContain("Complete: every change has verified evidence.");
   });
 
   it("loads again when the run finishes", async () => {

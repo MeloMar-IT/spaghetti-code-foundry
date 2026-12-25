@@ -2,12 +2,13 @@
 // src/server/api-security-gate.ts): the stories of the release, the result of each story's security gates, the findings they printed,
 // the acceptances and what evidence is missing. Every value goes in as text, never as HTML. A run with no report shows nothing.
 // Relative imports, so a test can load it.
+import { plainServerText } from "./change-words.js";
 import { h, mount } from "./dom.js";
 import { timeText } from "./run-tabs.js";
 
 export const SECURITY_REPORT_TITLE = "Security report";
 export const SECURITY_REPORT_WORDS = {
-  complete: "Complete: every story has verified evidence.",
+  complete: "Complete: every change has verified evidence.",
   incomplete: "Incomplete: some evidence is missing. A check with missing evidence is never shown as passed.",
   unreadable: "The security report of this release cannot be read.",
   loadFailed: "The security report could not be loaded.",
@@ -49,15 +50,15 @@ export function securityReportModel(view, all = false) {
     checks: (Array.isArray(s.checks) ? s.checks : []).map(checkLine),
     findings: (Array.isArray(s.checks) ? s.checks : []).flatMap((c) => (Array.isArray(c.findings) ? c.findings : []).map((f) => `${text(f.level)} ${text(f.rule)} — ${text(f.file)}${f.line > 0 ? `:${f.line}` : ""}: ${text(f.message)}`)),
     acceptances: (Array.isArray(s.acceptances) ? s.acceptances : []).map(acceptanceLine),
-    problems: (Array.isArray(s.problems) ? s.problems : []).map(text),
-    notIncluded: text(s.notIncluded),
+    problems: (Array.isArray(s.problems) ? s.problems : []).map((p) => plainServerText(text(p))),
+    notIncluded: plainServerText(text(s.notIncluded)),
   }));
   const sbom = r.sbom?.missing === true ? `SBOM ${text(r.sbom.file)}: missing` : `SBOM ${text(r.sbom?.file)}: ${text(r.sbom?.sha256).slice(0, 12)}`;
   const prov = `Provenance ${text(r.provenance?.file)}: ${r.provenance?.signed === true ? "signed" : "not signed"}`;
   return {
     show: true,
     complete: r.complete === true,
-    missing: (Array.isArray(r.missing) ? r.missing : []).map(text),
+    missing: (Array.isArray(r.missing) ? r.missing : []).map((m) => plainServerText(text(m))),
     stories,
     total: r.stories.length,
     shown: stories.length,
