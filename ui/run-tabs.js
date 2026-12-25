@@ -397,17 +397,21 @@ export function deployedSection({ load, refreshMs = DEPLOYED_REFRESH_MS }) {
 
 /**
  * The Evidence panel: what the run already has (see `evidenceItems`). Redrawn only when the items changed.
+ * `gate`: the Security gate section (ui/run-security-gate.js), placed at the top and given every update first.
+ * `report`: the Security report section (ui/run-security-report.js) of a release-build run, placed after the gate and given every update too.
  * `record`: the Evidence record section (ui/run-evidence.js), placed above the list and given every update first.
  * `sources`: the Context sources section (ui/run-sources.js), placed after the record and given every update too.
  * `tests`: the Slowest test files section (ui/run-test-times.js), placed after the sources and given every update too.
  * `deployed`: the Environments section (`deployedSection`), placed after the tests and given every update too.
  */
-export function evidencePanel({ record, sources, tests, deployed } = {}) {
+export function evidencePanel({ gate, report, record, sources, tests, deployed } = {}) {
   const box = h("div");
   let key = null;
   return {
-    build: () => (record || sources || tests || deployed ? h("div", {}, record?.build(), sources?.build(), tests?.build(), deployed?.build(), box) : box),
+    build: () => (gate || report || record || sources || tests || deployed ? h("div", {}, gate?.build(), report?.build(), record?.build(), sources?.build(), tests?.build(), deployed?.build(), box) : box),
     update(s, prev) {
+      gate?.update(s, prev);
+      report?.update(s, prev);
       record?.update(s, prev);
       sources?.update(s, prev);
       tests?.update(s, prev);

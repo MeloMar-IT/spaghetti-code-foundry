@@ -2636,7 +2636,7 @@ flowchart LR
 - **Risk score 0–100** from the plan. Above 75: a person approves, and the plan is revised after
   review (`revise_above_risk`). A second code review is off by default (`review_twice_above_risk`).
 - **The risky review settles** (#1327). A story that touches a risky area runs `risky_check`, then the Codex
-  `reliability_review`, and fixes in `risky_round` (two rounds for the run). A loop in which each fix finds a deeper
+  `reliability_review`, and fixes in `risky_round` (two rounds for the run; then the owner is asked, #1896). A loop in which each fix finds a deeper
   edge case never ends, so the rules are fixed: round 1 lists all findings at once, each with a severity and a scope
   (`[changed]` for the behaviour the change adds or changes, `[untouched]` for other code). A later round gets the
   findings of the earlier ones in its prompt (the output of `risky_round`) and only checks that each is fixed and that

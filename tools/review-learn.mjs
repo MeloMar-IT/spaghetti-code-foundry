@@ -25,6 +25,7 @@ if (!command || !dirArg) {
 const rev = await import(new URL("../dist/review-learn.js", import.meta.url).href);
 const sec = await import(new URL("../dist/security-learn.js", import.meta.url).href);
 const learn = await import(new URL("../dist/sonar-learn.js", import.meta.url).href);
+const sb = await import(new URL("../dist/send-back-rules.js", import.meta.url).href);
 const runDir = resolve(dirArg);
 const workDir = join(runDir, rev.WORK_DIR);
 const runId = env.FACTORY_RUN_ID ?? "";
@@ -161,6 +162,77 @@ function effectiveDates(rules, ref, name) {
   return out;
 }
 
+// ── rule proposals of the server (#1760), see src/send-back-rules.ts ──
+
+const sendBackDir = () => join(dirname(runsDir()), sb.RULES_DIR);
+function writeShared(name, value) {
+  mkdirSync(sendBackDir(), { recursive: true });
+  const file = join(sendBackDir(), name);
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, sb.ruleFileContent(value), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+/** The ids of the proposals that ask a rule for this repository; none when the request cannot be read. */
+const askedIds = (key) => (sb.parseRequest(read(join(sendBackDir(), sb.REQUEST_FILE))) ?? []).filter((p) => p.repos.includes(key)).map((p) => p.id);
+
+/**
+ * Every rule line that was added to the section on develop since `from`, also one that was removed again, with the day it was added.
+ * Read from history, so a record that could not be written at an earlier visit loses nothing. `whole` is false when a part of the
+ * history cannot be read.
+ */
+function addedSince(ref, from) {
+  const added = [];
+  try {
+    let whole = git("rev-parse", "--is-shallow-repository") === "false";
+    const rulesAt = (commit) => {
+      const file = instructionsAt(commit);
+      const section = file.why ? file : sectionOf(file.content);
+      if (section.why) whole = false;
+      return section.rules;
+    };
+    const key = (r) => `${r.rule}|${r.text}`;
+    const log = gitRaw("log", "--first-parent", "--reverse", `--since=${new Date(from).toISOString()}`, "--format=%H %cI", ref, "--", "CLAUDE.md", "AGENTS.md");
+    let before;
+    for (const entry of log.split("\n").filter(Boolean)) {
+      const [sha, date] = entry.split(" ");
+      before ??= new Set((ok("rev-parse", "--verify", "-q", `${sha}^`) ? (rulesAt(git("rev-parse", `${sha}^`)) ?? []) : []).map(key));
+      const rules = rulesAt(sha);
+      if (!rules) continue;
+      for (const r of rules) if (!before.has(key(r))) added.push({ kind: r.rule, ref: sb.ruleRef(r.text), at: date });
+      before = new Set(rules.map(key));
+    }
+    return { added, whole };
+  } catch {
+    return { added, whole: false };
+  }
+}
+
+/** The history a request can be about: from the day of its oldest proposal (the id ends with it), with a margin. */
+const askedSince = (ids) => Math.min(...ids.map((id) => Date.parse(id.slice(-10)))) - 2 * DAY;
+
+/**
+ * What this visit saw for the server: the requests, and the rules on develop with the day each reached it. Rules of earlier visits
+ * stay. Best effort: a failed write must not stop the learning (the server then waits). An earlier file that cannot be read is left as it is.
+ */
+function writeSeen(rules, dates, key, asked, now, ref) {
+  try {
+    let before;
+    try {
+      before = sb.parseSeen(readFileSync(join(sendBackDir(), sb.seenFile(key)), "utf8"));
+      if (!before) return;
+    } catch (e) {
+      if (e.code !== "ENOENT") return;
+    }
+    const found = rules.flatMap((r) => (dates.has(r.text) ? [{ kind: r.rule, ref: sb.ruleRef(r.text), at: dates.get(r.text) }] : []));
+    const history = asked.length > 0 ? addedSince(ref, askedSince(asked)) : { added: [], whole: true };
+    const whole = history.whole && found.length === rules.length;
+    writeShared(sb.seenFile(key), { repo: key, at: new Date(now).toISOString(), asked, whole, rules: sb.mergeRules(before?.rules ?? [], [...history.added, ...found]) });
+  } catch {
+    // the learning goes on without the record
+  }
+}
+
 function readCandidates() {
   const c = rev.parseCandidates(read(join(workDir, rev.CANDIDATES_FILE)));
   return c && c.run === runId && c.repo === repo() ? c : undefined;
@@ -239,12 +311,21 @@ function firstVisit() {
   if (section.why) return learnSay(`nothing — ${section.why}`);
   const entries = collectEntries(now);
   const key = repo();
-  const drops = rev.notHelping(section.rules, effectiveDates(section.rules, base, file.name), entries, key, now);
+  const dates = effectiveDates(section.rules, base, file.name);
+  const ids = askedIds(key);
+  writeSeen(section.rules, dates, key, ids, now, base);
+  const drops = rev.notHelping(section.rules, dates, entries, key, now);
   const paused = rev.pausedKinds(collectRecords(now), key, now);
-  const due = rev.dueKinds(rev.countKinds(entries, key, now - rev.WINDOW_DAYS * DAY, now), threshold(), new Set(section.rules.map((r) => r.rule)), paused);
+  const counts = rev.countKinds(entries, key, now - rev.WINDOW_DAYS * DAY, now);
+  const have = new Set(section.rules.map((r) => r.rule));
+  const due = rev.dueKinds(counts, threshold(), have, paused);
+  // a rule proposal of the server asks for the top kind that has no rule yet, also below the threshold
+  const top = ids.length > 0 ? rev.dueKinds(counts, 1, have, paused)[0] : undefined;
+  if (top && !due.some((d) => d.kind === top.kind)) due.unshift(top);
+  if (due.length > rev.DUE_MAX) due.length = rev.DUE_MAX;
   if (due.length === 0 && drops.length === 0) return learnSay(`nothing — no kind of review finding was seen in ${threshold()} stories yet`);
   mkdirSync(workDir, { recursive: true });
-  writeFileSync(join(workDir, rev.CANDIDATES_FILE), rev.candidatesContent({ run: runId, repo: key, since: new Date(now).toISOString().slice(0, 10), due, drops }), { mode: 0o600 });
+  writeFileSync(join(workDir, rev.CANDIDATES_FILE), rev.candidatesContent({ run: runId, repo: key, since: new Date(now).toISOString().slice(0, 10), due, drops, ...(top ? { asked: { ids, kind: top.kind } } : {}) }), { mode: 0o600 });
   if (due.length === 0) return handOver(`REVIEW LEARN: commit — ${drops.length} drops`, [], drops, []);
   handOver(`REVIEW LEARN: write — ${due.length} kinds`, [], drops, rev.writeData(due));
 }
@@ -326,6 +407,9 @@ function commit() {
   const drops = c.drops.filter((d) => removed.includes(d.kind));
   const text = rev.prText(added, drops, runId);
   const sha = commitFile(base, file.name, file.mode, doc.doc, `${rev.COMMIT_SUBJECT}\n\n${text}`);
+  // the server measures a rule proposal from this very line (#1760). A failed write stops here, so no line goes out that it cannot know
+  const answer = fresh.find((x) => x.due.kind === c.asked?.kind && doc.added.includes(x.due.kind));
+  if (answer) for (const id of c.asked.ids) writeShared(sb.submittedFile(id, runId), { id, repo: repo(), kind: answer.due.kind, ref: sb.ruleRef(answer.line) });
   // the refusals are final now; the dropped rules wait for the push (`mark`), so a failed push leaves no drop behind
   record([], tried);
   writeFileSync(join(workDir, rev.PENDING_FILE), rev.recordContent({ repo: repo(), at: new Date().toISOString(), dropped: removed, tried: [] }), { mode: 0o600 });

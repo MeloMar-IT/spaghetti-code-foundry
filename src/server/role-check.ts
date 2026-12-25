@@ -38,6 +38,7 @@ const KEYS: Readonly<Record<string, Permission>> = {
   "POST runs/:id/not-now": "approve",
   "POST runs/:id/checks": "approve",
   "POST runs/:id/checks/add": "approve",
+  "POST runs/:id/security-gate/accept": "accept-security-findings",
   "GET flows": "see-work",
   "GET plugins/ui": "see-work",
   "GET help/usage": "manage-install",

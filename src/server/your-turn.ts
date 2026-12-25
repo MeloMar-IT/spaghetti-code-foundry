@@ -16,6 +16,7 @@ import { asksPerson, waitsForPerson } from "../monitor/fix.js";
 import { attemptLine } from "../monitor/attempts.js";
 import { heldGaps } from "../monitor/gap-stories.js";
 import { faultHotfixTurns } from "../product-faults/hotfix.js";
+import { faultPersonTurns } from "../product-faults/turns.js";
 import { gapHash, gapTitle } from "../monitor/gaps.js";
 import { incidentsFile, readIncidents } from "../monitor/incidents.js";
 import { breakerNow, breakerWhy, loadGuard } from "../monitor/guard.js";
@@ -204,7 +205,7 @@ export function heldGapStories(watcher: string): TurnSource[] {
     const url = gap.url ?? `https://github.com/${gap.repo}/issues/${gap.issue}`;
     const data: NextData = {
       reason: gapTitle(incident.kind, gap.kind), stories: [{ issue: gap.issue!, url }],
-      monitor: { finding: gapHash(incident.kind, gap.kind), act: "gap" },
+      monitor: { finding: gapHash(incident.kind, gap.kind, incident.id), act: "gap" },
     };
     return { key: `monitor|gap|${incident.id}|${gap.kind}`, next: nextStep("monitor_needs_you", { title: "Monitor" }, data), since: ref.at, stamp: ref.at, dismissable: true, watcher };
   });
@@ -327,6 +328,8 @@ export function turnFor(ctx: ApiContext, now = new Date()) {
   }
 
   if (mon) sources.push(...monitorFindings(cfg.monitor.report_to, mon.id, now), ...heldGapStories(mon.id), ...faultHotfixTurns(cfg, ctx.opts?.repo ?? "", mon.id));
+  // Faults judged "for a person" stay listed also when the monitor is off: the stored verdict still waits for a person.
+  sources.push(...faultPersonTurns(cfg, mon?.id));
   // Jobs do not start although a slot is free, and no reason is known (the queue's watchdog, #913).
   const stuck = ctx.queueWatch?.notice();
   if (stuck) {

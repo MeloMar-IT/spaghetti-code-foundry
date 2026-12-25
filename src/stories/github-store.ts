@@ -3,7 +3,7 @@ import * as github from "../github.js";
 import { gh, ghInherit, ghJson } from "../github.js";
 import type { Comment, Issue, RestIssue, UpsertOptions, UpsertResult } from "../github.js";
 import { lastCiOf } from "./ci-last.js";
-import type { BranchMergeState, ChangeActivity, ChangeForFix, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, CommitStatusToSet, GhCall, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
+import type { BranchMergeState, ChangeActivity, ChangeForFix, ChangeForReview, ChangeId, ChangeRef, ChangeReview, ChangeState, CommitStatusToSet, GhCall, ReviewThread, ReviewToPost, GhRunner, MergedChange, OpenChange, PlatformRunner, ReleaseCalls, ReviewComment, StoryState, StoryStore, SyncStories, SyncStory } from "./store.js";
 
 const whole = (n: unknown, max = Number.MAX_SAFE_INTEGER): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1 && n <= max;
 
@@ -39,6 +39,15 @@ const REVIEWS = String.raw`
   (.reviews[] | select(.body != "") | "--- review by \(.author.login) (\(.state)):\n\(.body)\n"),
   (.comments[] | select(.body | (contains("claude-factory") or contains("spaghetti-code-foundry")) | not) | "--- \(.author.login):\n\(.body)\n")`;
 
+// The review threads of a pull request: one page of 100, `$endCursor` and `pageInfo` as `gh api --paginate` needs them; only the first comment of a thread.
+const THREADS_QUERY = String.raw`query($owner:String!,$name:String!,$pr:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$pr){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line originalLine comments(first:1){totalCount nodes{author{login} body pullRequestReview{databaseId}}}}}}}}`;
+const THREADS_JQ = String.raw`.data.repository.pullRequest.reviewThreads.nodes[] | {id, isResolved, isOutdated, path: (.path // ""), line: (.line // .originalLine // 0), comments: .comments.totalCount, author: (.comments.nodes[0].author.login // ""), body: (.comments.nodes[0].body // ""), reviewId: (.comments.nodes[0].pullRequestReview.databaseId // 0)}`;
+const RESOLVE_QUERY = String.raw`mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}`;
+/** The most threads that are read; the rest are left alone. */
+const MAX_THREADS = 1000;
+/** A GraphQL node id: it is an argument of gh, so only plain characters pass. */
+const THREAD_ID = /^[A-Za-z0-9_=-]{1,200}$/;
+
 /** A branch as gh takes it: it must not become an option. Empty passes (a detached HEAD sends one today). */
 function branchRef(branch: string): string {
   if (typeof branch !== "string" || branch.startsWith("-") || /\s/.test(branch)) throw new Error("not a branch");
@@ -51,6 +60,9 @@ function fieldList(s: unknown): string {
   return s;
 }
 
+/** Every issue of a repository is read in pages of this size, at most MAX_STORY_PAGES pages (20000 issues). */
+const STORY_PAGE = 100;
+const MAX_STORY_PAGES = 200;
 const listSize =(n: unknown, max = 1000): number => {
   if (!whole(n, max)) throw new Error("not a list size");
   return n;
@@ -291,6 +303,14 @@ export class GitHubStore implements StoryStore {
   async stepLogin(timeoutMs?: number): Promise<string> {
     return github.ghLogin(timeoutMs);
   }
+  /** The author's login of one comment, as the REST issue list shows it: "name[bot]" for an app. */
+  async stepCommentAuthor(commentId: number, timeoutMs?: number): Promise<string> {
+    number(commentId, "a comment id");
+    const comment = JSON.parse(await gh(["api", `repos/${this.repo}/issues/comments/${commentId}`], undefined, timeoutMs)) as { user?: { login?: unknown } } | null;
+    const login = comment?.user?.login;
+    if (typeof login !== "string" || !login) throw new Error("GitHub did not name the author of the comment");
+    return `${login}\n`;
+  }
   async stepCommentOnChange(pr: ChangeId, body: string, timeoutMs?: number): Promise<string> {
     return gh(["pr", "comment", changeRef(pr), "--repo", this.repo, "--body-file", "-"], undefined, timeoutMs, body);
   }
@@ -309,9 +329,38 @@ export class GitHubStore implements StoryStore {
     number(pr, "a pull request number");
     return gh(["pr", "view", String(pr), "--repo", this.repo, "--json", "reviews,comments", "--jq", REVIEWS], undefined, timeoutMs);
   }
-  async stepOpenStories(o: { limit: number; comments: boolean }): Promise<number> {
+  async stepOpenStories(o: { limit?: number; comments: boolean; state?: "open" | "all"; timeoutMs?: number }): Promise<number> {
+    if (o.state === "all" && o.limit === undefined) return this.allStories(o.comments, o.timeoutMs);
     const limit = listSize(o.limit);
-    return ghInherit(["issue", "list", "--repo", this.repo, "--state", "open", "--limit", String(limit), "--json", o.comments ? "number,title,body,labels,comments" : "number,title,body,labels"]);
+    // `state: "all"` (#1758) also lists the closed stories (the follow-up marker is looked up there); `state` is "open" and `timeoutMs` unset otherwise.
+    const fields = o.comments ? "number,title,body,labels,comments" : o.state === "all" ? "number,title,body,labels,state" : "number,title,body,labels";
+    return ghInherit(["issue", "list", "--repo", this.repo, "--state", o.state ?? "open", "--limit", String(limit), "--json", fields], undefined, o.timeoutMs);
+  }
+  /**
+   * Every issue (open and closed), read page by page through the REST list: no cap of 1000, so a large repository is read whole.
+   * Pull requests are left out. A page that cannot be read fails the call, and so does a list longer than MAX_STORY_PAGES pages:
+   * then nothing is printed, so a caller never takes a part for the whole.
+   */
+  private async allStories(comments: boolean, timeoutMs?: number): Promise<number> {
+    if (comments) throw new Error("the comments are not listed with --state all");
+    const out: Array<Record<string, unknown>> = [];
+    for (let page = 1; page <= MAX_STORY_PAGES; page++) {
+      const batch: unknown = JSON.parse(await gh(["api", `repos/${this.repo}/issues?state=all&per_page=${STORY_PAGE}&page=${page}`], undefined, timeoutMs));
+      if (!Array.isArray(batch)) throw new Error("GitHub did not answer with a list of issues");
+      for (const i of batch as Array<Record<string, unknown>>) {
+        if (!i || i.pull_request !== undefined) continue;
+        const user = i.user as { login?: unknown } | null | undefined;
+        out.push({
+          number: i.number, title: i.title, body: i.body ?? "", labels: Array.isArray(i.labels) ? i.labels : [],
+          state: String(i.state ?? "").toUpperCase(), url: i.html_url, author: { login: typeof user?.login === "string" ? user.login : "" },
+        });
+      }
+      if (batch.length < STORY_PAGE) {
+        process.stdout.write(`${JSON.stringify(out)}\n`);
+        return 0;
+      }
+    }
+    throw new Error(`${this.repo} has more than ${MAX_STORY_PAGES * STORY_PAGE} issues: not every issue could be listed, so nothing is listed`);
   }
   private createArgs(o: { title: string; labels: string[] }): string[] {
     return ["issue", "create", "--repo", this.repo, "--title", o.title, "--body-file", "-", ...o.labels.flatMap((l) => ["--label", l])];
@@ -520,15 +569,53 @@ export class GitHubStore implements StoryStore {
   }
   async changeReviews(pr: number, timeoutMs?: number): Promise<ChangeReview[]> {
     number(pr, "a pull request number");
-    const jq = '.[] | {body: (.body // ""), commitId: (.commit_id // ""), login: (.user.login // "")}';
+    const jq = '.[] | {id: (.id // 0), body: (.body // ""), commitId: (.commit_id // ""), login: (.user.login // "")}';
     const out = await gh(["api", "--paginate", `repos/${this.repo}/pulls/${pr}/reviews?per_page=100`, "--jq", jq], undefined, timeoutMs);
     const list: ChangeReview[] = [];
     for (const l of out.split("\n")) {
       if (l.trim() === "") continue;
-      const r = JSON.parse(l) as { body?: unknown; commitId?: unknown; login?: unknown } | null;
-      if (r && typeof r.body === "string" && typeof r.commitId === "string" && typeof r.login === "string") list.push({ body: r.body, commitId: r.commitId, login: r.login });
+      const r = JSON.parse(l) as { id?: unknown; body?: unknown; commitId?: unknown; login?: unknown } | null;
+      if (r && typeof r.body === "string" && typeof r.commitId === "string" && typeof r.login === "string") {
+        list.push({ body: r.body, commitId: r.commitId, login: r.login, ...(typeof r.id === "number" && Number.isSafeInteger(r.id) && r.id > 0 ? { id: r.id } : {}) });
+      }
     }
     return list;
+  }
+  async reviewThreads(pr: number, timeoutMs: number): Promise<ReviewThread[]> {
+    number(pr, "a pull request number");
+    const slash = this.repo.indexOf("/");
+    const owner = this.repo.slice(0, slash);
+    const name = this.repo.slice(slash + 1);
+    if (slash < 1 || name === "") throw new Error("not a repository");
+    const out = await gh(
+      ["api", "graphql", "--paginate", "-F", `pr=${pr}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `query=${THREADS_QUERY}`, "--jq", THREADS_JQ],
+      undefined,
+      timeoutMs,
+    );
+    const list: ReviewThread[] = [];
+    for (const l of out.split("\n")) {
+      if (l.trim() === "") continue;
+      if (list.length >= MAX_THREADS) break;
+      let r: Record<string, unknown> | null;
+      try {
+        r = JSON.parse(l) as Record<string, unknown> | null;
+      } catch {
+        continue;
+      }
+      if (!r || typeof r !== "object") continue;
+      const { id, isResolved, isOutdated, path, line, comments, author, body, reviewId } = r;
+      if (typeof id !== "string" || !THREAD_ID.test(id) || typeof isResolved !== "boolean" || typeof isOutdated !== "boolean") continue;
+      if (typeof path !== "string" || typeof line !== "number" || !Number.isSafeInteger(line) || line < 0) continue;
+      if (typeof comments !== "number" || !Number.isSafeInteger(comments) || comments < 0) continue;
+      if (typeof author !== "string" || typeof body !== "string" || typeof reviewId !== "number" || !Number.isSafeInteger(reviewId) || reviewId < 0) continue;
+      list.push({ id, isResolved, isOutdated, path, line, comments, author, body, reviewId });
+    }
+    return list;
+  }
+  async resolveReviewThread(threadId: string, timeoutMs: number): Promise<void> {
+    if (typeof threadId !== "string" || !THREAD_ID.test(threadId)) throw new Error("not a review thread id");
+    const out = await gh(["api", "graphql", "-f", `id=${threadId}`, "-f", `query=${RESOLVE_QUERY}`, "--jq", ".data.resolveReviewThread.thread.isResolved"], undefined, timeoutMs);
+    if (out.trim() !== "true") throw new Error("GitHub did not resolve the review thread");
   }
   async postReview(pr: number, review: ReviewToPost, timeoutMs?: number): Promise<{ id: number; url: string }> {
     number(pr, "a pull request number");

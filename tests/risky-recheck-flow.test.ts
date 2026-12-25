@@ -48,7 +48,7 @@ const exec = (steps: Step[], dir: string) => {
   const flow = { ...real, steps, workspace: "inplace" } as Flow;
   return runFlow(flow, {
     task: "t", repo: dir, runsDir: join(tmp, "runs"), claudeBin,
-    vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "local:x", issue: "6", test_slots: "0" },
+    vars: { develop_branch: "develop", main_branch: "main", feature_prefix: "feature/", github_repo: "local:x-00000000", issue: "6", test_slots: "0" },
   });
 };
 type Summary = Awaited<ReturnType<typeof exec>>;

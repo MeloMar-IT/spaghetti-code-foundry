@@ -176,7 +176,8 @@ describe("removed and skipped tests", () => {
 
   it("uses the patterns of the guard step of issue-gitflow", () => {
     const flow = parseYaml(readFileSync("flows/issue-gitflow.yaml", "utf8")) as { steps: { id: string; run?: string }[] };
-    const run = flow.steps.find((s) => s.id === "guard")?.run ?? "";
+    expect(flow.steps.find((s) => s.id === "guard")?.run).toContain("change-guard.sh");
+    const run = readFileSync("tools/change-guard.sh", "utf8").replaceAll("''", "");
     expect(run).toContain(`grep -E '${SKIP_PATTERN.source}'`);
     expect(run).toContain(`pat='${TEST_PATTERN.source}'`);
   });

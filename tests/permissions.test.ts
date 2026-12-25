@@ -4,7 +4,13 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+// The redaction boundary is faked for one placeholder that stands for a secret-like reason (#1721); every other text goes to the real function.
+vi.mock("../src/fast-scan.js", async (importOriginal) => {
+  const m = await importOriginal<typeof import("../src/fast-scan.js")>();
+  return { ...m, hideTokens: (s: string) => (s.includes("FAKE-SECRET-PLACEHOLDER") ? "[redacted]" : m.hideTokens(s)) };
+});
 import { parse, stringify } from "yaml";
 import { userCommand } from "../src/auth/cli.js";
 import { auditPath } from "../src/auth/audit.js";
@@ -199,6 +205,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET outcomes": { path: "outcomes", user: 200, admin: 200 },
   "GET reliability": no("reliability", 200),
   "GET reliability/week": no("reliability/week", 200),
+  "GET reliability/rounds": no("reliability/rounds", 200),
   "POST reliability/override": no("reliability/override", 400, {}),
   "GET test-times": { path: "test-times", user: 200, admin: 200 },
   "GET autonomy": { path: "autonomy", user: 403, admin: 200 },
@@ -225,6 +232,9 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/evidence": { path: "runs/nope/evidence", user: 404, admin: 404 },
   "GET runs/:id/context": { path: "runs/nope/context", user: 404, admin: 404 },
   "GET runs/:id/test-times": { path: "runs/nope/test-times", user: 404, admin: 404 },
+  "GET runs/:id/security-gate": { path: "runs/nope/security-gate", user: 404, admin: 404 },
+  "GET runs/:id/security-report": { path: "runs/nope/security-report", user: 404, admin: 404 },
+  "POST runs/:id/security-gate/accept": { path: "runs/nope/security-gate/accept", body: {}, user: 404, admin: 404 },
   "GET runs/:id/environments": { path: "runs/nope/environments", user: 404, admin: 404 },
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
@@ -440,6 +450,8 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/repos/:id/ready": no(`admin/repos/${UNKNOWN}/ready`, 404, {}),
   "GET admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404),
   "PUT admin/repos/:id/budget": no(`admin/repos/${UNKNOWN}/budget`, 404, { dailyBudgetUsd: 5 }),
+  "GET admin/repos/:id/standing-decisions": no(`admin/repos/${UNKNOWN}/standing-decisions`, 404),
+  "PUT admin/repos/:id/standing-decisions": no(`admin/repos/${UNKNOWN}/standing-decisions`, 404, { rules: [] }),
   "PUT admin/repos/:id/workspace": no(`admin/repos/${UNKNOWN}/workspace`, 404, { workspace: null }),
   "POST admin/repos/:id/transfer": no(`admin/repos/${UNKNOWN}/transfer`, 400, {}),
   "GET admin/repos/:id/watchers": no(`admin/repos/${UNKNOWN}/watchers`, 404),
@@ -745,6 +757,9 @@ describe("own runs", () => {
     "GET runs/:id/evidence": 200,
     "GET runs/:id/context": 200,
     "GET runs/:id/test-times": 200,
+    "GET runs/:id/security-gate": 200,
+    "GET runs/:id/security-report": 200,
+    "POST runs/:id/security-gate/accept": 400,
     "GET runs/:id/environments": 200,
   };
   const own = RULES.filter((r) => r.user === "own");
@@ -1763,6 +1778,135 @@ describe("roles and grants over HTTP (#1702)", () => {
     expect((await grant([])).status).toBe(200);
     expect((await call(ann, "DELETE", `/api/repos/${id}`)).status).toBe(200);
     expect((await call(admin, "DELETE", "/api/roles/keeper")).status).toBe(200);
+  });
+});
+
+describe("accepting a security finding (#1721)", () => {
+  const FP = "a".repeat(64);
+  const FP2 = "c".repeat(64);
+  const FP3 = "e".repeat(64);
+  const HEAD = "b".repeat(40);
+  const finding = (fingerprint: string) => ({ fingerprint, tool: "t", rule: "r1", file: "a.ts", line: 3, level: "error", message: "bad" });
+  // a secret-like reason: the redaction boundary is faked for this placeholder (see the mock at the top of the file)
+  const tokenLike = "FAKE-SECRET-PLACEHOLDER";
+  const DENIED = "your role does not allow this here";
+  let id: string;
+  const gateDir = () => join(runsDir, id, "merge-gate");
+  const acceptedPath = () => join(runsDir, id, "logs", "security-accepted.json");
+  const writeBlocking = (fingerprints: string[]) =>
+    writeFileSync(join(gateDir(), "blocking.json"), JSON.stringify({ version: 1, base: "d".repeat(40), head: HEAD, level: "error", findings: fingerprints.map(finding), more: 0 }));
+  const accept = (who: TestSession, body: unknown) => call(who, "POST", `/api/runs/${id}/security-gate/accept`, body);
+  const good = (fingerprint: string) => ({ fingerprint, commit: HEAD, reason: "a false positive: the input is checked" });
+  const view = async (who: TestSession) => (await call(who, "GET", `/api/runs/${id}/security-gate`)).json() as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const stored = () => (JSON.parse(readFileSync(acceptedPath(), "utf8")) as { accepted: Record<string, string>[] }).accepted;
+
+  beforeAll(async () => {
+    id = await waitingRun(ann);
+    mkdirSync(gateDir(), { recursive: true });
+    writeBlocking([FP, FP2]);
+  });
+  afterAll(async () => {
+    await ctx.scheduler.idle();
+  });
+
+  it("shows the blocking findings, and that the owner may accept", async () => {
+    const v = await view(ann);
+    expect(v).toMatchObject({ state: "blocked", canAccept: true, openCount: 2, head: HEAD, busy: false });
+    expect(v.findings).toHaveLength(2);
+    expect(JSON.stringify(v)).not.toContain("snippet");
+  });
+
+  it("refuses a bad body with 400 and stores nothing", async () => {
+    const bad: unknown[] = [
+      { fingerprint: FP, commit: HEAD },
+      { ...good(FP), reason: "   " },
+      { ...good(FP), reason: "x".repeat(501) },
+      { ...good(FP), reason: "line one\nline two" },
+      { ...good(FP), reason: tokenLike },
+      { ...good(FP), fingerprint: "nope" },
+      { ...good(FP), commit: "nope" },
+    ];
+    for (const body of bad) expect((await accept(ann, body)).status, JSON.stringify(body)).toBe(400);
+    expect(existsSync(acceptedPath())).toBe(false);
+  });
+
+  it("refuses a commit that is not the gate's head and a finding that is not listed, with 409", async () => {
+    expect((await accept(ann, { ...good(FP), commit: "f".repeat(40) })).status).toBe(409);
+    expect((await accept(ann, good("9".repeat(64)))).status).toBe(409);
+    expect(existsSync(acceptedPath())).toBe(false);
+  });
+
+  it("stores who, when and why, writes an audit line, and shows it to the owner and to an admin", async () => {
+    const r = await accept(ann, good(FP));
+    expect(r.status).toBe(200);
+    expect(stored()).toEqual([{ fingerprint: FP, commit: HEAD, by: ann.user.id, at: expect.any(String), reason: "a false positive: the input is checked" }]);
+    // the record the evidence names, written with the acceptance and in logs/ (agent steps cannot write there)
+    const records = readdirSync(join(runsDir, id, "logs")).filter((n) => /^acceptance-[0-9a-f]{16}\.json$/.test(n));
+    expect(records).toHaveLength(1);
+    expect(readFileSync(join(runsDir, id, "logs", records[0]!), "utf8")).toContain("a false positive: the input is checked");
+    const audit = readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { action: string; target?: string; detail?: string });
+    expect(audit.filter((l) => l.action === "security-accept")).toEqual([expect.objectContaining({ target: id, detail: FP.slice(0, 16) })]);
+    const mine = await view(ann);
+    expect(mine.openCount).toBe(1);
+    expect(mine.findings[0].accepted).toMatchObject({ byYou: true, commit: HEAD });
+    expect(mine.findings[0].accepted).not.toHaveProperty("by");
+    expect((await view(admin)).findings[0].accepted.by).toBe(ann.user.id);
+  });
+
+  it("refuses the same finding twice, and another person's run", async () => {
+    expect((await accept(ann, good(FP))).status).toBe(409);
+    expect((await call(bob, "POST", `/api/runs/${id}/security-gate/accept`, good(FP2))).status).toBe(404);
+  });
+
+  it("answers 409 while another holder has the run's state lock, and 200 when it is released", async () => {
+    const lock = join(runsDir, id, ".state.lock");
+    mkdirSync(lock);
+    // a live process that is not this one holds it, like a resume of another process
+    writeFileSync(join(lock, "pid"), String(process.ppid));
+    try {
+      expect((await accept(ann, good(FP2))).status).toBe(409);
+      expect(stored()).toHaveLength(1);
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+    expect((await accept(ann, good(FP2))).status).toBe(200);
+    expect(stored()).toHaveLength(2);
+  });
+
+  it("never writes over an acceptance file it cannot read", async () => {
+    writeBlocking([FP3]);
+    writeFileSync(acceptedPath(), "{ broken");
+    const r = await accept(ann, good(FP3));
+    expect(r.status).toBe(500);
+    expect(readFileSync(acceptedPath(), "utf8")).toBe("{ broken");
+    expect((await view(ann)).acceptedUnreadable).toBe(true);
+    rmSync(acceptedPath());
+  });
+
+  it("gives 403 and canAccept false to a role without the right, and 200 to a role with it", async () => {
+    const grant = (grants: unknown) => call(admin, "PUT", `/api/users/${ann.user.email}/grants`, { grants });
+    expect((await call(admin, "POST", "/api/roles", { name: "no-gate", permissions: ["see-work", "start-work", "approve"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "guard", permissions: ["see-work", "accept-security-findings"] })).status).toBe(201);
+    try {
+      expect((await grant([{ role: "no-gate", workspace: "default" }])).status).toBe(200);
+      const denied = await accept(ann, good(FP3));
+      expect([denied.status, denied.error()]).toEqual([403, DENIED]);
+      expect(existsSync(acceptedPath())).toBe(false);
+      expect((await view(ann)).canAccept).toBe(false);
+      expect((await grant([{ role: "guard", workspace: "default" }])).status).toBe(200);
+      expect((await view(ann)).canAccept).toBe(true);
+      expect((await accept(ann, good(FP3))).status).toBe(200);
+    } finally {
+      await grant([]);
+      await call(admin, "DELETE", "/api/roles/no-gate");
+      await call(admin, "DELETE", "/api/roles/guard");
+    }
+  });
+
+  it("shows no findings and accepts none when the gate wrote no list", async () => {
+    rmSync(join(gateDir(), "blocking.json"));
+    expect((await view(ann)).state).toBe("none");
+    expect((await accept(ann, good(FP3))).status).toBe(409);
   });
 });
 

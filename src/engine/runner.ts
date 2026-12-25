@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { endedWithoutResult } from "../errors.js";
 import { agentFailureRetries, noRetryLeft, noRetryLeftLine, ownTestRunNotStarted, pause, shellFailureRetries, shellRetryLine, stepRetryAction } from "./transient-retry.js";
 import { stepAfterPaths } from "./step-facts.js";
@@ -9,6 +9,7 @@ import { clearRiskyAttempt, hasRiskyEnd, recoverRiskyStep, removeRiskyReport } f
 import { gitflowRefusal, upgradeGitflowSteps } from "./gitflow-upgrade.js";
 import { listAllRepos } from "../auth/repos.js";
 import { decideTechnicalFor, skillLibraryFor, type RepoSettings } from "../auth/repo-settings.js";
+import { standingDecisionsEnv } from "../repos/standing-decisions.js";
 import { defaultOwner, isRefinementRun } from "../auth/run-owner.js";
 import { nextStepEnv } from "../next-step.js";
 import { loadConfig, loadRepoVars, type Config } from "../config.js";
@@ -712,6 +713,8 @@ async function drive(
       ...(validWorkspaceId(summary.workspace) && summary.workspace !== DEFAULT_WORKSPACE ? { FACTORY_LOCK_DIR: lockRoot(summary.workspace), SCF_LOCK_DIR: lockRoot(summary.workspace) } : {}),
       FACTORY_BASE_SHA: summary.baseSha ?? "",
       FACTORY_DECIDE_TECHNICAL: decideTechnicalEnv(summary.vars.github_repo),
+      // The style rules the owner accepts for a while (#1758), read at every start and resume; "" when none or unreadable.
+      FACTORY_STANDING_DECISIONS: standingDecisionsEnv(summary.vars.github_repo),
       ...localRepoEnv(summary.vars.github_repo),
       ...githubReleaseTagEnv(summary.vars.github_repo, summary.owner),
       // the team's and the repository's review rules for pr-review (#1733); FACTORY_REVIEW_RULES_ERROR when one cannot be read
@@ -1411,7 +1414,7 @@ async function loop(engine: Engine, scope: Scope, startAt: string | null, runsDi
       const prov = await releaseProvenanceAfterStep({
         flow: summary.flow, flowDef: summary.flowDef, stepId: step.id, ok: res.ok, runDir: summary.runDir, runId: summary.runId, startedAt: summary.startedAt,
         vars: scope.ctx.vars, ...(engine.container ? { container: containerReleaseTransport(engine.container) } : {}), delivery: engine.deliverySettings?.() ?? config.delivery,
-        dataDir: process.env.FACTORY_HOME ?? factoryHome(), signal: engine.signal, lost: engine.lost,
+        dataDir: process.env.FACTORY_HOME ?? factoryHome(), runsDir: engine.runsDir ?? dirname(summary.runDir), signal: engine.signal, lost: engine.lost,
       });
       if (prov.line) engine.log(prov.line);
       if (prov.failure) res = { ...res, ok: false, error: prov.failure, output: `${res.output}\n${prov.failure}` };
