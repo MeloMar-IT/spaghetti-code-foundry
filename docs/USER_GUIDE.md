@@ -1460,7 +1460,7 @@ The rules are in the permission table of section 7 (`/api/campaigns`).
 
 ### Faults in your product
 
-A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7 and 8 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1638).
+A product can tell the Foundry about a fault in the running product, so the fault is recorded without a person typing it. The Foundry can also call the product's health addresses itself (#1800). The Foundry then looks at each new fault once with a read-only agent, keeps the result on the fault, and makes one bug story for a fault the agent judges a bug. The faults of a repository are listed on the page `#/product-faults?repo=owner/name`, and each fault has its own page. It is parts 1, 2, 5, 6, 7, 8 and 9 of the self-repair work (#1799, #1800, #1803, #1804, #1805, #1806, #1807, #1638).
 
 - **Set it up:** in `config.yaml`, under the repository (`owner/name`, lower case), name the webhook. `secret` is the name of a stored token credential. The value never goes into the config file, an answer or a log. `owner` is optional: the e-mail of the account that holds the credential; by default it is the first admin.
 
@@ -1486,6 +1486,8 @@ A product can tell the Foundry about a fault in the running product, so the faul
   - Each step is in the audit log: `fault-urgent`, `hotfix-approve` and `hotfix-decline`, with the fault id as the target. The decision is saved only after its audit line is written, and a refused decision writes no line.
   - The mark and the decision are kept in `product-faults.stories.json`, beside the fault record.
 - **Check after the release (#1806):** when the fix's tag is released, the fault goes to `verifying` for a quiet window of 24 hours (`verify_hours` under `product_signals.repositories.<owner/name>` in `config.yaml`, 1 to 720). If no new alert and no failed health check comes in that window, the Foundry adds one comment that names the tag and the window, and closes the story. A new alert or failed health check after the release reopens the fault and its story, with one comment that has no alert text. A health check is sent to the same signed route as an alert, with the body `{"kind":"health","ok":false}`; `ok: true` is not stored. A bug story is no longer closed by the merge into `develop`; it is closed by this check, so it stays open until the fix is released. A check that cannot write its comment or close the story is tried again at the next check, and no comment is repeated.
+- **Serious faults and their incident (#1807):** a fault is serious when it is marked urgent or came back after its fix was released. Each time it happens it is recorded as a `product-fault` incident (see [Incidents the Foundry records](#incidents-the-foundry-records), the kinds table), and the incident ends when the check after the release says `gone`. Ten minutes later the Foundry writes its postmortem ([Postmortems of incidents](#postmortems-of-incidents)) with the cause, the fix and the check.
+- **Postmortem and follow-up stories (#1807):** the postmortem is filed as an issue in the fault's own repository, never in `monitor.report_to`. Only a private repository gets the first frame of the stack; a public one gets the issue without that line. An existing issue is taken up only when the sign-in account of the repository wrote it. Two follow-up stories are then made, "Add a test for the cause" and "Report this fault sooner", once each for each fault. While the story guard says no (quiet time, circuit breaker is open), the postmortem and its stories wait. Without an eligible sign-in for the repository, the step stays pending and is tried again at the next check.
 - **Public repositories:** a repository that is public, or whose visibility GitHub does not answer for, gets a story with only a cleaned summary: no alert text and no first frame. The full text stays in the Foundry and the story links to `#/product-faults/<id>`, when `server.public_url` is set. A private repository gets the cleaned text of the alert too (the last 60 lines, at most 4,000 characters).
 - **Where it is kept:** `product-faults.json` in the data folder, at most 500 faults. A new fault after that answers 507 and is not kept; known faults are still counted. A file that cannot be read is kept as a `.broken` copy and the faults in it that can be read are still listed, marked as partial.
 - **What is stored:** the alert text is stored as data only, redacted and cut to 8,000 characters. It is never run as a command and never written to the log unredacted.
@@ -4836,7 +4838,7 @@ or is wrong with its bug stories, and lists the findings and the mutes (see
 The monitor also notices serious faults in the Foundry and writes each one down as an **incident**, so
 none is forgotten. Each check reads the sources again. An incident is recorded once, when its
 condition holds, and a later check that sees the same fault again does not add a second record. Two
-separate faults of the same kind make two records. The seven kinds:
+separate faults of the same kind make two records. The eight kinds:
 
 | Kind | Recorded when | Ends when |
 |---|---|---|
@@ -4847,6 +4849,7 @@ separate faults of the same kind make two records. The seven kinds:
 | `watchdog-restart` | the watchdog restarts the server | at once: the record has its end time from the start |
 | `budget` | a repository's reliability target has used its error budget (see "The error budget changes what is built first") | the budget is back |
 | `restore-drill` | the weekly restore drill of the backups fails (see [Scheduled backups and the restore drill](#scheduled-backups-and-the-restore-drill)) | a later drill passes |
+| `product-fault` | a product fault is marked urgent, or came back after its fix was released (see [Faults in your product](#faults-in-your-product)) | the check after the release says the fault is gone |
 
 The `branch-red` finding comes half an hour before the `red-branch` incident. A `branch-red` finding
 is kept, and its fix is not counted as working, while its source cannot be read, or the GitHub CI
@@ -4894,7 +4897,9 @@ To list them, on the command line:
 #### Postmortems of incidents
 
 Each incident gets a short, blameless write-up. The monitor's check writes it once the incident is
-an hour old, or ten minutes after the incident ended if that comes first. The file is
+an hour old, or ten minutes after the incident ended if that comes first. A product fault (see
+[Faults in your product](#faults-in-your-product)) is the exception: it is written up only ten minutes
+after it ended, so the postmortem can tell the cause, the fix and the check. The file is
 `docs/postmortems/<date>-<kind>-<id>.md` in the data folder, where `<date>` is the day the incident
 started (UTC), `<kind>` its kind from the table above, and `<id>` its ID. Each file has four parts:
 
@@ -4926,10 +4931,13 @@ Each postmortem is turned into fixes without your asking. Once the postmortem is
 monitor proposes one story for each gap the incident shows. A gap is one of three kinds: a missing
 **detector**, a missing **test of the real chain**, or a missing **retry**. Which of the three an
 incident shows comes from a fixed list per kind of incident, not from an agent. The story text is fixed
-too and holds no value of the record.
+too and holds no value of the record. A product fault has two gaps of its own instead: a missing
+**test for the cause** ("Add a test for the cause") and a fault that was seen **too late** ("Report this
+fault sooner"). Its stories are filed in the fault's own repository, once for each fault, and get no epic line.
 
 - **Already covered:** before a story is made, the open stories with the label `postmortem-gap` are
-  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap). An
+  searched for the hidden marker of that gap (one marker for each kind of incident and kind of gap; a
+  product fault's marker also holds its incident ID). An
   open story that has it covers the gap: it is linked and no new story is made. Only stories the Foundry
   made carry the marker; a story you wrote by hand is not recognised.
 - **New story:** it is filed in the same repository as the postmortem, with the labels `enhancement` and
@@ -6190,6 +6198,21 @@ flowchart LR
     the gate blocks, `develop` stays without the fix, and the run says so. The SonarQube delivery of
     `release-daily` has the same gate with the same two settings. The gate reads the scanners' output
     only; it runs no agent and gives the scanners no repository sign-in.
+  - **Accepting a blocking finding (#1721).** A finding that blocks the gate can be accepted, so a story
+    is not stuck for good. The **Security gate** section at the top of a run's Details → Evidence lists
+    the findings the gate blocks now (fingerprint, tool, rule, file, line, level and message; never
+    code). A user with the `accept-security-findings` permission (in the built-in `user` role too) sees
+    a reason box and an **Accept** button; everyone else sees the list only. The reason is 1–500
+    characters on one line, with no secret. An acceptance is tied to the finding's fingerprint and to
+    the commit the gate judged: a new commit that still has the finding keeps the acceptance only while
+    the fingerprint is unchanged. A changed fingerprint shows the finding as open again. The
+    acceptance is kept with the run (who, when, why, the commit) in `logs/security-accepted.json`, and
+    its evidence is added to the run's evidence at the next shell step. Resume the run to run the gate
+    again. A scanner that fails or gives an unusable result can never be accepted. The list shows at
+    most 100 findings at a time (**Show all** for the rest); the gate lists at most 5,000. Each accept
+    writes an audit line (`security-accept`). Service accounts cannot accept. On the command line:
+    `scf runs security-gate <id>` lists the findings, and `scf runs accept-finding <id> <fingerprint>
+    "<reason>" --commit <commit>` accepts one (it asks "yes" first; `--yes` skips that).
 - **Stories tested together before the merge (`merge_batch_size`, #1001).** When more than one story
   waits for its turn to merge into `develop`, the story that has the turn merges the others on top of
   its own merge, one after the other, and runs the full tests once on the result. `develop` gets
@@ -8306,6 +8329,8 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/runs/:id/diff` | yes | own runs | diff | the changes of a run |
 | `GET /api/runs/:id/evidence` | yes | own runs | summary | the evidence of a run: its manifest, whether it still verifies, and the hashes of the files it names (never their content; a user: without models, policy rules, pack hashes and account ids; `policyDecisions` holds the grouped policy decisions of the run); `state` is `not_available` for a run without a manifest |
 | `GET /api/runs/:id/context` | yes | own runs | summary | the context sources of a run and the ones left out, each with a status and a next action (never source text; a user: no address, id or owners for any entry, and only kind, classification, selection and freshness for confidential and restricted sources); `state` is `absent` for a run without a bundle |
+| `GET /api/runs/:id/security-gate` | yes | own runs | log | the findings the security gate of the run blocks now (`findings`: fingerprint, tool, rule, file, line, level, message; never code), which of them are accepted (`accepted`: when, the reason, the commit, `byYou`; an admin also `by`), `openCount`, `more` (findings beyond the 5,000 the gate lists), `canAccept` and `state`: `none`, `blocked` or `unreadable` |
+| `POST /api/runs/:id/security-gate/accept` | yes | own runs | secret | accept one finding that blocks the security gate (`fingerprint`, `commit`: the head the gate judged, `reason`: 1–500 characters, one line, no secret); the acceptance is kept with the run (who, when, why) and counts only while the finding's fingerprint is unchanged; resume the run to run the gate again; 400 for a bad body, 409 when the run is running, queued, held or archived, the gate judged another commit, the finding is not listed or already accepted, or the run's state is being written; writes an audit line; never for a service account |
 | `GET /api/runs/:id/test-times` | yes | own runs | summary | the slowest test files (at most 10) of the run's last test step, from test-times.json, with the suite total and, when the files were sized, `sizes`: files, tests and time per size (small, medium, large); badly formed entries are left out and counted in `dropped`; `state` is `absent` for a run without the file |
 | `GET /api/runs/:id/environments` | yes | own runs | summary | whether the run's change is in each environment of its repository: the run's commit (the newest `COMMIT:` of push_develop or `MAIN:` of hotfix_done) and per environment `deployed` true, false or null with a fixed reason; the deployed commit is read as for `GET /api/repos/:id/environments` with the run owner's record, and the check is made in the local copy of that record's credential; an empty list when the run's owner has no record of the repository |
 | `GET /api/runs/:id/transcript/:n` | yes | no | log | the transcript of a step |
@@ -8542,11 +8567,12 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 | `GET /api/help/export` | yes | yes | inbox | all your Ask Foundry conversations with their messages, as one JSON document to keep (also the archived ones; not the deleted ones); only your own, for an admin too; writes an audit line without any text of a conversation |
 | `GET /api/help/usage` | yes | no | admin | Ask Foundry for administrators: whether it is on, the provider and model that answer (or why none can), the limits, the rollout stage (off, paused, administrators, pilot, everyone), what runs and waits now, turns, failures, cost and tokens per account and day, and the quality numbers (daily counts of answers, failures, limits, sources, votes and latency buckets, with no account); no question and no answer |
 
-**Named permissions, custom roles and grants (#1702).** Every call in the table is also checked against a named permission. The eleven permissions are:
+**Named permissions, custom roles and grants (#1702).** Every call in the table is also checked against a named permission. The twelve permissions are:
 
 - `see-work`: read runs, the queue, the feed, search, repositories and refinement sessions
 - `start-work`: start, cancel, resume and archive runs; make changes and refinement sessions
 - `approve`: answer, approve or reject a run, and act on a card in Your turn
+- `accept-security-findings`: accept, with a reason, a finding that blocks the security gate of a run
 - `release`: start a release build of a repository
 - `see-costs`: read the cost of work: server totals, statistics and the spending limit of an issue
 - `manage-watchers`: change and run the watchers of repositories
@@ -8556,7 +8582,7 @@ Change a role with `scf user role <e-mail> admin|user`, or create an admin with
 - `manage-accounts`: manage accounts, service accounts, roles, grants and the audit log
 - `manage-install`: change the settings, flows, plugins and everything else of the install
 
-The built-in role `admin` holds all eleven. The built-in role `user` holds `see-work`, `start-work`, `approve`, `release`, `manage-repos`, `ask-foundry` and `own-account`. Both built-in roles cannot be deleted. An install with no custom roles and no grants works exactly as before; `users.json` needs no migration.
+The built-in role `admin` holds all twelve. The built-in role `user` holds `see-work`, `start-work`, `approve`, `accept-security-findings`, `release`, `manage-repos`, `ask-foundry` and `own-account`. Both built-in roles cannot be deleted. An install with no custom roles and no grants works exactly as before; `users.json` needs no migration.
 
 **Custom roles.** An admin makes a role from any list of permissions, changes its permissions and deletes it: `scf roles add <name> --permissions see-work,approve`, `scf roles set <name> --permissions …`, `scf roles remove <name>`, or the routes `POST /api/roles`, `PUT /api/roles/:name` and `DELETE /api/roles/:name`. A role that is still granted to an account cannot be deleted; take the grants away first. The web interface has no screen for roles yet.
 

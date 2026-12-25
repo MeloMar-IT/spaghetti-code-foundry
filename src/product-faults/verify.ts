@@ -212,7 +212,8 @@ function plan(now: Date, d: VerifyDeps, hours: ReadonlyMap<string, number>, file
         const rel = releaseFor(story.issue, story.at, releases(f.repo));
         // A newer release supersedes the check of an older one at any state, also a pending outcome that never finished (it is then never sent).
         if (rel && (!check || (check.sha !== rel.sha && Date.parse(rel.rec.madeAt) > Date.parse(check.madeAt)))) {
-          check = { issue: story.issue, tag: rel.rec.name, sha: rel.sha, madeAt: rel.rec.madeAt, until: new Date(Date.parse(rel.rec.madeAt) + window * HOUR_MS).toISOString(), hours: window, state: "verifying" };
+          const cameBack = check?.state === "back" ? check.decidedAt : check?.cameBack;
+          check = { ...(cameBack ? { cameBack } : {}), issue: story.issue, tag: rel.rec.name, sha: rel.sha, madeAt: rel.rec.madeAt, until: new Date(Date.parse(rel.rec.madeAt) + window * HOUR_MS).toISOString(), hours: window, state: "verifying" };
           data.checks.set(f.id, check);
           out.started++;
           changed = true;
@@ -243,7 +244,7 @@ function decide(f: ProductFault, health: FaultHealth | undefined, snaps: readonl
   const v = verifyDecision({ check, fault: f, health, snaps, now: now.getTime() });
   const settle = (state: FaultCheck["state"], extra: Partial<FaultCheck>): { check: FaultCheck; decided: boolean } => {
     const { done: _d, problem: _p, claim: _c, by: _b, ...rest } = check;
-    const next: FaultCheck = { ...rest, ...extra, state, decidedAt: now.toISOString() };
+    const next: FaultCheck = { ...rest, ...extra, state, decidedAt: now.toISOString(), ...(state === "back" ? { cameBack: now.toISOString() } : {}) };
     next.fp = fingerprint(f, health, next);
     return { check: next, decided: true };
   };

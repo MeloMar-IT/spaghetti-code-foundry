@@ -29,6 +29,8 @@ export function postmortemFileName(i: Pick<Incident, "id" | "kind" | "start">): 
 export function postmortemDue(i: Incident, now: Date): boolean {
   if (i.postmortem) return false;
   const t = now.getTime();
+  // A product fault is written up only after its end (the check after the release), so the postmortem can tell the cause, the fix and the check.
+  if (i.kind === "product-fault") return !!i.end && t - Date.parse(i.end) >= SETTLE_MS;
   return t - Date.parse(i.start) >= WRITE_UP_AFTER_MS || (!!i.end && t - Date.parse(i.end) >= SETTLE_MS);
 }
 
@@ -42,7 +44,25 @@ export interface PostmortemFacts {
   runs: { at: string; id?: string; step?: string; error?: string }[];
   findings: { at: string; detector?: string; summary?: string }[];
   repairs: { at: string; what?: string; done: boolean }[];
+  /** A product fault (#1807). `null` for frame or cause: the fault has none, so no line is written. `undefined`: left out. */
+  fault?: {
+    id?: string; title?: string; frame?: string | null; cause?: string | null; tag?: string; count: number; story?: number;
+    events: { at: string; what: "last" | "urgent" | "story" | "release" | "gone" | "back" }[];
+  };
 }
+
+/** The facts of one product fault as the product-fault store gives them (already guarded). Cut at the end of the incident by the reader. */
+export interface ProductFaultFacts {
+  id: string; title: string; frame?: string; cause?: string; count: number; firstSeen: string; lastSeen: string;
+  story?: { issue: number; at: string };
+  urgentAt?: string;
+  release?: { tag: string; at: string };
+  check?: { state: "gone" | "back"; at?: string };
+}
+
+/** The line of the first frame: it is the only line a public repository's issue leaves out. */
+export const FRAME_LINE = "- First frame: ";
+export const withoutFrame = (text: string): string => text.split("\n").filter((l) => !l.startsWith(FRAME_LINE)).join("\n");
 
 interface Kind {
   title: string;
@@ -96,6 +116,13 @@ const KINDS: Record<IncidentKind, Kind> = {
     ended: "A later restore drill passed.",
     seen: "The restore drill failed.",
   },
+  "product-fault": {
+    title: "A serious product fault",
+    impact: "The product reported a fault that was urgent, or that came back after its fix was released, so users met it.",
+    late: "The fault was seen only once the product reported it in use: no test or check before the release caught it. The follow-up stories are for that.",
+    ended: "The fix was released, and the fault stayed away for the quiet window after the release.",
+    seen: "The product reported the fault.",
+  },
   "watchdog-restart": {
     title: "The watchdog restarted the server",
     impact: "The server stalled and was restarted. Work that was running could be interrupted.",
@@ -121,6 +148,19 @@ export function timelineOf(i: Incident, f: PostmortemFacts): string[] {
   for (const at of i.evidence.times ?? []) if (!covered.has(Date.parse(at))) events.push({ at, text: KINDS[i.kind].seen });
   for (const x of f.findings) events.push({ at: x.at, text: `The monitor first saw a finding of ${value(x.detector)}: ${value(x.summary)}` });
   for (const r of f.repairs) events.push({ at: r.at, text: `Automatic repair (${r.done ? "done" : "failed"}): ${value(r.what)}` });
+  const fault = f.fault;
+  if (fault) {
+    const texts: Record<"last" | "urgent" | "release" | "gone" | "back", string> = {
+      last: "The product reported the fault for the last time.",
+      urgent: "The fault was marked urgent.",
+      release: `The fix was released in ${value(fault.tag)}.`,
+      gone: "The check after the release found the fault gone.",
+      back: "The fault came back after the release of its fix.",
+    };
+    for (const e of fault.events) {
+      events.push({ at: e.at, text: e.what === "story" ? `The bug story #${Math.trunc(fault.story ?? 0)} was made.` : texts[e.what] });
+    }
+  }
   if (i.end) events.push({ at: i.end, text: "The incident ended." });
   const lines = events
     .filter((e) => !Number.isNaN(Date.parse(e.at)))
@@ -129,6 +169,17 @@ export function timelineOf(i: Incident, f: PostmortemFacts): string[] {
   if (lines.length <= MAX_TIMELINE) return lines;
   const half = MAX_TIMELINE / 2;
   return [...lines.slice(0, half), `- (${lines.length - MAX_TIMELINE} entries left out)`, ...lines.slice(-half)];
+}
+
+function faultLines(f: NonNullable<PostmortemFacts["fault"]>): string[] {
+  return [
+    `- Fault: ${value(f.id)}`,
+    `- Title: ${value(f.title)}`,
+    ...(f.cause === null ? [] : [`- Cause found by the investigation: ${value(f.cause)}`]),
+    ...(f.frame === null ? [] : [`${FRAME_LINE}${value(f.frame)}`]),
+    ...(f.story !== undefined ? [`- Bug story: #${Math.trunc(f.story)}`] : []),
+    `- Seen ${Math.trunc(f.count)} times.`,
+  ];
 }
 
 /** The whole document. Undefined when the record gives no safe file name. */
@@ -160,6 +211,7 @@ export function buildPostmortem(i: Incident, f: PostmortemFacts): { fileName: st
     ...(i.evidence.workflow !== undefined ? [`- Workflow: ${value(f.workflow)}`] : []),
     ...(i.evidence.commit !== undefined ? [`- Commit: ${value(f.commit)}`] : []),
     ...(f.steps.length ? [`- Failed steps: ${f.steps.map(value).join(", ")}`] : []),
+    ...(f.fault ? faultLines(f.fault) : []),
     "",
     "## Why it was not found sooner",
     "",
