@@ -2501,6 +2501,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     run: |-
       node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
@@ -2538,6 +2539,7 @@ steps:
       branch=$(git branch --show-current); sha=$(git rev-parse HEAD)
       verdict() { printf '%s\n' "$1" | sed -n 's/^VERDICT: *//p' | tail -1; }
       rv="${FACTORY_AGENT_OF_REVIEW_1:-the reviewer}"; [ -n "$FACTORY_AGENT_OF_REVIEW_2" ] && [ "$FACTORY_AGENT_OF_REVIEW_2" != "$rv" ] && rv="$rv and $FACTORY_AGENT_OF_REVIEW_2"
+      FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }
       { echo "$FACTORY_FIRST_SHIPS"; echo
         echo "🤖 **Spaghetti Code Foundry** implemented this on branch \`$branch\` (commit https://github.com/$FACTORY_VAR_GITHUB_REPO/commit/$sha)."
         echo; echo "### What was done"; printf '%s\n' "$FACTORY_OUT_IMPLEMENT"
@@ -2545,6 +2547,7 @@ steps:
         echo "- round 1: $(verdict "$FACTORY_OUT_REVIEW_1")"
         [ -n "$FACTORY_OUT_REVIEW_2" ] && echo "- round 2: $(verdict "$FACTORY_OUT_REVIEW_2")"
         [ -s "{{run.dir}}/security-review.md" ] && { echo; cat "{{run.dir}}/security-review.md"; }
+        [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }
         echo; echo "### Tests"; echo '```'; cat "{{run.dir}}/last-tests.txt"; echo '```'
         [ -s "{{run.dir}}/baseline-note.md" ] && { echo; cat "{{run.dir}}/baseline-note.md"; }
         [ -s "{{run.dir}}/testing-note.md" ] && { echo; cat "{{run.dir}}/testing-note.md"; }

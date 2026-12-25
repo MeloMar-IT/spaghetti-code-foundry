@@ -7,7 +7,7 @@
 //   story create --title <title> [--label <label>]...          create a story from stdin; prints its address
 //   story close --reason <completed|"not planned">             close the issue
 //   story label [--add <label>] [--remove <label>]...          change the labels of the issue
-//   story open-stories --limit <1-1000> [--comments]           the open stories as JSON (live gh: its exit status)
+//   story open-stories --limit <1-1000> [--comments] [--state open|all] [--timeout-sec <1-3600>]   the open stories (`--state all`: closed ones too, with `state`; GitHub only) as JSON (live gh: its exit status)
 //   story pr-find <branch> | pr-review-decision <branch>       print the address or the review decision of the branch's pull request
 //   story pr-list --head <branch> --base <branch>              the open pull requests of a branch pair, as JSON
 //   story pr-open --head <branch> [--base <branch>] --title <title> [--draft]   open a pull request with stdin as its text (live gh)
@@ -95,8 +95,12 @@ const COMMANDS = new Map([
     run: async (c) => { await c.store.setLabels(c.issue, c.values.get("--add"), c.repeats.get("--remove") ?? []); },
   }],
   ["open-stories", {
-    values: ["--limit"], switches: ["--comments"], required: ["--limit"], limit: "--limit",
-    run: (c) => c.store.stepOpenStories({ limit: Number(c.values.get("--limit")), comments: c.switches.has("--comments") }),
+    values: ["--limit", "--state", "--timeout-sec"], switches: ["--comments"], required: ["--limit"], limit: "--limit",
+    run: (c) => {
+      const state = c.values.get("--state");
+      if (state !== undefined && state !== "open" && state !== "all") return Promise.reject(new Error("story: --state must be open or all\n"));
+      return c.store.stepOpenStories({ limit: Number(c.values.get("--limit")), comments: c.switches.has("--comments"), ...(state === "all" ? { state: "all" } : {}), timeoutMs: timeoutMs(c) });
+    },
   }],
   ["pr-find", { arg: "branch", values: ["--timeout-sec"], run: (c) => c.store.stepFindChange(c.arg, timeoutMs(c)) }],
   ["pr-review-decision", { arg: "branch", run: (c) => c.store.stepReviewDecision(c.arg) }],

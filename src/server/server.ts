@@ -58,10 +58,12 @@ import { autonomyRoutes } from "./api-autonomy.js";
 import { outcomeRoutes } from "./api-outcomes.js";
 import { reliabilityRoutes } from "./api-reliability.js";
 import { alertsOfIncidents, sendAlerts } from "./alert-service.js";
+import { startSendBackProposals } from "./send-back-service.js";
 import { startWeekReport } from "./week-report-service.js";
 import { startBackups } from "./backup-service.js";
 import { budgetService } from "./budget-service.js";
 import { testTimeRoutes } from "./api-test-times.js";
+import { securityGateRoutes } from "./api-security-gate.js";
 import { skillRoutes } from "./api-skills.js";
 import { aiAccountRoutes } from "./api-ai-accounts.js";
 import { credentialRoutes } from "./api-credentials.js";
@@ -329,7 +331,7 @@ async function platformStillAllowed(ctx: ApiContext, req: IncomingMessage, as: s
 
 /** The changes a retired install (#1044) still takes: the way back, and an export of its data. */
 const RETIRED_WRITES: ReadonlySet<string> = new Set(["POST admin/install/activate", "POST admin/data/export-hold", "POST admin/data/export-release"]);
-const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, platformRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, accessReportRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
+const ROUTES: Route[] = [settingBackupRoutes, passwordRoutes, meRoutes, metricsShareRoutes, mailNotifyRoutes, monitorRoutes, credentialRoutes, aiAccountRoutes, agentRoleRoutes, environmentRoutes, deployRoutes, repoRoutes, epicRoutes, campaignRoutes, campaignControlRoutes, productFaultRoutes, safePointRoutes, githubWatchRoutes, restoreRoutes, refinementBacklogRoutes, refinementPublishRoutes, refinementRoutes, changeRoutes, helpRoutes, platformRoutes, userRoutes, roleRoutes, serviceAccountRoutes, auditRoutes, accessReportRoutes, serviceLineRoutes, skillRoutes, configBackupRoutes, adminRoutes, connectorRoutes, mailRoutes, copilotTokenRoutes, deployTokenRoutes, outcomeRoutes, reliabilityRoutes, testTimeRoutes,autonomyRoutes, flowRoutes, promotionRoutes, securityGateRoutes, runRoutes, nextRoutes, yourTurnRoutes, turnActionRoutes, turnChangeRoutes, sinceRoutes, feedRoutes, noticesRoutes, boardRoutes, searchRoutes, healthRoutes, clarityRoutes, viewAsRoutes, restartRoutes, busyRoutes, governorRoutes, onboardingRoutes, starterRoutes];
 
 /** One line at the start: the built-in monitor is in use, or the monitor is off. */
 function logMonitorStart(config: Config, log: (msg: string) => void) {
@@ -1017,6 +1019,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
   let notices: NoticeLog | undefined;
   let clearTimer: NodeJS.Timeout | undefined;
   let weekTimer: NodeJS.Timeout | undefined;
+  let sendBack: { stop(): Promise<void> } | undefined;
   let stopBackups: (() => void) | undefined;
   let notifier: TurnNotifier | undefined;
   let runWatches: RunWatches | undefined;
@@ -1186,6 +1189,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
     selfHeal = new SelfHeal(ctx, { claudeBin: opts.claudeBin });
     selfHeal.start(undefined, retired);
     weekTimer = startWeekReport(ctx, log);
+    sendBack = startSendBackProposals(ctx, log);
     stopBackups = startBackups(ctx, log);
     clarity = new ClarityRecorder(ctx, { log });
     clarity.start();
@@ -1282,6 +1286,8 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       clearInterval(auditTimer);
       clearInterval(clearTimer);
       clearInterval(weekTimer);
+      // no further step starts; the one that runs is waited for (up to 20 s) before close() resolves
+      const sendBackStopped = sendBack?.stop() ?? Promise.resolve();
       stopBackups?.();
       clearInterval(skillTimer);
       clearInterval(gapTimer);
@@ -1309,7 +1315,7 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
       plugins.dispose?.();
       void usageIdle(2000);
       // the listener is closed and the reads of platform access are settled (their sign-ins disposed) before this resolves
-      return Promise.all([listenerClosed, disposePlatformAccess()]).then(() => undefined);
+      return Promise.all([listenerClosed, disposePlatformAccess(), sendBackStopped]).then(() => undefined);
     },
   };
   if (warming) result.begin = begin;

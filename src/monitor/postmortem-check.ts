@@ -6,7 +6,7 @@ import { liveRedactor, redactText } from "../credentials/redact.js";
 import type { RunSummary } from "../engine/state.js";
 import { safeSentence } from "../failure.js";
 import { factoryHome } from "../flow/load.js";
-import type { RestIssue } from "../github.js";
+import { repoVisibility, type RestIssue } from "../github.js";
 import { inOrder } from "../queue/release-trigger.js";
 import { storeFor } from "../stories/store.js";
 import { blockedWords, cleanValues, safeWords, type Names } from "./clean.js";
@@ -15,10 +15,11 @@ import type { Finding } from "./findings.js";
 import type { IncidentSources } from "./incident-check.js";
 import { fileGaps } from "./gap-stories.js";
 import { markLost } from "../reliability/record.js";
+import { ownMarked } from "./own-issues.js";
 import { incidentsFile, readIncidents, saveIncidents, type Incident, type PostmortemRef } from "./incidents.js";
 import {
   buildPostmortem, isPostmortemFileName, POSTMORTEM_LABEL, postmortemDue, postmortemFileName, postmortemHash,
-  postmortemMarker, postmortemTitle, replaceSpans, safePostmortem, spansOf, withoutMarkers, type PostmortemFacts,
+  postmortemMarker, postmortemTitle, replaceSpans, safePostmortem, spansOf, withoutFrame, withoutMarkers, type PostmortemFacts, type ProductFaultFacts,
 } from "./postmortem.js";
 import { repairsSince, type RepairEntry } from "./repair-log.js";
 import { storiesByMarker } from "./report.js";
@@ -113,6 +114,14 @@ async function factsOf(c: Context, i: Incident): Promise<PostmortemFacts | undef
     return f ? [{ at: f.firstSeen, detector: want(f.detector), summary: want(f.summary) }] : [];
   });
   const repairs = repairsOf(c, i).map((e) => ({ at: e.at, what: want(e.what), done: e.result === "done" }));
+  // A product fault: the facts are read now, cut at the end of the incident, so a recurrence after it is not part of the postmortem.
+  const pf = i.kind === "product-fault" ? (i.evidence.fault ? c.sources.productFault?.(i.evidence.fault, i.end) : undefined) : undefined;
+  if (i.kind === "product-fault" && !pf) throw new Error("the product fault is not on record, or its files cannot be read");
+  const fid = want(pf?.id.slice(0, 12));
+  const ftitle = want(pf?.title);
+  const fframe = want(pf?.frame);
+  const fcause = want(pf?.cause);
+  const ftag = want(pf?.release?.tag);
   const cleaned = await cleanValues(raw, names, c.sources.clean);
   if (!cleaned) return undefined;
   const get = (n: number): string | undefined => cleaned[n];
@@ -125,7 +134,23 @@ async function factsOf(c: Context, i: Incident): Promise<PostmortemFacts | undef
     }),
     findings: findings.map((f) => ({ at: f.at, detector: get(f.detector), summary: get(f.summary) })),
     repairs: repairs.map((r) => ({ at: r.at, what: get(r.what), done: r.done })),
+    ...(pf ? { fault: faultFacts(i, pf, { id: get(fid), title: get(ftitle), frame: pf.frame ? get(fframe) : null, cause: pf.cause ? get(fcause) : null, tag: get(ftag) }) } : {}),
   };
+}
+
+/** The product fault part of the facts: the cleaned values, and the events up to the end of the incident. */
+function faultFacts(i: Incident, pf: ProductFaultFacts, v: { id?: string; title?: string; frame?: string | null; cause?: string | null; tag?: string }): NonNullable<PostmortemFacts["fault"]> {
+  const end = i.end ? Date.parse(i.end) : Number.POSITIVE_INFINITY;
+  const events: NonNullable<PostmortemFacts["fault"]>["events"] = [];
+  const add = (at: string | undefined, what: NonNullable<PostmortemFacts["fault"]>["events"][number]["what"]): void => {
+    if (at !== undefined && Date.parse(at) <= end) events.push({ at, what });
+  };
+  if (pf.lastSeen !== pf.firstSeen) add(pf.lastSeen, "last");
+  add(pf.urgentAt, "urgent");
+  add(pf.story?.at, "story");
+  add(pf.release?.at, "release");
+  if (pf.check?.at !== undefined) add(pf.check.at, pf.check.state);
+  return { ...v, count: pf.count, ...(i.evidence.story !== undefined ? { story: i.evidence.story } : {}), events };
 }
 
 /** Writes the file of one incident, or takes up the one that is there. True when a file was written. */
@@ -186,8 +211,13 @@ async function write(c: Context, incidents: Incident[]): Promise<void> {
 }
 
 /** The issue text: the file, every value cleaned again with the names of now, guarded, with the marker. */
-async function issueBody(c: Context, i: Incident, file: string): Promise<string> {
-  const text = withoutMarkers(readFileSync(join(c.dir, file), "utf8"));
+async function issueBody(c: Context, i: Incident, file: string, target: string): Promise<string> {
+  let text = withoutMarkers(readFileSync(join(c.dir, file), "utf8"));
+  // A product fault's first frame is a line of the product's code: only a private repository gets it. Unknown counts as public.
+  if (i.kind === "product-fault") {
+    const visibility = await (c.sources.visibility ?? ((r: string) => repoVisibility(r, { timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS })))(target);
+    if (visibility !== "private") text = withoutFrame(text);
+  }
   const values = await cleanValues(spansOf(text), namesFor(c, i, runsOf(c, i)), c.sources.clean);
   if (!values) throw new Error("the values could not be cleaned with certainty");
   const body = replaceSpans(text, values);
@@ -198,7 +228,9 @@ async function issueBody(c: Context, i: Incident, file: string): Promise<string>
 /** Searches the open and closed issues for the marker. `complete`: found, or no issue of this file can be further back. */
 async function search(c: Context, i: Incident, ref: PostmortemRef, repo: string, pages: number): Promise<{ match?: RestIssue; complete: boolean }> {
   const r = await storeFor(repo).listAll({ pages, timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS });
-  const match = storiesByMarker(r.issues).get(postmortemHash(i.id));
+  // A product fault's issue is taken up only when the account of the sign-in wrote it: the marker can be copied by anyone (#1807).
+  const own = i.kind === "product-fault" ? await ownMarked(repo, r.issues, new Set([postmortemHash(i.id)]), c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS) : r.issues;
+  const match = storiesByMarker(own).get(postmortemHash(i.id));
   const before = Date.parse(ref.at) - SEARCH_MARGIN_MS;
   return { match, complete: !!match || !r.cut || r.issues.some((x) => Date.parse(x.created_at) < before) };
 }
@@ -242,7 +274,7 @@ async function fileOne(c: Context, i: Incident, ref: PostmortemRef, target: stri
   }
   const pages = ref.attempt?.pages ?? 1;
   if (!(await clear(target, pages))) return;
-  const body = await issueBody(c, i, ref.file);
+  const body = await issueBody(c, i, ref.file, target);
   // Saved before the call: a lost answer or save is found by the next search. Without this save nothing is made.
   ref.attempt = { repo: target, at: now, pages };
   c.save();
@@ -251,16 +283,32 @@ async function fileOne(c: Context, i: Incident, ref: PostmortemRef, target: stri
   filed(c, ref, target, await store.create({ title: postmortemTitle(i), body, labels: [POSTMORTEM_LABEL] }, timeout), "filed");
 }
 
+/** Where the issue and the stories of an incident go: a product fault's own repository, else `monitor.report_to`. Undefined: no valid target. */
+function targetOf(c: Context, i: Incident): string | undefined {
+  const t = i.kind === "product-fault" ? i.repo : c.target;
+  return t && validGithubName(t) ? t : undefined;
+}
+
+/** A product fault waits while stories wait (quiet time, circuit breaker). */
+function waits(c: Context, i: Incident): boolean {
+  return i.kind === "product-fault" && !!c.sources.storyGuard && !c.sources.storyGuard().go;
+}
+
+/** Runs the GitHub calls of an incident. A product fault uses its repository's own sign-in and never an ambient one. */
+function runFor<T>(c: Context, i: Incident, fn: () => Promise<T>): Promise<T> {
+  if (i.kind !== "product-fault") return c.sources.signIn ? c.sources.signIn(fn) : fn();
+  if (!c.sources.repoSignIn || !i.repo) return Promise.reject(new Error("there is no eligible sign-in for the repository of the fault"));
+  return c.sources.repoSignIn(i.repo, fn);
+}
+
 /** At most one issue candidate per check. */
 async function publish(c: Context, incidents: Incident[]): Promise<void> {
-  const target = c.target;
-  if (!target || !validGithubName(target)) return;
-  const i = incidents.filter((x) => x.postmortem && x.postmortem.issue === undefined).sort(fair((x) => x.postmortem!.triedAt))[0];
+  const i = incidents.filter((x) => x.postmortem && x.postmortem.issue === undefined && targetOf(c, x) !== undefined && !waits(c, x)).sort(fair((x) => x.postmortem!.triedAt))[0];
   if (!i) return;
+  const target = targetOf(c, i)!;
   const ref = i.postmortem!;
   try {
-    const run = () => fileOne(c, i, ref, target);
-    await (c.sources.signIn ? c.sources.signIn(run) : run());
+    await runFor(c, i, () => fileOne(c, i, ref, target));
   } catch (e) {
     c.log(`! postmortems: an issue is pending (incident ${postmortemFileName(i) ?? "without a safe name"}): ${errorLine(e)}`);
     ref.triedAt = c.now.toISOString();
@@ -270,18 +318,19 @@ async function publish(c: Context, incidents: Incident[]): Promise<void> {
 
 /** At most one postmortem per check gets the stories for its gaps. */
 async function gaps(c: Context, incidents: Incident[]): Promise<void> {
-  const target = c.target;
   const policy = c.sources.gapPolicy;
-  if (!policy || !target || !validGithubName(target)) return;
-  const i = incidents.filter((x) => x.postmortem?.issue !== undefined && !x.postmortem.gapsListed).sort(fair((x) => x.postmortem!.gapsTriedAt))[0];
+  if (!policy) return;
+  const i = incidents.filter((x) => x.postmortem?.issue !== undefined && !x.postmortem.gapsListed && targetOf(c, x) !== undefined && !waits(c, x))
+    .sort(fair((x) => x.postmortem!.gapsTriedAt))[0];
   if (!i) return;
+  const target = targetOf(c, i)!;
   const ref = i.postmortem!;
   const run = () => fileGaps({
-    now: c.now, dir: c.dir, target, epic: c.epic, policy,
-    timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS, save: c.save, act: c.act, issueBody: (x, file) => issueBody(c, x, file),
+    now: c.now, dir: c.dir, target, ...(i.kind === "product-fault" ? {} : { epic: c.epic }), policy,
+    timeoutMs: c.sources.ghTimeoutMs ?? CALL_TIMEOUT_MS, save: c.save, act: c.act, issueBody: (x, file) => issueBody(c, x, file, target),
   }, i);
   try {
-    await (c.sources.signIn ? c.sources.signIn(run) : run());
+    await runFor(c, i, run);
   } catch (e) {
     c.log(`! postmortems: the gap stories of ${ref.file} are pending: ${errorLine(e)}`);
     ref.gapsTriedAt = c.now.toISOString();

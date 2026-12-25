@@ -1,12 +1,23 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+// The redaction boundary is faked: the placeholder below stands for a secret-like text. Only that text is changed; every other call
+// goes to the real function.
+vi.mock("../src/fast-scan.js", async (importOriginal) => {
+  const m = await importOriginal<typeof import("../src/fast-scan.js")>();
+  return { ...m, hideTokens: (s: string) => (s.includes("FAKE-SECRET-PLACEHOLDER") ? "[redacted]" : m.hideTokens(s)) };
+});
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createHash } from "node:crypto";
+import { giveAcceptedFindings, takeGateFiles } from "../src/containers/accepted-files.js";
+import { RunRecorder } from "../src/evidence/record.js";
+import { EvidenceStream } from "../src/evidence/stream.js";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import {
-  atOrAbove, gateCommands, gateDecision, gateFingerprint, gateLevel, newFindings, normaliseSnippet, type GateFinding, type GateLevel,
+  ACCEPTANCE_RECORD_RE, acceptanceEntryRecord, acceptanceReason, acceptanceRecord, acceptedFileContent, atOrAbove, blockingFileContent, fitsGateFile, gateCommands,
+  gateDecision, gateFingerprint, gateLevel, newFindings, normaliseSnippet, parseAcceptedFile, parseBlockingFile, type GateAcceptance, type GateFinding, type GateLevel,
 } from "../src/merge-scan-gate.js";
 import { SETTING_TIERS } from "../src/repos/setting-tiers.js";
 
@@ -104,6 +115,161 @@ describe("the decisions", () => {
     expect(d.blocking).toHaveLength(1);
     expect(d.lines.join("\n")).toMatch(/1\. warning \| t \| r1 \| f\.ts:3 \| bad/);
     expect(d.lines[0]).toContain("base bbbbbbb, head aaaaaaa");
+  });
+});
+
+describe("accepted findings (#1721)", () => {
+  const UUID = "11111111-2222-4333-8444-555555555555";
+  const side = (findings: GateFinding[] = [], problems: string[] = []) => ({ findings, problems });
+  const decide = (head: GateFinding[], accepted: GateAcceptance[] = [], base: GateFinding[] = [], problems: string[] = []) =>
+    gateDecision({ level: "error", base: side(base), head: side(head, problems), baseCommit: "b".repeat(40), headCommit: "a".repeat(40), accepted });
+  const accept = (fingerprint: string, over: Partial<GateAcceptance> = {}): GateAcceptance => ({
+    fingerprint, commit: "c".repeat(40), by: UUID, at: "2026-01-02T03:04:05.000Z", reason: "checked by hand", ...over,
+  });
+  const opts = { base: "b".repeat(40), head: "a".repeat(40), level: "error" as const };
+
+  it("passes when every blocking finding is accepted, lists them, and writes them under accepted", () => {
+    const f = gf();
+    const d = decide([f], [accept(gateFingerprint(f))]);
+    expect(d.block).toBe(false);
+    expect(d.accepted).toHaveLength(1);
+    expect(d.lines[0]).toContain("passed");
+    expect(d.lines[0]).toContain("1 accepted");
+    expect(d.lines[1]).toBe("security gate: accepted — error | r1 | a.ts:3 (accepted at ccccccc)");
+  });
+
+  it("keeps the old pass line when nothing is accepted", () => {
+    const d = decide([gf({ snippet: "old" })], [], [gf({ snippet: "old" })]);
+    expect(d.lines).toEqual(["security gate: passed — the change adds no finding at level error or above (0 new below it, 1 already on the base)"]);
+    expect(d.accepted).toEqual([]);
+  });
+
+  it("blocks when one finding is still open, and counts the accepted one", () => {
+    const a = gf({ snippet: "one" });
+    const b = gf({ snippet: "two", line: 9 });
+    const d = decide([a, b], [accept(gateFingerprint(a))]);
+    expect(d.block).toBe(true);
+    expect(d.lines[0]).toContain("2 finding(s)");
+    expect(d.lines[0]).toContain("1 accepted, 1 still open");
+    expect(d.lines.join("\n")).toContain("accept each one with a reason");
+    expect(d.lines[1]).toContain("a.ts:9");
+    expect(d.lines[1]).not.toContain("a.ts:3");
+  });
+
+  it("keeps an acceptance when the line moves, and with partial fingerprints when the snippet changes", () => {
+    const before = gf({ partial: "k=1", snippet: "one" });
+    const fp = gateFingerprint(before);
+    expect(decide([gf({ partial: "k=1", snippet: "two", line: 40 })], [accept(fp)]).block).toBe(false);
+    expect(decide([gf({ partial: "k=2", snippet: "one" })], [accept(fp)]).block).toBe(true);
+  });
+
+  it("blocks again when the snippet changes without partial fingerprints, and when the message changes without a snippet", () => {
+    const fp = gateFingerprint(gf());
+    expect(decide([gf({ line: 80 })], [accept(fp)]).block).toBe(false);
+    expect(decide([gf({ snippet: "other" })], [accept(fp)]).block).toBe(true);
+    const bare = gateFingerprint(gf({ snippet: "", message: "m1" }));
+    expect(decide([gf({ snippet: "", message: "m1" })], [accept(bare)]).block).toBe(false);
+    expect(decide([gf({ snippet: "", message: "m2" })], [accept(bare)]).block).toBe(true);
+  });
+
+  it("never lets a scanner problem be accepted", () => {
+    const f = gf();
+    const d = decide([f], [accept(gateFingerprint(f))], [], ["security gate: scanner 1 on the head commit aaaaaaa: skipped"]);
+    expect(d.block).toBe(true);
+    expect(d.blocking).toEqual([]);
+    expect(d.accepted).toEqual([]);
+  });
+
+  it("lists at most 5,000 findings in the file, counts the rest, and says the rest must be fixed", () => {
+    const many = Array.from({ length: 5001 }, (_, i) => gf({ snippet: `s${i}`, line: i + 1 }));
+    const d = decide(many);
+    expect(d.blocking).toHaveLength(5001);
+    expect(d.lines.join("\n")).toContain("the other 1 must be fixed");
+    const file = parseBlockingFile(blockingFileContent(d, opts));
+    expect(file?.findings).toHaveLength(5000);
+    expect(file?.more).toBe(1);
+  });
+
+  it("round-trips the blocking file, open findings first, without snippet or partial fingerprint", () => {
+    const a = gf({ snippet: "one", partial: "k=1", message: "first" });
+    const b = gf({ snippet: "two", line: 9, message: "second" });
+    const d = decide([a, b], [accept(gateFingerprint(a))]);
+    const text = blockingFileContent(d, opts);
+    expect(text).not.toContain("snippet");
+    expect(text).not.toContain("partial");
+    const file = parseBlockingFile(text);
+    expect(file).toMatchObject({ version: 1, head: opts.head, base: opts.base, level: "error", more: 0 });
+    expect(file?.findings.map((f) => f.message)).toEqual(["second", "first"]);
+    expect(parseBlockingFile(text.replace('"version":1', '"version":2'))).toBeUndefined();
+    expect(parseBlockingFile("{")).toBeUndefined();
+  });
+
+  it("reads a valid acceptance file", () => {
+    const list = [accept("1".repeat(64)), accept("2".repeat(64), { reason: "another reason" })];
+    expect(parseAcceptedFile(acceptedFileContent(list))).toEqual(list);
+    expect(parseAcceptedFile(acceptedFileContent([]))).toEqual([]);
+  });
+
+  it.each([
+    ["a bad fingerprint", accept("xyz")],
+    ["a bad commit", accept("1".repeat(64), { commit: "abc" })],
+    ["an account that is not a uuid", accept("1".repeat(64), { by: "ann" })],
+    ["a bad time", accept("1".repeat(64), { at: "yesterday" })],
+    ["an empty reason", accept("1".repeat(64), { reason: "" })],
+    ["a reason with a line break", accept("1".repeat(64), { reason: "a\nb" })],
+  ])("rejects the whole file for %s", (_why, bad) => {
+    expect(parseAcceptedFile(acceptedFileContent([accept("2".repeat(64)), bad]))).toBeUndefined();
+  });
+
+  it("rejects a file with a duplicate, an extra key, or more than 5,000 entries", () => {
+    expect(parseAcceptedFile(acceptedFileContent([accept("1".repeat(64)), accept("1".repeat(64))]))).toBeUndefined();
+    expect(parseAcceptedFile(JSON.stringify({ version: 1, accepted: [{ ...accept("1".repeat(64)), extra: 1 }] }))).toBeUndefined();
+    const many = Array.from({ length: 5001 }, (_, i) => accept(i.toString(16).padStart(64, "0")));
+    expect(parseAcceptedFile(acceptedFileContent(many))).toBeUndefined();
+    expect(parseAcceptedFile(acceptedFileContent(many.slice(0, 5000)))).toHaveLength(5000);
+  });
+
+  it("checks the reason: trimmed, 1 to 500 characters, one line, no hidden characters, no secret", () => {
+    expect(acceptanceReason("  fine  ")).toBe("fine");
+    expect(acceptanceReason("x".repeat(500))).toHaveLength(500);
+    for (const bad of ["", "   ", "x".repeat(501), "a\nb", "a\u202eb", "a\u200bb", "a\u0007b", 5, undefined, "FAKE-SECRET-PLACEHOLDER"]) {
+      expect(acceptanceReason(bad), String(bad)).toBeUndefined();
+    }
+  });
+
+  it("keeps the acceptance file within the size the reader accepts, at the boundary", () => {
+    const long = "😀".repeat(500);
+    const entries = (n: number) => Array.from({ length: n }, (_, i) => accept(i.toString(16).padStart(64, "0"), { reason: long }));
+    expect(fitsGateFile(acceptedFileContent(entries(3000)))).toBe(true);
+    expect(fitsGateFile(acceptedFileContent(entries(4000)))).toBe(false);
+  });
+
+  it("shortens the blocking list to the size the reader accepts, and counts what is left out", () => {
+    const big = Array.from({ length: 5000 }, (_, i) => gf({ file: "😀".repeat(300), snippet: `s${i}`, line: i + 1, message: "😀".repeat(300) }));
+    const text = blockingFileContent(decide(big), opts);
+    expect(fitsGateFile(text)).toBe(true);
+    const file = parseBlockingFile(text);
+    expect(file?.more).toBeGreaterThan(0);
+    expect((file?.findings.length ?? 0) + (file?.more ?? 0)).toBe(5000);
+  });
+
+  it("names a record the server writes for one acceptance, by its content", () => {
+    const one = acceptanceEntryRecord(accept("1".repeat(64)));
+    expect(one.name).toMatch(ACCEPTANCE_RECORD_RE);
+    expect(acceptanceEntryRecord(accept("1".repeat(64)))).toEqual(one);
+    expect(acceptanceEntryRecord(accept("2".repeat(64))).name).not.toBe(one.name);
+    expect(JSON.parse(one.text)).toMatchObject({ fingerprint: "1".repeat(64), reason: "checked by hand", by: UUID });
+  });
+
+  it("names a record by its content", () => {
+    const f = gf();
+    const d = decide([f], [accept(gateFingerprint(f))]);
+    const one = acceptanceRecord({ ...opts, accepted: d.accepted });
+    expect(one.name).toMatch(ACCEPTANCE_RECORD_RE);
+    expect(acceptanceRecord({ ...opts, accepted: d.accepted })).toEqual(one);
+    const other = acceptanceRecord({ ...opts, head: "9".repeat(40), accepted: d.accepted });
+    expect(other.name).not.toBe(one.name);
+    expect(JSON.parse(one.text)).toMatchObject({ version: 1, accepted: [{ reason: "checked by hand", finding: { rule: "r1" } }] });
   });
 });
 
@@ -301,6 +467,93 @@ describe("the step run alone", () => {
     expect(r.out).toContain("eval of unchecked input");
     expect(r.out).toContain("MERGE_GATE: blocked");
     expect(existsSync(join(runDir, "merge-gate", "approved"))).toBe(false);
+  });
+
+  it("writes the blocking findings, and lets a pass with an acceptance go on, with a record (#1721)", async () => {
+    scenario({ head: { "n.txt": `${MARKER}\n` } });
+    const blocked = await gate({ merge_gate_cmds: fakeScanner });
+    expect(blocked.status).toBe(1);
+    const listed = JSON.parse(readFileSync(join(runDir, "merge-gate", "blocking.json"), "utf8")) as { head: string; findings: { fingerprint: string; file: string; line: number }[] };
+    expect(listed.head).toBe(headSha());
+    expect(listed.findings).toHaveLength(1);
+    expect(listed.findings[0]).toMatchObject({ file: "n.txt", line: 1 });
+    // the server writes this file; here the test does
+    const accepted = [{ fingerprint: listed.findings[0]!.fingerprint, commit: headSha(), by: "11111111-2222-4333-8444-555555555555", at: "2026-01-02T03:04:05.000Z", reason: "checked by hand" }];
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "logs", "security-accepted.json"), JSON.stringify({ version: 1, accepted }));
+    const passed = await gate({ merge_gate_cmds: fakeScanner });
+    expect(passed.status).toBe(0);
+    expect(passed.out).toContain("accepted — error | fixture/unsafe-eval | n.txt:1");
+    expect(readFileSync(join(runDir, "merge-gate", "approved"), "utf8").trim()).toBe(headSha());
+    expect(existsSync(join(runDir, "merge-gate", "blocking.json"))).toBe(false);
+    const records = readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n));
+    expect(records).toHaveLength(1);
+    // a broken file: no acceptance counts, the gate blocks again, and the record stays as it was
+    writeFileSync(join(runDir, "logs", "security-accepted.json"), "{");
+    const broken = await gate({ merge_gate_cmds: fakeScanner });
+    expect(broken.status).toBe(1);
+    expect(broken.out).toContain("cannot be read; none counts");
+    expect(readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n))).toEqual(records);
+    // In a run container the step's environment names the server's read-only copy, and only that path counts. A valid-looking file that
+    // a step wrote into the run folder (here: the same file as above) is not read, so it cannot let the gate pass.
+    const doc = JSON.stringify({ version: 1, accepted });
+    writeFileSync(join(runDir, "logs", "security-accepted.json"), doc);
+    const forged = await gate({ merge_gate_cmds: fakeScanner }, { FACTORY_SECURITY_ACCEPTED_FILE: join(tmp, "no-such-copy.json") });
+    expect(forged.status).toBe(1);
+    expect(existsSync(join(runDir, "merge-gate", "approved"))).toBe(false);
+    const copy = join(tmp, "server-copy.json");
+    writeFileSync(copy, doc);
+    const fromCopy = await gate({ merge_gate_cmds: fakeScanner }, { FACTORY_SECURITY_ACCEPTED_FILE: copy });
+    expect(fromCopy.status).toBe(0);
+    // an empty name is a file that is not there: none counts
+    const empty = await gate({ merge_gate_cmds: fakeScanner }, { FACTORY_SECURITY_ACCEPTED_FILE: "" });
+    expect(empty.status).toBe(1);
+  });
+
+  it("takes the gate's files out of a container's folder, through an acceptance and a resumed gate, into the evidence (#1721)", async () => {
+    scenario({ head: { "n.txt": `${MARKER}\n` } });
+    // the container's run folder is <run>/files; the server's is <run>
+    const box = join(runDir, "files");
+    mkdirSync(box, { recursive: true });
+    const requestsDir = join(runDir, "container", "requests");
+    mkdirSync(requestsDir, { recursive: true });
+    const inBox = (env: Record<string, string>) => runShellStepAlone({
+      flow, stepId: "merge_scan_gate", workspace: work, runDir: box, runId: "r1", fakeTools: join(fake, "bin"), timeoutMs: 60_000, env,
+      vars: { develop_branch: "develop", main_branch: "main", merge_gate_level: "error", merge_gate_cmds: fakeScanner },
+    });
+    const copy = join(requestsDir, "security", "accepted.json");
+
+    // 1. the gate blocks inside the container: its list is in the container's folder only, until the step is taken
+    expect((await inBox({ FACTORY_SECURITY_ACCEPTED_FILE: copy })).exitCode).toBe(1);
+    expect(existsSync(join(runDir, "merge-gate", "blocking.json"))).toBe(false);
+    takeGateFiles(runDir);
+    const listed = parseBlockingFile(readFileSync(join(runDir, "merge-gate", "blocking.json"), "utf8"));
+    expect(listed?.findings).toHaveLength(1);
+
+    // 2. the server stores an acceptance and gives its copy to the next step
+    const entry = { fingerprint: listed!.findings[0]!.fingerprint, commit: listed!.head, by: "11111111-2222-4333-8444-555555555555", at: "2026-01-02T03:04:05.000Z", reason: "checked by hand" };
+    mkdirSync(join(runDir, "logs"), { recursive: true });
+    writeFileSync(join(runDir, "logs", "security-accepted.json"), acceptedFileContent([entry]));
+    giveAcceptedFindings({ runDir, requestsDir });
+    expect(readFileSync(copy, "utf8")).toBe(acceptedFileContent([entry]));
+
+    // 3. the resumed gate passes; taking the step removes the list and brings the record
+    expect((await inBox({ FACTORY_SECURITY_ACCEPTED_FILE: copy })).exitCode).toBe(0);
+    takeGateFiles(runDir);
+    expect(existsSync(join(runDir, "merge-gate", "blocking.json"))).toBe(false);
+    const records = readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n));
+    expect(records).toHaveLength(1);
+
+    // 4. a record a step wrote itself (right name, an acceptance the server never stored) is not brought
+    const forged = `${JSON.stringify({ version: 1, accepted: [{ ...entry, reason: "forged", finding: {} }] })}\n`;
+    writeFileSync(join(box, "merge-gate", `acceptance-${createHash("sha256").update(forged).digest("hex").slice(0, 16)}.json`), forged);
+    takeGateFiles(runDir);
+    expect(readdirSync(join(runDir, "merge-gate")).filter((n) => ACCEPTANCE_RECORD_RE.test(n))).toEqual(records);
+
+    // 5. the evidence of the gate step names the record that was brought
+    const recorder = new RunRecorder(new EvidenceStream(runDir, "r1", () => {}), runDir);
+    recorder.stepEnded({ id: "merge_scan_gate", type: "shell", visit: 1, ok: true, output: "", startedAt: "2026-01-31T12:00:00.000Z", durationMs: 5, logFile: join(runDir, "logs", "001-gate.log") });
+    expect(readFileSync(join(runDir, "evidence.jsonl"), "utf8")).toContain(`merge-gate/${records[0]}`);
   });
 
   it("blocks both copies of a new finding", async () => {

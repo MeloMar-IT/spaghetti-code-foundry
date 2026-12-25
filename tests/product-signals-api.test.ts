@@ -129,6 +129,27 @@ describe("POST /api/product-signals/:owner/:name", () => {
     expect(stored).not.toContain(TOKEN);
   });
 
+  it("notes a failed health result with a count and adds no fault; a good one stores nothing (#1806)", async () => {
+    tick();
+    const verify = () => join(home, "product-faults.verify.json");
+    const before = (JSON.parse(readFileSync(file(), "utf8")) as { faults: unknown[] }).faults.length;
+    const ok = await signed(JSON.stringify({ kind: "health", ok: true, name: "db" }));
+    expect(ok.status).toBe(200);
+    expect(JSON.parse(ok.text)).toEqual({ ok: true, health: "ok" });
+    expect(existsSync(verify())).toBe(false);
+    const failed = await signed(JSON.stringify({ kind: "health", ok: false }));
+    expect(JSON.parse(failed.text)).toEqual({ ok: true, health: "failed", count: 1 });
+    expect(JSON.parse((await signed(JSON.stringify({ kind: "health", ok: false }))).text)).toMatchObject({ count: 2 });
+    expect(JSON.parse(readFileSync(verify(), "utf8")).health["acme/shop"]).toMatchObject({ count: 2 });
+    expect((JSON.parse(readFileSync(file(), "utf8")) as { faults: unknown[] }).faults).toHaveLength(before);
+    const bad = await signed(JSON.stringify({ kind: "health", ok: "LEAK-ME" }));
+    expect(bad.status).toBe(400);
+    expect(bad.text).not.toContain("LEAK-ME");
+    expect((await post("/api/product-signals/acme/shop", JSON.stringify({ kind: "health", ok: false }))).status).toBe(401);
+    const other = await signed(alertBody({ kind: "error", title: "Other kind" }));
+    expect(JSON.parse(other.text)).toMatchObject({ ok: true, created: true });
+  });
+
   it("answers 400 with fixed text for a body that is not an alert, without repeating it", async () => {
     tick();
     for (const body of ["{ not json LEAK-ME", '["LEAK-ME"]', JSON.stringify({ text: "LEAK-ME" }), JSON.stringify({ title: "" })]) {

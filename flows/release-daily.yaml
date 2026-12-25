@@ -1268,6 +1268,7 @@ steps:
   - id: sonar_deliver_merge
     type: shell
     repo_access: true
+    sign: true
     jump_only: true
     max_visits: 4
     timeout_sec: 4000
@@ -1351,7 +1352,7 @@ steps:
         auto) sc=$("$FACTORY_TOOLS/detect-commands" check); [ -n "$sc" ] || echo "static checks: none found for this project (set static_check_cmd to turn them on)" ;;
       esac
       if [ -n "$sc" ]; then
-        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?
+        echo "static checks: \$ $sc"; sh -c "$sc" > "{{run.dir}}/static.log" 2>&1; scode=$?; sdcode=1; if [ "$scode" -ne 0 ] && [ "$scode" -lt 126 ] && [ -n "$FACTORY_STANDING_DECISIONS" ]; then nl=$(printf '\n_'); nl=${nl%_}; case "$sc" in *'&'*|*'|'*|*';'*|*'$'*|*'`'*|*'('*|*'>'*|*'<'*|*"$nl"*) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; eslint|eslint' '*|npx' 'eslint|npx' 'eslint' '*|ruff|ruff' '*|flake8|flake8' '*|pycodestyle|pycodestyle' '*|python3' '-m' 'ruff' '*|python' '-m' 'ruff' '*|python3' '-m' 'flake8' '*|python' '-m' 'flake8' '*) FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$?; [ "$sdcode" -eq 0 ] && scode=0 ;; *) FACTORY_STATIC_NOACCEPT=1 FACTORY_STATIC_CMD="$sc" node "$FACTORY_TOOLS/standing-decisions.mjs" static "{{run.dir}}"; sdcode=$? ;; esac; fi
         case "$scode" in
           0) echo "static checks passed" ;;
           126|127) tail -20 "{{run.dir}}/static.log"; echo "static checks could not run (exit $scode) — skipped" ;;
@@ -1385,7 +1386,9 @@ steps:
       }
       to_github() { echo "batch: $1 goes to GitHub — this step runs again when GitHub has answered"; git rev-parse HEAD > "{{run.dir}}/batch-github-asked"; echo "BATCH_GITHUB"; exit 0; }
       if [ -f "{{run.dir}}/batch.json" ]; then
-        while node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; do
+        while :; do
+          node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; ncode=$?
+          [ "$ncode" -eq 0 ] || break
           gh_ready || to_github "the next test run of the search"
           ( rm -f "{{run.dir}}/test-times.json" "{{run.dir}}/test-sizes.json" "{{run.dir}}/test-activity.json" "{{run.dir}}/test-activity.jsonl"
             cmd="$FACTORY_VAR_TEST_CMD"
@@ -1429,8 +1432,13 @@ steps:
           if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi
           outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass
           if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi
-          node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || break
+          node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || { ncode=1; break; }
         done
+        # A signed batch is not merged here (this step runs the tests, so it never holds the key): sign_rebuild makes the merges, then this step tests again.
+        case "$ncode" in
+          4) echo "SIGN_REBUILD"; exit 0 ;;
+          5) echo "The signed batch must be made again, but the note for it could not be written, so nothing was tested or pushed. Resume this run at test_develop (scf resume $FACTORY_RUN_ID --from test_develop) to try again."; echo "SIGN_STOP"; exit 0 ;;
+        esac
         tested=$(git rev-parse HEAD)
         alone_red
         gh_ready || to_github "the test of this commit"
@@ -1574,6 +1582,7 @@ steps:
     on_failure: sonar_deliver_end
     type: shell
     repo_access: true
+    sign: true
     description: Push the tested merge of the SonarQube fixes to develop (the story's push, with its rules)
     run: |-
       FACTORY_VAR_DELETE_MERGED_BRANCHES=no
@@ -1581,6 +1590,8 @@ steps:
       # Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.
       f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)
       refuse() { echo "$1 — nothing was pushed to $dev."; echo "The SonarQube fixes are not delivered: develop stays as it was, and the release goes on."; exit 1; }
+      # A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.
+      node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }
       # Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.
       if [ -s "{{run.dir}}/batch-landed" ]; then
         read -r c id stories < "{{run.dir}}/batch-landed"
@@ -1606,6 +1617,16 @@ steps:
       # A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop
       # sends it back; this is for a run that was resumed at this step).
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf '%s\n' "$out"; refuse "the reliability approval is missing or out of date"; }
+      # With "Require signed commits": a tested commit that has an unsigned commit (a run saved before the gate, resumed here) is not pushed.
+      if [ "${FACTORY_REQUIRE_SIGNED:-}" = yes ]; then
+        sc_list=$(git rev-list "origin/$dev..$tested") || { echo "could not list the commits to merge — nothing was merged"; exit 1; }
+        sc_bad=""; sc_n=0
+        for sc_c in $sc_list; do
+          if [ "$(git log -1 --format=%G? "$sc_c" 2>/dev/null)" = G ] && git cat-file commit "$sc_c" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$'; then continue; fi
+          sc_n=$((sc_n + 1)); [ "$sc_n" -gt 20 ] || sc_bad="$sc_bad $(git rev-parse --short "$sc_c")"
+        done
+        [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was pushed: this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }
+      fi
       loc=no; case "$FACTORY_VAR_GITHUB_REPO" in local:*) loc=yes ;; esac
       [ ! -s "{{run.dir}}/batch-left" ] || echo "BATCH: $(cat "{{run.dir}}/batch-left") left-out"
       # Every story of the batch must still wait for this push (a cancelled one must not reach develop).
@@ -1729,7 +1750,7 @@ steps:
         echo "### Issues"
         for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \([A-Za-z ]*\), tests passing\..*/\1/p" | head -1)
           echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")${by:+ (reviewed by $by)}"; done
-        echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?
+        echo; for n in $nums; do node "$FACTORY_TOOLS/release-issue-line.mjs" "$n" || exit 1; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?
       [ "$body_rc" -eq 0 ] \
         && [ "$(tail -n 1 "{{run.dir}}/pr.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ] \
         && mv -f "{{run.dir}}/pr.md.tmp" "{{run.dir}}/pr.md" \
@@ -1889,6 +1910,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     jump_only: true
     max_visits: 3
     timeout_sec: 1800
@@ -1989,6 +2011,8 @@ steps:
       if printf '%s\n' "$FACTORY_OUT_FINAL_FILES" | grep -q "^NO_FILES"; then echo "Release files: no release files"
       else printf '%s\n' "$FACTORY_OUT_FINAL_FILES" | sed -n "s/^KEPT[^:]*: [0-9]* files in /Release files: /p"; fi
       if [ -s "{{run.dir}}/final-remote" ]; then echo "Remote: $(head -n 1 "{{run.dir}}/final-remote")"; fi
+      FACTORY_STANDING_QUEUE="{{run.dir}}/../../standing-followups" node "$FACTORY_TOOLS/standing-decisions.mjs" followups "{{run.dir}}" || { echo "standing decisions: the accepted findings could not be saved in the queue of follow-up stories (see the line above) — this step fails; resume the run to try again"; exit 1; }
+      [ -s "{{run.dir}}/standing-accepted.md" ] && { echo; cat "{{run.dir}}/standing-accepted.md"; }
       if [ -s "{{run.dir}}/contracts.md" ]; then cat "{{run.dir}}/contracts.md"; fi
     on_success: end
   - id: final_rejected

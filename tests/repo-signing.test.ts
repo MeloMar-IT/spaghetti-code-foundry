@@ -38,7 +38,7 @@ const OWNER = "11111111-1111-4111-8111-111111111111";
 const OTHER = "22222222-2222-4222-8222-222222222222";
 const KEY_ID = "33333333-3333-4333-8333-333333333333";
 
-type Rec = { id: string; url: string; owner?: string; method?: string; settings?: { signing_key?: string; signers?: string[] } };
+type Rec = { id: string; url: string; owner?: string; method?: string; settings?: { signing_key?: string; signers?: string[]; require_signed?: true } };
 const rec = (over: Partial<Rec> = {}): Rec => ({ id: "aaaaaaaa-1111-4111-8111-111111111111", url: "https://github.com/acme/app", owner: OWNER, method: "none", settings: { signing_key: KEY_ID }, ...over });
 const sources = (records: Rec[], extra: Partial<SigningSources> = {}): SigningSources => ({
   records: () => records,
@@ -69,6 +69,17 @@ describe("signingFor", () => {
   it("is on with the key and the signers, for any case and a .git suffix", () => {
     const r = rec({ url: "https://github.com/Acme/App.git", settings: { signing_key: KEY_ID, signers: [KEY_B] } });
     expect(signingFor(OWNER, "acme/app", sources([r]))).toEqual({ kind: "on", key: "fake private key text\n", signers: [KEY_B] });
+  });
+
+  it("carries 'require signed commits' as required: true, only with a key", () => {
+    const on = signingFor(OWNER, "acme/app", sources([rec({ settings: { signing_key: KEY_ID, require_signed: true } })]));
+    expect(on).toEqual({ kind: "on", key: "fake private key text\n", signers: [], required: true });
+    const plain = signingFor(OWNER, "acme/app", sources([rec()]));
+    expect(plain.kind === "on" && "required" in plain).toBe(false);
+  });
+
+  it("refuses (never off) a record that requires signed commits and has no key", () => {
+    expect(signingFor(OWNER, "acme/app", sources([rec({ settings: { require_signed: true } })]))).toEqual({ kind: "refused", reason: SIGNING_KEY_MISSING });
   });
 
   it("refuses without an owner or without an own record only when signing is on for a record", () => {
@@ -248,6 +259,18 @@ describe("prepareSignStep", () => {
     expect(readFileSync(join(signDir(run), "allowed_signers"), "utf8")).toBe(allowedSignersText(KEY_A, [KEY_B]));
     expect(env.GIT_CONFIG_KEY_1).toBe("user.signingKey");
     expect(env.GIT_CONFIG_VALUE_1).toBe(join(signDir(run), "key"));
+  });
+
+  it("sets FACTORY_REQUIRE_SIGNED and SCF_REQUIRE_SIGNED only when signed commits are required", () => {
+    const run = join(tmp, "run");
+    mkdirSync(run);
+    const plain = prepareSignStep(on, run, {}, () => KEY_A).env;
+    expect(plain.FACTORY_REQUIRE_SIGNED).toBeUndefined();
+    expect(plain.SCF_REQUIRE_SIGNED).toBeUndefined();
+    const req = prepareSignStep({ ...on, required: true }, run, {}, () => KEY_A).env;
+    expect(req.FACTORY_REQUIRE_SIGNED).toBe("yes");
+    expect(req.SCF_REQUIRE_SIGNED).toBe("yes");
+    expect(req.FACTORY_SIGNING).toBe("on");
   });
 
   it("replaces a leftover sign folder, and a leftover sign-in file", () => {

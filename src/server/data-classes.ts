@@ -13,7 +13,7 @@ export const GRANTABLE_CLASSES: readonly GrantableClass[] = ["inbox", "summary",
 /** The rule keys (`METHOD path`) of each grantable class. Families of the inbox class are in INBOX_FAMILIES. */
 export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   diff: ["GET runs/:id/diff"],
-  log: ["GET runs/:id/events", "GET runs/:id/transcript/:n", "GET audit", "GET repos/:id/preview", "GET product-faults/:id"],
+  log: ["GET runs/:id/events", "GET runs/:id/transcript/:n", "GET runs/:id/security-gate", "GET audit", "GET repos/:id/preview", "GET product-faults/:id"],
   inbox: [
     "POST product-faults/:id/hotfix", "POST runs/:id/not-now", "POST runs/:id/answer", "POST runs/:id/approve", "POST runs/:id/reject", "POST runs/:id/checks/add", "POST runs/:id/checks",
     "GET your-turn", "POST your-turn/dismiss", "POST your-turn/restore", "GET your-turn/detail", "POST your-turn/act", "POST your-turn/change", "GET your-turn/mine", "GET clarity", "GET notices",
@@ -25,7 +25,7 @@ export const CLASS_KEYS: Readonly<Record<GrantableClass, readonly string[]>> = {
   ],
   admin: [
     "GET info", "GET watchers", "POST watchers/:id/tick", "POST watchers/:id/pause", "POST watchers/:id/resume", "GET governor", "GET busy", "POST busy", "DELETE busy",
-    "GET monitor", "GET reliability", "GET reliability/week", "POST reliability/override", "GET monitor/findings/:id", "GET monitor/trends", "POST monitor/story", "POST monitor/off", "POST monitor/on", "POST monitor/mutes", "DELETE monitor/mutes/:id", "POST monitor/retry",
+    "GET monitor", "GET reliability", "GET reliability/week", "GET reliability/rounds", "POST reliability/override", "GET monitor/findings/:id", "GET monitor/trends", "POST monitor/story", "POST monitor/off", "POST monitor/on", "POST monitor/mutes", "DELETE monitor/mutes/:id", "POST monitor/retry",
     "POST clean", "GET providers", "POST providers/test", "GET onboarding/progress", "PUT onboarding/progress", "DELETE onboarding/progress",
     "POST onboarding/sign-in", "POST onboarding/test-call", "GET starters", "POST starters/:id/project", "GET setup-check", "GET evals",
     "GET flows", "GET flows/:name", "PUT flows/:name", "DELETE flows/:name", "GET promotions", "POST promotions",

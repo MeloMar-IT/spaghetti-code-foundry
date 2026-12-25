@@ -48,10 +48,10 @@ describe("findings_list", () => {
     expect(JSON.parse(readFileSync(join(home, "findings.json"), "utf8")).collect.findings).toEqual([]);
   });
 
-  it("with failing tests and a [high] review point, goes to the one fix step, and the file has both", async () => {
+  it("with failing tests and a [high] review point, goes on to rule_fix (then the one fix step), and the file has both", async () => {
     const r = await run("findings_list", first(FAILED, HIGH), { FACTORY_FAILED_RUN_TESTS: "1" });
     expect(r.ok).toBe(true);
-    expect(r.next).toBe("fix_findings");
+    expect(r.next).toBe("rule_fix");
     expect(r.output).toContain("FINDINGS: 2 (1 block)");
     expect(r.output).toContain("ROUND_CAUSE: tests");
     const saved = JSON.parse(readFileSync(join(home, "findings.json"), "utf8")) as { collect: { findings: Array<{ sources: string[]; blocking: boolean; file?: string }> } };
@@ -61,7 +61,7 @@ describe("findings_list", () => {
   it("a review point alone gives the cause review", async () => {
     const r = await run("findings_list", first("result: PASSED", HIGH));
     expect(r.output).toContain("ROUND_CAUSE: review");
-    expect(r.next).toBe("fix_findings");
+    expect(r.next).toBe("rule_fix");
   });
 
   it("when the file cannot be written, exits 1, does not route on, and keeps the earlier file", async () => {
@@ -261,7 +261,10 @@ describe("the wiring of the generated flow", () => {
     expect(prompt).toContain("{{run.dir}}/findings.json");
     expect(prompt).toContain("{{steps.findings_list.output}}");
     expect(prompt).toContain("DISAGREE F<n>");
-    expect(edges(flow, "findings_list").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "fix_findings"]);
+    expect(prompt).toContain("{{steps.rule_fix.output}}");
+    expect(edges(flow, "findings_list").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "rule_fix"]);
+    expect(edges(flow, "rule_fix").sort((a, b) => a.localeCompare(b))).toEqual(["docs", "fail", "fix_findings"]);
+    expect(stepOf(flow, "rule_fix")).toMatchObject({ jump_only: true, max_visits: 1 });
     expect(ids(flow).filter((id) => /^(fix_|address_)/.test(id) && id !== "fix_findings" && !["fix_guard", "fix_chain", "address_reliability", "fix_tests_3", "fix_fixed_tests", "fix_develop", "fix_back", "fix_scan_gate"].includes(id))).toEqual([]);
   });
 
