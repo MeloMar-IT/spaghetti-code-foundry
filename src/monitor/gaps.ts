@@ -14,6 +14,7 @@ export const GAPS_OF: Record<IncidentKind, readonly GapKind[]> = {
   "watchdog-restart": ["detector", "chain-test"],
   budget: ["detector", "chain-test"],
   "restore-drill": ["detector", "chain-test"],
+  "product-fault": ["cause-test", "early-signal"],
 };
 
 interface GapText {
@@ -42,13 +43,28 @@ const TEXT: Record<GapKind, GapText> = {
     todo: "Let the step that failed try again, a few times and not forever, and write each try to the log.",
     accept: "A unit test shows one failure is retried, and that the retries stop after the limit.",
   },
+  "cause-test": {
+    title: "Add a test for the cause",
+    gap: "No test caught the cause of this fault before it was released.",
+    todo: "Add a test that fails on the cause of this fault, as its bug story and the postmortem describe it, and passes with the fix.",
+    accept: "The test fails without the fix and passes with it, and it stays fast.",
+  },
+  "early-signal": {
+    title: "Report this fault sooner",
+    gap: "The fault was seen only once the product reported it in use.",
+    todo: "Add an alert or a health check to the product that reports this kind of fault when it happens, and send it to the Foundry's signed alert route.",
+    accept: "A test shows the alert or health check fires for this fault, and stays quiet in a healthy case.",
+  },
 };
 
 export const gapTitle = (incident: IncidentKind, gap: GapKind): string => `${TEXT[gap].title} after: ${kindTitle(incident)}`;
 
 /** One story per gap kind of an incident kind that is open: a second incident of the same kind links to it. */
-export const gapMarker = (incident: IncidentKind, gap: GapKind): string => markerFor(`postmortem-gap|${incident}|${gap}`);
-export const gapHash = (incident: IncidentKind, gap: GapKind): string => markerHash(`postmortem-gap|${incident}|${gap}`);
+const gapKey = (incident: IncidentKind, gap: GapKind, id?: string): string =>
+  incident === "product-fault" ? `postmortem-gap|${incident}|${id ?? ""}|${gap}` : `postmortem-gap|${incident}|${gap}`;
+/** A product fault has its own story per fault: its marker has the incident id. The other kinds keep their old marker. */
+export const gapMarker = (incident: IncidentKind, gap: GapKind, id?: string): string => markerFor(gapKey(incident, gap, id));
+export const gapHash = (incident: IncidentKind, gap: GapKind, id?: string): string => markerHash(gapKey(incident, gap, id));
 
 /** The gaps of an incident, in fixed order, without a story yet. */
 export const gapsOf = (i: Pick<Incident, "kind">): GapRef[] => GAPS_OF[i.kind].map((kind) => ({ kind }));
@@ -56,15 +72,17 @@ export const gapsOf = (i: Pick<Incident, "kind">): GapRef[] => GAPS_OF[i.kind].m
 export interface GapStory { title: string; body: string }
 
 /** The story: a fixed text from the incident kind and the gap kind, with the postmortem issue and, when allowed, the epic. */
-export function gapStory(i: Pick<Incident, "kind" | "start">, gap: GapKind, o: { postmortem: string; epic?: number }): GapStory {
+export function gapStory(i: Pick<Incident, "kind" | "start"> & Partial<Pick<Incident, "id" | "evidence">>, gap: GapKind, o: { postmortem: string; epic?: number }): GapStory {
   const t = TEXT[gap];
+  const bug = i.evidence?.story;
   const body = [
     `A postmortem of an incident shows a gap. ${t.gap}`,
     `Incident: ${kindTitle(i.kind)}, ${dateOfStart(i)}. Postmortem: ${o.postmortem}`,
+    ...(bug !== undefined ? [`Bug story: #${bug}`] : []),
     ...(o.epic !== undefined ? [`**Epic:** #${o.epic}`] : []),
     `### What to do\n\n${t.todo}`,
     `### Acceptance criteria\n\n- [ ] ${t.accept}\n- [ ] The tests of the project pass.`,
-    gapMarker(i.kind, gap),
+    gapMarker(i.kind, gap, i.id),
   ].join("\n\n");
   return { title: gapTitle(i.kind, gap), body };
 }

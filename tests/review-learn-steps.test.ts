@@ -7,7 +7,9 @@ import { loadFlow } from "../src/flow/load.js";
 import type { Flow } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { markerText, parseRecord, REVIEW_FORM } from "../src/review-learn.js";
+import { repoKey } from "../src/security-learn.js";
 import { parseRulesSection } from "../src/sonar-learn.js";
+import { parseSeen, parseSubmission, REQUEST_FILE, ruleFileContent, ruleRef, RULES_DIR, seenFile, submittedFile } from "../src/send-back-rules.js";
 
 // The steps of the rules learned from repeated review findings (#1756): review_learn and review_learn_pr run alone on a real git checkout
 // with a bare remote and the fake gh; the answers of Claude and Codex are made up. The decisions are unit tests (tests/review-learn.test.ts).
@@ -21,6 +23,7 @@ const CODEX = { FACTORY_AGENT_OF_REVIEW_LEARN_CHECK: "Codex" };
 const ERRORS = "[high] the handler swallows an error";
 const LOCKS = "[high] a deadlock in the queue";
 const DAY = 86_400_000;
+const KEY = repoKey("acme/app");
 
 let root: string, template: string, flow: Flow;
 let tmp: string, work: string, remote: string, data: string, log: string;
@@ -366,6 +369,12 @@ describe("rules that did not help", () => {
     const before = snapshot();
     const first = await step("review_learn");
     expect(first.output).toMatch(/^REVIEW LEARN: commit — 1 drops/);
+    // the visit leaves the day each rule reached develop for the server (#1760): kinds, times and hashes, never the text of a rule
+    const seenText = readFileSync(join(data, RULES_DIR, seenFile(KEY)), "utf8");
+    const seen = parseSeen(seenText);
+    expect(seen).toMatchObject({ whole: true, asked: [], rules: [{ kind: "error-handling", ref: ruleRef(LINE) }] });
+    expect(Math.abs(Date.parse(seen?.rules[0]?.at ?? "") - (Date.now() - 20 * DAY))).toBeLessThan(DAY);
+    expect(seenText).not.toContain(LINE);
     expect(first.output).toMatch(/\nREVIEW DROP: error-handling — not helping: 3 stories in 20 days since \d{4}-\d{2}-\d{2}, 3 stories in the 30 days before/);
     const pr = await step("review_learn_pr");
     expect(pr.output).toMatch(/REVIEW LEARN: ready — 0 lines, 1 removed/);
@@ -443,5 +452,68 @@ describe("rules that did not help", () => {
     git(work, "push", "-q", "origin", "develop");
     stories(3, ERRORS, 3);
     expect((await step("review_learn")).output).not.toContain("REVIEW DROP");
+  });
+});
+
+describe("a rule proposal of the server (#1760)", () => {
+  const ID = "review-2026-12-07";
+  const ask = () => {
+    mkdirSync(join(data, RULES_DIR), { recursive: true });
+    writeFileSync(join(data, RULES_DIR, REQUEST_FILE), ruleFileContent({ proposals: [{ id: ID, repos: [KEY] }] }));
+  };
+  const submission = (run: string) => join(data, RULES_DIR, submittedFile(ID, run));
+
+  it("proposes the top kind below the threshold, records the line it submitted and then sees that line on develop", async () => {
+    ask();
+    stories(1);
+    const { first, pr } = await round();
+    expect(first.output).toMatch(/^REVIEW LEARN: write — 1 kinds/);
+    expect(pr.output).toMatch(/REVIEW LEARN: ready — 1 lines/);
+    expect(parseSubmission(readFileSync(submission("r1"), "utf8"))).toEqual({ id: ID, repo: KEY, kind: "error-handling", ref: ruleRef(LINE) });
+    merge("r1");
+    outputs = new Map();
+    await step("review_learn", {}, {}, { run: "r2" });
+    expect(parseSeen(readFileSync(join(data, RULES_DIR, seenFile(KEY)), "utf8"))).toMatchObject({ asked: [ID], rules: [{ ref: ruleRef(LINE) }] });
+  });
+
+  it("pushes no line when the submission cannot be written, and does both at the next visit", async () => {
+    ask();
+    stories(1);
+    mkdirSync(join(submission("r1"), "in-the-way"), { recursive: true });
+    const failed = await round();
+    expect(failed.pr.output).not.toContain("REVIEW LEARN: ready");
+    expect(remoteBranches()).not.toContain("review-rules/proposal-r1");
+    rmSync(submission("r1"), { recursive: true });
+    outputs = new Map();
+    await round({ run: "r2" });
+    expect(parseSubmission(readFileSync(submission("r2"), "utf8"))).toMatchObject({ ref: ruleRef(LINE) });
+    expect(remoteBranches()).toContain("review-rules/proposal-r2");
+  });
+
+  it("finds a submitted line after the record of it could not be written, also when the line is gone again", async () => {
+    ask();
+    stories(1);
+    await round();
+    merge("r1");
+    const seen = join(data, RULES_DIR, seenFile(KEY));
+    const last = readFileSync(seen, "utf8");
+    // the write fails while the line is on develop: the older record stays, and it does not have the line
+    rmSync(seen);
+    mkdirSync(seen);
+    outputs = new Map();
+    await step("review_learn", {}, {}, { run: "r2" });
+    rmSync(seen, { recursive: true });
+    writeFileSync(seen, last);
+    expect(parseSeen(last)?.rules).toEqual([]);
+    // the line is removed before the next visit that can write
+    git(work, "checkout", "-q", "develop");
+    git(work, "reset", "-q", "--hard", "origin/develop");
+    writeFileSync(join(work, "CLAUDE.md"), "# Project\n");
+    git(work, "add", "-A");
+    git(work, ...IDENTITY, "commit", "-q", "-m", "remove");
+    git(work, "push", "-q", "origin", "develop");
+    outputs = new Map();
+    await step("review_learn", {}, {}, { run: "r3" });
+    expect(parseSeen(readFileSync(seen, "utf8"))).toMatchObject({ whole: true, asked: [ID], rules: [{ kind: "error-handling", ref: ruleRef(LINE) }] });
   });
 });

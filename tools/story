@@ -7,7 +7,9 @@
 //   story create --title <title> [--label <label>]...          create a story from stdin; prints its address
 //   story close --reason <completed|"not planned">             close the issue
 //   story label [--add <label>] [--remove <label>]...          change the labels of the issue
-//   story open-stories --limit <1-1000> [--comments]           the open stories as JSON (live gh: its exit status)
+//   story open-stories --limit <1-1000> [--comments] [--state open|all] [--timeout-sec <1-3600>]   the open stories (`--state all`: closed ones too, with `state`) as JSON (live gh: its exit status)
+//   story open-stories --state all                             without --limit: every story, open and closed, with state, url and author;
+//                                                              all pages are read, or the call fails (nothing printed)
 //   story pr-find <branch> | pr-review-decision <branch>       print the address or the review decision of the branch's pull request
 //   story pr-list --head <branch> --base <branch>              the open pull requests of a branch pair, as JSON
 //   story pr-open --head <branch> [--base <branch>] --title <title> [--draft]   open a pull request with stdin as its text (live gh)
@@ -17,6 +19,7 @@
 //   story pr-ready <pr> [--undo]                               mark a pull request ready, or back to a draft
 //   story pr-close <pr>                                        close a pull request without a merge (delivery, like pr-open)
 //   story login                                                print the login gh acts as
+//   story comment-author <comment id>                          print the login of one comment's author ("name[bot]" for an app)
 //   story pr-text <pr> | pr-review-comments <pr> | pr-reviews <pr>   print what a pull request holds, as text
 //   story ci-last --branch <branch>                            the newest completed GitHub CI run of each workflow on the branch, as JSON (GitHub only)
 //   story ci-failed-run --branch <branch>                      the id of the newest failed CI run of the branch, or nothing (store: ciLatestFailed)
@@ -95,8 +98,12 @@ const COMMANDS = new Map([
     run: async (c) => { await c.store.setLabels(c.issue, c.values.get("--add"), c.repeats.get("--remove") ?? []); },
   }],
   ["open-stories", {
-    values: ["--limit"], switches: ["--comments"], required: ["--limit"], limit: "--limit",
-    run: (c) => c.store.stepOpenStories({ limit: Number(c.values.get("--limit")), comments: c.switches.has("--comments") }),
+    values: ["--limit", "--state", "--timeout-sec"], switches: ["--comments"], required: ["--limit"], limit: "--limit",
+    run: (c) => {
+      const state = c.values.get("--state");
+      if (state !== undefined && state !== "open" && state !== "all") return Promise.reject(new Error("story: --state must be open or all\n"));
+      return c.store.stepOpenStories({ ...(c.values.has("--limit") ? { limit: Number(c.values.get("--limit")) } : {}), comments: c.switches.has("--comments"), ...(state === "all" ? { state: "all" } : {}), timeoutMs: timeoutMs(c) });
+    },
   }],
   ["pr-find", { arg: "branch", values: ["--timeout-sec"], run: (c) => c.store.stepFindChange(c.arg, timeoutMs(c)) }],
   ["pr-review-decision", { arg: "branch", run: (c) => c.store.stepReviewDecision(c.arg) }],
@@ -116,6 +123,7 @@ const COMMANDS = new Map([
   ["pr-ready", { arg: "pr", switches: ["--undo"], run: (c) => c.store.stepSetReady(Number(c.arg), !c.switches.has("--undo")) }],
   ["pr-close", { arg: "pr", gated: true, run: async (c) => { await c.store.closeChange(Number(c.arg)); } }],
   ["login", { run: (c) => (c.store.stepLogin ? c.store.stepLogin() : Promise.reject(new Error("story: there is no login for this store\n"))) }],
+  ["comment-author", { arg: "comment", run: (c) => (c.store.stepCommentAuthor ? c.store.stepCommentAuthor(Number(c.arg)) : Promise.reject(new Error("story: there are no comment authors for this store\n"))) }],
   ["pr-text", prText("stepChangeText")],
   ["pr-review-comments", prText("stepReviewComments")],
   ["pr-reviews", prText("stepReviews")],
@@ -167,17 +175,19 @@ for (let i = 0; i < rest.length; i++) {
 }
 if (spec.arg === "pr" && !(arg !== undefined && PR.test(arg))) fail("give the pull request number");
 if (spec.arg === "run" && !(arg !== undefined && RUN.test(arg))) fail("give the CI run number");
+if (spec.arg === "comment" && !(arg !== undefined && /^[1-9]\d{0,14}$/.test(arg))) fail("give a comment id");
 if (spec.arg === "login" && !(arg !== undefined && LOGIN.test(arg))) fail("give a login");
 if (spec.arg === "branch" && arg === undefined) fail("give the branch");
 if (spec.arg === "branch" && !branchOk(arg)) fail(`not a branch: ${arg}`);
-for (const f of spec.required ?? []) if (!values.has(f)) fail(`${sub} needs ${f} <value>`);
+const allStories = values.get("--state") === "all";
+for (const f of spec.required ?? []) if (!values.has(f) && !(allStories && f === "--limit")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.nonEmpty ?? []) if (values.get(f) === "" || (repeats.get(f) ?? []).includes("")) fail(`${sub} needs ${f} <value>`);
 for (const f of spec.branches ?? []) if (values.has(f) && !branchOk(values.get(f))) fail(`not a branch: ${values.get(f)}`);
 for (const [f, ok] of Object.entries(spec.oneOf ?? {})) if (!ok.includes(values.get(f))) fail(`${f} must be ${ok.join(" or ")}`);
 if (spec.anyOf && !spec.anyOf.some((f) => values.has(f) || repeats.has(f))) fail(`${sub} needs ${spec.anyOf.join(" or ")}`);
 const limitSec = values.get("--timeout-sec");
 if (limitSec !== undefined && !(/^[1-9]\d{0,3}$/.test(limitSec) && Number(limitSec) <= 3600)) fail("--timeout-sec must be 1 to 3600");
-if (spec.limit && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
+if (spec.limit && values.has(spec.limit) && !(/^[1-9]\d{0,3}$/.test(values.get(spec.limit)) && Number(values.get(spec.limit)) <= 1000)) fail(`${spec.limit} must be 1 to 1000`);
 
 // A repository on a code platform a plugin supplies (#1876): only pr-open and pr-merge work, through the server's request folder of
 // this step. Every other pr- and ci- command is refused before the store is loaded, so no gh is called for a repository that is not on GitHub.

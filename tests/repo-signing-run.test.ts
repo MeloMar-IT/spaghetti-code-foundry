@@ -110,6 +110,28 @@ describe.skipIf(!CAN_SIGN)("a step with sign: true", () => {
     expect(out(s, "b").split("\n")).toEqual(["signing=none", "1", "0"]);
   });
 
+  it("gives FACTORY_REQUIRE_SIGNED only to a sign step of a repository that requires signed commits, even when the server has it set (#1820)", async () => {
+    const cred = addCredential({ userId: user.id, type: "ssh-key", name: "signing", secret: openKey });
+    const repo = addRepo(user.id, { url: "https://github.com/acme/app", method: "none" });
+    setRepoSettings(repo.id, { signing_key: cred.id, require_signed: true });
+    const show = 'echo "f=${FACTORY_REQUIRE_SIGNED:-none} s=${SCF_REQUIRE_SIGNED:-none}"';
+    process.env.FACTORY_REQUIRE_SIGNED = "yes";
+    process.env.SCF_REQUIRE_SIGNED = "yes";
+    try {
+      const s = await go(mini(signed("a", show), plain("b", show)));
+      expect(s.status).toBe("succeeded");
+      expect(out(s, "a")).toBe("f=yes s=yes");
+      expect(out(s, "b")).toBe("f=none s=none");
+    } finally {
+      delete process.env.FACTORY_REQUIRE_SIGNED;
+      delete process.env.SCF_REQUIRE_SIGNED;
+    }
+    // Without the setting a sign step does not have it, whatever the server has.
+    setRepoSettings(repo.id, { signing_key: cred.id });
+    const plainRun = await go(mini(signed("a", show)));
+    expect(out(plainRun, "a")).toBe("f=none s=none");
+  });
+
   /** Runs the flow; the caller asserts the refusal. The script would touch `ran`, which must never exist. */
   const refusedRun = async (extra: { owner?: string | undefined } = {}, flow = mini(signed("a", "touch {{run.dir}}/ran"))) => {
     const s = await go(flow, extra);

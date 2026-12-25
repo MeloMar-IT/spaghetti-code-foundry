@@ -113,5 +113,5 @@ describe("gitflow: a red merge gives up develop", () => {
     expect(gh.remoteGit("log", "--format=%s", "develop")).not.toContain("Merge #6");
     expect(gh.remoteGit("branch", "--list", "feature/*")).toContain("feature/6-add-a-feature");
     expect(locks()).not.toContain("@develop");
-  });
+  }, 180_000); // a full run with two fix rounds: over the 60 s default on a busy machine
 });

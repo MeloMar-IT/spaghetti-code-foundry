@@ -45,6 +45,12 @@ describe("inOpenSequence", () => {
     expect(at([record("merge_develop"), record("push_develop"), record("merge_develop")], "x")).toBe(true);
     expect(at([record("sonar_deliver_merge")], "x")).toBe(true);
     expect(at([record("sonar_deliver_merge"), record("sonar_deliver_end")], "x")).toBe(false);
+    // the version raise (#1845): open from version_raise; its end, its push or the verify it goes straight to when there is nothing to do close it
+    expect(at([record("version_raise")], "version_tests")).toBe(true);
+    expect(at([record("version_raise"), record("version_push", "MOVED"), record("version_raise")], "x")).toBe(true);
+    expect(at([record("version_raise"), record("version_push", "COMMIT: abc")], "x")).toBe(false);
+    expect(at([record("version_raise"), record("version_end")], "x")).toBe(false);
+    expect(at([record("version_raise", "VERSION: skip — nothing to release"), record("verify")], "rehearsal")).toBe(false);
     expect(at([record("g/merge_main")], "x")).toBe(true);
     expect(at([record("merge_back"), record("hotfix_done")], "report")).toBe(false);
     expect(inOpenSequence({ history: "no" as unknown as StepRecord[] }, "x")).toBe(false);

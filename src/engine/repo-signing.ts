@@ -30,7 +30,7 @@ export class SigningError extends Error {
   }
 }
 
-export type Signing = { kind: "off" } | { kind: "on"; key: string; signers: string[] } | { kind: "refused"; reason: string };
+export type Signing = { kind: "off" } | { kind: "on"; key: string; signers: string[]; required?: true } | { kind: "refused"; reason: string };
 export const SIGNING_OFF: Signing = { kind: "off" };
 
 interface SigningRecord {
@@ -38,7 +38,7 @@ interface SigningRecord {
   url: string;
   owner?: string;
   method?: string;
-  settings?: { signing_key?: string; signers?: string[] };
+  settings?: { signing_key?: string; signers?: string[]; require_signed?: true };
 }
 
 /** Where the lookup reads from; tests give fakes. */
@@ -92,12 +92,14 @@ export function signingFor(owner: string | undefined, repoName: string | undefin
   const own = matches.find((r) => r.owner === owner);
   if (!own) return onAny ? refused(SIGNING_NO_RECORD) : SIGNING_OFF;
   const keyId = own.settings?.signing_key;
-  if (keyId === undefined) return SIGNING_OFF;
+  const required = own.settings?.require_signed === true;
+  // "Require signed commits" without a key must not switch the gate off.
+  if (keyId === undefined) return required ? refused(SIGNING_KEY_MISSING) : SIGNING_OFF;
   try {
     if (!src.credentials(owner).some((c) => c.id === keyId && c.type === "ssh-key")) return refused(SIGNING_KEY_MISSING);
     const key = src.secret(owner, keyId);
     if (typeof key !== "string" || key.trim() === "") return refused(SIGNING_KEY_UNREADABLE);
-    return { kind: "on", key, signers: [...(own.settings?.signers ?? [])] };
+    return { kind: "on", key, signers: [...(own.settings?.signers ?? [])], ...(required ? { required: true as const } : {}) };
   } catch (e) {
     return refused(e instanceof CredentialError && e.code === "not-found" ? SIGNING_KEY_MISSING : SIGNING_KEY_UNREADABLE);
   }
@@ -236,5 +238,6 @@ export function prepareSignStep(
   chmodSync(keyFile, 0o600);
   const pub = publicKey(keyFile);
   writeFileSync(join(sign, "allowed_signers"), allowedSignersText(pub, signing.signers), { mode: 0o600 });
-  return { env: signEnv(sign, env) };
+  const required = signing.required ? { FACTORY_REQUIRE_SIGNED: "yes", SCF_REQUIRE_SIGNED: "yes" } : {};
+  return { env: { ...signEnv(sign, env), ...required } };
 }

@@ -12,10 +12,9 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigSchema } from "../src/config.js";
-import { runFlow } from "../src/engine/runner.js";
-import { explainError } from "../src/errors.js";
+import { resumeRun, runFlow } from "../src/engine/runner.js";
 import { loadFlow } from "../src/flow/load.js";
-import { nextStepEnv } from "../src/next-step.js";
+import { asksQuestions, nextStepEnv } from "../src/next-step.js";
 import { StepSchema, type ClaudeStep, type Flow, type Step } from "../src/flow/schema.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
 import { cleanup, project } from "./helpers/risky.js";
@@ -99,12 +98,20 @@ describe("risky_round alone (the step that decides)", () => {
 });
 
 describe("the reliability loop of issue-gitflow", () => {
-  it("a reviewer that keeps asking for changes: two fix rounds, then the run stops at risky_round with a clear reason", async () => {
+  it("a reviewer that keeps asking for changes: two fix rounds, then the owner is asked (#1896), and B files the open findings", async () => {
     // a real git repository with a risky path; the test runner is a program on PATH that logs each call and the fixes made by then
     const calls = "../vitest-calls";
     const p = project({
       runner: ["vitest", `echo "$* fixes=$(cat reliability-fix.txt 2>/dev/null | wc -l | tr -d ' ')" >> ${calls}\nprintf '%s' '{"testResults":[{"name":"a.test.js","status":"passed","assertionResults":[{"status":"passed"}]}]}' > "$FACTORY_TEST_REPORT_DIR/test-report.json"`],
     });
+    // the question and the follow-up issues go through the real story tool and the fake gh
+    copyFileSync(resolve("tests/fixtures/fake-gh.sh"), join(p.bin, "gh"));
+    chmodSync(join(p.bin, "gh"), 0o755);
+    const ghLog = join(tmp, "gh.log");
+    writeFileSync(ghLog, "");
+    vi.stubEnv("FAKE_GH_LOG", ghLog);
+    vi.stubEnv("FAKE_GH_COMMENTS_FROM_LOG", "1");
+    vi.stubEnv("FAKE_GH_CLI_ISSUES", "1");
     vi.stubEnv("PATH", `${p.bin}${delimiter}${process.env.PATH ?? ""}`);
     const reviews = join(tmp, "reviews.jsonl");
     const fixes = join(tmp, "fixes.jsonl");
@@ -115,19 +122,29 @@ describe("the reliability loop of issue-gitflow", () => {
       StepSchema.parse({ id: "implement", type: "claude", prompt: "Implement GitHub issue below\n# #6: a story", on_success: "recheck" }),
       // a recheck (#1755): a step asked for it, so risky_collect sends a blocked review to reliability_question and the fix round, as the loop did before
       plain("recheck", 'echo final_guard > "{{run.dir}}/risky-return"', "risky_check"),
-      keep("risky_check"), keep("reliability_review"), keep("risky_collect"), keep("reliability_question"), keep("risky_round"), keep("address_reliability"), keep("run_tests_3"),
-      stub("fix_chain", "echo fixed chain"), stub("fix_tests_3", "echo fixed tests"), stub("risky_approve", "echo 'NEXT: docs'"),
+      keep("risky_check"), keep("reliability_review"), keep("risky_collect"), keep("reliability_question"), keep("reliability_reread"), keep("reliability_pass_over"),
+      keep("risky_round"), keep("address_reliability"), keep("run_tests_3"),
+      // the gitflow stop resumes at claim_areas first (a stub: the areas are free), then at the reread
+      StepSchema.parse({ id: "claim_areas", type: "shell", run: "echo 'RESUME: reliability_reread'", routes: [{ if: "^RESUME: reliability_reread\\s*$", goto: "reliability_reread" }], on_success: "docs" }),
+      stub("fix_chain", "echo fixed chain"), stub("fix_tests_3", "echo fixed tests"),
+      // the real settle prints what was passed over; the approval itself is tested in risky-approval.test.ts
+      stub("risky_approve", 'node "$FACTORY_TOOLS/risky-findings.mjs" settle "{{run.dir}}"\necho \'NEXT: docs\''),
       plain("docs", "echo docs"),
     ];
     const flow: Flow = { ...real, steps, workspace: "inplace" };
-    const s = await runFlow(flow, { task: "t", repo: p.dir, runsDir: join(tmp, "runs"), claudeBin, codexBin, vars: VARS, config });
+    const s = await runFlow(flow, { task: "t", repo: p.dir, runsDir: join(tmp, "runs"), claudeBin, codexBin, vars: { ...VARS, github_repo: "o/r" }, config });
 
-    expect(s.status).toBe("failed");
-    expect(s.reason).toBe('step "risky_round" exceeded max_visits (2)');
-    expect(explainError(s.reason).why).toBe("it used all its attempts");
-    // no DISAGREE line: the gate of reliability_question asks nothing and the round goes on
+    // no DISAGREE line, so the gate asks nothing until the two rounds are used up; then it asks the owner instead of failing the run
+    expect(s.reason).toMatch(/^stopped at step "reliability_question"/);
+    expect(s.status).toBe("stopped");
+    expect(asksQuestions(s)).toBe(true);
     const round = ["risky_check", "reliability_review", "risky_collect", "reliability_question", "risky_round", "address_reliability", "run_tests_3"];
     expect(s.history.map((h) => h.id)).toEqual(["implement", "recheck", ...round, ...round, "risky_check", "reliability_review", "risky_collect", "reliability_question"]);
+    const ghComments = (): string[] => [...readFileSync(ghLog, "utf8").matchAll(/^--- comment on #(\d+):\n([\s\S]*?)\n--- end comment$/gm)].map((m) => m[2] ?? "");
+    expect(ghComments()).toHaveLength(1);
+    for (const part of ["**Q1.", "- **A — one more fix round:**", "- **B — go on without the fix:**", "- **C — stop the story:**", "**Recommendation:** A", "- **F1** [high] `src/story.ts:3`"]) {
+      expect(ghComments()[0]).toContain(part);
+    }
     // the reviewer ran on Codex, the coder was called twice
     for (const h of s.history.filter((x) => x.id === "reliability_review")) expect(h.agent ?? "", "the reviewer ran on Codex").toMatch(/^codex/);
     expect(readFileSync(join(p.dir, "reliability-fix.txt"), "utf8")).toBe("fixed\nfixed\n");
@@ -149,7 +166,26 @@ describe("the reliability loop of issue-gitflow", () => {
     const suite = readFileSync(join(p.root, "vitest-calls"), "utf8").trim().split("\n").filter((l) => !l.includes("a.test.js"));
     expect(suite.map((l) => l.replace(/^.*(fixes=\d+)$/, "$1"))).toEqual(["fixes=1", "fixes=2"]);
     expect(readFileSync(join(p.root, "vitest-calls"), "utf8").trim().split("\n").filter((l) => l.includes("a.test.js"))).toHaveLength(3);
-  }, 60_000);
+
+    // The owner answers B (a login with write access): one issue per open finding, one note that names it, then the approval and docs.
+    const own = ghComments().map((body) => ({ body, viewerDidAuthor: true }));
+    vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, { body: "B", viewerDidAuthor: false, author: { login: "owner" } }], labels: [] }));
+    const r = await resumeRun({ runId: s.runId, runsDir: join(tmp, "runs"), claudeBin, codexBin });
+    expect(r.status).toBe("succeeded");
+    expect(r.history.slice(s.history.length).map((h) => h.id)).toEqual(["claim_areas", "reliability_reread", "reliability_pass_over", "risky_approve", "docs"]);
+    const made = JSON.parse(readFileSync(`${ghLog}.cli-issues.json`, "utf8")) as Array<{ body: string; title: string }>;
+    expect(made).toHaveLength(1);
+    expect(made[0]?.body.trim().split("\n").at(-1)).toBe(`<!-- claude-factory run=${s.runId} reliability-followup=F1 -->`);
+    const notes = ghComments().filter((c) => c.includes("reliability-passed-over="));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain("https://github.com/o/r/issues/101");
+    expect(r.history.find((h) => h.id === "risky_approve")?.output).toContain("PASSED_OVER: F1 https://github.com/o/r/issues/101");
+    // a rerun of the filing makes no second issue and posts no second note
+    const again = await runShellStepAlone({ flow: real, stepId: "reliability_pass_over", workspace: p.dir, runDir: r.runDir, runId: s.runId, fakeTools: p.bin, vars: { ...VARS, github_repo: "o/r" } });
+    expect(again.exitCode).toBe(0);
+    expect(JSON.parse(readFileSync(`${ghLog}.cli-issues.json`, "utf8"))).toHaveLength(1);
+    expect(ghComments().filter((c) => c.includes("reliability-passed-over="))).toHaveLength(1);
+  }, 90_000);
 
 });
 
@@ -251,7 +287,7 @@ describe("reliability_question and reliability_reread alone", () => {
   /** The issue as gh lists it after the owner replies: the Foundry's comments (as logged), then the replies (not the Foundry's). */
   const owner = (...replies: string[]) => {
     const own = comments().map((body) => ({ body, viewerDidAuthor: true }));
-    vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, ...replies.map((body) => ({ body, viewerDidAuthor: false }))], labels: [] }));
+    vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, ...replies.map((body) => ({ body, viewerDidAuthor: false, author: { login: "owner" } }))], labels: [] }));
   };
   const state = () => JSON.parse(readFileSync(join(runDir, "reliability-findings.json"), "utf8")) as {
     question?: { id: string; posted: boolean; findings: Array<{ id: string }> };
@@ -442,7 +478,7 @@ describe("reliability_question and reliability_reread alone", () => {
     const own = comments().map((body) => ({ body, viewerDidAuthor: true }));
     const same = (body: string) => ({ body, viewerDidAuthor: true });
     vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({
-      comments: [...own, same("the report\n\n<!-- claude-factory run=r1 -->"), same("/defaults\n\n— taken by the Foundry itself. <!-- spaghetti-code-foundry auto-defaults -->"), same("B — keep it")],
+      comments: [...own, same("the report\n\n<!-- claude-factory run=r1 -->"), same("/defaults\n\n— taken by the Foundry itself. <!-- spaghetti-code-foundry auto-defaults -->"), { ...same("B — keep it"), author: { login: "owner" } }],
       labels: [],
     }));
     const read = await gate([REVIEW_1, REVIEW_2], [DISAGREE], "reliability_reread");
