@@ -76,7 +76,8 @@ describe("pr-review flow", { timeout: 60_000 }, () => {
     expect(prompt).not.toContain(TITLE);
     expect(readFileSync(join(s.workdir!, "pr.md"), "utf8")).toContain(TITLE);
     // the only write to GitHub in this run is the review
-    const writes = gh.ghLog().slice(logBefore).split("\n").filter((l) => l.startsWith("gh ") && /-X POST|comment|create|edit|merge|close/.test(l));
+    // (the paginated GraphQL read of the review threads has "comments" in its query: it is a read)
+    const writes = gh.ghLog().slice(logBefore).split("\n").filter((l) => l.startsWith("gh ") && !l.includes("--paginate") && /-X POST|comment|create|edit|merge|close/.test(l));
     expect(writes).toEqual(["gh api -X POST repos/acme/app/pulls/7/reviews --input -"]);
   });
 

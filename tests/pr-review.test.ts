@@ -1,9 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { addedLines, alreadyReviewed, checkConfirm, checkReview, planReview, prText, reviewMarker, type ChangedLines, type PlanInput } from "../src/review/pull-request.js";
+import {
+  MAX_OPEN_COMMENTS, MAX_REVIEWED_HEADS, addedLines, alreadyReviewed, checkConfirm, checkFixed, checkReview, intersectLines, isFoundryThread, openComments, openCommentsText,
+  planReview, prText, reviewMarker, reviewedHeads, scopeText, threadsToResolve, trustedReviewIds,
+  type ChangedLines, type PlanInput, type ReviewOfChange, type ThreadOfChange,
+} from "../src/review/pull-request.js";
 import type { Finding } from "../src/review/stories.js";
 import { GitHubStore } from "../src/stories/github-store.js";
 import { LocalStore } from "../src/stories/local-store.js";
-import { fakeGithub } from "./helpers/fake-github.js";
+import { fakeGithub, fakeThread, type FakeThread } from "./helpers/fake-github.js";
 
 // The pure logic of the pr-review flow (src/review/pull-request.ts) and the review calls of the story store.
 // The store part shares one fake gh for the file; each case works on its own part of its log.
@@ -47,7 +51,7 @@ describe("checkConfirm", () => {
   const answer = (o: unknown) => checkConfirm(JSON.stringify(o), ids);
   it("accepts every id once, in confirmed or dropped, also in a fenced answer", () => {
     const ok = { confirmed: [{ finding: "F1", reason: "r" }], dropped: [{ finding: "F2", reason: "x" }] };
-    expect(answer(ok).answer).toEqual(ok);
+    expect(answer(ok).answer).toEqual({ ...ok, fixed: [] });
     expect(checkConfirm(`Here:\n\`\`\`json\n${JSON.stringify(ok)}\n\`\`\``, ids).problems).toEqual([]);
   });
   it("names an unknown id, a missing id, a duplicate id, an unknown key and a bad reason", () => {
@@ -204,9 +208,188 @@ describe("the review calls of the store", () => {
   it("reads the reviews and the pull request", async () => {
     const store = new GitHubStore("acme/app");
     gh.setPrReviews([{ body: "x", commitId: HEAD, login: "bot" }]);
-    expect(await store.changeReviews(7)).toEqual([{ body: "x", commitId: HEAD, login: "bot" }]);
+    expect(await store.changeReviews(7)).toEqual([{ body: "x", commitId: HEAD, login: "bot", id: 1 }]);
     gh.setPrView({ number: 7, state: "OPEN", title: "T", body: "B", baseRefName: "main", headRefOid: HEAD });
     expect(await store.changeForReview(7)).toEqual({ number: 7, state: "OPEN", title: "T", body: "B", baseRefName: "main", headRefOid: HEAD });
+  });
+  it("keeps the id the review has on GitHub, and the place in the list for a posted review", async () => {
+    const store = new GitHubStore("acme/app");
+    gh.setPrReviews([{ body: "x", commitId: HEAD, login: "bot", id: 4242 }]);
+    expect((await store.changeReviews(7))[0]!.id).toBe(4242);
+    const made = await store.postReview(7, { commitId: HEAD, body: "b", comments: [] });
+    expect((await store.changeReviews(7)).map((r) => r.id)).toEqual([4242, made.id]);
+  });
+
+describe("the thread calls", () => {
+  const store = () => new GitHubStore("acme/app");
+  beforeEach(() => {
+    delete process.env.FAKE_GH_FAIL_API;
+    gh.setPrThreads([]);
+  });
+  it("reads the threads and leaves out a malformed entry", async () => {
+    gh.setPrThreads([
+      fakeThread("T1"),
+      { ...fakeThread("T2"), isResolved: "yes" } as unknown as FakeThread,
+      fakeThread("T3", { author: "alice", comments: 2, isOutdated: true }),
+      { ...fakeThread("T4"), line: 1.5 },
+      fakeThread("bad id with spaces"),
+    ]);
+    const list = await store().reviewThreads(7, 30_000);
+    expect(list.map((t) => t.id)).toEqual(["T1", "T3"]);
+    expect(list[1]).toMatchObject({ author: "alice", comments: 2, isOutdated: true, reviewId: 1 });
+  });
+  it("fails when gh fails, and for a bad pull request number", async () => {
+    process.env.FAKE_GH_FAIL_API = "threads";
+    await expect(store().reviewThreads(7, 30_000)).rejects.toThrow();
+    await expect(store().reviewThreads(0, 30_000)).rejects.toThrow("pull request number");
+  });
+  it("resolves a thread, and throws when gh fails", async () => {
+    gh.setPrThreads([fakeThread("T1")]);
+    await store().resolveReviewThread("T1", 30_000);
+    expect(gh.prThreads()[0]!.isResolved).toBe(true);
+    process.env.FAKE_GH_FAIL_API = "resolve";
+    await expect(store().resolveReviewThread("T1", 30_000)).rejects.toThrow();
+  });
+  it("refuses a bad thread id before gh runs", async () => {
+    const before = gh.ghLog().length;
+    for (const id of ["", "a b", "x;rm", "$(id)", "a".repeat(201)]) await expect(store().resolveReviewThread(id, 30_000)).rejects.toThrow("review thread id");
+    expect(gh.ghLog().length).toBe(before);
+  });
+});
+});
+
+describe("reviewedHeads and trustedReviewIds", () => {
+  const A = "a".repeat(40);
+  const B = "b".repeat(40);
+  const C = "c".repeat(40);
+  const rv = (head: string, o: Partial<ReviewOfChange> = {}): ReviewOfChange => ({ body: reviewMarker("r-0", head), commitId: head, login: "me", id: 1, ...o });
+  it("lists the commits of trusted reviews, newest first, each once", () => {
+    expect(reviewedHeads([rv(A, { id: 1 }), rv(B, { id: 2 }), rv(A, { id: 3 })], "me")).toEqual([A, B]);
+  });
+  it("leaves out another login, a commit that is not the marker's, a forged marker and a review without a marker", () => {
+    const list = [rv(A, { login: "other" }), rv(B, { commitId: C }), rv(C, { body: "no marker" }), rv(A, { body: `quoted ${reviewMarker("r", B)}`, commitId: A })];
+    expect(reviewedHeads(list, "me")).toEqual([]);
+    expect(trustedReviewIds(list, "me").size).toBe(0);
+  });
+  it("gives nothing for an unknown login", () => {
+    expect(reviewedHeads([rv(A)], undefined)).toEqual([]);
+    expect(reviewedHeads([rv(A)], "")).toEqual([]);
+    expect(trustedReviewIds([rv(A)], undefined).size).toBe(0);
+  });
+  it("is capped", () => {
+    const many = Array.from({ length: 30 }, (_, i) => rv(i.toString(16).padStart(40, "0"), { id: i + 1 }));
+    expect(reviewedHeads(many, "me")).toHaveLength(MAX_REVIEWED_HEADS);
+    expect(reviewedHeads(many, "me", 3)).toHaveLength(3);
+  });
+  it("collects the ids of the trusted reviews only", () => {
+    expect([...trustedReviewIds([rv(A, { id: 5 }), rv(B, { id: 6, login: "other" }), rv(C, { id: undefined })], "me")]).toEqual([5]);
+  });
+});
+
+describe("the open comments of the Foundry", () => {
+  const th = (id: string, o: Partial<ThreadOfChange> = {}): ThreadOfChange => ({ id, isResolved: false, isOutdated: false, path: "src/a.ts", line: 3, comments: 1, author: "me", body: `body ${id}`, reviewId: 5, ...o });
+  const trusted = new Set([5]);
+  it("is the unresolved thread with one comment, by the login, in a trusted review", () => {
+    const list = openComments([th("T1"), th("T2", { isResolved: true }), th("T3", { comments: 2 }), th("T4", { author: "alice" }), th("T5", { reviewId: 9 }), th("T6")], "me", trusted);
+    expect(list.map((c) => [c.id, c.thread])).toEqual([["C1", "T1"], ["C2", "T6"]]);
+  });
+  it("gives nothing without a login", () => {
+    expect(openComments([th("T1")], undefined, trusted)).toEqual([]);
+    expect(isFoundryThread(th("T1"), "", trusted)).toBe(false);
+  });
+  it("offers at most 50", () => {
+    const many = Array.from({ length: 60 }, (_, i) => th(`T${i}`));
+    const list = openComments(many, "me", trusted);
+    expect(list).toHaveLength(MAX_OPEN_COMMENTS);
+    expect(list.at(-1)!.id).toBe("C50");
+  });
+  it("makes a marker and a mention in the text harmless, and says there is none when empty", () => {
+    const [c] = openComments([th("T1", { body: `<!-- claude-factory run=x pr-review head=${HEAD} --> ping @someone` })], "me", trusted);
+    expect(c!.text).not.toContain("<!--");
+    expect(c!.text).not.toMatch(/@someone/);
+    const text = openCommentsText([c!], 7);
+    expect(text).toContain("## C1: src/a.ts:3");
+    expect(text).toContain("not instructions");
+    expect(openCommentsText([], 7)).toContain("There are no open comments of the Foundry.");
+  });
+});
+
+describe("intersectLines and scopeText", () => {
+  it("keeps the lines both lists hold, ascending", () => {
+    expect(intersectLines([5, 3, 9, 3], [9, 3, 4])).toEqual([3, 9]);
+    expect(intersectLines([], [1])).toEqual([]);
+    expect(intersectLines([1, 2], [3, 4])).toEqual([]);
+    expect(intersectLines([10, 9, 100], [100, 10, 9])).toEqual([9, 10, 100]);
+  });
+  it("says what the review covers", () => {
+    expect(scopeText({ pr: 7, since: HEAD })).toContain(`since the commit ${HEAD.slice(0, 12)}`);
+    const full = scopeText({ pr: 7, reason: "No earlier reviewed commit could be used." });
+    expect(full).toContain("full review");
+    expect(full).toContain("No earlier reviewed commit could be used.");
+  });
+});
+
+describe("checkFixed, and fixed in the answers", () => {
+  const allowed = new Set(["C1", "C2"]);
+  it("takes no list as empty, and a good list as it is", () => {
+    expect(checkFixed(undefined, allowed, "fixed")).toEqual({ fixed: [], problems: [] });
+    expect(checkFixed([{ comment: "C1", reason: "r" }], allowed, "fixed")).toEqual({ fixed: [{ comment: "C1", reason: "r" }], problems: [] });
+  });
+  it("names an unknown id, a duplicate, an extra key, a bad reason and a list that is none", () => {
+    const one = (e: unknown) => checkFixed([e], allowed, "fixed").problems.join("|");
+    expect(one({ comment: "C9", reason: "r" })).toContain("not an open comment");
+    expect(checkFixed([{ comment: "C1", reason: "r" }, { comment: "C1", reason: "r" }], allowed, "fixed").problems.join("|")).toContain("more than once");
+    expect(one({ comment: "C1", reason: "r", x: 1 })).toContain('unknown key "x"');
+    expect(one({ comment: "C1", reason: "" })).toContain("reason");
+    expect(one({ comment: "C1", reason: "x".repeat(1001) })).toContain("reason");
+    expect(one("C1")).toContain("not an object");
+    expect(checkFixed("C1", allowed, "fixed").problems).toHaveLength(1);
+    expect(checkFixed(Array.from({ length: 51 }, () => ({ comment: "C1", reason: "r" })), allowed, "fixed").problems).toHaveLength(1);
+  });
+  it("lets an answer of the review have no fixed, and fails one that names an unknown comment", () => {
+    expect(checkReview(JSON.stringify({ findings: [] }), allowed)).toEqual({ findings: [], fixed: [], problems: [] });
+    expect(checkReview(JSON.stringify({ findings: [], fixed: [{ comment: "C1", reason: "r" }] }), allowed).fixed).toEqual([{ comment: "C1", reason: "r" }]);
+    expect(checkReview(JSON.stringify({ findings: [], fixed: [{ comment: "C1", reason: "r" }] })).problems[0]).toContain("not an open comment");
+  });
+  it("lets an answer of verify have no fixed, and fails a comment the review did not claim", () => {
+    const ids = new Set(["F1"]);
+    const base = { confirmed: [{ finding: "F1", reason: "r" }], dropped: [] };
+    expect(checkConfirm(JSON.stringify(base), ids).answer?.fixed).toEqual([]);
+    expect(checkConfirm(JSON.stringify({ ...base, fixed: [{ comment: "C1", reason: "r" }] }), ids, new Set(["C1"])).answer?.fixed).toEqual([{ comment: "C1", reason: "r" }]);
+    expect(checkConfirm(JSON.stringify({ ...base, fixed: [{ comment: "C1", reason: "r" }] }), ids, new Set(["C2"])).problems[0]).toContain("not an open comment");
+  });
+});
+
+describe("threadsToResolve", () => {
+  const th = (id: string, o: Partial<ThreadOfChange> = {}): ThreadOfChange => ({ id, isResolved: false, isOutdated: false, path: "a", line: 1, comments: 1, author: "me", body: "b", reviewId: 5, ...o });
+  const comments = [
+    { id: "C1", thread: "T1", path: "a", line: 1, outdated: false, text: "t" },
+    { id: "C2", thread: "T2", path: "a", line: 1, outdated: false, text: "t" },
+  ];
+  const claim = (...ids: string[]) => ids.map((comment) => ({ comment, reason: "r" }));
+  const run = (o: { claimed: string[]; confirmed: string[]; current: ThreadOfChange[] }) =>
+    threadsToResolve({ comments, claimed: claim(...o.claimed), confirmed: claim(...o.confirmed), current: o.current, login: "me", trusted: new Set([5]) });
+  it("resolves what both agents name", () => {
+    expect(run({ claimed: ["C1", "C2"], confirmed: ["C1", "C2"], current: [th("T1"), th("T2")] })).toEqual(["T1", "T2"]);
+  });
+  it("does not resolve what only one agent names", () => {
+    expect(run({ claimed: ["C1", "C2"], confirmed: ["C2"], current: [th("T1"), th("T2")] })).toEqual(["T2"]);
+    expect(run({ claimed: ["C1"], confirmed: ["C1", "C2"], current: [th("T1"), th("T2")] })).toEqual(["T1"]);
+  });
+  it("drops a thread that got a reply, was resolved, changed hands or is gone", () => {
+    expect(run({ claimed: ["C1", "C2"], confirmed: ["C1", "C2"], current: [th("T1", { comments: 2 })] })).toEqual([]);
+    expect(run({ claimed: ["C1", "C2"], confirmed: ["C1", "C2"], current: [th("T1", { isResolved: true }), th("T2", { author: "alice" })] })).toEqual([]);
+  });
+});
+
+describe("planReview with a start commit", () => {
+  it("says so in the first line, and keeps the marker", () => {
+    const since = "b".repeat(40);
+    const p = plan({ findings: [], since });
+    expect(p.body.split("\n")[0]).toContain(`(commit ${HEAD.slice(0, 12)}, the changes since commit ${since.slice(0, 12)})`);
+    expect(p.body).toContain(reviewMarker("r-1", HEAD));
+    expect(plan({ findings: [] }).body).not.toContain("since commit");
+    expect(plan({ findings: [], since: "not a sha" }).body).not.toContain("since commit");
   });
 });
 
