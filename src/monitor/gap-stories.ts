@@ -4,7 +4,9 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { autonomyRefuses } from "../governance/autonomy-rules.js";
 import type { AutonomyLevel } from "../governance/autonomy.js";
+import type { RestIssue } from "../github.js";
 import { storeFor } from "../stories/store.js";
+import { ownMarked } from "./own-issues.js";
 import { gapHash, gapLines, gapsOf, gapStory, withGaps } from "./gaps.js";
 import type { Incident, PostmortemRef } from "./incidents.js";
 import { isPostmortemFileName } from "./postmortem.js";
@@ -16,6 +18,10 @@ export interface GapPolicy {
   buildLabel?: string;
   /** Does the autonomy level let a story be built? Without it the story gets no build label and no epic line. */
   allowed: boolean;
+  /** The hotfix labels of the repository's flow while its hotfix path is on (none otherwise). */
+  hotfix?: string[];
+  /** The status labels of the repository's issues watcher: one of them on a story means a run started on it (#1805). */
+  status?: string[];
 }
 
 /** A story is built only where a story may push (`autonomy-rules.ts`): the same rule that holds back the fix story of a red base. */
@@ -39,8 +45,24 @@ export interface GapContext {
 /** Open stories with the gap label are read up to this many pages (100 each); more is too many to be sure. */
 const MAX_PAGES = 5;
 
+/** A search that reaches issues this much older than the postmortem file cannot miss a story of it (#1807). */
+const SEARCH_MARGIN_MS = 600_000;
+
+/**
+ * The stories of a product fault's gaps (#1807), open or closed, by marker. The marker has the incident id, so a story found by it is
+ * ours, with or without the label. `complete`: a gap that no story has been found for may be made. The list is newest first and a
+ * story is made after the postmortem file, so a listing that reaches an issue older than that file cannot miss one.
+ */
+async function productGapStories(c: GapContext, ref: PostmortemRef, hashes: ReadonlySet<string>): Promise<{ found: Map<string, RestIssue>; complete: boolean }> {
+  const r = await storeFor(c.target).listAll({ pages: MAX_PAGES, timeoutMs: c.timeoutMs });
+  const before = Date.parse(ref.at) - SEARCH_MARGIN_MS;
+  // Only a story the account of the sign-in wrote is taken up: a copied marker in an issue of someone else counts for nothing.
+  const own = await ownMarked(c.target, r.issues, hashes, c.timeoutMs);
+  return { found: storiesByMarker(own), complete: !r.cut || r.issues.some((x) => Date.parse(x.created_at) < before) };
+}
+
 /** The open stories for gaps, by marker hash. Throws when not all of them could be read. */
-async function openGapStories(c: GapContext) {
+async function openGapStories(c: GapContext): Promise<Map<string, RestIssue>> {
   const r = await storeFor(c.target).listOpenByLabelPages(GAP_LABEL.name, { fromPage: 1, pages: MAX_PAGES, timeoutMs: c.timeoutMs });
   if (r.next !== 1) throw new Error("there are too many open gap stories to search; no story is made");
   return storiesByMarker([...r.pages.values()].flat());
@@ -51,23 +73,26 @@ async function storiesFor(c: GapContext, i: Incident, ref: PostmortemRef): Promi
   const gaps = ref.gaps!;
   const todo = gaps.filter((g) => g.issue === undefined);
   if (!todo.length) return;
-  const open = await openGapStories(c);
+  const open = i.kind === "product-fault" ? await productGapStories(c, ref, new Set(todo.map((g) => gapHash(i.kind, g.kind, i.id)))) : { found: await openGapStories(c), complete: true };
   const policy = c.policy(c.target);
   const store = storeFor(c.target);
   let labelsMade = false;
   for (const g of todo) {
-    const found = open.get(gapHash(i.kind, g.kind));
+    const found = open.found.get(gapHash(i.kind, g.kind, i.id));
     if (found) {
       g.repo = c.target;
       g.issue = found.number;
       g.url = found.html_url;
       // A story that a lost save left behind is ours, not a cover.
-      if (g.attempt) delete g.attempt;
+      // A product fault's marker has its incident id, so a story found by it is always its own.
+      if (g.attempt || i.kind === "product-fault") delete g.attempt;
       else g.covered = true;
       c.save();
       c.act(`gap story #${found.number} ${g.covered ? "covers" : "taken up for"} a gap of ${ref.file}`);
       continue;
     }
+    // Not found in a listing that does not reach back far enough: it may exist, so nothing is made (the gap stays pending).
+    if (!open.complete) throw new Error("not every issue was searched yet; no gap story is made");
     const labels = gapStoryLabels(policy.buildLabel, policy.allowed);
     const story = gapStory(i, g.kind, { postmortem: `#${ref.issue}`, ...(policy.allowed && c.epic !== undefined ? { epic: c.epic } : {}) });
     if (!labelsMade) {

@@ -28,6 +28,22 @@ export const HostEntry = z
   }, { message: "a port is 1 to 65535" })
   .refine((v) => !/^\d+$/.test(v.replace(/:\d+$/, "").split(".").pop() ?? ""), { message: "an IP address is not a host name" });
 
+/** A connector id (#1738, #1739): a slug. Lives here, with zod as the only import, so the flow and config schemas can use it without a cycle. */
+export const CONNECTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+export const MAX_CONNECTOR_IDS = 50;
+
+/** A list of connector ids, each once, at most 50. */
+export const ConnectorIdListSchema = z
+  .array(z.string().regex(CONNECTOR_ID_RE, "must be a connector id: lower case letters, digits, . _ - (at most 100)"))
+  .max(MAX_CONNECTOR_IDS)
+  .refine((l) => new Set(l).size === l.length, { message: "names the same connector twice" });
+
+/** A copy of a valid, non-empty list of connector ids; `undefined` for anything else (fails closed, for values read back from disk). */
+export function checkedConnectorIds(x: unknown): string[] | undefined {
+  const parsed = ConnectorIdListSchema.safeParse(x);
+  return parsed.success && parsed.data.length > 0 ? [...parsed.data] : undefined;
+}
+
 export const WorkspaceSchema = z
   .object({
     id: z
@@ -48,6 +64,15 @@ export const WorkspaceSchema = z
       .default([]),
     limits: WorkspaceLimitsSchema.prefault({}),
     hosts: z.array(HostEntry).max(100).default([]),
+    /** Connectors (#1739) the steps of this workspace may use, when they name them. Default: none. */
+    connectors: ConnectorIdListSchema.default([]),
+    /** The team's review rules for the pr-review flow (#1733): text, at most 8000 characters, no control characters except tab and line ends. */
+    review_rules: z
+      .string()
+      .max(8000)
+      // eslint-disable-next-line no-control-regex
+      .refine((v) => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v), { message: "no control characters" })
+      .optional(),
   })
   .strict();
 

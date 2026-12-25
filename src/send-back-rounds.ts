@@ -30,6 +30,23 @@ function causeOfStep(name: string): RoundCause | undefined {
 
 const historyNames = (run: RunSummary): string[] => (Array.isArray(run?.history) ? run.history.map((h) => nameOf(h?.id)) : []);
 
+/**
+ * The cause of the one fix step of issue-gitflow (#1755): the newest `ROUND_CAUSE:` line of `rule_fix` (#1757) or `findings_list`
+ * before it (`rule_fix` recomputes it after its fixes). Default: review.
+ */
+function findingsCause(run: RunSummary, index: number): RoundCause {
+  const history = Array.isArray(run?.history) ? run.history : [];
+  for (let i = index - 1; i >= 0; i--) {
+    const name = nameOf(history[i]?.id);
+    if (name !== "findings_list" && name !== "rule_fix") continue;
+    const output = history[i]?.output;
+    const m = typeof output === "string" ? /^ROUND_CAUSE: (tests|review)\s*$/m.exec(output) : null;
+    if (m) return m[1] === "tests" ? "tests" : "review";
+    if (name === "findings_list") return "review";
+  }
+  return "review";
+}
+
 /** A resume that ends the wait at an approval step. */
 function endsApprovalWait(evs: readonly EvidenceEvent[], index: number, approvals: ReadonlySet<string>): boolean {
   for (let i = index - 1; i >= 0; i--) {
@@ -58,7 +75,7 @@ export function sendBackRounds(run: RunSummary, events: readonly EvidenceEvent[]
     names.forEach((name, i) => {
       if (name === "baseline_failed") out.baseline++;
       else if (first >= 0 && i > first) {
-        const cause = causeOfStep(name);
+        const cause = name === "fix_findings" ? findingsCause(run, i) : causeOfStep(name);
         if (cause) out[cause]++;
       }
     });

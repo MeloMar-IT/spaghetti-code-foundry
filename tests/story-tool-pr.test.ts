@@ -62,6 +62,10 @@ describe("tools/story sends the gh call of the old shell line", () => {
     [["pr-merge", "feat"], "gh pr merge feat --repo o/r --squash --delete-branch"],
     [["pr-checks", "feat"], "gh pr checks feat --repo o/r --watch --fail-fast --interval 20"],
     [["pr-checkout", "5"], "gh pr checkout 5 --repo o/r --force"],
+    [["ci-failed-run", "--branch", "feat"], "gh api repos/o/r/actions/runs?branch=feat&status=failure&per_page=1"],
+    [["ci-run", "31"], "gh run view 31 --repo o/r --json workflowName,headSha,headBranch,url --jq"], // the whole jq program: tests/platform-steps.test.ts
+    [["ci-failed-log", "31"], "gh run view 31 --repo o/r --log-failed"],
+    [["permission", "alice"], "gh api repos/o/r/collaborators/alice/permission --jq .permission"],
   ])("%j", (args, line) => {
     run(args, { input: "x" });
     expect(ghLines().some((l) => l.startsWith(line)), `${line}\n${ghLines().join("\n")}`).toBe(true);

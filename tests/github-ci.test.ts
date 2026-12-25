@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 // @ts-expect-error a tool without types
-import { ask, BRANCHES_DIR, cleanLeftBranches, deleteBranch, failureReport, HELPER_LIFE_SEC, isGithubUrl, remember, runCommand, startsOnCiPush, verdictCommand } from "../tools/github-ci.mjs";
+import { ANSWERS_DIR, ask, askedCommand, BRANCHES_DIR, readAnswer, cleanLeftBranches, deleteBranch, failureReport, HELPER_LIFE_SEC, isGithubUrl, remember, runCommand, startsOnCiPush, verdictCommand } from "../tools/github-ci.mjs";
 
 const SHA = "abcdef0123456789abcdef0123456789abcdef01";
 const TESTS_YML = "name: Tests\non:\n  push:\n    branches: [\"ci/**\"]\n  pull_request:\n    branches: [develop]\njobs: {}\n";
@@ -206,6 +206,61 @@ describe("github-ci: the file and the verdict", () => {
   });
 });
 
+describe("github-ci: an answer is kept for each commit", () => {
+  const OTHER = "1".repeat(40);
+  const kept = (dir: string, sha: string, result: object) => {
+    mkdirSync(join(dir, ANSWERS_DIR), { recursive: true });
+    writeFileSync(join(dir, ANSWERS_DIR, `${sha}.json`), JSON.stringify(result));
+  };
+
+  it("keeps each answer by commit, and the verdict reads it after the file moved on", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const dir = newDir();
+    const f = fake({ workflows: WORKFLOWS });
+    await runCommand(f.base(), dir);
+    expect(existsSync(join(dir, ANSWERS_DIR, `${SHA}.json`))).toBe(true);
+    writeFileSync(join(dir, "github-tests.json"), JSON.stringify({ sha: OTHER, status: "passed", runs: [] }));
+    expect(verdictCommand(f.base(), dir).code).toBe(0);
+  });
+
+  it("the helper reuses a kept answer without sending the commit", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    const dir = newDir();
+    kept(dir, SHA, { sha: SHA, status: "failed", report: "FAIL x" });
+    writeFileSync(join(dir, "github-tests.json"), JSON.stringify({ sha: OTHER, status: "passed", runs: [] }));
+    const f = fake({ workflows: WORKFLOWS });
+    const r = await runCommand(f.base(), dir);
+    expect(r.status).toBe("failed");
+    expect(f.calls.some((c) => c.startsWith("git push --quiet origin abc"))).toBe(false);
+    expect(JSON.parse(readFileSync(join(dir, "github-tests.json"), "utf8")).sha).toBe(SHA);
+  });
+
+  it("a kept answer with a wrong sha, a bad file name or the status none is ignored", () => {
+    const dir = newDir();
+    const f = fake();
+    kept(dir, SHA, { sha: OTHER, status: "passed", runs: [] });
+    expect(verdictCommand(f.base(), dir).code).toBe(2);
+    kept(dir, SHA, { sha: SHA, status: "none", reason: "x" });
+    expect(verdictCommand(f.base(), dir).code).toBe(2);
+    expect(readAnswer(dir, "../escape")).toBeUndefined();
+    expect(readAnswer(dir, SHA)).toBeUndefined();
+  });
+
+  it("asked: the latest file is for the commit that is checked out, whatever its answer", () => {
+    const dir = newDir();
+    const f = fake();
+    const latest = (result: object) => writeFileSync(join(dir, "github-tests.json"), JSON.stringify(result));
+    expect(askedCommand(f.base(), dir)).toBe(false);
+    latest({ sha: SHA, status: "none", reason: "x" });
+    expect(askedCommand(f.base(), dir)).toBe(true);
+    kept(dir, SHA, { sha: SHA, status: "passed", runs: [] });
+    latest({ sha: OTHER, status: "passed", runs: [] });
+    expect(askedCommand(f.base(), dir)).toBe(false);
+    latest({ sha: SHA, status: "failed", report: "x" });
+    expect(askedCommand(f.base(), dir)).toBe(true);
+  });
+});
+
 const OLD = "ci/scf-aaaaaaaaaaaa-5";
 const folderOf = (dir: string) => join(dir, BRANCHES_DIR);
 const newDir = () => mkdtempSync(join(tmpdir(), "gci-"));
@@ -293,6 +348,7 @@ describe("github-ci: a branch that is left behind", () => {
     expect(readdirSync(folderOf(dir))).toEqual(["ci_scf-abcdef012345-0.json"]);
     opts.del = "ok";
     rmSync(join(dir, "github-tests.json"));
+    rmSync(join(dir, "github-answers"), { recursive: true, force: true }); // the kept answer would be reused: ask again
     f.tick(50_000);
     const before = f.calls.length;
     await runCommand({ ...f.base(env), alive: () => false }, dir);

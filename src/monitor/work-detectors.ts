@@ -2,16 +2,17 @@ import type { MonitorConfig } from "../config.js";
 import type { RepairClass } from "./repairs.js";
 import { cleanLine, outputErrorLines } from "../errors.js";
 import { stepVisits } from "../estimate.js";
-import { failedIndex, baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
+import { baselineVerdict, baselineReason, isKnownRedStop } from "../failure.js";
 import type { RunSummary } from "../engine/state.js";
 import { parseInterval } from "../queue/watcher.js";
-import { bugStoryLive, honestHold } from "../queue/wait-reason.js";
+import { bugStoryLive, honestHold, judgedWait, LONG_WAIT_KINDS } from "../queue/wait-reason.js";
 import { nextStep, queuedNext, type NextKind } from "../next-step.js";
 import { branchRed, redFixBlocked, redFixFailed, redFixWaiting } from "./branch-red.js";
 import { deadChains } from "./chains.js";
-import { firstOwnFix, redVisitKeys, storiesAlike, summaryPending, type StoryTests } from "./develop-red-tests.js";
+import { alikeParts, batchRed, firstOwnFix, redVisitKeys, staticChecksFailed, summaryPending, type StoryTests } from "./develop-red-tests.js";
 import { ownLane } from "../queue/lanes.js";
-import { DETECTORS, failure, HOUR, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
+import { developTurnHeld, developTurnTimeout } from "./develop-turn.js";
+import { DETECTORS, failure, HOUR, rootFailure, iso, latest, ownerRepo, plural, uniq, when, type Detector, type DetectorInput, type IssueListInput } from "./detectors.js";
 import type { Finding, FindingInput } from "./findings.js";
 import type { MeasureOwner } from "./measures.js";
 import { repairFailed } from "./repair-state.js";
@@ -30,22 +31,6 @@ const num = (text: string | undefined): number => {
   const t = Date.parse(text ?? "");
   return Number.isFinite(t) ? t : 0;
 };
-
-/** The failed step that started the trouble: a step that only handles another step's failure (`on_failure`) steps back to it. */
-function rootFailure(run: RunSummary): { step: string; error: string; type?: string; output?: string } {
-  const f = failure(run);
-  const history = Array.isArray(run.history) ? run.history : [];
-  let idx = failedIndex(history);
-  let record = f.record;
-  for (let i = 0; i < 8 && record && idx > 0 && !record.parent; i++) {
-    const prev = history[idx - 1];
-    const step = prev && run.flowDef?.steps?.find((s) => s.id === prev.id);
-    if (!prev || prev.ok || prev.parent || !step || step.on_failure !== record.id) break;
-    idx--;
-    record = prev;
-  }
-  return { step: record?.id ?? f.step, error: (record?.error ?? f.error).trim(), type: record?.type, output: record?.output };
-}
 
 /** The step a running run is at, or the first one of a run that has not recorded a step yet. */
 function currentStep(run: RunSummary) {
@@ -119,7 +104,7 @@ const stuckRun: Detector = {
 const sameStepFailing: Detector = {
   name: "same-step-failing",
   repair: "auto",
-  description: "The same step of a flow failed the run for several different issues in a short time, so the cause is probably the step or the project. A run stopped because the base branch is already known to be red is not counted.",
+  description: "The same step failed the run for several different issues in a short time, so the cause is probably the step or the project. A stop for a known red base or a held merge turn of develop is not counted.",
   run({ now, config, runs }) {
     const { issues, within_hours } = config.same_step_failing;
     const from = now.getTime() - within_hours * HOUR;
@@ -136,6 +121,8 @@ const sameStepFailing: Detector = {
       const { step, error, type, output } = rootFailure(run);
       const verdict = baselineVerdict(run.history);
       if (!step) continue;
+      // waited too long for the merge turn another run held: develop-turn-held reports it
+      if (developTurnTimeout({ step, type, output })) continue;
       const repo = repoOf(run);
       const key = `${repo}|${run.flow}|${step}`;
       const g = groups.get(key) ?? { flow: run.flow, step, repo, issues: new Set(), runs: 0, times: [], line: "", more: [], newest: 0 };
@@ -482,27 +469,32 @@ const restartOverdue: Detector = {
  * not pushed yet, so one story that fails again and again says nothing about develop. A story is its issue, or its run.
  * Stories that fail on different tests do not show a shared cause: enough of them must list one same test, or have failing
  * tests that cannot be named. A failure counts once the story's own first fix has been tried, or its time has run out.
+ * Runs the test environment stopped and reds of a batch are not test results of the story: they are left out. Failed static
+ * checks are a group of their own, never compared with test names: they count with other failed static checks or with
+ * tests that could not be named.
  */
 const developRed: Detector = {
   name: "develop-red",
   repair: "auto",
-  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. A failure that the story's own first fix is still working on does not count.",
+  description: "The tests after a merge into develop failed for several stories in a row, on the same or unnamed tests. Not counted: a failure the story's own first fix still works on, a run the test environment stopped, a batch red.",
   run({ now, config, runs }) {
     const { failures, within_hours } = config.develop_red;
     const from = now.getTime() - within_hours * HOUR;
-    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string; keys: ReadonlySet<string> | undefined }[]>();
+    const byRepo = new Map<string, { at: number; ok: boolean; story: string; flow: string; keys: ReadonlySet<string> | undefined; staticChecks: boolean }[]>();
     for (const run of runs) {
       if (run.status === "cancelled") continue;
       const history = Array.isArray(run.history) ? run.history : [];
       for (const [i, r] of history.entries()) {
-        if (r.id !== "test_develop" || r.parent || r.limited || /^cancelled/.test(r.error ?? "")) continue;
+        if (r.id !== "test_develop" || r.parent || r.limited || r.envFailed || r.accessFailed || /^cancelled/.test(r.error ?? "")) continue;
         const at = num(r.startedAt) + (Number.isFinite(r.durationMs) ? r.durationMs : 0);
         if (!at || at < from || at > now.getTime()) continue;
         if (!r.ok && summaryPending(run, i, at, now.getTime())) continue; // judged once red_develop has named the tests
         if (!r.ok && firstOwnFix(run, i, at, now.getTime())) continue; // the story's own first fix answers it first
+        if (!r.ok && batchRed(history, i)) continue; // a batch is dropped: the story's own test follows
         const list = byRepo.get(repoOf(run)) ?? [];
         const story = run.vars?.issue ? `issue:${run.vars.issue}` : `run:${run.runId}`;
-        list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok ? undefined : redVisitKeys(history, i) });
+        const staticChecks = !r.ok && staticChecksFailed(r.output ?? "");
+        list.push({ at, ok: r.ok, story, flow: run.flow, keys: r.ok || staticChecks ? undefined : redVisitKeys(history, i), staticChecks });
         byRepo.set(repoOf(run), list);
       }
     }
@@ -513,19 +505,21 @@ const developRed: Detector = {
       const red = list.slice(0, streak < 0 ? list.length : streak);
       const tests = new Map<string, StoryTests>();
       for (const x of red) {
-        const story = tests.get(x.story) ?? { unknown: false, keys: new Set<string>() };
-        if (!x.keys) story.unknown = true;
+        const story: StoryTests = tests.get(x.story) ?? { unknown: false, keys: new Set<string>() };
+        if (x.staticChecks) story.staticChecks = true;
+        else if (!x.keys) story.unknown = true;
         for (const key of x.keys ?? []) story.keys.add(key);
         tests.set(x.story, story);
       }
       const stories = tests.size;
-      if (stories < failures || storiesAlike(tests) < failures) continue;
+      const parts = alikeParts(tests);
+      if (stories < failures || parts.unknown + parts.shared < failures) continue;
       out.push({
         detector: "develop-red",
         fingerprint: `develop-red|${repo}`,
         severity: "critical",
         summary: `The tests after a merge into develop failed for ${stories === 1 ? "1 story" : `${stories} different stories in a row`}${repo ? ` in ${repo}` : ""}.`,
-        evidence: { counts: { failures_in_a_row: red.length, stories }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
+        evidence: { counts: { failures_in_a_row: red.length, stories, stories_with_unnamed_tests: parts.unknown, stories_with_one_same_test: parts.shared }, times: latest(red.map((x) => x.at)), steps: ["test_develop"], flows: uniq(red.map((x) => x.flow)).sort(compareCodeUnits), ...(repo ? { repos: [repo] } : {}) },
         about: "project",
         ...(repo ? { repo } : {}),
       });
@@ -548,16 +542,17 @@ const slowStep: Detector = {
     if (!history?.size) return [];
     const { factor, times, within_hours } = config.slow_step;
     const from = now.getTime() - within_hours * HOUR;
-    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number }>();
+    const groups = new Map<string, { flow: string; step: string; repo: string; visits: number; expected: number; ends: number[]; slowest: number; usual: number; whole: number }>();
     for (const run of runs) {
       for (const v of stepVisits(run, history, factor, SLOW_STEP_MIN_SAMPLES)) {
         if (v.endedAt < from || v.endedAt > now.getTime()) continue;
         const key = `${repoOf(run)}|${run.flow}|${v.id}`;
-        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity };
+        const g = groups.get(key) ?? { flow: run.flow, step: v.id, repo: repoOf(run), visits: 0, expected: 0, ends: [], slowest: 0, usual: Infinity, whole: 0 };
         groups.set(key, g);
         g.visits += 1;
         g.expected += v.usualSlowShare;
         if (!v.slow) continue;
+        if (v.speed === "whole") g.whole += 1;
         g.ends.push(v.endedAt);
         g.slowest = Math.max(g.slowest, v.perRunMs);
         g.usual = Math.min(g.usual, v.usualMs);
@@ -572,7 +567,7 @@ const slowStep: Detector = {
         fingerprint: `slow-step|${key}`,
         severity: "minor" as const,
         summary: `Step ${g.step} of flow ${g.flow} took more than ${factor} times its usual time, ${g.ends.length} of ${g.visits} times in ${within_hours} hours (usually ${percent}% of its visits).`,
-        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
+        evidence: { counts: { slow_visits: g.ends.length, visits: g.visits, usual_slow_percent: percent, usual_minutes: Math.round(g.usual / MIN), slowest_minutes: Math.round(g.slowest / MIN), ...(g.whole ? { slow_by_whole_time: g.whole } : {}) }, times: latest(g.ends), steps: [g.step], flows: [g.flow], ...(g.repo ? { repos: [g.repo] } : {}) },
         about: "foundry" as const,
         ...(g.repo ? { repo: g.repo } : {}),
       };
@@ -706,33 +701,31 @@ const testLeftovers: Detector = {
   },
 };
 
-/** The kinds of wait that count as "queued without starting" for long-wait. */
-export const LONG_WAIT_KINDS: ReadonlySet<NextKind> = new Set<NextKind>(["queued", "starting", "bug_first", "budget_first", "capped", "one_at_a_time", "area_lock", "red_base", "held_unknown", "dependency"]);
+export { LONG_WAIT_KINDS };
 
 const longWait: Detector = {
   name: "long-wait",
   repair: "auto",
-  description: "A story waited for hours without starting. The finding names what it waits for.",
-  run({ now, asleep, config, watchers, queue, liveQueue, wokeAt }) {
+  description: "A story waited for hours without starting; a story waiting for a free slot only while no job starts. The finding names what it waits for.",
+  run({ now, asleep, config, watchers, queue, liveQueue, wokeAt, storyStart }) {
     if (asleep) return [];
     const t = now.getTime();
     const limit = config.wait_hours * HOUR;
-    type Wait = { repo: string; issue: number; since: number; status: string; watcher?: string };
+    type Wait = { repo: string; issue: number; since: number; status: string; kind: NextKind; watcher?: string };
     const found = new Map<string, Wait>();
     const add = (w: Wait) => {
       const id = `${w.repo.toLowerCase()}#${w.issue}`;
-      if (w.since > 0 && t - Math.max(w.since, num(wokeAt)) > limit && !found.has(id)) found.set(id, w);
+      // a slot wait: while story jobs start, the queue moves — a backlog, not a stop (a refinement run or a chore does not count, nor does a restart)
+      const moved = w.kind === "queued" || w.kind === "starting" ? num(storyStart) : 0;
+      if (w.since > 0 && t - Math.max(w.since, num(wokeAt), moved) > limit && !found.has(id)) found.set(id, w);
     };
     for (const { cfg, status } of watchers) {
       if (!cfg.enabled || status.lastError) continue;
       for (const held of status.holds ?? []) {
         // the reason as it holds now: a bug story may have finished, or started, since the check
         const h = honestHold(held, liveQueue ?? queue);
-        const { kind, who, blockers } = h.next;
-        if (h.issue === undefined || !LONG_WAIT_KINDS.has(kind) || who === "You") continue;
-        // a chain within one repository is normal work (dead-chain looks at those that never move)
-        if (kind === "dependency" && !blockers?.some((b) => b.repo)) continue;
-        add({ repo: h.next.repo || cfg.github_repo, issue: h.issue, since: num(h.waiting ?? h.seen), status: h.next.status, watcher: cfg.id });
+        if (h.issue === undefined || !judgedWait(h.next)) continue;
+        add({ repo: h.next.repo || cfg.github_repo, issue: h.issue, since: num(h.waiting ?? h.seen), status: h.next.status, kind: h.next.kind, watcher: cfg.id });
       }
     }
     for (const p of queue.pending) {
@@ -743,9 +736,9 @@ const longWait: Detector = {
       if (!LONG_WAIT_KINDS.has(kind)) continue;
       // the wait before the job was queued counts too
       const before = watchers.filter((w) => w.cfg.github_repo.toLowerCase() === repo.toLowerCase())
-        .flatMap((w) => w.issues ?? []).filter((i) => i.issue === issue).map((i) => num(i.waiting));
+        .flatMap((w) => w.issues ?? []).filter((i) => i.issue === issue && i.waitingJudged !== false).map((i) => num(i.waiting));
       const since = Math.min(...[num(p.enqueuedAt), ...before].filter((x) => x > 0));
-      add({ repo, issue, since, status: nextStep(kind, { repo, issue, title: "" }, { watched: true, ...data }).status });
+      add({ repo, issue, since, status: nextStep(kind, { repo, issue, title: "" }, { watched: true, ...data }).status, kind });
     }
     const byRepo = new Map<string, Wait[]>();
     for (const w of found.values()) byRepo.set(w.repo.toLowerCase(), [...(byRepo.get(w.repo.toLowerCase()) ?? []), w]);
@@ -773,7 +766,7 @@ const longWait: Detector = {
   },
 };
 
-export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
+export const WORK_DETECTORS: Detector[] = [stuckRun, sameStepFailing, developTurnHeld, labelMismatch, waitingUnlisted, heldUnknown, longWait,deadChain, orphanLock, queueStalled, restartOverdue, developRed, slowStep, slowTestFile, testLeftovers, branchRed, redFixBlocked, redFixFailed, redFixWaiting];
 
 export const ALL_DETECTORS: Detector[] = [...DETECTORS, ...WORK_DETECTORS, ...SLO_DETECTORS, repairFailed, ...SELF_TEST_DETECTORS];
 

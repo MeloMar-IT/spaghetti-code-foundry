@@ -16,12 +16,13 @@ import { createLog, diffView } from "./run-output.js";
 import { evidenceRecordSection } from "./run-evidence.js";
 import { contextSourcesSection } from "./run-sources.js";
 import { testTimesSection } from "./run-test-times.js";
+import { securityGateSection } from "./run-security-gate.js";
 import { skillsCard } from "./run-skills.js";
 import { dialogOpen, keepScroll, poller } from "./live.js";
 import { adminRunActions } from "./run-dialogs.js";
 import { isRun, noRuns, part, partNote, runLoadKind, runLoadState, runStream, runsLiveStates } from "./run-states.js";
 import { createRequestBox } from "./request-box.js";
-import { changesPanel, createTabs, detailsPanel, evidencePanel, progressPanel, showFailedOnce } from "./run-tabs.js";
+import { changesPanel, createTabs, deployedSection, detailsPanel, evidencePanel, progressPanel, showFailedOnce } from "./run-tabs.js";
 import { createTimeline } from "./run-timeline.js";
 import { collectionPage, detailPage } from "./templates.js";
 import { archivedSections, readDensity, renderSections, runSections, sectionOf, writeDensity } from "./runs-list.js";
@@ -482,7 +483,7 @@ export function renderRunDetail(main, runId, { admin = true, onName = null, step
 
   const timeline = createTimeline({ runId, admin });
   // The reader's tab is never moved by an update; a failed run opens on Details › Steps once (see showFailedOnce).
-  const evidence = evidencePanel({ record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }), tests: testTimesSection({ load: () => api.runTestTimes(runId) }) });
+  const evidence = evidencePanel({ gate: securityGateSection({ load: () => api.securityGate(runId), accept: (f, c, r) => api.acceptSecurityFinding(runId, f, c, r) }), record: evidenceRecordSection({ load: () => api.evidence(runId), admin, runId }), sources: contextSourcesSection({ load: () => api.context(runId), admin, runId }), tests: testTimesSection({ load: () => api.runTestTimes(runId) }), deployed: deployedSection({ load: () => api.runEnvironments(runId) }) });
   const tabs = createTabs([
     { id: "progress", label: "Progress", aliases: ["overview"], ...progressPanel({ admin, request: createRequestBox({ a: api, runId }) }) },
     { id: "diff", label: "What changed", aliases: ["changes"], ...changesPanel({ view: diffView, loading: "Computing diff…", load: () => api.diff(runId) }) },

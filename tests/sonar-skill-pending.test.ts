@@ -137,9 +137,10 @@ function fakeClock() {
 describe("sonar_skill_pending: wiring", () => {
   it("runs before the run can end because develop has nothing new, and never stops the release", () => {
     const ids = flow.steps.map((s) => s.id);
-    expect(ids.indexOf("sonar_skill_pending")).toBe(ids.indexOf("changes") - 1);
+    // the security rule steps (#1719) come next, and every exit of them goes on to changes
+    expect(ids.slice(ids.indexOf("sonar_skill_pending"), ids.indexOf("changes") + 1)).toEqual(["sonar_skill_pending", "review_learn", "review_learn_write", "review_learn_check", "review_learn_pr", "security_learn_reconcile", "security_learn", "security_learn_write", "security_learn_check", "security_learn_pr", "changes"]);
     const step = flow.steps.find((s) => s.id === "sonar_skill_pending");
-    expect(step).toMatchObject({ type: "shell", repo_access: true, on_success: "changes", on_failure: "changes" });
+    expect(step).toMatchObject({ type: "shell", repo_access: true, on_success: "review_learn", on_failure: "review_learn" });
     expect(step?.jump_only).toBeUndefined();
     const script = step && "run" in step ? String(step.run) : "";
     expect(script).toContain("--refmap=");

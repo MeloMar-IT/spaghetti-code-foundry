@@ -22,8 +22,9 @@ export const REASON_MAX = 200;
 
 export const campaignMarker = (id: string): string => `<!-- claude-factory campaign=${id} -->`;
 
-/** The text of the story: the campaign's text, then the marker on the last line. */
-export const bodyOf = (c: Pick<Campaign, "id" | "text">): string => `${c.text}\n\n${campaignMarker(c.id)}`;
+/** The text of the story: the campaign's text, then (when given) the section of what earlier repositories learned (#1765), then the marker on the last line. */
+export const bodyOf = (c: Pick<Campaign, "id" | "text">, learned = ""): string =>
+  learned ? `${c.text}\n\n${learned}\n\n${campaignMarker(c.id)}` : `${c.text}\n\n${campaignMarker(c.id)}`;
 
 /** The issue whose last non-empty line is the marker (not a pull request); the lowest number when there are several. */
 export function issueWithCampaignMarker<T extends { number: number; body?: string | null; pull_request?: unknown }>(issues: readonly T[], id: string): T | undefined {
@@ -50,6 +51,8 @@ export interface FilingDeps {
   /** Saves the result of one repository. An error is not caught. */
   record: (repoId: string, rec: FilingRecord) => void;
   store?: (name: string) => Pick<StoryStore, "listAll" | "create" | "commitCreated">;
+  /** Asked before each target of `fileDryRun`: false stops the loop (a stop or pause came in, #1766). */
+  stillFiling?: () => boolean;
 }
 
 /** The label that starts a build in a repository: its enabled `issues` watcher's (`go` for a local project); undefined when none follows it. */
@@ -119,6 +122,7 @@ export async function fileOne(c: Campaign, r: CampaignRepo, d: FilingDeps): Prom
 export async function fileDryRun(c: Campaign, targets: readonly CampaignRepo[], d: FilingDeps): Promise<Map<string, FilingRecord>> {
   const out = new Map<string, FilingRecord>();
   for (const r of targets) {
+    if (d.stillFiling && !d.stillFiling()) break;
     const rec = await fileOne(c, r, d);
     out.set(r.repoId, rec);
     d.record(r.repoId, rec);

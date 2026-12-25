@@ -306,7 +306,7 @@ export const SECTIONS = [
   { id: "connection", title: "Connection", show: () => true, draw: connection },
   { id: "outcomes", title: "Outcomes", show: () => true, draw: outcomes },
   { id: "preview", title: "Preview", show: () => true, draw: (ctx) => ctx.part(`preview:${ctx.repo.id}`, () => previewPart(ctx.repo.id)).el },
-  { id: "environments", title: "Environments", show: () => true, draw: (ctx) => ctx.part(`environments:${ctx.repo.id}`, () => environmentsPart(ctx.repo.id, { admin: ctx.viewerAdmin === true && !ctx.readOnly })).el },
+  { id: "environments", title: "Environments", show: () => true, draw: (ctx) => ctx.part(`environments:${ctx.repo.id}`, () => environmentsPart(ctx.repo.id, { admin: ctx.viewerAdmin === true && !ctx.readOnly, readOnly: ctx.readOnly === true })).el },
   { id: "safe-points", title: SAFE.title, show: () => true, draw: (ctx) => ctx.part(`safe:${ctx.repo.id}`, () => safePointsPart(ctx.repo.id)).el },
   { id: "github-ci", title: "GitHub CI", show: () => true, draw: (ctx) => ctx.part(`ci:${ctx.repo.id}`, () => ciPart(ctx.repo.id)).el },
   { id: "run-image", title: "Run image", show: () => true, draw: (ctx) => ctx.part(`run-image:${ctx.repo.id}`, () => runImagePart(ctx.repo.id, { readOnly: ctx.readOnly })).el },

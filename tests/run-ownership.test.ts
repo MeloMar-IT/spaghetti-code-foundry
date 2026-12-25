@@ -164,10 +164,20 @@ describe("runs of other accounts", () => {
 
   const own = RULES.filter((r) => r.user === "own");
   const pathFor = (rule: (typeof own)[number], id: string) => `/api/${rule.path.replace(":id", id).replace(":n", "0")}`;
-  const ask = async (who: TestSession, rule: (typeof own)[number], id: string) => {
+  const ask = async (who: TestSession, rule: (typeof own)[number], id: string, body: unknown = {}) => {
     if (rule.path.endsWith("/events")) return stream(s, who, pathFor(rule, id), 100);
-    const r = await call(s, who, rule.method, pathFor(rule, id), rule.method === "POST" ? {} : undefined);
+    const r = await call(s, who, rule.method, pathFor(rule, id), rule.method === "POST" ? body : undefined);
     return { status: r.status, type: "application/json", text: r.text };
+  };
+
+  /** A finding the security gate blocks on, and the body that accepts it. */
+  const blockedGate = (id: string) => {
+    const fingerprint = "a".repeat(64);
+    const head = "b".repeat(40);
+    mkdirSync(join(s.runsDir, id, "merge-gate"), { recursive: true });
+    const finding = { fingerprint, tool: "t", rule: "r1", file: "a.ts", line: 3, level: "error", message: "bad" };
+    writeFileSync(join(s.runsDir, id, "merge-gate", "blocking.json"), JSON.stringify({ version: 1, base: "d".repeat(40), head, level: "error", findings: [finding], more: 0 }));
+    return { fingerprint, commit: head, reason: "a false positive" };
   };
 
   it("answers 404 to another account on every run route, like for an unknown run, and changes nothing", async () => {
@@ -201,7 +211,7 @@ describe("runs of other accounts", () => {
     // The checks routes need a body (a check of the plan; the text of a new check): tests/permissions.test.ts ("own runs") covers the owner.
     for (const rule of own.filter((r) => !r.path.endsWith("/answer") && !r.path.endsWith("/checks") && !r.path.endsWith("/checks/add"))) {
       const mine = await waitingRun(ann);
-      const r = await ask(ann, rule, mine);
+      const r = await ask(ann, rule, mine, rule.path.endsWith("/security-gate/accept") ? blockedGate(mine) : {});
       // A waiting run cannot be archived (409); tests/run-archive.test.ts covers finished runs.
       if (/\/((un)?archive|not-now)$/.test(rule.path)) expect(r.status, ruleKey(rule)).toBe(409);
       else expect(r.status, ruleKey(rule)).toBeLessThan(300);

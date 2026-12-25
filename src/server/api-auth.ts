@@ -156,7 +156,7 @@ export async function requireSession(ctx: ApiContext, req: IncomingMessage, meth
   }
   if (!hasIdentityProvider() || cur.user.source !== "provider") return cur.user; // a break-glass session is not rechecked
   // a provider session asks the provider again on every call
-  const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur));
+  const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)));
   if (check.kind === "error") throw new HttpError(503, IDENTITY_DOWN);
   if (check.kind !== "ok") throw new HttpError(401, "sign in first");
   return check.user;
@@ -180,6 +180,20 @@ export function sessionUser(ctx: ApiContext, req: IncomingMessage): User {
   const cur = currentSession(ctx, req);
   if (!cur) throw new HttpError(401, "sign in first");
   return cur.user;
+}
+
+/**
+ * The account of an open stream's request, as sessionUser gives it, but a provider session is asked again first (#1711), as
+ * requireSession does on every call. Throws when the provider no longer knows the session, so the stream ends.
+ */
+export async function sessionUserFresh(ctx: ApiContext, req: IncomingMessage): Promise<User> {
+  if (serviceBearer(req) !== undefined) return sessionUser(ctx, req);
+  const cur = currentSession(ctx, req);
+  if (!cur) throw new HttpError(401, "sign in first");
+  if (!hasIdentityProvider() || cur.user.source !== "provider") return cur.user;
+  const check = await recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx));
+  if (check.kind !== "ok") throw new HttpError(401, "sign in first");
+  return check.user;
 }
 
 /** True while the request still has a live session; false when it ended or the store cannot be read. */
@@ -215,13 +229,16 @@ function auditFailedSignIn(ctx: ApiContext, userId?: string): void {
   }
 }
 
+/** The mapping of groups to roles (#1705), read when the provider's answer is there, so a change of config.yaml applies to the call in flight. */
+const groupRowsOf = (ctx: ApiContext) => () => ctx.config().identity.group_roles;
+
 /** GET /api/session while an identity provider is active: recheck a live provider session, else sign in whoever the provider names. */
 async function providerSessionView(ctx: ApiContext, req: IncomingMessage, res: ServerResponse) {
   const flags = { identityProvider: true, setupNeeded: false };
   const cur = await guarded(ctx, () => currentSession(ctx, req));
   if (cur) {
     if (cur.user.source !== "provider") return send(res, 200, { ...sessionBody(cur), ...flags }); // break-glass: no recheck
-    const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur));
+    const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)));
     if (check.kind === "ok") return send(res, 200, { ...sessionBody({ token: cur.token, user: check.user }), ...flags });
     if (check.kind === "error") return send(res, 200, { user: null, identityError: true, ...flags });
     clearCookie(ctx, req, res); // revoked or refused: the next call signs in again
@@ -229,14 +246,14 @@ async function providerSessionView(ctx: ApiContext, req: IncomingMessage, res: S
   }
   notMoved();
   const old = cookieToken(ctx, req);
-  const r = await guarded(ctx, () => providerSignIn(req, cookieName(ctx), old ? sessionId(old) : undefined));
+  const r = await guarded(ctx, () => providerSignIn(req, cookieName(ctx), old ? sessionId(old) : undefined, groupRowsOf(ctx)));
   if (r.kind === "ok") {
     if (r.auditFailed) auditLost(ctx);
     setCookie(ctx, req, res, r.token);
     return send(res, 200, { ...sessionBody({ token: r.token, user: r.user }), ...flags });
   }
   if (r.kind === "error") return send(res, 200, { user: null, identityError: true, ...flags });
-  if (r.kind === "blocked") auditFailedSignIn(ctx, r.id);
+  if (r.kind === "blocked" || r.kind === "no-access") auditFailedSignIn(ctx, r.id);
   send(res, 200, { user: null, ...flags });
 }
 

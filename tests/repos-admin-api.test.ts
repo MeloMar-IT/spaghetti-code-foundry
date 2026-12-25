@@ -367,6 +367,47 @@ describe("admin repositories API", () => {
     }
   });
 
+  describe("review rules (#1733)", () => {
+    const RULES = (id: string) => `/api/admin/repos/${id}/review-rules`;
+    const audited = () =>
+      (existsSync(auditPath()) ? readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>) : []).filter(
+        (e) => e.action === "repo-change" && (e.detail ?? "").startsWith("review rules"),
+      );
+    const TEXT = "Every new endpoint checks the user's role";
+
+    it("is for an admin only: 403 for a user, 404 for an unknown id, 400 for a text that is too long or a wrong body", async () => {
+      const repo = await addFor(ann, "acme/rules");
+      expect((await call(ann, "PUT", RULES(repo.id), { reviewRules: TEXT })).status).toBe(403);
+      expect((await call(admin, "PUT", RULES(UNKNOWN), { reviewRules: TEXT })).status).toBe(404);
+      expect((await call(admin, "PUT", RULES(repo.id), { reviewRules: "x".repeat(8001) })).status).toBe(400);
+      expect((await call(admin, "PUT", RULES(repo.id), { reviewRules: 5 })).status).toBe(400);
+      expect((await call(admin, "PUT", RULES(repo.id), { other: "x" })).status).toBe(400);
+      expect(audited()).toEqual([]);
+    });
+
+    it("sets the text, shows it to an admin only, audits the change without the text, and writes nothing for the same text", async () => {
+      const repo = await addFor(ann, "acme/rules-set");
+      const r = await call(admin, "PUT", RULES(repo.id), { reviewRules: `${TEXT}\r\n` });
+      expect([r.status, r.json()]).toEqual([200, { reviewRules: TEXT }]);
+      expect((await all()).find((x) => x.id === repo.id)).toMatchObject({ reviewRules: TEXT });
+      expect((await mine(ann)).find((x) => x.id === repo.id)).not.toHaveProperty("reviewRules");
+      const lines = audited().filter((e) => e.target === repo.id || e.repo === repo.id || JSON.stringify(e).includes(repo.id));
+      expect(lines.map((e) => e.detail)).toEqual([`review rules: set (${TEXT.length} characters)`]);
+      expect(readFileSync(auditPath(), "utf8")).not.toContain(TEXT);
+      await call(admin, "PUT", RULES(repo.id), { reviewRules: TEXT });
+      expect(audited().filter((e) => JSON.stringify(e).includes(repo.id))).toHaveLength(1);
+    });
+
+    it("clears with null and says so in the audit line", async () => {
+      const repo = await addFor(ann, "acme/rules-clear");
+      await call(admin, "PUT", RULES(repo.id), { reviewRules: TEXT });
+      const r = await call(admin, "PUT", RULES(repo.id), { reviewRules: null });
+      expect([r.status, r.json()]).toEqual([200, { reviewRules: null }]);
+      expect((await all()).find((x) => x.id === repo.id)).toMatchObject({ reviewRules: null });
+      expect(audited().filter((e) => JSON.stringify(e).includes(repo.id)).map((e) => e.detail).at(-1)).toBe("review rules: cleared");
+    });
+  });
+
   it("never holds a token in an answer or in the log", () => {
     for (const t of [...seen, ...logs]) {
       expect(t).not.toContain(TOKEN);

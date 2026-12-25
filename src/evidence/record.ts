@@ -1,14 +1,16 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { z } from "zod";
 import type { PolicyDecision } from "../policy/schema.js";
+import type { ConnectorCall } from "../connectors/calls.js";
 import { ranInContainer, recordedHead } from "../containers/workspace-record-read.js";
 import { contextBundleRef, contextTotalBytes, hashContextSources } from "../context/bundle.js";
 import { CONTEXT_OMISSION_REASONS, type ContextBundle, type ContextOmissionReason } from "../context/schema.js";
 import type { RunContextCode } from "../engine/run-context.js";
 import type { RunSummary, StepRecord } from "../engine/state.js";
 import type { Step } from "../flow/schema.js";
+import { ACCEPT_RECORD_DIR, ACCEPTANCE_RECORD_RE, GATE_DIR } from "../merge-scan-gate.js";
 import type { RunAutonomy } from "../governance/autonomy.js";
 import {
   CommitSchema, GitIdentitySchema, isSafeRelativePath, modelIdentityOf, PullRequestIdentitySchema, RepositorySchema, StepIdSchema, ToolIdentitySchema,
@@ -265,6 +267,25 @@ export class RunRecorder {
     this.put(() => ({ type: "governance.decided", ...fields }));
   }
 
+  /** One connector tool call of a step (#1742); `time` of the event is the start of the call. Never the answer, only its size and hash. */
+  connectorCalled(step: StepIdentity, c: ConnectorCall): void {
+    this.put(
+      () => ({
+        type: "connector.called",
+        step,
+        connector: c.connector,
+        tool: c.tool,
+        access: c.access,
+        source: c.source,
+        durationMs: c.durationMs,
+        outcome: c.outcome,
+        answerBytes: c.answerBytes,
+        ...(c.answerSha256 ? { answerSha256: c.answerSha256 } : {}),
+      }),
+      c.startedAt,
+    );
+  }
+
   /** The end of one visit: a `step.denied` for every tool the agent was refused, then `step.completed` or `step.failed`. */
   stepEnded(rec: StepRecord): void {
     let step: StepIdentity;
@@ -288,7 +309,7 @@ export class RunRecorder {
         ...(model ? { model } : {}),
         ...(typeof rec.exitCode === "number" && Number.isInteger(rec.exitCode) ? { exitCode: rec.exitCode } : {}),
         durationMs: Math.max(0, Math.round(rec.durationMs)),
-        artifacts: [...this.logOf(rec), ...this.reportOf(rec, HOME_REPORT_FILE, ["shell"]), ...this.reportOf(rec, AFFECTED_TESTS_FILE, ["shell", "claude"])],
+        artifacts: [...this.logOf(rec), ...this.reportOf(rec, HOME_REPORT_FILE, ["shell"]), ...this.reportOf(rec, AFFECTED_TESTS_FILE, ["shell", "claude"]), ...this.acceptancesOf(rec)],
         ...(test ? { test } : {}),
         ...(rec.leftovers && rec.leftovers.stopped > 0 ? { leftovers: { stopped: rec.leftovers.stopped, programs: rec.leftovers.programs } } : {}),
         ...reliabilityOf(rec),
@@ -319,6 +340,31 @@ export class RunRecorder {
     if (!file) return [];
     this.named.set(name, written);
     return [{ kind: "test-report", path: name, ...file, required: false }];
+  }
+
+  /**
+   * The records of the security gate (#1721): a file the server wrote when a person accepted a finding (in `logs/`, which an agent
+   * step cannot write), and one each gate pass wrote when it applied acceptances (in `merge-gate/`). Every file is named by its content
+   * and never changed. A shell step names every one that no step has named yet, also one left by an attempt that stopped before it ended.
+   */
+  private acceptancesOf(rec: StepRecord): ArtifactRef[] {
+    if (rec.type !== "shell") return [];
+    const names = [GATE_DIR, ACCEPT_RECORD_DIR].flatMap((dir) => {
+      try {
+        return readdirSync(join(this.runDir, dir)).filter((n) => ACCEPTANCE_RECORD_RE.test(n)).map((n) => `${dir}/${n}`);
+      } catch {
+        return [];
+      }
+    }).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const out: ArtifactRef[] = [];
+    for (const path of names) {
+      if (this.named.has(path)) continue;
+      const file = hashPlainFile(join(this.runDir, path));
+      if (!file) continue;
+      this.named.set(path, file.sha256);
+      out.push({ kind: "other", path, ...file, required: true });
+    }
+    return out;
   }
 
   /** The log of a step as a reference: the transcript of an agent step, the output of a shell step. Named, never copied. */

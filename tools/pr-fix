@@ -1,0 +1,194 @@
+#!/usr/bin/env node
+// The steps of the pr-fix flow that need GitHub, and one local lookup. The logic is dist/review/pr-fix.js (build first).
+// Usage:
+//   pr-fix validate                 the variables github_repo, pr, comment and command
+//   pr-fix info <run-dir>           reads the pull request and the comments; refuses a pull request that is not open, from a fork, or a branch of the
+//                                   Foundry; writes fix.json; prints the material for the agent
+//   pr-fix ref branch|head <run-dir>   one value of fix.json
+//   pr-fix reply <run-dir>          replies in the thread: the pushed commit (fix-pushed) or "no change"; at most once
+// repo-access: remote for info, reply
+// Files in <run-dir>: fix.json, fix-pushed (the pushed commit), replied.json (the receipt of the reply).
+// Env: FACTORY_VAR_GITHUB_REPO, FACTORY_VAR_PR, FACTORY_VAR_COMMENT, FACTORY_VAR_COMMAND, FACTORY_RUN_ID, FACTORY_OUT_IMPLEMENT.
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+process.env.FACTORY_GH_BIN ||= "gh";
+const env = process.env;
+const [cmd, ...args] = process.argv.slice(2);
+
+function fail(msg) {
+  process.stderr.write(`pr-fix: ${msg}\n`);
+  process.exit(1);
+}
+const firstLine = (e) => String(e?.message || e).split("\n")[0].slice(0, 300);
+
+let F;
+let P;
+try {
+  F = await import(new URL("../dist/review/pr-fix.js", import.meta.url).href);
+  P = await import(new URL("../dist/review/pull-request.js", import.meta.url).href);
+} catch (e) {
+  fail(`could not load the fix logic: ${firstLine(e)}`);
+}
+const repo = env.FACTORY_VAR_GITHUB_REPO ?? "";
+const runId = env.FACTORY_RUN_ID ?? "";
+const ID = /^[1-9][0-9]{0,15}$/;
+const REPLY_PAGES = 10;
+const num = (s) => (ID.test(s ?? "") && Number.isSafeInteger(Number(s)) ? Number(s) : 0);
+const prNumber = num(env.FACTORY_VAR_PR);
+const commentId = num(env.FACTORY_VAR_COMMENT);
+const commandId = num(env.FACTORY_VAR_COMMAND);
+
+function validate() {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) fail("set the variable github_repo to owner/name (a local repository has no pull requests)");
+  if (!prNumber) fail("set the variable pr to the number of the pull request");
+  if (!commentId) fail("set the variable comment to the id of the Foundry's line comment");
+  if (!commandId) fail("set the variable command to the id of the reply that holds /fix");
+  if (!/^[A-Za-z0-9._-]+$/.test(runId)) fail("FACTORY_RUN_ID is not set");
+}
+
+const readJson = (dir, name) => {
+  try {
+    return JSON.parse(readFileSync(join(dir, name), "utf8"));
+  } catch {
+    return fail(`${name} is missing or not valid; an earlier step did not finish`);
+  }
+};
+// Written next to the target and renamed, so a stop never leaves half a file.
+function saveJson(dir, name, value) {
+  const file = join(dir, name);
+  writeFileSync(`${file}.tmp`, JSON.stringify(value));
+  renameSync(`${file}.tmp`, file);
+}
+const runDirOf = (a) => (a && a.length > 0 ? a : fail("the run folder is missing"));
+
+async function storeOf() {
+  try {
+    const { storeForTool } = await import(new URL("../dist/stories/store.js", import.meta.url).href);
+    const store = storeForTool(repo);
+    if (!store.reviewComment || !store.changeForFix || !store.changeReviewById || !store.replyToReviewComment || !store.changeReviewComments) fail("this repository cannot be used for pull request fixes");
+    return store;
+  } catch (e) {
+    return fail(`could not load the story store: ${firstLine(e)}`);
+  }
+}
+
+/** The login gh acts as; "" when it cannot be read (for example a GitHub App token). */
+async function loginOf(store) {
+  try {
+    return String((await store.stepLogin?.(30_000)) ?? "").trim();
+  } catch {
+    return "";
+  }
+}
+
+async function info() {
+  validate();
+  const dir = runDirOf(args[0]);
+  const store = await storeOf();
+  let change;
+  try {
+    change = await store.changeForFix(prNumber, 60_000);
+  } catch (e) {
+    fail(`could not read pull request #${prNumber}: ${firstLine(e)}`);
+  }
+  if (String(change.state).toUpperCase() !== "OPEN") fail(`pull request #${prNumber} is ${String(change.state).toLowerCase()}: only an open one is fixed`);
+  if (change.fork) fail(`pull request #${prNumber} is from a fork: the Foundry does not push to forks`);
+  if (String(change.headRefName).startsWith("factory/")) fail(`pull request #${prNumber} is on a branch of the Foundry`);
+  if (!P.plainBranch(change.headRefName)) fail("the branch of the pull request has an unusual name");
+  if (!P.plainBranch(change.baseRefName)) fail("the base branch of the pull request has an unusual name");
+  if (!P.SHA.test(change.headRefOid)) fail("the head commit of the pull request is not a commit id");
+  const login = await loginOf(store);
+  if (!login) fail("the account gh acts as cannot be read, so a comment of the Foundry cannot be told from a forged one");
+  let root;
+  let command;
+  try {
+    root = F.reviewCommentFacts(await store.reviewComment(commentId, 60_000));
+    command = F.reviewCommentFacts(await store.reviewComment(commandId, 60_000));
+  } catch (e) {
+    return fail(`could not read the comments: ${firstLine(e)}`);
+  }
+  if (!root || root.login !== login || root.inReplyTo !== undefined || root.pr !== prNumber || root.reviewId === undefined) fail(`comment ${commentId} is not a line comment of the Foundry on pull request #${prNumber}`);
+  let review;
+  try {
+    review = await store.changeReviewById(prNumber, root.reviewId, 60_000);
+  } catch (e) {
+    return fail(`could not read the review of the comment: ${firstLine(e)}`);
+  }
+  if (!F.isFoundryReview(review, login)) fail(`comment ${commentId} does not belong to a review of the Foundry`);
+  const parsed = command ? F.parseFixCommand(command.body) : undefined;
+  if (!command || command.pr !== prNumber || command.inReplyTo !== commentId || !parsed) fail(`comment ${commandId} is not a /fix reply to comment ${commentId}`);
+  saveJson(dir, "fix.json", { pr: prNumber, comment: commentId, command: commandId, branch: change.headRefName, head: change.headRefOid, base: change.baseRefName });
+  console.log(F.fixTask(root, parsed.note, prNumber));
+}
+
+function ref() {
+  const fix = readJson(runDirOf(args[1]), "fix.json");
+  const v = { branch: fix.branch, head: fix.head }[args[0]];
+  if (typeof v !== "string" || !(args[0] === "head" ? P.SHA.test(v) : P.plainBranch(v))) fail("usage: pr-fix ref branch|head <run-dir>");
+  console.log(v);
+}
+
+async function reply() {
+  validate();
+  const dir = runDirOf(args[0]);
+  const fix = readJson(dir, "fix.json");
+  if (existsSync(join(dir, "replied.json"))) {
+    console.log("Already replied. Nothing was posted again.");
+    return;
+  }
+  const store = await storeOf();
+  const login = await loginOf(store);
+  if (!login) fail("the account gh acts as cannot be read: nothing was posted");
+  // The thread is the proof: a reply that went out before a restart carries this run's marker.
+  // The thread of this pull request, read to its end (up to REPLY_PAGES pages): an older reply of this run is found wherever it is.
+  let facts;
+  let more;
+  try {
+    const listing = await store.changeReviewComments(fix.pr, REPLY_PAGES, 60_000);
+    facts = listing.entries.flatMap((raw) => F.reviewCommentFacts(raw) ?? []);
+    more = listing.more;
+  } catch (e) {
+    return fail(`could not read the thread: ${firstLine(e)}; nothing was posted`);
+  }
+  const saveReceipt = (extra) => {
+    try {
+      saveJson(dir, "replied.json", { run: runId, command: fix.command, ...extra });
+    } catch (e) {
+      fail(`the reply is on GitHub but its receipt could not be written (${firstLine(e)}); a rerun finds the reply in the thread`);
+    }
+  };
+  // Only a `done` marker of this run counts: a `failed` one was posted for an earlier try, and this try may have pushed since.
+  if (F.fixMarks(facts, login).done.has(runId)) {
+    saveReceipt({ found: true });
+    console.log("The thread has the reply of this run already. Nothing was posted.");
+    return;
+  }
+  if (more) fail(`pull request #${fix.pr} has more than ${REPLY_PAGES * 100} review comments: its thread cannot be read to the end, so nothing was posted`);
+  const summary = String(env.FACTORY_OUT_IMPLEMENT ?? "").slice(-1500);
+  let text;
+  let sha = "";
+  if (existsSync(join(dir, "fix-pushed"))) {
+    sha = readFileSync(join(dir, "fix-pushed"), "utf8").trim();
+    if (!P.SHA.test(sha)) fail("fix-pushed does not hold a commit id");
+    text = F.doneReply(fix.command, runId, sha, summary);
+  } else {
+    text = F.noChangeReply(fix.command, runId, summary);
+  }
+  let made;
+  try {
+    made = await store.replyToReviewComment(fix.pr, fix.comment, text, 120_000);
+  } catch (e) {
+    return fail(`could not post the reply (it may or may not have arrived): ${firstLine(e)}`);
+  }
+  saveReceipt({ url: made.url, sha });
+  console.log(sha ? `Replied with the commit ${sha.slice(0, 12)}.` : "Replied: no change.");
+}
+
+if (cmd === "validate") {
+  validate();
+  console.log("settings ok");
+} else if (cmd === "info") await info();
+else if (cmd === "ref") ref();
+else if (cmd === "reply") await reply();
+else fail("usage: pr-fix validate|info|ref|reply");

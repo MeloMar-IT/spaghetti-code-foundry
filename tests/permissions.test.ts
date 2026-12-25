@@ -4,7 +4,13 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+// The redaction boundary is faked for one placeholder that stands for a secret-like reason (#1721); every other text goes to the real function.
+vi.mock("../src/fast-scan.js", async (importOriginal) => {
+  const m = await importOriginal<typeof import("../src/fast-scan.js")>();
+  return { ...m, hideTokens: (s: string) => (s.includes("FAKE-SECRET-PLACEHOLDER") ? "[redacted]" : m.hideTokens(s)) };
+});
 import { parse, stringify } from "yaml";
 import { userCommand } from "../src/auth/cli.js";
 import { auditPath } from "../src/auth/audit.js";
@@ -17,7 +23,7 @@ import { controllerSuggestionsPath, offerControllerSuggestion, suggestionKey } f
 import { addRepoWatcher, listRepoWatchers, removeRepoWatcher } from "../src/repos/watchers.js";
 import { HttpError } from "../src/server/http.js";
 import { disposeWorkspaces, supplyWorkspaces } from "../src/workspaces/list.js";
-import { RULES, authorizePlugin, checkReleaseRef, findPluginRule, findRule, isReleaseBuildFlow, permissionTable, ruleKey } from "../src/server/permissions.js";
+import { RULES, authorizePlugin, checkReleaseRef, findPluginRule, findRule, isReleaseBuildFlow, neverGranted, permissionTable, ruleKey, serviceAllows } from "../src/server/permissions.js";
 import { fakeKeychain, type FakeKeychain } from "./helpers/keychain.js";
 import { startTestServer } from "./helpers/port.js";
 import { TEST_PASSWORD, signInAs, type TestSession } from "./helpers/session.js";
@@ -225,6 +231,9 @@ const EXAMPLES: Record<string, Example> = {
   "GET runs/:id/evidence": { path: "runs/nope/evidence", user: 404, admin: 404 },
   "GET runs/:id/context": { path: "runs/nope/context", user: 404, admin: 404 },
   "GET runs/:id/test-times": { path: "runs/nope/test-times", user: 404, admin: 404 },
+  "GET runs/:id/security-gate": { path: "runs/nope/security-gate", user: 404, admin: 404 },
+  "POST runs/:id/security-gate/accept": { path: "runs/nope/security-gate/accept", body: {}, user: 404, admin: 404 },
+  "GET runs/:id/environments": { path: "runs/nope/environments", user: 404, admin: 404 },
   "GET runs/:id/transcript/:n": no("runs/nope/transcript/0", 404),
   "GET next": no("next", 200),
   "GET health": no("health", 200),
@@ -279,6 +288,13 @@ const EXAMPLES: Record<string, Example> = {
   "DELETE users/:id/second-factor": no(`users/${UNKNOWN}/second-factor`, 404),
   "GET account/metrics-sharing/preview": { path: "account/metrics-sharing/preview", user: 200, admin: 200 },
   "DELETE users/:id": no(`users/${UNKNOWN}`, 404),
+  "GET roles": no("roles", 200),
+  "POST roles": no("roles", 400, {}),
+  "PUT roles/:name": no("roles/nope", 404, { permissions: [] }),
+  "DELETE roles/:name": no("roles/nope", 404),
+  "PUT users/:id/grants": no(`users/${UNKNOWN}/grants`, 404, { grants: [] }),
+  "GET users/platform-logins": no("users/platform-logins", 200),
+  "PUT users/:id/platform-login": no(`users/${UNKNOWN}/platform-login`, 404, { login: null }),
   "GET service-accounts": no("service-accounts", 200),
   "POST service-accounts": no("service-accounts", 400, {}),
   "PUT service-accounts/:id": no(`service-accounts/${UNKNOWN}`, 404, {}),
@@ -290,6 +306,8 @@ const EXAMPLES: Record<string, Example> = {
   "GET audit": no("audit", 200),
   // the walk reads every answer as JSON; a good export is CSV and is covered in audit-api.test.ts
   "GET audit/export": no("audit/export?user=x", 400),
+  "GET access-report": no("access-report", 200),
+  "GET access-report/export": no("access-report/export?format=x", 400),
   // only a service account writes its own line: an admin person gets 403 too (#884)
   "POST audit/service-line": no("audit/service-line", 403, { event: "x", result: "ok" }),
   "DELETE credentials/:id": { path: `credentials/${UNKNOWN}`, user: 404, admin: 404 },
@@ -306,13 +324,22 @@ const EXAMPLES: Record<string, Example> = {
   "GET campaigns": { path: "campaigns", user: 200, admin: 200 },
   "POST product-signals/:owner/:name": { path: "product-signals/acme/app", body: {}, user: 401, admin: 401 },
   "GET product-faults": { path: "product-faults?repo=acme/app", user: 200, admin: 200 },
+  "GET product-faults/:id": { path: `product-faults/${"0".repeat(64)}`, user: 404, admin: 404 },
+  "POST product-faults/:id/hotfix": { path: `product-faults/${"0".repeat(64)}/hotfix`, body: { action: "urgent" }, user: 404, admin: 404 },
   "POST campaigns": { path: "campaigns", body: {}, user: 400, admin: 400 },
   "GET campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "PATCH campaigns/:id": { path: `campaigns/${UNKNOWN}`, body: { title: "x" }, user: 404, admin: 404 },
   "DELETE campaigns/:id": { path: `campaigns/${UNKNOWN}`, user: 404, admin: 404 },
   "POST campaigns/:id/start": { path: `campaigns/${UNKNOWN}/start`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/approve": { path: `campaigns/${UNKNOWN}/approve`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/pause": { path: `campaigns/${UNKNOWN}/pause`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/resume": { path: `campaigns/${UNKNOWN}/resume`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/stop": { path: `campaigns/${UNKNOWN}/stop`, body: {}, user: 404, admin: 404 },
+  "POST campaigns/:id/take-back": { path: `campaigns/${UNKNOWN}/take-back`, body: {}, user: 404, admin: 404 },
   "GET repos/:id/ci": { path: `repos/${UNKNOWN}/ci`, user: 404, admin: 404 },
   "GET repos/:id/environments": { path: `repos/${UNKNOWN}/environments`, user: 404, admin: 404 },
+  "POST repos/:id/environments/:env/deploy": { path: `repos/${UNKNOWN}/environments/staging/deploy`, body: { ref: "develop" }, user: 404, admin: 404 },
+  "GET repos/:id/deploys": { path: `repos/${UNKNOWN}/deploys`, user: 404, admin: 404 },
   "GET repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, user: 404, admin: 404 },
   "PUT repos/:id/run-image": { path: `repos/${UNKNOWN}/run-image`, body: { image: null }, user: 404, admin: 404 },
   "GET repos/:id/safe-points": { path: `repos/${UNKNOWN}/safe-points`, user: 404, admin: 404 },
@@ -411,6 +438,9 @@ const EXAMPLES: Record<string, Example> = {
   "GET admin/copilot": no("admin/copilot", 200),
   "PUT admin/copilot/token": no("admin/copilot/token", 400, { token: "" }),
   "DELETE admin/copilot/token": no("admin/copilot/token", 200),
+  "GET admin/deploy": no("admin/deploy", 200),
+  "PUT admin/deploy/token": no("admin/deploy/token", 400, { token: "" }),
+  "DELETE admin/deploy/token": no("admin/deploy/token", 200),
   "POST admin/mail/test": no("admin/mail/test", 400),
   "GET admin/data/export-hold": no("admin/data/export-hold", 200),
   "POST admin/data/export-hold": no("admin/data/export-hold", 400, { waitMinutes: -1 }),
@@ -425,6 +455,7 @@ const EXAMPLES: Record<string, Example> = {
   "PUT admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404, {}),
   "DELETE admin/repos/:id/watchers/:wid": no(`admin/repos/${UNKNOWN}/watchers/x`, 404),
   "PUT admin/repos/:id/controller": no(`admin/repos/${UNKNOWN}/controller`, 404, { on: false }),
+  "PUT admin/repos/:id/review-rules": no(`admin/repos/${UNKNOWN}/review-rules`, 404, { reviewRules: "x" }),
   "PUT admin/repos/:id/run-docker": no(`admin/repos/${UNKNOWN}/run-docker`, 404, { on: true }),
   "PUT admin/repos/:id/environments": no(`admin/repos/${UNKNOWN}/environments`, 404, { environments: null }),
   "GET admin/controller-suggestions": no("admin/controller-suggestions", 200),
@@ -494,6 +525,12 @@ describe("the table", () => {
     expect(findRule("PATCH", ["campaigns", "a"])?.path).toBe("campaigns/:id");
     expect(findRule("GET", ["campaigns"])?.path).toBe("campaigns");
     expect(findRule("POST", ["campaigns", "a", "start"])?.path).toBe("campaigns/:id/start");
+    expect(findRule("POST", ["campaigns", "a", "approve"])?.path).toBe("campaigns/:id/approve");
+    const hotfix = findRule("POST", ["product-faults", "a", "hotfix"]);
+    expect(hotfix?.path).toBe("product-faults/:id/hotfix");
+    expect(hotfix?.permission).toBe("approve");
+    expect(hotfix?.scope).toBe("fault");
+    for (const a of ["pause", "resume", "stop", "take-back"]) expect(findRule("POST", ["campaigns", "a", a])?.path).toBe(`campaigns/:id/${a}`);
     expect(findRule("GET", ["repos", "a", "epics"])?.path).toBe("repos/:id/epics");
     expect(findRule("GET", ["repos", "a", "epics", "1"])?.path).toBe("repos/:id/epics/:issue");
     expect(findRule("GET", ["repos", "a", "ci"])?.path).toBe("repos/:id/ci");
@@ -507,6 +544,16 @@ describe("the table", () => {
     expect(findRule("GET", ["audit", "export"])?.path).toBe("audit/export");
     expect(findRule("GET", ["audit", "export", "x"])).toBeUndefined();
     expect(findRule("POST", ["audit"])).toBeUndefined();
+    expect(findRule("GET", ["access-report"])?.path).toBe("access-report");
+    expect(findRule("GET", ["access-report", "export"])?.path).toBe("access-report/export");
+    expect(findRule("GET", ["access-report", "export", "x"])).toBeUndefined();
+    expect(findRule("POST", ["access-report"])).toBeUndefined();
+    // no service account can hold the report, also when its stored scope names it
+    for (const p of [["access-report"], ["access-report", "export"]]) {
+      const rule = findRule("GET", p)!;
+      expect(neverGranted(rule.path)).toBe(true);
+      expect(serviceAllows({ scope: [`GET ${rule.path}`, "class:secret"] }, rule)).toBe(false);
+    }
     expect(findRule("GET", ["refinement", "backlog"])?.path).toBe("refinement/backlog");
     expect(findRule("GET", ["changes"])?.path).toBe("changes");
     expect(findRule("GET", ["changes", "a"])?.path).toBe("changes/:id");
@@ -537,7 +584,7 @@ describe("the table", () => {
   });
 
   it("gives every rule a scope that fits it (#817)", () => {
-    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none"];
+    const scopes = ["admin", "run", "repo", "repo-name", "session", "list", "none", "fault"];
     for (const r of RULES) {
       expect(scopes, ruleKey(r)).toContain(r.scope);
       expect(r.user === "no", ruleKey(r)).toBe(r.scope === "admin");
@@ -706,6 +753,9 @@ describe("own runs", () => {
     "GET runs/:id/evidence": 200,
     "GET runs/:id/context": 200,
     "GET runs/:id/test-times": 200,
+    "GET runs/:id/security-gate": 200,
+    "POST runs/:id/security-gate/accept": 400,
+    "GET runs/:id/environments": 200,
   };
   const own = RULES.filter((r) => r.user === "own");
 
@@ -1619,6 +1669,239 @@ describe("starting release-build through the server", () => {
     expect(like.status).toBe(403);
     expect(like.error()).toContain('not "feature"');
     await ctx.scheduler.idle();
+  });
+});
+
+describe("roles and grants over HTTP (#1702)", () => {
+  const start = (who: TestSession, body: unknown) => call(who, "POST", "/api/runs", body);
+  const grant = (grants: unknown) => call(admin, "PUT", `/api/users/${ann.user.email}/grants`, { grants });
+  const lines = () => readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { action: string; target?: string });
+  const DENIED = "your role does not allow this here";
+  let repoId: string;
+  let waiting: string;
+
+  beforeAll(async () => {
+    waiting = await waitingRun(ann);
+    const repos = (await call(ann, "GET", "/api/repos")).json() as { id: string }[];
+    repoId = repos.find((r) => JSON.stringify(r).includes("acme/app"))!.id;
+    expect((await call(admin, "PUT", "/api/flows/owned", { yaml: QUICK("owned", "vars:\n  github_repo: acme/app\n"), scope: "repo" })).status).toBe(200);
+  });
+  afterAll(async () => {
+    await grant([]);
+    await ctx.scheduler.idle();
+  });
+
+  it("lets an admin make roles and a user not", async () => {
+    expect((await call(admin, "POST", "/api/roles", { name: "reader", permissions: ["see-work"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "worker", permissions: ["see-work", "start-work"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "releaser", permissions: ["see-work", "start-work", "release"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "reader", permissions: [] })).status).toBe(409);
+    expect((await call(admin, "PUT", "/api/roles/user", { permissions: [] })).status).toBe(409);
+    expect((await call(admin, "DELETE", "/api/roles/admin")).status).toBe(409);
+    expect((await call(ann, "POST", "/api/roles", { name: "mine", permissions: [] })).status).toBe(403);
+    expect((await call(ann, "PUT", `/api/users/${ann.user.id}/grants`, { grants: [] })).status).toBe(403);
+    const listed = (await call(admin, "GET", "/api/roles")).json() as { roles: { name: string }[] };
+    expect(listed.roles.map((r) => r.name)).toEqual(["admin", "user", "reader", "releaser", "worker"]);
+  });
+
+  it("takes the approval away for a workspace, and still lets the run be read", async () => {
+    expect((await grant([{ role: "reader", workspace: "default" }])).status).toBe(200);
+    expect((await call(ann, "GET", `/api/runs/${waiting}`)).status).toBe(200);
+    const denied = await call(ann, "POST", `/api/runs/${waiting}/approve`, {});
+    expect(denied.status).toBe(403);
+    expect(denied.error()).toBe(DENIED);
+    // a run that names no repository is in the workspace of its job: the workspace grant still stops it
+    const noRepo = await start(ann, { flow: "walk", task: "no repository" });
+    expect(noRepo.status).toBe(403);
+    expect(noRepo.error()).toBe(DENIED);
+  });
+
+  it("checks start-work and release against the repository of a started run", async () => {
+    expect((await grant([{ role: "reader", repo: repoId }])).status).toBe(200);
+    const none = await start(ann, { flow: "owned" });
+    expect(none.status).toBe(403);
+    expect(none.error()).toBe(DENIED);
+    expect((await grant([{ role: "worker", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "rb-input", vars: { github_repo: "acme/app" } })).status).toBe(403);
+    expect((await start(ann, { flow: "owned" })).status).toBe(201);
+    expect((await grant([{ role: "releaser", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "rb-input", vars: { github_repo: "acme/app" } })).status).toBe(201);
+  });
+
+  it("lets a repository grant beat a workspace grant", async () => {
+    expect((await grant([{ role: "reader", workspace: "default" }, { role: "worker", repo: repoId }])).status).toBe(200);
+    expect((await start(ann, { flow: "owned" })).status).toBe(201);
+    expect((await grant([{ role: "reader", workspace: "default" }])).status).toBe(200);
+    expect((await start(ann, { flow: "owned" })).status).toBe(403);
+  });
+
+  it("refuses a bad grant and an admin account", async () => {
+    expect((await grant([{ role: "nope", workspace: "default" }])).status).toBe(400);
+    expect((await call(admin, "PUT", `/api/users/${admin.user.id}/grants`, { grants: [] })).status).toBe(409);
+  });
+
+  it("refuses to delete a role that is granted, and then deletes it and lets the run go on", async () => {
+    const busy = await call(admin, "DELETE", "/api/roles/reader");
+    expect(busy.status).toBe(409);
+    expect(busy.error()).toBe("the role is granted to 1 account; take the grants away first");
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "POST", `/api/runs/${waiting}/approve`, {})).status).toBe(202);
+    expect((await call(admin, "DELETE", "/api/roles/reader")).status).toBe(200);
+    await ctx.scheduler.idle();
+  });
+
+  it("writes an audit line for each change", () => {
+    const seen = lines().map((l) => l.action);
+    for (const action of ["role-create", "grant-change", "role-delete"]) expect(seen, action).toContain(action);
+    expect(lines().filter((l) => l.action === "role-create").map((l) => l.target)).toEqual(["reader", "worker", "releaser"]);
+  });
+
+  it("keeps a repository that a role is granted for, so removing it cannot drop the restriction", async () => {
+    // a role that may remove repositories but not approve: without the guard, removing the record would end the restriction
+    expect((await call(admin, "POST", "/api/roles", { name: "keeper", permissions: ["see-work", "manage-repos"] })).status).toBe(201);
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "POST", "/api/repos", { name: "acme/granted" })).status).toBe(201);
+    const repos = (await call(ann, "GET", "/api/repos")).json() as { id: string }[];
+    const id = repos.find((r) => JSON.stringify(r).includes("acme/granted"))!.id;
+    expect((await grant([{ role: "keeper", repo: id }])).status).toBe(200);
+    for (const path of [`/api/repos/${id}`, "/api/repos/acme/granted"]) {
+      const refused = await call(ann, "DELETE", path);
+      expect(refused.status, path).toBe(409);
+      expect(refused.error()).toBe("a role is granted for this repository; take the grant away first");
+    }
+    expect(JSON.stringify((await call(ann, "GET", "/api/repos")).json())).toContain("acme/granted");
+    expect((await grant([])).status).toBe(200);
+    expect((await call(ann, "DELETE", `/api/repos/${id}`)).status).toBe(200);
+    expect((await call(admin, "DELETE", "/api/roles/keeper")).status).toBe(200);
+  });
+});
+
+describe("accepting a security finding (#1721)", () => {
+  const FP = "a".repeat(64);
+  const FP2 = "c".repeat(64);
+  const FP3 = "e".repeat(64);
+  const HEAD = "b".repeat(40);
+  const finding = (fingerprint: string) => ({ fingerprint, tool: "t", rule: "r1", file: "a.ts", line: 3, level: "error", message: "bad" });
+  // a secret-like reason: the redaction boundary is faked for this placeholder (see the mock at the top of the file)
+  const tokenLike = "FAKE-SECRET-PLACEHOLDER";
+  const DENIED = "your role does not allow this here";
+  let id: string;
+  const gateDir = () => join(runsDir, id, "merge-gate");
+  const acceptedPath = () => join(runsDir, id, "logs", "security-accepted.json");
+  const writeBlocking = (fingerprints: string[]) =>
+    writeFileSync(join(gateDir(), "blocking.json"), JSON.stringify({ version: 1, base: "d".repeat(40), head: HEAD, level: "error", findings: fingerprints.map(finding), more: 0 }));
+  const accept = (who: TestSession, body: unknown) => call(who, "POST", `/api/runs/${id}/security-gate/accept`, body);
+  const good = (fingerprint: string) => ({ fingerprint, commit: HEAD, reason: "a false positive: the input is checked" });
+  const view = async (who: TestSession) => (await call(who, "GET", `/api/runs/${id}/security-gate`)).json() as Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+  const stored = () => (JSON.parse(readFileSync(acceptedPath(), "utf8")) as { accepted: Record<string, string>[] }).accepted;
+
+  beforeAll(async () => {
+    id = await waitingRun(ann);
+    mkdirSync(gateDir(), { recursive: true });
+    writeBlocking([FP, FP2]);
+  });
+  afterAll(async () => {
+    await ctx.scheduler.idle();
+  });
+
+  it("shows the blocking findings, and that the owner may accept", async () => {
+    const v = await view(ann);
+    expect(v).toMatchObject({ state: "blocked", canAccept: true, openCount: 2, head: HEAD, busy: false });
+    expect(v.findings).toHaveLength(2);
+    expect(JSON.stringify(v)).not.toContain("snippet");
+  });
+
+  it("refuses a bad body with 400 and stores nothing", async () => {
+    const bad: unknown[] = [
+      { fingerprint: FP, commit: HEAD },
+      { ...good(FP), reason: "   " },
+      { ...good(FP), reason: "x".repeat(501) },
+      { ...good(FP), reason: "line one\nline two" },
+      { ...good(FP), reason: tokenLike },
+      { ...good(FP), fingerprint: "nope" },
+      { ...good(FP), commit: "nope" },
+    ];
+    for (const body of bad) expect((await accept(ann, body)).status, JSON.stringify(body)).toBe(400);
+    expect(existsSync(acceptedPath())).toBe(false);
+  });
+
+  it("refuses a commit that is not the gate's head and a finding that is not listed, with 409", async () => {
+    expect((await accept(ann, { ...good(FP), commit: "f".repeat(40) })).status).toBe(409);
+    expect((await accept(ann, good("9".repeat(64)))).status).toBe(409);
+    expect(existsSync(acceptedPath())).toBe(false);
+  });
+
+  it("stores who, when and why, writes an audit line, and shows it to the owner and to an admin", async () => {
+    const r = await accept(ann, good(FP));
+    expect(r.status).toBe(200);
+    expect(stored()).toEqual([{ fingerprint: FP, commit: HEAD, by: ann.user.id, at: expect.any(String), reason: "a false positive: the input is checked" }]);
+    // the record the evidence names, written with the acceptance and in logs/ (agent steps cannot write there)
+    const records = readdirSync(join(runsDir, id, "logs")).filter((n) => /^acceptance-[0-9a-f]{16}\.json$/.test(n));
+    expect(records).toHaveLength(1);
+    expect(readFileSync(join(runsDir, id, "logs", records[0]!), "utf8")).toContain("a false positive: the input is checked");
+    const audit = readFileSync(auditPath(), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as { action: string; target?: string; detail?: string });
+    expect(audit.filter((l) => l.action === "security-accept")).toEqual([expect.objectContaining({ target: id, detail: FP.slice(0, 16) })]);
+    const mine = await view(ann);
+    expect(mine.openCount).toBe(1);
+    expect(mine.findings[0].accepted).toMatchObject({ byYou: true, commit: HEAD });
+    expect(mine.findings[0].accepted).not.toHaveProperty("by");
+    expect((await view(admin)).findings[0].accepted.by).toBe(ann.user.id);
+  });
+
+  it("refuses the same finding twice, and another person's run", async () => {
+    expect((await accept(ann, good(FP))).status).toBe(409);
+    expect((await call(bob, "POST", `/api/runs/${id}/security-gate/accept`, good(FP2))).status).toBe(404);
+  });
+
+  it("answers 409 while another holder has the run's state lock, and 200 when it is released", async () => {
+    const lock = join(runsDir, id, ".state.lock");
+    mkdirSync(lock);
+    // a live process that is not this one holds it, like a resume of another process
+    writeFileSync(join(lock, "pid"), String(process.ppid));
+    try {
+      expect((await accept(ann, good(FP2))).status).toBe(409);
+      expect(stored()).toHaveLength(1);
+    } finally {
+      rmSync(lock, { recursive: true, force: true });
+    }
+    expect((await accept(ann, good(FP2))).status).toBe(200);
+    expect(stored()).toHaveLength(2);
+  });
+
+  it("never writes over an acceptance file it cannot read", async () => {
+    writeBlocking([FP3]);
+    writeFileSync(acceptedPath(), "{ broken");
+    const r = await accept(ann, good(FP3));
+    expect(r.status).toBe(500);
+    expect(readFileSync(acceptedPath(), "utf8")).toBe("{ broken");
+    expect((await view(ann)).acceptedUnreadable).toBe(true);
+    rmSync(acceptedPath());
+  });
+
+  it("gives 403 and canAccept false to a role without the right, and 200 to a role with it", async () => {
+    const grant = (grants: unknown) => call(admin, "PUT", `/api/users/${ann.user.email}/grants`, { grants });
+    expect((await call(admin, "POST", "/api/roles", { name: "no-gate", permissions: ["see-work", "start-work", "approve"] })).status).toBe(201);
+    expect((await call(admin, "POST", "/api/roles", { name: "guard", permissions: ["see-work", "accept-security-findings"] })).status).toBe(201);
+    try {
+      expect((await grant([{ role: "no-gate", workspace: "default" }])).status).toBe(200);
+      const denied = await accept(ann, good(FP3));
+      expect([denied.status, denied.error()]).toEqual([403, DENIED]);
+      expect(existsSync(acceptedPath())).toBe(false);
+      expect((await view(ann)).canAccept).toBe(false);
+      expect((await grant([{ role: "guard", workspace: "default" }])).status).toBe(200);
+      expect((await view(ann)).canAccept).toBe(true);
+      expect((await accept(ann, good(FP3))).status).toBe(200);
+    } finally {
+      await grant([]);
+      await call(admin, "DELETE", "/api/roles/no-gate");
+      await call(admin, "DELETE", "/api/roles/guard");
+    }
+  });
+
+  it("shows no findings and accepts none when the gate wrote no list", async () => {
+    rmSync(join(gateDir(), "blocking.json"));
+    expect((await view(ann)).state).toBe("none");
+    expect((await accept(ann, good(FP3))).status).toBe(409);
   });
 });
 

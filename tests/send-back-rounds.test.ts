@@ -26,6 +26,27 @@ describe("sendBackRounds", () => {
     expect(sendBackRounds(run(ids), [])).toEqual({ review: 2, tests: 4, replan: 0, baseline: 0, other: 1 });
   });
 
+  it("counts the one fix step of the git flow as one round, with the cause the list names (#1755)", () => {
+    const withList = (output: string | undefined) => {
+      const r = run(["implement", "findings_list", "fix_findings", "findings_confirm"]);
+      if (output !== undefined) r.history[1].output = output;
+      return sendBackRounds(r, []);
+    };
+    expect(withList("FINDINGS: 2 (1 block)\nROUND_CAUSE: tests\nNEXT: fix")).toEqual({ review: 0, tests: 1, replan: 0, baseline: 0, other: 0 });
+    expect(withList("FINDINGS: 1 (0 block)\nROUND_CAUSE: review\nNEXT: fix")).toMatchObject({ review: 1, tests: 0 });
+    expect(withList("")).toMatchObject({ review: 1, tests: 0 });
+    // rule_fix (#1757) recomputes the cause: its newest line wins, and without one the list's line stands
+    const withRule = (rule: string) => {
+      const r = run(["implement", "findings_list", "rule_fix", "fix_findings"]);
+      r.history = r.history.map((h, i) => (i === 1 ? { ...h, output: "ROUND_CAUSE: tests\nNEXT: fix" } : i === 2 ? { ...h, output: rule } : h));
+      return sendBackRounds(r, []);
+    };
+    expect(withRule("ROUND_CAUSE: review\nNEXT: fix")).toMatchObject({ review: 1, tests: 0 });
+    expect(withRule("rule_fix: nothing to do\nNEXT: fix")).toMatchObject({ review: 0, tests: 1 });
+    // saved runs of the older flow still count their old steps
+    expect(sendBackRounds(run(["implement", "fix_tests", "address_review_1", "fix_findings"]), [])).toMatchObject({ review: 2, tests: 1 });
+  });
+
   it("counts the repair steps of the git flow as failing tests", () => {
     expect(sendBackRounds(run(["implement", "fix_chain", "fix_develop", "fix_back"]), [])).toMatchObject({ tests: 3 });
   });

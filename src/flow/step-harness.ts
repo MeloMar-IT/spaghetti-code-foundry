@@ -128,6 +128,8 @@ export function harnessEnv(o: StepHarnessOptions & { step: ShellStep; lockDir: s
     FACTORY_BRANCH: o.branch ?? "",
     FACTORY_TOOLS: TOOLS_DIR,
     FACTORY_BASE_SHA: "",
+    // inherited FACTORY_ values are stripped above, so a harnessed step never reaches a real osv-scanner; a test overrides it with `env`
+    FACTORY_OSV_BIN: join(o.homeDir, "no-osv-scanner"),
     // private folders: a tool never touches the locks, the tested state or anything else in the real data folder
     FACTORY_HOME: o.homeDir,
     FACTORY_LOCK_DIR: o.lockDir,

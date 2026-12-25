@@ -60,6 +60,8 @@ export interface CodexRunOptions {
   /** Where test-slot records its waits: the time limit does not count them. */
   slotWaits?: SlotWaitWatch;
   onProgress?: (msg: string) => void;
+  /** Each event of the agent's stream, parsed, and each stdout line too long to be read (#1742). A failing callback does not stop the session. */
+  onEvent?: { line(ev: unknown): void; skipped(): void };
   /** Read-only reviewer: switch off MCP servers and hooks. It also passes `--ignore-user-config`, unless `ignoreUserConfig` says otherwise (the login is kept). */
   reviewer?: boolean;
   /** Put the agent note in `<instructions>` (an isolated session). */
@@ -68,6 +70,8 @@ export interface CodexRunOptions {
   ignoreUserConfig?: boolean;
   /** A clean Codex folder: no MCP servers and no hooks, whatever a config says. */
   clean?: boolean;
+  /** The granted connectors (#1740) as the inline TOML table for `-c mcp_servers=…`, in place of `{}`. Used only with a clean folder or a reviewer. */
+  mcpServers?: string;
   /** No network in Codex's own sandbox (only `workspace-write` has the setting): pushing and other outbound calls are not possible. */
   noNetwork?: boolean;
   /** More folders `workspace-write` may write (the request folder of a step with repo_ops). */
@@ -204,7 +208,7 @@ export function buildCodexArgs(o: CodexRunOptions, cli?: CodexLocalSupport): str
   const skipForLocal = Boolean(o.localProvider) && o.ignoreUserConfig !== false && Boolean(cli?.ignoreConfig);
   if ((o.ignoreUserConfig ?? o.reviewer) || skipForLocal) args.push("--ignore-user-config");
   args.push("-c", `sandbox_mode=${toml(o.sandbox)}`, "-c", `approval_policy=${toml("never")}`);
-  if (o.reviewer || o.clean) args.push("-c", "mcp_servers={}", "-c", "features.codex_hooks=false");
+  if (o.reviewer || o.clean) args.push("-c", `mcp_servers=${o.mcpServers ?? "{}"}`, "-c", "features.codex_hooks=false");
   if (o.noNetwork && o.sandbox === "workspace-write") args.push("-c", "sandbox_workspace_write.network_access=false");
   if (o.writableRoots?.length && o.sandbox === "workspace-write") args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(o.writableRoots)}`);
   if (o.model) args.push("-m", o.model);
@@ -279,12 +283,24 @@ export async function runCodex(o: CodexRunOptions): Promise<CodexRunResult> {
       signal: o.signal,
       logFile: o.logFile,
       keep: { stdout: 0, stderr: AGENT_STDERR_KEEP },
+      onSkippedLine: () => {
+        try {
+          o.onEvent?.skipped();
+        } catch {
+          // a broken observer does not stop the session
+        }
+      },
       onLine: (line) => {
         let ev: CodexEvent;
         try {
           ev = JSON.parse(line) as CodexEvent;
         } catch {
           return;
+        }
+        try {
+          o.onEvent?.line(ev);
+        } catch {
+          // a broken observer does not stop the session
         }
         if (ev.type === "thread.started") sessionId = ev.thread_id;
         else if (ev.type === "turn.completed") {

@@ -13,7 +13,7 @@ export type NextKind =
   | "dependency" | "one_at_a_time" | "area_lock" | "usage_limit" | "daily_budget" | "release"
   | "failed" | "restart" | "watcher_error" | "monitor_stopped" | "monitor_needs_you" | "monitor_silent" | "watcher_stale" | "closed_elsewhere"
   | "running" | "queued" | "checking" | "starting" | "interrupted" | "cancelled" | "stopped" | "done"
-  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision" | "install_retired" | "other_install";
+  | "red_base" | "superseded" | "bug_first" | "budget_first" | "issue_closed" | "user_limit" | "project_limit" | "parked" | "epic" | "owner_action" | "chore_late" | "sign_in" | "capped" | "held_unknown" | "home_changed" | "import_paused" | "decision" | "install_retired" | "other_install" | "campaign";
 
 /** Which limit holds a queued job; `sign_in`: the Foundry has no AI sign-in. */
 export type QueueLimit = "concurrent" | "per_day" | "budget" | "project" | "workspace" | "workspace_budget" | "install_budget" | "sign_in" | "disk" | "containers" | "docker";
@@ -162,6 +162,8 @@ const refOf = (b: BlockerInfo): string => (b.repo ? `${b.repo}#${b.issue}` : `#$
 export interface NextData {
   /** `decision`: the refusal behind it. */
   refusal?: RefusalFacts;
+  /** `campaign` (#1763): the campaign that waits; `cap`: it reached its spending cap (else its dry run ended). */
+  campaign?: { id: string; cap?: boolean };
   /** The issue is watched (labels, resume and retry work from GitHub). */
   watched?: boolean;
   failedLabel?: string;
@@ -187,6 +189,8 @@ export interface NextData {
   /** `budget_first`: the error budget is spent. `line` is the notice (already redacted). */
   budgetFirst?: { line: string };
   redBase?: { branch: string; line: string; fix?: { issue: number; url?: string }; problem?: string };
+  /** `checking` for the base check: the tests of the base branch run once before stories start. */
+  baseCheck?: { branch: string };
   blockingRun?: string;
   /** `chore_late`: the time of the slot, the name of the run ("release" or "schedule run") and why it waits. */
   choreAt?: string;
@@ -262,6 +266,8 @@ export interface NextData {
   stories?: { issue: number; url?: string; tried?: string }[];
   change?: string;
   monitor?: MonitorAct;
+  /** `monitor_needs_you`: an urgent product fault whose story waits for "Approve hotfix" (#1805). */
+  fault?: { id: string };
   /** `failed`: see NextStep.asked. */
   asked?: { lead: string; block: string };
   /** `monitor_needs_you` with act `person`: what the investigation says the person should do (cleaned). */
@@ -711,6 +717,15 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       w = { label: "Settings page", url: "#/settings" };
       break;
     }
+    case "campaign": {
+      who = "You";
+      const id = d.campaign?.id ?? "";
+      why = d.campaign?.cap ? "This campaign reached its spending cap, so it files no new story" : "The dry run of this campaign is finished, so it waits for your approval";
+      action = d.campaign?.cap ? "Approve the campaign again with a higher cap" : "Approve the campaign";
+      say = `${lowerFirst(action)} with POST /api/campaigns/${id}/approve; it then files the next stories by itself`;
+      w = { label: "Campaign (API)", url: `/api/campaigns/${id}` };
+      break;
+    }
     case "chore_late": {
       const c = CHORE_WAITS[d.choreWait ?? "in_queue"];
       who = c.who;
@@ -850,6 +865,14 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
     }
     case "monitor_needs_you": {
+      if (d.fault) {
+        who = "You";
+        why = `A product fault of ${base.repo ?? "the repository"} is urgent, and its story waits: approve a hotfix to main, or build it as a normal bug`;
+        action = "Approve hotfix, or build it as a normal bug";
+        say = lowerFirst(action);
+        w = { label: "Product fault", url: `#/product-faults/${d.fault.id}` };
+        break;
+      }
       if (d.monitor?.act === "gap") {
         who = "You";
         why = `The monitor filed a story for a gap an incident showed, without the build label: ${clean(d.reason) || "a gap"}`;
@@ -984,7 +1007,8 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       why = "It is in the queue"; say = "nothing to do, it starts when a slot is free";
       break;
     case "checking":
-      why = "It is being checked for open questions"; say = "nothing to do, it starts after the check";
+      why = d.baseCheck ? `The tests of ${d.baseCheck.branch} run once before stories start` : "It is being checked for open questions";
+      say = "nothing to do, it starts after the check";
       break;
     case "starting":
       why = d.maxPerTick ? `It starts at the next check (${d.maxPerTick} per check)` : "It starts at the next check";
@@ -1047,7 +1071,7 @@ export function nextStep(kind: NextKind, base: NextBase = {}, d: NextData = {}):
       break;
   }
 
-  const facts = { ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
+  const facts = { hotfix: kind === "monitor_needs_you" && !!d.fault, ask: kind === "monitor_needs_you" && d.monitor?.act === "approve", gap: kind === "monitor_needs_you" && d.monitor?.act === "gap", person: kind === "monitor_needs_you" && d.monitor?.act === "person", releaseAt: kind === "release" && !d.pr ? d.releaseAt : undefined, blockers: (d.blockers ?? []).map((b) => (b.repo ? refOf(b) : b.issue)), dropped: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.notPlanned).map(refOf) : undefined, unread: kind === "dependency" ? (d.blockers ?? []).filter((b) => b.noSignIn).map(refOf) : undefined, factory: kind === "failed" && d.cause === "factory", user: d.forUser, redProblem: kind === "red_base" && !issue, ended: kind === "cancelled" && !!d.ended, limit, perDay: kind === "user_limit" && d.userLimit === "per_day", budget: kind === "user_limit" && (d.userLimit === "budget" || d.userLimit === "workspace_budget" || d.userLimit === "install_budget"), month: kind === "user_limit" && d.userLimit === "install_budget", disk: kind === "user_limit" && d.userLimit === "disk", containers: kind === "user_limit" && d.userLimit === "containers", docker: kind === "user_limit" && d.userLimit === "docker", paused: !!d.paused && (kind === "restart" || restartStopped(kind, d)), workspace: kind === "user_limit" && /^workspace/.test(d.userLimit ?? ""),signIn, signedOut: kind === "usage_limit" && !d.unreachable && /signed out/.test(d.reason ?? ""), unreachable: kind === "usage_limit" && d.unreachable, develop: kind === "area_lock" && d.areaWait?.areas === "@develop", restart: restartStopped(kind, d) };
   return {
     kind, status: statusName(kind, facts), help: statusHelp(kind, facts), who, why, action, where: w, until,
     repo: base.repo ?? "", user: "", issue, title: base.title ?? "", runId: base.runId,
