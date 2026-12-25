@@ -313,7 +313,21 @@ describe("runCommand", () => {
     expect(r.timedOut).toBe(true);
     const pid = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
     expect(Number.isInteger(pid)).toBe(true);
-    expect(() => process.kill(pid, 0)).toThrow();
+    // Killed means: no such process, or a zombie that its new parent (a container's init) has not reaped yet. Wait for the event, not a fixed time.
+    const gone = () => {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return true;
+      }
+      try {
+        return execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().startsWith("Z");
+      } catch {
+        return true; // ps finds no such process
+      }
+    };
+    for (let i = 0; i < 100 && !gone(); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(gone()).toBe(true);
   });
 });
 

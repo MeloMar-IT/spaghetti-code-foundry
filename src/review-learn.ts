@@ -329,6 +329,8 @@ export interface Candidates {
   since: string;
   due: DueKind[];
   drops: Drop[];
+  /** The rule proposals of the server (#1760) that the line of `kind` answers. */
+  asked?: { ids: string[]; kind: string };
 }
 
 export const candidatesContent = (c: Candidates): string => `${JSON.stringify({ version: 1, ...c })}\n`;
@@ -371,7 +373,11 @@ export function parseCandidates(text: string): Candidates | undefined {
     if (!d) return undefined;
     drops.push(d);
   }
-  return { run: doc.run, repo: doc.repo, since: doc.since, due, drops };
+  const a = doc.asked;
+  const ids = isObj(a) && Array.isArray(a.ids) && a.ids.every((x): x is string => typeof x === "string") ? (a.ids as string[]) : undefined;
+  const asked = isObj(a) && isKind(a.kind) && ids ? { ids, kind: a.kind } : undefined;
+  if (a !== undefined && !asked) return undefined;
+  return { run: doc.run, repo: doc.repo, since: doc.since, due, drops, ...(asked ? { asked } : {}) };
 }
 
 /**

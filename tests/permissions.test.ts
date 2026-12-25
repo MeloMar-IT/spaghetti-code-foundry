@@ -205,6 +205,7 @@ const EXAMPLES: Record<string, Example> = {
   "GET outcomes": { path: "outcomes", user: 200, admin: 200 },
   "GET reliability": no("reliability", 200),
   "GET reliability/week": no("reliability/week", 200),
+  "GET reliability/rounds": no("reliability/rounds", 200),
   "POST reliability/override": no("reliability/override", 400, {}),
   "GET test-times": { path: "test-times", user: 200, admin: 200 },
   "GET autonomy": { path: "autonomy", user: 403, admin: 200 },

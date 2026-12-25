@@ -425,7 +425,7 @@ export class WatcherManager {
   }
 
   /** The build label of the repository, and whether its autonomy level lets a story be built (the level of the watcher's flow). */
-  private gapPolicy(repo: string): GapPolicy {
+  gapPolicy(repo: string): GapPolicy {
     const watchers = this.o.config().watchers;
     const watcher = watchers.find((w) => w.enabled && w.source === "issues" && w.github_repo.toLowerCase() === repo.toLowerCase());
     const flow = watcher?.flow ?? "default";
@@ -495,6 +495,23 @@ export class WatcherManager {
     const identity = repoId ? this.repoIdentity(repoId) : undefined;
     try {
       return await fileUpdateStory(state, { reporter: identity ? withRepoSignIn(reporter, identity, this.o.log) : reporter, target });
+    } finally {
+      identity?.dispose();
+    }
+  }
+
+  /**
+   * Runs `fn` for `monitor.report_to` with that repository's own sign-in (the one of `updateStory`), disposed afterwards.
+   * Undefined without `monitor.report_to`. `fn` makes its GitHub calls through `signIn`; a sign-in that cannot be prepared rejects.
+   */
+  async withReportRepo<T>(fn: (target: string, policy: GapPolicy, signIn: <R>(call: () => Promise<R>) => Promise<R>) => Promise<T>): Promise<T | undefined> {
+    const cfg = this.o.config();
+    const target = cfg.monitor.report_to;
+    if (!target) return undefined;
+    const repoId = cfg.watchers.find((w) => w.reportRepoId)?.reportRepoId;
+    const identity = repoId ? this.repoIdentity(repoId) : undefined;
+    try {
+      return await fn(target, this.gapPolicy(target), identity ? signInWith(identity) : (call) => call());
     } finally {
       identity?.dispose();
     }

@@ -113,14 +113,30 @@ all="$*"
 # $FAKE_GH_LOG.pr-view.json (404 when it is missing); "api --paginate repos/R/pulls/<n>/reviews?per_page=100 --jq …" prints one {body,commitId,login}
 # per line from the list in $FAKE_GH_LOG.pr-reviews.json; "api -X POST repos/R/pulls/<n>/reviews --input -" logs "--- pr review:", the JSON from stdin and
 # "--- end pr review", and keeps it in that list (login $FAKE_GH_LOGIN, default foundry-owner). $FAKE_GH_FAIL_API=review: rejected, nothing kept;
-# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api -X POST repos/R/statuses/<sha> --input -" logs
+# $FAKE_GH_FAIL_API=review-lost: kept, then the call fails (the answer got lost). "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
+# The review list also gives each review an "id" (its 1-based place in the list). "api graphql --paginate … reviewThreads …" prints the threads of
+# $FAKE_GH_LOG.pr-threads.json (already flat: id, isResolved, isOutdated, path, line, comments, author, body, reviewId), one per line;
+# $FAKE_GH_FAIL_API=threads makes it fail. "api graphql … resolveReviewThread … -f id=<id>" logs "--- resolve thread <id>", sets isResolved in that
+# file and prints true; $FAKE_GH_FAIL_API=resolve fails it (nothing changes), =resolve-after-one lets the first resolve work and fails the rest,
+# $FAKE_GH_LOSE_RESPONSE=resolve does the change and then fails (the answer got lost). $FAKE_GH_REPLY_AFTER_READ=<id>: after each read of the
+# threads, that thread has a second comment (a person replied meanwhile). $FAKE_GH_HEAD_AFTER_RESOLVE=<sha>: after each resolve the pull request
+# view has that head (a push came meanwhile).
+# "api -X POST repos/R/statuses/<sha> --input -" logs
 # "--- commit status <sha>:", the JSON from stdin and "--- end commit status"; $FAKE_GH_FAIL_API=status: rejected, nothing logged. $FAKE_GH_BREAK_TMP=<path>: after a status that was set, makes <path> a folder, so the next receipt write fails. "api user" with $FAKE_GH_NO_USER=1 models a token without a login.
 PRV_JS='const fs=require("fs"),e=process.env;const f=e.FAKE_GH_LOG+".pr-reviews.json";const read=(p,d)=>fs.existsSync(p)?JSON.parse(fs.readFileSync(p,"utf8")):d;const what=process.argv[1];
 if(what==="view"){const p=e.FAKE_GH_LOG+".pr-view.json";if(!fs.existsSync(p)){console.error("GraphQL: Could not resolve to a PullRequest");process.exit(1)}console.log(JSON.stringify(read(p,{})))}
-if(what==="list"){for(const r of read(f,[]))console.log(JSON.stringify(r))}
+if(what==="list"){read(f,[]).forEach((r,i)=>console.log(JSON.stringify({id:i+1,...r})))}
 if(what==="status"){const s=fs.readFileSync(0,"utf8");if(e.FAKE_GH_FAIL_API==="status"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  fs.appendFileSync(e.FAKE_GH_LOG,"--- commit status "+process.argv[2]+":\n"+s+"\n--- end commit status\n");
  if(e.FAKE_GH_BREAK_TMP){fs.mkdirSync(e.FAKE_GH_BREAK_TMP)}console.log("{\"id\":1}")}
+if(what==="threads"){if(e.FAKE_GH_FAIL_API==="threads"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}const tp=e.FAKE_GH_LOG+".pr-threads.json";const all=read(tp,[]);for(const t of all)console.log(JSON.stringify(t));
+ if(e.FAKE_GH_REPLY_AFTER_READ){const t=all.find((x)=>x.id===e.FAKE_GH_REPLY_AFTER_READ);if(t){t.comments=2;fs.writeFileSync(tp,JSON.stringify(all))}}}
+if(what==="resolve"){const a=process.argv.slice(2);let id="";a.forEach((x,i)=>{if(a[i-1]==="-f"&&x.startsWith("id="))id=x.slice(3)});const mode=e.FAKE_GH_FAIL_API;const cf=e.FAKE_GH_LOG+".resolves";const n=fs.existsSync(cf)?Number(fs.readFileSync(cf,"utf8")):0;
+ if(mode==="resolve"||(mode==="resolve-after-one"&&n>=1)){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
+ const p=e.FAKE_GH_LOG+".pr-threads.json";const l=read(p,[]);const t=l.find((x)=>x.id===id);if(!t){console.error("Could not resolve to a node with the global id of \x27"+id+"\x27");process.exit(1)}
+ t.isResolved=true;fs.writeFileSync(p,JSON.stringify(l));fs.writeFileSync(cf,String(n+1));fs.appendFileSync(e.FAKE_GH_LOG,"--- resolve thread "+id+"\n");
+ if(e.FAKE_GH_HEAD_AFTER_RESOLVE){const vp=e.FAKE_GH_LOG+".pr-view.json";if(fs.existsSync(vp)){const v=read(vp,{});v.headRefOid=e.FAKE_GH_HEAD_AFTER_RESOLVE;fs.writeFileSync(vp,JSON.stringify(v))}}
+ if(e.FAKE_GH_LOSE_RESPONSE==="resolve"){console.error("connection lost");process.exit(1)}console.log("true")}
 if(what==="post"){const j=JSON.parse(fs.readFileSync(0,"utf8"));const mode=e.FAKE_GH_FAIL_API;if(mode==="review"){console.error(e.FAKE_GH_FAIL_TEXT||"boom");process.exit(1)}
  fs.appendFileSync(e.FAKE_GH_LOG,"--- pr review:\n"+JSON.stringify(j)+"\n--- end pr review\n");const l=read(f,[]);l.push({body:j.body,commitId:j.commit_id,login:e.FAKE_GH_LOGIN||"foundry-owner"});fs.writeFileSync(f,JSON.stringify(l));
  if(mode==="review-lost"){console.error("connection lost");process.exit(1)}console.log(JSON.stringify({id:l.length,html_url:"https://github.com/owner/repo/pull/7#pullrequestreview-"+l.length}))}'
@@ -155,6 +171,8 @@ case "$all" in
   "pr view "*"--json number,state,title,body,baseRefName,headRefOid") node -e "$PRV_JS" view; exit $? ;;
   "api --paginate repos/"*"/pulls/"*"/reviews?per_page=100 --jq "*) node -e "$PRV_JS" list; exit $? ;;
   "api -X POST repos/"*"/pulls/"*"/reviews --input -") node -e "$PRV_JS" post; exit $? ;;
+  "api graphql --paginate "*reviewThreads*) node -e "$PRV_JS" threads; exit $? ;;
+  "api graphql "*resolveReviewThread*) node -e "$PRV_JS" resolve "$@"; exit $? ;;
   "api -X POST repos/"*"/statuses/"*" --input -") sha=${all##*/statuses/}; sha=${sha%% *}; node -e "$PRV_JS" status "$sha"; exit $? ;;
 esac
 # Read of one comment ("api repos/…/issues/comments/<id>", nothing else): its author is $FAKE_GH_LOGIN ("name[bot]" for an app), default foundry-owner.
