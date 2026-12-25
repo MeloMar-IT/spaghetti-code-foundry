@@ -79,6 +79,7 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
     stub("reliability_review", queue("review", answers.review ?? [])),
     flow.steps.find((s) => s.id === "reliability_question")!,
     flow.steps.find((s) => s.id === "reliability_reread")!,
+    flow.steps.find((s) => s.id === "reliability_pass_over")!,
     stub("fix_chain", "echo fixed chain"),
     stub("address_reliability", answers.address ? queue("address", answers.address) : "echo addressed review"),
     stub("run_tests_3", queue("tests", answers.tests ?? Array(9).fill("0|tests pass"))),
@@ -95,7 +96,7 @@ function segment(name: string, answers: { risky: string[]; review?: string[]; te
 function ownerReply(...replies: string[]) {
   const logged = readFileSync(join(tmp, "gh.log"), "utf8");
   const own = [...logged.matchAll(/^--- comment on #(\d+):\n([\s\S]*?)\n--- end comment$/gm)].map((m) => ({ body: m[2] ?? "", viewerDidAuthor: true }));
-  vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, ...replies.map((body) => ({ body, viewerDidAuthor: false }))], labels: [] }));
+  vi.stubEnv("FAKE_GH_COMMENTS", JSON.stringify({ comments: [...own, ...replies.map((body) => ({ body, viewerDidAuthor: false, author: { login: "owner" } }))], labels: [] }));
 }
 
 const exec = (name: string, answers: Parameters<typeof segment>[1]) =>
@@ -178,16 +179,25 @@ describe.each(FLOWS)("%s: the routes out of risky_check", (name) => {
     expect(ids(s)).toEqual(["start", "risky_check", "reliability_review"]);
   });
 
-  it.each([
-    ["two chain rounds", [missing, missing, missing], []],
-    ["a chain round and a review round", [missing, OK, OK], [HIGH, HIGH]],
-    ["a review round and a chain round", [OK, missing, OK], [HIGH, HIGH]],
-    ["two review rounds", [OK, OK, OK], [HIGH, HIGH, HIGH]],
-  ])("a third fix round fails the run: %s", async (_n, risky, review) => {
-    const s = await exec(name, { risky, review });
+  it("a third chain round fails the run", async () => {
+    const s = await exec(name, { risky: [missing, missing, missing], review: [] });
     expect(s.status).toBe("failed");
     expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
     expect(ids(s)).not.toContain("docs");
+    expect(ids(s).filter((i) => i === "fix_chain" || i === "address_reliability")).toHaveLength(2);
+  });
+
+  // #1896: when the rounds are used up and the review still blocks, the owner is asked instead of the run failing.
+  it.each([
+    ["a chain round and a review round", [missing, OK, OK], [HIGH, HIGH]],
+    ["a review round and a chain round", [OK, missing, OK], [HIGH, HIGH]],
+    ["two review rounds", [OK, OK, OK], [HIGH, HIGH, HIGH]],
+  ])("a third fix round asks the owner and stops: %s", async (_n, risky, review) => {
+    const s = await exec(name, { risky, review });
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toMatch(/^stopped at step "reliability_question"/);
+    expect(ids(s)).not.toContain("docs");
+    expect(ids(s).at(-1)).toBe("reliability_question");
     expect(ids(s).filter((i) => i === "fix_chain" || i === "address_reliability")).toHaveLength(2);
   });
 
@@ -215,10 +225,13 @@ describe("the coder's disagreement (issue-gitflow)", () => {
     expect(ids(s)).toEqual(END);
   });
 
-  it("a finding repeated three times without a DISAGREE fails at risky_round", async () => {
+  it("a finding repeated three times without a DISAGREE asks the owner about the rounds (#1896), not about the finding", async () => {
     const s = await exec("issue-gitflow", { risky: [OK, OK, OK], review: [HIGH, HIGH, HIGH], address: ["0|tried", "0|tried again"] });
-    expect(s.status).toBe("failed");
-    expect(s.reason).toMatch(/risky_round.*exceeded max_visits \(2\)/);
+    expect(s.status).toBe("stopped");
+    expect(s.reason).toMatch(/^stopped at step "reliability_question"/);
+    const saved: { question: { kind: string; id: string } } = JSON.parse(readFileSync(join(s.runDir, "reliability-findings.json"), "utf8"));
+    expect(saved.question.kind).toBe("rounds");
+    expect(saved.question.id).toMatch(/^r\d+-rounds$/);
   });
 
   it("a repeated disagreement is asked on the issue instead of failing, and the ledger shows it", async () => {

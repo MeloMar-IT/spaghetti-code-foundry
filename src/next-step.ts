@@ -1164,6 +1164,8 @@ export const PARK_HINT = "Reply **/park** to keep this issue open but out of the
  * Step environment: FACTORY_NEXT_<KIND> and FACTORY_FIRST_<KIND> for every comment kind, plus FACTORY_FIRST_<REPORT> for every report kind and FACTORY_FIRST_NOTHING.
  * `autoDefaults`: the run's watcher answers questions itself, so the question lines say that nothing is needed. The planner's
  * "not a coding task" stop and owner_action questions are never answered that way: FACTORY_FIRST_PLANNER_QUESTIONS_PERSON and FACTORY_NEXT_PLANNER_QUESTIONS_PERSON always ask the person.
+ * The same holds for the reliability review's rounds question once the watcher took the recommendation twice in a run (#1896):
+ * FACTORY_FIRST_QUESTIONS_PERSON and FACTORY_NEXT_QUESTIONS_PERSON.
  */
 export function nextStepEnv({ autoDefaults = false }: { autoDefaults?: boolean } = {}): Record<string, string> {
   return {
@@ -1173,6 +1175,8 @@ export function nextStepEnv({ autoDefaults = false }: { autoDefaults?: boolean }
     ])),
     FACTORY_NEXT_PLANNER_QUESTIONS_PERSON: commentText("planner_questions"),
     FACTORY_FIRST_PLANNER_QUESTIONS_PERSON: commentFirst("planner_questions"),
+    FACTORY_NEXT_QUESTIONS_PERSON: commentText("questions"),
+    FACTORY_FIRST_QUESTIONS_PERSON: commentFirst("questions"),
     ...Object.fromEntries(REPORT_KINDS.map((k) => [`FACTORY_FIRST_${k.toUpperCase()}`, reportFirst(k)])),
     FACTORY_FIRST_NOTHING: firstLine(nextStep("running")),
     FACTORY_PARK_HINT: PARK_HINT,

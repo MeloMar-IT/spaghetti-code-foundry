@@ -25,7 +25,7 @@ describe("the risky-area steps in the story flows", () => {
     const at = ids.indexOf("risky_check");
     expect(ids[ids.indexOf("security_settle") + 1]).toBe("risky_check");
     expect(ids.indexOf("run_tests_2")).toBeLessThan(at);
-    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
+    expect(ids.slice(at, ids.indexOf("docs"))).toEqual(["risky_check", "risky_round", "reliability_review", "reliability_question", "reliability_reread", "reliability_pass_over", "fix_chain", "address_reliability", "run_tests_3", "fix_tests_3", "risky_approve"]);
   });
 
   it.each(FLOWS)("%s: reliability_question asks the owner and stops; reliability_reread goes back to the review", (name) => {

@@ -306,7 +306,7 @@ export class FakeStore extends FakePlatform implements StoryStore {
   async stepReviews(pr: number): Promise<string> {
     return this.change(pr).comments.filter((c) => !/claude-factory|spaghetti-code-foundry/.test(c.body)).map((c) => `--- ${c.author}:\n${c.body}\n`).join("");
   }
-  async stepOpenStories(o: { limit: number; comments: boolean }): Promise<number> {
+  async stepOpenStories(o: { limit: number; comments: boolean; state?: "all" }): Promise<number> {
     this.printed.push(this.openJson(listSize(o.limit), o.comments ? "number,title,body,labels,comments" : "number,title,body,labels"));
     return 0;
   }

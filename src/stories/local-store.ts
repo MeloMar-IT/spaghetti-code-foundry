@@ -492,8 +492,17 @@ export class LocalStore implements StoryStore {
   async stepChangeText(): Promise<string> { return notYet("stepChangeText"); }
   async stepReviewComments(): Promise<string> { return notYet("stepReviewComments"); }
   async stepReviews(): Promise<string> { return notYet("stepReviews"); }
-  async stepOpenStories(o: { limit: number; comments: boolean }): Promise<number> {
-    process.stdout.write(this.openJson(listSize(o.limit), o.comments ? "number,title,body,labels,comments" : "number,title,body,labels"));
+  async stepOpenStories(o: { limit: number; comments: boolean; state?: "all" }): Promise<number> {
+    const fields = o.comments ? "number,title,body,labels,comments" : "number,title,body,labels";
+    if (o.state === "all") {
+      const all = `${fields},state,url`;
+      checkFields(all);
+      // Every story, no limit (a local folder is read whole). A story file records no author: every story is the store's own.
+      const list = this.all().sort(desc).map((e) => ({ ...pickFields(toView(e, this.author), all), author: { login: this.author } }));
+      process.stdout.write(jsonText(list));
+      return 0;
+    }
+    process.stdout.write(this.openJson(listSize(o.limit), fields));
     return 0;
   }
   /** The open stories, newest first, as a JSON list with these fields. A broken file is listed as "cannot be read". */

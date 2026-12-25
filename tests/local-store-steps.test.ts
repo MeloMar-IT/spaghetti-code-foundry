@@ -193,7 +193,7 @@ describe("LocalStore steps", () => {
   });
 
   describe("stepOpenStories", () => {
-    const run = async (s: LocalStore, o: { limit: number; comments: boolean }) => {
+    const run = async (s: LocalStore, o: { limit: number; comments: boolean; state?: "all" }) => {
       const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
       const code = await s.stepOpenStories(o);
       const out = write.mock.calls.map((c) => String(c[0])).join("");
@@ -217,6 +217,16 @@ describe("LocalStore steps", () => {
       const all = JSON.parse((await run(s, { limit: 10, comments: true })).out) as { number: number; comments: unknown[] }[];
       expect(all.map((x) => x.number)).toEqual([4, 3, 1]);
       expect(all[0]!.comments).toHaveLength(1);
+    });
+
+    it("state all lists closed stories too, with their state, address and the store's own author", async () => {
+      const d = proj();
+      put(d, story(1));
+      put(d, story(2, { state: "closed" }));
+      const s = store(d);
+      const list = JSON.parse((await run(s, { limit: 10, comments: false, state: "all" })).out) as { number: number; state: string; author: { login: string }; url: string }[];
+      expect(list.map((x) => [x.number, x.state.toUpperCase()])).toEqual([[2, "CLOSED"], [1, "OPEN"]]);
+      expect(list.every((x) => typeof x.author.login === "string" && x.author.login !== "" && typeof x.url === "string")).toBe(true);
     });
 
     it("shows a broken file as cannot be read, and refuses a bad limit", async () => {

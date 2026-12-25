@@ -153,7 +153,8 @@ export interface StoryStore {
   stepChangeText(pr: number, timeoutMs?: number): Promise<string>;
   stepReviewComments(pr: number, timeoutMs?: number): Promise<string>;
   stepReviews(pr: number, timeoutMs?: number): Promise<string>;
-  stepOpenStories(o: { limit: number; comments: boolean }): Promise<number>;
+  /** `state: "all"`: closed stories too, with their state, address and author (the author of a local story is the store's own). */
+  stepOpenStories(o: { limit: number; comments: boolean; state?: "all" }): Promise<number>;
   stepOpenChange(o: { head: string; base?: string; title: string; body: string; draft?: boolean }, timeoutMs?: number): Promise<number>;
   /** The newest completed CI run of every workflow on a branch, as JSON (see ci-last.ts). GitHub only. */
   stepLastCi?(branch: string, timeoutMs?: number): Promise<string>;
@@ -165,6 +166,8 @@ export interface StoryStore {
   stepCiFailedLog?(runId: number, timeoutMs?: number): Promise<number>;
   /** The login the store acts as (`gh api user`). */
   stepLogin?(timeoutMs?: number): Promise<string>;
+  /** The author's login of one comment by its id, in the form the issue list uses. GitHub only. */
+  stepCommentAuthor?(commentId: number, timeoutMs?: number): Promise<string>;
   stepChecks(branch: string): Promise<number>;
   stepCheckout(pr: ChangeId): Promise<number>;
   stepMerge(branch: string): Promise<number>;
