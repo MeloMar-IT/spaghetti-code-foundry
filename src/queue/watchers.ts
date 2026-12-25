@@ -37,6 +37,7 @@ import { Watcher, type LabelCorrection, type WatcherStatus } from "./watcher.js"
 import { investigateFinding } from "../monitor/investigate.js";
 import { investigateOpenFaults } from "../product-faults/investigate.js";
 import { fileFaultStories } from "../product-faults/stories.js";
+import { checkFaultFixes } from "../product-faults/verify.js";
 
 /** The monitor waits at most this long for the budget of one repository. */
 const BUDGET_REFRESH_MS = 30_000;
@@ -359,6 +360,23 @@ export class WatcherManager {
             guardOptions: { patterns: this.o.config().help.sensitive_patterns ?? [] },
           });
           if (r.made) monitor.act(`${r.made} bug stories made for product faults`);
+          // After the release (#1806): a fault is checked for a quiet window; its story is closed when it stays quiet, reopened when it comes back.
+          // The sign-in is strict: without the repository's own eligible identity nothing is written (no fallback to ambient credentials).
+          await checkFaultFixes(now, {
+            clock: () => new Date(),
+            config: this.o.config,
+            guard: () => storiesVerdict({ startedAt: this.o.startedAt, cooldownMinutes: this.o.config().monitor.cooldown_minutes }),
+            policy: (t) => this.gapPolicy(t),
+            signIn: async (t, fn) => {
+              const w = this.o.config().watchers.find((x) => x.enabled && x.source === "issues" && x.github_repo.toLowerCase() === t.toLowerCase());
+              const id = w ? this.identityOf(w) : undefined;
+              if (!id) throw new Error(`no eligible sign-in for ${t}`);
+              return withGhEnv(await id.prepare(), fn);
+            },
+            act: (m) => monitor.act(m),
+            log: (m) => this.o.log(`[${cfg.id}] ${m}`),
+            budget: { left: () => Math.max(0, calls), spend: (c) => { calls -= c; } },
+          });
         },
       }),
     });

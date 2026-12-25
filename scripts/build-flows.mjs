@@ -3675,8 +3675,13 @@ const STORY_DEVELOP = {};
       '  # Gitflow: "done" means merged into develop — close the issue now (GitHub only closes issues by',
       '  # itself when work reaches the default branch). Closed before the comment, so a close that fails is',
       '  # said in it; it never fails the run: the work is merged, and the Factory_done label frees the dependants.',
+      // The bug story of a product fault (#1806) is closed by the Foundry after its fix is released and the fault stays quiet, not here.
+      // A body that cannot be read is not closed either: it may be such a story (fail closed).
       '  if [ "$FACTORY_VAR_CLOSE_WHEN_MERGED" != no ]; then',
-      '    if node "$FACTORY_TOOLS/story" close --reason completed >/dev/null 2>&1; then closed=yes; else warn="⚠ This issue could not be closed — close it by hand."; fi',
+      '    if ! fb=$(node "$FACTORY_TOOLS/story" body 2>/dev/null); then warn="⚠ This issue could not be read, so it is not closed — close it by hand."',
+      '    elif printf \'%s\\n\' "$fb" | grep -q "<!-- claude-factory product-fault="; then :',
+      '    elif node "$FACTORY_TOOLS/story" close --reason completed >/dev/null 2>&1; then closed=yes',
+      '    else warn="⚠ This issue could not be closed — close it by hand."; fi',
       '  fi',
       'else',
       '  h=$(cat "{{run.dir}}/hotfix-branch"); sha=$(cat "{{run.dir}}/main-sha"); from=$(cat "{{run.dir}}/main-before")',
@@ -5022,7 +5027,8 @@ write("release-daily", {
         '  echo "### Issues"',
         '  for n in $nums; do by=$(git log --format=%B --grep="^Resolve #$n:" "origin/$main..origin/$dev" | sed -n "s/^Written by [A-Za-z]*, reviewed by \\([A-Za-z ]*\\), tests passing\\..*/\\1/p" | head -1)',
         '    echo "- #$n $(git log --format=%s "origin/$main..origin/$dev" | grep -m1 -E "^(Merge|Resolve) #$n:" | sed "s/^[^:]*: *//")${by:+ (reviewed by $by)}"; done',
-        '  echo; for n in $nums; do echo "Closes #$n"; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?',
+        // A bug story of a product fault (#1806) is not closed by this merge: it is named without a closing keyword, and the check after the release closes it.
+        '  echo; for n in $nums; do node "$FACTORY_TOOLS/release-issue-line.mjs" "$n" || exit 1; done; echo; echo "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ) > "{{run.dir}}/pr.md.tmp"; body_rc=$?',
         // not in the same && list as the group: set -e is ignored inside a list
         '[ "$body_rc" -eq 0 ] \\',
         '  && [ "$(tail -n 1 "{{run.dir}}/pr.md.tmp")" = "<!-- claude-factory run=$FACTORY_RUN_ID release -->" ] \\',

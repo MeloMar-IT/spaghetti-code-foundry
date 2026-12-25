@@ -4,9 +4,9 @@ import { StoreError, withAuthLock } from "../auth/store.js";
 import { CredentialError, listCredentials, readSecret } from "../credentials/store.js";
 import { retiredState } from "../data/install.js";
 import { factoryHome, homeMoved } from "../home.js";
-import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, parseAlert, signatureOk, type FaultAlert } from "../product-faults/model.js";
+import { AlertInputError, FaultsFullError, MAX_ALERT_BYTES, parseAlert, parseHealth, signatureOk, type FaultAlert } from "../product-faults/model.js";
 import { faultFullText } from "../product-faults/stories.js";
-import { RedactionUnavailableError, listProductFaults, readProductFault, recordAlert } from "../product-faults/store.js";
+import { RedactionUnavailableError, listProductFaults, readProductFault, recordAlert, recordHealthFailure } from "../product-faults/store.js";
 import { cleanValues, collectNames } from "../monitor/clean.js";
 import { localGateway } from "./gateway.js";
 import { HttpError, send } from "./http.js";
@@ -225,11 +225,32 @@ async function handleAlert(ctx: ApiContext, req: IncomingMessage, res: ServerRes
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new HttpError(415, "expected application/json");
 
   let alert;
+  let health;
   try {
-    alert = parseAlert(repo, JSON.parse(raw.toString("utf8")) as unknown);
+    const body = JSON.parse(raw.toString("utf8")) as unknown;
+    health = parseHealth(body);
+    if (!health) alert = parseAlert(repo, body);
   } catch (e) {
     throw new HttpError(400, e instanceof AlertInputError ? e.message : BAD_JSON);
   }
+
+  // A health result (#1806): a failed one is noted for the repository; a good one changes nothing.
+  if (health) {
+    if (health.ok) return send(res, 200, { ok: true, health: "ok" });
+    try {
+      const noted = withAuthLock(() => recordHealthFailure(repo, new Date(now)), LOCK_WAIT_MS);
+      log?.(`product-signals: a health check of ${repo} failed (count ${noted.count})`);
+      return send(res, 200, { ok: true, health: "failed", count: noted.count });
+    } catch (e) {
+      if (e instanceof StoreError) {
+        log?.(`product-signals: the health record of ${repo} is not available (${e.kind})`);
+        throw new HttpError(503, BUSY);
+      }
+      log?.(`product-signals: the health result of ${repo} could not be written (${errorName(e)})`);
+      throw new HttpError(500, FAILED);
+    }
+  }
+  if (!alert) throw new HttpError(500, FAILED);
 
   let out;
   try {

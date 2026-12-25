@@ -26,14 +26,18 @@ export interface ReleaseTagState {
   /** The head of main that still needs the first tag. */
   initial?: string;
   /** Written before anything is created on GitHub. */
-  pending?: TagWork & { day: string };
+  pending?: TagWork & {
+    day: string;
+    /** What the release record needs, kept here so a stop between the tag and the record loses nothing (#1806). */
+    rec?: { at: string; madeAt: string; closes?: number[]; checks?: number[]; body?: string; first?: boolean };
+  };
   /** Refused tags whose note is not on the pull request yet. */
   notices: (TagWork & { pr: number; reason: string })[];
 }
 
 export const releaseTagsDir = (): string => join(process.env.FACTORY_HOME ?? factoryHome(), "release-tags");
 const dirOf = (repo: string) => join(releaseTagsDir(), createHash("sha256").update(githubKey(repo)).digest("hex"));
-const shaFile = (repo: string, kind: "commits" | "objects" | "releases", sha: string) => {
+const shaFile = (repo: string, kind: "commits" | "objects" | "releases" | "links", sha: string) => {
   if (!validCommit(sha)) throw new Error("not a commit id");
   return join(dirOf(repo), kind, sha.slice(0, 2), sha);
 };
@@ -123,12 +127,46 @@ export interface TagReleaseRecord {
   body?: string;
   /** The first tag of the repository. */
   first?: boolean;
+  /** The issues the release pull request closes (`Closes #N` lines), saved before the tag is made so a stop cannot lose them (#1806). */
+  closes?: number[];
+  /** Bug stories of product faults that this release is checked against (`Fault check #N` lines; GitHub does not close them) (#1806). */
+  checks?: number[];
+  /** When the Foundry made the tag (ISO): the start of the quiet window of a product fault's check (#1806). */
+  madeAt?: string;
+}
+
+const MAX_CLOSES = 100;
+const CLOSES_LINE = /^\s*closes\s+#(\d{1,15})\s*$/i;
+const CHECK_LINE = /^\s*fault check\s+#(\d{1,15})\s*$/i;
+
+/** The numbers a body names on whole lines that match `re`: no duplicates, ascending, at most 100. */
+function numbersOnLines(body: string, re: RegExp): number[] {
+  const found = new Set<number>();
+  for (const line of body.split("\n")) {
+    const m = re.exec(line.replace(/\r$/, ""));
+    const n = m?.[1] ? Number.parseInt(m[1], 10) : 0;
+    if (n > 0 && Number.isSafeInteger(n)) found.add(n);
+  }
+  return [...found].sort((a, b) => a - b).slice(0, MAX_CLOSES);
+}
+
+/** The issue numbers a release pull request body closes: whole `Closes #N` lines, no duplicates, ascending, at most 100. */
+export function closedIssues(body: string): number[] {
+  return numbersOnLines(body, CLOSES_LINE);
+}
+
+/** The bug stories of product faults a release pull request body names with `Fault check #N` (no closing keyword). */
+export function faultCheckIssues(body: string): number[] {
+  return numbersOnLines(body, CHECK_LINE);
 }
 
 const validRecord = (r: unknown): r is TagReleaseRecord => {
   const x = r as Partial<TagReleaseRecord> | null;
   return !!x && typeof x === "object" && ["wait", "made", "left", "failed"].includes(x.state as string) && typeof x.name === "string" && validReleaseTagName(x.name)
-    && typeof x.at === "string" && !Number.isNaN(Date.parse(x.at)) && (x.pr === undefined || isPr(x.pr)) && (x.body === undefined || typeof x.body === "string");
+    && typeof x.at === "string" && !Number.isNaN(Date.parse(x.at)) && (x.pr === undefined || isPr(x.pr)) && (x.body === undefined || typeof x.body === "string")
+    && (x.closes === undefined || (Array.isArray(x.closes) && x.closes.length <= MAX_CLOSES && x.closes.every(isPr)))
+    && (x.checks === undefined || (Array.isArray(x.checks) && x.checks.length <= MAX_CLOSES && x.checks.every(isPr)))
+    && (x.madeAt === undefined || (typeof x.madeAt === "string" && !Number.isNaN(Date.parse(x.madeAt))));
 };
 
 export function readTagRelease(repo: string, sha: string): TagReleaseRecord | undefined {
@@ -140,7 +178,42 @@ export function readTagRelease(repo: string, sha: string): TagReleaseRecord | un
   }
 }
 
-export const writeTagRelease = (repo: string, sha: string, rec: TagReleaseRecord): void => writeAtomic(shaFile(repo, "releases", sha), JSON.stringify(rec));
+/**
+ * What a release is checked against (#1806), in `links/<ab>/<sha>` beside the release record. An older Foundry rewrites the record
+ * from the fields it knows (it completes a `wait` record), so a field kept only there would be lost; it never reads or writes this file.
+ */
+export interface TagLinks {
+  name: string;
+  at: string;
+  madeAt: string;
+  closes: number[];
+  checks: number[];
+}
+
+const validLinks = (v: unknown): v is TagLinks => {
+  const x = v as Partial<TagLinks> | null;
+  const list = (l: unknown): boolean => Array.isArray(l) && l.length <= MAX_CLOSES && l.every(isPr);
+  return !!x && typeof x === "object" && typeof x.name === "string" && validReleaseTagName(x.name) && typeof x.at === "string" && !Number.isNaN(Date.parse(x.at))
+    && typeof x.madeAt === "string" && !Number.isNaN(Date.parse(x.madeAt)) && list(x.closes) && list(x.checks);
+};
+
+export function readTagLinks(repo: string, sha: string): TagLinks | undefined {
+  try {
+    const j: unknown = JSON.parse(readFileSync(shaFile(repo, "links", sha), "utf8"));
+    return validLinks(j) ? j : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Writes the record; when it names issues and a tag time, the links go to their own file first (a stop between the two loses neither). */
+export function writeTagRelease(repo: string, sha: string, rec: TagReleaseRecord): void {
+  if (rec.madeAt && (rec.closes?.length || rec.checks?.length)) {
+    const links: TagLinks = { name: rec.name, at: rec.at, madeAt: rec.madeAt, closes: rec.closes ?? [], checks: rec.checks ?? [] };
+    if (validLinks(links)) writeAtomic(shaFile(repo, "links", sha), JSON.stringify(links));
+  }
+  writeAtomic(shaFile(repo, "releases", sha), JSON.stringify(rec));
+}
 
 /** The commits whose release is still to be tried (a passing error or a stop kept them). */
 export function waitingReleases(repo: string): { sha: string; rec: TagReleaseRecord }[] {
@@ -158,4 +231,28 @@ export function waitingReleases(repo: string): { sha: string; rec: TagReleaseRec
     /* none yet */
   }
   return out.sort((a, b) => a.rec.at.localeCompare(b.rec.at));
+}
+
+/** A record that names issues it closes or checks, with the time the tag was made. */
+export type ClosingRelease = { sha: string; rec: TagReleaseRecord & { closes: number[]; checks: number[]; madeAt: string } };
+
+/** Every record that names issues it closes or checks, oldest tag first (any state: the quiet window starts at the tag). */
+export function releasesClosing(repo: string): ClosingRelease[] {
+  const root = join(dirOf(repo), "links");
+  const out: ClosingRelease[] = [];
+  try {
+    for (const d of readdirSync(root)) {
+      for (const sha of readdirSync(join(root, d))) {
+        if (!validCommit(sha)) continue;
+        const links = readTagLinks(repo, sha);
+        if (!links || !(links.closes.length || links.checks.length)) continue;
+        // The state and the pull request come from the record when it is there; the links never depend on it.
+        const rec = readTagRelease(repo, sha);
+        out.push({ sha, rec: { state: rec?.state ?? "made", ...(rec?.pr ? { pr: rec.pr } : {}), name: links.name, at: links.at, madeAt: links.madeAt, closes: links.closes, checks: links.checks } });
+      }
+    }
+  } catch {
+    /* none yet */
+  }
+  return out.sort((a, b) => a.rec.madeAt.localeCompare(b.rec.madeAt));
 }

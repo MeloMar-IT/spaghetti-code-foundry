@@ -18,6 +18,7 @@ export const SETTING_EXCEPTIONS: Record<string, string> = {
   "delivery.repositories.*.provenance": "Per-repository requirements are set in config.yaml; a control is a follow-up with the CI check of #163.",
   "product_signals.repositories.*.webhook.secret": "Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up.",
   "product_signals.repositories.*.webhook.owner": "Alert webhooks name a stored credential and are set in config.yaml by an admin (#1799); a Settings control is a follow-up.",
+  "product_signals.repositories.*.verify_hours": "The quiet window after a fault's fix is released is set per repository in config.yaml (#1806); a Settings control is a follow-up.",
   "policy.mandatory": "Overlay packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement.",
   "policy.repositories": "Per-repository packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement.",
   "policy.packs": "Policy packs are files an admin puts in the data folder and names in config.yaml; observe mode only, so a control is a follow-up with enforcement.",

@@ -249,6 +249,8 @@ const JOBS: CatalogueItem[] = [
   item("state", "product-faults.json", "faults the products of watched repositories reported, with their redacted alert text", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.investigations.json", "what the read-only investigation found for each product fault (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
   item("state", "product-faults.stories.json", "the bug story made for each product fault, and why there is none (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.verify.json", "the check of each product fault after its fix was released, the counts seen before, and the failed health checks (kept apart so an older version cannot drop it)", { ...PERSONAL, ...VERSIONED }),
+  item("state", "product-faults.verify.broken-*.json", "copies of a fault check file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.stories.broken-*.json", "copies of a fault story file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.investigations.broken-*.json", "copies of an investigation file that could not be read or was partly damaged, one per recovery", PERSONAL),
   item("state", "product-faults.broken-*.json", "copies of a fault file that could not be read or was partly damaged, one per recovery", PERSONAL),
