@@ -1,3 +1,4 @@
+// test-budget: each case runs the real shell steps against a git repository with a bare remote (the steps are the test); the file takes about 37 s alone, most of it git setup in beforeEach, which the cases change, so it cannot be shared.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseFlow } from "../src/flow/load.js";
 import { runShellStepAlone } from "../src/flow/step-harness.js";
-import { firstOwnFix, summaryTestKeys } from "../src/monitor/develop-red-tests.js";
+import { batchRed, firstOwnFix, summaryTestKeys } from "../src/monitor/develop-red-tests.js";
 import type { RunSummary } from "../src/engine/state.js";
 
 // The shell steps of the red-merge loop (red_develop, red_back) and area-lock, run for real against a local bare remote:
@@ -187,6 +188,15 @@ describe("red_develop", () => {
     expect(summaryTestKeys(halfway)).toBeUndefined();
   });
 
+  it("a red of a batch prints RETEST and no summary, which the monitor reads as a batch red", async () => {
+    writeFileSync(join(runDir, "batch.json"), JSON.stringify({ id: "b1", started: new Date().toISOString(), items: [{ commit: git("rev-parse", "HEAD") }] }));
+    const batch = await red(FINISHED);
+    expect(batch.exitCode, batch.output).toBe(0);
+    expect(batch.output).toMatch(/^RETEST\s*$/m);
+    expect(batchRed([{ id: "test_develop", ok: false }, { id: "red_develop", output: batch.output }] as unknown as RunSummary["history"], 0)).toBe(true);
+    expect(summaryTestKeys(batch.output)).toBeUndefined();
+  });
+
   it("the monitor leaves out a red the story's own first fix still answers, and counts the next ones", async () => {
     const NOW = Date.now();
     const answered = (output: string) => {
@@ -213,6 +223,25 @@ describe("red_develop", () => {
     expect(r.output).toContain("|   - a.test.ts > t: AssertionError: x");
     expect(r.output).toContain("fix attempt 1 of 2");
     expect(r.output.split("\n").filter((l) => /^DEVELOP_BEHIND:/.test(l))).toEqual([]);
+  });
+
+  it("a batch red is still marked when the release of the develop lock fails (no RETEST line)", async () => {
+    const fake = join(tmp, "fake");
+    mkdirSync(fake);
+    writeFileSync(join(fake, "node"), `#!/bin/sh\ncase "$1 $2" in */area-lock\\ release) echo "area-lock: cannot write" >&2; exit 1;; esac\nexec "${process.execPath}" "$@"\n`, { mode: 0o755 });
+    writeFileSync(join(runDir, "batch.json"), JSON.stringify({ id: "b1", started: new Date().toISOString(), items: [{ commit: git("rev-parse", "HEAD") }] }));
+    writeFileSync(join(runDir, "tests.log"), "FAIL  a.test.ts > t\nAssertionError: x\n");
+    const r = await step("red_develop", { outputs: [["test_develop", FINISHED]], fakeTools: fake });
+    expect(r.exitCode).toBe(1);
+    expect(r.output.split("\n").some((l) => l === "RETEST")).toBe(false);
+    expect(batchRed([{ id: "test_develop", ok: false }, { id: "red_develop", output: r.output }] as unknown as RunSummary["history"], 0)).toBe(true);
+    // the step runs again (a resume): batch.json is gone, but the tested commit was written down, so it is still the batch's red
+    git("commit", "--allow-empty", "-qm", "the story's own merge"); // the batch drop moves HEAD
+    const again = await step("red_develop", { outputs: [["test_develop", FINISHED]] });
+    expect(again.exitCode, again.output).toBe(0);
+    expect(again.output).toMatch(/^RETEST\s*$/m);
+    expect(again.output).not.toContain("fix attempt");
+    expect(batchRed([{ id: "test_develop", ok: false }, { id: "red_develop", output: again.output }] as unknown as RunSummary["history"], 0)).toBe(true);
   });
 
   it("a release of the develop lock that fails stops before the fixer, and the step runs again to give it up", async () => {

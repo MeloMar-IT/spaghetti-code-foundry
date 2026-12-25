@@ -39,7 +39,7 @@ describe("the Administration pages", () => {
 describe("the source of the admin pages", () => {
   const FILES = [
     "users", "user-detail", "watchers", "admin-credentials", "admin-ai-accounts", "user-ai-account", "admin-repos", "repo-admin-sections", "admin-components", "admin-plugins", "admin", "admin-sections",
-    "problems", "operations", "repos", "monitor", "governor", "models", "dashboard", "audit", "autonomy", "maintenance",
+    "problems", "operations", "repos", "monitor", "governor", "models", "dashboard", "audit", "access-report", "autonomy", "maintenance",
   ];
   for (const f of FILES) {
     it(`${f}.js has no hand-built table, h1, pill class or badge`, () => {

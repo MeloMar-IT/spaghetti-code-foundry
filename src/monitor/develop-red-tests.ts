@@ -105,27 +105,68 @@ export function firstOwnFix(run: RunSummary, index: number, endedAt: number, now
   return now - Math.max(endedAt, ...starts) < totalSec * 1000 + SAVE_MARGIN_MS;
 }
 
+const LINE_END = /\r\n|\r|\n/;
+const RETEST = /^(?:RETEST|BATCH_RED)\s*$/;
+const STATIC_CHECKS = /^result: FAILED \(static checks, exit \d+\)$/;
+
+/**
+ * Is the red visit at history[index] a red of a batch? red_develop then drops the batch and prints a BATCH_RED line first
+ * (so it counts when the release fails or the step stops) and RETEST last (older records have only that), with
+ * no "| " summary line (every line of a test log it prints starts with "| ", so a log cannot forge it). The story is tested
+ * again on its own right after, and that result counts. Lines end at CR or LF only.
+ */
+export function batchRed(history: readonly StepRecord[], index: number): boolean {
+  const next = history[index + 1];
+  if (!next || next.id !== "red_develop" || next.parent) return false;
+  const lines = (next.output ?? "").split(LINE_END).map((l) => l.slice(0, MAX_LINE));
+  return lines.some((l) => RETEST.test(l)) && !lines.some((l) => l.startsWith("| "));
+}
+
+/** Did the static checks of the test visit fail? True when the last non-empty line of its output says so. */
+export function staticChecksFailed(output: string): boolean {
+  const lines = output.split(LINE_END).map((l) => l.slice(0, MAX_LINE));
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? "";
+    if (line.trim() === "") continue;
+    return STATIC_CHECKS.test(line);
+  }
+  return false;
+}
+
 export interface StoryTests {
   /** A red visit of the story has failing tests that could not be named. */
   unknown: boolean;
   keys: Set<string>;
+  /** A red visit of the story failed its static checks (a group of its own, never compared with test names). */
+  staticChecks?: boolean;
 }
 
-/** Stories that may share one cause: the unknown ones plus the most known stories that list one same key. */
-export function storiesAlike(stories: ReadonlyMap<string, StoryTests>): number {
+/**
+ * The stories that may share one cause, in two parts: the ones with tests that could not be named, and the most stories
+ * that share one failing test (or that all failed their static checks).
+ */
+export function alikeParts(stories: ReadonlyMap<string, StoryTests>): { unknown: number; shared: number } {
   let unknown = 0;
   let most = 0;
+  let statics = 0;
   const perKey = new Map<string, number>();
   for (const story of stories.values()) {
     if (story.unknown) {
       unknown++;
       continue;
     }
+    if (story.staticChecks) statics++;
     for (const key of story.keys) {
       const count = (perKey.get(key) ?? 0) + 1;
       perKey.set(key, count);
       most = Math.max(most, count);
     }
   }
-  return unknown + most;
+  return { unknown, shared: Math.max(most, statics) };
+}
+
+/** Stories that may share one cause: the unknown ones plus the most known stories that list one same key. */
+export function storiesAlike(stories: ReadonlyMap<string, StoryTests>): number {
+  const p = alikeParts(stories);
+  return p.unknown + p.shared;
 }

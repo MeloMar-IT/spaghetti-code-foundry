@@ -79,6 +79,9 @@ async function req(method, url, body, stay = false, plain = false, extra = undef
 
 const enc = encodeURIComponent;
 
+/** How long the access report may take to arrive, its body included; a stalled server must not hold the page. */
+export const ACCESS_REPORT_TIMEOUT_MS = 30000;
+
 /** How long a call about the view may take; a stalled server must not hold the page. */
 export const VIEW_TIMEOUT_MS = 10000;
 
@@ -313,6 +316,15 @@ export const api = {
   promoteAutonomy: (body) => req("POST", "/api/autonomy/promote", body),
   approveAutonomy: (body) => req("POST", "/api/autonomy/approve", body),
   demoteAutonomy: (body) => req("POST", "/api/autonomy/demote", body),
+  /** The report. `signal` (optional) cancels it, e.g. when the page is left; it also ends by itself after ACCESS_REPORT_TIMEOUT_MS. */
+  accessReport: (signal) => {
+    const limit = new AbortController();
+    const timer = setTimeout(() => limit.abort(new DOMException("the access report took too long", "TimeoutError")), ACCESS_REPORT_TIMEOUT_MS);
+    if (signal?.aborted) limit.abort(signal.reason);
+    else signal?.addEventListener("abort", () => limit.abort(signal.reason), { once: true });
+    return req("GET", "/api/access-report", undefined, false, false, undefined, limit.signal).finally(() => clearTimeout(timer));
+  },
+  accessReportExportUrl: (format) => `/api/access-report/export?format=${enc(format)}`,
   auditExportUrl:(filters) => `/api/audit/export${auditQuery(filters)}`,
   allRepos: () => req("GET", "/api/admin/repos"),
   setRepoSettings: (id, body) => req("PUT", `/api/admin/repos/${enc(id)}/settings`, body),

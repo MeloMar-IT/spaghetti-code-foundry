@@ -40,6 +40,7 @@ import { renderOnboardingAgents } from "./onboarding-agents.js";
 import { renderSimpleHelp } from "./simple.js";
 import { renderSimpleChange } from "./simple-change.js";
 import { renderAudit } from "./audit.js";
+import { renderAccessReport } from "./access-report.js";
 import { renderAutonomy } from "./autonomy.js";
 import { renderBoard } from "./board.js";
 import { renderWork } from "./work.js";
@@ -286,6 +287,7 @@ async function route() {
     }
     else if (section === "help") await renderInBox(renderSimpleHelp);
     else if (section === "audit") S.cleanup = await renderAudit(main);
+    else if (section === "access-report") S.cleanup = await renderAccessReport(main);
     else if (section === "autonomy") await renderInBox((box) => renderAutonomy(box, { readOnly, focus: new URLSearchParams(splitHash(hash).query).get("focus") ?? undefined }));
     else if (section === "setup") {
       const box = h("div", {});

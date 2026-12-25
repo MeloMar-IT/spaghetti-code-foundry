@@ -60,7 +60,8 @@ describe("the flow", () => {
   });
   it("stops the commit step when git add or git commit fails", () => {
     const commit = flow().steps.find((s) => s.id === "commit") as { run: string };
-    expect(commit.run).toMatch(/git add -A \|\| \{/);
+    // staging goes through the commit guard (#1890); a refusal or a failure of it stops the step
+    expect(commit.run).toMatch(/commit-guard\.mjs" \|\| \{ echo "the commit guard stopped the commit: nothing was committed"; exit 1; \}/);
     expect(commit.run).toMatch(/git commit [^\n]*\|\| \{ echo "the commit failed[^\n]*exit 1; \}/);
   });
 });
