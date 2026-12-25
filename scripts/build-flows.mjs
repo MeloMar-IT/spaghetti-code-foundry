@@ -31,6 +31,22 @@ const swap = (text, from, to) => {
   if (!text.includes(from)) throw new Error(`build-flows: nothing to replace: ${from}`);
   return text.replace(from, () => to);
 };
+// The gate of a merge step (#1820): with FACTORY_REQUIRE_SIGNED=yes (only a step that signs has it), every commit that the merge
+// would bring in (`base..tip`) must have a good signature (`%G?` is G under the step's allowed signers) and an SSH signature header
+// (a PGP signature never counts, even when this machine can verify it). It prints only short shas. Nothing is merged on a failure.
+// `what` is the word of the refusal: "merged" for a merge step, "pushed" for the push of a tested commit (a run saved before the gate
+// can resume at the push with an unsigned commit already tested, so the push checks as well).
+const SIGNED_CHECK = (base, tip, what = "merged") => [
+  'if [ "${FACTORY_REQUIRE_SIGNED:-}" = yes ]; then',
+  `  sc_list=$(git rev-list "${base}..${tip}") || { echo "could not list the commits to merge — nothing was merged"; exit 1; }`,
+  '  sc_bad=""; sc_n=0',
+  '  for sc_c in $sc_list; do',
+  '    if [ "$(git log -1 --format=%G? "$sc_c" 2>/dev/null)" = G ] && git cat-file commit "$sc_c" | sed \'/^$/q\' | grep -q \'^gpgsig -----BEGIN SSH SIGNATURE-----$\'; then continue; fi',
+  '    sc_n=$((sc_n + 1)); [ "$sc_n" -gt 20 ] || sc_bad="$sc_bad $(git rev-parse --short "$sc_c")"',
+  '  done',
+  '  [ "$sc_n" -eq 0 ] || { echo "UNSIGNED:$sc_bad"; echo "Nothing was ' + what + ': this repository requires signed commits, and the commits above have no good SSH signature of its key or of an allowed signer. Sign them, then run the story again."; exit 1; }',
+  'fi',
+];
 // How every test step runs the tests: in a test slot, under the silence watchdog (tools/test-env silence).
 // test-slot records the run for the run page: "full" for the whole suite (`$suite`, when the step set it), "below" for less.
 const RUN_TESTS = 'FACTORY_TEST_SLOT_KIND=$(if [ "$cmd" = "${suite:-$cmd}" ]; then echo full; else echo below; fi) node "$FACTORY_TOOLS/test-lanes.mjs" "{{run.dir}}" "{{run.dir}}/../../test-slots" "$cmd" > "{{run.dir}}/tests.log" 2>&1; code=$?';
@@ -2128,6 +2144,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       id: "commit", on_failure: "fail",
       type: "shell",
       repo_access: true,
+      sign: true,
       run: [
         STAGE_WORK,
         // Code that changed after the reliability approval (a fix of the failing tests, for one) is checked again first.
@@ -2635,6 +2652,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "feature_branch", on_failure: "fail",
     type: "shell",
     repo_access: true,
+    sign: true,
     description: "Clone, make sure develop exists, and start (or continue) this issue's feature branch from develop",
     run: [
       LOCAL_GUARD,
@@ -2747,6 +2765,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "hotfix_branch", on_failure: "fail",
     type: "shell",
     repo_access: true,
+    sign: true,
     jump_only: true,
     description: "Start (or continue) this issue's hotfix branch from the newest main",
     run: [
@@ -2771,6 +2790,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "merge_main", on_failure: "fail",
     type: "shell",
     repo_access: true,
+    sign: true,
     jump_only: true,
     max_visits: 4,
     timeout_sec: 7200,
@@ -2790,6 +2810,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'git rev-parse "origin/$main" > "{{run.dir}}/main-before"',
       'rm -f "{{run.dir}}/main-tested" "{{run.dir}}/main-sha"',
       'git checkout -q -B "$main" "origin/$main" || { echo "cannot switch to $main (see above)"; exit 2; }',
+      ...SIGNED_CHECK("origin/$main", "$h"),
       'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
       'if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($h)" "$h" >/dev/null 2>&1; then echo "MERGED: $h into $main"; exit 0; fi',
       'if [ -z "$(git diff --name-only --diff-filter=U)" ]; then echo "the merge failed without conflicts:"; git status --short | head -20',
@@ -2863,6 +2884,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const mergeBack = {
     id: "merge_back", on_failure: "fail",
     type: "shell",
+    sign: true,
     repo_access: true,
     jump_only: true,
     // Each wait for the merge turn (wait_back) costs one more visit.
@@ -2924,6 +2946,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const finishBack = {
     id: "finish_back",
     type: "shell",
+    sign: true,
     jump_only: true,
     run: [
       // The first failure goes back to the agent; the second gives up: develop stays without the fix.
@@ -3040,6 +3063,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const tagHotfix = {
     id: "tag_hotfix",
     type: "shell",
+    sign: true,
     repo_access: true,
     jump_only: true,
     description: "Hotfix: give the fix on main a release tag (a tag is never moved); a refused tag is only reported",
@@ -3084,6 +3108,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const riskyGateDevelop = {
     id: "risky_gate_develop", on_failure: "fail",
     type: "shell",
+    sign: true,
     repo_access: true,
     jump_only: true,
     max_visits: 10,
@@ -3097,8 +3122,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '  if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ]; then',
       '    before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")',
       '    [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }',
-      '    c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }',
-      '  fi',
+      '    c=$(git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }',
+'  fi',
       LOCAL_YES,
       '  if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed"; exit 1; }; fi',
       '  giveup; echo "gave up $dev: the repaired merge is checked again on $f"',
@@ -3222,6 +3247,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "merge_develop", on_failure: "fail",
     type: "shell",
     repo_access: true,
+    sign: true,
     // 1 merge, 2 tests again, 2 fixes, some re-merges because develop moved, and one more visit for each wait (wait_develop).
     max_visits: 20,
     timeout_sec: 3600,
@@ -3229,7 +3255,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     run: [
       LOCAL_YES,
       '# A new merge is never pushed on the strength of an earlier test.',
-      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit"',
+      'rm -f "{{run.dir}}/develop-tested" "{{run.dir}}/merge-conflicts" "{{run.dir}}/batch.json" "{{run.dir}}/batch-landed" "{{run.dir}}/batch-own-merge" "{{run.dir}}/batch-alone-red" "{{run.dir}}/batch-github-asked" "{{run.dir}}/batch-red-commit" "{{run.dir}}/sign-rebuild"',
       '# This step cannot be cut by a restart and its token lives one hour, so it never waits: wait_develop does.',
       'out=$("$FACTORY_TOOLS/area-lock" acquire "$FACTORY_RUN_ID" "{{run.dir}}" @develop --wait-sec 0); code=$?',
       'if [ "$code" -ne 0 ]; then',
@@ -3257,6 +3283,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'git checkout -q -B "$dev" "origin/$dev" || { echo "cannot switch to $dev (see above)"; exit 2; }',
       '[ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ] || { echo "not on $dev"; exit 2; }',
       'if node "$FACTORY_TOOLS/develop-batch.mjs" landed "{{run.dir}}"; then echo "BATCH_LANDED"; exit 0; fi',
+      '# With "Require signed commits" every commit of the branch must be signed before anything is merged.',
+      ...SIGNED_CHECK("origin/$dev", "$f"),
       'git rev-parse HEAD > "{{run.dir}}/develop-before"',
       'title=$(node "$FACTORY_TOOLS/story" title 2>/dev/null)',
       'if git merge --no-ff --no-edit -m "Merge #$FACTORY_VAR_ISSUE: $title ($f)" "$f" >/dev/null 2>&1; then',
@@ -3322,6 +3350,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const finishMerge = {
     id: "finish_merge",
     type: "shell",
+    sign: true,
     jump_only: true,
     run: [
       UNMERGED + '; [ -z "$left" ] || { echo "still unresolved:"; echo "$left"; exit 1; }',
@@ -3341,6 +3370,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const checkTree = (id, mergedRef, next, description) => ({
     id,
     type: "shell",
+    sign: true,
     on_failure: "fail",
     jump_only: true,
     max_visits: 3,
@@ -3509,14 +3539,21 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '}',
       'to_github() { echo "batch: $1 goes to GitHub — this step runs again when GitHub has answered"; git rev-parse HEAD > "{{run.dir}}/batch-github-asked"; echo "BATCH_GITHUB"; exit 0; }',
       'if [ -f "{{run.dir}}/batch.json" ]; then',
-      '  while node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; do',
+      '  while :; do',
+      '    node "$FACTORY_TOOLS/develop-batch.mjs" next "{{run.dir}}"; ncode=$?',
+      '    [ "$ncode" -eq 0 ] || break',
       '    gh_ready || to_github "the next test run of the search"',
       '    ( ' + testsRunReuse.split("\n").join("\n      ") + ' ); bcode=$?',
       '    if [ -s "$FACTORY_ENV_STOP_FILE" ]; then node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}"; exit 1; fi',
       '    outcome=fail; [ "$bcode" -ne 0 ] || outcome=pass',
       '    if [ "$bcode" -ne 0 ] && grep -qs "^test-silence: " "{{run.dir}}/tests.log"; then outcome=unfinished; fi',
-      '    node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || break',
+      '    node "$FACTORY_TOOLS/develop-batch.mjs" result "{{run.dir}}" "$outcome" || { ncode=1; break; }',
       '  done',
+      '  # A signed batch is not merged here (this step runs the tests, so it never holds the key): sign_rebuild makes the merges, then this step tests again.',
+      '  case "$ncode" in',
+      '    4) echo "SIGN_REBUILD"; exit 0 ;;',
+      '    5) echo "The signed batch must be made again, but the note for it could not be written, so nothing was tested or pushed. Resume this run at test_develop (scf resume $FACTORY_RUN_ID --from test_develop) to try again."; echo "SIGN_STOP"; exit 0 ;;',
+      '  esac',
       '  tested=$(git rev-parse HEAD)',
       '  alone_red',
       // The commit that is tested in full next (the search is over, or it was dropped and this story goes alone) has GitHub's
@@ -3530,13 +3567,34 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
         '\nexit "$code"'),
     ].join("\n"),
     // A batch search goes to GitHub with one visit for each test of it (BATCH_GITHUB, at most 12 tests, see develop-batch.mjs).
-    max_visits: 25,
+    // Each rebuild of a signed batch (sign_rebuild) is one more visit.
+    max_visits: 40,
     // The guard above cannot use on_failure: that is red_develop, which would treat it as a red test. Routes are read
     // on success only, so the guard prints NOT_ON_DEVELOP, exits 0, and this route fails the run.
-    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }, { if: "^BATCH_GITHUB\\s*$", goto: "test_develop" }, { if: "^MERGE_RESCAN:", goto: "batch_scan_gate" }],
+    routes: [{ if: "^NOT_ON_DEVELOP\\s*$", goto: "fail" }, { if: "^BATCH_GITHUB\\s*$", goto: "test_develop" }, { if: "^SIGN_REBUILD\\s*$", goto: "sign_rebuild" }, { if: "^SIGN_STOP\\s*$", goto: "fail" }, { if: "^MERGE_RESCAN:", goto: "batch_scan_gate" }],
     // risky_gate_develop first: a repair after the reliability approval is checked again before develop is pushed.
     on_success: "risky_gate_develop",
     on_failure: "red_develop",
+  };
+  // A signed batch that lost a story is merged again here, by a step that signs and runs no tests (the tests never see the key).
+  // develop-batch.mjs rebuild: exit 0 done, exit 1 signing is not on (the batch is kept, the push stays refused), another code: it
+  // could not be made, so the batch is dropped and the story is tested on its own merge.
+  const signRebuild = {
+    id: "sign_rebuild",
+    type: "shell",
+    sign: true,
+    jump_only: true,
+    max_visits: 20,
+    timeout_sec: 1800,
+    on_failure: "fail",
+    description: "A signed batch lost a story: make the merges of the other stories again, signed, so that test_develop tests exactly what is pushed",
+    run: [
+      'node "$FACTORY_TOOLS/develop-batch.mjs" rebuild "{{run.dir}}"; rcode=$?',
+      '[ "$rcode" -ne 0 ] || exit 0',
+      '[ "$rcode" -ne 1 ] || { echo "the signed batch is kept and nothing was pushed. Turn signing on for this repository, then resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }',
+      'node "$FACTORY_TOOLS/develop-batch.mjs" drop "{{run.dir}}" "the batch could not be made again, signed" || { echo "the batch could not be dropped"; exit 1; }',
+    ].join("\n"),
+    on_success: "test_develop",
   };
   // A red merge does not keep develop: the merge result is carried onto the feature branch, develop is given up
   // (other runs merge, test and push meanwhile), the fix is made and pushed on the feature branch, and the run
@@ -3547,6 +3605,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const redDevelop = {
     id: "red_develop", on_failure: "fail",
     type: "shell",
+    sign: true,
     repo_access: true,
     jump_only: true,
     max_visits: 6,
@@ -3588,7 +3647,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ]; then',
       '  before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")',
       '  [ -n "$before" ] && [ -n "$tip" ] || { echo "cannot carry the merge to $f: the commits are missing"; exit 1; }',
-      '  c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { echo "cannot move the merge result onto $f (see above)"; exit 1; }',
+      '  c=$(git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { echo "cannot move the merge result onto $f (see above)"; exit 1; }',
       'fi',
       '# 3. Keep it on the remote, then give up develop (the code areas of the run stay locked).',
       LOCAL_YES,
@@ -3630,6 +3689,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const commitDevelopFix = {
     id: "commit_develop_fix", on_failure: "fail",
     type: "shell",
+    sign: true,
     repo_access: true,
     jump_only: true,
     // The agent may find nothing to fix (e.g. a test that fails only by chance): then just merge and test again.
@@ -3683,6 +3743,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const commitBackFix = {
     id: "commit_back_fix",
     type: "shell",
+    sign: true,
     jump_only: true,
     // The fix is code the reliability approval did not see: noted before the commit; risky_gate_back stops it before develop is pushed.
     on_failure: "fail",
@@ -3697,12 +3758,16 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     id: "push_develop", on_failure: "fail",
     type: "shell",
     repo_access: true,
+    // Signs nothing and runs no tests: it holds the signing switch only to check the commits it pushes (see SIGNED_CHECK).
+    sign: true,
     description: "Push develop; if it moved meanwhile, merge again (after 3 moves, wait for a quiet moment first)",
     run: [
       'dev="$FACTORY_VAR_DEVELOP_BRANCH"',
       '# Only the commit that test_develop passed is pushed (it is recorded in develop-tested); anything else is refused.',
       'f=$(cat "{{run.dir}}/feature-branch" 2>/dev/null); tested=$(cat "{{run.dir}}/develop-tested" 2>/dev/null)',
       'refuse() { echo "$1 — nothing was pushed to $dev."; echo "' + UNTESTED + '"; exit 1; }',
+      '# A signed batch that lost a story is made again by sign_rebuild and tested again first; until then this is not the commit to push.',
+      'node "$FACTORY_TOOLS/develop-batch.mjs" signed-due "{{run.dir}}" || { echo "a signed rebuild of the batch is due, so this is not the commit to push — nothing was pushed to $dev. Resume this run at sign_rebuild (scf resume $FACTORY_RUN_ID --from sign_rebuild)."; exit 1; }',
       '# Tested and pushed by the story that led a batch: nothing to push, once git shows the work really is in develop.',
       'if [ -s "{{run.dir}}/batch-landed" ]; then',
       '  read -r c id stories < "{{run.dir}}/batch-landed"',
@@ -3725,6 +3790,8 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       '# A change that touches a risky path needs its reliability approval, and a repair after it needs a new one (risky_gate_develop',
       '# sends it back; this is for a run that was resumed at this step).',
       'out=$(' + RISKY_APPROVAL + ' check "{{run.dir}}" events); rcode=$?; [ "$rcode" -eq 0 ] || { printf \'%s\\n\' "$out"; refuse "the reliability approval is missing or out of date"; }',
+      '# With "Require signed commits": a tested commit that has an unsigned commit (a run saved before the gate, resumed here) is not pushed.',
+      ...SIGNED_CHECK("origin/$dev", "$tested", "pushed"),
       LOCAL_YES,
       '[ ! -s "{{run.dir}}/batch-left" ] || echo "BATCH: $(cat "{{run.dir}}/batch-left") left-out"',
       '# Every story of the batch must still wait for this push (a cancelled one must not reach develop).',
@@ -3782,6 +3849,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
   const waitQuietDevelop = {
     id: "wait_quiet_develop", on_failure: "fail",
     type: "shell",
+    sign: true,
     repo_access: true,
     jump_only: true,
     max_visits: 12,
@@ -3813,7 +3881,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
       'if [ "$(git rev-parse --abbrev-ref HEAD)" = "$dev" ] && [ "$(git rev-parse HEAD)" = "$key" ]; then',
       '  before=$(cat "$d/develop-before" 2>/dev/null); tip=$(git rev-parse -q --verify "refs/heads/$f")',
       '  [ -n "$before" ] && [ -n "$tip" ] || { giveup; echo "cannot carry the merge to $f: the commits are missing"; exit 1; }',
-      '  c=$(git commit-tree "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }',
+      '  c=$(git commit-tree ${FACTORY_SIGNING:+-S} "HEAD^{tree}" -p "$tip" -p "$before" -m "Merge $dev into $f") && git checkout -q -f -B "$f" "$c" || { giveup; echo "cannot move the merge result onto $f (see above)"; exit 1; }',
       'fi',
       LOCAL_YES,
       'if [ "$loc" != yes ]; then git push -q origin "$f" || { giveup; echo "the merge result could not be pushed to $f (see above); $dev was not changed. Resume this run to try again."; exit 1; }; fi',
@@ -4188,6 +4256,7 @@ const mergeGateStep = (id, description, onSuccess, hotfixRoute, target, back, on
     finishMerge,
     checkMerge,
     testDevelop,
+    signRebuild,
     redDevelop,
     fixDevelop,
     commitDevelopFix,
@@ -5155,6 +5224,7 @@ const SONAR_DELIVER_STEPS = (() => {
       id: "sonar_deliver_merge",
       type: "shell",
       repo_access: true,
+      sign: true,
       jump_only: true,
       max_visits: 4,
       timeout_sec: 4000,
@@ -6055,6 +6125,7 @@ write("release-daily", {
       id: "final_merge", on_failure: "fail",
       type: "shell",
       repo_access: true,
+      sign: true,
       jump_only: true,
       max_visits: 3,
       timeout_sec: 1800,
@@ -7738,6 +7809,7 @@ write("skill-write", {
       id: "publish", on_failure: "fail",
       type: "shell",
       repo_access: true,
+      sign: true,
       jump_only: true,
       description: "Commit exactly the measured skill to main and push it (safe to run again)",
       run: [

@@ -2534,6 +2534,7 @@ steps:
     on_failure: fail
     type: shell
     repo_access: true
+    sign: true
     run: |-
       node "$FACTORY_TOOLS/commit-guard.mjs" || exit 1
       out=$(node "$FACTORY_TOOLS/risky-approval.mjs" check "{{run.dir}}" tree); code=$?; printf '%s\n' "$out"
