@@ -184,7 +184,7 @@ describe("the batch search uses GitHub for each test run", () => {
 
   it("the flow allows one visit for each GitHub test of the search", () => {
     const s = flow.steps.find((x) => x.id === "test_develop");
-    expect(s?.max_visits).toBe(25);
+    expect(s?.max_visits).toBe(40);
     expect(s?.routes).toContainEqual({ if: "^BATCH_GITHUB\\s*$", goto: "test_develop" });
   });
 });
