@@ -110,6 +110,8 @@ function textOf(item: CatalogueItem, path: string, f: Folders): string {
       return json({ version: 1, findings: records("lastSeen", (age) => ({ detector: "sample", fingerprint: `f${age}`, severity: "minor", summary: "A made-up finding", firstSeen: ago(age), count: 1, gone: false, evidence: { file: join(f.data, "runs") } })) });
     case "monitor-incidents.json":
       return json({ version: 1, incidents: records("start", (age) => ({ id: String(age).padStart(12, "0"), kind: "self-update", subject: "sample", key: `i${age}`, summary: "A made-up incident", seenAt: ago(age), evidence: {} })), droppedBefore: ago(400) });
+    case "monitor-incidents.product-faults.json":
+      return json({ version: 1, incidents: [] });
     case "help-stats.json":
       return json({ version: 1, days: records("day") });
     default:
