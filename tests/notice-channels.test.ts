@@ -309,7 +309,7 @@ describe("api.noticeChannel", () => {
         api.noticeChannel(fakeNoticeChannel().channel);
       },
     ]);
-    expect(version).toBe("0.11");
+    expect(version).toBe("0.12");
     expect(reg.plugins[0]!.registered).toEqual([{ point: "notice-channel", name: "fake" }]);
     expect(suppliedNoticeChannels()).toHaveLength(1);
     reg.dispose!();

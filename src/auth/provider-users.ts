@@ -57,7 +57,7 @@ export type ProviderStart = { kind: "ok"; user: User; token: string; auditFailed
  * Under one lock: creates or updates the record, sets `lastSignIn`, starts the session (`replaces` is the id of the session the
  * request came with) and adds the sign-in audit line (best effort). A local account with the id or the e-mail is never taken over.
  */
-export function startProviderSession(identity: ProviderIdentity, replaces?: string, now = new Date()): ProviderStart {
+export function startProviderSession(identity: ProviderIdentity, replaces?: string, now = new Date(), target: "identity-provider" | "directory" = "identity-provider"): ProviderStart {
   return withAuthLock((): ProviderStart => {
     const file = readUsersFile();
     const i = file.users.findIndex((u) => u.id === identity.id);
@@ -73,7 +73,7 @@ export function startProviderSession(identity: ProviderIdentity, replaces?: stri
     const token = addSessionLocked(user.id, replaces, now.getTime());
     try {
       groupGrantAudit(cur, user);
-      appendAuditLocked(user.id, { action: "sign-in", result: "ok", target: "identity-provider" });
+      appendAuditLocked(user.id, { action: "sign-in", result: "ok", target });
       return { kind: "ok", user, token };
     } catch {
       return { kind: "ok", user, token, auditFailed: true }; // best-effort: the session stands

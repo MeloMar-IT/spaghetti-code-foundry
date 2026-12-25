@@ -4,6 +4,7 @@ Changes that are merged but not yet in a release go under **Unreleased**. Newest
 
 ## Unreleased
 
+- Added (#1708, part 7 of 12 of #1631, LDAP and Active Directory): people can sign in with their LDAP or Active Directory account, and their roles come from their directory groups through `identity.group_roles` (full group DNs; no matching row means no access). A new plugin point `api.directory(directory)` (plugin API `0.12`, see [Directory](PLUGIN_API.md#directory)) and the plugin `plugins/ldap/` (LDAPS or StartTLS, a hand-written client with no new dependency, bind password from the Credentials store). The directory is asked only after the local password check fails, and only while no identity provider is active. An unreachable directory gives 503 for the directory sign-in; local accounts and the break-glass admin still work. Directory sessions are rechecked every 5 minutes. Guide: [Directory sign-in](USER_GUIDE.md#directory-sign-in-ldap-and-active-directory).
 - Fixed (#1845): the automatic version raise also makes the data fixture of the new version (`scripts/make-bundle-fixture.ts`, where the repository has it), so the release tests no longer fail for a missing fixture. Flow steps `version_fixture` (no repository access, no signing key) and `version_commit`.
 
 ## 0.11.0 — 2026-12-25

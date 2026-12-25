@@ -94,6 +94,17 @@ describe("the sign-in decisions", () => {
     expect(auth.formKind({ user: null, setupNeeded: false })).toBe("signin");
   });
 
+  it("names the first field by what the server offers", () => {
+    expect(auth.signInLabel({})).toBe("E-mail");
+    expect(auth.signInLabel({ directory: true })).toBe("E-mail or directory user name");
+    expect(auth.signInLabel({ directory: true, identityProvider: true })).toBe("E-mail");
+  });
+
+  it("shows an alert on the plain form while the directory does not answer", () => {
+    expect(auth.signInCopy({ directory: true, directoryError: true })).toMatchObject({ heading: "Sign in", alert: auth.DIRECTORY_DOWN_TEXT, forgot: true });
+    expect(auth.signInCopy({ directory: true }).alert).toBe("");
+  });
+
   it("names what is wrong with the input", () => {
     expect(auth.formProblem("signin", { email: "", password: "x" })).toBe("Fill in your e-mail and password.");
     expect(auth.formProblem("signin", { email: "a@example.com", password: "" })).toBe("Fill in your e-mail and password.");

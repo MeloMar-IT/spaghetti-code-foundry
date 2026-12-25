@@ -95,6 +95,6 @@ describe("api.alertSource", () => {
   it("reports the api version 0.11", async () => {
     let version = "";
     await load([(api) => { version = api.version; }]);
-    expect(version).toBe("0.11");
+    expect(version).toBe("0.12");
   });
 });

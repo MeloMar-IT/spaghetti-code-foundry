@@ -119,7 +119,7 @@ describe("api.codePlatform", () => {
         version = api.version;
       },
     ]);
-    expect(version).toBe("0.11");
+    expect(version).toBe("0.12");
   });
   it("lets the fake work through a loaded plugin", async () => {
     const f = fakeCodePlatform();

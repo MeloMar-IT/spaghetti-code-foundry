@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { adoptRuns } from "../auth/run-owner.js";
 import { writeAudit } from "../auth/audit.js";
 import { hasIdentityProvider } from "../auth/identity.js";
+import { hasDirectory } from "../auth/directory.js";
 import {
   changePassword, checkPassword, createUser, checkSignIn, findUserByEmail, getUser, hasAdmin, isBreakGlass, PROVIDER_ACCOUNT, redeemPasswordLink, setMetricsSharing, setView, sharingAnswer, startSession, UserError, type User,
 } from "../auth/users.js";
@@ -13,7 +14,7 @@ import {
 import { asParam } from "./view-as.js";
 import { findServiceByToken } from "../auth/service-accounts.js";
 import { clientLabel, refuseBearer, resolveActing, serviceBearer } from "./service-requests.js";
-import { providerSignIn, recheckProviderSession } from "./identity-session.js";
+import { directorySignIn, providerSignIn, recheckDirectorySession, recheckProviderSession, type SessionCheck } from "./identity-session.js";
 import { isView, viewOf, viewsFor } from "../auth/views.js";
 import { SESSION_TTL_MS, csrfToken, findSession, revokeSession, sessionId } from "../auth/sessions.js";
 import { StoreError } from "../auth/store.js";
@@ -118,8 +119,9 @@ function currentSession(ctx: ApiContext, req: IncomingMessage): Current | undefi
   if (!token || !session) return undefined;
   const user = getUser(session.userId);
   if (!user || user.status !== "active") return undefined;
-  // With an identity provider only provider sessions and the break-glass admin's session count; without one, provider records have no sessions
-  const fits = hasIdentityProvider() ? user.source === "provider" || isBreakGlass(user) : user.source !== "provider";
+  // With an identity provider only provider sessions and the break-glass admin's session count; without one, provider records
+  // have sessions only while a directory is supplied (#1708)
+  const fits = hasIdentityProvider() ? user.source === "provider" || isBreakGlass(user) : user.source !== "provider" || hasDirectory();
   return fits ? { token, user } : undefined;
 }
 
@@ -154,9 +156,10 @@ export async function requireSession(ctx: ApiContext, req: IncomingMessage, meth
     const sent = req.headers["x-csrf-token"];
     if (typeof sent !== "string" || !sameToken(sent, csrfToken(cur.token))) throw new HttpError(403, "bad CSRF token");
   }
-  if (!hasIdentityProvider() || cur.user.source !== "provider") return cur.user; // a break-glass session is not rechecked
-  // a provider session asks the provider again on every call
-  const check = await guarded(ctx, () => recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx)));
+  // a provider session asks the provider again on every call, a directory session every 5 minutes; a break-glass session is not rechecked
+  const recheck = recheckOf(ctx, req, cur);
+  if (!recheck) return cur.user;
+  const check = await guarded(ctx, () => recheck);
   if (check.kind === "error") throw new HttpError(503, IDENTITY_DOWN);
   if (check.kind !== "ok") throw new HttpError(401, "sign in first");
   return check.user;
@@ -190,8 +193,9 @@ export async function sessionUserFresh(ctx: ApiContext, req: IncomingMessage): P
   if (serviceBearer(req) !== undefined) return sessionUser(ctx, req);
   const cur = currentSession(ctx, req);
   if (!cur) throw new HttpError(401, "sign in first");
-  if (!hasIdentityProvider() || cur.user.source !== "provider") return cur.user;
-  const check = await recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx));
+  const recheck = recheckOf(ctx, req, cur);
+  if (!recheck) return cur.user;
+  const check = await recheck;
   if (check.kind !== "ok") throw new HttpError(401, "sign in first");
   return check.user;
 }
@@ -232,6 +236,13 @@ function auditFailedSignIn(ctx: ApiContext, userId?: string): void {
 /** The mapping of groups to roles (#1705), read when the provider's answer is there, so a change of config.yaml applies to the call in flight. */
 const groupRowsOf = (ctx: ApiContext) => () => ctx.config().identity.group_roles;
 
+/** The recheck of a session, or undefined when it needs none (a local or break-glass account). See recheckProviderSession and recheckDirectorySession. */
+function recheckOf(ctx: ApiContext, req: IncomingMessage, cur: Current): Promise<SessionCheck> | undefined {
+  if (cur.user.source !== "provider") return undefined;
+  if (hasIdentityProvider()) return recheckProviderSession(req, cookieName(ctx), cur, groupRowsOf(ctx));
+  return recheckDirectorySession(cur, groupRowsOf(ctx));
+}
+
 /** GET /api/session while an identity provider is active: recheck a live provider session, else sign in whoever the provider names. */
 async function providerSessionView(ctx: ApiContext, req: IncomingMessage, res: ServerResponse) {
   const flags = { identityProvider: true, setupNeeded: false };
@@ -261,7 +272,8 @@ async function signIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse
   notMoved();
   const body = await readJson(req);
   const { accounts, clients } = throttlesOf(ctx);
-  const email = str(body, "email").trim().toLowerCase();
+  const typed = str(body, "email").trim(); // case kept: only the directory gets it
+  const email = typed.toLowerCase();
   const password = passwordOf(body);
   const client = clientKey(req);
   refuse(clients.check(client));
@@ -286,6 +298,8 @@ async function signIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse
   await guarded(ctx, async () => {
     const user = await checkSignIn(email, password).finally(() => checking--);
     if (!user) {
+      // the directory is asked only after the local check failed, so a local account always wins with its own password (#1708)
+      if (hasDirectory() && !hasIdentityProvider()) return await finishDirectorySignIn(ctx, req, res, { typed, email, password }, clientTry);
       auditFailedSignIn(ctx, findUserByEmail(email)?.id);
       throw new HttpError(401, BAD_LOGIN);
     }
@@ -333,6 +347,44 @@ async function signIn(ctx: ApiContext, req: IncomingMessage, res: ServerResponse
     setCookie(ctx, req, res, started.token);
     send(res, 200, sessionBody({ token: started.token, user: started.user }));
   });
+}
+
+const DIRECTORY_DOWN = "the directory is not answering; a directory account cannot sign in now — try again in a moment";
+const NO_DIRECTORY_ACCESS = "your directory groups give no access here; ask an admin";
+
+/**
+ * The directory step of POST /api/session (#1708), after the local check failed. The directory gets the name as typed; the
+ * throttles keep the lower-cased e-mail. A right password gives the counters back, like a local sign-in.
+ */
+async function finishDirectorySignIn(
+  ctx: ApiContext,
+  req: IncomingMessage,
+  res: ServerResponse,
+  who: { typed: string; email: string; password: string },
+  clientTry: { giveBack: () => void },
+): Promise<void> {
+  const { accounts } = throttlesOf(ctx);
+  const old = cookieToken(ctx, req);
+  const r = await directorySignIn(who.typed, who.password, old ? sessionId(old) : undefined, groupRowsOf(ctx));
+  if (r.kind === "error") throw new HttpError(503, DIRECTORY_DOWN);
+  if (r.kind === "none") {
+    auditFailedSignIn(ctx, findUserByEmail(who.email)?.id);
+    throw new HttpError(401, BAD_LOGIN);
+  }
+  // the password was right
+  accounts.clear(who.email);
+  clientTry.giveBack();
+  if (r.kind === "blocked") {
+    auditFailedSignIn(ctx, r.id);
+    throw new HttpError(403, "this account is blocked");
+  }
+  if (r.kind === "no-access") {
+    auditFailedSignIn(ctx, r.id);
+    throw new HttpError(403, NO_DIRECTORY_ACCESS);
+  }
+  if (r.auditFailed) auditLost(ctx);
+  setCookie(ctx, req, res, r.token);
+  send(res, 200, sessionBody({ token: r.token, user: r.user }));
 }
 
 /** Ends a session that was saved but never reached the browser. Best effort: a failure is logged, never thrown. */
@@ -511,10 +563,23 @@ export async function authRoutes(ctx: ApiContext, req: IncomingMessage, res: Ser
   if (seg[0] !== "session") return false;
   if (method === "GET") {
     if (hasIdentityProvider()) return await providerSessionView(ctx, req, res), true;
-    await guarded(ctx, () => {
-      const cur = currentSession(ctx, req);
+    await guarded(ctx, async () => {
+      let cur = currentSession(ctx, req);
       const passwordReset = resetMailReady(ctx.config()) ? { passwordReset: true } : {};
-      send(res, 200, { user: cur ? publicFields(cur.user) : null, ...(cur ? { csrfToken: csrfToken(cur.token) } : {}), setupNeeded: !hasAdmin(), ...passwordReset });
+      const directory = hasDirectory() ? { directory: true } : {};
+      // a directory session is rechecked here too (#1708): an expired check never gives a signed-in answer
+      const recheck = cur ? recheckOf(ctx, req, cur) : undefined;
+      if (cur && recheck) {
+        const check = await recheck;
+        // the directory does not answer: nobody is shown as signed in, the cookie stays, and the sign-in form can still be used for local accounts
+        if (check.kind === "error") return void send(res, 200, { user: null, directoryError: true, setupNeeded: false, ...passwordReset, ...directory });
+        if (check.kind === "ok") cur = { token: cur.token, user: check.user };
+        else {
+          clearCookie(ctx, req, res);
+          cur = undefined;
+        }
+      }
+      send(res, 200, { user: cur ? publicFields(cur.user) : null, ...(cur ? { csrfToken: csrfToken(cur.token) } : {}), setupNeeded: !hasAdmin(), ...passwordReset, ...directory });
     });
     return true;
   }

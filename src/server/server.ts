@@ -43,6 +43,7 @@ import { RunIndex } from "../engine/run-index.js";
 import { steppedAsideFor } from "../queue/watcher.js";
 import { WatcherManager } from "../queue/watchers.js";
 import { RESET_DRAIN_MS, closeResets, resumeResetMails } from "./forgot-password.js";
+import { hasDirectory } from "../auth/directory.js";
 import { SESSION_RECHECK_MS, authRoutes, meRoutes, passwordRoutes, requireSession, sessionAlive, sessionUserFresh } from "./api-auth.js";
 import { replayPlatformLoginAudits } from "../auth/platform-logins.js";
 import { disposePlatformAccess, ghPermissionReader, platformAccessOn, platformRoutes, preparePlatformAccess, refreshStream, usePlatformAccess, type PlatformTarget } from "./platform-access.js";
@@ -928,6 +929,17 @@ async function start(given: ServerOptions, loaded: { plugins?: PluginRegistry; r
           .then((ok) => {
             if (!ok) res.destroy();
           }, () => res.destroy())
+          .finally(() => {
+            checking = false;
+          });
+      } else if (!call && hasDirectory() && !checking) {
+        // a directory session (#1708) is rechecked on an open stream too, whether or not platform access is on; a refusal or an error ends the stream
+        checking = true;
+        void sessionUserFresh(ctx, req)
+          .then(
+            () => undefined,
+            () => res.destroy(),
+          )
           .finally(() => {
             checking = false;
           });

@@ -1,4 +1,5 @@
 import type { IncomingMessage } from "node:http";
+import { DIRECTORY_GROUPS, DIRECTORY_TAKEN, askDirectory, reportDirectoryProblem } from "../auth/directory.js";
 import { accessFromGroups, type GroupAccess, type GroupRole } from "../auth/group-roles.js";
 import { REASON_GROUPS, REASON_TAKEN, reportIdentityProblem, resolveIdentity, type IdentityRequest, type Resolution } from "../auth/identity.js";
 import { refreshProviderSession, startProviderSession, type ProviderIdentity } from "../auth/provider-users.js";
@@ -46,12 +47,18 @@ type Identified = { kind: "ok"; identity: ProviderIdentity } | { kind: "no-acces
  * then the role, grants and workspaces come from the matching rows, and no matching row (or nothing that counts) is no access.
  * Otherwise the answer's own role and workspace apply. A group name never leaves this function.
  */
-function identityOf(r: Extract<Resolution, { kind: "user" }>, groupRoles: () => readonly GroupRole[]): Identified {
+interface IdentityOptions {
+  /** Directory accounts (#1708): no rows, or no groups list, is no access instead of the base role. */
+  strict?: boolean;
+  report?: (reason: string) => void;
+}
+
+function identityOf(r: Extract<Resolution, { kind: "user" }>, groupRoles: () => readonly GroupRole[], o: IdentityOptions = {}): Identified {
   const base = toIdentity(r);
   let access: GroupAccess;
   try {
     const rows = groupRoles();
-    if (rows.length === 0 || r.groups === undefined) return { kind: "ok", identity: base };
+    if (rows.length === 0 || r.groups === undefined) return o.strict ? { kind: "no-access" } : { kind: "ok", identity: base };
     access = accessFromGroups(r.groups, rows, {
       knownWorkspace,
       knownRole: roleExists,
@@ -65,7 +72,7 @@ function identityOf(r: Extract<Resolution, { kind: "user" }>, groupRoles: () => 
   }
   if (access.kind === "none") return { kind: "no-access" };
   if (access.kind === "too-many") {
-    reportIdentityProblem(REASON_GROUPS);
+    (o.report ?? reportIdentityProblem)(o.strict ? DIRECTORY_GROUPS : REASON_GROUPS);
     return { kind: "error" };
   }
   return {
@@ -87,14 +94,18 @@ export async function recheckProviderSession(
   cur: { token: string; user: User },
   groupRoles: () => readonly GroupRole[] = () => [],
 ): Promise<SessionCheck> {
-  const r = await resolveIdentity(identityRequest(req, cookieName));
+  return afterAnswer(await resolveIdentity(identityRequest(req, cookieName)), cur, groupRoles, {});
+}
+
+/** What a recheck does with the answer, for the identity provider and the directory alike. `groupRoles` is read now, after the answer. */
+function afterAnswer(r: Resolution, cur: { token: string; user: User }, groupRoles: () => readonly GroupRole[], o: IdentityOptions): SessionCheck {
   if (r.kind === "error") return { kind: "error" };
   const key = sessionId(cur.token);
   if (r.kind === "none" || r.id !== cur.user.id) {
     revokeSession(key);
     return { kind: "revoked" };
   }
-  const who = identityOf(r, groupRoles);
+  const who = identityOf(r, groupRoles, o);
   if (who.kind === "error") return { kind: "error" };
   if (who.kind === "no-access") {
     revokeSession(key);
@@ -102,6 +113,76 @@ export async function recheckProviderSession(
   }
   const refreshed = refreshProviderSession(key, who.identity);
   return refreshed.kind === "ok" ? { kind: "ok", user: refreshed.user } : { kind: "refused" };
+}
+
+export const DIRECTORY_RECHECK_MS = 5 * 60_000;
+const MAX_CHECKED = 10_000;
+// When each directory session was last checked (memory only, oldest dropped first) and the checks in flight, by session id.
+const checked = new Map<string, number>();
+const inFlight = new Map<string, Promise<SessionCheck>>();
+
+function rememberCheck(key: string, at: number): void {
+  checked.delete(key);
+  checked.set(key, at);
+  if (checked.size > MAX_CHECKED) {
+    const oldest = checked.keys().next();
+    if (!oldest.done) checked.delete(oldest.value);
+  }
+}
+
+/** Forgets every check time, so the next call of each directory session asks the directory (tests). */
+export function forgetDirectoryChecks(): void {
+  checked.clear();
+}
+
+/**
+ * Asks the directory again for a live directory session (#1708), at most every 5 minutes per session, and never twice at the same
+ * time for one session: a call that meets a check in flight gets its answer. A missing person, another id or groups that give no
+ * access revoke the session; a directory error does not (the caller answers 503) and is asked again on the next call.
+ */
+export function recheckDirectorySession(
+  cur: { token: string; user: User },
+  groupRoles: () => readonly GroupRole[] = () => [],
+  now = Date.now(),
+): Promise<SessionCheck> {
+  const key = sessionId(cur.token);
+  const last = checked.get(key);
+  if (last !== undefined && now - last < DIRECTORY_RECHECK_MS && now >= last) return Promise.resolve({ kind: "ok", user: cur.user });
+  const running = inFlight.get(key);
+  if (running) return running;
+  const start = (async (): Promise<SessionCheck> => {
+    const r = await askDirectory({ kind: "lookup", id: cur.user.id });
+    const check = afterAnswer(r, cur, groupRoles, { strict: true, report: reportDirectoryProblem });
+    if (check.kind === "ok") rememberCheck(key, now);
+    else checked.delete(key);
+    return check;
+  })().finally(() => {
+    inFlight.delete(key);
+  });
+  inFlight.set(key, start);
+  return start;
+}
+
+/** Signs in the person the directory knows by this user name and password. `replaces` is the id of the session the request came with. */
+export async function directorySignIn(
+  username: string,
+  password: string,
+  replaces: string | undefined,
+  groupRoles: () => readonly GroupRole[],
+): Promise<ProviderSignIn> {
+  const r = await askDirectory({ kind: "sign-in", username, password });
+  if (r.kind !== "user") return { kind: r.kind };
+  const who = identityOf(r, groupRoles, { strict: true, report: reportDirectoryProblem });
+  if (who.kind === "error") return { kind: "error" };
+  if (who.kind === "no-access") return { kind: "no-access", id: r.id };
+  const started = startProviderSession(who.identity, replaces, new Date(), "directory");
+  if (started.kind === "taken") {
+    reportDirectoryProblem(DIRECTORY_TAKEN);
+    return { kind: "error" };
+  }
+  if (started.kind === "blocked") return { kind: "blocked", id: r.id };
+  rememberCheck(sessionId(started.token), Date.now());
+  return started;
 }
 
 export type ProviderSignIn =
